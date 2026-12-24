@@ -1265,6 +1265,9 @@ mod tests {
                 !Arc::ptr_eq(&current.reads, &original_reads),
                 "restoring source republishes its changed stat identity"
             );
+            // Each publication reads its dependency context on a task of its own, which
+            // publishes it when it ends; both sides of the comparison hold theirs.
+            let current = super::super::tests::known_context_publication(&context).await;
             let super::super::WorkspaceCandidate::Stable {
                 published: cold, ..
             } = super::super::build_workspace_candidate(
@@ -1275,6 +1278,7 @@ mod tests {
             else {
                 return Err("stable cold fixture required".into());
             };
+            let cold = super::super::tests::with_read_context(directory.path(), cold)?;
             assert_eq!(
                 current.reads.workspace_index().held_bytes(),
                 cold.reads.workspace_index().held_bytes()

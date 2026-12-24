@@ -1110,7 +1110,7 @@ mod tests {
         let initial = crate::validation::discover_initial_workspace(&assembled.context)
             .await?
             .ok_or("initial discovery was cancelled")?;
-        crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
+        super::super::tests::finish_preparation(&assembled, initial).await?;
         let answer = assembled
             .server
             .search_candidates_request(request()?)
@@ -1154,7 +1154,7 @@ mod tests {
         let initial = crate::validation::discover_initial_workspace(&assembled.context)
             .await?
             .ok_or("initial discovery was cancelled")?;
-        crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
+        super::super::tests::finish_preparation(&assembled, initial).await?;
         let answer = assembled
             .server
             .search_candidates_request(request()?)
@@ -1210,7 +1210,7 @@ mod tests {
         let initial = crate::validation::discover_initial_workspace(&assembled.context)
             .await?
             .ok_or("initial discovery was cancelled")?;
-        crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
+        super::super::tests::finish_preparation(&assembled, initial).await?;
         let SearchCandidateResult::Captured(captured) = assembled
             .server
             .search_candidates_request(request()?)

@@ -842,15 +842,6 @@ async fn every_tool_result_validates_against_served_output_schema() -> TestResul
     let mut arms = CorpusArms::default();
     for (name, request) in surface_corpus::prepared_corpus(&client).await? {
         let (input, output) = validators.get(name).ok_or("advertised corpus tool")?;
-        if name == "edges" {
-            assert_validates(input, &request, "edges request");
-            let failure = workspace_client::failed_call(
-                client.call_tool(tools_call_request(name, &request)?).await,
-            )?;
-            assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
-            assert!(failure.text.contains("no_results_found"));
-            continue;
-        }
         let mut request = request;
         let mut followed = 0usize;
         let mut expected_page = request["page"].as_u64().unwrap_or(1);
@@ -1446,7 +1437,7 @@ async fn reads_report_their_revision_and_a_moved_tree_refuses() -> TestResult {
                     .call_tool(tools_call_request("symbols", &request)?)
                     .await,
             )?;
-            assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
+            assert_eq!(failure.code, ErrorCode::InvalidRequest);
             assert!(failure.text.contains("selection"), "{}", failure.text);
         }
     }
@@ -1817,7 +1808,7 @@ async fn paging_lists_validate_at_boundaries_and_refuse_invalid_counts() -> Test
             request["max_results"] = json!(1);
             request[field] = json!(value);
             assert!(!input.is_valid(&request));
-            assert_page_refusal(&client, name, &request).await?;
+            assert_page_refusal(&client, name, &request, field, value > maximum).await?;
         }
     }
     for query in [
@@ -1851,18 +1842,23 @@ async fn assert_page_refusal(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     name: &'static str,
     request: &Value,
+    field: &str,
+    above_maximum: bool,
 ) -> TestResult {
     let failure =
         workspace_client::failed_call(client.call_tool(tools_call_request(name, request)?).await)?;
     assert_eq!(
         failure.code,
-        if name == "symbols" {
-            ErrorCode::TemporarilyUnavailable
+        if name == "symbols" && above_maximum {
+            ErrorCode::LimitExceeded
         } else {
             ErrorCode::InvalidRequest
         },
         "{name}: {failure:?}"
     );
+    if name == "symbols" {
+        assert!(failure.text.contains(field), "{name}: {failure:?}");
+    }
     Ok(())
 }
 
@@ -1968,7 +1964,7 @@ async fn symbols_candidates_select_sources_and_bindings_through_the_served_tool(
             .call_tool(tools_call_request("symbols", &conflicting)?)
             .await?;
         let failure = workspace_client::failed_call(Ok(result))?;
-        assert_eq!(failure.code, ErrorCode::TemporarilyUnavailable);
+        assert_eq!(failure.code, ErrorCode::InvalidRequest);
         assert!(failure.text.contains("selection"), "{}", failure.text);
     }
     for (name, count) in [("Merge", 1), ("Pair", 2), ("absent", 0)] {

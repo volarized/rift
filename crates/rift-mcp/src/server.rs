@@ -895,18 +895,30 @@ impl RiftMcp {
     }
 
     /// The fixture once its startup's second publication, the one with the dependency
-    /// context known, is the current one; a fixture is not settled before it. The wait is
-    /// the one a read that needs the context makes, bounded at 30 s.
+    /// context known, is the current one; a fixture is not settled before it. The wait ends
+    /// with the publication itself: the context reads the toolchain in child processes, whose
+    /// time no fixture can bound.
     async fn with_settled_dependency_context(self) -> Self {
-        let current = Arc::clone(&self.published.read().await.current);
-        let bound = tokio::time::Instant::now() + Duration::from_secs(30);
-        let known = self.dependency_context_known_by(current, bound).await;
-        assert_eq!(
-            known.reads.dependency_context_state(),
-            rift_server::DependencyContextState::Known,
-            "the fixture's dependency context stayed pending"
-        );
+        self.known_dependency_context().await;
         self
+    }
+
+    /// The current publication once its dependency context is known: the second publication
+    /// of a startup, which shares the index of the first. Waits on the publication change
+    /// notification.
+    async fn known_dependency_context(&self) -> Arc<PublishedWorkspace> {
+        loop {
+            let changed = self.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = Arc::clone(&self.published.read().await.current);
+            if current.reads.dependency_context_state()
+                == rift_server::DependencyContextState::Known
+            {
+                return current;
+            }
+            changed.await;
+        }
     }
 
     /// The index of the current publication.
@@ -5513,12 +5525,23 @@ done
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+    /// A server whose initial preparation has not run, and whose reads wait one second for it.
     pub(super) async fn starting_fixture() -> TestResult<(tempfile::TempDir, super::AssembledServer)>
     {
+        starting_fixture_within("1s").await
+    }
+
+    /// [`starting_fixture`] whose reads wait `readiness_timeout` for the preparation.
+    async fn starting_fixture_within(
+        readiness_timeout: &str,
+    ) -> TestResult<(tempfile::TempDir, super::AssembledServer)> {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("src"))?;
         fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
-        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = \"1s\"\n")?;
+        super::hermetic_workspace(
+            directory.path(),
+            &format!("[server]\nreadiness_timeout = \"{readiness_timeout}\"\n"),
+        )?;
         let assembled = RiftMcp::assemble(
             super::absolute_root(directory.path())?,
             WorkspaceIndexLimits::default(),
@@ -5530,6 +5553,24 @@ done
         )
         .await?;
         Ok((directory, assembled))
+    }
+
+    /// Publishes the preparation of `assembled`, then waits until the lexical lane has written
+    /// it and indexed its trigrams. The preparation returns when its publication is current and
+    /// leaves both to the lane, while a read answers only after them.
+    pub(super) async fn finish_preparation(
+        assembled: &super::AssembledServer,
+        initial: crate::validation::InitialWorkspacePreparation,
+    ) -> TestResult {
+        crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
+        assembled.server.lexical_committed().await?;
+        loop {
+            let landed = assembled.server.lexical.landed();
+            if assembled.server.lexical.trigrams_ready() {
+                return Ok(());
+            }
+            landed.await;
+        }
     }
 
     async fn preparation_resource(
@@ -5641,7 +5682,7 @@ done
         let status = assembled.server.index_status().await;
         assert!(status.indexing);
         assert!(status.total.is_some_and(|total| total > 0));
-        crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
+        finish_preparation(&assembled, initial).await?;
         assert_eq!(assembled.server.index_status().await.prepared, None);
         let map = assembled.server.read_map("rift://map").await?;
         assert!(!map.contents.is_empty());
@@ -5651,7 +5692,8 @@ done
 
     #[tokio::test]
     async fn resource_reads_wait_until_the_preparation_is_published() -> TestResult {
-        let (_directory, assembled) = starting_fixture().await?;
+        // The reads start before the preparation does, so its whole build spends their timeout.
+        let (_directory, assembled) = starting_fixture_within("10m").await?;
         let initial = crate::validation::discover_initial_workspace(&assembled.context)
             .await?
             .ok_or("initial discovery was cancelled")?;
@@ -5735,7 +5777,7 @@ done
         assert_indexing_failure(&call_syntax(&client).await?);
         assert_indexing_failure(&client.call_tool(request.clone()).await?);
 
-        crate::validation::prepare_initial_workspace_from(&assembled.context, initial).await?;
+        finish_preparation(&assembled, initial).await?;
         let answer = client.call_tool(request).await?;
         let complete: SearchResult = serde_json::from_value(
             answer
@@ -6367,32 +6409,6 @@ done
             .await
             .map(|result| result.0)
             .map_err(rmcp::ErrorData::from)
-    }
-
-    /// How long [`fresh_search_symbols`] reads again before it fails.
-    const FRESH_ANSWER_BOUND: Duration = Duration::from_secs(30);
-
-    /// The current publication once its dependency context is known: the second
-    /// publication of a startup, which shares the index of the first. Waits on the
-    /// publication change notification, within [`FRESH_ANSWER_BOUND`].
-    async fn known_context_publication(
-        server: &RiftMcp,
-    ) -> TestResult<Arc<crate::validation::PublishedWorkspace>> {
-        let bound = tokio::time::Instant::now() + FRESH_ANSWER_BOUND;
-        loop {
-            let changed = server.validation.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let current = current_publication(server).await;
-            if current.reads.dependency_context_state()
-                == rift_server::DependencyContextState::Known
-            {
-                return Ok(current);
-            }
-            if tokio::time::timeout_at(bound, changed).await.is_err() {
-                return Err("the dependency context stayed pending".into());
-            }
-        }
     }
 
     /// Reads the current publication after any pending rebuild.
@@ -8012,8 +8028,8 @@ done
             .await?;
         client.cancel().await?;
         server_task.await?.map_err(std::io::Error::other)?;
-        let text = assert_error_result(&result, "temporarily_unavailable")?;
-        assert!(text.contains("result_bound"), "{text}");
+        let text = assert_error_result(&result, "invalid_request")?;
+        assert!(text.contains("field max_results"), "{text}");
         Ok(())
     }
 
@@ -9685,7 +9701,7 @@ done
         assert_eq!(pending(&during), 1, "{during:?}");
         let other_warnings = during.warnings.len() - 1;
 
-        let known = known_context_publication(&server).await?;
+        let known = server.known_dependency_context().await;
         assert_eq!(pending_in_map(&known), 0, "the map is built again");
         assert_eq!(walk().await?, 0, "an outgoing local walk");
         assert_eq!(flows().await?, 0, "local flows");
@@ -9750,7 +9766,7 @@ done
         )
         .await?;
 
-        known_context_publication(&server).await?;
+        server.known_dependency_context().await;
         let params = serde_json::from_value(json!({"query": "beacon", "scope": "global"}))?;
         let warnings = server
             .answered_search(Parameters(params))
@@ -9781,7 +9797,7 @@ done
         settle_capture_clock(directory.path())?;
         let assembled = Box::pin(unsupervised_server(directory.path())).await?;
         let server = &assembled.server;
-        let current = known_context_publication(server).await?;
+        let current = server.known_dependency_context().await;
         assert!(current.preparation.is_none());
 
         let configuration = &current.configuration;

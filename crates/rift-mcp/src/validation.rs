@@ -7060,7 +7060,7 @@ pub(crate) mod tests {
 
     /// The publication the context reader makes of `published`: the same index with the
     /// dependency context read for it. A capture reads no context itself.
-    fn with_read_context(
+    pub(super) fn with_read_context(
         root: &std::path::Path,
         published: Arc<PublishedWorkspace>,
     ) -> TestResult<Arc<PublishedWorkspace>> {
@@ -11539,24 +11539,23 @@ pub(crate) mod tests {
         Ok(complete)
     }
 
-    /// Waits for a current publication whose dependency context is known.
-    async fn known_context_publication(
+    /// Waits for a current publication whose dependency context is known, on the
+    /// notification each publication sends.
+    pub(super) async fn known_context_publication(
         context: &super::IndexSupervisorContext,
-    ) -> TestResult<Arc<PublishedWorkspace>> {
-        let known = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let current = Arc::clone(&context.published.read().await.current);
-                if current.reads.dependency_context_state()
-                    == rift_server::DependencyContextState::Known
-                {
-                    return current;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    ) -> Arc<PublishedWorkspace> {
+        loop {
+            let changed = context.validation.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = Arc::clone(&context.published.read().await.current);
+            if current.reads.dependency_context_state()
+                == rift_server::DependencyContextState::Known
+            {
+                return current;
             }
-        })
-        .await
-        .map_err(|_| "the current publication stayed pending with its reader released")?;
-        Ok(known)
+            changed.await;
+        }
     }
 
     /// A rebuild that started from the pending publication and publishes after the known
@@ -11587,7 +11586,7 @@ pub(crate) mod tests {
             // The capture holds the pending publication as its base from here on.
             started.recv().await;
             reader.release();
-            let known = known_context_publication(&context).await?;
+            let known = known_context_publication(&context).await;
             assert_eq!(known.epoch, pending.epoch);
             tokio::task::spawn_blocking(move || release.send(())).await??;
             TestResult::Ok(())
@@ -11599,7 +11598,7 @@ pub(crate) mod tests {
         between?;
         assert_eq!(outcome??, RebuildOutcome::Published);
 
-        let current = known_context_publication(&context).await?;
+        let current = known_context_publication(&context).await;
         assert_eq!(declarations_named(&current, "extra")?, 1);
         assert_eq!(
             reader.reads.load(Ordering::Acquire),
@@ -11657,7 +11656,7 @@ pub(crate) mod tests {
             "the read made for the replaced publication is dropped"
         );
         reader.release();
-        let known = known_context_publication(&context).await?;
+        let known = known_context_publication(&context).await;
         assert!(
             std::ptr::eq(
                 known.reads.workspace_index(),
@@ -11707,7 +11706,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         reader.release();
-        let known = known_context_publication(&context).await?;
+        let known = known_context_publication(&context).await;
         assert!(
             std::ptr::eq(
                 known.reads.workspace_index(),
@@ -11767,7 +11766,7 @@ pub(crate) mod tests {
             "the read made before the edit is dropped"
         );
         reader.release();
-        let known = known_context_publication(&context).await?;
+        let known = known_context_publication(&context).await;
         assert!(std::ptr::eq(
             known.reads.workspace_index(),
             rebuilt.reads.workspace_index()
@@ -11789,7 +11788,7 @@ pub(crate) mod tests {
         let reader = HeldContextReader::install(&mut context);
         pending_complete_publication(&context).await?;
         reader.release();
-        known_context_publication(&context).await?;
+        known_context_publication(&context).await;
         assert_eq!(reader.reads.load(Ordering::Acquire), 1);
         reader.hold();
 
@@ -11825,7 +11824,7 @@ pub(crate) mod tests {
         .await
         .map_err(|_| "no context read started for the rebuilt publication")?;
         reader.release();
-        let known = known_context_publication(&context).await?;
+        let known = known_context_publication(&context).await;
         assert!(
             std::ptr::eq(
                 known.reads.workspace_index(),
@@ -12060,7 +12059,7 @@ pub(crate) mod tests {
         let pending = pending_complete_publication(&context).await?;
 
         released.store(true, Ordering::Release);
-        let known = known_context_publication(&context).await?;
+        let known = known_context_publication(&context).await;
         assert!(std::ptr::eq(
             known.reads.workspace_index(),
             pending.reads.workspace_index()
@@ -12135,7 +12134,7 @@ pub(crate) mod tests {
         fs::write(root.join("src/lib.rs"), "pub fn beacon() {}\n")?;
         let (context, _invalidations) = initial_preparation_context(root)?;
         pending_complete_publication(&context).await?;
-        let known = known_context_publication(&context).await?;
+        let known = known_context_publication(&context).await;
         let read = || -> TestResult<Arc<rift_dependency::DependencyContext>> {
             let policy = known.source_policy.as_deref().ok_or("a source policy")?;
             let dependencies = known.configuration.dependencies_configuration();

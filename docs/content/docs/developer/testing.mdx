@@ -175,7 +175,9 @@ just rust-gate
 
 The repository's Git hook runs the quick gate before each commit. The gate checks formatting,
 dashes, generated files, locked workspace metadata, all-target and all-feature compilation, crate
-boundaries, and strict Clippy. Install the hook after syncing the development environment:
+boundaries, and strict Clippy. The generated-files check, `just generate-check`, builds the schema
+exporter and the two docs captures in one Cargo invocation, so a change to a workspace crate
+recompiles it once. Install the hook after syncing the development environment:
 
 ```sh
 uv sync --locked --project dev --group dev
@@ -195,8 +197,9 @@ tooling tests in `dev/tests`, generated files, and the release and installer tes
 runs `just trivy` at a pinned Trivy release. Clippy compiles every target with every feature, so
 CI does not repeat `just check`'s compile.
 
-The hook sets `CARGO_PROFILE_DEV_DEBUG=0` when that variable is unset and keeps any value already
-supplied.
+The `justfile` sets `CARGO_PROFILE_DEV_DEBUG=0` for every recipe, hook runs included, when that
+variable is unset and keeps any value already supplied, so manual runs and the hook share build
+artifacts. Under `CI` it leaves Cargo's default.
 
 Dependency caches avoid compiling unchanged dependencies on each run. One test group runs locally
 the way CI's Linux job runs it:

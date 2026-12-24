@@ -107,7 +107,13 @@ impl ReadService {
         context: &LocalContext,
         claims: &rift_index::ProviderClaims,
     ) -> Result<SymbolEdgesResult, RiftError> {
-        let unavailable = |reason: SymbolUnavailableReason| Err(reason.read_error("edges"));
+        request.check_page("edges")?;
+        let unavailable = |reason: SymbolUnavailableReason| {
+            Err(reason.read_error(
+                "edges",
+                &rift_protocol::symbol_read::SymbolReadErrorContext::symbol(request),
+            ))
+        };
         let publication = match self
             .index
             .occurrence_publication(context, request, directions, claims)
@@ -117,6 +123,7 @@ impl ReadService {
         };
         let mut pagination: Option<Pagination> = None;
         let mut candidates = BTreeMap::<SymbolCandidateIdentity, CandidateEdgeProjection>::new();
+        let mut uncovered = Vec::new();
         for direction in directions {
             let selection = OccurrenceSelection {
                 symbol: request.clone(),
@@ -129,14 +136,7 @@ impl ReadService {
                 Err(reason) => return unavailable(reason),
             };
             if !read.complete {
-                rift_tracing::warn!(
-                    component = "server",
-                    operation = "read.edges",
-                    symbol = %request.fqdn,
-                    direction = ?direction,
-                    "analysis did not cover every edge kind of the read"
-                );
-                return unavailable(SymbolUnavailableReason::NoResultsFound);
+                uncovered.push(*direction);
             }
             pagination.get_or_insert(read.pagination);
             for candidate in read.candidates {
@@ -147,6 +147,15 @@ impl ReadService {
                     return unavailable(reason);
                 }
             }
+        }
+        if !uncovered.is_empty() {
+            rift_tracing::warn!(
+                component = "server",
+                operation = "read.edges",
+                symbol = %request.fqdn,
+                directions = ?uncovered,
+                "analysis did not cover every edge kind of the read"
+            );
         }
         let Some(pagination) = pagination else {
             return unavailable(SymbolUnavailableReason::Selection);
@@ -169,6 +178,16 @@ impl ReadService {
             &evidence,
         ) {
             Ok(cursor) => cursor,
+            Err(SymbolUnavailableReason::Selection) => {
+                return Err(rift_error::errors::server::read_invalid()
+                    .field("edge_cursor")
+                    .violation(format!(
+                        "cursor {} does not match the selected symbol {} and publication",
+                        edge_cursor.unwrap_or("(missing)"),
+                        request.fqdn
+                    ))
+                    .error());
+            }
             Err(reason) => return unavailable(reason),
         };
         Ok(SymbolEdgesResult {

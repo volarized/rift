@@ -3,7 +3,7 @@
 mod candidates;
 pub use candidates::{
     CandidateSymbol, SymbolBinding, SymbolCandidate, SymbolCandidatesParams,
-    SymbolCandidatesResult, SymbolSource, SymbolSourceInclude,
+    SymbolCandidatesResult, SymbolSource, SymbolSourceInclude, check_page,
 };
 
 use schemars::JsonSchema;
@@ -373,14 +373,169 @@ pub enum SymbolUnavailableReason {
     Selection,
 }
 
-impl SymbolUnavailableReason {
-    /// Converts a failed selection into one typed error for the requested operation.
+/// Facts used to describe a failed read, kept separate for each failure reason.
+pub struct SymbolReadErrorContext<'a> {
+    /// What the read attempted.
+    pub detail: &'a str,
+    /// Request argument to lower when the result exceeds its bound; `None` when no argument
+    /// controls the bound.
+    pub argument: Option<&'a str>,
+    /// Release the read selected: a package or runtime release, a repository revision, or
+    /// [`SERVED_WORKSPACE`] when no selector names one.
+    pub release: String,
+    /// Source and, when named, symbol selected by the request.
+    pub selection: Option<(&'a SourceAddress, Option<&'a SymbolAddress>)>,
+    /// Captured view selected by the request.
+    pub view: Option<&'a str>,
+}
+
+impl<'a> SymbolReadErrorContext<'a> {
+    /// Starts with the read's detail; no request argument bounds its result and the read
+    /// selects the served workspace.
     #[must_use]
-    pub fn read_error(self, operation: &str) -> rift_error::RiftError {
-        rift_error::errors::server::read_unavailable()
-            .operation(operation)
-            .detail(self.as_ref())
-            .error()
+    pub fn new(detail: &'a str) -> Self {
+        Self {
+            detail,
+            argument: None,
+            release: SERVED_WORKSPACE.to_owned(),
+            selection: None,
+            view: None,
+        }
+    }
+
+    /// Names the request argument that bounds the read's result.
+    #[must_use]
+    pub const fn bounded_by(mut self, argument: &'a str) -> Self {
+        self.argument = Some(argument);
+        self
+    }
+
+    /// Uses the symbol request's release, source and symbol in a failed read.
+    #[must_use]
+    pub fn symbol(request: &'a SymbolCandidatesParams) -> Self {
+        Self {
+            release: request.revision.as_ref().map_or_else(
+                || {
+                    request
+                        .source
+                        .as_ref()
+                        .map_or_else(|| SERVED_WORKSPACE.to_owned(), source_release)
+                },
+                ToString::to_string,
+            ),
+            selection: request
+                .source
+                .as_ref()
+                .map(|source| (source, Some(&request.fqdn))),
+            ..Self::new(request.fqdn.as_str()).bounded_by("max_results")
+        }
+    }
+
+    /// Uses the source and symbol of one flow endpoint in a failed read.
+    #[must_use]
+    pub fn endpoint(endpoint: &'a crate::mcp_flows::FlowEndpoint) -> Self {
+        use crate::mcp_flows::FlowEndpoint;
+        match endpoint {
+            FlowEndpoint::Symbol(symbol) => Self::new(symbol.as_str()),
+            FlowEndpoint::Source(source) => Self {
+                release: source_release(source),
+                selection: Some((source, None)),
+                ..Self::new(source.as_str())
+            },
+            FlowEndpoint::Selection(selected) => Self {
+                release: selected
+                    .source
+                    .as_ref()
+                    .map_or_else(|| SERVED_WORKSPACE.to_owned(), source_release),
+                selection: selected
+                    .source
+                    .as_ref()
+                    .map(|source| (source, Some(&selected.fqdn))),
+                ..Self::new(selected.fqdn.as_str())
+            },
+        }
+    }
+}
+
+/// The release a read names when no selector names one: the served workspace.
+pub const SERVED_WORKSPACE: &str = "local";
+
+/// The release a source selects: its namespace, then its package or runtime, then its
+/// `revision` selector, as `cargo app@1.0.0` or `local@1f2080e4`.
+fn source_release(source: &SourceAddress) -> String {
+    let mut release = source.namespace().as_str().to_owned();
+    if let Some(owner) = source
+        .selector("package")
+        .or_else(|| source.selector("runtime"))
+    {
+        release.push(' ');
+        release.push_str(owner);
+    }
+    if let Some(revision) = source.selector("revision") {
+        release.push('@');
+        release.push_str(revision);
+    }
+    release
+}
+
+impl SymbolUnavailableReason {
+    /// Converts a failed read into an error using the facts for its failure reason.
+    #[must_use]
+    pub fn read_error(
+        self,
+        operation: &str,
+        context: &SymbolReadErrorContext<'_>,
+    ) -> rift_error::RiftError {
+        use rift_error::errors::server;
+        match self {
+            Self::NoResultsFound => server::read_no_results()
+                .operation(operation)
+                .detail(context.detail)
+                .error(),
+            Self::Selection => server::read_selection()
+                .operation(operation)
+                .detail(context.selection.map_or_else(
+                    || format!("selection {}", context.detail),
+                    |(source, symbol)| match symbol {
+                        Some(symbol) => format!("source {source}, symbol {symbol}"),
+                        None => format!("source {source}"),
+                    },
+                ))
+                .error(),
+            Self::ResultBound => match context.argument {
+                Some(argument) => server::read_result_bound()
+                    .operation(operation)
+                    .argument(argument)
+                    .error(),
+                None => server::read_internal_bound()
+                    .operation(operation)
+                    .detail(context.detail)
+                    .error(),
+            },
+            Self::ExactRelease => server::read_exact_release()
+                .operation(operation)
+                .release(&context.release)
+                .error(),
+            Self::CorruptPublication => server::read_corrupt_publication()
+                .operation(operation)
+                .detail(context.detail)
+                .error(),
+            Self::ReadFailed => server::read_unavailable()
+                .operation(operation)
+                .detail(context.detail)
+                .error(),
+            Self::ViewExpired | Self::ViewContext => match context.view {
+                None => Self::Selection.read_error(operation, context),
+                Some(view) if self == Self::ViewExpired => server::search_view_expired()
+                    .operation(operation)
+                    .view(view)
+                    .error(),
+                Some(view) => server::search_view_context()
+                    .operation(operation)
+                    .view(view)
+                    .error(),
+            },
+        }
     }
 }
 

@@ -37,7 +37,8 @@ impl crate::WorkspaceIndex {
     /// Captures analyzer, tree and admitted provider generation for an occurrence publication.
     ///
     /// # Errors
-    /// Refuses a revision label beyond the shared publication evidence bound.
+    /// Refuses, as a corrupt publication, a revision label beyond the shared publication
+    /// evidence bound.
     pub fn occurrence_evidence(
         &self,
     ) -> Result<
@@ -53,7 +54,7 @@ impl crate::WorkspaceIndex {
             &rift_analysis::analyzer_revision().0,
             &corpus,
         )
-        .map_err(|_| rift_protocol::symbol_read::SymbolUnavailableReason::ResultBound)
+        .map_err(|_| rift_protocol::symbol_read::SymbolUnavailableReason::CorruptPublication)
     }
 }
 

@@ -293,13 +293,12 @@ fn source_and_binding_conflicts_cannot_establish_absence() {
 fn empty_inventory_distinguishes_coverage_failure_from_proven_absence() {
     let request = request();
     assert!(candidates(SymbolCandidateCatalog::new(vec![], true).read(&request)).is_empty());
-    assert_eq!(
-        SymbolCandidateCatalog::new(vec![], false).read(&request),
-        Err(SymbolUnavailableReason::NoResultsFound)
-    );
+    let incomplete = SymbolCandidateCatalog::new(vec![], false);
+    assert!(!incomplete.is_complete());
+    assert!(candidates(incomplete.read(&request)).is_empty());
 }
 #[test]
-fn incomplete_publications_refuse_found_candidates() {
+fn incomplete_publications_answer_found_candidates() {
     let catalog = SymbolCandidateCatalog::new(
         vec![source(
             identity(OWNER, "open", &[]),
@@ -310,8 +309,7 @@ fn incomplete_publications_refuse_found_candidates() {
         false,
     );
     let request = request();
-    let answer = catalog.read(&request);
-    assert_eq!(answer, Err(SymbolUnavailableReason::NoResultsFound));
+    assert_eq!(candidates(catalog.read(&request)).len(), 1);
 }
 #[test]
 fn fileless_metadata_keeps_original_origin_without_requiring_bytes() {

@@ -266,10 +266,9 @@ fn established_identity_without_presentation_cannot_prove_absence() {
         serde_json::from_value(serde_json::json!({"fqdn":"rift://symbol/python/builtins#parse"}))
             .expect("request");
     let catalog = complete_catalog(&graph, &request).expect("catalog");
-    assert!(matches!(
-        catalog.read(&request),
-        Err(rift_protocol::symbol_read::SymbolUnavailableReason::NoResultsFound)
-    ));
+    assert!(!catalog.is_complete());
+    let answer = catalog.read(&request).expect("the candidates found");
+    assert!(answer.candidates.is_empty());
 }
 
 #[test]
