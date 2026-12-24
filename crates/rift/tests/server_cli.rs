@@ -2854,8 +2854,9 @@ fn fixture_window_files(reports: &Path) -> harness::WindowFiles {
 }
 
 /// A window that fails in its test's own process keeps its start and appends `ended_at`,
-/// writes what it printed beside it, and prints each registered process's label, the exit
-/// the test observed or that it observed none, and the tail of its stderr copy.
+/// writes what it printed beside it, and prints each phase the test reached and each
+/// registered process's label, the exit the test observed or that it observed none, and the
+/// tail of its stderr copy.
 #[test]
 fn a_failing_window_keeps_its_files_and_prints_each_registered_process() -> TestResult {
     let reports = tempfile::tempdir()?;
@@ -2875,11 +2876,16 @@ fn a_failing_window_keeps_its_files_and_prints_each_registered_process() -> Test
     files.record_exit(4242, status)?;
     files.record_exit(4242, status)?;
     files.record_exit(5555, status)?;
+    files.record_phase("proxies stopped")?;
 
     drop(window);
 
     let start = harness::WindowStart::read(&files.start())?;
     assert!(start.ended_at.is_some(), "{start:?}");
+    let [phase] = start.phases.as_slice() else {
+        return Err(format!("one phase: {start:?}").into());
+    };
+    assert!(phase.ends_with(" proxies stopped"), "{phase}");
     assert_eq!(start.attempt.as_deref(), Some(FIXTURE_ATTEMPT));
     assert_eq!(
         start.processes,
@@ -2898,6 +2904,7 @@ fn a_failing_window_keeps_its_files_and_prints_each_registered_process() -> Test
     );
     let text = fs::read_to_string(files.text())?;
     for expected in [
+        format!("\nphase: {phase}\n"),
         format!("---- process 4242: {FOREGROUND_LABEL} ----\nexit: {status:?}\n"),
         format!(
             "---- {} ----\nMCP server stopping\nMCP server stopped\n",

@@ -316,6 +316,7 @@ impl StopOnDrop {
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
+        record_phase("server stop begins");
         let mut command = std::process::Command::new(&self.binary);
         let _ = with_child_log_variables(&mut command)
             .args(["server", "stop"])
@@ -537,6 +538,7 @@ impl FailureWindow {
             None => text.push_str("T: not observed: this window ends when the run reads it\n"),
         }
         text.push_str(&machine_line());
+        text.push_str(&self.phases_text());
         let registered = self.registered();
         // The lines of a `rift mcp` child merge with the store records by timestamp when
         // the window covers one workspace: the start names no workspace per process.
@@ -565,6 +567,22 @@ impl FailureWindow {
         text.push_str(&processes_text(registered, &merged));
         text.push_str("==== end of failure window ====\n");
         text
+    }
+
+    /// One line per phase the test reached; empty when it recorded none.
+    fn phases_text(&self) -> String {
+        let Ok(Some(files)) = &self.files else {
+            return String::new();
+        };
+        WindowStart::read(&files.start()).map_or_else(
+            |_| String::new(),
+            |start| {
+                start.phases.iter().fold(String::new(), |mut text, phase| {
+                    let _ = writeln!(text, "phase: {phase}");
+                    text
+                })
+            },
+        )
     }
 
     /// The window's files and the processes its start registers, or the line saying why
@@ -700,8 +718,9 @@ impl Drop for FailureWindow {
 ///
 /// - `<stem>.window`, the start: one `key=value` line each, `test`, `attempt`,
 ///   `started_at`, and `root` per workspace when the window begins; `process=<pid> <label>`
-///   per registered process; `exit=<pid> <exit status>` per observed exit; `ended_at`, in
-///   RFC 3339, when the window failed in the test's own process.
+///   per registered process; `exit=<pid> <exit status>` per observed exit;
+///   `phase=<time> <phase>` per phase the test reached; `ended_at`, in RFC 3339, when the
+///   window failed in the test's own process.
 /// - `<stem>.text`, what that window printed.
 /// - `<stem>.<pid>.stderr`, the copy of one registered process's stderr.
 #[derive(Clone, Debug)]
@@ -784,6 +803,11 @@ impl WindowFiles {
         self.append("process", &format!("{pid} {}", label.replace('\n', " ")))
     }
 
+    /// Records that the test reached `phase` now.
+    pub(crate) fn record_phase(&self, phase: &str) -> std::io::Result<()> {
+        self.append("phase", &format!("{} {phase}", jiff::Timestamp::now()))
+    }
+
     /// Records the exit the test observed of the registered process `pid`, once per
     /// process; the exit of a process the start does not register is not recorded.
     pub(crate) fn record_exit(
@@ -854,6 +878,19 @@ pub(crate) fn register_process(pid: u32, label: &str) {
         let _ = writeln!(
             std::io::stderr(),
             "[the window did not record process {pid} ({label}): {error}]"
+        );
+    }
+}
+
+/// Records, in the running test's failure window, that the test reached `phase`, so the
+/// window of a test that is killed names the last step it began.
+pub(crate) fn record_phase(phase: &str) {
+    if let Some(files) = WindowFiles::of_this_test()
+        && let Err(error) = files.record_phase(phase)
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[the window did not record the phase {phase:?}: {error}]"
         );
     }
 }
@@ -956,6 +993,8 @@ pub(crate) struct WindowStart {
     pub(crate) started_at: jiff::Timestamp,
     pub(crate) roots: Vec<PathBuf>,
     pub(crate) processes: Vec<RegisteredProcess>,
+    /// The phases the test reached, in order, each after the time it began.
+    pub(crate) phases: Vec<String>,
     /// When the window failed in the test's own process.
     #[allow(
         dead_code,
@@ -976,6 +1015,7 @@ impl WindowStart {
         let mut ended_at = None;
         let mut roots = Vec::new();
         let mut processes: Vec<RegisteredProcess> = Vec::new();
+        let mut phases = Vec::new();
         for line in contents.lines() {
             let pid_and = |value: &str| -> TestResult<(u32, String)> {
                 let (pid, rest) = value
@@ -989,6 +1029,7 @@ impl WindowStart {
                 Some(("started_at", value)) => started_at = Some(value.parse()?),
                 Some(("ended_at", value)) => ended_at = Some(value.parse()?),
                 Some(("root", value)) => roots.push(PathBuf::from(value)),
+                Some(("phase", value)) => phases.push(value.to_owned()),
                 Some(("process", value)) => {
                     let (pid, label) = pid_and(value)?;
                     processes.push(RegisteredProcess {
@@ -1014,6 +1055,7 @@ impl WindowStart {
             started_at: started_at.ok_or_else(|| refused("no started_at line".to_owned()))?,
             roots,
             processes,
+            phases,
             ended_at,
         })
     }
