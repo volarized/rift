@@ -6766,6 +6766,7 @@ done
         fs::write(directory.path().join("invalid.rs"), [0xff])?;
         let valid_declaration = "pub fn valid_declaration() {}\n";
         fs::write(directory.path().join("valid.rs"), valid_declaration)?;
+        super::hermetic_workspace(directory.path(), "")?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         let result = search_symbols(&server, "valid_declaration")
