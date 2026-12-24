@@ -1,5 +1,7 @@
-//! Rust library namespaces established by captured Cargo metadata.
+//! Rust crate namespaces established by captured Cargo metadata: the library of each
+//! package, then its binaries, examples, integration tests and benchmarks.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -88,31 +90,22 @@ pub(super) fn prepare(
     };
     let originals = original_sources(input);
     let configurations = configuration::Configurations::new(input);
-    let Some((assigned, pending, root, crate_preludes, walks)) =
+    let Some((assigned, pending, targets, root, crate_preludes, walks)) =
         library_roots_pending(input, &inventory, &configurations)
     else {
         return super::PreparedModule::default();
     };
-    let mut walk = ModuleWalk {
-        assigned,
-        pending,
-        walks,
-        routes: shared::Routes::default(),
-        files: FileProducts::default(),
-        declaring: BTreeMap::new(),
-        binding_dependents: BTreeMap::new(),
-    };
-    if !walk.run(
+    let Some(walk) = walked(
         input,
-        &inventory,
-        &originals,
-        &configurations,
-        &crate_preludes,
-    ) {
+        (&inventory, &originals),
+        (&configurations, &crate_preludes),
+        (assigned, pending, targets, walks),
+    ) else {
         return super::PreparedModule::default();
-    }
+    };
     let ModuleWalk {
         assigned,
+        projected,
         mut walks,
         routes,
         mut files,
@@ -121,40 +114,40 @@ pub(super) fn prepare(
         ..
     } = walk;
     let admitted = module_admission(&configurations, &inventory, &declaring, assigned.len());
-    let Some(shared_rust_modules) = routes.projections(
+    let Some(mut shared_rust_modules) = routes.projections(
         input,
         (&inventory, &originals, &assigned),
         (&configurations, &crate_preludes),
         &admitted,
+        &mut files,
     ) else {
         return super::PreparedModule::default();
     };
+    let projected = target_projections(
+        input,
+        projected,
+        (&inventory, &originals),
+        (&configurations, &crate_preludes),
+        &mut files,
+    );
+    let covered = covered(&assigned, &projected);
+    let projected_files = projected.keys().cloned().collect::<Vec<_>>();
+    merge_placements(&mut shared_rust_modules, projected);
+    let kept = kept_placements(input, &assigned, &shared_rust_modules, &projected_files);
     let rust_modules = place_implementations(
         input,
         selected,
         &assigned,
         &configurations,
         &admitted,
-        &shared_rust_modules,
+        (&shared_rust_modules, &kept),
         &mut files.anchors,
     );
-    for path in assigned.keys() {
-        if let Some(package) = walks.package(path) {
-            let manifest = if package.is_empty() {
-                "Cargo.toml".to_owned()
-            } else {
-                format!("{package}/Cargo.toml")
-            };
-            binding_dependents
-                .entry(manifest)
-                .or_default()
-                .insert(path.clone());
-        }
-    }
+    walks.manifest_dependents(covered.keys(), &mut binding_dependents);
     let mut prepared = super::PreparedModule {
         binding_dependents: std::sync::Arc::new(binding_dependents),
-        outside_modules: walks.outside_modules(input, &inventory, &originals, &assigned),
-        rust_crates: walks.charged(file_crates(&assigned, &shared_rust_modules)),
+        outside_modules: walks.outside_modules(input, &inventory, &originals, &covered),
+        rust_crates: walks.charged(file_crates(&assigned, &shared_rust_modules, &kept)),
         anchors: files.anchors,
         rust_macro_items: files.macro_items,
         rust_macro_expansions: files.expansions,
@@ -177,11 +170,153 @@ pub(super) fn prepare(
     prepared
 }
 
-/// The module walk over every selected library root and what it accumulates.
+#[cfg(test)]
+thread_local! {
+    /// The passes and the steps of the last module walk of this thread.
+    static WALK_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// What the closing pass of the last module walk on this thread saw of its journals.
+    static WALK_JOURNAL: std::cell::Cell<JournalSeen> = const {
+        std::cell::Cell::new(JournalSeen {
+            targets: 0,
+            refused: 0,
+            added: 0,
+            taken: 0,
+            before: 0,
+            after: 0,
+        })
+    };
+    /// The entries the walk held before the target root the closing pass follows.
+    static WALK_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The module walk of the inventory without the targets whose module trees are refused.
+/// One pass finds every target it refuses, and the next walks every other crate without
+/// them, so nothing a refused walk placed remains. A pass without a refused target may
+/// follow modules that target kept from the others, and refuse more: each pass leaves
+/// out only the targets it refused. The read of the target roots and every pass count
+/// their steps as one work of the inventory. Once it is spent, one closing pass follows
+/// and ends the walk: it takes back what each target it refuses placed, so the targets
+/// it walked whole keep their addresses, and it leaves out the targets it has no step
+/// left for. Answers `None` when a library's module tree is refused.
+fn walked(
+    input: &ModulePlacementInput<'_>,
+    (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
+    (configurations, crate_preludes): (
+        &configuration::Configurations<'_>,
+        &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    ),
+    (assigned, pending, mut targets, walks): (
+        BTreeMap<String, Vec<String>>,
+        Pending,
+        Pending,
+        PackageWalks,
+    ),
+) -> Option<ModuleWalk> {
+    let mut work = shared::Work::of(inventory.len());
+    #[cfg(test)]
+    WALK_JOURNAL.set(JournalSeen::default());
+    for pass in 1_usize.. {
+        let closing = work.closing();
+        let contested = contested_modules(
+            input,
+            (inventory, originals, configurations),
+            &mut targets,
+            &mut work,
+        );
+        if !closing && work.spent() {
+            work.close();
+            continue;
+        }
+        let mut walk = ModuleWalk::new(
+            assigned.clone(),
+            (pending.clone(), targets.clone()),
+            (contested, work),
+            walks.clone(),
+        );
+        walk.run(input, inventory, originals, configurations, crate_preludes)?;
+        work = walk.work;
+        if closing || (walk.refused.is_empty() && !work.spent()) {
+            rift_tracing::info!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                passes = pass,
+                steps = work.steps(),
+                "Walked the Rust module trees of every crate"
+            );
+            #[cfg(test)]
+            WALK_WORK.set((pass, work.steps()));
+            return Some(walk);
+        }
+        targets.retain(|(root, ..)| !walk.refused.contains(root));
+        if work.spent() {
+            work.close();
+        }
+    }
+    None
+}
+
+/// One entry the walk of a target root added to the state of the module walk.
+enum WalkAdded {
+    /// The walk moved on to a target root; whether it had moved on to the targets before.
+    Target(bool),
+    /// A file assigned to a crate namespace.
+    Assigned(String),
+    /// A module path a file is projected at.
+    Projected(String, Vec<String>),
+    /// One more parent that declares a module file.
+    Declaring(String),
+    /// A child module file of a parent file.
+    Dependent(String, String),
+}
+
+/// What the closing pass saw of its journals, for the tests of the module walk.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct JournalSeen {
+    /// Target roots the closing pass kept a journal for.
+    targets: usize,
+    /// Target roots the closing pass refused.
+    refused: usize,
+    /// Journal entries the refused targets added.
+    added: usize,
+    /// Journal entries the closing pass took back.
+    taken: usize,
+    /// Entries the walk held before each refused target, summed.
+    before: usize,
+    /// Entries the walk held once each refused target was taken back, summed.
+    after: usize,
+}
+
+/// The module walk over every selected library root, then over the roots of the other
+/// Cargo targets, and what it accumulates.
 struct ModuleWalk {
     /// The crate namespace of each file a walk reached.
     assigned: BTreeMap<String, Vec<String>>,
     pending: Pending,
+    /// Roots of the Cargo targets other than a library, walked once every library walk
+    /// ends, so a module a library reaches keeps its library namespace.
+    targets: Pending,
+    /// Files a walk reached at a module path another walk placed them at: the walk
+    /// follows their module declarations for its own cycles, and places nothing.
+    retraced: Pending,
+    /// Files the module trees of several targets reach under different module paths, with
+    /// those paths: no target walk assigns them a single namespace.
+    contested: Contested,
+    /// The module paths and textual scopes the target walks reached each contested file
+    /// under, one projection each.
+    projected: Projected,
+    /// Whether the walk has moved on to the targets.
+    in_targets: bool,
+    /// The target root whose module tree the walk follows.
+    target: Option<String>,
+    /// The target roots whose module trees the walk refused.
+    refused: std::collections::BTreeSet<String>,
+    /// The work of the inventory, with the module files this walk took from its queues.
+    work: shared::Work,
+    /// What the walk of the target root it follows added here, kept by the closing pass
+    /// beside the journals of `routes` and `files`: a refused module tree takes back
+    /// those entries alone.
+    journal: shared::Journal<WalkAdded>,
     walks: PackageWalks,
     routes: shared::Routes,
     files: FileProducts,
@@ -190,8 +325,291 @@ struct ModuleWalk {
 }
 
 impl ModuleWalk {
-    /// Walks the module tree of each queued root in queue order. Answers `false` when a
-    /// child module has no valid name, which refuses the whole inventory.
+    /// The walk before its first step: the library roots assigned and queued, the roots
+    /// of the other targets queued behind them.
+    fn new(
+        assigned: BTreeMap<String, Vec<String>>,
+        (pending, targets): (Pending, Pending),
+        (contested, work): (Contested, shared::Work),
+        walks: PackageWalks,
+    ) -> Self {
+        Self {
+            assigned,
+            pending,
+            targets,
+            retraced: Pending::new(),
+            contested,
+            projected: BTreeMap::new(),
+            in_targets: false,
+            target: None,
+            refused: std::collections::BTreeSet::new(),
+            work,
+            journal: shared::Journal::new(),
+            walks,
+            routes: shared::Routes::new(),
+            files: FileProducts::new(),
+            declaring: BTreeMap::new(),
+            binding_dependents: BTreeMap::new(),
+        }
+    }
+
+    /// The next target root no walk has reached yet, assigned to its crate namespace
+    /// unless several targets reach it. Answers `None` once the work of the inventory is
+    /// spent: the closing pass leaves the other targets out, an earlier pass leaves them
+    /// to the closing one.
+    fn next_target(&mut self) -> Option<PendingRoot> {
+        if self.work.spent() {
+            if self.work.closing() && !self.targets.is_empty() {
+                rift_tracing::warn!(
+                    component = "analysis",
+                    operation = "analysis.rust_prepare_walk",
+                    targets = self.targets.len(),
+                    "Left out the Rust targets the spent work of the module walks did not reach"
+                );
+                self.targets.clear();
+            }
+            return None;
+        }
+        while let Some(target) = self.targets.pop_front() {
+            if self.assigned.get(&target.0) == Some(&target.1) {
+                continue;
+            }
+            if self.work.closing() {
+                self.begin();
+            }
+            // A root a library reaches keeps its library namespace; the target walk
+            // projects it under the target's own name.
+            if !self.contested.contains_key(&target.0) && !self.assigned.contains_key(&target.0) {
+                self.journal.add(|| WalkAdded::Assigned(target.0.clone()));
+                self.assigned.insert(target.0.clone(), target.1.clone());
+            }
+            let in_targets = std::mem::replace(&mut self.in_targets, true);
+            self.journal.add(|| WalkAdded::Target(in_targets));
+            self.target = Some(target.0.clone());
+            return Some(target);
+        }
+        None
+    }
+
+    /// Starts the journals of the next target root: each one keeps what the walk of that
+    /// root adds, and none copies what the walk holds.
+    fn begin(&mut self) {
+        #[cfg(test)]
+        {
+            let mut seen = WALK_JOURNAL.get();
+            seen.targets += 1;
+            WALK_JOURNAL.set(seen);
+            WALK_ENTRIES.set(self.entries());
+            shared::JOURNAL_ADDED.set(0);
+        }
+        self.journal.begin();
+        self.routes.begin();
+        self.files.begin();
+    }
+
+    /// Ends the journals: the walk keeps what it added for the target root it follows.
+    fn keep(&mut self) {
+        self.journal.end();
+        self.routes.keep();
+        self.files.keep();
+    }
+
+    /// Takes back every entry of the journals, newest first, and answers their count.
+    /// A walk that keeps no journal takes nothing back.
+    fn take_back(&mut self) -> usize {
+        let mut taken = self.files.take_back() + self.routes.take_back();
+        for added in self.journal.take() {
+            taken += 1;
+            match added {
+                WalkAdded::Target(in_targets) => self.in_targets = in_targets,
+                WalkAdded::Assigned(path) => {
+                    self.assigned.remove(&path);
+                }
+                WalkAdded::Projected(path, namespace) => {
+                    if let Some(projections) = self.projected.get_mut(&path) {
+                        projections.remove(&namespace);
+                        if projections.is_empty() {
+                            self.projected.remove(&path);
+                        }
+                    }
+                }
+                WalkAdded::Declaring(child) => {
+                    if let Some(parents) = self.declaring.get_mut(&child) {
+                        parents.pop();
+                        if parents.is_empty() {
+                            self.declaring.remove(&child);
+                        }
+                    }
+                }
+                WalkAdded::Dependent(path, child) => {
+                    if let Some(children) = self.binding_dependents.get_mut(&path) {
+                        children.remove(&child);
+                        if children.is_empty() {
+                            self.binding_dependents.remove(&path);
+                        }
+                    }
+                }
+            }
+        }
+        taken
+    }
+
+    /// The entries the walk holds beside its queues.
+    #[cfg(test)]
+    fn entries(&self) -> usize {
+        self.assigned.len()
+            + self.projected.values().map(BTreeMap::len).sum::<usize>()
+            + self.declaring.values().map(Vec::len).sum::<usize>()
+            + self
+                .binding_dependents
+                .values()
+                .map(std::collections::BTreeSet::len)
+                .sum::<usize>()
+            + self.routes.entries()
+            + self.files.entries()
+    }
+
+    /// Records that the file at `path` declares each of `children`.
+    fn depend(&mut self, path: &str, children: &[(String, Vec<String>, macros::Scope)]) {
+        for (child, ..) in children {
+            let dependents = self.binding_dependents.entry(path.to_owned()).or_default();
+            if !dependents.contains(child) {
+                self.journal
+                    .add(|| WalkAdded::Dependent(path.to_owned(), child.clone()));
+                dependents.insert(child.clone());
+            }
+        }
+    }
+
+    /// Whether a walk reaches `path` at `namespace` beside the namespace it holds: a
+    /// target walk, or a walk below a second literal route, reaching a contested file or
+    /// one another walk assigned to a different module path.
+    fn projects(&self, path: &str, namespace: &[String]) -> bool {
+        (self.in_targets || self.routes.projecting(path, namespace))
+            && (self.contested.contains_key(path)
+                || self
+                    .assigned
+                    .get(path)
+                    .is_some_and(|assigned| assigned.as_slice() != namespace))
+    }
+
+    /// Records the projection of `path` at `namespace`, and answers whether the walk
+    /// reaches it there for the first time. A target walk projects a contested file only
+    /// at the module paths the targets reach it under; a library walk below a second
+    /// literal route projects it at its own.
+    fn project(
+        &mut self,
+        path: &str,
+        namespace: &[String],
+        scope: &macros::Scope,
+        library: bool,
+    ) -> bool {
+        if self.in_targets
+            && self
+                .contested
+                .get(path)
+                .is_some_and(|modules| !modules.contains(namespace))
+        {
+            return false;
+        }
+        let projections = self.projected.entry(path.to_owned()).or_default();
+        if projections.contains_key(namespace) {
+            return false;
+        }
+        projections.insert(namespace.to_vec(), (scope.clone(), library));
+        self.journal
+            .add(|| WalkAdded::Projected(path.to_owned(), namespace.to_vec()));
+        true
+    }
+
+    /// Follows the module declarations of a file its walk reached at a module path another
+    /// walk placed it at. Cargo compiles each target as its own crate, so the walk judges
+    /// its cycles below the file as well; the placement stays the other walk's.
+    /// Answers `false` when the module tree of the walk is refused.
+    fn retrace(
+        &mut self,
+        input: &ModulePlacementInput<'_>,
+        (inventory, originals, configurations): (
+            &BTreeMap<&str, &super::SelectedFile<'_>>,
+            &Originals<'_>,
+            &configuration::Configurations<'_>,
+        ),
+        (path, namespace, directory, scope, library, walk): PendingRoot,
+    ) -> bool {
+        let Some(file) = original_file(inventory, originals, &path) else {
+            return true;
+        };
+        let configuration = configurations.file(path.as_str());
+        let mut ordinary =
+            module_children(file, &directory, inventory, input.syntax(), &configuration);
+        retain_selected_module_routes(file, &configuration, &mut ordinary);
+        let (children, _) = macros::children(
+            file,
+            &directory,
+            inventory,
+            originals,
+            (
+                scope,
+                &mut std::collections::BTreeSet::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            ),
+            input.syntax(),
+            (library, &ordinary, configurations),
+        );
+        queue_module_children(
+            input.namespace(),
+            file.syntax.language(),
+            &namespace,
+            (
+                library,
+                (walk, self.in_targets, self.work.spent()),
+                self.in_targets.then_some(&self.contested),
+            ),
+            children,
+            (&mut self.assigned, &mut self.routes, &mut self.journal),
+            (&mut self.pending, &mut self.retraced),
+        )
+    }
+
+    /// Ends the walk of the target root whose module tree is refused: the root joins
+    /// `refused`, and what its walk queued is left unread. The closing pass takes back
+    /// the entries of its journals, so nothing the refused walk placed remains. Answers
+    /// `None` for the module tree of a library, which refuses the whole inventory.
+    fn refuse(&mut self) -> Option<()> {
+        let target = self.target.take()?;
+        #[cfg(test)]
+        let added = shared::JOURNAL_ADDED.get();
+        let taken = self.take_back();
+        #[cfg(test)]
+        if self.work.closing() {
+            let mut seen = WALK_JOURNAL.get();
+            seen.refused += 1;
+            seen.added += added;
+            seen.taken += taken;
+            seen.before += WALK_ENTRIES.get();
+            seen.after += self.entries();
+            WALK_JOURNAL.set(seen);
+        }
+        if taken > 0 {
+            rift_tracing::debug!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %target,
+                entries = taken,
+                "Took back what the walk of a refused Rust target added"
+            );
+        }
+        self.pending.clear();
+        self.retraced.clear();
+        self.refused.insert(target);
+        Some(())
+    }
+
+    /// Walks the module tree of each queued root in queue order, then of each target
+    /// root. A refused module tree of a target ends the walk of that target alone, and
+    /// the walk goes on with the next one. A refused module tree of a library answers
+    /// `None`, which refuses the whole inventory.
     #[rift_tracing::timed("analysis.rust_prepare_walk", component = "analysis")]
     fn run(
         &mut self,
@@ -200,16 +618,98 @@ impl ModuleWalk {
         originals: &Originals<'_>,
         configurations: &configuration::Configurations<'_>,
         crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
-    ) -> bool {
+    ) -> Option<()> {
         let mut steps = WalkSteps::default();
-        while let Some((path, namespace, directory, scope, library)) = self.pending.pop_front() {
+        loop {
+            let (next, retraced) = match self.pending.pop_front() {
+                Some(next) => (Some(next), false),
+                None => match self.retraced.pop_front() {
+                    Some(next) => (Some(next), true),
+                    None => (self.next_target(), false),
+                },
+            };
+            let Some((path, namespace, directory, scope, library, walk)) = next else {
+                break;
+            };
+            self.work.step();
+            if self.target.is_some() && self.work.spent() {
+                rift_tracing::warn!(
+                    component = "analysis",
+                    operation = "analysis.rust_prepare_walk",
+                    path = %path,
+                    "Refused a Rust module tree whose walk spent the work of the module walks"
+                );
+                self.refuse()?;
+                continue;
+            }
+            self.routes.enter(walk, &path, &namespace);
+            if retraced {
+                if !self.retrace(
+                    input,
+                    (inventory, originals, configurations),
+                    (path, namespace, directory, scope, library, walk),
+                ) {
+                    self.refuse()?;
+                }
+                continue;
+            }
             let original = WalkSteps::time(&mut steps.original_file, || {
                 original_file(inventory, originals, &path)
             });
+            // Only a library walk decides whether its package may hide library items.
             let Some(file) = original else {
-                self.walks.open(&path);
+                if !self.in_targets {
+                    self.walks.open(&path);
+                }
                 continue;
             };
+            if self.projects(&path, &namespace) {
+                // The queue stops module cycles and bounds the module paths of each file;
+                // the syntax depth bounds how deep one projection reaches.
+                let depth_max = file
+                    .syntax
+                    .syntax_limits()
+                    .map_or(0, rift_syntax::SyntaxLimits::syntax_depth_max);
+                if namespace.len() > depth_max || !self.project(&path, &namespace, &scope, library)
+                {
+                    continue;
+                }
+                let configuration = configurations.file(path.as_str());
+                let mut ordinary =
+                    module_children(file, &directory, inventory, input.syntax(), &configuration);
+                retain_selected_module_routes(file, &configuration, &mut ordinary);
+                let (children, _) = macros::children(
+                    file,
+                    &directory,
+                    inventory,
+                    originals,
+                    (
+                        scope,
+                        &mut std::collections::BTreeSet::new(),
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                    ),
+                    input.syntax(),
+                    (library, &ordinary, configurations),
+                );
+                self.depend(&path, &children);
+                if !queue_module_children(
+                    input.namespace(),
+                    file.syntax.language(),
+                    &namespace,
+                    (
+                        library,
+                        (walk, self.in_targets, self.work.spent()),
+                        Some(&self.contested),
+                    ),
+                    children,
+                    (&mut self.assigned, &mut self.routes, &mut self.journal),
+                    (&mut self.pending, &mut self.retraced),
+                ) {
+                    self.refuse()?;
+                }
+                continue;
+            }
             let mut admitted = std::collections::BTreeSet::new();
             let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
             let configuration = WalkSteps::time(&mut steps.configuration, || {
@@ -241,16 +741,19 @@ impl ModuleWalk {
                 self.routes.record(file, &namespace, &ordinary, &children);
             });
             let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
-            WalkSteps::time(&mut steps.traversal, || {
-                self.walks
-                    .record(&path, file, (&ordinary, &admitted, &children));
-            });
+            if !self.in_targets {
+                WalkSteps::time(&mut steps.traversal, || {
+                    self.walks
+                        .record(&path, file, (&ordinary, &admitted, &children));
+                });
+            }
             WalkSteps::time(&mut steps.requests, || {
                 self.files.request(&namespace, exports);
             });
             WalkSteps::time(&mut steps.module_declarations, || {
                 record_module_declarations(
                     &mut self.declaring,
+                    &mut self.journal,
                     &path,
                     ordinary,
                     conditioned,
@@ -265,29 +768,29 @@ impl ModuleWalk {
                     &mut self.files,
                 );
             });
-            for (child, ..) in &children {
-                self.binding_dependents
-                    .entry(path.clone())
-                    .or_default()
-                    .insert(child.clone());
-            }
+            self.depend(&path, &children);
             let queued = WalkSteps::time(&mut steps.queue, || {
                 queue_module_children(
                     input.namespace(),
                     file.syntax.language(),
                     &namespace,
-                    library,
+                    (
+                        library,
+                        (walk, self.in_targets, self.work.spent()),
+                        self.in_targets.then_some(&self.contested),
+                    ),
                     children,
-                    (&mut self.assigned, &mut self.routes),
-                    &mut self.pending,
+                    (&mut self.assigned, &mut self.routes, &mut self.journal),
+                    (&mut self.pending, &mut self.retraced),
                 )
             });
             if !queued {
-                return false;
+                self.refuse()?;
             }
         }
+        self.keep();
         steps.report();
-        true
+        Some(())
     }
 }
 
@@ -341,14 +844,16 @@ impl WalkSteps {
 }
 
 /// The crate of each file one library namespace reaches: the first component of its
-/// module path. A file several crates share has no single crate and stays out.
+/// module path. A file several crates share has no single crate and stays out, unless it
+/// keeps the placement a walk assigned it.
 fn file_crates(
     assigned: &BTreeMap<String, Vec<String>>,
     shared: &BTreeMap<String, Vec<SharedRustModule>>,
+    kept: &std::collections::BTreeSet<String>,
 ) -> BTreeMap<String, String> {
     assigned
         .iter()
-        .filter(|(path, _)| !shared.contains_key(path.as_str()))
+        .filter(|(path, _)| kept.contains(*path) || !shared.contains_key(path.as_str()))
         .filter_map(|(path, namespace)| Some((path.clone(), namespace.first()?.clone())))
         .collect()
 }
@@ -376,8 +881,28 @@ fn original_file<'a, 'source>(
         .filter(|file| original_source_is_valid(file, originals))
 }
 
+/// One entry the walk of a target root added to the file products.
+enum FileAdded {
+    /// The requests and public glob imports held before the target root.
+    Held {
+        requested: usize,
+        globs: usize,
+    },
+    /// The declarations of a file, with those its path held before.
+    Anchors(
+        String,
+        Option<std::sync::Arc<BTreeMap<String, SymbolAddress>>>,
+    ),
+    /// Macro items a file gained, by their count.
+    MacroItems(String, usize),
+    /// An expansion, with the one its address held before.
+    Expansion(SymbolAddress, Option<super::RustMacroExpansion>),
+    /// The replaced scopes of a file, with those its path held before.
+    Replaced(String, Option<rift_syntax::RustReplacedScopes>),
+    Shadow(reexports::Shadow),
+}
+
 /// What the module walk collects from each file it reaches.
-#[derive(Default)]
 struct FileProducts {
     anchors: super::Anchors,
     macro_items: BTreeMap<String, Vec<rift_syntax::SyntaxSymbol>>,
@@ -386,9 +911,88 @@ struct FileProducts {
     replaced: BTreeMap<String, rift_syntax::RustReplacedScopes>,
     requested: Vec<(Vec<String>, macros::Export)>,
     globs: reexports::Globs,
+    journal: shared::Journal<FileAdded>,
 }
 
 impl FileProducts {
+    /// The products of a walk that reached no file.
+    fn new() -> Self {
+        Self {
+            anchors: super::Anchors::new(),
+            macro_items: BTreeMap::new(),
+            expansions: BTreeMap::new(),
+            replaced: BTreeMap::new(),
+            requested: Vec::new(),
+            globs: reexports::Globs::default(),
+            journal: shared::Journal::new(),
+        }
+    }
+
+    /// Starts the journal of the next target root.
+    fn begin(&mut self) {
+        self.journal.begin();
+        let (requested, globs) = (self.requested.len(), self.globs.members());
+        self.journal.add(|| FileAdded::Held { requested, globs });
+    }
+
+    /// Ends the journal: the walk keeps the products it added.
+    fn keep(&mut self) {
+        self.journal.end();
+    }
+
+    /// Takes back every entry of the journal, newest first, and answers their count.
+    fn take_back(&mut self) -> usize {
+        let mut taken = 0_usize;
+        for added in self.journal.take() {
+            taken += 1;
+            match added {
+                FileAdded::Held { requested, globs } => {
+                    self.requested.truncate(requested);
+                    self.globs.truncate(globs);
+                }
+                FileAdded::Anchors(path, Some(previous)) => {
+                    self.anchors.insert(path, previous);
+                }
+                FileAdded::Anchors(path, None) => {
+                    self.anchors.remove(&path);
+                }
+                FileAdded::MacroItems(path, count) => {
+                    if let Some(items) = self.macro_items.get_mut(&path) {
+                        items.truncate(items.len().saturating_sub(count));
+                        if items.is_empty() {
+                            self.macro_items.remove(&path);
+                        }
+                    }
+                }
+                FileAdded::Expansion(identity, Some(previous)) => {
+                    self.expansions.insert(identity, previous);
+                }
+                FileAdded::Expansion(identity, None) => {
+                    self.expansions.remove(&identity);
+                }
+                FileAdded::Replaced(path, Some(previous)) => {
+                    self.replaced.insert(path, previous);
+                }
+                FileAdded::Replaced(path, None) => {
+                    self.replaced.remove(&path);
+                }
+                FileAdded::Shadow(shadow) => self.globs.forget(&shadow),
+            }
+        }
+        taken
+    }
+
+    /// The entries the products hold.
+    #[cfg(test)]
+    fn entries(&self) -> usize {
+        self.anchors.len()
+            + self.macro_items.values().map(Vec::len).sum::<usize>()
+            + self.expansions.len()
+            + self.replaced.len()
+            + self.requested.len()
+            + self.globs.entries()
+    }
+
     /// Queues the macro exports a file of `namespace` asks its crate to re-export.
     fn request(&mut self, namespace: &[String], exports: Vec<macros::Export>) {
         self.requested
@@ -411,6 +1015,55 @@ fn retain_file_declarations(
     configuration: &configuration::Configuration<'_>,
     files: &mut FileProducts,
 ) {
+    let (declared, replaced) = file_declarations(
+        (input, file, namespace, (admitted, prelude)),
+        statics,
+        configuration,
+        files,
+    );
+    let path = file.path.as_str();
+    if !replaced.is_empty() {
+        let previous = files.replaced.insert(path.to_owned(), replaced);
+        files
+            .journal
+            .add(|| FileAdded::Replaced(path.to_owned(), previous));
+    }
+    let journal = &mut files.journal;
+    reexports::collect(
+        file,
+        namespace,
+        &declared,
+        &mut files.requested,
+        &mut files.globs,
+        |shadow| journal.add(|| FileAdded::Shadow(shadow.clone())),
+    );
+    let previous = files.anchors.insert(path.to_owned(), declared.into());
+    files
+        .journal
+        .add(|| FileAdded::Anchors(path.to_owned(), previous));
+}
+
+/// The addresses of one file's ordinary declarations and of those it generates through
+/// `thread_local!` and verified `macro_rules!` items at module `namespace`, with the scopes
+/// where its crate replaces a prelude attribute macro. Generated items join the file's
+/// macro items once each, and their expansions join `files`.
+fn file_declarations(
+    (input, file, namespace, (admitted, prelude)): (
+        &ModulePlacementInput<'_>,
+        &super::SelectedFile<'_>,
+        &[String],
+        (
+            &std::collections::BTreeSet<rift_syntax::ByteRange>,
+            rift_syntax::RustPreludeMacros,
+        ),
+    ),
+    statics: Vec<rift_syntax::SyntaxSymbol>,
+    configuration: &configuration::Configuration<'_>,
+    files: &mut FileProducts,
+) -> (
+    BTreeMap<String, SymbolAddress>,
+    rift_syntax::RustReplacedScopes,
+) {
     let replaced = shadowed_scopes(file.syntax, prelude);
     let declared = file_anchors(
         input,
@@ -422,44 +1075,69 @@ fn retain_file_declarations(
     let mut declared = super::retain_valid_declarations(input, file, declared);
     let mut retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
     let types = macro_types::collect(file, configuration, input.syntax());
+    let mut expansions = BTreeMap::new();
     retained.extend(macro_types::retain(
         input,
         namespace,
         file,
         types,
-        (&mut declared, &mut files.expansions),
+        (&mut declared, &mut expansions),
     ));
-    let path = file.path.as_str();
+    for (identity, expansion) in expansions {
+        match files.expansions.entry(identity) {
+            Entry::Occupied(mut held) => {
+                let previous = held.insert(expansion);
+                files
+                    .journal
+                    .add(|| FileAdded::Expansion(held.key().clone(), Some(previous)));
+            }
+            Entry::Vacant(free) => {
+                files
+                    .journal
+                    .add(|| FileAdded::Expansion(free.key().clone(), None));
+                free.insert(expansion);
+            }
+        }
+    }
     if !retained.is_empty() {
-        files.macro_items.insert(path.to_owned(), retained);
+        let path = file.path.as_str();
+        let items = files.macro_items.entry(path.to_owned()).or_default();
+        let held = items.len();
+        for symbol in retained {
+            if !items
+                .iter()
+                .any(|item| item.qualified_name == symbol.qualified_name)
+            {
+                items.push(symbol);
+            }
+        }
+        let gained = items.len() - held;
+        if gained > 0 {
+            files
+                .journal
+                .add(|| FileAdded::MacroItems(path.to_owned(), gained));
+        }
     }
-    if !replaced.is_empty() {
-        files.replaced.insert(path.to_owned(), replaced);
-    }
-    reexports::collect(
-        file,
-        namespace,
-        &declared,
-        &mut files.requested,
-        &mut files.globs,
-    );
-    files.anchors.insert(path.to_owned(), declared.into());
+    (declared, replaced)
 }
 
 fn record_module_declarations(
     declaring: &mut BTreeMap<String, Vec<(String, Declaring)>>,
+    journal: &mut shared::Journal<WalkAdded>,
     path: &str,
     ordinary: Vec<ChildModulePath>,
     conditioned: Vec<macros::Conditioned<'_>>,
     configuration: &configuration::Configuration<'_>,
 ) {
     for (child, _, item) in ordinary {
+        journal.add(|| WalkAdded::Declaring(child.clone()));
         declaring
             .entry(child)
             .or_default()
             .push((path.to_owned(), Declaring::Item(item)));
     }
     for (child, condition) in conditioned {
+        journal.add(|| WalkAdded::Declaring(child.clone()));
         declaring.entry(child).or_default().push((
             path.to_owned(),
             Declaring::Known(configuration.condition(&condition)),
@@ -506,14 +1184,17 @@ fn place_implementations(
     assigned: &BTreeMap<String, Vec<String>>,
     configurations: &configuration::Configurations<'_>,
     admitted: &BTreeMap<String, Option<bool>>,
-    shared: &BTreeMap<String, Vec<SharedRustModule>>,
+    (shared, kept): (
+        &BTreeMap<String, Vec<SharedRustModule>>,
+        &std::collections::BTreeSet<String>,
+    ),
     anchors: &mut super::Anchors,
 ) -> BTreeMap<String, SymbolAddress> {
     let modules = Modules {
         configurations,
         admitted,
     };
-    for path in shared.keys() {
+    for path in shared.keys().filter(|path| !kept.contains(*path)) {
         anchors.remove(path);
     }
     implementations::place(selected, assigned, &modules, configurations, anchors);
@@ -525,16 +1206,28 @@ fn place_implementations(
 }
 
 /// Queues children with valid namespaces and records checked literal assignments for later validation.
+///
+/// A target walk queues a contested file at every module path without assigning it, and
+/// leaves a file another walk assigned to its first namespace. A file another walk placed
+/// at the same module path joins `retraced`, so each walk follows its own module tree.
 fn queue_module_children(
     owner: &SymbolNamespace,
     language: &Language,
     parent: &[String],
-    library: bool,
+    (library, (walk, in_targets, spent), contested): (
+        bool,
+        (usize, bool, bool),
+        Option<&Contested>,
+    ),
     children: Vec<(String, Vec<String>, macros::Scope)>,
-    assignments: (&mut BTreeMap<String, Vec<String>>, &mut shared::Routes),
-    pending: &mut Pending,
+    assignments: (
+        &mut BTreeMap<String, Vec<String>>,
+        &mut shared::Routes,
+        &mut shared::Journal<WalkAdded>,
+    ),
+    (pending, retraced): (&mut Pending, &mut Pending),
 ) -> bool {
-    let (assigned, routes) = assignments;
+    let (assigned, routes, journal) = assignments;
     for (child, local, child_scope) in children {
         let mut child_namespace = parent.to_vec();
         child_namespace.extend(local);
@@ -547,14 +1240,76 @@ fn queue_module_children(
         {
             continue;
         }
-        if let Some(previous) = assigned.get(&child) {
-            if previous != &child_namespace
-                && !routes.record_shared(&child, previous, &child_namespace)
-            {
-                return false;
+        // The walk judges its own cycles and the spent work before any walk's placement of the
+        // file at this module path ends the step: another target may already hold it there.
+        let placed = assigned.get(&child) == Some(&child_namespace)
+            || routes.reached(&child, &child_namespace);
+        let held = routes.holds(walk, &child, &child_namespace);
+        // A module path below one the walk of this target root already holds the file at
+        // is a module cycle; rustc refuses it as circular modules. Another target may hold
+        // the file above this path: its module tree is a separate crate.
+        if routes.cycles(walk, &child, &child_namespace) {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %child,
+                "Refused a Rust module tree whose modules are circular"
+            );
+            return false;
+        }
+        match reach_child(routes, (walk, in_targets, spent), &child, &child_namespace) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => return false,
+        }
+        if placed {
+            // Another walk placed the file here; this walk still follows the module
+            // declarations below it once, for its own cycles.
+            if !held {
+                let child_directory = macros::child_directory(&child).to_owned();
+                retraced.push_back((
+                    child,
+                    child_namespace,
+                    child_directory,
+                    child_scope,
+                    library,
+                    walk,
+                ));
             }
             continue;
         }
+        if contested.is_some_and(|contested| contested.contains_key(&child))
+            && !assigned.contains_key(&child)
+        {
+            let child_directory = macros::child_directory(&child).to_owned();
+            pending.push_back((
+                child,
+                child_namespace,
+                child_directory,
+                child_scope,
+                library,
+                walk,
+            ));
+            continue;
+        }
+        if let Some(previous) = assigned.get(&child) {
+            if contested.is_none() && !routes.record_shared(&child, previous, &child_namespace) {
+                return false;
+            }
+            // The walk projects the file at this module path too, and its children below.
+            routes.project(&child, &child_namespace);
+            let child_directory = macros::child_directory(&child).to_owned();
+            pending.push_back((
+                child,
+                child_namespace,
+                child_directory,
+                child_scope,
+                library,
+                walk,
+            ));
+            continue;
+        }
+        journal.add(|| WalkAdded::Assigned(child.clone()));
         assigned.insert(child.clone(), child_namespace.clone());
         let child_directory = macros::child_directory(&child).to_owned();
         pending.push_back((
@@ -563,9 +1318,45 @@ fn queue_module_children(
             child_directory,
             child_scope,
             library,
+            walk,
         ));
     }
     true
+}
+
+/// Records that `walk` reaches `child` at module `namespace`, and answers whether the
+/// walk holds it there. rustc refuses no crate for the module paths it repeats, so the
+/// work of the inventory bounds the walks alone: once it is `spent` a library keeps
+/// every module path its walk already holds and leaves `child` out at a repeated one,
+/// and a target answers `None`, which refuses its module tree.
+fn reach_child(
+    routes: &mut shared::Routes,
+    (walk, in_targets, spent): (usize, bool, bool),
+    child: &str,
+    namespace: &[String],
+) -> Option<bool> {
+    match routes.reach(walk, child, namespace, spent) {
+        shared::Reached::Held => Some(true),
+        _ if in_targets => {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %child,
+                "Refused a Rust module tree whose walk spent the work of the module walks"
+            );
+            None
+        }
+        shared::Reached::Past => {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %child,
+                "Left out the module paths a Rust library repeats past the work of the module walks"
+            );
+            Some(false)
+        }
+        shared::Reached::PastAgain => Some(false),
+    }
 }
 
 fn module_identity(input: &ModulePlacementInput<'_>, module: &[String]) -> Option<SymbolAddress> {
@@ -709,7 +1500,7 @@ fn module_traversal_is_closed(
 /// package reaches can hold a library item of that package only while that package's own
 /// walk leaves module source unresolved. A file under no package can be reached from any
 /// library, so it follows every walk.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PackageWalks {
     /// Directories of the manifests that declare a package.
     packages: std::collections::BTreeSet<String>,
@@ -805,6 +1596,24 @@ impl PackageWalks {
         }
     }
 
+    /// Records each covered file as a dependent of its package manifest.
+    fn manifest_dependents<'a>(
+        &self,
+        covered: impl Iterator<Item = &'a String>,
+        dependents: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) {
+        for path in covered {
+            if let Some(package) = self.package(path) {
+                let manifest = if package.is_empty() {
+                    "Cargo.toml".to_owned()
+                } else {
+                    format!("{package}/Cargo.toml")
+                };
+                dependents.entry(manifest).or_default().insert(path.clone());
+            }
+        }
+    }
+
     /// The files exempt from identity coverage, as [`target_paths`] selects them. Each
     /// other Rust file no library reaches is charged to the library of the package that
     /// contains it.
@@ -891,13 +1700,13 @@ fn package_directories(
 }
 
 /// Original paths of the Cargo targets other than a library, and of the modules they
-/// declare, that no library namespace reaches.
+/// declare, that no namespace reaches.
 ///
-/// A library namespace is the only Rust namespace that establishes identities, so a
-/// declaration in one of these files carries none by construction. A file no target
-/// reaches is exempt only when every walk that could reach it is closed: its package's
-/// own, or every walk for a file under no package. Otherwise its declarations may belong
-/// to a library module hidden by unresolved source.
+/// A target walk assigns the files its module tree reaches, so what remains here are the
+/// build scripts, targets without a valid crate name, and modules several targets reach.
+/// A file no target reaches is exempt only when every walk that could reach it is closed:
+/// its package's own, or every walk for a file under no package. Otherwise its
+/// declarations may belong to a library module hidden by unresolved source.
 fn target_paths(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
@@ -917,15 +1726,41 @@ fn target_paths(
     if walks.open.is_empty() && !walks.unpackaged_open {
         return unreached;
     }
-    let mut reached = std::collections::BTreeSet::new();
     let configurations = configuration::Configurations::new(input);
-    let mut pending = target_roots(input, inventory)
+    let mut reached = reached_files(
+        input,
+        inventory,
+        originals,
+        &configurations,
+        cargo_targets(input, inventory).into_keys(),
+    );
+    reached.retain(|path| !assigned.contains_key(path));
+    reached.extend(unreached);
+    reached
+}
+
+/// The folder the `mod` items of the crate root `root` are read in.
+fn root_directory(root: &str) -> String {
+    root.rsplit_once('/')
+        .map_or("", |(parent, _)| parent)
+        .to_owned()
+}
+
+/// The files the module trees of `roots` reach through `mod` items. Each file is read
+/// once per folder its `mod` items are read in, and a file whose source is not valid ends
+/// its branch.
+fn reached_files(
+    input: &ModulePlacementInput<'_>,
+    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+    originals: &Originals<'_>,
+    configurations: &configuration::Configurations<'_>,
+    roots: impl IntoIterator<Item = String>,
+) -> std::collections::BTreeSet<String> {
+    let mut read = std::collections::BTreeSet::new();
+    let mut pending = roots
         .into_iter()
         .map(|root| {
-            let directory = root
-                .rsplit_once('/')
-                .map_or("", |(parent, _)| parent)
-                .to_owned();
+            let directory = root_directory(&root);
             (root, directory)
         })
         .collect::<VecDeque<_>>();
@@ -933,39 +1768,344 @@ fn target_paths(
         let Some(file) = inventory.get(path.as_str()) else {
             continue;
         };
-        if !reached.insert(path.clone()) || !original_source_is_valid(file, originals) {
+        if !read.insert((path.clone(), directory.clone()))
+            || !original_source_is_valid(file, originals)
+        {
             continue;
         }
-        for (child, _, _) in module_children(
+        for (child, ..) in module_children(
             file,
             &directory,
             inventory,
             input.syntax(),
             &configurations.file(path.as_str()),
         ) {
-            let child_directory = child
-                .strip_suffix("/mod.rs")
-                .or_else(|| child.strip_suffix(".rs"))
-                .unwrap_or(&child)
-                .to_owned();
+            let child_directory = macros::child_directory(&child).to_owned();
             pending.push_back((child, child_directory));
         }
     }
-    reached.retain(|path| !assigned.contains_key(path));
-    reached.extend(unreached);
-    reached
+    read.into_iter().map(|(path, _)| path).collect()
 }
 
-/// Crate roots of the captured Cargo targets other than a library: the build script,
-/// binaries, examples, integration tests, and benchmarks at their conventional paths or
-/// at the `path` a manifest names.
-fn target_roots(
+/// The files the module tree of the target root `root` reaches through `mod` items, read
+/// in its own folder at its own module path, and every module path that reaches each
+/// file. Answers `None` when the tree is refused: its read spends the work of the
+/// inventory, or it reaches a file below a module path it already holds the file at,
+/// which rustc refuses as circular modules. A file whose source is not valid ends its
+/// branch.
+fn reached_modules(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+    originals: &Originals<'_>,
+    configurations: &configuration::Configurations<'_>,
+    (root, module): (&str, &[String]),
+    work: &mut shared::Work,
+) -> Option<Contested> {
+    let mut reach = shared::Reach::new();
+    let mut pending = VecDeque::from([(root.to_owned(), root_directory(root), module.to_vec())]);
+    while let Some((path, directory, module)) = pending.pop_front() {
+        let Some(file) = inventory.get(path.as_str()) else {
+            continue;
+        };
+        work.step();
+        if work.spent() {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %path,
+                "Refused a Rust module tree whose walk spent the work of the module walks"
+            );
+            return None;
+        }
+        if reach.holds(&path, &module) {
+            continue;
+        }
+        if reach.cycles(&path, &module) {
+            rift_tracing::warn!(
+                component = "analysis",
+                operation = "analysis.rust_prepare_walk",
+                path = %path,
+                "Refused a Rust module tree whose modules are circular"
+            );
+            return None;
+        }
+        reach.hold(&path, &module);
+        if !original_source_is_valid(file, originals) {
+            continue;
+        }
+        for (child, local, _) in module_children(
+            file,
+            &directory,
+            inventory,
+            input.syntax(),
+            &configurations.file(path.as_str()),
+        ) {
+            let child_directory = macros::child_directory(&child).to_owned();
+            let child_module = module.iter().chain(&local).cloned().collect();
+            pending.push_back((child, child_directory, child_module));
+        }
+    }
+    Some(reach.into_held())
+}
+
+/// Files the module trees of two or more target roots reach under different module paths,
+/// such as a module two integration tests declare. Cargo compiles such a file once per
+/// target, so no single crate namespace holds it. Targets that reach a file under one
+/// module path, such as two targets of one crate name, share its namespace. A target
+/// whose module tree is refused leaves `targets`: rustc refuses that crate alone. Once
+/// the work of the inventory is spent no further root is read: the closing pass leaves
+/// those targets out, an earlier pass leaves them to the closing one.
+fn contested_modules(
+    input: &ModulePlacementInput<'_>,
+    (inventory, originals, configurations): (
+        &BTreeMap<&str, &super::SelectedFile<'_>>,
+        &Originals<'_>,
+        &configuration::Configurations<'_>,
+    ),
+    targets: &mut Pending,
+    work: &mut shared::Work,
+) -> Contested {
+    let mut modules = Contested::new();
+    targets.retain(|(root, namespace, ..)| {
+        if work.spent() {
+            return !work.closing();
+        }
+        let reached = reached_modules(
+            input,
+            inventory,
+            originals,
+            configurations,
+            (root, namespace),
+            work,
+        );
+        for (path, reached) in reached.iter().flatten() {
+            modules
+                .entry(path.clone())
+                .or_default()
+                .extend(reached.iter().cloned());
+        }
+        reached.is_some()
+    });
+    modules.retain(|_, modules| modules.len() > 1);
+    modules
+}
+
+/// The files a namespace covers: those assigned one, and those projected at several.
+fn covered<'a>(
+    assigned: &'a BTreeMap<String, Vec<String>>,
+    projected: &BTreeMap<String, Vec<SharedRustModule>>,
+) -> std::borrow::Cow<'a, BTreeMap<String, Vec<String>>> {
+    if projected.is_empty() {
+        return std::borrow::Cow::Borrowed(assigned);
+    }
+    let mut covered = assigned.clone();
+    covered.extend(projected.keys().map(|path| (path.clone(), Vec::new())));
+    std::borrow::Cow::Owned(covered)
+}
+
+/// Adds the target projections of each file to the placements its library routes give
+/// it: a module path both reach is placed once, every other one once each.
+fn merge_placements(
+    shared: &mut BTreeMap<String, Vec<SharedRustModule>>,
+    projected: BTreeMap<String, Vec<SharedRustModule>>,
+) {
+    for (path, placements) in projected {
+        let held = shared.entry(path).or_default();
+        let mut modules = held
+            .iter()
+            .map(|existing| existing.module().clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        for placement in placements {
+            if modules.insert(placement.module().clone()) {
+                held.push(placement);
+            }
+        }
+    }
+}
+
+/// The projected files a walk assigned whose placements leave out the assigned module:
+/// each keeps that placement, and its projections add the others.
+fn kept_placements(
+    input: &ModulePlacementInput<'_>,
+    assigned: &BTreeMap<String, Vec<String>>,
+    shared: &BTreeMap<String, Vec<SharedRustModule>>,
+    projected: &[String],
 ) -> std::collections::BTreeSet<String> {
-    const SECTIONS: [&str; 4] = ["bin", "example", "test", "bench"];
-    const DIRECTORIES: [&str; 4] = ["src/bin", "examples", "tests", "benches"];
-    let mut roots = std::collections::BTreeSet::new();
+    projected
+        .iter()
+        .filter(|path| {
+            assigned.get(*path).is_some_and(|namespace| {
+                let module = module_identity(input, namespace);
+                !shared.get(*path).is_some_and(|placements| {
+                    placements
+                        .iter()
+                        .any(|placement| Some(placement.module()) == module.as_ref())
+                })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Files reached under several module paths, with those paths.
+type Contested = BTreeMap<String, std::collections::BTreeSet<Vec<String>>>;
+
+/// The projections of each contested file at the module paths the target walks reached it
+/// under. A file the walks reached under no path, or whose projections are not valid
+/// identities, has none.
+fn target_projections(
+    input: &ModulePlacementInput<'_>,
+    projected: Projected,
+    (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
+    preludes: (
+        &configuration::Configurations<'_>,
+        &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+    ),
+    files: &mut FileProducts,
+) -> BTreeMap<String, Vec<SharedRustModule>> {
+    projected
+        .into_iter()
+        .filter_map(|(path, scopes)| {
+            let file = inventory.get(path.as_str())?;
+            let placed = scopes
+                .into_iter()
+                .map(|(scope, (textual, library))| {
+                    shared::project(
+                        input,
+                        (file, &path, &scope, textual, library),
+                        (inventory, originals),
+                        preludes,
+                        files,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((path, placed))
+        })
+        .collect()
+}
+
+/// The module paths each projected file is reached under, with the textual scope and
+/// library flag of the walk that reached it there.
+type Projected = BTreeMap<String, BTreeMap<Vec<String>, (macros::Scope, bool)>>;
+
+/// Kinds of Cargo targets other than a library and the build script: the manifest array
+/// that declares them, the folder Cargo discovers them in, and the package key that turns
+/// that discovery off.
+const TARGET_KINDS: [(&str, &str, &str); 4] = [
+    ("bin", "src/bin", "autobins"),
+    ("example", "examples", "autoexamples"),
+    ("test", "tests", "autotests"),
+    ("bench", "benches", "autobenches"),
+];
+
+/// Crate roots of the captured Cargo targets other than a library, each with the crate
+/// name Cargo gives to the target: its name with `-` written `_`. A binary Cargo infers
+/// from `src/main.rs` is named after its package, one from `src/bin/tool.rs` or
+/// `src/bin/tool/main.rs` is named `tool`, and examples, integration tests and benchmarks
+/// follow their own folders. Discovery follows Cargo for each kind: an `auto*` key decides
+/// when the manifest sets it; otherwise a package of edition 2015 that declares a target of
+/// that kind discovers none, and a later edition discovers them. A root several targets
+/// name differently has each of their names; the build script and a target without a
+/// valid crate name have none.
+pub(crate) fn cargo_targets<File>(
+    input: &ModulePlacementInput<'_>,
+    inventory: &BTreeMap<&str, File>,
+) -> BTreeMap<String, CargoTarget> {
+    let (manifests, workspaces) = cargo_manifests(input);
+    let mut targets = BTreeMap::new();
+    for (parent, metadata) in &manifests {
+        let Some(package) = metadata.get("package").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        let (_, edition) = configuration::Configurations::workspace_edition(
+            parent,
+            package,
+            &workspaces,
+            &mut || {},
+        );
+        // Cargo reads a manifest that names no edition as edition 2015.
+        let edition_2015 = !package.contains_key("edition") || edition == Some("2015");
+        let package_name = package.get("name").and_then(toml::Value::as_str);
+        let joined = |relative: &str| target_path(parent, relative);
+        for (section, directory, discovery) in TARGET_KINDS {
+            let mut named = std::collections::BTreeSet::new();
+            let mut rooted = std::collections::BTreeSet::new();
+            let declared = metadata.get(section).and_then(toml::Value::as_array);
+            for target in declared.into_iter().flatten() {
+                let name = target.get("name").and_then(toml::Value::as_str);
+                let root = match target.get("path").and_then(toml::Value::as_str) {
+                    Some(path) => joined(path),
+                    None => name.and_then(|name| {
+                        let main = (section == "bin" && Some(name) == package_name)
+                            .then_some("src/main.rs".to_owned());
+                        main.into_iter()
+                            .chain([
+                                format!("{directory}/{name}.rs"),
+                                format!("{directory}/{name}/main.rs"),
+                            ])
+                            .filter_map(|relative| joined(&relative))
+                            .find(|root| inventory.contains_key(root.as_str()))
+                    }),
+                };
+                named.extend(name);
+                rooted.extend(root.clone());
+                let name = name.and_then(target_crate_name);
+                claim_target(&mut targets, (parent, section), root, name);
+            }
+            let discovers = package
+                .get(discovery)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(declared.is_none() || !edition_2015);
+            if !discovers {
+                continue;
+            }
+            let main = (section == "bin")
+                .then(|| Some((joined("src/main.rs")?, package_name?.to_owned())))
+                .flatten();
+            let Some(folder) = joined(directory) else {
+                continue;
+            };
+            let prefix = format!("{folder}/");
+            let discovered = inventory
+                .range(prefix.as_str()..)
+                .map(|(path, _)| *path)
+                .take_while(|path| path.starts_with(&prefix))
+                .filter_map(|path| {
+                    let relative = &path[prefix.len()..];
+                    let name = [
+                        relative.strip_suffix("/main.rs"),
+                        relative.strip_suffix(".rs"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find(|stem| !stem.contains('/'))?;
+                    Some((path.to_owned(), name.to_owned()))
+                });
+            for (root, name) in main.into_iter().chain(discovered) {
+                if named.contains(name.as_str()) || rooted.contains(&root) {
+                    continue;
+                }
+                let name = target_crate_name(&name);
+                claim_target(&mut targets, (parent, section), Some(root), name);
+            }
+        }
+        // A root another target names keeps that target's namespace.
+        for build in build_scripts(package).into_iter().filter_map(joined) {
+            claim_target(&mut targets, (parent, "build"), Some(build), None);
+        }
+    }
+    targets.retain(|root, _| inventory.contains_key(root.as_str()));
+    targets
+}
+
+/// The parsed Cargo manifests of the input, each with its folder, and those that declare a
+/// `[workspace]`, so a member can read the edition it inherits. A later manifest at the
+/// same path replaces an earlier one.
+fn cargo_manifests<'a>(
+    input: &'a ModulePlacementInput<'_>,
+) -> (Vec<(&'a str, toml::Table)>, BTreeMap<&'a str, toml::Table>) {
+    let mut manifests = Vec::new();
+    let mut workspaces = BTreeMap::new();
     for source in input.files().iter().chain(input.context_sources()) {
         let manifest = source.path().as_str();
         let parent = if manifest == "Cargo.toml" {
@@ -981,48 +2121,71 @@ fn target_roots(
         let Ok(metadata) = toml::from_str::<toml::Table>(source.text()) else {
             continue;
         };
-        let Some(package) = metadata.get("package").and_then(toml::Value::as_table) else {
-            continue;
-        };
-        let joined = |relative: &str| target_path(parent, relative);
-        let explicit = SECTIONS
-            .iter()
-            .filter_map(|section| metadata.get(*section).and_then(toml::Value::as_array))
-            .flatten()
-            .filter_map(|target| target.get("path").and_then(toml::Value::as_str))
-            .chain(package.get("build").and_then(toml::Value::as_str))
-            .chain(["build.rs", "src/main.rs"]);
-        roots.extend(explicit.filter_map(joined));
-        for directory in DIRECTORIES {
-            let Some(directory) = joined(directory) else {
-                continue;
-            };
-            let prefix = format!("{directory}/");
-            roots.extend(
-                inventory
-                    .range(prefix.as_str()..)
-                    .map(|(path, _)| *path)
-                    .take_while(|path| path.starts_with(&prefix))
-                    .filter(|path| {
-                        let relative = &path[prefix.len()..];
-                        relative
-                            .strip_suffix(".rs")
-                            .is_some_and(|stem| !stem.contains('/'))
-                            || relative
-                                .strip_suffix("/main.rs")
-                                .is_some_and(|stem| !stem.contains('/'))
-                    })
-                    .map(|path| (*path).to_owned()),
-            );
+        if metadata.contains_key("workspace") {
+            workspaces.insert(parent, metadata.clone());
+        } else {
+            workspaces.remove(parent);
         }
+        manifests.push((parent, metadata));
     }
-    roots.retain(|root| inventory.contains_key(root.as_str()));
-    roots
+    (manifests, workspaces)
 }
 
-type Pending = VecDeque<(String, Vec<String>, String, macros::Scope, bool)>;
+/// The build scripts of `package`: `build.rs` unless `package.build` turns the build script
+/// off or names other paths.
+fn build_scripts(package: &toml::Table) -> Vec<&str> {
+    match package.get("build") {
+        None | Some(toml::Value::Boolean(true)) => vec!["build.rs"],
+        Some(toml::Value::String(path)) => vec![path.as_str()],
+        Some(toml::Value::Array(paths)) => paths.iter().filter_map(toml::Value::as_str).collect(),
+        Some(_) => Vec::new(),
+    }
+}
+
+/// A crate root of a Cargo target other than a library.
+#[derive(Debug, Default)]
+pub(crate) struct CargoTarget {
+    /// Folder of the manifest that first declares the target.
+    pub(crate) package: String,
+    /// The crate names of every target with this root.
+    pub(crate) crates: std::collections::BTreeSet<String>,
+    /// Whether an example, a test or a benchmark has this root: Cargo links the
+    /// `[dev-dependencies]` of the package into those.
+    pub(crate) development: bool,
+}
+
+/// Records that a target of the package in `package`, declared in the manifest section
+/// `section`, with crate name `name` has its root at `root`. A root keeps the names of
+/// every target that names it.
+fn claim_target(
+    targets: &mut BTreeMap<String, CargoTarget>,
+    (package, section): (&str, &str),
+    root: Option<String>,
+    name: Option<String>,
+) {
+    if let Some(root) = root {
+        let target = targets.entry(root).or_insert_with(|| CargoTarget {
+            package: package.to_owned(),
+            ..CargoTarget::default()
+        });
+        target.crates.extend(name);
+        target.development |= matches!(section, "example" | "test" | "bench");
+    }
+}
+
+/// The crate name Cargo gives to a target named `name`.
+fn target_crate_name(name: &str) -> Option<String> {
+    let name = name.replace('-', "_");
+    crate_name_is_valid(&name).then_some(name)
+}
+
+/// A file queued for the module walk: its path, module path, folder, textual scope,
+/// whether a library reaches it, and the ordinal of the target root whose walk reaches it.
+type PendingRoot = (String, Vec<String>, String, macros::Scope, bool, usize);
+type Pending = VecDeque<PendingRoot>;
 type LibraryRoots = (
     BTreeMap<String, Vec<String>>,
+    Pending,
     Pending,
     Option<String>,
     BTreeMap<String, rift_syntax::RustPreludeMacros>,
@@ -1055,7 +2218,8 @@ fn file_prelude(
 }
 
 /// The selected library roots, assigned to their crate namespaces and queued for the
-/// module walk. Two roots of one path refuse the whole inventory.
+/// module walk, and the roots of the other Cargo targets of a project, queued for the walk
+/// that follows. Two library roots of one path refuse the whole inventory.
 fn library_roots_pending(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
@@ -1064,13 +2228,8 @@ fn library_roots_pending(
     let mut assigned = BTreeMap::new();
     let mut pending = VecDeque::new();
     let mut preludes = BTreeMap::<String, rift_syntax::RustPreludeMacros>::new();
-    for (root, name) in selected_libraries(input, inventory) {
-        let Some((namespace, directory, library)) = library_root(input, &root, name) else {
-            continue;
-        };
-        if assigned.insert(root.clone(), namespace.clone()).is_some() {
-            return None;
-        }
+    let queued = |root: String, name: String, walk: usize, preludes: &mut BTreeMap<_, _>| {
+        let (namespace, directory, library) = crate_root(input, &root, name)?;
         let file = inventory.get(root.as_str());
         let scope = file.map_or_else(macros::Scope::default, |file| {
             macros::Scope::crate_root(file, &configurations.file(root.as_str()))
@@ -1078,20 +2237,64 @@ fn library_roots_pending(
         if let Some(facts) = file.and_then(|file| file.syntax.static_facts())
             && let Some(name) = namespace.first()
         {
-            let prelude = preludes.entry(name.clone()).or_default();
+            let prelude: &mut rift_syntax::RustPreludeMacros =
+                preludes.entry(name.clone()).or_default();
             *prelude = prelude.union(facts.rust_crate_prelude());
         }
-        pending.push_back((root, namespace, directory, scope, library));
+        Some((root, namespace, directory, scope, library, walk))
+    };
+    // Each root starts its own walk; the ordinal tells the walks apart.
+    let mut walk = 0;
+    for (root, name) in selected_libraries(input, inventory) {
+        walk += 1;
+        let Some(root) = queued(root, name, walk, &mut preludes) else {
+            continue;
+        };
+        if assigned.insert(root.0.clone(), root.1.clone()).is_some() {
+            return None;
+        }
+        pending.push_back(root);
     }
+    let targets = selected_targets(input, inventory)
+        .into_iter()
+        .filter_map(|(root, name)| {
+            walk += 1;
+            queued(root, name, walk, &mut preludes)
+        })
+        .collect();
     let package_root = pending
         .front()
         .filter(|_| matches!(input.namespace(), SymbolNamespace::Package { .. }))
         .map(|(path, ..)| path.clone());
     let walks = PackageWalks::of(input, &assigned);
-    Some((assigned, pending, package_root, preludes, walks))
+    Some((assigned, pending, targets, package_root, preludes, walks))
 }
 
-fn library_root(
+/// The roots of the Cargo targets other than a library that establish a namespace, with
+/// their crate names: those of a project only, as a dependency and the runtime publish
+/// their libraries.
+fn selected_targets(
+    input: &ModulePlacementInput<'_>,
+    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+) -> Vec<(String, String)> {
+    match input.namespace() {
+        SymbolNamespace::Local
+        | SymbolNamespace::NamedLocal { .. }
+        | SymbolNamespace::ProfileLocal { .. }
+        | SymbolNamespace::NamedProfileLocal { .. } => cargo_targets(input, inventory)
+            .into_iter()
+            .flat_map(|(root, target)| {
+                target
+                    .crates
+                    .into_iter()
+                    .map(move |name| (root.clone(), name))
+            })
+            .collect(),
+        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => Vec::new(),
+    }
+}
+
+fn crate_root(
     input: &ModulePlacementInput<'_>,
     root: &str,
     name: String,
@@ -1620,10 +2823,10 @@ fn library_roots(
         };
         let root = root.filter(|root| contains(root));
         match libraries.entry(name) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
+            Entry::Vacant(entry) => {
                 entry.insert(root);
             }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
+            Entry::Occupied(mut entry) => {
                 entry.insert(None);
             }
         }

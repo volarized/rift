@@ -12,8 +12,8 @@ use rift_syntax::{
 
 use super::receivers::{ArgumentSite, split_references};
 use super::{
-    Namespace, Namespaces, RECEIVER_DEPTH_MAX, inherent_member, is_type_binding, is_value_binding,
-    path_segments, replaced_item_use,
+    Namespace, Namespaces, RECEIVER_DEPTH_MAX, ReadCrate, inherent_member, is_type_binding,
+    is_value_binding, path_segments, replaced_item_use,
 };
 use crate::ModulePlacementInput;
 use crate::analyzer::module::RustConfigurations;
@@ -32,7 +32,8 @@ fn unproved_read(file: &File<'_>, read: ByteRange) -> bool {
 }
 
 pub(super) enum ReceiverOwner<'source> {
-    Target(Target<'source>),
+    /// The owner of a value, with the crate that declares it for the value.
+    Target(Target<'source>, ReadCrate<'source>),
     TypePath(ByteRange),
 }
 
@@ -51,11 +52,13 @@ impl<'source> Index<'source> {
         work: &mut Work,
         resolution: &mut StaticResolution,
     ) {
+        let start = resolution.occurrences.len();
+        self.resolve_rust_crate_contexts(namespace, work, resolution);
         if shared.is_empty() {
+            resolution.rust_shared_start = (resolution.occurrences.len() != start).then_some(start);
             return;
         }
         let configurations = RustConfigurations::new(namespace);
-        let start = resolution.occurrences.len();
         let admitted = |target| {
             Self::admitted_binding(
                 self.graph,
@@ -78,6 +81,74 @@ impl<'source> Index<'source> {
         resolution.rust_shared_start = (resolution.occurrences.len() != start).then_some(start);
     }
 
+    /// Resolves the calls of a module file several crates of one package declare in each
+    /// other crate's module tree, receiver calls included, as Cargo compiles the file once
+    /// per crate. A call whose
+    /// declaration there differs from the one in the file's own crate adds that declaration.
+    fn resolve_rust_crate_contexts(
+        &self,
+        namespace: &ModulePlacementInput<'_>,
+        work: &mut Work,
+        resolution: &mut StaticResolution,
+    ) {
+        let rust = self.rust();
+        let mut paths = rust.crate_context_files().peekable();
+        if paths.peek().is_none() {
+            return;
+        }
+        let configurations = RustConfigurations::new(namespace);
+        let admitted = |target| {
+            Self::admitted_binding(
+                self.graph,
+                Some((&self.provider, self.syntax_publication)),
+                target,
+            )
+        };
+        for path in paths {
+            work.charge();
+            let Some(primary) = self.files.0.get(path) else {
+                continue;
+            };
+            let configuration = configurations.file(path);
+            for context in 0..rust.crate_context_count(path) {
+                let Some(mut file) = File::new(
+                    primary.document,
+                    primary.facts,
+                    Some(&configuration),
+                    &admitted,
+                    work,
+                ) else {
+                    return;
+                };
+                file.rust_crate_context = Some(context);
+                for call in file.facts.calls() {
+                    work.charge();
+                    if !matches!(
+                        call.callee,
+                        StaticCallee::Direct
+                            | StaticCallee::Qualified
+                            | StaticCallee::Member { .. }
+                    ) {
+                        continue;
+                    }
+                    let Some(occurrence) = self.call_occurrence(&file, call, work) else {
+                        continue;
+                    };
+                    if self
+                        .call_occurrence(primary, call, work)
+                        .is_some_and(|own| {
+                            own.target == occurrence.target
+                                && own.target_binding == occurrence.target_binding
+                        })
+                    {
+                        continue;
+                    }
+                    resolution.record(Some(occurrence));
+                }
+            }
+        }
+    }
+
     fn rust_shared_references(
         &self,
         file: &File<'source>,
@@ -86,8 +157,10 @@ impl<'source> Index<'source> {
     ) {
         for call in file.facts.calls() {
             work.charge();
-            if matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified)
-                && let Some(mut occurrence) = self.call_occurrence(file, call, work)
+            if matches!(
+                call.callee,
+                StaticCallee::Direct | StaticCallee::Qualified | StaticCallee::Member { .. }
+            ) && let Some(mut occurrence) = self.call_occurrence(file, call, work)
                 && self.rust_shared_owner(file, call.range, &mut occurrence)
             {
                 resolution.record(Some(occurrence));
@@ -113,9 +186,10 @@ impl<'source> Index<'source> {
         range: ByteRange,
         occurrence: &mut StaticOccurrence,
     ) -> bool {
-        let Some(owner) = file.enclosing_callable(range).filter(|owner| {
-            RustSymbolKind::Function.matches(owner.symbol.kind) && owner.symbol.container.is_none()
-        }) else {
+        let Some(owner) = file
+            .enclosing_callable(range)
+            .filter(|owner| RustSymbolKind::Function.matches(owner.symbol.kind))
+        else {
             return false;
         };
         let Some(source) = self.occurrence(file, range, range, occurrence.role, owner) else {
@@ -480,7 +554,8 @@ impl<'source> Index<'source> {
                             .lookup(file, range.start, &path, Namespace::Type, work)
                             .filter(|target| {
                                 RustSymbolKind::Module.matches(target.symbol.kind)
-                                    && target.admitted_path().as_deref() == Some(path.as_slice())
+                                    && self.rust().key_path(*target).as_deref()
+                                        == Some(path.as_slice())
                             })
                     });
                 if let Some(target) = target {
@@ -906,7 +981,7 @@ impl<'source> Namespaces<'source> {
         };
         self.receiver_target(file, receiver, work)
             .and_then(|owner| {
-                let mut path = self.field_owner(owner).admitted_path()?;
+                let mut path = self.key_path(self.field_owner(owner))?;
                 path.push(member.trim().to_owned());
                 self.fields.get(&path).copied().flatten().filter(|target| {
                     RustSymbolKind::Field.matches(target.symbol.kind)
@@ -924,8 +999,11 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         self.receiver_method_at_depth(file, receiver, member, work, RECEIVER_DEPTH_MAX)
+            .map(|(method, _)| method)
     }
 
+    /// The method `member` of the value at `receiver`, with the crate that declares it for
+    /// the call: the crate of the receiver's owner.
     pub(super) fn receiver_method_at_depth(
         &self,
         file: &File<'source>,
@@ -933,12 +1011,12 @@ impl<'source> Namespaces<'source> {
         member: &str,
         work: &mut Work,
         depth: usize,
-    ) -> Option<Target<'source>> {
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         if depth == 0 {
             return None;
         }
         let type_path = match self.receiver_owner_at_depth(file, receiver, work, depth)? {
-            ReceiverOwner::Target(owner) => {
+            ReceiverOwner::Target(owner, declared) => {
                 return self
                     .receiver_method_of(
                         file,
@@ -949,7 +1027,8 @@ impl<'source> Namespaces<'source> {
                     )
                     .or_else(|| {
                         self.returned_deref_member(file, receiver, owner, member, work, depth)
-                    });
+                    })
+                    .map(|method| (method, declared));
             }
             ReceiverOwner::TypePath(type_path) => type_path,
         };
@@ -962,6 +1041,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         self.bound_member(file, receiver.start, parameter, member, work)
+            .map(|method| (method, ReadCrate::reader(file)))
     }
 
     /// The one member named `member` that the trait bounds of a type parameter declare;
@@ -1003,7 +1083,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         match self.receiver_owner_at_depth(file, range, work, RECEIVER_DEPTH_MAX)? {
-            ReceiverOwner::Target(owner) => Some(owner),
+            ReceiverOwner::Target(owner, _) => Some(owner),
             ReceiverOwner::TypePath(_) => None,
         }
     }
@@ -1031,29 +1111,33 @@ impl<'source> Namespaces<'source> {
                     .start
                     .checked_add(u64::try_from(receiver.len()).ok()?)?,
             };
-            let ReceiverOwner::Target(target) =
+            let ReceiverOwner::Target(target, declared) =
                 self.receiver_owner_at_depth(file, receiver, work, depth - 1)?
             else {
                 return None;
             };
-            let mut path = self.field_owner(target).admitted_path()?;
+            let mut path = self.key_path(self.field_owner(target))?;
             path.push(member.trim().to_owned());
-            self.fields.get(&path).copied().flatten().filter(|target| {
+            let field = self.fields.get(&path).copied().flatten().filter(|target| {
                 self.available(*target)
                     && self.declaration_visible(file, range.start, *target, work)
             })?;
+            // The field's type is read in the crate that declares the field for the
+            // value; its members belong to the crate that type resolves in.
             return self
-                .field_types
-                .get(&path)
-                .copied()
-                .map(ReceiverOwner::Target);
+                .field_type(declared, field, &path)
+                .map(|(owner, ended)| ReceiverOwner::Target(owner, ended));
         }
         let receiver = file.text(range)?.trim();
+        let read = |owner| ReceiverOwner::Target(owner, ReadCrate::reader(file));
         match file.binding(receiver, range.start, is_value_binding, work) {
             Binding::Found(binding) => match binding.kind {
+                // The members of the value are read in the crate its type path ends in.
                 StaticBindingKind::RustReceiver { type_path } => Some(
-                    self.edge_type_target(file, type_path, work)
-                        .map_or(ReceiverOwner::TypePath(type_path), ReceiverOwner::Target),
+                    self.edge_type_target_in_crate(file, type_path, work)
+                        .map_or(ReceiverOwner::TypePath(type_path), |(owner, ended)| {
+                            ReceiverOwner::Target(owner, ended)
+                        }),
                 ),
                 StaticBindingKind::RustValue { initializer } => {
                     self.value_owner(file, initializer, work, depth - 1)
@@ -1069,7 +1153,7 @@ impl<'source> Namespaces<'source> {
                     RustSymbolKind::Struct.matches(owner.symbol.kind)
                         && owner.symbol.body_range.is_none()
                 })
-                .map(ReceiverOwner::Target),
+                .map(read),
             _ => None,
         }
     }
@@ -1087,25 +1171,26 @@ impl<'source> Namespaces<'source> {
         let call = self.initializer(file, initializer);
         if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
             let call = call.unique()?;
-            if let Some(owner) = self.cloned_owner(file, call, work, depth - 1) {
-                return Some(ReceiverOwner::Target(owner));
+            if let Some((owner, declared)) = self.cloned_owner(file, call, work, depth - 1) {
+                return Some(ReceiverOwner::Target(owner, declared));
             }
-            let callable = self
-                .call_at_depth(file, call, work, depth - 1)
-                .or_else(|| {
-                    if call.callee != rift_syntax::StaticCallee::Unsupported {
-                        return None;
-                    }
-                    self.function_field(file, call.callee_range, work, depth - 1)
-                })?;
+            let (callable, declared) =
+                self.call_in_crate(file, call, work, depth - 1)
+                    .or_else(|| {
+                        if call.callee != rift_syntax::StaticCallee::Unsupported {
+                            return None;
+                        }
+                        self.function_field(file, call.callee_range, work, depth - 1)
+                    })?;
             // A struct expression or tuple struct constructor makes a value of that struct.
             if RustSymbolKind::Struct.matches(callable.symbol.kind) {
-                return Some(ReceiverOwner::Target(callable));
+                return Some(ReceiverOwner::Target(callable, declared));
             }
-            return self
-                .return_owners
-                .get(&(callable.file.path.as_str(), callable.symbol.name_range?))
-                .map(|returned| ReceiverOwner::Target(returned.owner));
+            // The declared type is read in the crate of the callable; its owner belongs to
+            // the crate that type resolves in.
+            return self.returned(declared, callable).map(|returned| {
+                ReceiverOwner::Target(returned.owner, returned.owner_crate(declared))
+            });
         }
         self.receiver_owner_at_depth(file, initializer, work, depth - 1)
     }
@@ -1195,7 +1280,7 @@ impl<'source> Namespaces<'source> {
         call: &rift_syntax::StaticCall,
         work: &mut Work,
         depth: usize,
-    ) -> Option<Target<'source>> {
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let rift_syntax::StaticCallee::Member { receiver, member } = call.callee else {
             return None;
         };
@@ -1209,23 +1294,26 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        let ReceiverOwner::Target(owner) =
+        let ReceiverOwner::Target(owner, declared) =
             self.receiver_owner_at_depth(file, receiver, work, depth)?
         else {
             return None;
         };
-        let mut path = self.field_owner(owner).admitted_path()?;
+        let mut path = self.key_path(self.field_owner(owner))?;
         path.push(RustStdName::Clone.as_str().to_owned());
-        (!self.methods.contains_key(&path) && !self.members.contains_key(&path)).then_some(owner)
+        (!self.methods.contains_key(&path) && !self.members.contains_key(&path))
+            .then_some((owner, declared))
     }
 
+    /// The function-pointer field a parenthesized callee reads, with the crate that
+    /// declares it for the call: the crate of the value that holds the field.
     fn function_field(
         &self,
         file: &File<'source>,
         mut range: ByteRange,
         work: &mut Work,
         depth: usize,
-    ) -> Option<Target<'source>> {
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         if depth == 0 {
             return None;
         }
@@ -1261,16 +1349,22 @@ impl<'source> Namespaces<'source> {
                 .start
                 .checked_add(u64::try_from(receiver.len()).ok()?)?,
         };
-        let ReceiverOwner::Target(owner) =
+        let ReceiverOwner::Target(owner, declared) =
             self.receiver_owner_at_depth(file, receiver, work, depth - 1)?
         else {
             return None;
         };
-        let mut path = self.field_owner(owner).admitted_path()?;
+        let mut path = self.key_path(self.field_owner(owner))?;
         path.push(member.trim().to_owned());
-        self.fields.get(&path).copied().flatten().filter(|target| {
-            self.available(*target) && self.declaration_visible(file, range.start, *target, work)
-        })
+        self.fields
+            .get(&path)
+            .copied()
+            .flatten()
+            .filter(|target| {
+                self.available(*target)
+                    && self.declaration_visible(file, range.start, *target, work)
+            })
+            .map(|field| (field, declared))
     }
 
     /// The declaration that contains `symbol`. The header of an implementation is a contribution of
@@ -1285,12 +1379,11 @@ impl<'source> Namespaces<'source> {
         if !RustSymbolKind::Impl.matches(symbol.kind) {
             return Some(parent);
         }
-        let path = Target {
+        let path = self.key_path(Target {
             file: file.document,
             symbol,
-        }
-        .admitted_path()?;
-        let holder = parent.admitted_path()?;
+        })?;
+        let holder = self.key_path(parent)?;
         let declares = path
             .split_last()
             .is_some_and(|(_, owner)| owner == holder.as_slice());
@@ -1343,7 +1436,7 @@ impl<'source> Namespaces<'source> {
             .iter()
             .find(|edge| edge.from == implementation.type_path)?;
         let owner = self.edge_type_target(file, edge.target, work)?;
-        let mut path = owner.admitted_path()?;
+        let mut path = self.key_path(owner)?;
         path.push(symbol.name.clone());
         self.members.get(&path).copied().flatten()
     }

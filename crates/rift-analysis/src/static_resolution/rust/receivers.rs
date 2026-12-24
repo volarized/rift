@@ -419,7 +419,7 @@ impl<'source> Namespaces<'source> {
         }
         let mut visited = std::collections::BTreeSet::new();
         for (owner, is_written) in owners {
-            let Some(mut path) = owner.admitted_path() else {
+            let Some(mut path) = self.key_path(owner) else {
                 continue;
             };
             if !visited.insert(path.clone()) {

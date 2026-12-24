@@ -999,3 +999,259 @@ fn rust_calls_through_a_renamed_import_select_the_imported_function() {
         ["pub fn helper() -> u8 { 1 }"]
     );
 }
+
+#[test]
+fn rust_binaries_link_the_package_library_under_its_crate_name() {
+    // Cargo links the package library into each other target under the library crate
+    // name: `src/main.rs` shares that name, `src/bin/tool.rs` is the crate `tool`.
+    const MAIN: &str = "fn main() {\n    example_project::config::load_default_config();\n    print_root();\n}\nfn print_root() {}\n";
+    const TOOL: &str =
+        "fn main() { example_project::config::load_default_config(); helper(); }\nfn helper() {}\n";
+    let files = [
+        ("src/lib.rs", "pub mod config;\n"),
+        (
+            "src/config.rs",
+            "pub fn load_default_config() -> u32 { 1 }\n",
+        ),
+        ("src/main.rs", MAIN),
+        ("src/bin/tool.rs", TOOL),
+    ];
+    let manifests = [(
+        "Cargo.toml",
+        "[package]\nname = \"example-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )];
+    let result = resolution("rust", &files, &manifests);
+    let calls = |path: &str, source: &str| {
+        let unit = format!("rift://source?namespace=local&path={path}");
+        result
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.role == ReferenceRole::Call
+                    && occurrence.binding.unit().to_string() == unit
+            })
+            .map(|occurrence| {
+                (
+                    source_of(occurrence, source).to_owned(),
+                    target(occurrence).to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let library = "rift://symbol/rust/example_project/config#load_default_config";
+    assert_eq!(
+        calls("src/main.rs", MAIN),
+        [
+            (
+                "example_project::config::load_default_config()".to_owned(),
+                library.to_owned()
+            ),
+            (
+                "print_root()".to_owned(),
+                "rift://symbol/rust/example_project#print_root".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        calls("src/bin/tool.rs", TOOL),
+        [
+            (
+                "example_project::config::load_default_config()".to_owned(),
+                library.to_owned()
+            ),
+            (
+                "helper()".to_owned(),
+                "rift://symbol/rust/tool#helper".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn rust_binaries_named_after_the_library_keep_their_own_crate() {
+    // `src/main.rs` and `src/lib.rs` are two crates of one name: `crate::` stays in each
+    // crate, and the binary reaches the library through its name. Both call into a local
+    // path dependency.
+    const LIBRARY: &str =
+        "pub fn helper() {}\npub fn library_caller() { agent_a::shared(); crate::helper(); }\n";
+    const MAIN: &str = "fn helper() {}\nfn main() {\n    crate::helper();\n    example_project::helper();\n    agent_a::shared();\n}\n";
+    let files = [
+        ("agent-a/src/lib.rs", "pub fn shared() {}\n"),
+        ("src/lib.rs", LIBRARY),
+        ("src/main.rs", MAIN),
+    ];
+    let manifests = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"example-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nagent-a = { path = \"agent-a\" }\n",
+        ),
+        (
+            "agent-a/Cargo.toml",
+            "[package]\nname = \"agent-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+    ];
+    let result = resolution("rust", &files, &manifests);
+    let calls = |path: &str, source: &str| {
+        let unit = format!("rift://source?namespace=local&path={path}");
+        result
+            .occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.role == ReferenceRole::Call
+                    && occurrence.binding.unit().to_string() == unit
+            })
+            .map(|occurrence| {
+                let declared = occurrence
+                    .target_binding
+                    .as_ref()
+                    .map(|binding| binding.unit().to_string())
+                    .unwrap_or_default();
+                (
+                    source_of(occurrence, source).to_owned(),
+                    target(occurrence).to_owned(),
+                    declared
+                        .strip_prefix("rift://source?namespace=local&path=")
+                        .unwrap_or(&declared)
+                        .to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let call = |site: &str, symbol: &str, file: &str| {
+        (
+            site.to_owned(),
+            format!("rift://symbol/rust/{symbol}"),
+            file.to_owned(),
+        )
+    };
+    assert_eq!(
+        calls("src/lib.rs", LIBRARY),
+        [
+            call("agent_a::shared()", "agent_a#shared", "agent-a/src/lib.rs"),
+            call("crate::helper()", "example_project#helper", "src/lib.rs"),
+        ]
+    );
+    assert_eq!(
+        calls("src/main.rs", MAIN),
+        [
+            call("crate::helper()", "example_project#helper", "src/main.rs"),
+            call(
+                "example_project::helper()",
+                "example_project#helper",
+                "src/lib.rs"
+            ),
+            call("agent_a::shared()", "agent_a#shared", "agent-a/src/lib.rs"),
+        ]
+    );
+}
+
+/// The calls in `path` as (call site, target symbol, file of the target declaration).
+fn calls_with_declarations(
+    result: &crate::static_resolution::StaticResolution,
+    path: &str,
+    source: &str,
+) -> Vec<(String, String, String)> {
+    let unit = format!("rift://source?namespace=local&path={path}");
+    result
+        .occurrences
+        .iter()
+        .filter(|occurrence| {
+            occurrence.role == ReferenceRole::Call && occurrence.binding.unit().to_string() == unit
+        })
+        .map(|occurrence| {
+            let declared = occurrence
+                .target_binding
+                .as_ref()
+                .map(|binding| binding.unit().to_string())
+                .unwrap_or_default();
+            (
+                source_of(occurrence, source).to_owned(),
+                target(occurrence).to_owned(),
+                declared
+                    .strip_prefix("rift://source?namespace=local&path=")
+                    .unwrap_or(&declared)
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+const EXAMPLE_MANIFEST: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname = \"example-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+);
+
+#[test]
+fn rust_library_and_binary_select_their_own_module_files() {
+    // The library and the binary named after it each declare `config` with their own
+    // `#[path]` file: each file belongs to the crate whose `mod` item names it.
+    const LIBRARY_CONFIG: &str = "pub fn load_default_config() -> u32 { 1 }\n";
+    const BINARY_CONFIG: &str = "pub fn load() { crate::helper(); }\n";
+    const MAIN: &str = "#[path = \"bin_config.rs\"]\nmod config;\nfn helper() {}\nfn main() {\n    config::load();\n    example_project::config::load_default_config();\n}\n";
+    let files = [
+        (
+            "src/lib.rs",
+            "#[path = \"lib_config.rs\"]\npub mod config;\n",
+        ),
+        ("src/lib_config.rs", LIBRARY_CONFIG),
+        ("src/bin_config.rs", BINARY_CONFIG),
+        ("src/main.rs", MAIN),
+    ];
+    let result = resolution("rust", &files, &[EXAMPLE_MANIFEST]);
+    let call = |site: &str, symbol: &str, file: &str| {
+        (
+            site.to_owned(),
+            format!("rift://symbol/rust/{symbol}"),
+            file.to_owned(),
+        )
+    };
+    assert_eq!(
+        calls_with_declarations(&result, "src/main.rs", MAIN),
+        [
+            call(
+                "config::load()",
+                "example_project/config#load",
+                "src/bin_config.rs"
+            ),
+            call(
+                "example_project::config::load_default_config()",
+                "example_project/config#load_default_config",
+                "src/lib_config.rs"
+            ),
+        ]
+    );
+    assert_eq!(
+        calls_with_declarations(&result, "src/bin_config.rs", BINARY_CONFIG),
+        [call(
+            "crate::helper()",
+            "example_project#helper",
+            "src/main.rs"
+        )]
+    );
+}
+
+#[test]
+fn rust_module_file_of_library_and_binary_resolves_in_each_crate() {
+    // `src/config.rs` belongs to the library and to the binary named after it: Cargo
+    // compiles it in each crate, so `crate::helper()` reaches the helper of each.
+    const CONFIG: &str = "pub fn load() { crate::helper(); }\n";
+    const LIBRARY: &str = "pub mod config;\npub fn helper() {}\n";
+    const MAIN: &str = "mod config;\nfn helper() {}\nfn main() {\n    config::load();\n}\n";
+    let files = [
+        ("src/lib.rs", LIBRARY),
+        ("src/config.rs", CONFIG),
+        ("src/main.rs", MAIN),
+    ];
+    let result = resolution("rust", &files, &[EXAMPLE_MANIFEST]);
+    let call = |file: &str| {
+        (
+            "crate::helper()".to_owned(),
+            "rift://symbol/rust/example_project#helper".to_owned(),
+            file.to_owned(),
+        )
+    };
+    let mut calls = calls_with_declarations(&result, "src/config.rs", CONFIG);
+    calls.sort();
+    assert_eq!(calls, [call("src/lib.rs"), call("src/main.rs")]);
+}

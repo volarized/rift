@@ -173,7 +173,8 @@ fn prepared_for_context(
         .zip(&metadata_keys)
         .map(|((path, (_, text)), key)| keyed(path, text, key))
         .collect::<Vec<_>>();
-    let limits = ExactPackageLimits::new(21, 16 * 1024 * 1024);
+    let files_max = u32::try_from(selected.len().max(20) + 1).expect("selected file count");
+    let limits = ExactPackageLimits::new(files_max, 16 * 1024 * 1024);
     let input = match owner {
         SymbolNamespace::Local
         | SymbolNamespace::NamedLocal { .. }
@@ -3426,14 +3427,14 @@ fn cold_serde_original_public_reexports_keep_serde_core_owner() {
 }
 
 #[test]
-fn files_outside_the_library_and_their_modules_sit_outside_namespaces() {
+fn build_scripts_and_files_no_target_reaches_sit_outside_namespaces() {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
     )
     .expect("selected project origin");
-    let manifest = "[package]\nname='app'\nversion='1.0.0'\nbuild='scripts/generate.rs'\n\
-                    [[test]]\nname='checks'\npath='checks/all.rs'\n[[bin]]\nname='named'\n";
+    let manifest = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n\
+                    build='scripts/generate.rs'\n[[test]]\nname='checks'\npath='checks/all.rs'\n[[bin]]\nname='named'\n";
     let prepared = prepared_for_context(
         &[
             ("Cargo.toml", "[workspace]\nmembers=['crates/*']\n"),
@@ -3478,20 +3479,1068 @@ fn files_outside_the_library_and_their_modules_sit_outside_namespaces() {
         [
             "crates/app/benches/deep/nested/main.rs",
             "crates/app/build.rs",
-            "crates/app/checks/all.rs",
             "crates/app/scripts/generate.rs",
-            "crates/app/src/bin/named.rs",
-            "crates/app/src/bin/tool/helper.rs",
-            "crates/app/src/bin/tool/main.rs",
             "crates/app/src/bin/tool/unused.rs",
-            "crates/app/src/cli.rs",
-            "crates/app/src/cli/flags.rs",
-            "crates/app/src/main.rs",
             "crates/app/src/orphan.rs",
             "crates/broken/src/main.rs",
         ]
     );
-    assert!(prepared.anchors.contains_key("crates/app/src/shared.rs"));
+    for (path, name, address) in [
+        ("crates/app/src/shared.rs", "shared", "app/shared#shared"),
+        ("crates/app/src/main.rs", "main", "app#main"),
+        (
+            "crates/app/src/cli/flags.rs",
+            "parse",
+            "app/cli/flags#parse",
+        ),
+        ("crates/app/src/bin/named.rs", "main", "named#main"),
+        (
+            "crates/app/src/bin/tool/helper.rs",
+            "help",
+            "tool/helper#help",
+        ),
+        ("crates/app/checks/all.rs", "checks", "checks#checks"),
+    ] {
+        assert_eq!(
+            prepared.anchors[path][name].as_str(),
+            format!("rift://symbol/rust/{address}"),
+            "{path}"
+        );
+    }
+}
+
+fn prepared_project(manifest: &str, selected: &[(&str, &str)]) -> super::super::PreparedModule {
+    let origin = ContributionOrigin::new(
+        Some(SourceLocation::Project { package: None }),
+        SourceKind::Authored,
+    )
+    .expect("selected project origin");
+    prepared_for_context(
+        &[("Cargo.toml", manifest)],
+        selected,
+        None,
+        false,
+        &SymbolNamespace::Local,
+        &origin,
+        false,
+    )
+}
+
+fn assert_addresses(prepared: &super::super::PreparedModule, expected: &[(&str, &str, &str)]) {
+    for (path, name, address) in expected {
+        assert_eq!(
+            prepared
+                .anchors
+                .get(*path)
+                .and_then(|anchors| anchors.get(*name))
+                .map(SymbolAddress::as_str),
+            Some(format!("rift://symbol/rust/{address}").as_str()),
+            "{path} {name}"
+        );
+    }
+}
+
+#[test]
+fn a_package_with_only_a_binary_addresses_every_declaration() {
+    let prepared = prepared_project(
+        "[package]\nname='example-project'\nversion='0.1.0'\n",
+        &[
+            (
+                "src/main.rs",
+                "mod cli;\nstruct Root;\nimpl Root { fn path(&self) {} }\n\
+                 fn print_root() {}\nfn main() { print_root(); }\n",
+            ),
+            (
+                "src/cli.rs",
+                "pub enum Command { Run }\npub fn parse() {}\n",
+            ),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_eq!(prepared.anchors["src/main.rs"].len(), 5);
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/main.rs", "cli", "example_project/cli"),
+            ("src/main.rs", "Root", "example_project#Root"),
+            ("src/main.rs", "Root::path", "example_project#Root/path"),
+            ("src/main.rs", "print_root", "example_project#print_root"),
+            ("src/main.rs", "main", "example_project#main"),
+            ("src/cli.rs", "Command", "example_project/cli#Command"),
+            ("src/cli.rs", "parse", "example_project/cli#parse"),
+        ],
+    );
+    assert_eq!(prepared.rust_crates["src/cli.rs"], "example_project");
+}
+
+#[test]
+fn each_target_kind_takes_the_crate_name_cargo_gives_it() {
+    let prepared = prepared_project(
+        "[package]\nname='example-project'\nversion='0.1.0'\n",
+        &[
+            ("src/main.rs", "fn main() {}"),
+            ("src/bin/tool.rs", "fn main() {}"),
+            ("src/bin/split-tool/main.rs", "mod part;\nfn main() {}"),
+            ("src/bin/split-tool/part.rs", "pub fn part() {}"),
+            ("tests/it.rs", "#[test]\nfn works() {}"),
+            ("examples/demo.rs", "fn main() {}"),
+            ("benches/speed.rs", "fn measure() {}"),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/main.rs", "main", "example_project#main"),
+            ("src/bin/tool.rs", "main", "tool#main"),
+            ("src/bin/split-tool/main.rs", "main", "split_tool#main"),
+            ("src/bin/split-tool/part.rs", "part", "split_tool/part#part"),
+            ("tests/it.rs", "works", "it#works"),
+            ("examples/demo.rs", "main", "demo#main"),
+            ("benches/speed.rs", "measure", "speed#measure"),
+        ],
+    );
+}
+
+#[test]
+fn manifest_targets_name_their_roots_and_turn_discovery_off() {
+    let manifest = "[package]\nname='app'\nversion='0.1.0'\nautotests=false\n\
+                    [[bin]]\nname='cli-tool'\npath='front/cli.rs'\n\
+                    [[example]]\nname='walk'\n\
+                    [[bench]]\nname='app'\npath='benches/main.rs'\n";
+    let prepared = prepared_project(
+        manifest,
+        &[
+            ("front/cli.rs", "fn main() {}"),
+            ("examples/walk/main.rs", "fn main() {}"),
+            ("benches/main.rs", "fn measure() {}"),
+            ("tests/skipped.rs", "fn skipped() {}"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("front/cli.rs", "main", "cli_tool#main"),
+            ("examples/walk/main.rs", "main", "walk#main"),
+            ("benches/main.rs", "measure", "app#measure"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("tests/skipped.rs"));
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["tests/skipped.rs"]
+    );
+}
+
+#[test]
+fn a_library_and_a_binary_of_one_name_give_one_symbol_two_sources() {
+    let prepared = prepared_project(
+        "[package]\nname='example-project'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "pub mod shared;\npub fn run() {}\n"),
+            (
+                "src/main.rs",
+                "mod shared;\nfn run() {}\nfn main() { println!(\"run\"); }\n",
+            ),
+            ("src/shared.rs", "pub struct Sender;\n"),
+            ("fixtures/orphan.rs", "pub struct Orphan;\n"),
+        ],
+    );
+    assert_eq!(
+        prepared.outside_modules.iter().collect::<Vec<_>>(),
+        ["fixtures/orphan.rs"]
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "run", "example_project#run"),
+            ("src/main.rs", "run", "example_project#run"),
+            ("src/main.rs", "main", "example_project#main"),
+            ("src/shared.rs", "Sender", "example_project/shared#Sender"),
+        ],
+    );
+}
+
+#[test]
+fn a_binary_keeps_a_module_its_library_reaches_under_the_library_name() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            ("src/lib.rs", "pub mod shared;\n"),
+            ("src/main.rs", "mod shared;\nfn main() {}\n"),
+            ("src/shared.rs", "pub struct Sender;\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/main.rs", "main", "app#main"),
+            ("src/shared.rs", "Sender", "engine/shared#Sender"),
+        ],
+    );
+    assert_projected(&prepared, "src/shared.rs", "Sender", &["app/shared#Sender"]);
+    assert_eq!(prepared.rust_crates["src/shared.rs"], "engine");
+}
+
+#[test]
+fn targets_of_one_crate_name_share_the_namespace_of_a_module_both_declare() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+         [[example]]\nname='suite'\npath='demos/suite.rs'\n",
+        &[
+            ("tests/suite.rs", "mod common;\nfn check() {}\n"),
+            (
+                "demos/suite.rs",
+                "#[path = \"../tests/common/mod.rs\"]\nmod common;\nfn main() {}\n",
+            ),
+            ("tests/common/mod.rs", "pub fn helper() {}\n"),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_addresses(
+        &prepared,
+        &[
+            ("tests/suite.rs", "check", "suite#check"),
+            ("demos/suite.rs", "main", "suite#main"),
+            ("tests/common/mod.rs", "helper", "suite/common#helper"),
+        ],
+    );
+}
+
+#[test]
+fn an_edition_2015_package_that_declares_a_target_discovers_none_of_its_kind() {
+    let files = [
+        ("src/main.rs", "fn main() {}"),
+        ("src/tool.rs", "fn main() {}"),
+        ("src/bin/extra.rs", "fn main() {}"),
+        ("tests/it.rs", "fn works() {}"),
+    ];
+    let declared = "[[bin]]\nname='tool'\npath='src/tool.rs'\n";
+    let prepared = prepared_project(
+        &format!("[package]\nname='app'\nversion='0.1.0'\n{declared}"),
+        &files,
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/tool.rs", "main", "tool#main"),
+            ("tests/it.rs", "works", "it#works"),
+        ],
+    );
+    for path in ["src/main.rs", "src/bin/extra.rs"] {
+        assert!(!prepared.anchors.contains_key(path), "{path}");
+    }
+    for package in [
+        "[package]\nname='app'\nversion='0.1.0'\nautobins=true\n",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2018'\n",
+    ] {
+        let prepared = prepared_project(&format!("{package}{declared}"), &files);
+        assert_addresses(
+            &prepared,
+            &[
+                ("src/tool.rs", "main", "tool#main"),
+                ("src/main.rs", "main", "app#main"),
+                ("src/bin/extra.rs", "main", "extra#main"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_target_at_a_path_no_build_script_uses_keeps_its_namespace() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\nbuild=false\n\
+         [[bin]]\nname='tool'\npath='build.rs'\n",
+        &[("build.rs", "fn main() {}")],
+    );
+    assert_addresses(&prepared, &[("build.rs", "main", "tool#main")]);
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n\
+         build='tools/generate.rs'\n[[bin]]\nname='gen'\npath='build.rs'\n",
+        &[
+            ("build.rs", "fn main() {}"),
+            ("tools/generate.rs", "fn main() {}"),
+        ],
+    );
+    assert_addresses(&prepared, &[("build.rs", "main", "gen#main")]);
+    assert!(!prepared.anchors.contains_key("tools/generate.rs"));
+    assert_eq!(
+        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
+        ["tools/generate.rs"]
+    );
+}
+
+/// The addresses the projections of `path` give to the declaration `name`.
+fn projected_addresses(
+    prepared: &super::super::PreparedModule,
+    path: &str,
+    name: &str,
+) -> Vec<String> {
+    prepared
+        .shared_rust_modules
+        .get(path)
+        .into_iter()
+        .flatten()
+        .filter_map(|projection| projection.anchors().get(name))
+        .map(|address| address.as_str().to_owned())
+        .collect()
+}
+
+fn assert_projected(
+    prepared: &super::super::PreparedModule,
+    path: &str,
+    name: &str,
+    expected: &[&str],
+) {
+    assert_eq!(
+        projected_addresses(prepared, path, name),
+        expected
+            .iter()
+            .map(|address| format!("rift://symbol/rust/{address}"))
+            .collect::<Vec<_>>(),
+        "{path} {name}"
+    );
+}
+
+#[test]
+fn a_module_two_targets_declare_under_two_paths_has_an_address_in_each() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("tests/first.rs", "mod common;\nfn first() {}\n"),
+            ("tests/second.rs", "mod common;\nfn second() {}\n"),
+            (
+                "tests/common/mod.rs",
+                "pub mod fixtures;\npub fn helper() {}\n",
+            ),
+            ("tests/common/fixtures.rs", "pub struct Fixture;\n"),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_addresses(
+        &prepared,
+        &[
+            ("tests/first.rs", "first", "first#first"),
+            ("tests/second.rs", "second", "second#second"),
+        ],
+    );
+    assert_projected(
+        &prepared,
+        "tests/common/mod.rs",
+        "helper",
+        &["first/common#helper", "second/common#helper"],
+    );
+    assert_projected(
+        &prepared,
+        "tests/common/mod.rs",
+        "fixtures",
+        &["first/common/fixtures", "second/common/fixtures"],
+    );
+    assert_projected(
+        &prepared,
+        "tests/common/fixtures.rs",
+        "Fixture",
+        &[
+            "first/common/fixtures#Fixture",
+            "second/common/fixtures#Fixture",
+        ],
+    );
+}
+
+#[test]
+fn a_library_module_used_as_a_target_root_keeps_its_library_address() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n\
+         [[bin]]\nname='tool'\npath='src/tool.rs'\n",
+        &[
+            ("src/lib.rs", "pub mod tool;\n"),
+            ("src/tool.rs", "pub fn run() {}\nfn main() {}\n"),
+        ],
+    );
+    assert_addresses(&prepared, &[("src/tool.rs", "run", "engine/tool#run")]);
+    assert_projected(&prepared, "src/tool.rs", "run", &["tool#run"]);
+}
+
+#[test]
+fn a_module_two_library_routes_and_a_binary_reach_has_every_address() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            (
+                "src/lib.rs",
+                "#[path = \"common/mod.rs\"]\npub mod first;\n\
+                 #[path = \"common/mod.rs\"]\npub mod second;\n",
+            ),
+            (
+                "src/main.rs",
+                "#[path = \"common/mod.rs\"]\nmod common;\nfn main() {}\n",
+            ),
+            (
+                "src/common/mod.rs",
+                "pub mod child;\nthread_local! { static VALUE: u8 = 0; }\npub struct Sender;\n",
+            ),
+            ("src/common/child.rs", "pub struct Leaf;\n"),
+        ],
+    );
+    let mut senders = projected_addresses(&prepared, "src/common/mod.rs", "Sender");
+    senders.sort();
+    assert_eq!(
+        senders,
+        [
+            "rift://symbol/rust/app/common#Sender",
+            "rift://symbol/rust/engine/first#Sender",
+            "rift://symbol/rust/engine/second#Sender",
+        ]
+    );
+    let mut leaves = projected_addresses(&prepared, "src/common/child.rs", "Leaf");
+    leaves.sort();
+    assert_eq!(
+        leaves,
+        [
+            "rift://symbol/rust/app/common/child#Leaf",
+            "rift://symbol/rust/engine/second/child#Leaf",
+        ]
+    );
+    assert_addresses(
+        &prepared,
+        &[("src/common/child.rs", "Leaf", "engine/first/child#Leaf")],
+    );
+}
+
+#[test]
+fn files_that_include_each_other_through_path_attributes_refuse_the_inventory() {
+    // rustc refuses the cycle as circular modules.
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            ("src/lib.rs", "#[path = \"a.rs\"]\npub mod a;\n"),
+            ("src/main.rs", "#[path = \"a.rs\"]\nmod a;\nfn main() {}\n"),
+            (
+                "src/a.rs",
+                "#[path = \"b.rs\"]\npub mod b;\npub struct A;\n",
+            ),
+            (
+                "src/b.rs",
+                "#[path = \"a.rs\"]\npub mod a;\npub struct B;\n",
+            ),
+        ],
+    );
+    assert!(prepared.anchors.is_empty());
+    assert!(prepared.shared_rust_modules.is_empty());
+}
+
+#[test]
+fn a_binary_root_that_declares_itself_leaves_the_library_its_placements() {
+    // The library holds `src/main.rs` at `app::main`, where `mod main;` names
+    // `src/main/main.rs`. The binary root `src/main.rs` declares `mod main;` as well, which
+    // names the root itself there: rustc refuses the binary alone as circular modules,
+    // and the library keeps the file at `app::main`.
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "mod main;\n"),
+            ("src/main.rs", "pub struct Root;\nmod main;\nfn main() {}\n"),
+            ("src/main/main.rs", "pub struct Leaf;\n"),
+        ],
+    );
+    assert_addresses(&prepared, &[("src/main.rs", "Root", "app/main#Root")]);
+}
+
+#[test]
+fn a_binary_root_a_module_the_library_placed_declares_leaves_the_library_its_placements() {
+    // The library holds `src/c.rs` at `app::c`, and the binary root `src/main.rs` declares
+    // it there as well. `src/c.rs` declares the binary root again through `#[path]`, so
+    // the module tree of the binary returns to its root below a module the library walk
+    // placed first: rustc refuses the binary alone as circular modules.
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "mod c;\n"),
+            ("src/main.rs", "pub struct Root;\nmod c;\nfn main() {}\n"),
+            ("src/c.rs", "#[path = \"main.rs\"]\nmod b;\n"),
+            ("src/main/c.rs", "pub struct Leaf;\n"),
+        ],
+    );
+    assert_addresses(&prepared, &[("src/main.rs", "Root", "app/c/b#Root")]);
+}
+
+#[test]
+fn a_module_five_integration_tests_declare_has_an_address_in_each() {
+    let names = ["alpha", "beta", "delta", "gamma", "omega"];
+    let mut files = names
+        .iter()
+        .map(|name| (format!("tests/{name}.rs"), "mod common;\n".to_owned()))
+        .collect::<Vec<_>>();
+    files.push((
+        "tests/common/mod.rs".to_owned(),
+        "pub fn helper() {}\n".to_owned(),
+    ));
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    let mut helpers = projected_addresses(&prepared, "tests/common/mod.rs", "helper");
+    helpers.sort();
+    assert_eq!(
+        helpers,
+        names.map(|name| format!("rift://symbol/rust/{name}/common#helper"))
+    );
+}
+
+#[test]
+fn a_module_one_target_declares_twice_and_another_once_has_every_address() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            (
+                "tests/first.rs",
+                "#[path = \"support/shared.rs\"]\nmod left;\n#[path = \"support/shared.rs\"]\nmod right;\n",
+            ),
+            (
+                "tests/second.rs",
+                "#[path = \"support/shared.rs\"]\nmod only;\n",
+            ),
+            ("tests/support/shared.rs", "pub fn helper() {}\n"),
+        ],
+    );
+    let mut helpers = projected_addresses(&prepared, "tests/support/shared.rs", "helper");
+    helpers.sort();
+    assert_eq!(
+        helpers,
+        [
+            "rift://symbol/rust/first/left#helper",
+            "rift://symbol/rust/first/right#helper",
+            "rift://symbol/rust/second/only#helper",
+        ]
+    );
+}
+
+#[test]
+fn a_thread_local_static_has_an_address_in_each_placement_of_its_module() {
+    let single = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[(
+            "src/lib.rs",
+            "thread_local! { static VALUE: u8 = 0; }\npub struct Root;\n",
+        )],
+    );
+    assert_addresses(&single, &[("src/lib.rs", "VALUE", "app#VALUE")]);
+    let binary = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[(
+            "src/main.rs",
+            "thread_local! { static VALUE: u8 = 0; }\nfn main() {}\n",
+        )],
+    );
+    assert_addresses(&binary, &[("src/main.rs", "VALUE", "app#VALUE")]);
+    let shared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n[lib]\nname='engine'\n",
+        &[
+            ("src/lib.rs", "pub mod state;\n"),
+            ("src/main.rs", "mod state;\nfn main() {}\n"),
+            (
+                "src/state.rs",
+                "thread_local! { static VALUE: u8 = 0; }\npub struct State;\n",
+            ),
+        ],
+    );
+    assert_addresses(&shared, &[("src/state.rs", "VALUE", "engine/state#VALUE")]);
+    assert_projected(&shared, "src/state.rs", "VALUE", &["app/state#VALUE"]);
+}
+
+/// A library whose module tree is a diamond of `#[path]` includes `depth` levels deep: two
+/// files at each level both include the two files of the next, which declare `Leaf`.
+fn path_diamond(depth: usize) -> super::super::PreparedModule {
+    path_diamond_with("[package]\nname='app'\nversion='0.1.0'\n", depth, &[])
+}
+
+/// The diamond of `path_diamond` in a package of `manifest` that also holds `others`.
+fn path_diamond_with(
+    manifest: &str,
+    depth: usize,
+    others: &[(&str, &str)],
+) -> super::super::PreparedModule {
+    let include = |level: usize| {
+        format!(
+            "#[path = \"l{level}.rs\"]\npub mod left;\n#[path = \"r{level}.rs\"]\npub mod right;\n"
+        )
+    };
+    let mut files = vec![("src/lib.rs".to_owned(), include(0))];
+    files.extend(
+        others
+            .iter()
+            .map(|(path, source)| ((*path).to_owned(), (*source).to_owned())),
+    );
+    for level in 0..depth {
+        files.push((format!("src/l{level}.rs"), include(level + 1)));
+        files.push((format!("src/r{level}.rs"), include(level + 1)));
+    }
+    for side in ["l", "r"] {
+        files.push((
+            format!("src/{side}{depth}.rs"),
+            "pub struct Leaf;\n".to_owned(),
+        ));
+    }
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    prepared_project(manifest, &selected)
+}
+
+#[test]
+fn a_library_and_its_binary_each_walk_a_diamond_within_their_own_budget() {
+    // Three levels give the leaf eight module paths per crate. The binary named after the
+    // package walks the diamond again below its own module names.
+    let prepared = path_diamond_with(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        3,
+        &[(
+            "src/main.rs",
+            "#[path = \"l0.rs\"]\nmod first;\n#[path = \"r0.rs\"]\nmod second;\nfn main() {}\n",
+        )],
+    );
+    let leaves = projected_addresses(&prepared, "src/l3.rs", "Leaf");
+    for expected in [
+        "rift://symbol/rust/app/left/left/left/left#Leaf",
+        "rift://symbol/rust/app/right/right/right/left#Leaf",
+        "rift://symbol/rust/app/first/left/left/left#Leaf",
+        "rift://symbol/rust/app/second/right/right/left#Leaf",
+    ] {
+        assert!(leaves.iter().any(|leaf| leaf == expected), "{expected}");
+    }
+    assert_eq!(leaves.len(), 16, "{leaves:?}");
+}
+
+#[test]
+fn declarations_of_another_target_leave_the_budget_of_a_walk_alone() {
+    // Eight levels give the leaf 256 module paths in the library. The two declarations of
+    // the tool belong to its own walk, which counts its repeated module paths apart.
+    let prepared = path_diamond_with(
+        "[package]\nname='app'\nversion='0.1.0'\n[[bin]]\nname='tool'\npath='src/tool.rs'\n",
+        8,
+        &[(
+            "src/tool.rs",
+            "#[path = \"l8.rs\"]\nmod first;\n#[path = \"l8.rs\"]\nmod second;\nfn main() {}\n",
+        )],
+    );
+    let leaves = projected_addresses(&prepared, "src/l8.rs", "Leaf");
+    assert_eq!(leaves.len(), 258, "{}", leaves.len());
+    assert!(
+        leaves
+            .iter()
+            .any(|leaf| leaf == "rift://symbol/rust/tool/second#Leaf")
+    );
+}
+
+#[test]
+fn a_module_a_library_and_its_binary_reach_at_nested_paths_has_both_addresses() {
+    // The library holds the file at `app::shared`; the binary named after the package
+    // reaches it one module below that path through another parent file. Each target is
+    // its own crate, so this is no module cycle.
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("src/lib.rs", "#[path = \"common.rs\"]\npub mod shared;\n"),
+            (
+                "src/main.rs",
+                "#[path = \"other.rs\"]\nmod shared;\nfn main() {}\n",
+            ),
+            ("src/other.rs", "#[path = \"common.rs\"]\npub mod nested;\n"),
+            ("src/common.rs", "pub struct Common;\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[("src/common.rs", "Common", "app/shared#Common")],
+    );
+    assert_projected(
+        &prepared,
+        "src/common.rs",
+        "Common",
+        &["app/shared/nested#Common"],
+    );
+}
+
+#[test]
+fn a_module_one_target_declares_sixty_five_times_has_every_address() {
+    let declarations = (0..65)
+        .map(|index| format!("#[path = \"support/shared.rs\"]\nmod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n",
+        &[
+            ("tests/first.rs", declarations.as_str()),
+            (
+                "tests/second.rs",
+                "#[path = \"support/shared.rs\"]\nmod only;\n",
+            ),
+            ("tests/support/shared.rs", "pub fn helper() {}\n"),
+        ],
+    );
+    let helpers = projected_addresses(&prepared, "tests/support/shared.rs", "helper");
+    assert_eq!(helpers.len(), 66, "{helpers:?}");
+    for expected in [
+        "rift://symbol/rust/first/m0#helper",
+        "rift://symbol/rust/first/m64#helper",
+        "rift://symbol/rust/second/only#helper",
+    ] {
+        assert!(
+            helpers.iter().any(|helper| helper == expected),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
+fn a_diamond_of_path_includes_doubles_the_module_paths_of_each_level() {
+    let shallow = path_diamond(1);
+    let mut leaves = projected_addresses(&shallow, "src/l1.rs", "Leaf");
+    leaves.sort();
+    assert_eq!(
+        leaves,
+        [
+            "rift://symbol/rust/app/left/left#Leaf",
+            "rift://symbol/rust/app/right/left#Leaf",
+        ]
+    );
+}
+
+#[test]
+fn a_target_that_repeats_includes_past_its_budget_leaves_the_other_crates_their_addresses() {
+    // The example includes one file 200 times, and that file includes 260 others once:
+    // no file has more than 200 module paths, and the walk of the example 52200. The
+    // example alone leaves the inventory, after a count of steps the work of the
+    // inventory bounds.
+    let repeated = (0..200)
+        .map(|index| format!("#[path = \"wide/hub.rs\"]\nmod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let hub = (0..260)
+        .map(|index| format!("#[path = \"n{index}.rs\"]\npub mod n{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let mut files = vec![
+        (
+            "src/lib.rs".to_owned(),
+            "pub struct Root;\nmod inner;\n".to_owned(),
+        ),
+        ("src/inner.rs".to_owned(), "pub struct Inner;\n".to_owned()),
+        ("examples/sound.rs".to_owned(), "fn main() {}\n".to_owned()),
+        (
+            "examples/wide.rs".to_owned(),
+            format!("{repeated}fn main() {{}}\n"),
+        ),
+        ("examples/wide/hub.rs".to_owned(), hub),
+    ];
+    files.extend((0..260).map(|index| {
+        (
+            format!("examples/wide/n{index}.rs"),
+            "pub struct Leaf;\n".to_owned(),
+        )
+    }));
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "Root", "app#Root"),
+            ("src/inner.rs", "Inner", "app/inner#Inner"),
+            ("examples/sound.rs", "main", "sound#main"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("examples/wide.rs"));
+    assert!(!prepared.anchors.contains_key("examples/wide/n0.rs"));
+    let steps_max = super::shared::Work::of(files.len()).steps_max();
+    let (_, steps) = super::WALK_WORK.get();
+    assert!(steps <= steps_max + 2 * files.len(), "{steps}");
+}
+
+/// A package of one library file, with `ex/hub.rs` and the `leaves` files it includes
+/// once each. An example that includes the hub `n` times costs a walk `n * (leaves + 1)`
+/// steps beside its root, and `cargo check` builds it.
+fn hub_files(leaves: usize) -> Vec<(String, String)> {
+    let hub = (0..leaves)
+        .map(|index| format!("#[path = \"hub/n{index}.rs\"]\npub mod n{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let mut files = vec![
+        ("src/lib.rs".to_owned(), "pub struct Root;\n".to_owned()),
+        ("ex/hub.rs".to_owned(), hub),
+    ];
+    files.extend((0..leaves).map(|index| {
+        (
+            format!("ex/hub/n{index}.rs"),
+            "pub struct Leaf;\n".to_owned(),
+        )
+    }));
+    files
+}
+
+/// The source of an example that includes `ex/hub.rs` at `count` module paths.
+fn hub_example(count: usize) -> String {
+    let includes = (0..count)
+        .map(|index| format!("#[path = \"hub.rs\"]\nmod m{index};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    format!("{includes}fn main() {{}}\n")
+}
+
+#[test]
+fn a_refusal_past_the_spent_work_leaves_a_sound_example_its_addresses() {
+    // The examples of the successive refusals stand beside `wide`, which includes a hub
+    // of 150 files 80 times: 12081 steps for each read of its root and each walk of it.
+    // The first pass refuses `first` and `third`, and the second spends the work of the
+    // inventory inside `wide`. The closing pass refuses `second` and takes back what it
+    // placed: `sound` and the library keep their addresses, within twice the work.
+    let keep = "macro_rules! keep { ($($item:item)*) => { $( #[cfg(all())] $item )* } }\n";
+    let mut files = hub_files(150);
+    files.extend(
+        [
+            (
+                "ex/a.rs",
+                format!("{keep}keep! {{ mod a; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+            ),
+            (
+                "ex/b.rs",
+                format!("{keep}keep! {{ mod mid; }}\nfn main() {{}}\n"),
+            ),
+            (
+                "ex/c.rs",
+                format!("{keep}keep! {{ mod c; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+            ),
+            ("ex/mid.rs", "#[path = \"t.rs\"]\npub mod u;\n".to_owned()),
+            ("ex/t.rs", "#[path = \"b.rs\"]\npub mod back;\n".to_owned()),
+            ("ex/sound.rs", "fn main() {}\n".to_owned()),
+            ("ex/wide.rs", hub_example(80)),
+        ]
+        .map(|(path, source)| (path.to_owned(), source)),
+    );
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nautoexamples=false\n\
+         [[example]]\nname='first'\npath='ex/a.rs'\n\
+         [[example]]\nname='second'\npath='ex/b.rs'\n\
+         [[example]]\nname='third'\npath='ex/c.rs'\n\
+         [[example]]\nname='sound'\npath='ex/sound.rs'\n\
+         [[example]]\nname='wide'\npath='ex/wide.rs'\n",
+        &selected,
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "Root", "app#Root"),
+            ("ex/sound.rs", "main", "sound#main"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("ex/b.rs"));
+    assert!(!prepared.anchors.contains_key("ex/a.rs"));
+    let steps_max = super::shared::Work::of(files.len()).steps_max();
+    let (passes, steps) = super::WALK_WORK.get();
+    assert_eq!(passes, 3);
+    assert!(steps > steps_max, "{steps}");
+    assert!(steps <= 2 * steps_max + files.len(), "{steps}");
+}
+
+#[test]
+fn examples_that_spend_the_work_together_leave_the_library_its_addresses() {
+    // Each of ten examples includes a hub of 150 files 40 times: 6041 steps for the read
+    // of its root, far below the work of the inventory, and 60410 for the ten. The walks
+    // end within twice that work beside the steps of the library, which keeps its address.
+    let mut files = hub_files(150);
+    files.extend((0..10).map(|index| (format!("examples/e{index}.rs"), hub_example(40))));
+    for (path, _) in &mut files {
+        if let Some(rest) = path.strip_prefix("ex/") {
+            *path = format!("examples/{rest}");
+        }
+    }
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    assert_addresses(&prepared, &[("src/lib.rs", "Root", "app#Root")]);
+    let steps_max = super::shared::Work::of(files.len()).steps_max();
+    let (_, steps) = super::WALK_WORK.get();
+    assert!(steps > steps_max, "{steps}");
+    assert!(steps <= 2 * steps_max + files.len(), "{steps}");
+}
+
+#[test]
+fn the_closing_pass_takes_back_a_refused_example_by_its_journal_alone() {
+    // Each of eighty examples includes a hub of 30 files ten times: 311 steps for the
+    // read of its root and for its walk. The reads and the walks of the first pass spend
+    // the work inside one example. The closing pass reads the other roots again and walks
+    // them one by one, each on top of what every example before it placed, until its own
+    // steps end inside one more example. That one is taken back by the entries its walk
+    // added; the examples behind it are left out.
+    let mut files = hub_files(30);
+    files.extend((0..80).map(|index| (format!("ex/e{index}.rs"), hub_example(10))));
+    for (path, _) in &mut files {
+        if let Some(rest) = path.strip_prefix("ex/") {
+            *path = format!("examples/{rest}");
+        }
+    }
+    let selected = files
+        .iter()
+        .map(|(path, source)| (path.as_str(), source.as_str()))
+        .collect::<Vec<_>>();
+    let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+    assert_addresses(&prepared, &[("src/lib.rs", "Root", "app#Root")]);
+    let steps_max = super::shared::Work::of(files.len()).steps_max();
+    let (passes, steps) = super::WALK_WORK.get();
+    assert_eq!(passes, 2);
+    assert!(steps > steps_max, "{steps}");
+    assert!(steps <= 2 * steps_max + files.len(), "{steps}");
+
+    let seen = super::WALK_JOURNAL.get();
+    assert!(seen.targets > 40, "{seen:?}");
+    assert_eq!(seen.refused, 1, "{seen:?}");
+    // The walk of an example adds entries for its root and for the 310 module paths of
+    // the hub and its files; the walk before it holds those of every example it kept.
+    assert!(seen.added > 310, "{seen:?}");
+    assert_eq!(seen.taken, seen.added, "{seen:?}");
+    assert_eq!(seen.after, seen.before, "{seen:?}");
+    assert!(seen.before > 40 * 310, "{seen:?}");
+    assert!(seen.added < seen.before / 20, "{seen:?}");
+
+    let kept = (0..80)
+        .filter(|index| {
+            prepared
+                .anchors
+                .contains_key(&format!("examples/e{index}.rs"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kept.len(), seen.targets - 1, "{seen:?}");
+    let leaves = projected_addresses(&prepared, "examples/hub/n0.rs", "Leaf");
+    assert_eq!(leaves.len(), 10 * kept.len(), "{}", leaves.len());
+    for index in kept {
+        let expected = format!("rift://symbol/rust/e{index}/m9/n0#Leaf");
+        assert!(leaves.contains(&expected), "{expected}");
+    }
+}
+
+#[test]
+fn examples_refused_on_successive_walks_leave_a_sound_example_its_addresses() {
+    // `first` and `third` declare themselves through the `mod` item a transparent macro
+    // passes on, which only the walk itself reads: the first walk refuses both. Both
+    // include `ex/t.rs`, so the walk of `second` stops at that file, which they contest
+    // at other module paths. Without them it follows the file back to its own root, and
+    // the second walk refuses `second`. `sound` declares no module: every walk keeps it.
+    let keep = "macro_rules! keep { ($($item:item)*) => { $( #[cfg(all())] $item )* } }\n";
+    let (first, second, third) = (
+        format!("{keep}keep! {{ mod a; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+        format!("{keep}keep! {{ mod mid; }}\nfn main() {{}}\n"),
+        format!("{keep}keep! {{ mod c; }}\n#[path = \"t.rs\"]\nmod t;\nfn main() {{}}\n"),
+    );
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nautoexamples=false\n\
+         [[example]]\nname='first'\npath='ex/a.rs'\n\
+         [[example]]\nname='second'\npath='ex/b.rs'\n\
+         [[example]]\nname='third'\npath='ex/c.rs'\n\
+         [[example]]\nname='sound'\npath='ex/sound.rs'\n",
+        &[
+            ("src/lib.rs", "pub struct Root;\n"),
+            ("ex/a.rs", first.as_str()),
+            ("ex/b.rs", second.as_str()),
+            ("ex/c.rs", third.as_str()),
+            ("ex/mid.rs", "#[path = \"t.rs\"]\npub mod u;\n"),
+            ("ex/t.rs", "#[path = \"b.rs\"]\npub mod back;\n"),
+            ("ex/sound.rs", "fn main() {}\n"),
+        ],
+    );
+    assert_addresses(
+        &prepared,
+        &[
+            ("src/lib.rs", "Root", "app#Root"),
+            ("ex/sound.rs", "main", "sound#main"),
+        ],
+    );
+    assert!(!prepared.anchors.contains_key("ex/b.rs"));
+    let (passes, _) = super::WALK_WORK.get();
+    assert_eq!(passes, 3);
+}
+
+#[test]
+fn circular_examples_cost_one_more_walk_whatever_their_count() {
+    // Half of the examples declare themselves through `#[path]`, the other half through
+    // a `mod` item a transparent macro passes on, which only the walk itself reads. One
+    // walk finds every one of them, and one more walks the library without them.
+    let wrapped = |name: &str| {
+        format!(
+            "macro_rules! keep {{ ($($item:item)*) => {{ $( #[cfg(all())] $item )* }} }}\n\
+             keep! {{ mod {name}; }}\nfn main() {{}}\n"
+        )
+    };
+    for count in [4_usize, 8, 16] {
+        let mut files = vec![(
+            "src/lib.rs".to_owned(),
+            "pub struct Root;\nmod inner;\n".to_owned(),
+        )];
+        files.push(("src/inner.rs".to_owned(), "pub struct Inner;\n".to_owned()));
+        for index in 0..count {
+            let name = format!("e{index}");
+            let source = if index % 2 == 0 {
+                format!("#[path = \"{name}.rs\"]\nmod again;\nfn main() {{}}\n")
+            } else {
+                wrapped(&name)
+            };
+            files.push((format!("examples/{name}.rs"), source));
+        }
+        let selected = files
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect::<Vec<_>>();
+        let prepared = prepared_project("[package]\nname='app'\nversion='0.1.0'\n", &selected);
+        assert_addresses(
+            &prepared,
+            &[
+                ("src/lib.rs", "Root", "app#Root"),
+                ("src/inner.rs", "Inner", "app/inner#Inner"),
+            ],
+        );
+        let (passes, steps) = super::WALK_WORK.get();
+        assert_eq!(passes, 2, "{count} examples");
+        // The read of the target roots takes two steps for each example that names itself
+        // through `#[path]` and one for each other one. The first pass takes the two
+        // library files and the root of each example the walk itself refuses, the second
+        // the library files alone.
+        assert_eq!(steps, 2 * count + 4, "{count} examples");
+    }
+}
+
+#[test]
+fn targets_of_two_names_at_one_root_address_it_under_each_name() {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\n\
+         [[bin]]\nname='first'\npath='src/main.rs'\n\
+         [[bin]]\nname='second-tool'\npath='src/main.rs'\n",
+        &[
+            ("src/main.rs", "mod cli;\nfn main() {}\n"),
+            ("src/cli.rs", "pub fn parse() {}\n"),
+        ],
+    );
+    assert!(prepared.outside_modules.is_empty());
+    assert_projected(
+        &prepared,
+        "src/main.rs",
+        "main",
+        &["first#main", "second_tool#main"],
+    );
+    assert_projected(
+        &prepared,
+        "src/cli.rs",
+        "parse",
+        &["first/cli#parse", "second_tool/cli#parse"],
+    );
 }
 
 #[test]
@@ -3653,7 +4702,7 @@ fn files_no_target_reaches_sit_outside_namespaces() {
 }
 
 #[test]
-fn a_target_with_parse_errors_reaches_its_valid_modules() {
+fn a_binary_with_parse_errors_keeps_identities_of_its_valid_modules() {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
@@ -3672,13 +4721,10 @@ fn a_target_with_parse_errors_reaches_its_valid_modules() {
         &origin,
         false,
     );
+    assert!(prepared.outside_modules.is_empty());
     assert_eq!(
-        prepared
-            .outside_modules
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["src/a.rs", "src/a/b.rs", "src/main.rs"]
+        prepared.anchors["src/a/b.rs"]["run"].as_str(),
+        "rift://symbol/rust/crate_root/a/b#run"
     );
 }
 
@@ -3759,19 +4805,20 @@ fn modules_inside_error_subtrees_are_not_followed() {
             &origin,
             false,
         );
-        assert!(!prepared.anchors.contains_key("src/hidden.rs"));
-        if root == "src/lib.rs" {
-            assert!(!prepared.outside_modules.contains("src/hidden.rs"));
-            assert!(prepared.anchors.contains_key("src/a.rs"));
-        } else {
-            assert!(prepared.outside_modules.contains("src/hidden.rs"));
-            assert!(prepared.outside_modules.contains("src/a.rs"));
-        }
+        assert!(!prepared.anchors.contains_key("src/hidden.rs"), "{root}");
+        assert!(prepared.anchors.contains_key("src/a.rs"), "{root}");
+        // Only a library walk can hide library items, so a module hidden in the binary
+        // stays exempt.
+        assert_eq!(
+            prepared.outside_modules.contains("src/hidden.rs"),
+            root == "src/main.rs",
+            "{root}"
+        );
     }
 }
 
 #[test]
-fn library_and_binary_with_parse_errors_keep_the_shared_module_library_identity() {
+fn library_and_binary_with_parse_errors_share_one_crate_namespace() {
     let origin = ContributionOrigin::new(
         Some(SourceLocation::Project { package: None }),
         SourceKind::Authored,
@@ -3794,10 +4841,7 @@ fn library_and_binary_with_parse_errors_keep_the_shared_module_library_identity(
         prepared.anchors["src/shared.rs"]["Sender"].as_str(),
         "rift://symbol/rust/crate_root/shared#Sender"
     );
-    assert_eq!(
-        prepared.outside_modules.into_iter().collect::<Vec<_>>(),
-        ["src/main.rs"]
-    );
+    assert!(prepared.outside_modules.is_empty());
 }
 
 #[test]

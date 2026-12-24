@@ -332,7 +332,7 @@ impl<'source> Namespaces<'source> {
             .lookup(file, position, prefix, Namespace::Type, work)
             .filter(|owner| RustSymbolKind::Enum.matches(owner.symbol.kind))
         {
-            let mut member = owner.admitted_path()?;
+            let mut member = self.key_path(owner)?;
             member.push(name.clone());
             let variant = self.values.get(&member).copied().flatten()?;
             return (RustSymbolKind::Variant.matches(variant.symbol.kind)

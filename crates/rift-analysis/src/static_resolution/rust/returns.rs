@@ -8,7 +8,7 @@ use std::sync::Arc;
 use get_size2::GetSizeTracker;
 use rift_syntax::ByteRange;
 
-use super::{CallableReturn, File, Namespaces, Target, Work};
+use super::{CallableReturn, File, Namespaces, ReadCrate, Target, Work};
 
 // Return owners share the overall replay budget with primary and namespace tables.
 const RETAINED_BYTES_MAX: usize = 2 * 1024 * 1024;
@@ -21,6 +21,18 @@ struct Row {
     owner_file: u32,
     owner_symbol: u32,
     written: ByteRange,
+    ended: Ended,
+}
+
+/// The crate a declared type resolves in, among those that compile the owner's file.
+#[derive(Debug, Clone, Copy)]
+enum Ended {
+    /// The crate that reads the declared type.
+    Reader,
+    /// The own crate of the owner's file.
+    Own,
+    /// The crate at this position among the crate contexts of the owner's file.
+    Context(u32),
 }
 
 #[derive(Debug)]
@@ -80,12 +92,20 @@ impl PreparedReturns {
                     .facts
                     .symbols()
                     .element_offset(returned.owner.symbol)?;
+                let ended = match returned.ended {
+                    None => Ended::Reader,
+                    Some(ended) if ended.path != returned.owner.file.path.as_str() => return None,
+                    Some(ended) => ended.context.map_or(Some(Ended::Own), |context| {
+                        u32::try_from(context).ok().map(Ended::Context)
+                    })?,
+                };
                 Some(Row {
                     file: ordinal(path)?,
                     name,
                     owner_file: ordinal(returned.owner.file.path.as_str())?,
                     owner_symbol: u32::try_from(owner_symbol).ok()?,
                     written: returned.written,
+                    ended,
                 })
             })
             .collect::<Option<Box<[_]>>>()?;
@@ -117,6 +137,15 @@ impl PreparedReturns {
                     CallableReturn {
                         owner: Target { file, symbol },
                         written: row.written,
+                        ended: match row.ended {
+                            Ended::Reader => None,
+                            Ended::Own => Some(None),
+                            Ended::Context(context) => Some(Some(context as usize)),
+                        }
+                        .map(|context| ReadCrate {
+                            path: file.path.as_str(),
+                            context,
+                        }),
                     },
                 ))
             })

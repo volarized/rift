@@ -63,6 +63,34 @@ pub(super) enum ExternCallee<'source> {
     Runtime(Vec<String>),
 }
 
+/// One crate among those that compile a file: the crate a call is read in, the crate that
+/// declares its callee, or the crate of the value it returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadCrate<'source> {
+    path: &'source str,
+    /// The position among the file's crate contexts; `None` is the file's own crate.
+    context: Option<usize>,
+}
+
+impl<'source> ReadCrate<'source> {
+    /// The crate `file` is read in.
+    pub(super) fn reader(file: &File<'source>) -> Self {
+        Self {
+            path: file.document.path.as_str(),
+            context: file.rust_crate_context,
+        }
+    }
+
+    /// The own crate of the file that declares `target`: the one a dependent names by
+    /// its crate name.
+    fn own(target: Target<'source>) -> Self {
+        Self {
+            path: target.file.path.as_str(),
+            context: None,
+        }
+    }
+}
+
 /// Qualified Rust declarations grouped by their admitted crate and module path.
 #[derive(Default)]
 pub(super) struct Namespaces<'source> {
@@ -79,10 +107,19 @@ pub(super) struct Namespaces<'source> {
     fields: BTreeMap<Vec<String>, Option<Target<'source>>>,
     exported_macros: BTreeMap<Vec<String>, Option<Target<'source>>>,
     calls: BTreeMap<&'source str, StaticCallLookup<'source>>,
-    field_types: BTreeMap<Vec<String>, Target<'source>>,
+    field_types: BTreeMap<Vec<String>, FieldType<'source>>,
+    /// The nominal type of each field of a file in each other crate that declares it, by
+    /// the position of that crate among the file's crate contexts.
+    context_field_types: BTreeMap<(&'source str, usize, ByteRange), FieldType<'source>>,
     bounds: BTreeMap<(&'source str, ByteRange), Vec<ByteRange>>,
     unavailable: BTreeSet<(&'source str, ByteRange)>,
     return_owners: BTreeMap<(&'source str, ByteRange), CallableReturn<'source>>,
+    /// The return owners of each shared placement, read in the crate of that placement.
+    shared_return_owners:
+        BTreeMap<(&'source str, &'source SymbolAddress, ByteRange), CallableReturn<'source>>,
+    /// The return owners of each file in each other crate that declares it, by the
+    /// position of that crate among the file's crate contexts.
+    context_return_owners: BTreeMap<(&'source str, usize, ByteRange), CallableReturn<'source>>,
     local_deref: BTreeMap<deref::WrapperKey<'source>, Option<deref::Implementation<'source>>>,
     referents: BTreeMap<(&'source str, ByteRange), (Target<'source>, Target<'source>)>,
     conditional_modules: BTreeSet<Vec<String>>,
@@ -90,7 +127,17 @@ pub(super) struct Namespaces<'source> {
     /// Module path of each selected file.
     bases: BTreeSet<Vec<String>>,
     modules: BTreeMap<Vec<String>, Option<Target<'source>>>,
+    /// The files at the root of each crate name's module tree.
+    root_files: BTreeMap<String, BTreeSet<&'source str>>,
+    /// The crate root of each crate name and each target crate key: `None` when library
+    /// roots of several packages share the name.
     crate_roots: BTreeMap<String, Option<&'source str>>,
+    /// The crate keys of the files of a target that shares its crate name with another
+    /// crate, its own first: see [`local_crates::crate_modules`].
+    crate_keys: BTreeMap<&'source str, Vec<String>>,
+    /// The module paths of a file in each crate that declares it other than its own, in
+    /// the order of its crate keys after the first.
+    crate_contexts: BTreeMap<&'source str, Vec<FileModulePaths<'source>>>,
     local_crates: local_crates::LocalCrates,
     pub(super) emissions: Arc<Emissions>,
     pub(super) imports: Arc<Imports>,
@@ -130,23 +177,60 @@ enum Namespace {
 
 #[derive(Clone, Copy)]
 enum GlobTarget<'source> {
-    Resolved(Target<'source>),
+    /// The one declaration the glob imports, with the crate its path ends in.
+    Resolved(Target<'source>, ReadCrate<'source>),
     Ambiguous,
 }
 
 impl<'source> GlobTarget<'source> {
     fn target(self) -> Option<Target<'source>> {
+        self.in_crate().map(|(target, _)| target)
+    }
+
+    fn in_crate(self) -> Option<(Target<'source>, ReadCrate<'source>)> {
         match self {
-            Self::Resolved(target) => Some(target),
+            Self::Resolved(target, ended) => Some((target, ended)),
             Self::Ambiguous => None,
         }
     }
+}
+
+/// A declaration found below a glob-imported head, in the crate that glob import ends in
+/// unless the rest of the path leaves the crate `reader` that reads it.
+fn ended_through<'source>(
+    reader: ReadCrate<'source>,
+    imported: Option<ReadCrate<'source>>,
+    (target, ended): (Target<'source>, ReadCrate<'source>),
+) -> (Target<'source>, ReadCrate<'source>) {
+    let ended = match imported {
+        Some(imported) if ended == reader => imported,
+        _ => ended,
+    };
+    (target, ended)
 }
 
 #[derive(Clone, Copy)]
 struct CallableReturn<'source> {
     owner: Target<'source>,
     written: ByteRange,
+    /// The crate the declared type resolves in, when it leaves the crate that reads it.
+    ended: Option<ReadCrate<'source>>,
+}
+
+impl<'source> CallableReturn<'source> {
+    /// The crate of the returned value when `declared` declares the callable: the crate
+    /// its declared type resolves in.
+    pub(super) fn owner_crate(&self, declared: ReadCrate<'source>) -> ReadCrate<'source> {
+        self.ended.unwrap_or(declared)
+    }
+}
+
+/// The nominal type a field declares, read in one crate that declares the field.
+#[derive(Clone, Copy)]
+struct FieldType<'source> {
+    owner: Target<'source>,
+    /// The crate the declared type resolves in, when it leaves the crate that reads it.
+    ended: Option<ReadCrate<'source>>,
 }
 
 impl<'source> Namespaces<'source> {
@@ -156,11 +240,22 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.edge_type_target_in_crate(file, range, work)
+            .map(|(target, _)| target)
+    }
+
+    /// The type a written type path names, with the crate the path ends in.
+    pub(super) fn edge_type_target_in_crate(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         if file.conditional(range) || replaced_item_use(file, range) {
             return None;
         }
         self.module(file, range.start, work)?;
-        self.type_target(file, range, work)
+        self.type_target_in_crate(file, range, work)
     }
 
     fn type_target(
@@ -169,15 +264,27 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.type_target_in_crate(file, range, work)
+            .map(|(target, _)| target)
+    }
+
+    fn type_target_in_crate(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let reader = ReadCrate::reader(file);
+        let read = |target| (target, reader);
         if let Some(target) = file.target_at(range)
             && structural_owner(target)
         {
-            return self.available(target).then_some(target);
+            return self.available(target).then_some(read(target));
         }
         if RustKeyword::SelfType.matches(file.text(range)?)
             && let Some(owner) = self.structural_self(file, range.start)
         {
-            return Some(owner);
+            return Some(read(owner));
         }
         if file.text(range)?.starts_with('(') {
             let crate_name = self.module(file, range.start, work)?.first()?.clone();
@@ -187,28 +294,35 @@ impl<'source> Namespaces<'source> {
                 .get(&(crate_name, name))
                 .copied()
                 .flatten()
-                .filter(|target| self.available(*target));
+                .filter(|target| self.available(*target))
+                .map(read);
         }
         let parts = path_segments(file.text(range)?, work)?;
         if let [head, name] = parts.as_slice()
             && RustKeyword::SelfType.matches(head)
             && let Some(target) = Self::associated_type(file, range.start, name)
         {
-            return self.available(target).then_some(target);
+            return self.available(target).then_some(read(target));
         }
         if let [name] = parts.as_slice()
             && let Some(target) = self.local_type(file, range.start, name, work).ok()?
         {
-            return self.available(target).then_some(target);
+            return self.available(target).then_some(read(target));
         }
-        let path = self.resolved_path(file, range.start, &parts, work)?;
-        self.lookup(file, range.start, &path, Namespace::Type, work)
+        let (path, imported) = self.resolved_path_in_crate(file, range.start, &parts, work)?;
+        self.lookup_in_crate(file, range.start, &path, Namespace::Type, work)
+            .map(|found| ended_through(reader, imported, found))
             .or_else(|| {
-                self.members.get(&path).copied().flatten().filter(|target| {
-                    !self.types.contains_key(&path)
-                        && target.symbol.kinds.contains(&SymbolKind::Type)
-                        && self.available(*target)
-                })
+                self.members
+                    .get(&path)
+                    .copied()
+                    .flatten()
+                    .filter(|target| {
+                        !self.types.contains_key(&path)
+                            && target.symbol.kinds.contains(&SymbolKind::Type)
+                            && self.available(*target)
+                    })
+                    .map(read)
             })
     }
 
@@ -337,6 +451,7 @@ impl<'source> Namespaces<'source> {
             ..Self::default()
         };
         let files = files.as_ref();
+        let targets = crate::analyzer::module::cargo_targets(input, files);
         rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_rust_modules",
@@ -345,8 +460,10 @@ impl<'source> Namespaces<'source> {
                     component = "analysis",
                     operation = "analysis.static_rust_module_selection",
                     {
-                        let mut alternatives = unadmitted_alternatives(files, work);
-                        alternatives.extend(unadmitted_chain_modules(files, work));
+                        let chain = unadmitted_chain_modules(files, work);
+                        let (alternatives, keys) =
+                            local_crates::crate_modules(input, files, chain, &targets, work);
+                        namespaces.crate_keys = keys;
                         alternatives
                     }
                 );
@@ -379,9 +496,13 @@ impl<'source> Namespaces<'source> {
             component = "analysis",
             operation = "analysis.static_rust_imports",
             {
+                namespaces.crate_roots =
+                    local_crates::crate_roots(std::mem::take(&mut namespaces.root_files), work);
                 namespaces.local_crates = local_crates::LocalCrates::from_manifests(
                     input,
                     &namespaces.crate_roots,
+                    &targets,
+                    &namespaces.crate_keys,
                     files,
                     work,
                 )?;
@@ -397,7 +518,246 @@ impl<'source> Namespaces<'source> {
             previous,
             shared.is_empty() && input.namespace().is_local(),
         )?;
+        namespaces.index_shared_members(shared, input, admitted_binding, work);
+        namespaces.index_context_returns(files, input, admitted_binding, work);
         Some(namespaces)
+    }
+
+    /// Adds the inherent methods and associated functions of each shared source under the
+    /// type their implementation names in the crate of that placement, so a receiver or a
+    /// type path there selects the member of its own crate. The declared return type of
+    /// each callable there names its owner in that crate as well.
+    fn index_shared_members(
+        &mut self,
+        shared: &'source [StaticSource<'source>],
+        input: &crate::ModulePlacementInput<'_>,
+        admitted_binding: &impl Fn(Target<'source>) -> bool,
+        work: &mut Work,
+    ) {
+        if shared.is_empty() {
+            return;
+        }
+        let configurations = crate::analyzer::module::RustConfigurations::new(input);
+        for document in shared {
+            work.charge();
+            let Some(facts) = super::admitted_facts(document) else {
+                continue;
+            };
+            let configuration = configurations.file(document.path.as_str());
+            let Some(file) = File::new(
+                document,
+                facts,
+                Some(&configuration),
+                admitted_binding,
+                work,
+            ) else {
+                return;
+            };
+            for symbol in document.facts.symbols() {
+                work.charge();
+                if !symbol.kinds.contains(&SymbolKind::Callable)
+                    || file.conditional(symbol.item_range)
+                {
+                    continue;
+                }
+                let Some(implementation) = inherent_member(&file, symbol) else {
+                    continue;
+                };
+                let target = Target {
+                    file: document,
+                    symbol,
+                };
+                if !admitted_binding(target) {
+                    continue;
+                }
+                let Some(mut path) = self
+                    .type_target(&file, implementation.type_path, work)
+                    .and_then(|owner| self.key_path(owner))
+                else {
+                    continue;
+                };
+                path.push(symbol.name.clone());
+                insert(&mut self.members, path.clone(), target);
+                self.methods.entry(path).or_default().push(Method {
+                    target,
+                    implementation,
+                });
+            }
+            let Some(module) = document.placement.module() else {
+                continue;
+            };
+            for &(name, result) in file.facts.declared_types() {
+                work.charge();
+                if let Some(returned) = self.declared_return(&file, name, result, work) {
+                    self.shared_return_owners
+                        .insert((document.path.as_str(), module, name), returned);
+                }
+            }
+        }
+    }
+
+    /// Reads the declared return type of each callable, and the nominal type of each field,
+    /// of a file another crate declares as well in that crate: a library and the binary
+    /// named after its package share one crate name, and each resolves the type in its own
+    /// module tree.
+    fn index_context_returns(
+        &mut self,
+        files: &BTreeMap<&'source str, File<'source>>,
+        input: &crate::ModulePlacementInput<'_>,
+        admitted_binding: &impl Fn(Target<'source>) -> bool,
+        work: &mut Work,
+    ) {
+        if self.crate_contexts.is_empty() {
+            return;
+        }
+        let configurations = crate::analyzer::module::RustConfigurations::new(input);
+        let contexts = self
+            .crate_contexts
+            .iter()
+            .map(|(&path, contexts)| (path, contexts.len()))
+            .collect::<Vec<_>>();
+        for (path, count) in contexts {
+            work.charge();
+            let Some(primary) = files.get(path) else {
+                continue;
+            };
+            let field = |symbol: &SyntaxSymbol| RustSymbolKind::Field.matches(symbol.kind);
+            if primary.facts.declared_types().is_empty()
+                && !primary.document.facts.symbols().iter().any(field)
+            {
+                continue;
+            }
+            let configuration = configurations.file(path);
+            for context in 0..count {
+                let Some(mut file) = File::new(
+                    primary.document,
+                    primary.facts,
+                    Some(&configuration),
+                    admitted_binding,
+                    work,
+                ) else {
+                    return;
+                };
+                file.rust_crate_context = Some(context);
+                for &(name, result) in file.facts.declared_types() {
+                    work.charge();
+                    if let Some(returned) = self.declared_return(&file, name, result, work) {
+                        self.context_return_owners
+                            .insert((path, context, name), returned);
+                    }
+                }
+                for symbol in primary
+                    .document
+                    .facts
+                    .symbols()
+                    .iter()
+                    .filter(|symbol| field(symbol))
+                {
+                    work.charge();
+                    let target = Target {
+                        file: primary.document,
+                        symbol,
+                    };
+                    if let Some(name) = symbol.name_range
+                        && self.available(target)
+                        && let Some(declared) = self.declared_field_type(&file, target, work)
+                    {
+                        self.context_field_types
+                            .insert((path, context, name), declared);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The position, among the crate contexts of the file that declares `callable`, of the
+    /// crate `declared`; `None` when that is the file's own crate. A file read in its own
+    /// crate is read under its first crate key, a binary root included.
+    fn callable_context(
+        &self,
+        declared: ReadCrate<'source>,
+        callable: Target<'source>,
+    ) -> Option<usize> {
+        let keys = self.crate_keys.get(declared.path)?;
+        let key = keys.get(declared.context.map_or(0, |context| context + 1))?;
+        self.crate_keys
+            .get(callable.file.path.as_str())?
+            .iter()
+            .position(|other| other == key)?
+            .checked_sub(1)
+    }
+
+    /// The crate under the crate key `key` among those that compile the file of `target`.
+    fn keyed_crate(&self, target: Target<'source>, key: &str) -> ReadCrate<'source> {
+        let path = target.file.path.as_str();
+        ReadCrate {
+            path,
+            context: self
+                .crate_keys
+                .get(path)
+                .and_then(|keys| keys.iter().position(|other| other == key))
+                .and_then(|position| position.checked_sub(1)),
+        }
+    }
+
+    /// The return owner of a callable in the crate `declared` that declares it for the
+    /// call: the one of its own placement for a shared source, the one of that crate for a
+    /// file it declares beside the file's own crate, and the one of the callable's own
+    /// crate otherwise.
+    fn returned(
+        &self,
+        declared: ReadCrate<'source>,
+        callable: Target<'source>,
+    ) -> Option<&CallableReturn<'source>> {
+        let path = callable.file.path.as_str();
+        let name = callable.symbol.name_range?;
+        if let Some(context) = self.callable_context(declared, callable) {
+            return self.context_return_owners.get(&(path, context, name));
+        }
+        if let Some(module) = callable.file.placement.module()
+            && self.shared_files.contains_key(&(path, module))
+        {
+            return self.shared_return_owners.get(&(path, module, name));
+        }
+        self.return_owners.get(&(path, name))
+    }
+
+    /// The owner the declared type `result` of the callable or field named at `name`
+    /// selects in the crate `file` is read in.
+    fn declared_return(
+        &self,
+        file: &File<'source>,
+        name: ByteRange,
+        result: ByteRange,
+        work: &mut Work,
+    ) -> Option<CallableReturn<'source>> {
+        if file.declared_types.get(&name).copied().flatten() != Some(result)
+            || file.conditional(result)
+        {
+            return None;
+        }
+        let callable = file.target_at(name).filter(|target| {
+            target.symbol.kinds.contains(&SymbolKind::Callable)
+                || RustSymbolKind::Field.matches(target.symbol.kind)
+        })?;
+        let reader = ReadCrate::reader(file);
+        let (owner, ended) = self
+            .edge_type_target_in_crate(file, result, work)
+            .or_else(|| {
+                if !RustKeyword::SelfType.matches(file.text(result)?) {
+                    return None;
+                }
+                file.qualified_target(callable.symbol.container.as_deref()?)
+                    .filter(|target| {
+                        RustSymbolKind::Trait.matches(target.symbol.kind) && self.available(*target)
+                    })
+                    .map(|target| (target, reader))
+            })?;
+        Some(CallableReturn {
+            owner,
+            written: result,
+            ended: (ended != reader).then_some(ended),
+        })
     }
 
     fn prepare_members(
@@ -472,37 +832,9 @@ impl<'source> Namespaces<'source> {
         }) {
             self.admit_calls(path, file.facts, work);
             for &(name, result) in file.facts.declared_types() {
-                if file.declared_types.get(&name).copied().flatten() != Some(result) {
-                    continue;
-                }
                 work.charge();
-                if file.conditional(result) {
-                    continue;
-                }
-                let Some(callable) = file.target_at(name).filter(|target| {
-                    target.symbol.kinds.contains(&SymbolKind::Callable)
-                        || RustSymbolKind::Field.matches(target.symbol.kind)
-                }) else {
-                    continue;
-                };
-                let owner = self.edge_type_target(file, result, work).or_else(|| {
-                    if !RustKeyword::SelfType.matches(file.text(result)?) {
-                        return None;
-                    }
-                    file.qualified_target(callable.symbol.container.as_deref()?)
-                        .filter(|target| {
-                            RustSymbolKind::Trait.matches(target.symbol.kind)
-                                && self.available(*target)
-                        })
-                });
-                if let Some(owner) = owner {
-                    self.return_owners.insert(
-                        (path, name),
-                        CallableReturn {
-                            owner,
-                            written: result,
-                        },
-                    );
+                if let Some(returned) = self.declared_return(file, name, result, work) {
+                    self.return_owners.insert((path, name), returned);
                 }
             }
         }
@@ -640,7 +972,7 @@ impl<'source> Namespaces<'source> {
                 if let Some(implementation) = inherent_member(file, target.symbol)
                     && let Some(owner) = self.type_target(file, implementation.type_path, work)
                 {
-                    let mut canonical = owner.admitted_path()?;
+                    let mut canonical = self.key_path(owner)?;
                     canonical.push(target.symbol.name.clone());
                     Some(canonical)
                 } else {
@@ -673,9 +1005,10 @@ impl<'source> Namespaces<'source> {
                 work.charge();
                 let file = files.get(method.target.file.path.as_str())?;
                 let range = method.implementation.type_path;
+                // The crate key tells the binary named after its package from the library.
                 let canonical = self
                     .type_target(file, range, work)
-                    .and_then(Target::admitted_path);
+                    .and_then(|owner| self.key_path(owner));
                 let canonical = if let Some(mut canonical) = canonical {
                     canonical.push(path.last()?.clone());
                     Some(canonical)
@@ -686,7 +1019,7 @@ impl<'source> Namespaces<'source> {
                     relocations.record(&path, canonical.as_deref());
                 }
                 if let Some(canonical) = canonical {
-                    methods.entry(canonical).or_default().push(method);
+                    push_method(methods.entry(canonical).or_default(), method);
                 }
             }
         }
@@ -708,27 +1041,59 @@ impl<'source> Namespaces<'source> {
                 continue;
             };
             let file = files.get(target.file.path.as_str())?;
-            // Function-pointer annotations describe an invocation's return owner,
-            // not a nominal value stored in the field itself.
-            if target
-                .symbol
-                .name_range
-                .is_some_and(|name| file.declared_types.contains_key(&name))
-            {
-                continue;
-            }
-            let reference = file.facts.references().iter().find(|reference| {
-                reference.role == rift_core::ReferenceRole::Type
-                    && target.symbol.item_range.encloses(reference.target)
-            });
-            if let Some(reference) = reference
-                && let Some(owner) = self.edge_type_target(file, reference.target, work)
-            {
-                types.insert(path.clone(), owner);
+            if let Some(declared) = self.declared_field_type(file, target, work) {
+                types.insert(path.clone(), declared);
             }
         }
         self.field_types = types;
         Some(())
+    }
+
+    /// The nominal type the field `field` declares in the crate `file` is read in.
+    fn declared_field_type(
+        &self,
+        file: &File<'source>,
+        field: Target<'source>,
+        work: &mut Work,
+    ) -> Option<FieldType<'source>> {
+        // Function-pointer annotations describe an invocation's return owner,
+        // not a nominal value stored in the field itself.
+        if field
+            .symbol
+            .name_range
+            .is_some_and(|name| file.declared_types.contains_key(&name))
+        {
+            return None;
+        }
+        let reference = file.facts.references().iter().find(|reference| {
+            reference.role == rift_core::ReferenceRole::Type
+                && field.symbol.item_range.encloses(reference.target)
+        })?;
+        let reader = ReadCrate::reader(file);
+        let (owner, ended) = self.edge_type_target_in_crate(file, reference.target, work)?;
+        Some(FieldType {
+            owner,
+            ended: (ended != reader).then_some(ended),
+        })
+    }
+
+    /// The nominal type of the field `field` at `path`, read in the crate `declared` that
+    /// declares the field for the value, with the crate that type resolves in.
+    pub(super) fn field_type(
+        &self,
+        declared: ReadCrate<'source>,
+        field: Target<'source>,
+        path: &[String],
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let read = match self.callable_context(declared, field) {
+            Some(context) => self.context_field_types.get(&(
+                field.file.path.as_str(),
+                context,
+                field.symbol.name_range?,
+            )),
+            None => self.field_types.get(path),
+        }?;
+        Some((read.owner, read.ended.unwrap_or(declared)))
     }
 
     fn index_shared(
@@ -761,7 +1126,7 @@ impl<'source> Namespaces<'source> {
                 file: document,
                 symbol,
             };
-            let Some(path) = target.admitted_path() else {
+            let Some(path) = self.key_path(target) else {
                 continue;
             };
             if !admitted_binding(target) {
@@ -797,6 +1162,20 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
         depth: usize,
     ) -> Option<Target<'source>> {
+        self.call_in_crate(file, call, work, depth)
+            .map(|(target, _)| target)
+    }
+
+    /// The callable a call names, with the crate that declares it for this call: the
+    /// crate the path of the call ends in, the crate of a method's receiver, or the own
+    /// crate of a callable the call names through a dependency.
+    fn call_in_crate(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+        depth: usize,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         if depth == 0 {
             return None;
         }
@@ -804,18 +1183,22 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         self.module(file, call.range.start, work)?;
-        match call.callee {
-            StaticCallee::Direct => self
-                .direct_call(file, call, work)
-                .or_else(|| self.local_crate_call(file, call, work)),
-            StaticCallee::Qualified => self
-                .qualified_call(file, call, work)
-                .or_else(|| self.local_crate_call(file, call, work)),
+        let own = match call.callee {
+            StaticCallee::Direct => self.direct_call(file, call, work),
+            StaticCallee::Qualified => self.qualified_call(file, call, work),
             StaticCallee::Member { receiver, member } => {
                 self.receiver_method_at_depth(file, receiver, file.text(member)?, work, depth)
             }
-            StaticCallee::Unsupported | StaticCallee::Constructor => None,
+            StaticCallee::Unsupported | StaticCallee::Constructor => return None,
+        };
+        if own.is_some() {
+            return own;
         }
+        if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
+            return None;
+        }
+        self.local_crate_call(file, call, work)
+            .map(|target| (target, ReadCrate::own(target)))
     }
 
     pub(super) fn import(
@@ -824,9 +1207,20 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.import_in_crate(file, range, work)
+            .map(|(target, _)| target)
+    }
+
+    /// The declaration a `use` path names, with the crate the path ends in.
+    fn import_in_crate(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let path = self.import_path(file, range, work)?;
-        self.lookup(file, range.start, &path, Namespace::Value, work)
-            .or_else(|| self.lookup(file, range.start, &path, Namespace::Type, work))
+        self.lookup_in_crate(file, range.start, &path, Namespace::Value, work)
+            .or_else(|| self.lookup_in_crate(file, range.start, &path, Namespace::Type, work))
     }
 
     fn import_path(
@@ -850,7 +1244,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let path = self.module(file, range.start, work)?;
-        let namespace = self.files.get(file.document.path.as_str())?;
+        let namespace = self.file_module_paths(file)?;
         let scope = namespace
             .inline
             .iter()
@@ -1051,7 +1445,9 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let reader = ReadCrate::reader(file);
+        let read = |target| (target, reader);
         let name = file.text(call.callee_range)?;
         let position = call.range.start;
         let (module, inline_scope) = self.module_with_scope(file, position, work)?;
@@ -1071,40 +1467,44 @@ impl<'source> Namespaces<'source> {
                 Some(Self::binding_scope(file, binding.scope)),
                 work,
             ) {
-                return imported.target().filter(callable_value);
+                return imported
+                    .in_crate()
+                    .filter(|(target, _)| callable_value(target));
             }
 
             return match binding.kind {
-                StaticBindingKind::Local => {
-                    Self::local_callable(file, binding.name).filter(|target| {
+                StaticBindingKind::Local => Self::local_callable(file, binding.name)
+                    .filter(|target| {
                         !file.is_module_item(target.symbol)
                             || inline_scope.or_else(|| {
                                 crate::analyzer::module::rust_file_scope(file.document.source)
                             }) == Some(binding.scope)
                     })
-                }
-                StaticBindingKind::RustUse { path } => {
-                    self.import(file, path, work).filter(callable_value)
-                }
+                    .map(read),
+                StaticBindingKind::RustUse { path } => self
+                    .import_in_crate(file, path, work)
+                    .filter(|(target, _)| callable_value(target)),
                 _ => None,
             };
         }
         let mut path = module.to_vec();
         path.push(name.to_owned());
-        if let Some(target) = self.lookup(file, position, &path, Namespace::Value, work) {
-            return Some(target);
+        if let Some(found) = self.lookup_in_crate(file, position, &path, Namespace::Value, work) {
+            return Some(found);
         }
         if let Some(imported) = self.glob_target(file, position, name, Namespace::Value, None, work)
         {
-            return imported.target().filter(callable_value);
+            return imported
+                .in_crate()
+                .filter(|(target, _)| callable_value(target));
         }
         // A tuple constructor can also be named by an admitted type path.
         if let Some(target) = self.local_type(file, position, name, work).ok()? {
             return (RustSymbolKind::Struct.matches(target.symbol.kind) && self.available(target))
-                .then_some(target);
+                .then_some(read(target));
         }
-        self.lookup(file, position, &path, Namespace::Type, work)
-            .filter(|target| RustSymbolKind::Struct.matches(target.symbol.kind))
+        self.lookup_in_crate(file, position, &path, Namespace::Type, work)
+            .filter(|(target, _)| RustSymbolKind::Struct.matches(target.symbol.kind))
     }
 
     fn local_callable(file: &File<'source>, range: ByteRange) -> Option<Target<'source>> {
@@ -1120,10 +1520,14 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-    ) -> Option<Target<'source>> {
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let reader = ReadCrate::reader(file);
+        let read = |target| (target, reader);
         let written = file.text(call.callee_range)?;
         if let Some(cast) = trait_cast(written, call.callee_range.start, work) {
-            return self.trait_cast_call(file, call.range.start, &cast, work);
+            return self
+                .trait_cast_call(file, call.range.start, &cast, work)
+                .map(read);
         }
         let parts = path_segments(written, work)?;
         let position = call.range.start;
@@ -1132,7 +1536,7 @@ impl<'source> Namespaces<'source> {
             && let Some(target) = self.local_type(file, position, name, work).ok()?
         {
             return (RustSymbolKind::Struct.matches(target.symbol.kind) && self.available(target))
-                .then_some(target);
+                .then_some(read(target));
         }
         if let [head, member] = parts.as_slice()
             && RustKeyword::SelfType.matches(head)
@@ -1142,37 +1546,47 @@ impl<'source> Namespaces<'source> {
             if self.standard_associated(file, owner, member, work)? {
                 return None;
             }
-            return self.inherent_method(
-                file,
-                position,
-                (owner, member),
-                ArgumentSite::Enclosing,
-                work,
-            );
+            return self
+                .inherent_method(
+                    file,
+                    position,
+                    (owner, member),
+                    ArgumentSite::Enclosing,
+                    work,
+                )
+                .map(read);
         }
         if let [parameter, member] = parts.as_slice()
             && let Binding::Found(binding) =
                 file.binding(parameter, position, is_type_binding, work)
             && binding.kind == StaticBindingKind::RustTypeParameter
         {
-            return self.bound_member(file, position, binding, member, work);
+            return self
+                .bound_member(file, position, binding, member, work)
+                .map(read);
         }
-        let path = self.resolved_path(file, position, &parts, work)?;
-        if let Some(target) = self.lookup(file, position, &path, Namespace::Value, work) {
-            return Some(target);
+        let (path, imported) = self.resolved_path_in_crate(file, position, &parts, work)?;
+        let ended = |found| ended_through(reader, imported, found);
+        if let Some(found) = self.lookup_in_crate(file, position, &path, Namespace::Value, work) {
+            return Some(ended(found));
         }
-        if let Some(target) = self
-            .lookup(file, position, &path, Namespace::Type, work)
-            .filter(|target| RustSymbolKind::Struct.matches(target.symbol.kind))
+        if let Some(found) = self
+            .lookup_in_crate(file, position, &path, Namespace::Type, work)
+            .filter(|(target, _)| RustSymbolKind::Struct.matches(target.symbol.kind))
         {
-            return Some(target);
+            return Some(ended(found));
         }
         let (member, receiver) = path.split_last()?;
-        if let Some(owner) = self.lookup(file, position, receiver, Namespace::Type, work) {
+        if let Some((owner, declared)) = self
+            .lookup_in_crate(file, position, receiver, Namespace::Type, work)
+            .map(ended)
+        {
             let site = owner_site(file, call.callee_range, &parts);
-            return self.inherent_method(file, position, (owner, member), site, work);
+            return self
+                .inherent_method(file, position, (owner, member), site, work)
+                .map(|method| (method, declared));
         }
-        self.trait_path_call(file, call, &parts, work)
+        self.trait_path_call(file, call, &parts, work).map(read)
     }
 
     /// `Trait::method(value, ..)` where `Trait` is not a package-local declaration: the
@@ -1195,7 +1609,7 @@ impl<'source> Namespaces<'source> {
             .iter()
             .find(|(range, _)| *range == call.range)?;
         let argument = reference_operand(file, *argument)?;
-        let references::ReceiverOwner::Target(owner) =
+        let references::ReceiverOwner::Target(owner, _) =
             self.receiver_owner_at_depth(file, argument, work, RECEIVER_DEPTH_MAX)?
         else {
             return None;
@@ -1213,7 +1627,7 @@ impl<'source> Namespaces<'source> {
         );
         let mut selected = None;
         for candidate in owners {
-            let Some(mut path) = candidate.admitted_path() else {
+            let Some(mut path) = self.key_path(candidate) else {
                 continue;
             };
             path.push((*member).to_owned());
@@ -1288,7 +1702,7 @@ impl<'source> Namespaces<'source> {
         // whatever its arguments.
         let mut implemented = false;
         if let Some(owner) = owner {
-            let mut path = owner.admitted_path()?;
+            let mut path = self.key_path(owner)?;
             path.push(cast.member.to_owned());
             for method in self.methods.get(&path).into_iter().flatten() {
                 work.charge();
@@ -1367,7 +1781,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if RustSymbolKind::Trait.matches(owner.symbol.kind) {
-            let mut path = owner.admitted_path()?;
+            let mut path = self.key_path(owner)?;
             path.push(member.to_owned());
             return self
                 .members
@@ -1384,7 +1798,7 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        let mut path = owner.admitted_path()?;
+        let mut path = self.key_path(owner)?;
         path.push(member.to_owned());
         let candidates = self.methods.get(&path)?;
         let mut inherent = Vec::new();
@@ -1453,6 +1867,21 @@ impl<'source> Namespaces<'source> {
         namespace: Namespace,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.lookup_in_crate(file, position, path, namespace, work)
+            .map(|(target, _)| target)
+    }
+
+    /// The declaration at `path`, with the crate the path ends in: the reader's, or the
+    /// crate a `use` binding on the way names under another crate key.
+    fn lookup_in_crate(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        path: &[String],
+        namespace: Namespace,
+        work: &mut Work,
+    ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        let written = path;
         let index = match namespace {
             Namespace::Type => &self.types,
             Namespace::Value => &self.values,
@@ -1493,13 +1922,17 @@ impl<'source> Namespaces<'source> {
         match binding_module {
             Some(module) => {
                 let declared = declaration_namespace(&path, target)?;
+                let ended = match path.first() {
+                    Some(key) if written.first() != Some(key) => self.keyed_crate(target, key),
+                    _ => ReadCrate::reader(file),
+                };
                 ((1..=declared.len()).all(|length| !self.module_unavailable(&declared[..length]))
                     && namespace_visible(module, declared, target.symbol.visibility.as_deref()))
-                .then_some(target)
+                .then_some((target, ended))
             }
             None => self
                 .accessible(file, position, &path, target, work)
-                .then_some(target),
+                .then_some((target, ReadCrate::reader(file))),
         }
     }
 
@@ -1582,12 +2015,27 @@ impl<'source> Namespaces<'source> {
         parts: &[&str],
         work: &mut Work,
     ) -> Option<Vec<String>> {
+        self.resolved_path_in_crate(file, position, parts, work)
+            .map(|(path, _)| path)
+    }
+
+    /// The qualified path a written path names, with the crate a glob import of its head
+    /// ends in: such a path starts at the declaration the glob selects, under the crate
+    /// key of that declaration's file.
+    fn resolved_path_in_crate(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        parts: &[&str],
+        work: &mut Work,
+    ) -> Option<(Vec<String>, Option<ReadCrate<'source>>)> {
+        let read = |path| Some((path, None));
         let (head, tail) = parts.split_first()?;
         if RustKeyword::SelfType.matches(head) {
             if let Some(owner) = self.structural_self(file, position) {
-                let mut path = owner.admitted_path()?;
+                let mut path = self.key_path(owner)?;
                 path.extend(tail.iter().map(|part| (*part).to_owned()));
-                return Some(path);
+                return read(path);
             }
             let implementation = file
                 .facts
@@ -1604,34 +2052,36 @@ impl<'source> Namespaces<'source> {
                 if !RustSymbolKind::Trait.matches(owner.symbol.kind) {
                     return None;
                 }
-                let mut path = owner.admitted_path()?;
+                let mut path = self.key_path(owner)?;
                 path.extend(tail.iter().map(|part| (*part).to_owned()));
-                return Some(path);
+                return read(path);
             };
             let parts = path_segments(file.text(implementation.type_path)?, work)?;
             if parts.first() == Some(&RustKeyword::SelfType.as_str()) {
                 return None;
             }
-            let mut path =
-                self.resolved_path(file, implementation.type_path.start, &parts, work)?;
+            let (mut path, imported) =
+                self.resolved_path_in_crate(file, implementation.type_path.start, &parts, work)?;
             path.extend(tail.iter().map(|part| (*part).to_owned()));
-            return Some(path);
+            return Some((path, imported));
         }
         if RustKeyword::Crate.matches(head)
             || RustKeyword::SelfValue.matches(head)
             || RustKeyword::Super.matches(head)
         {
-            return self.absolute_path(file, position, parts, work);
+            return self
+                .absolute_path(file, position, parts, work)
+                .and_then(read);
         }
         let binding = file.binding(head, position, is_type_binding, work);
         let module = self.module(file, position, work)?;
         let mut local = module.to_vec();
         local.push((*head).to_owned());
         if let Some(target) = self.types.get(&local).copied().flatten()
-            && target.admitted_path().as_deref() == Some(local.as_slice())
+            && self.key_path(target).as_deref() == Some(local.as_slice())
             && let Binding::Found(imported) = binding
         {
-            let namespace = self.files.get(file.document.path.as_str())?;
+            let namespace = self.file_module_paths(file)?;
             let scope = namespace
                 .inline
                 .iter()
@@ -1645,7 +2095,7 @@ impl<'source> Namespaces<'source> {
             }
             if imported.scope.encloses(scope) {
                 local.extend(tail.iter().map(|part| (*part).to_owned()));
-                return Some(local);
+                return read(local);
             }
         }
         match binding {
@@ -1658,7 +2108,7 @@ impl<'source> Namespaces<'source> {
                     let imported = imported.iter().map(String::as_str).collect::<Vec<_>>();
                     let mut prefix = self.absolute_path(file, path.start, &imported, work)?;
                     prefix.extend(tail.iter().map(|part| (*part).to_owned()));
-                    Some(prefix)
+                    read(prefix)
                 }
                 _ => None,
             },
@@ -1667,15 +2117,15 @@ impl<'source> Namespaces<'source> {
                 path.extend(parts.iter().map(|part| (*part).to_owned()));
                 if !self.types.contains_key(&path)
                     && !self.values.contains_key(&path)
-                    && let Some(target) = self
+                    && let Some((target, ended)) = self
                         .glob_target(file, position, head, Namespace::Type, None, work)
-                        .and_then(GlobTarget::target)
+                        .and_then(GlobTarget::in_crate)
                 {
-                    let mut path = target.admitted_path()?;
+                    let mut path = self.key_path(target)?;
                     path.extend(tail.iter().map(|part| (*part).to_owned()));
-                    return Some(path);
+                    return Some((path, Some(ended)));
                 }
-                Some(path)
+                read(path)
             }
             Binding::Blocked => None,
         }
@@ -1748,7 +2198,9 @@ impl<'source> Namespaces<'source> {
                 continue;
             };
             path.push(name.to_owned());
-            let Some(target) = self.lookup(file, position, &path, namespace, work) else {
+            let Some((target, ended)) =
+                self.lookup_in_crate(file, position, &path, namespace, work)
+            else {
                 continue;
             };
             let target = match selected {
@@ -1760,7 +2212,7 @@ impl<'source> Namespaces<'source> {
                 {
                     GlobTarget::Ambiguous
                 }
-                _ => GlobTarget::Resolved(target),
+                _ => GlobTarget::Resolved(target, ended),
             };
             selected = Some((scope, target));
         }
@@ -1776,6 +2228,11 @@ impl<'source> Namespaces<'source> {
         }
     }
 
+    /// A declaration's qualified path under its file's own crate key.
+    fn key_path(&self, target: Target<'source>) -> Option<Vec<String>> {
+        keyed_path(&self.crate_keys, target)
+    }
+
     fn module(&self, file: &File<'source>, position: u64, work: &mut Work) -> Option<&[String]> {
         self.module_with_scope(file, position, work)
             .map(|(path, _)| path)
@@ -1786,16 +2243,29 @@ impl<'source> Namespaces<'source> {
         self.module_in(scope, position, work).map(|(path, _)| path)
     }
 
-    fn file_module_paths(
-        &self,
-        document: &StaticSource<'source>,
-    ) -> Option<&FileModulePaths<'source>> {
+    /// The module paths of `file` in the crate it is read in: a shared placement's own,
+    /// the crate context the file was opened in, or its own crate's.
+    fn file_module_paths(&self, file: &File<'source>) -> Option<&FileModulePaths<'source>> {
+        let document = file.document;
         let path = document.path.as_str();
+        if let Some(context) = file.rust_crate_context {
+            return self.crate_contexts.get(path)?.get(context);
+        }
         document
             .placement
             .module()
             .and_then(|module| self.shared_files.get(&(path, module)))
             .or_else(|| self.files.get(path))
+    }
+
+    /// The number of other crates whose module tree declares the file at `path`.
+    pub(super) fn crate_context_count(&self, path: &str) -> usize {
+        self.crate_contexts.get(path).map_or(0, Vec::len)
+    }
+
+    /// The files other crates' module trees declare as well.
+    pub(super) fn crate_context_files(&self) -> impl Iterator<Item = &'source str> + '_ {
+        self.crate_contexts.keys().copied()
     }
 
     fn module_scope(
@@ -1814,7 +2284,7 @@ impl<'source> Namespaces<'source> {
         position: u64,
         work: &mut Work,
     ) -> Option<(&[String], Option<ByteRange>)> {
-        self.module_in(self.file_module_paths(file.document)?, position, work)
+        self.module_in(self.file_module_paths(file)?, position, work)
     }
 
     fn module_in<'scope>(
@@ -1981,81 +2451,29 @@ fn inherent_member<'source>(
     })
 }
 
-/// Files of a module that several `#[path]` alternatives declare, other than the one the
-/// admitted configuration selects.
-///
-/// Each alternative file keeps its declarations, but only the file an active `mod` item
-/// names contributes resolved facts and endpoints. A module whose selection is unknown
-/// (no active item, an unknown condition, or a path relative to an inline module) admits
-/// none of its alternatives.
-fn unadmitted_alternatives<'source>(
-    files: &BTreeMap<&'source str, File<'source>>,
-    work: &mut Work,
-) -> BTreeSet<&'source str> {
-    let mut modules = BTreeMap::<Vec<String>, Vec<&'source str>>::new();
-    let mut declared = Vec::new();
-    for (&path, file) in files
-        .iter()
-        .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
+/// Adds a method to the candidates at one path. A file several crates declare lists each
+/// method once per crate key, and the paths of its own types meet under the file's own key.
+fn push_method<'source>(methods: &mut Vec<Method<'source>>, method: Method<'source>) {
+    if !methods.iter().any(|other| {
+        std::ptr::eq(other.target.symbol, method.target.symbol)
+            && std::ptr::eq(other.target.file, method.target.file)
+    }) {
+        methods.push(method);
+    }
+}
+
+/// A declaration's qualified path under its file's own crate key: the address path, with
+/// the crate name of a target that shares its name with another crate replaced by its key.
+fn keyed_path(keys: &BTreeMap<&str, Vec<String>>, target: Target<'_>) -> Option<Vec<String>> {
+    let mut path = target.admitted_path()?;
+    if let (Some(keys), Some(first)) = (keys.get(target.file.path.as_str()), path.first_mut())
+        && keys[0]
+            .strip_prefix(first.as_str())
+            .is_some_and(|rest| rest.starts_with('@'))
     {
-        for symbol in file.document.facts.symbols() {
-            work.charge();
-            if RustSymbolKind::Module.matches(symbol.kind)
-                && symbol.body_range.is_none()
-                && let Some(qualified) = (Target {
-                    file: file.document,
-                    symbol,
-                })
-                .admitted_path()
-            {
-                declared.push((file, symbol, qualified));
-            }
-        }
-        let base = file.document.placement.module_path();
-        if !base.is_empty() {
-            modules.entry(base.to_vec()).or_default().push(path);
-        }
+        first.clone_from(&keys[0]);
     }
-    let mut unadmitted = BTreeSet::new();
-    for (module, paths) in modules.into_iter().filter(|(_, paths)| paths.len() > 1) {
-        let mut selected = BTreeSet::new();
-        let mut unknown = false;
-        for (file, symbol, _) in declared.iter().filter(|(_, _, path)| *path == module) {
-            work.charge();
-            if file.inactive(symbol.item_range) {
-                continue;
-            }
-            match &symbol.module_path {
-                Some(rift_syntax::RustModulePath::Literal { path, .. })
-                    if symbol.container.is_none() && !file.conditional(symbol.item_range) =>
-                {
-                    let directory = file
-                        .document
-                        .path
-                        .as_str()
-                        .rsplit_once('/')
-                        .map_or("", |(directory, _)| directory);
-                    selected.insert(if directory.is_empty() {
-                        path.as_str().to_owned()
-                    } else {
-                        format!("{directory}/{}", path.as_str())
-                    });
-                }
-                _ => unknown = true,
-            }
-        }
-        let admitted = paths
-            .iter()
-            .copied()
-            .filter(|path| !unknown && selected.contains(*path))
-            .collect::<Vec<_>>();
-        if let [admitted] = admitted.as_slice() {
-            unadmitted.extend(paths.iter().copied().filter(|path| path != admitted));
-        } else {
-            unadmitted.extend(paths);
-        }
-    }
-    unadmitted
+    Some(path)
 }
 
 /// Files of modules a conditional item chain declares whose branch the configuration does

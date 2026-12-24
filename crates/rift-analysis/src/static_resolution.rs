@@ -1088,6 +1088,9 @@ struct File<'source> {
     rust_receivers: Vec<&'source SyntaxSymbol>,
     rust_generics: BTreeMap<ByteRange, &'source SyntaxSymbol>,
     rust_library_root: Option<&'source SyntaxSymbol>,
+    /// The other crate, by its position among the file's crate keys after the first, whose
+    /// module tree this reading of a Rust file follows; `None` reads it in its own crate.
+    rust_crate_context: Option<usize>,
     package_binding_count: usize,
     package_binding_admission: Vec<bool>,
     ecmascript_parameters: EcmaScriptParameters<'source>,
@@ -1296,6 +1299,7 @@ impl<'source> File<'source> {
             rust_receivers: Vec::new(),
             rust_generics: BTreeMap::new(),
             rust_library_root: None,
+            rust_crate_context: None,
             package_binding_count: 0,
             package_binding_admission: Vec::new(),
             ecmascript_parameters: BTreeMap::new(),
