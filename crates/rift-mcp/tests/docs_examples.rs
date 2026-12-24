@@ -64,6 +64,11 @@ const FIXTURE: &[(&str, &str, &str)] = &[
     ),
     ("rift.toml", "toml", FIXTURE_CONFIGURATION),
     (
+        "rust-toolchain.toml",
+        "toml",
+        include_str!("fixtures/docs-example/rust-toolchain.toml"),
+    ),
+    (
         "src/config.rs",
         "rust",
         include_str!("fixtures/docs-example/src/config.rs"),
@@ -159,20 +164,18 @@ ORDER BY ?callee"#,
     (
         "transitive-references",
         r#"SELECT DISTINCT ?caller {
-  ?symbol a :Symbol; :name "load_config" .
+  ?symbol a :Symbol; :name "parse_config" .
   ?symbol ^:references+ ?caller .
 }
 ORDER BY ?caller"#,
     ),
     (
         "changes",
-        r#"SELECT ?symbol ?kind ?before ?after {
+        r#"SELECT ?symbol ?kind {
   SERVICE :search {
     ?hit :change '{"from": {"revision": "baseline"},"to": {"revision": "HEAD"}}'^^rdf:JSON;
          :symbol ?symbol; :change ?change .
     ?change :kind ?kind .
-    OPTIONAL { ?change :before ?b . ?b :source ?before }
-    OPTIONAL { ?change :after ?a . ?a :source ?after }
   }
 }
 ORDER BY ?symbol ?kind"#,
@@ -285,6 +288,28 @@ fn check_search_examples(examples: &Map<String, Value>) -> TestResult<()> {
             .ok_or("commit revision cell")?;
         assert_eq!(revision_cell, format!("\"{}\"", &revision[..8]), "{row}");
     }
+
+    let callers = |name: &str| -> TestResult<Vec<String>> {
+        workspace_client::query::rows(&examples[name]["json"])?
+            .iter()
+            .map(|row| workspace_client::query::iri(row, "caller").map(str::to_owned))
+            .collect()
+    };
+    let (direct, transitive) = (callers("references")?, callers("transitive-references")?);
+    assert_eq!(direct.len(), 1, "{direct:?}");
+    assert!(transitive.len() > direct.len(), "{transitive:?}");
+
+    let changes = &examples["changes"];
+    let change_text = changes["text"].as_str().ok_or("changes text")?;
+    assert!(
+        change_text.lines().skip(2).all(|row| row.len() < 120),
+        "{change_text}"
+    );
+    assert_eq!(
+        workspace_client::query::rows(&changes["json"])?.len(),
+        1,
+        "{changes}"
+    );
 
     let prefixed = &examples["name-prefix"];
     let names = workspace_client::query::rows(&prefixed["json"])?
@@ -571,6 +596,12 @@ async fn capture_local_symbol_examples(
             json!({"symbol": "load_config"}),
             true,
         ),
+        (
+            "change",
+            "change",
+            json!({"from": "revision=baseline", "to": "revision=HEAD"}),
+            false,
+        ),
     ] {
         let example = capture_tool(client, tool, arguments, expected_error).await?;
         queries.insert(name.to_owned(), example);
@@ -683,6 +714,10 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     assert!(!syntax.is_empty());
     assert_eq!(syntax[0]["index"]["value"], "0");
     assert_eq!(syntax[0]["source"]["value"], text);
+    let change = &queries["change"]["json"]["changes"];
+    assert_eq!(change.as_array().map(Vec::len), Some(1), "{change}");
+    assert_eq!(change[0]["kind"], "modified", "{change}");
+    assert_eq!(change[0]["after"]["fqdn"], address, "{change}");
     let invalid = &queries["malformed-symbol"];
     let invalid_text = invalid["text"].as_str().ok_or("invalid request text")?;
     assert_eq!(
