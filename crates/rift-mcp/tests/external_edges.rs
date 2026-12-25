@@ -527,3 +527,718 @@ async fn a_package_target_gets_its_source_from_the_global_index() -> TestResult 
     task.await?;
     Ok(())
 }
+
+/// The structured answer of one `symbols` read of the standard library address.
+async fn standard_symbols(client: &Client) -> TestResult<Value> {
+    symbols_of(client, json!({ "symbol": STD_READ })).await
+}
+
+async fn symbols_of(client: &Client, request: Value) -> TestResult<Value> {
+    workspace_client::call_retrying_acceptance(
+        client,
+        workspace_client::tool_request("symbols", &request),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn symbols_reads_a_standard_library_address_the_project_only_uses() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let answer = standard_symbols(&client).await?;
+    let sources = answer["symbols"][0]["sources"]
+        .as_array()
+        .ok_or_else(|| format!("sources: {answer}"))?;
+    assert_eq!(sources.len(), 1, "{answer}");
+    let source = sources[0]["source"].as_str().unwrap_or_default();
+    assert!(
+        source.contains("namespace=stdlib") && source.contains("revision=1.98.1"),
+        "{answer}"
+    );
+    let incoming = &sources[0]["edges"]["in"]["items"];
+    assert_eq!(incoming[0]["kind"], "calls", "{answer}");
+    assert_eq!(
+        incoming[0]["symbol"], "rift://symbol/rust/fixture#load",
+        "{answer}"
+    );
+    assert_eq!(incoming[0]["path"], "src/lib.rs", "{answer}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn symbols_of_a_standard_library_address_with_the_global_index_off_keeps_the_library()
+-> TestResult {
+    let configuration = "[global]\nenabled = false\n".to_owned();
+    let workspace = served_workspace(&TASK_FILES, Some(configuration)).await?;
+    captured_seed(&workspace.1, "load", "src/lib.rs").await?;
+    let (_directory, client, task) = workspace;
+    let answer = standard_symbols(&client).await?;
+    assert!(
+        answer["symbols"][0]["sources"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{answer}"
+    );
+    assert_eq!(answer["symbols"][0]["library"]["name"], "rust", "{answer}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn symbols_of_a_defining_address_keeps_the_callers_that_asked_another() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    // `edges` names the defining address of the use; `symbols` reads that address back.
+    let (named, warnings) = load_edges(&client).await?;
+    assert_eq!(named, [CORE_READ], "{warnings:?}");
+    let answer = symbols_of(&client, json!({ "symbol": CORE_READ })).await?;
+    let incoming = &answer["symbols"][0]["sources"][0]["edges"]["in"]["items"];
+    assert_eq!(
+        incoming[0]["symbol"], "rift://symbol/rust/fixture#load",
+        "{answer}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn symbols_of_a_standard_library_address_places_the_edges_in_the_release() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        edges: global_api::EdgeFixture::Library,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let answer = standard_symbols(&client).await?;
+    let edges = &answer["symbols"][0]["sources"][0]["edges"];
+    let rows = |direction: &str| -> Vec<(String, String, String, u64)> {
+        edges[direction]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                (
+                    row["kind"].as_str().unwrap_or_default().to_owned(),
+                    row["symbol"].as_str().unwrap_or_default().to_owned(),
+                    row["path"].as_str().unwrap_or_default().to_owned(),
+                    row["line"].as_u64().unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+    let row = |kind: &str, symbol: &str, path: &str, line| {
+        (kind.to_owned(), symbol.to_owned(), path.to_owned(), line)
+    };
+    assert_eq!(
+        rows("in"),
+        [
+            row("calls", "rift://symbol/rust/fixture#load", "src/lib.rs", 1),
+            row(
+                "contains",
+                "rift://symbol/rust/core/fs",
+                "core/src/lib.rs",
+                628
+            ),
+        ],
+        "{answer}"
+    );
+    assert_eq!(
+        rows("out"),
+        [
+            row(
+                "calls",
+                "rift://symbol/rust/core/fs#read_to_string/inner",
+                "core/src/fs.rs",
+                383
+            ),
+            row(
+                "contains",
+                "rift://symbol/rust/core/fs#read_to_string/inner",
+                "core/src/fs.rs",
+                383
+            ),
+            row(
+                "has_type",
+                "rift://symbol/rust/core/path#Path",
+                "core/src/path.rs",
+                2356
+            ),
+        ],
+        "{answer}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn symbols_of_a_standard_library_address_keeps_the_page_asked() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let answer = symbols_of(
+        &client,
+        json!({ "symbol": STD_READ, "page": 2, "max_results": 1 }),
+    )
+    .await?;
+    let entry = &answer["symbols"][0];
+    assert_eq!(entry["page"], 2, "{answer}");
+    assert!(
+        entry["sources"].as_array().is_none_or(Vec::is_empty),
+        "{answer}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// The text of one `symbols` read of the standard library address with everything included.
+async fn standard_text(client: &Client) -> TestResult<String> {
+    let request = json!({
+        "symbol": STD_READ,
+        "include": ["documentation", "edges", "preview"],
+    });
+    let result = client
+        .call_tool(workspace_client::tool_request("symbols", &request))
+        .await?;
+    Ok(result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+#[tokio::test]
+async fn symbols_text_of_a_standard_library_address_has_documentation_callers_inner_and_preview()
+-> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        edges: global_api::EdgeFixture::Library,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let text = standard_text(&client).await?;
+    assert_eq!(
+        text.trim_end(),
+        "rift://symbol/rust/std/fs#read_to_string\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=core/src/fs.rs#100-200 :\n    doc: Reads the entire contents of a file into a string.\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/fixture#load                 | src/lib.rs:1\n        contains | rift://symbol/rust/core/fs                      | core/src/lib.rs:628\n      out 3/3:\n        calls    | rift://symbol/rust/core/fs#read_to_string/inner | core/src/fs.rs:383\n        contains | rift://symbol/rust/core/fs#read_to_string/inner | core/src/fs.rs:383\n        has_type | rift://symbol/rust/core/path#Path               | core/src/path.rs:2356\n    preview:\n      pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {\n          fn inner(path: &Path) -> io::Result<String> {\n              let mut file = File::open(path)?;"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn symbols_text_of_a_standard_library_address_with_the_global_index_off_is_the_library_answer()
+-> TestResult {
+    let configuration = "[global]\nenabled = false\n".to_owned();
+    let workspace = served_workspace(&TASK_FILES, Some(configuration)).await?;
+    captured_seed(&workspace.1, "load", "src/lib.rs").await?;
+    let (_directory, client, task) = workspace;
+    let text = standard_text(&client).await?;
+    assert_eq!(
+        text.trim_end(),
+        "rift://symbol/rust/std/fs#read_to_string belongs to the standard library, rust 1.98.1.\ncontext: worktree=. (main worktree)\n\nRift does not read that library here, so it cannot check whether the symbol exists."
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// The files of `TASK_FILES` with a dependency of the default registry in the lockfile; the
+/// test serves another registry, so the dependency is one the global index does not serve.
+const PRIVATE_FILES: [(&str, &str); 4] = [
+    (
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ninternal-lib = { version = \"0.6\", registry = \"internal\" }\n",
+    ),
+    (
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"internal-lib\"\nversion = \"0.6.1\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    ),
+    TASK_FILES[1],
+    TASK_FILES[2],
+];
+
+#[tokio::test]
+async fn a_standard_library_read_names_no_package_of_an_unserved_registry() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        edges: global_api::EdgeFixture::Library,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n\n\
+         [global.registries]\ncargo = \"registry.example.test\"\n",
+        fixture.endpoint
+    );
+    let (_directory, client, task) = served_workspace(&PRIVATE_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    let text = standard_text(&client).await?;
+    assert!(text.contains("edges:"), "{text}");
+    let requests = fixture.requests().await;
+    let reads = requests
+        .iter()
+        .filter(|request| request.uri.contains("/symbols") || request.uri.contains("/edges"))
+        .collect::<Vec<_>>();
+    assert!(
+        reads.iter().any(|request| request.uri.contains("/symbols")),
+        "{requests:?}"
+    );
+    assert!(
+        reads.iter().any(|request| request.uri.contains("/edges")),
+        "{requests:?}"
+    );
+    for request in reads {
+        let body = request
+            .body
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(!body.contains("internal-lib"), "{} {body}", request.uri);
+        assert!(
+            !body.contains("registry.example.test"),
+            "{} {body}",
+            request.uri
+        );
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_installed_package_of_an_unserved_registry_reaches_no_global_request() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n\n\
+         [global.registries]\ncargo = \"registry.example.test\"\n",
+        fixture.endpoint
+    );
+    let (_directory, client, task) = served_workspace(&DEMO_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    load_edges(&client).await?;
+    for request in fixture.requests().await {
+        let body = request
+            .body
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            !body.contains("demo") && !body.contains("crates.io"),
+            "{} {body}",
+            request.uri
+        );
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// The configuration serving `registry.example.test` for cargo, so the crates.io package of
+/// `PRIVATE_FILES` is one the global index does not serve.
+fn unserved_configuration(fixture: &global_api::GlobalFixture) -> String {
+    format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n\n\
+         [global.registries]\ncargo = \"registry.example.test\"\n",
+        fixture.endpoint
+    )
+}
+
+/// Calls `tool` with `arguments`, requires an answer of the tool (a refusal of the read, not
+/// of the parameters or the transport) and that no request of the fixture names the package
+/// or its registry. Returns the text of the answer.
+async fn assert_target_unrequested(
+    client: &Client,
+    fixture: &global_api::GlobalFixture,
+    tool: &'static str,
+    arguments: Value,
+    expected: &str,
+    named: &[&str],
+) -> TestResult<String> {
+    let result = client
+        .call_tool(workspace_client::tool_request(tool, &arguments))
+        .await
+        .map_err(|error| format!("{tool} {arguments} failed in transport: {error}"))?;
+    let answer = result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        answer.contains(expected),
+        "{tool} {arguments} answered {answer}"
+    );
+    for request in fixture.requests().await {
+        let text = format!(
+            "{} {}",
+            request.uri,
+            request
+                .body
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        );
+        for name in named {
+            assert!(
+                !text.contains(name),
+                "{tool} {arguments} requested {name}: {text}"
+            );
+        }
+    }
+    Ok(answer)
+}
+
+const UNAVAILABLE: &str = "resource not found";
+const PRIVATE_SYMBOL: &str = "rift://symbol/rust/internal-lib#parse";
+const PRIVATE_SOURCE: &str = "rift://source?namespace=cargo&registry=crates.io&package=internal-lib&revision=0.6.1&artifact=internal-lib.crate&path=src/lib.rs";
+const UNCONFIGURED_SOURCE: &str = "rift://source?namespace=maven&registry=repo.example.test&package=org.example:lib&revision=1.0.0&artifact=lib.jar&path=src/lib.rs";
+
+#[tokio::test]
+async fn symbols_of_an_unserved_registry_address_reach_no_global_request() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = unserved_configuration(&fixture);
+    let (_directory, client, task) = served_workspace(&PRIVATE_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    for source in [PRIVATE_SOURCE, UNCONFIGURED_SOURCE] {
+        assert_target_unrequested(
+            &client,
+            &fixture,
+            "symbols",
+            json!({"symbol": PRIVATE_SYMBOL, "source": source}),
+            UNAVAILABLE,
+            &["internal-lib", "org.example"],
+        )
+        .await?;
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn edges_of_an_unserved_registry_address_reach_no_global_request() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = unserved_configuration(&fixture);
+    let (_directory, client, task) = served_workspace(&PRIVATE_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    for source in [PRIVATE_SOURCE, UNCONFIGURED_SOURCE] {
+        assert_target_unrequested(
+            &client,
+            &fixture,
+            "edges",
+            json!({"symbol": PRIVATE_SYMBOL, "source": source}),
+            UNAVAILABLE,
+            &["internal-lib", "org.example"],
+        )
+        .await?;
+    }
+    assert_target_unrequested(
+        &client,
+        &fixture,
+        "edges",
+        json!({"symbol": PRIVATE_SYMBOL, "context": "package=pkg:cargo/internal-lib@0.6.1"}),
+        UNAVAILABLE,
+        &["internal-lib"],
+    )
+    .await?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flows_with_an_unserved_registry_endpoint_reach_no_global_request() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = unserved_configuration(&fixture);
+    let (_directory, client, task) = served_workspace(&PRIVATE_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    for source in [PRIVATE_SOURCE, UNCONFIGURED_SOURCE] {
+        assert_target_unrequested(
+            &client,
+            &fixture,
+            "flows",
+            json!({
+                "from": source,
+                "to": "rift://symbol/rust/fixture#load"
+            }),
+            UNAVAILABLE,
+            &["internal-lib", "org.example"],
+        )
+        .await?;
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_graph_walk_seeded_at_an_unserved_registry_package_reaches_no_global_request()
+-> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = unserved_configuration(&fixture);
+    let (_directory, client, task) = served_workspace(&PRIVATE_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    for query in [
+        format!("SELECT ?to {{ <{PRIVATE_SYMBOL}> :calls ?to }}"),
+        format!("SELECT ?from {{ ?from :calls <{PRIVATE_SYMBOL}> }}"),
+    ] {
+        assert_target_unrequested(
+            &client,
+            &fixture,
+            "search",
+            json!({"query": query}),
+            UNAVAILABLE,
+            &["internal-lib"],
+        )
+        .await?;
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// The packages a lockfile pins beside the project: `greeting` at the served registry, and
+/// the ones a search has to leave out.
+fn python_lock(left_out: &str) -> String {
+    format!(
+        "version = 1\n[[package]]\nname = 'app'\nversion = '0.1.0'\nsource = {{editable = '.'}}\n\
+         [[package]]\nname = 'greeting'\nversion = '1.0.0'\nsource = {{registry = 'https://pypi.org/simple'}}\n\
+         {left_out}"
+    )
+}
+
+#[tokio::test]
+async fn a_search_of_a_project_symbol_answers_beside_a_dependency_without_one_served_release()
+-> TestResult {
+    let package = |version: &str, registry: &str| {
+        format!(
+            "[[package]]\nname = 'internal-lib'\nversion = '{version}'\nsource = {{registry = '{registry}'}}\n"
+        )
+    };
+    let pypi = "https://pypi.org/simple";
+    for (case, left_out) in [
+        (
+            "a private registry",
+            package("0.6.1", "https://registry.private.example.test/simple"),
+        ),
+        (
+            "two releases",
+            package("0.6.1", pypi) + &package("0.7.0", pypi),
+        ),
+    ] {
+        let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+        let configuration = format!(
+            "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n",
+            fixture.endpoint
+        );
+        let lock = python_lock(&left_out);
+        let (_directory, client, task) = served_workspace(
+            &[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = 'app'\nversion = '0.1.0'\n\
+                     dependencies = ['greeting>=1', 'internal-lib>=0.6']\n",
+                ),
+                ("uv.lock", &lock),
+                (
+                    "app.py",
+                    "def hello():\n    return 1\n\n\ndef entry():\n    return hello()\n",
+                ),
+            ],
+            Some(configuration),
+        )
+        .await?;
+        let seed = captured_seed(&client, "hello", "app.py").await?;
+        let answered = answer(&client, &format!("SELECT ?name {{ <{seed}> :name ?name }}")).await?;
+        let rows = workspace_client::query::rows(&answered)?;
+        assert_eq!(rows.len(), 1, "{case}: {answered}");
+        assert_eq!(
+            workspace_client::query::literal(&rows[0], "name")?,
+            "hello",
+            "{case}: {answered}"
+        );
+        let asked = fixture
+            .requests()
+            .await
+            .into_iter()
+            .filter(|request| request.uri.contains("/symbols"))
+            .map(|request| request.body.unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            asked
+                .iter()
+                .any(|body| body.contains("pkg:pypi/greeting@1.0.0")),
+            "{case}: the served dependency is asked: {asked:?}"
+        );
+        assert!(
+            asked
+                .iter()
+                .all(|body| !body.contains("pkg:pypi/internal-lib")),
+            "{case}: {asked:?}"
+        );
+        client.cancel().await?;
+        task.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_request_for_a_served_dependency_fails_the_search() -> TestResult {
+    let configuration =
+        "[global]\nenabled = true\nendpoint = \"http://127.0.0.1:1/rift\"\nattempts = 1\n"
+            .to_owned();
+    let lock = python_lock("");
+    let (_directory, client, task) = served_workspace(
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting>=1']\n",
+            ),
+            ("uv.lock", &lock),
+            ("app.py", "def hello():\n    return 1\n"),
+        ],
+        Some(configuration),
+    )
+    .await?;
+    let query = "SELECT ?name { <rift://symbol/python/app#hello> :name ?name }";
+    let result = client
+        .call_tool(workspace_client::tool_request(
+            "search",
+            &json!({"query": query}),
+        ))
+        .await?;
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+const STD_SOURCE: &str =
+    "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=core/src/fs.rs#100-200";
+
+/// The lockfiles that record `internal-lib` in ways the global index must not be asked about.
+fn private_lockfiles() -> Vec<(&'static str, String)> {
+    let package = |version: &str, source: &str| {
+        format!(
+            "[[package]]\nname = \"internal-lib\"\nversion = \"{version}\"\nsource = \"{source}\"\n\n"
+        )
+    };
+    let head = "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n\n";
+    let crates = "registry+https://github.com/rust-lang/crates.io-index";
+    let private = "registry+https://registry.private.example.test/index";
+    vec![
+        (
+            "several versions",
+            format!(
+                "{head}{}{}",
+                package("0.6.1", crates),
+                package("0.7.0", crates)
+            ),
+        ),
+        (
+            "several registries",
+            format!(
+                "{head}{}{}",
+                package("0.6.1", crates),
+                package("0.6.1", private)
+            ),
+        ),
+        (
+            "a private registry entry",
+            format!("{head}{}", package("0.6.1", private)),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn no_request_names_a_private_package_whatever_the_dependency_context_records() -> TestResult
+{
+    for (case, lock) in private_lockfiles() {
+        let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+        let configuration = unserved_configuration(&fixture);
+        let files: [(&str, &str); 4] = [
+            PRIVATE_FILES[0],
+            ("Cargo.lock", &lock),
+            PRIVATE_FILES[2],
+            PRIVATE_FILES[3],
+        ];
+        let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
+        captured_seed(&client, "load", "src/lib.rs").await?;
+        for (tool, arguments) in [
+            ("symbols", json!({"symbol": PRIVATE_SYMBOL})),
+            ("edges", json!({"symbol": PRIVATE_SYMBOL})),
+            (
+                "edges",
+                json!({"symbol": PRIVATE_SYMBOL, "context": "package=pkg:cargo/internal-lib@0.6.1"}),
+            ),
+            (
+                "edges",
+                json!({"symbol": PRIVATE_SYMBOL, "context": "package=pkg:cargo/internal-lib@9.9.9"}),
+            ),
+            ("flows", json!({"from": STD_SOURCE, "to": PRIVATE_SYMBOL})),
+            ("flows", json!({"from": PRIVATE_SYMBOL, "to": STD_SOURCE})),
+        ] {
+            assert_target_unrequested(
+                &client,
+                &fixture,
+                tool,
+                arguments,
+                "",
+                &["internal-lib", "internal_lib"],
+            )
+            .await
+            .map_err(|error| format!("{case}: {error}"))?;
+        }
+        client.cancel().await?;
+        task.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_served_runtime_source_and_a_private_symbol_reach_no_global_request() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = unserved_configuration(&fixture);
+    let (_directory, client, task) = served_workspace(&PRIVATE_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    for (from, to) in [(STD_SOURCE, PRIVATE_SYMBOL), (PRIVATE_SYMBOL, STD_SOURCE)] {
+        assert_target_unrequested(
+            &client,
+            &fixture,
+            "flows",
+            json!({"from": from, "to": to}),
+            UNAVAILABLE,
+            &["internal-lib"],
+        )
+        .await?;
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}

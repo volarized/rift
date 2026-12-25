@@ -31,16 +31,23 @@ pub(super) async fn read(
 ) -> Result<EdgesResult, ToolFailure> {
     pin_request(resolved, &mut params).map_err(read_failure)?;
     let configuration = resolved.published.configuration.global_configuration();
-    let client = server
+    served_edges(
+        &params,
+        resolved.published.reads.dependency_context(),
+        &configuration.registries,
+    )
+    .map_err(|owner| super::unserved_target(&owner))?;
+    let slot = server
         .global
         .client(&configuration)
         .await
-        .map_err(read_failure)?
-        .with_read_context(
-            crate::global::importer_context(resolved.published.reads.dependency_context())
-                .map_err(read_failure)?,
-        )
         .map_err(read_failure)?;
+    let client = crate::global::served_client(
+        &slot,
+        resolved.published.reads.dependency_context(),
+        &configuration.registries,
+    )
+    .map_err(read_failure)?;
     let request = SymbolsRequest {
         context: params.context.clone(),
         fqdn: params.fqdn.clone(),
@@ -130,12 +137,22 @@ impl SelectedEdges {
         answers: Vec<SymbolEdgesResult>,
         params: &EdgesRequest,
     ) {
-        for answer in answers {
-            if let Some((index, _, _)) = group
-                .members
-                .iter()
-                .find(|(index, _, _)| params.fqdn.as_slice()[*index] == *answer.fqdn())
+        for mut answer in answers {
+            // The release answers under the address that defines the candidate, which can
+            // differ from the address asked.
+            if let Some((index, _, id)) =
+                group.members.iter().find(|(_, _, id)| id == answer.fqdn())
             {
+                let asked = &params.fqdn.as_slice()[*index];
+                answer.fqdn.clone_from(asked);
+                for edge in answer
+                    .candidates
+                    .iter_mut()
+                    .flat_map(|candidate| &mut candidate.edges)
+                    .filter(|edge| &edge.to == id)
+                {
+                    edge.to.clone_from(asked);
+                }
                 self.symbols[*index] = answer;
             }
         }
@@ -195,6 +212,58 @@ fn pin_request(resolved: &ResolvedWorkspace, params: &mut EdgesRequest) -> Resul
         )
         .map_err(|_| invalid())?
         .map(|(revision, _)| revision);
+    Ok(())
+}
+
+/// Refuses an edges read whose context, source or release revision names a package of a
+/// registry the global index does not serve, returning that owner. It runs before any
+/// request is built.
+fn served_edges(
+    params: &EdgesRequest,
+    dependencies: &rift_dependency::DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Result<(), rift_protocol::identity::SymbolAddressNamespace> {
+    let context = params.context.address_namespace();
+    let mut targets = Vec::new();
+    if matches!(
+        params.context,
+        SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. }
+    ) {
+        targets.push((context.clone(), params.context.registry()));
+    }
+    if let Some(source) = &params.source {
+        if let Ok(owner) = source_owner(source) {
+            targets.push((
+                owner.address_namespace(),
+                source
+                    .selector("registry")
+                    .and_then(|registry| Registry::parse(registry).ok()),
+            ));
+        }
+    } else if let Some(owner) = params
+        .revision
+        .as_ref()
+        .filter(|revision| revision.release_version().is_some())
+        .and_then(Revision::owner)
+    {
+        let registry = (owner == context)
+            .then(|| params.context.registry())
+            .flatten();
+        targets.push((owner, registry));
+    }
+    for (owner, registry) in targets {
+        crate::global::served_release(
+            dependencies,
+            &owner,
+            registry.as_ref(),
+            params
+                .revision
+                .as_ref()
+                .filter(|revision| revision.owner().as_ref() == Some(&owner)),
+            registries,
+        )
+        .map_err(|_| owner)?;
+    }
     Ok(())
 }
 

@@ -98,17 +98,24 @@ impl RiftMcp {
             Ok(release) => release,
             Err(reason) => return Ok(Err(unavailable(reason.reason()))),
         };
-        let Some((revision, registry)) =
-            release.filter(|_| configuration.enabled && !query.names_local_graph())
+        let Some((revision, registry)) = release
+            .filter(|_| configuration.enabled && !query.names_local_graph())
+            .filter(|_| {
+                crate::global::served_release(
+                    context,
+                    &selected_owner.address_namespace(),
+                    registry.as_ref(),
+                    requested_revision,
+                    &configuration.registries,
+                )
+                .is_ok()
+            })
         else {
             return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         };
         let request = candidate_request(&identity, &revision, registry.as_ref());
-        let client = self
-            .global
-            .client(&configuration)
-            .await?
-            .with_read_context(crate::global::importer_context(context)?)?;
+        let slot = self.global.client(&configuration).await?;
+        let client = crate::global::served_client(&slot, context, &configuration.registries)?;
         let mut publication = rift_protocol::context::PublicationAgreement::default();
         let answer = candidate_pages(&client, &request, &mut publication).await?;
         let mut facts = ExactFacts {

@@ -40,7 +40,7 @@ pub use canonical::{
 };
 pub use captured::{CapturedEdge, CapturedEdges};
 pub use edges::{CandidateEdgeProjection, page_candidate_edges};
-pub use symbol::SymbolPresence;
+pub use symbol::{ProjectUse, SymbolPresence};
 
 /// Inputs for one cancellable current-tree read-service build.
 pub struct ReadServiceBuild<'a> {

@@ -114,10 +114,14 @@ impl AdjacencyWalk<'_> {
         lookup_details: bool,
     ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
         let client = self.server.global.client(&self.configuration).await?;
-        let client = client.with_read_context(crate::global::importer_context(
+        let client = crate::global::served_client(
+            &client,
             self.resolved.published.reads.dependency_context(),
-        )?)?;
-        let declarations = crate::global::callee_declarations(&client, callees).await?;
+            &self.configuration.registries,
+        )?;
+        let declarations =
+            crate::global::callee_declarations(&client, &self.configuration.registries, callees)
+                .await?;
         self.acquired
             .publication
             .join(&declarations.publication)
@@ -464,7 +468,8 @@ fn is_name_only(record: &StoredOccurrence) -> bool {
 }
 
 /// A release to ask the global index at, with the registry it came from; a runtime has none.
-type AskedRelease = (Revision, Option<rift_protocol::identity::Registry>);
+pub(in crate::server::candidates) type AskedRelease =
+    (Revision, Option<rift_protocol::identity::Registry>);
 
 /// The release a name-only `record` asks at: the one the dependency context selects for the
 /// owner of its target, and only when that is an exact version. A package is selected at
@@ -519,29 +524,6 @@ fn name_only_groups<'record>(
         }
     }
     groups
-}
-
-/// `selection` without the packages of a registry the global index does not serve, so a
-/// request never names a package of a private registry.
-fn served_context(
-    mut selection: rift_cloud_client::ReadContext,
-    registries: &rift_protocol::configuration::RegistryConfiguration,
-) -> rift_cloud_client::ReadContext {
-    selection.packages.retain(|package| {
-        registries.for_manager(&package.manager).as_ref() == Some(&package.registry)
-    });
-    selection
-}
-
-/// `slot` reading as the importer of `context`, naming only packages of served registries.
-fn served_client(
-    slot: &rift_cloud_client::GlobalClient,
-    context: &rift_dependency::DependencyContext,
-    registries: &rift_protocol::configuration::RegistryConfiguration,
-) -> Result<rift_cloud_client::GlobalClient, rift_error::RiftError> {
-    let selection = crate::global::importer_context(context)?;
-    slot.clone()
-        .with_read_context(served_context(selection, registries))
 }
 
 /// The addresses of the standard library that `records` use by name only.
@@ -620,7 +602,7 @@ fn split_known(
 /// The targets of `answer` at `release`, each with exactly one candidate that the release's
 /// runtime or package defines, from the registry asked. The asked address stays with the
 /// defining address the candidate names.
-fn accepted_targets(
+pub(in crate::server::candidates) fn accepted_targets(
     answer: SymbolCandidateReads,
     asked: &BTreeSet<SymbolAddress>,
     (release, registry): &AskedRelease,
@@ -787,7 +769,7 @@ impl RiftMcp {
 
     /// Keeps the accepted answers for the server's life, and that the index did not hold the
     /// other addresses of `asked`, until `failure_ttl` passes.
-    fn remember_standard_answers(
+    pub(in crate::server::candidates) fn remember_standard_answers(
         &self,
         generation: u64,
         (release, registry): &AskedRelease,
@@ -873,7 +855,7 @@ impl RiftMcp {
             named.extend(&held, &release, known);
             for batch in asked_now.chunks(SYMBOL_FQDNS_MAX) {
                 if client.is_none() {
-                    match served_client(&slot, context, &configuration.registries) {
+                    match crate::global::served_client(&slot, context, &configuration.registries) {
                         Ok(built) => client = Some(built),
                         Err(error) => {
                             rift_tracing::debug!(component = "edges", %error, "standard library targets stay unnamed");
@@ -1073,29 +1055,6 @@ mod tests {
                 "rift://symbol/rust/std/fs#read_to_string",
                 "rift://symbol/rust/std/path#Path"
             ]
-        );
-    }
-
-    #[test]
-    fn a_request_names_the_runtime_and_only_packages_of_served_registries() {
-        let package = |registry: &str| rift_cloud_client::PackageSelection {
-            manager: "npm".to_owned(),
-            registry: rift_protocol::identity::Registry::parse(registry).expect("registry"),
-            name: "internal-lib".to_owned(),
-            version: Some("1.0.0".to_owned()),
-        };
-        let mut selection = crate::global::importer_context(&exact()).expect("importer context");
-        selection.packages.push(package("npm.private.example.test"));
-        selection.packages.push(package("npmjs.org"));
-        let served = served_context(selection, &registries());
-        assert_eq!(served.runtimes.len(), 1);
-        assert_eq!(
-            served
-                .packages
-                .iter()
-                .map(|package| package.registry.as_str())
-                .collect::<Vec<_>>(),
-            ["npmjs.org"]
         );
     }
 

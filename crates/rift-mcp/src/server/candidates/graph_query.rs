@@ -48,6 +48,14 @@ impl Drop for QueryGuard {
 }
 
 impl RiftMcp {
+    /// The release symbols the locked dependencies answer for each address a query names.
+    ///
+    /// The query names an address, not a dependency, so a dependency the global index does
+    /// not serve, or one the lockfile pins at several releases, is left out and counted in
+    /// the log. A dependency `requested` names is read as asked. A failed request fails the
+    /// search. An address in a package the global index does not serve is in no request. The
+    /// left-out package an address names is returned beside the symbols: the search is refused
+    /// with it when the project does not hold the address either.
     async fn released_graph_candidates(
         &self,
         resolved: &super::super::ResolvedWorkspace,
@@ -55,43 +63,78 @@ impl RiftMcp {
         requested: Option<&rift_protocol::revision::Revision>,
         deadline: RequestDeadline,
     ) -> Result<
-        std::collections::BTreeMap<
-            rift_protocol::identity::SymbolAddress,
-            std::collections::BTreeSet<rift_protocol::identity::SymbolAddress>,
-        >,
+        (
+            std::collections::BTreeMap<
+                rift_protocol::identity::SymbolAddress,
+                std::collections::BTreeSet<rift_protocol::identity::SymbolAddress>,
+            >,
+            Option<rift_protocol::identity::SymbolAddressNamespace>,
+        ),
         ToolFailure,
     > {
+        let mut unserved = None;
         let mut released = std::collections::BTreeMap::new();
-        if resolved
-            .published
-            .configuration
-            .global_configuration()
-            .enabled
-        {
+        let configuration = resolved.published.configuration.global_configuration();
+        let release = requested.filter(|revision| revision.release_version().is_some());
+        let dependencies = resolved.published.reads.dependency_context();
+        let mut left_out = std::collections::BTreeSet::new();
+        if configuration.enabled {
             for address in addresses {
                 let mut owners = std::collections::BTreeSet::new();
-                for entry in resolved.published.reads.dependency_context().entries() {
+                if let Some(owner) = super::symbol::release::unserved_package(
+                    &address,
+                    dependencies,
+                    &configuration.registries,
+                ) {
+                    left_out.insert(owner.clone());
+                    unserved = Some(owner);
+                    released.insert(address, owners);
+                    continue;
+                }
+                for entry in dependencies.entries() {
                     let Some((owner, source)) =
                         release_selection(entry, &address).map_err(read_failure)?
                     else {
                         continue;
                     };
                     if requested.is_some_and(|revision| matches!(revision.point(), rift_protocol::revision::RevisionPoint::Release(selected, _) if selected != &owner)) { continue; }
-                    owners.extend(
-                        self.graph_release_candidates(
+                    let registry = source
+                        .selector("registry")
+                        .map(rift_protocol::identity::Registry::parse)
+                        .transpose()
+                        .map_err(read_failure)?;
+                    if release.is_none()
+                        && crate::global::served_release(
+                            dependencies,
                             &owner,
-                            &source,
-                            &address,
-                            requested.filter(|revision| revision.release_version().is_some()),
-                            deadline,
+                            registry.as_ref(),
+                            None,
+                            &configuration.registries,
                         )
-                        .await?,
+                        .is_err()
+                    {
+                        if super::symbol::release::in_package(&address, &entry.name) {
+                            unserved = Some(owner.clone());
+                        }
+                        left_out.insert(owner);
+                        continue;
+                    }
+                    owners.extend(
+                        self.graph_release_candidates(&owner, &source, &address, release, deadline)
+                            .await?,
                     );
                 }
                 released.insert(address, owners);
             }
         }
-        Ok(released)
+        if !left_out.is_empty() {
+            rift_tracing::info!(
+                component = "search",
+                packages = left_out.len(),
+                "search left out dependencies without one served release"
+            );
+        }
+        Ok((released, unserved))
     }
 
     async fn resolved_graph_queries(
@@ -143,7 +186,7 @@ impl RiftMcp {
         {
             return Ok(Err(unavailable(SymbolUnavailableReason::ViewContext)));
         }
-        let released = self
+        let (released, unserved) = self
             .released_graph_candidates(&resolved, addresses, params.revision.as_ref(), deadline)
             .await?;
         let reads = Arc::clone(&resolved.published.reads);
@@ -153,7 +196,7 @@ impl RiftMcp {
             .filter(|revision| revision.release_version().is_none());
         let text = params.query.clone();
         let context = context.cloned();
-        let queries = tokio::time::timeout_at(
+        let queries: Vec<GraphQuery> = tokio::time::timeout_at(
             deadline.at(),
             self.lanes.read.run("graph query parse", move || {
                 GraphQuery::resolve_symbols(&text, &limits, |address| {
@@ -189,6 +232,11 @@ impl RiftMcp {
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
+        if queries.is_empty()
+            && let Some(owner) = unserved
+        {
+            return Err(super::symbol::unserved_target(&owner));
+        }
         Ok(Ok((resolved, queries)))
     }
 

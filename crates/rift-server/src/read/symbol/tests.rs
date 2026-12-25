@@ -735,6 +735,40 @@ fn a_standard_library_address_answers_its_library_not_an_empty_result() -> TestR
     Ok(())
 }
 
+// A project that only uses a standard library symbol holds its uses: the caller is a use
+// that `symbols` merges into the edges of the library source it reads from the global index.
+#[test]
+fn a_project_use_of_a_standard_library_symbol_names_its_caller() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub mod config;\n\npub fn load_config() -> std::io::Result<String> { std::fs::read_to_string(\"a\") }\n",
+    )?;
+    let service = build(directory.path())?;
+    let target = SymbolAddress::parse("rift://symbol/rust/std/fs#read_to_string")?;
+    let uses = service.project_uses_of(std::slice::from_ref(&target))?;
+    assert_eq!(
+        uses.iter()
+            .map(|used| (used.kind.as_ref().to_owned(), used.from.as_str().to_owned()))
+            .collect::<Vec<_>>(),
+        [(
+            "calls".to_owned(),
+            "rift://symbol/rust/beacon#load_config".to_owned()
+        )]
+    );
+    let unused = SymbolAddress::parse("rift://symbol/rust/std/fs#write")?;
+    assert!(service.project_uses_of(&[unused])?.is_empty());
+    // The defining address of a use is another address of the same symbol: a use that asked
+    // `std` and a read that names `core` meet in one list.
+    let defining = SymbolAddress::parse("rift://symbol/rust/core/fs#read_to_string")?;
+    assert_eq!(
+        service.project_uses_of(&[defining, target])?.len(),
+        1,
+        "the asked address finds the caller"
+    );
+    Ok(())
+}
+
 #[test]
 fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence() -> TestResult {
     let directory = tempfile::tempdir()?;

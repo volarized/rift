@@ -150,6 +150,128 @@ pub(super) fn validate_flow_registries(
     Ok(())
 }
 
+/// Refuses the first package target of a flow read that the global index does not serve: the
+/// context owner, the owner a release revision names, and the owner of each endpoint source.
+/// The answer is the one of a library no reader holds.
+///
+/// # Errors
+/// Returns that answer for an unserved owner.
+pub(super) fn served_flow(
+    params: &rift_protocol::mcp_flows::FlowsToolParams,
+    dependencies: &rift_dependency::DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Result<(), crate::server::ToolFailure> {
+    let selected = select_registry(params.registry.map(Into::into), params.context.registry())
+        .ok()
+        .flatten();
+    let context = params.context.address_namespace();
+    let named = !params.context.is_local();
+    let release = params
+        .revision
+        .as_ref()
+        .filter(|revision| revision.release_version().is_some());
+    let mut targets = Vec::new();
+    if named {
+        targets.push((context.clone(), selected.clone(), release));
+    }
+    if let Some(owner) = release.and_then(Revision::owner)
+        && owner != context
+    {
+        targets.push((owner, None, release));
+    }
+    for source in [&params.from, &params.to]
+        .into_iter()
+        .filter_map(|endpoint| endpoint.source())
+    {
+        let Ok(Some(owner)) = release_owner(source) else {
+            continue;
+        };
+        let registry = source
+            .selector("registry")
+            .and_then(|registry| Registry::parse(registry).ok())
+            .or_else(|| {
+                (owner == context || !named)
+                    .then(|| selected.clone())
+                    .flatten()
+            });
+        targets.push((owner, registry, None));
+    }
+    for (owner, registry, revision) in targets {
+        crate::global::served_release(
+            dependencies,
+            &owner,
+            registry.as_ref(),
+            revision.filter(|revision| revision.owner().as_ref() == Some(&owner)),
+            registries,
+        )
+        .map_err(|_| super::unserved_target(&owner))?;
+    }
+    for endpoint in [&params.from, &params.to] {
+        let symbol = match endpoint {
+            rift_protocol::mcp_flows::FlowEndpoint::Symbol(symbol) => symbol,
+            rift_protocol::mcp_flows::FlowEndpoint::Selection(selection) => &selection.fqdn,
+            rift_protocol::mcp_flows::FlowEndpoint::Source(_) => continue,
+        };
+        served_symbol(symbol, dependencies, registries)?;
+    }
+    Ok(())
+}
+
+/// Refuses a symbol address in a package the global index does not serve.
+fn served_symbol(
+    symbol: &rift_protocol::identity::SymbolAddress,
+    dependencies: &rift_dependency::DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Result<(), crate::server::ToolFailure> {
+    unserved_package(symbol, dependencies, registries)
+        .map_or(Ok(()), |owner| Err(super::unserved_target(&owner)))
+}
+
+/// The package a symbol address names that the dependency context records as not canonical or
+/// at a registry the global index does not serve. A bare address names no registry, so every
+/// recorded package whose name opens its module path is checked.
+pub(in crate::server::candidates) fn unserved_package(
+    symbol: &rift_protocol::identity::SymbolAddress,
+    dependencies: &rift_dependency::DependencyContext,
+    registries: &rift_protocol::configuration::RegistryConfiguration,
+) -> Option<rift_protocol::identity::SymbolAddressNamespace> {
+    dependencies
+        .entries()
+        .iter()
+        .filter(|entry| in_package(symbol, &entry.name))
+        .map(|entry| SymbolNamespace::Package {
+            manager: entry.manager.clone(),
+            registry: (),
+            name: entry.name.clone(),
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .find(|owner| crate::global::served_entries(dependencies, owner, None, registries).is_err())
+}
+
+/// Whether the module path of `symbol` opens with the package `name`.
+pub(in crate::server::candidates) fn in_package(
+    symbol: &rift_protocol::identity::SymbolAddress,
+    name: &str,
+) -> bool {
+    let module = symbol
+        .as_str()
+        .strip_prefix("rift://symbol/")
+        .and_then(|rest| rest.split_once('/').map(|(_, path)| path))
+        .map_or("", |path| path.split('#').next().unwrap_or(path));
+    let (module, name) = (module_key(module), module_key(name));
+    !name.is_empty()
+        && module
+            .strip_prefix(&name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '.']))
+}
+
+/// The spelling under which a package name and a module path compare: lower case, with `-`
+/// and `::` read as the separators of the module path.
+fn module_key(value: &str) -> String {
+    value.to_lowercase().replace("::", "/").replace('-', "_")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
