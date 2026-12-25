@@ -46,7 +46,7 @@ pub use semantic::{
     SourceKind, SourceLocation, SourceRange, SymbolKind, SymbolRecord, SymbolResolution,
     TypeBinding, fact_indices, is_portable_name,
 };
-pub use shell::is_command_word;
+pub use shell::{index_sync_command, is_command_word, visible};
 pub use write_turn::write_turn;
 
 /// Iterates while charging one unit to a loop budget before each body execution.

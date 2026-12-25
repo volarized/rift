@@ -1,6 +1,7 @@
 //! Real-binary checks of `rift index`: the counts a sync reports equal what `rift index
 //! info` reads afterwards, and the stage lines a pipe reads.
 
+use crate::harness::printed_path;
 use crate::test_case;
 
 use std::path::Path;
@@ -24,7 +25,8 @@ fn rift(root: &Path, home: &Path, arguments: &[&str]) -> std::io::Result<Output>
         .output()
 }
 
-/// One git command in `root` with a fixed identity and signing off.
+/// One git command in `root` with a fixed identity and signing off. `root` and every argument
+/// that is a canonical Windows path lose their `\\?\` prefix, which Git reads as `//?/`.
 fn git(root: &Path, arguments: &[&str]) -> TestResult {
     let mut command = Command::new("git");
     for variable in [
@@ -36,7 +38,7 @@ fn git(root: &Path, arguments: &[&str]) -> TestResult {
         command.env_remove(variable);
     }
     let status = command
-        .current_dir(root)
+        .current_dir(rift_core::without_verbatim_prefix(root))
         .args([
             "-c",
             "commit.gpgsign=false",
@@ -45,7 +47,11 @@ fn git(root: &Path, arguments: &[&str]) -> TestResult {
             "-c",
             "user.email=fixture@rift.invalid",
         ])
-        .args(arguments)
+        .args(
+            arguments
+                .iter()
+                .map(|argument| rift_core::without_verbatim_prefix(Path::new(argument))),
+        )
         .status()?;
     assert!(status.success(), "git {arguments:?}");
     Ok(())
@@ -111,9 +117,8 @@ fn a_sync_reports_the_counts_info_reads_afterwards() -> TestResult {
         home.path(),
         &["index", "info", "--json"],
     )?)?;
-    assert_eq!(info["outcome"], "info");
-    assert_eq!(info["paths"][0]["symbols"], synced["symbols"], "{info}");
-    assert_eq!(info["paths"][0]["edges"], synced["edges"], "{info}");
+    assert_eq!(info["projects"][0]["symbols"], synced["symbols"], "{info}");
+    assert_eq!(info["projects"][0]["edges"], synced["edges"], "{info}");
     Ok(())
 }
 
@@ -198,108 +203,6 @@ fn indexed_project(
     Ok(u64::try_from(total).unwrap_or(u64::MAX))
 }
 
-#[test]
-fn info_lists_every_served_project_with_its_own_size_and_counts() -> TestResult {
-    let workspace = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
-    let root = workspace.path().canonicalize()?;
-    std::fs::write(
-        root.join("rift.toml"),
-        "[projects]\nalpha = \"alpha\"\nbeta = \"beta\"\n",
-    )?;
-    let mut expected = Vec::new();
-    for (name, index_bytes, store_bytes, symbols) in [
-        ("", 1_000, 200, 5),
-        ("alpha", 3_000, 0, 7),
-        ("beta", 500, 4_000, 11),
-    ] {
-        let project = root.join(name);
-        std::fs::create_dir_all(&project)?;
-        let bytes = indexed_project(&project, index_bytes, store_bytes, symbols)?;
-        expected.push((project.canonicalize()?, bytes, symbols));
-    }
-
-    let info = json(&rift(
-        &root,
-        home.path(),
-        &["index", "info", "--projects", "--json"],
-    )?)?;
-    let rows = info["paths"].as_array().cloned().unwrap_or_default();
-    let listed: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            (
-                std::path::PathBuf::from(row["path"].as_str().unwrap_or_default()),
-                row["bytes"].as_u64().unwrap_or_default(),
-                row["symbols"].as_u64().unwrap_or_default(),
-            )
-        })
-        .collect();
-    assert_eq!(listed, expected, "{info}");
-    let bytes: u64 = expected.iter().map(|(_, bytes, _)| bytes).sum();
-    assert_eq!(info["bytes"].as_u64(), Some(bytes), "{info}");
-
-    let table = rift(
-        &root,
-        home.path(),
-        &["index", "info", "--projects", "--color", "always"],
-    )?;
-    assert!(table.status.success(), "{table:?}");
-    let table = String::from_utf8(table.stdout)?;
-    assert!(table.contains(" paths, index sync "), "{table}");
-    assert!(
-        table
-            .lines()
-            .any(|line| line.contains("PATH") && line.contains("SIZE")),
-        "{table}"
-    );
-    assert!(
-        table.contains("23 symbols, 46 edges (3/3 paths)"),
-        "{table}"
-    );
-
-    let current = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
-    let names: Vec<_> = current["paths"]
-        .as_array()
-        .ok_or("project rows")?
-        .iter()
-        .map(|row| row["name"].as_str())
-        .collect();
-    assert_eq!(names, [None, Some("alpha"), Some("beta")], "{current}");
-    assert_eq!(current["paths"][0]["symbols"], 5, "{current}");
-    assert_eq!(current["paths"][0]["edges"], 10, "{current}");
-    assert_eq!(
-        current["paths"][0]["bytes"].as_u64(),
-        Some(expected[0].1),
-        "{current}"
-    );
-    assert_eq!(current["paths"][0]["total_symbols"], 23, "{current}");
-    assert_eq!(current["paths"][0]["total_edges"], 46, "{current}");
-    assert_eq!(
-        current["paths"][0]["total_bytes"].as_u64(),
-        Some(bytes),
-        "{current}"
-    );
-    for (row, (_, bytes, symbols)) in current["paths"]
-        .as_array()
-        .ok_or("project rows")?
-        .iter()
-        .skip(1)
-        .zip(expected.iter().skip(1))
-    {
-        assert_eq!(row["bytes"].as_u64(), Some(*bytes), "{current}");
-        assert_eq!(row["symbols"].as_u64(), Some(*symbols), "{current}");
-    }
-    assert!(current.get("shared_index_bytes").is_none(), "{current}");
-    let table = String::from_utf8(rift(&root, home.path(), &["index", "info"])?.stdout)?;
-    assert!(!table.contains(" paths, index sync "), "{table}");
-    assert!(
-        table.lines().any(|line| line.starts_with("|- alpha | ")),
-        "{table}"
-    );
-    Ok(())
-}
-
 /// A committed repository with three detached worktrees, all canonical.
 fn repository_with_worktrees() -> Result<
     (
@@ -335,6 +238,124 @@ fn repository_with_worktrees() -> Result<
     }
     let main = std::fs::canonicalize(main)?;
     Ok((directory, main, worktrees))
+}
+
+/// Background worktree indexing is off on Windows: a sync indexes the two newest worktrees of
+/// [`repository_with_worktrees`] there. Every other system indexes them by itself.
+fn index_newest_worktrees_on_windows(main: &Path, home: &Path) -> TestResult {
+    if cfg!(windows) {
+        for worktree in [".", "agent-b"] {
+            let synced = rift(main, home, &["index", "sync", "--worktree", worktree])?;
+            assert!(synced.status.success(), "{synced:?}");
+        }
+    }
+    Ok(())
+}
+
+/// One repository reports the same indexed worktree count through the CLI and MCP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn info_map_and_server_status_agree_on_worktree_counts() -> TestResult {
+    use crate::workspace_client::{await_worktree_ready, resource_json, resource_text};
+    use rift_mcp::{BuildCheckout, TokenCheck, serve_repository_elected};
+    use rmcp::ServiceExt as _;
+    use rmcp::model::ReadResourceRequestParams;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    std::fs::write(
+        main.join("rift.toml"),
+        format!(
+            "{}[server]\nport = {port}\nworkspaces = 2\n",
+            crate::hermetic_search::HERMETIC_TABLES
+        ),
+    )?;
+    crate::global_api::configure_empty(&main)?;
+    let serving = rift_mcp::repository::repository_serving(&main).ok_or("fixture repository")?;
+    let shutdown = CancellationToken::new();
+    let server = serve_repository_elected(
+        serving,
+        shutdown.clone(),
+        rift_index::WorkspaceIndexLimits::default(),
+        TokenCheck::Skipped,
+        BuildCheckout::Unversioned,
+    )
+    .await?;
+    let config = StreamableHttpClientTransportConfig::with_uri(format!(
+        "http://127.0.0.1:{}/api/mcp",
+        server.port(),
+    ));
+    let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+    await_worktree_ready(&client, "worktree=.").await?;
+    index_newest_worktrees_on_windows(&main, home.path())?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let map = loop {
+        let answer = client
+            .read_resource(ReadResourceRequestParams::new("rift://map"))
+            .await?;
+        let map = resource_json(&answer, "rift://map")?;
+        let rows = map["worktrees"].as_array().ok_or("map worktrees")?;
+        let indexed = rows
+            .iter()
+            .filter(|row| row["state"]["state"] == "indexed")
+            .count();
+        if indexed == 2
+            && rows.iter().all(|row| {
+                matches!(
+                    row["state"]["state"].as_str(),
+                    Some("indexed" | "not_indexed")
+                )
+            })
+        {
+            assert_eq!(rows.len(), 4, "{map}");
+            let text = resource_text(&answer, "rift://map")?;
+            assert!(
+                text.contains("worktrees (2/4 indexed, the 2 newest)"),
+                "{text}"
+            );
+            break map;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{map}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let rows = map["worktrees"].as_array().ok_or("map worktrees")?;
+    let indexed = rows
+        .iter()
+        .filter(|row| row["state"]["state"] == "indexed")
+        .count();
+    let info = json(&rift(
+        &main,
+        home.path(),
+        &["index", "info", "--worktrees", "--json"],
+    )?)?;
+    let status = json(&rift(&main, home.path(), &["server", "status", "--json"])?)?;
+    for counts in [&info["projects"][0]["worktrees"], &status["worktrees"]] {
+        assert_eq!(counts["indexed"], indexed, "{counts}");
+        assert_eq!(counts["total"], rows.len(), "{counts}");
+    }
+    assert_eq!(status["worktrees"]["limit"], 2, "{status}");
+    let info_text = rift(&main, home.path(), &["index", "info", "--worktrees"])?;
+    assert!(info_text.status.success(), "{info_text:?}");
+    let info_text = String::from_utf8(info_text.stdout)?;
+    assert!(info_text.contains("worktrees: 2/4 indexed"), "{info_text}");
+    let status_text = rift(&main, home.path(), &["server", "status"])?;
+    assert!(status_text.status.success(), "{status_text:?}");
+    let status_text = String::from_utf8(status_text.stdout)?;
+    assert!(status_text.contains("2/4 indexed"), "{status_text}");
+
+    client.cancel().await?;
+    shutdown.cancel();
+    let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
+    stopped?;
+    drop(guard);
+    Ok(())
 }
 
 /// A sync handed to a repository server that builds another worktree waits in its queue:
@@ -436,266 +457,6 @@ async fn sync_waits_in_the_queue() -> TestResult {
     );
     shutdown.cancel();
     drop(server);
-    Ok(())
-}
-
-#[test]
-fn info_marks_primary_and_registered_profiles_and_keeps_project_names_plain() -> TestResult {
-    let workspace = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
-    let root = workspace.path().canonicalize()?;
-    for folder in ["docs", "oss", "oss/dev", "oss/docs", "nested/folder"] {
-        std::fs::create_dir_all(root.join(folder))?;
-    }
-    std::fs::write(
-        root.join("rift.toml"),
-        "[projects]\noss = 'oss'\ndocs = 'nested/folder'\n[profiles.docs]\nroot = 'docs'\n",
-    )?;
-    std::fs::write(
-        root.join("oss/rift.toml"),
-        "[profiles.dev]\nroot = 'dev'\n[profiles.docs]\nroot = 'docs'\n",
-    )?;
-    let output = rift(&root, home.path(), &["index", "info", "--color", "always"])?;
-    assert!(output.status.success(), "{output:?}");
-    let table = String::from_utf8(output.stdout)?;
-    for label in [
-        "├── :docs",
-        "├── docs",
-        "└── oss",
-        "    ├── :dev",
-        "    └── :docs",
-    ] {
-        assert!(table.contains(label), "missing {label}: {table}");
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn info_reads_each_projects_live_index_status_once() -> TestResult {
-    use axum::{Router, routing::get};
-    use rift_protocol::lock::{ProductIdentity, ServerLock};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    let workspace = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
-    let root = workspace.path().canonicalize()?;
-    std::fs::write(
-        root.join("rift.toml"),
-        "[projects]\nalpha = \"alpha\"\nbeta = \"beta\"\n",
-    )?;
-    for (name, symbols) in [("", 5), ("alpha", 7), ("beta", 11)] {
-        let project = root.join(name);
-        std::fs::create_dir_all(&project)?;
-        indexed_project(&project, 100, 200, symbols)?;
-    }
-    let reads = Arc::new(AtomicUsize::new(0));
-    let requested = Arc::clone(&reads);
-    let router = Router::new().route(
-        "/api/status",
-        get(move || {
-            requested.fetch_add(1, Ordering::SeqCst);
-            std::future::ready((
-                [("content-type", "application/json")],
-                serde_json::json!({
-                    "tasks": {"running": 1, "idle": 1}, "memory_bytes": null,
-                    "index": {"indexing": true, "prepared": 3, "total": 10,
-                              "step": "source_prepared", "phase": "preparing",
-                              "files_per_second": 38, "remaining_seconds": 64,
-                              "symbols": 48210, "edges": 9312}
-                })
-                .to_string(),
-            ))
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let guard = rift_mcp::claim(&root.join("beta"))?;
-    guard.publish(&ServerLock {
-        pid: std::process::id(),
-        port,
-        token: "s".repeat(43),
-        identity: ProductIdentity {
-            version: "0.0.1".to_owned(),
-        },
-        root: None,
-        namespace: None,
-        server: rift_protocol::configuration::ServerConfiguration::default(),
-    })?;
-    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
-    let rows = info["paths"].as_array().ok_or("project rows")?;
-    assert_eq!(rows.len(), 3, "{info}");
-    for (row, (symbols, edges)) in rows.iter().zip([(5, 10), (7, 14), (48_210, 9_312)]) {
-        assert_eq!(row["symbols"], symbols, "{info}");
-        assert_eq!(row["edges"], edges, "{info}");
-    }
-    for (row, (symbols, edges)) in rows.iter().zip([(48_222, 9_336), (7, 14), (48_210, 9_312)]) {
-        assert_eq!(row["total_symbols"], symbols, "{info}");
-        assert_eq!(row["total_edges"], edges, "{info}");
-    }
-    assert_eq!(
-        rows[2]["syncing"], true,
-        "a server indexing must not read idle: {info}"
-    );
-    assert_eq!(rows[2]["sync"]["prepared"], 3, "{info}");
-    assert_eq!(rows[2]["sync"]["total"], 10, "{info}");
-    assert_eq!(
-        reads.load(Ordering::SeqCst),
-        1,
-        "one bounded status read per live server"
-    );
-    let output = rift(&root, home.path(), &["index", "info", "--color", "always"])?;
-    assert!(output.status.success(), "{output:?}");
-    let table = String::from_utf8(output.stdout)?;
-    assert!(
-        table.contains("preparing 3/10 files, 38 files/s, ~1m 04s, source prepared"),
-        "{table}"
-    );
-    assert!(
-        table.lines().any(|line| line.contains("└── beta")
-            && line.contains("48,210")
-            && line.contains("9,312")),
-        "the counts so far replace the published ones while the row indexes: {table}"
-    );
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
-    server.abort();
-    Ok(())
-}
-
-#[test]
-fn info_reads_the_project_that_holds_the_current_folder() -> TestResult {
-    let workspace = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
-    let root = workspace.path().canonicalize()?;
-    let alpha = root.join("alpha");
-    std::fs::create_dir_all(root.join("sub"))?;
-    std::fs::create_dir_all(alpha.join("inner"))?;
-    git(&root, &["init", "-q"])?;
-    git(&alpha, &["init", "-q"])?;
-    std::fs::write(root.join("rift.toml"), "[projects]\nalpha = \"alpha\"\n")?;
-    indexed_project(&root, 100, 0, 5)?;
-    indexed_project(&alpha, 100, 0, 7)?;
-    let rows = |folder: &Path, arguments: &[&str]| -> Result<Vec<_>, Box<dyn std::error::Error>> {
-        let info = json(&rift(folder, home.path(), arguments)?)?;
-        Ok(info["paths"]
-            .as_array()
-            .ok_or("project rows")?
-            .iter()
-            .map(|row| {
-                (
-                    row["path"].as_str().unwrap_or_default().to_owned(),
-                    row["name"].as_str().map(str::to_owned),
-                    row["symbols"].as_u64(),
-                )
-            })
-            .collect())
-    };
-    let path = |folder: &Path| folder.to_string_lossy().into_owned();
-    let current = [
-        (path(&root), None, Some(5)),
-        (path(&alpha), Some("alpha".to_owned()), Some(7)),
-    ];
-    assert_eq!(
-        rows(&root.join("sub"), &["index", "info", "--json"])?,
-        current
-    );
-    let projects = rows(
-        &root.join("sub"),
-        &["index", "info", "--projects", "--json"],
-    )?;
-    assert_eq!(
-        projects.first(),
-        Some(&(path(&root), None, Some(5))),
-        "{projects:?}"
-    );
-    assert_eq!(
-        rows(&alpha.join("inner"), &["index", "info", "--json"])?,
-        [(path(&alpha), None, Some(7))]
-    );
-    Ok(())
-}
-
-#[test]
-fn info_counts_the_shared_repository_index_once_for_a_project_and_its_profile() -> TestResult {
-    let workspace = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
-    let root = workspace.path().canonicalize()?;
-    git(&root, &["init", "-q"])?;
-    std::fs::create_dir(root.join("docs"))?;
-    std::fs::write(root.join("rift.toml"), "[profiles.docs]\nroot = \"docs\"\n")?;
-    let shared = root.join(".git").join(".rift");
-    std::fs::create_dir(&shared)?;
-    std::fs::write(shared.join("index"), vec![0_u8; 2_000_000])?;
-    let own = indexed_project(&root, 1_000, 0, 5)?;
-    let docs = indexed_project(&root.join("docs"), 500, 0, 7)?;
-
-    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
-
-    let sizes = |row: usize| {
-        let row = &info["paths"][row];
-        (row["bytes"].as_u64(), row["total_bytes"].as_u64())
-    };
-    let total = own + docs + 2_000_000;
-    assert_eq!(sizes(0), (Some(own + 2_000_000), Some(total)), "{info}");
-    assert_eq!(
-        sizes(1),
-        (Some(docs + 2_000_000), Some(docs + 2_000_000)),
-        "{info}"
-    );
-    assert_eq!(info["bytes"].as_u64(), Some(total), "{info}");
-    Ok(())
-}
-
-#[test]
-fn info_includes_registered_projects_worktree_indexes() -> TestResult {
-    let workspace = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
-    let root = workspace.path().canonicalize()?;
-    let registered = root.join("registered");
-    let linked = root.join("linked");
-    std::fs::create_dir(&registered)?;
-    git(&registered, &["init", "-q"])?;
-    std::fs::write(registered.join("lib.rs"), "pub fn beacon() {}")?;
-    git(&registered, &["add", "."])?;
-    git(&registered, &["commit", "-qm", "add source"])?;
-    git(
-        &registered,
-        &["worktree", "add", "-qb", "linked", "../linked"],
-    )?;
-    std::fs::write(
-        root.join("rift.toml"),
-        "[projects]\nregistered = \"registered\"\n",
-    )?;
-    let project_bytes = indexed_project(&registered, 100, 200, 7)?;
-    let linked_bytes = indexed_project(&linked, 200, 300, 11)?;
-    let current = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
-    let linked = linked.canonicalize()?;
-    assert!(
-        current["paths"]
-            .as_array()
-            .ok_or("project rows")?
-            .iter()
-            .all(|row| row["path"].as_str() != linked.to_str()),
-        "worktrees appear only with --projects: {current}"
-    );
-    let info = json(&rift(
-        &root,
-        home.path(),
-        &["index", "info", "--projects", "--json"],
-    )?)?;
-    let rows = info["paths"].as_array().ok_or("project rows")?;
-    let row = rows
-        .iter()
-        .find(|row| row["path"].as_str() == linked.to_str())
-        .ok_or_else(|| format!("registered project worktree must be listed: {info}"))?;
-    assert_eq!(rows.len(), 3, "{info}");
-    assert_eq!(row["symbols"], 11, "{info}");
-    assert_eq!(row["edges"], 22, "{info}");
-    assert_eq!(row["bytes"], linked_bytes, "{info}");
-    assert_eq!(info["bytes"], project_bytes + linked_bytes, "{info}");
     Ok(())
 }
 
@@ -1250,7 +1011,7 @@ fn wait_for_detached_sync(root: &Path, home: &Path) -> TestResult {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let info = json(&rift(root, home, &["index", "info", "--json"])?)?;
-        if info["paths"][0]["symbols"].is_u64() && info["syncing"] == false {
+        if info["projects"][0]["symbols"].is_u64() && info["sync"] == "idle" {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
@@ -1288,5 +1049,700 @@ fn a_detached_sync_indexes_no_more_revisions_than_its_flag_allows() -> TestResul
             "the detached sync indexed one of three, {scope:?}: {synced}"
         );
     }
+    Ok(())
+}
+
+/// `text` as the CLI reference writes it: the folder of the fixture as `/work` with `/`
+/// between the folders below it, the time of each line as `TIME`, each short head as `HEAD`,
+/// and the counts and seconds of a build as `BUILT`.
+fn as_documented(text: &str, directory: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let folder = printed_path(directory)?;
+    let text = text.replace(&folder, "/work").replace("/work\\", "/work/");
+    let time = regex::Regex::new(r"^\[rift\]\[\d\d:\d\d:\d\d\]")?;
+    let head = regex::Regex::new(r"HEAD [0-9a-f]{8}")?;
+    let built = regex::Regex::new(r"\d+ symbols?, \d+ edges?, \d+\.\d s")?;
+    let date = regex::Regex::new(r"last active \d{4}-\d\d-\d\d")?;
+    Ok(text
+        .lines()
+        .map(|line| {
+            let line = time.replace(line, "[rift][TIME]");
+            let line = head.replace_all(&line, "HEAD <head>");
+            let line = built.replace_all(&line, "<built>");
+            date.replace_all(&line, "last active <date>").into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// `--worktree codex-1` indexes a worktree no read named, `info --projects` then lists its
+/// index with symbols, and the answer is the specified JSON object, with no other member.
+#[test]
+fn sync_worktree_indexes_the_named_worktree() -> TestResult {
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let codex = worktrees[1].clone();
+    let synced = json(&rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktree", "codex-1", "--json"],
+    )?)?;
+    let object = synced.as_object().ok_or("an object")?;
+    assert_eq!(
+        object.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["worktrees", "indexed", "total"],
+        "{synced}"
+    );
+    let row = &synced["worktrees"][0];
+    let members = row.as_object().ok_or("a row")?;
+    assert_eq!(
+        members.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "context",
+            "path",
+            "branch",
+            "head",
+            "state",
+            "symbols",
+            "edges",
+            "elapsed_ms"
+        ],
+        "{synced}"
+    );
+    assert_eq!(row["context"], "worktree=codex-1", "{synced}");
+    assert_eq!(row["state"], "indexed", "{synced}");
+    assert_eq!(row["branch"], serde_json::Value::Null, "{synced}");
+    assert_eq!(row["path"], printed_path(&codex)?, "{synced}");
+    assert_eq!(row["head"].as_str().map(str::len), Some(40), "{synced}");
+    assert!(row["symbols"].as_u64().is_some_and(|n| n > 0), "{synced}");
+    assert!(row["elapsed_ms"].is_u64(), "{synced}");
+    assert_eq!(
+        (synced["indexed"].as_u64(), synced["total"].as_u64()),
+        (Some(1), Some(4))
+    );
+    let info = json(&rift(
+        &main,
+        home.path(),
+        &["index", "info", "--projects", "--json"],
+    )?)?;
+    let row = info["projects"][0]["worktrees"]["items"]
+        .as_array()
+        .ok_or("rows")?
+        .iter()
+        .find(|row| row["context"] == "worktree=codex-1")
+        .ok_or_else(|| format!("the worktree is listed: {info}"))?;
+    assert_eq!(row["state"], "indexed", "{info}");
+    Ok(())
+}
+
+/// `one worktree`: the opening line, the starting index with the files that differ from it,
+/// the built line with the head, and the count.
+#[test]
+fn sync_worktree_prints_the_lines_of_one_worktree() -> TestResult {
+    let (directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let first = rift(&main, home.path(), &["index", "sync", "--worktree", "."])?;
+    assert!(first.status.success(), "{first:?}");
+    let output = rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktree", "codex-1"],
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        as_documented(&String::from_utf8(output.stderr)?, directory.path())?,
+        concat!(
+            "[rift][TIME] 📚 Indexing worktree codex-1 of /work/example-project\n",
+            "[rift][TIME] 🔍 Starts from the index of worktree ., 0 files differ\n",
+            "[rift][TIME] ✅ Worktree codex-1 indexed at HEAD <head>: <built>"
+        )
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim_end(),
+        "Worktrees: 2/4 indexed"
+    );
+    Ok(())
+}
+
+/// `all worktrees`: a worktree indexed at its head with no changed file is skipped, the one
+/// whose file changed builds again, and `--full` skips none.
+#[test]
+fn sync_worktrees_skips_only_the_worktrees_that_match_their_files() -> TestResult {
+    let (directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let first = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
+    assert!(first.status.success(), "{first:?}");
+    let stderr = as_documented(&String::from_utf8(first.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with("[rift][TIME] 📚 Indexing 4 worktrees of /work/example-project\n"),
+        "{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8(first.stdout)?.trim_end(),
+        "Worktrees: 4/4 indexed"
+    );
+    let second = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
+    assert!(second.status.success(), "{second:?}");
+    let stderr = as_documented(&String::from_utf8(second.stderr)?, directory.path())?;
+    let skipped = |name: &str| format!("[rift][TIME] ⏭️ Worktree {name} is indexed at HEAD <head>");
+    for name in [".", "agent-a", "codex-1", "agent-b"] {
+        assert!(stderr.contains(&skipped(name)), "{name}: {stderr}");
+    }
+    assert!(stderr.starts_with("[rift][TIME] 📚 Indexing 0 worktrees of "));
+
+    // A changed file leaves the head equal and the index stale: the worktree builds again.
+    std::fs::write(
+        main.join("lib.rs"),
+        "pub fn beacon() {}\npub fn more() {}\n",
+    )?;
+    let edited = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
+    assert!(edited.status.success(), "{edited:?}");
+    let stderr = as_documented(&String::from_utf8(edited.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with(concat!(
+            "[rift][TIME] 📚 Indexing worktree . of /work/example-project\n",
+            "[rift][TIME] 🔍 Starts from the index of . on disk, 1 file differs\n",
+            "[rift][TIME] ✅ Worktree . indexed at HEAD <head>: <built>\n",
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&skipped(".")), "{stderr}");
+
+    let full = rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktrees", "--full"],
+    )?;
+    assert!(full.status.success(), "{full:?}");
+    let stderr = as_documented(&String::from_utf8(full.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with("[rift][TIME] 📚 Indexing 4 worktrees of "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("⏭️"), "{stderr}");
+    assert_eq!(stderr.matches("indexed at HEAD <head>: <built>").count(), 4);
+    Ok(())
+}
+
+/// `more than 16` and `an older worktree`, with a limit of two: the newest worktrees build,
+/// the count carries the star and the note, and an older worktree makes the oldest leave.
+#[test]
+fn sync_worktrees_beyond_the_limit_prints_the_note_and_the_leaving_worktree() -> TestResult {
+    let (directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 2\n")?;
+    let newest = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
+    assert!(newest.status.success(), "{newest:?}");
+    let stderr = as_documented(&String::from_utf8(newest.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with(
+            "[rift][TIME] 📚 Indexing the 2 newest of 4 worktrees of /work/example-project\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.ends_with("[rift][TIME] ⚠️ 2 older worktrees are not indexed."),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8(newest.stdout)?;
+    let older = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("rift index sync --worktree="))
+        .ok_or_else(|| format!("the sync hint: {stdout}"))?
+        .to_owned();
+    assert_eq!(
+        stdout,
+        format!(
+            "Worktrees: 2/4 indexed *\n\n\
+             * This server keeps the 2 newest worktrees indexed. Raise the limit in rift.toml by running:\n\n\
+             \x20   rift config set server.workspaces 4\n\n\
+             \x20 This restarts the server, so that it uses the new limit, and reads in progress fail.\n\
+             \x20 To restart later, add --no-restart and run rift server restart when it suits you.\n\n\
+             \x20 Or index a specific worktree by running (the oldest indexed worktree leaves the index):\n\n\
+             \x20   rift index sync --worktree={older}\n"
+        )
+    );
+    let output = rift(&main, home.path(), &["index", "sync", "--worktree", &older])?;
+    assert!(output.status.success(), "{output:?}");
+    let stderr = as_documented(&String::from_utf8(output.stderr)?, directory.path())?;
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 4, "{stderr}");
+    assert_eq!(
+        lines[0],
+        format!("[rift][TIME] 📚 Indexing worktree {older} of /work/example-project")
+    );
+    let leaver = lines[1]
+        .strip_prefix("[rift][TIME] ⏏️ Worktree ")
+        .and_then(|rest| {
+            rest.strip_suffix(" leaves the index: the oldest of the 2, last active <date>")
+        })
+        .ok_or_else(|| format!("the leaving line: {stderr}"))?;
+    assert!(
+        ["agent-a", "codex-1", "agent-b"].contains(&leaver),
+        "{leaver}"
+    );
+    assert!(
+        lines[2].starts_with("[rift][TIME] 🔍 Starts from the index of worktree ")
+            && lines[2].ends_with(" files differ"),
+        "{stderr}"
+    );
+    assert_eq!(
+        lines[3],
+        format!("[rift][TIME] ✅ Worktree {older} indexed at HEAD <head>: <built>")
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim_end().lines().next(),
+        Some("Worktrees: 2/4 indexed *")
+    );
+    Ok(())
+}
+
+/// `unknown worktree`: the refusal names the worktree and lists the available ones, as the
+/// reference shows it, with no code and no hint line.
+#[test]
+fn sync_of_an_unknown_worktree_lists_the_available_ones() -> TestResult {
+    let (directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let refused = rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktree", "codex-9"],
+    )?;
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = as_documented(&String::from_utf8(refused.stderr)?, directory.path())?;
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines[0],
+        "error: there is no worktree codex-9 in /work/example-project. Available worktrees are:"
+    );
+    let rows: std::collections::BTreeSet<&str> = lines[1..].iter().copied().collect();
+    let expected: std::collections::BTreeSet<&str> = [
+        "  worktree=.       | /work/example-project | main",
+        "  worktree=agent-a | /work/agent-a         | detached",
+        "  worktree=codex-1 | /work/codex-1         | detached",
+        "  worktree=agent-b | /work/agent-b         | detached",
+    ]
+    .into();
+    assert_eq!(rows, expected, "{stderr}");
+    Ok(())
+}
+
+/// `--worktree` repeated and `--worktrees` answer one entry per worktree folder.
+#[test]
+fn sync_worktrees_answers_one_entry_per_worktree() -> TestResult {
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let two = json(&rift(
+        &main,
+        home.path(),
+        &[
+            "index",
+            "sync",
+            "--worktree",
+            "agent-a",
+            "--worktree",
+            "codex-1",
+            "--json",
+        ],
+    )?)?;
+    let paths: Vec<_> = two["worktrees"]
+        .as_array()
+        .ok_or("entries")?
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [printed_path(&worktrees[0])?, printed_path(&worktrees[1])?],
+        "{two}"
+    );
+    let newest = json(&rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktrees", "--json"],
+    )?)?;
+    let count = newest["worktrees"].as_array().ok_or("entries")?.len();
+    assert_eq!(count, 4, "{newest}");
+    assert_eq!(newest["indexed"], 4, "{newest}");
+    Ok(())
+}
+
+/// The tree uses each project's own receipt, with profiles before worktrees and projects.
+#[test]
+fn info_tree_plain_worktrees_and_projects() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = directory.path().join("example-project");
+    std::fs::create_dir_all(root.join("docs"))?;
+    std::fs::create_dir_all(root.join("web/storybook"))?;
+    std::fs::write(
+        root.join("rift.toml"),
+        "[profiles.docs]\nroot = 'docs'\n[projects]\nweb = 'web'\n",
+    )?;
+    std::fs::write(
+        root.join("web/rift.toml"),
+        "[profiles.storybook]\nroot = 'storybook'\n",
+    )?;
+    let own = indexed_project(&root, 1_000_000, 0, 5)?;
+    let docs = indexed_project(&root.join("docs"), 2_000_000, 0, 7)?;
+    let web = indexed_project(&root.join("web"), 3_000_000, 0, 11)?;
+    let storybook = indexed_project(&root.join("web/storybook"), 4_000_000, 0, 13)?;
+    let plain = rift(&root, home.path(), &["index", "info"])?;
+    assert!(plain.status.success(), "{plain:?}");
+    let text = String::from_utf8(plain.stdout)?;
+    let rows: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(" | "))
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(rows.len(), 3, "{text}");
+    assert_eq!(rows[0][0], "example-project");
+    assert_eq!(&rows[0][2..], ["1 MB", "5 symbols", "10 edges"]);
+    assert_eq!(rows[1][0], "├─ example-project:docs");
+    assert_eq!(&rows[1][2..], ["2 MB", "7 symbols", "14 edges"]);
+    assert_eq!(rows[2][0], "└─ web");
+    assert!(text.contains("├─ worktrees: 0/0 indexed"), "{text}");
+    assert!(
+        text.ends_with("List the worktrees: rift index info --worktrees\n"),
+        "{text}"
+    );
+    let positions: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains('|'))
+        .map(|line| {
+            line.match_indices('|')
+                .map(|(index, _)| console::measure_text_width(&line[..index]))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] == pair[1]),
+        "{text}"
+    );
+
+    let expanded = rift(&root, home.path(), &["index", "info", "--projects"])?;
+    assert!(expanded.status.success(), "{expanded:?}");
+    let text = String::from_utf8(expanded.stdout)?;
+    assert!(
+        text.contains("Projects: 2. Profiles: 2. Worktrees: 0/0 indexed"),
+        "{text}"
+    );
+    assert!(text.contains("   ├─ web:storybook"), "{text}");
+    assert!(text.contains("   └─ worktrees: 0/0 indexed"), "{text}");
+    let info = json(&rift(
+        &root,
+        home.path(),
+        &["index", "info", "--projects", "--json"],
+    )?)?;
+    assert_eq!(
+        info.as_object()
+            .ok_or("info object")?
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["bytes", "shared_repository_bytes", "sync", "projects"]
+    );
+    assert_eq!(info["bytes"], own + docs + web + storybook, "{info}");
+    assert_eq!(info["shared_repository_bytes"], 0, "{info}");
+    assert_eq!(info["sync"], "idle", "{info}");
+    let project = &info["projects"][0];
+    assert_eq!(project["name"], "example-project");
+    assert_eq!(project["bytes"], own);
+    assert_eq!(project["profiles"][0]["name"], "docs");
+    assert_eq!(project["profiles"][0]["bytes"], docs);
+    assert_eq!(project["projects"][0]["name"], "web");
+    assert_eq!(project["projects"][0]["kind"], "project");
+    assert_eq!(project["projects"][0]["bytes"], web);
+    assert_eq!(project["projects"][0]["profiles"][0]["name"], "storybook");
+    Ok(())
+}
+
+/// Receipts remain readable after the server stops, including progress and an older HEAD.
+#[test]
+fn info_tree_reads_stored_worktree_states_and_older_head() -> TestResult {
+    use rift_mcp::index_management::{self, WorktreeState};
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 2\n")?;
+    let states = index_management::worktree_states(&main)?;
+    for entry in &states {
+        let state = match entry.name.as_deref() {
+            None | Some("agent-a") => WorktreeState::Indexed {
+                head: entry.head.clone().ok_or("HEAD")?,
+                indexed_at: 1,
+                tree: "tree".to_owned(),
+                symbols: 5,
+                edges: 10,
+            },
+            Some("codex-1") => WorktreeState::Indexing { percent: 40 },
+            _ => WorktreeState::Queued,
+        };
+        index_management::set_worktree_state(&main, (entry.name.as_deref(), entry.created), state)?;
+        indexed_project(&entry.root, 1_000_000, 0, 5)?;
+    }
+    let plain = String::from_utf8(rift(&main, home.path(), &["index", "info"])?.stdout)?;
+    assert!(plain.contains("worktrees: 2/4 indexed"), "{plain}");
+    let output = rift(&main, home.path(), &["index", "info", "--worktrees"])?;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout)?;
+    for context in ["worktree=.", "worktree=agent-a", "worktree=codex-1"] {
+        assert!(text.contains(context), "{text}");
+    }
+    assert!(text.contains("indexing 40%"), "{text}");
+    assert!(text.contains("queued"), "{text}");
+    let info = json(&rift(
+        &main,
+        home.path(),
+        &["index", "info", "--worktrees", "--json"],
+    )?)?;
+    let trees = &info["projects"][0]["worktrees"];
+    assert_eq!(trees["indexed"], 2);
+    assert_eq!(trees["total"], 4);
+    let items = trees["items"].as_array().ok_or("worktrees")?;
+    assert_eq!(items[0]["context"], "worktree=.");
+    let codex = items
+        .iter()
+        .find(|row| row["context"] == "worktree=codex-1")
+        .ok_or("codex")?;
+    assert_eq!(codex["state"], "indexing");
+    assert_eq!(codex["progress"], 0.4);
+    assert_eq!(codex["path"], printed_path(&worktrees[1])?);
+    assert_eq!(codex["head"].as_str().map(str::len), Some(40));
+    let older = states
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some("agent-b"))
+        .ok_or("older worktree")?;
+    index_management::set_worktree_state(
+        &main,
+        (older.name.as_deref(), older.created),
+        WorktreeState::NotIndexed,
+    )?;
+    let text =
+        String::from_utf8(rift(&main, home.path(), &["index", "info", "--worktrees"])?.stdout)?;
+    assert!(text.contains("not indexed *"), "{text}");
+    assert!(
+        text.contains("the number server.workspaces sets in rift.toml"),
+        "{text}"
+    );
+    assert!(
+        text.contains("rift index sync --worktree=agent-b"),
+        "{text}"
+    );
+    assert!(
+        text.contains("rift config set server.workspaces 4"),
+        "{text}"
+    );
+    let agent = states
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some("agent-a"))
+        .ok_or("agent")?;
+    let old = agent.head.as_ref().ok_or("HEAD")?;
+    std::fs::write(agent.root.join("next.rs"), "pub fn next() {}")?;
+    git(&agent.root, &["add", "next.rs"])?;
+    git(&agent.root, &["commit", "-qm", "add source"])?;
+    let text =
+        String::from_utf8(rift(&main, home.path(), &["index", "info", "--worktrees"])?.stdout)?;
+    assert!(
+        text.contains(&format!("indexed at {} *", &old[..8])),
+        "{text}"
+    );
+    assert!(text.contains("HEAD moved after the last index"), "{text}");
+    assert!(
+        text.contains("rift index sync --worktree=agent-a"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn info_tree_counts_shared_index_once_and_keeps_submodules_inside() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = directory.path().join("example-project");
+    let origin = directory.path().join("parser");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&origin)?;
+    for folder in [&root, &origin] {
+        git(folder, &["init", "-q"])?;
+        std::fs::write(folder.join("lib.rs"), "pub fn beacon() {}")?;
+        git(folder, &["add", "."])?;
+        git(folder, &["commit", "-qm", "add source"])?;
+    }
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            origin.to_str().ok_or("path")?,
+            "vendor/parser",
+        ],
+    )?;
+    std::fs::create_dir_all(root.join("docs"))?;
+    std::fs::write(root.join("rift.toml"), "[profiles.docs]\nroot = 'docs'\n")?;
+    std::fs::create_dir_all(root.join(".git/.rift"))?;
+    std::fs::write(root.join(".git/.rift/index"), vec![0_u8; 2_000_000])?;
+    let own = indexed_project(&root, 100, 0, 5)?;
+    let docs = indexed_project(&root.join("docs"), 200, 0, 7)?;
+    let parser = indexed_project(&root.join("vendor/parser"), 300, 0, 11)?;
+    let info = json(&rift(
+        &root,
+        home.path(),
+        &["index", "info", "--projects", "--json"],
+    )?)?;
+    assert_eq!(info["bytes"], own + docs + parser + 2_000_000, "{info}");
+    assert_eq!(info["shared_repository_bytes"], 2_000_000);
+    assert_eq!(info["projects"][0]["bytes"], own);
+    assert_eq!(info["projects"][0]["profiles"][0]["bytes"], docs);
+    assert_eq!(info["projects"][0]["projects"][0]["kind"], "submodule");
+    let text =
+        String::from_utf8(rift(&root, home.path(), &["index", "info", "--projects"])?.stdout)?;
+    assert!(text.contains("└─ vendor/parser"), "{text}");
+    assert!(text.contains("a submodule: checked out in each worktree of example-project, so it has no worktree list of its own"), "{text}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn info_tree_reads_current_folder_and_live_project_counts_once() -> TestResult {
+    use axum::{Router, routing::get};
+    use rift_protocol::lock::{ProductIdentity, ServerLock};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let directory = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = directory.path().join("example-project");
+    std::fs::create_dir_all(root.join("web/inner"))?;
+    git(&root, &["init", "-q"])?;
+    git(&root.join("web"), &["init", "-q"])?;
+    std::fs::write(root.join("rift.toml"), "[projects]\nweb = 'web'\n")?;
+    indexed_project(&root, 100, 0, 5)?;
+    indexed_project(&root.join("web"), 100, 0, 7)?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let requested = Arc::clone(&reads);
+    let router = Router::new().route(
+        "/api/status",
+        get(move || {
+            requested.fetch_add(1, Ordering::SeqCst);
+            std::future::ready((
+                [("content-type", "application/json")],
+                serde_json::json!({
+                    "tasks": {"running": 1, "idle": 1}, "memory_bytes": null,
+                    "index": {"indexing": true, "prepared": 3, "total": 10,
+                              "symbols": 48_210, "edges": 9_312}
+                })
+                .to_string(),
+            ))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let guard = rift_mcp::claim(&root.join("web/.git"))?;
+    guard.publish(&ServerLock {
+        pid: std::process::id(),
+        port,
+        token: "s".repeat(43),
+        identity: ProductIdentity {
+            version: "0.0.1".to_owned(),
+        },
+        root: None,
+        namespace: None,
+        server: rift_protocol::configuration::ServerConfiguration::default(),
+    })?;
+    let info = json(&rift(&root, home.path(), &["index", "info", "--json"])?)?;
+    assert_eq!(info["sync"], "indexing", "{info}");
+    assert_eq!(info["projects"][0]["symbols"], 5, "{info}");
+    assert_eq!(
+        info["projects"][0]["projects"][0]["symbols"], 48_210,
+        "{info}"
+    );
+    assert_eq!(info["projects"][0]["projects"][0]["edges"], 9_312, "{info}");
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let info = json(&rift(
+        &root.join("web/inner"),
+        home.path(),
+        &["index", "info", "--json"],
+    )?)?;
+    assert_eq!(info["projects"][0]["name"], "web", "{info}");
+    assert_eq!(
+        info["projects"][0]["path"],
+        printed_path(&root.join("web"))?
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    server.abort();
+    Ok(())
+}
+
+/// A worktree removed with `git worktree remove` leaves every list at once, and `rift index
+/// prune` deletes the state it stored.
+#[test]
+fn a_removed_worktree_leaves_info_and_prune_deletes_its_state() -> TestResult {
+    use rift_mcp::index_management::{self, WorktreeState};
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let states = index_management::worktree_states(&main)?;
+    let codex = states
+        .iter()
+        .find(|entry| entry.name.as_deref() == Some("codex-1"))
+        .ok_or("codex-1")?;
+    index_management::set_worktree_state(
+        &main,
+        (codex.name.as_deref(), codex.created),
+        WorktreeState::Queued,
+    )?;
+    let synced = rift(
+        &main,
+        home.path(),
+        &["index", "sync", "--worktree", "codex-1"],
+    )?;
+    assert!(synced.status.success(), "{synced:?}");
+    let views = || -> Result<i64, Box<dyn std::error::Error>> {
+        let database = rift_index::DatabaseName::Index.path(&main.join(".git/.rift"));
+        let connection = rusqlite::Connection::open_with_flags(
+            database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(connection.query_row(
+            "SELECT COUNT(DISTINCT registration) FROM repo_views",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    let views_before = views()?;
+    assert!(views_before >= 1, "the sync stored a checkout view");
+    let records = main.join(".git/.rift/worktree-state");
+    let record = records.join("linked-codex-1.json");
+    assert!(record.exists(), "the state is stored: {record:?}");
+    let before =
+        String::from_utf8(rift(&main, home.path(), &["index", "info", "--worktrees"])?.stdout)?;
+    assert!(before.contains("worktree=codex-1"), "{before}");
+
+    git(
+        &main,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            worktrees[1].to_str().ok_or("UTF-8")?,
+        ],
+    )?;
+    let after =
+        String::from_utf8(rift(&main, home.path(), &["index", "info", "--worktrees"])?.stdout)?;
+    assert!(!after.contains("codex-1"), "{after}");
+    assert!(after.contains("worktrees: 0/3 indexed"), "{after}");
+
+    let pruned = rift(&main, home.path(), &["index", "prune"])?;
+    assert!(pruned.status.success(), "{pruned:?}");
+    assert!(
+        !record.exists(),
+        "prune deletes the removed worktree's state"
+    );
+    assert!(
+        views()? < views_before,
+        "prune deletes the removed worktree's index views"
+    );
     Ok(())
 }

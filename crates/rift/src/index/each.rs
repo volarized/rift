@@ -17,7 +17,7 @@ pub(super) enum IndexOperation {
 
 impl IndexOperation {
     /// The operation as its error and its lines name it.
-    const fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Sync => "sync",
             Self::Compact => "compaction",
@@ -67,27 +67,82 @@ pub(super) struct Failed {
     pub(super) error: String,
 }
 
-/// Runs `act` on the current project and then on each index it serves, one at a time so
-/// one operation holds memory at a time. A failed index leaves the others to run. Each
-/// index is announced on stderr before `act` runs, where the stage lines print.
-pub(super) async fn for_each_index<T>(
-    output: &Output,
-    mut act: impl AsyncFnMut(&Path) -> Result<T, RiftError>,
-) -> Result<Vec<IndexEntry<T>>, RiftError> {
+/// One index an operation visits: whom it belongs to, where it is, and how it is named.
+#[derive(Debug)]
+pub(super) struct Target {
+    /// The registered project the index belongs to; absent for the current project.
+    pub(super) project: Option<String>,
+    /// The profile the index serves; absent for a project's own index.
+    pub(super) profile: Option<String>,
+    /// The folder reported for the index.
+    pub(super) path: PathBuf,
+    /// The folder the operation runs at.
+    pub(super) root: PathBuf,
+    /// The served address, with the worktree when one is named.
+    pub(super) label: String,
+}
+
+impl Target {
+    /// The current project's own index.
+    pub(super) fn current() -> Self {
+        Self {
+            project: None,
+            profile: None,
+            path: PathBuf::from("."),
+            root: PathBuf::from("."),
+            label: IndexScope::Current.to_string(),
+        }
+    }
+}
+
+/// The current project and every index it serves, as targets.
+pub(super) async fn served_targets() -> Result<Vec<Target>, RiftError> {
     let home = std::env::home_dir();
     let indexes = super::super::update::run_blocking(move || {
         index_management::served_indexes(&super::project_root(Path::new(".")), home.as_deref())
     })
     .await?;
+    Ok(indexes
+        .into_iter()
+        .map(|(scope, path)| Target {
+            project: scope.project().map(str::to_owned),
+            profile: scope.profile().map(str::to_owned),
+            root: if scope == IndexScope::Current {
+                PathBuf::from(".")
+            } else {
+                path.clone()
+            },
+            label: scope.to_string(),
+            path,
+        })
+        .collect())
+}
+
+/// Runs `act` on the current project and then on each index it serves, one at a time so
+/// one operation holds memory at a time. A failed index leaves the others to run. Each
+/// index is announced on stderr before `act` runs, where the stage lines print.
+pub(super) async fn for_each_index<T>(
+    output: &Output,
+    act: impl AsyncFnMut(&Path) -> Result<T, RiftError>,
+) -> Result<Vec<IndexEntry<T>>, RiftError> {
+    let targets = served_targets().await?;
+    Ok(for_each_target(output, targets, act).await)
+}
+
+/// Runs `act` on each target, as [`for_each_index`] does.
+pub(super) async fn for_each_target<T>(
+    output: &Output,
+    targets: Vec<Target>,
+    mut act: impl AsyncFnMut(&Path) -> Result<T, RiftError>,
+) -> Vec<IndexEntry<T>> {
     let shows =
         output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet;
-    let mut entries = Vec::with_capacity(indexes.len());
-    for (scope, path) in indexes {
-        let label = scope.to_string();
+    let mut entries = Vec::with_capacity(targets.len());
+    for target in targets {
         if shows {
             let line = StatusLine::new(Glyph::Data)
                 .text("index ")
-                .value(label.clone());
+                .value(target.label.clone());
             let prefix = if output.stderr.redraw {
                 String::new()
             } else {
@@ -98,26 +153,21 @@ pub(super) async fn for_each_index<T>(
                 &format!("{prefix}{}\n", line.render(output.stderr)),
             );
         }
-        let root = if scope == IndexScope::Current {
-            Path::new(".")
-        } else {
-            path.as_path()
-        };
-        let result = match act(root).await {
+        let result = match act(&target.root).await {
             Ok(done) => EntryResult::Done(done),
             Err(error) => EntryResult::Failed(Failed {
                 error: error.to_string(),
             }),
         };
         entries.push(IndexEntry {
-            project: scope.project().map(str::to_owned),
-            profile: scope.profile().map(str::to_owned),
-            path,
+            project: target.project,
+            profile: target.profile,
+            path: target.path,
             result,
-            label,
+            label: target.label,
         });
     }
-    Ok(entries)
+    entries
 }
 
 /// The indexes whose operation failed.

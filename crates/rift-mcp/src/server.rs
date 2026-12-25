@@ -67,9 +67,9 @@ use crate::storage::WorkspaceStorage;
 use crate::validation::{
     ConfigurationFingerprint, ConfigurationState, INDEX_CAPTURE_ATTEMPTS_MAX, IndexState,
     IndexSupervisor, IndexSupervisorContext, IndexValidation, LexicalCommitReport,
-    LexicalCommitState, LexicalLane, LexicalWrite, PopulationLane, PublishedWorkspace,
-    WatchWorkspace, capture_prepared_workspace, configuration_fingerprint, read_published,
-    run_index_supervisor, workspace_watcher,
+    LexicalCommitState, LexicalLane, LexicalWrite, PendingWatcher, PopulationLane,
+    PublishedWorkspace, WatchWorkspace, capture_prepared_workspace, configuration_fingerprint,
+    read_published, run_index_supervisor, workspace_watcher,
 };
 
 fn deadline_failure(operation: &str) -> ToolFailure {
@@ -1413,7 +1413,7 @@ impl DeferredSupervisor {
 /// The watcher, the invalidations it feeds, the supervisor's context, and the history
 /// fill that starts with the supervisor.
 struct SupervisorParts {
-    watcher: notify::RecommendedWatcher,
+    watcher: PendingWatcher,
     invalidations: tokio::sync::mpsc::Receiver<()>,
     context: IndexSupervisorContext,
     history_fill: Option<HistoryFill>,
@@ -1444,7 +1444,7 @@ struct AssembleOptions {
 /// the task that consumes them.
 struct AssembledServer {
     server: RiftMcp,
-    watcher: notify::RecommendedWatcher,
+    watcher: PendingWatcher,
     invalidations: tokio::sync::mpsc::Receiver<()>,
     context: IndexSupervisorContext,
     history_fill: Option<HistoryFill>,
@@ -1784,7 +1784,7 @@ impl RiftMcp {
         } else {
             IndexValidation::new(files_max)
         };
-        let watcher = Self::start_watcher(&root, &validation, &lanes, watch).await?;
+        let watcher = PendingWatcher::start(&root, &validation, watch);
         let published = Self::empty_publication(
             &root,
             &options.owner,
@@ -1947,26 +1947,6 @@ impl RiftMcp {
             HistoryLane::open_with_owner((root, owner), configuration, analyzer_revision, task)
                 .await;
         (activity, history)
-    }
-
-    /// Starts the filesystem watcher `watch` creates over `root`, on the worker pool.
-    async fn start_watcher(
-        root: &Path,
-        validation: &Arc<IndexValidation>,
-        lanes: &WorkerLanes,
-        watch: impl WatchWorkspace,
-    ) -> Result<notify::RecommendedWatcher, RiftError> {
-        let watch_root = root.to_path_buf();
-        let watch_validation = Arc::clone(validation);
-        rift_tracing::info_span!(
-            "index.watch",
-            component = "index",
-            operation = "watch.setup"
-        )
-        .instrument(lanes.read.run("workspace watch setup", move || {
-            watch(&watch_root, &watch_validation)
-        }))
-        .await
     }
 
     /// Opens the search tier over `storage` and hands the lexical lane the initial write.
@@ -8817,6 +8797,55 @@ done
         .0)
     }
 
+    /// Assembly answers while the native watcher is still starting, and a change made
+    /// before the watcher runs reaches the next read through the read's own tree capture.
+    #[tokio::test]
+    async fn assembly_does_not_wait_for_the_watcher_and_a_read_sees_an_edit_before_it() -> TestResult
+    {
+        const ASSEMBLY_MAX: Duration = Duration::from_secs(1);
+        let directory = tempfile::tempdir()?;
+        fs::create_dir(directory.path().join("src"))?;
+        fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        let (started, started_signal) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held_watch =
+            move |root: &std::path::Path, validation: &Arc<crate::validation::IndexValidation>| {
+                let _ = started.send(());
+                let _ = released.recv();
+                unwatched(root, validation)
+            };
+        let assembled = tokio::time::timeout(
+            ASSEMBLY_MAX,
+            RiftMcp::assemble_settled(
+                super::absolute_root(directory.path())?,
+                WorkspaceIndexLimits::default(),
+                None,
+                crate::identity::BuildCheckout::Unversioned,
+                held_watch,
+                LexicalLane::spawn,
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| "assembly waited for the watcher")??;
+        let server = assembled.supervised().await;
+        tokio::time::timeout(UNWAITED_READ_MAX, started_signal)
+            .await
+            .map_err(|_| "the watcher never started")??;
+        server.lexical_committed().await?;
+
+        fs::write(
+            directory.path().join("src/lib.rs"),
+            "pub fn beacon() {}\npub fn latecomer() {}\n",
+        )?;
+        let answer = searched(&server, json!({"query": "latecomer", "target": "symbol"})).await?;
+        assert_eq!(answer.results.len(), 1, "{answer:#?}");
+        release.send(())?;
+        stop_index_work(&server).await?;
+        Ok(())
+    }
+
     /// A served project whose second retained revision removed `beacon_vanished`, indexed with both
     /// revisions retained, and the id of the first commit.
     async fn removed_beacon_server(
@@ -10513,17 +10542,23 @@ done
         let (server, double) = server_over_gated_store(root, "").await?;
         let stale = current_publication(&server).await;
         double.release_one();
-        fs::write(
-            root.join("lib.rs"),
-            "pub fn beacon() {}\npub fn lantern() {}\n",
-        )?;
+        // The watcher starts after the initial build, and only a read sees an edit before
+        // it runs, so the edit repeats until the watcher reports one.
+        let edit = |attempt: usize| {
+            fs::write(
+                root.join("lib.rs"),
+                format!("pub fn beacon() {{}}\npub fn lantern_{attempt}() {{}}\n"),
+            )
+        };
+        edit(0)?;
         let mut newer = current_publication(&server).await;
-        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+        for attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
             if newer.reads.tree_revision() != stale.reads.tree_revision()
                 && newer.preparation.is_none()
             {
                 break;
             }
+            edit(attempt + 1)?;
             tokio::time::sleep(SEARCH_TIER_POLL).await;
             newer = current_publication(&server).await;
         }
@@ -10568,12 +10603,21 @@ done
                 .sources
                 .len() as u64
         };
-        fs::write(root.join("README.md"), "# Example\n\nCalls `beacon`.\n")?;
+        // The watcher starts after the initial build, and only a read sees an edit before
+        // it runs, so the edit repeats until the watcher reports one.
+        let edit = |attempt: usize| {
+            fs::write(
+                root.join("README.md"),
+                format!("# Example\n\nCalls `beacon`.\n\nEdit {attempt}.\n"),
+            )
+        };
+        edit(0)?;
         let mut newer = current_publication(&server).await;
-        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+        for attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
             if pages_of(&newer) != pages_of(&stale) && newer.preparation.is_none() {
                 break;
             }
+            edit(attempt + 1)?;
             tokio::time::sleep(SEARCH_TIER_POLL).await;
             newer = current_publication(&server).await;
         }

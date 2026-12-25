@@ -1374,6 +1374,37 @@ fn a_sync_in_a_linked_worktree_runs_on_the_server_the_main_worktree_started() ->
     Ok(())
 }
 
+/// `rift server status` names the worktrees the server holds against its limit and how many
+/// are indexed, once a sync in a linked worktree indexed it.
+#[test]
+fn status_counts_the_held_and_indexed_worktrees() -> TestResult {
+    let (directory, _parent, linked) = repository_with_linked_worktree()?;
+    let main = directory.path();
+    let _cleanup = StopOnDrop::new(main);
+    let failure_window = harness::FailureWindow::begin(main);
+    require_success(&rift(main, &["server", "start"])?, "start")?;
+    require_success(
+        &rift(&linked, &["index", "sync"])?,
+        "sync in the linked worktree",
+    )?;
+    let status = rift(main, &["server", "status"])?;
+    require_success(&status, "status")?;
+    let text = stdout_of(&status);
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("Worktrees: "))
+        .ok_or_else(|| format!("the status names the worktrees: {text}"))?;
+    let counts = regex::Regex::new(r"^Worktrees: \d+ held of \d+, \d+/2 indexed")?;
+    assert!(counts.is_match(line), "{line}");
+    assert!(line.contains("held of 16,"), "{line}");
+    let json = rift(main, &["server", "status", "--json"])?;
+    let document: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+    assert_eq!(document["worktrees"]["total"], 2, "{document}");
+    assert_eq!(document["worktrees"]["limit"], 16, "{document}");
+    failure_window.passed();
+    Ok(())
+}
+
 /// `rift server list --json` run with `home` as the home folder.
 fn listed(root: &Path, home: &Path) -> TestResult<serde_json::Value> {
     let home = home.to_str().ok_or("temporary home is UTF-8")?;

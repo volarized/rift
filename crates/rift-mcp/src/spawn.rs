@@ -117,16 +117,14 @@ pub fn spawn_detached_server(root: &Path) -> Result<SpawnedServer, io::Error> {
 /// Launches a one-shot index sync through the same platform process adapter as the server.
 pub(crate) fn spawn_detached_index(
     root: &Path,
-    (mode, max_revisions, projects): (&'static str, Option<u64>, bool),
+    (mode, max_revisions, selection): (&'static str, Option<u64>, &[String]),
     log: File,
 ) -> io::Result<u32> {
     let program = std::env::current_exe()?;
     let revisions = max_revisions.map(|revisions| format!("--max-revisions={revisions}"));
     let mut args = vec!["index", "sync", mode];
     args.extend(revisions.as_deref());
-    if projects {
-        args.push("--projects");
-    }
+    args.extend(selection.iter().map(String::as_str));
     let mut command = detached_command_for(program, args, root);
     command.stderr(Stdio::from(log));
     spawn_detached(&mut command).map(|child| child.id())

@@ -63,6 +63,9 @@ pub struct ServerStatus {
     /// The server's resident set in bytes, its `process.memory.usage` reading; absent where
     /// the platform reports none.
     pub memory_bytes: Option<u64>,
+    /// Workspaces a repository server holds now, one per worktree it keeps open; absent
+    /// for a server that serves one workspace.
+    pub held_workspaces: Option<u64>,
 }
 
 /// Current index preparation or sync progress, read without starting work.

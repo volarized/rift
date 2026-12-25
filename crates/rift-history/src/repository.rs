@@ -149,15 +149,21 @@ impl Repository {
         &self.root
     }
 
-    /// An identity of the working tree's difference from its `HEAD` commit: equal for two
-    /// reads while no staged change, edit of a tracked file, or untracked file that is not
-    /// ignored changed, whatever `status.showUntrackedFiles` says. It names each differing
-    /// path with the size and modification time of its file, and reads no content.
+    /// The workspace-relative paths where the working tree differs from its `HEAD` commit:
+    /// staged changes, edits of tracked files, and untracked files that are not ignored.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the status cannot be read.
-    pub fn working_tree_identity(&self) -> Result<String, RiftError> {
+    pub fn working_tree_changes(&self) -> Result<std::collections::BTreeSet<String>, RiftError> {
+        Ok(self
+            .changed_paths()?
+            .iter()
+            .map(ToString::to_string)
+            .collect())
+    }
+
+    fn changed_paths(&self) -> Result<std::collections::BTreeSet<gix::bstr::BString>, RiftError> {
         let unreadable = |error: &dyn std::fmt::Display| {
             errors::history::storage()
                 .operation("read working tree status")
@@ -187,6 +193,25 @@ impl Repository {
             let change = change.map_err(|error| unreadable(&error))?;
             paths.insert(change.location().to_owned());
         }
+        Ok(paths)
+    }
+
+    /// An identity of the working tree's difference from its `HEAD` commit: equal for two
+    /// reads while no staged change, edit of a tracked file, or untracked file that is not
+    /// ignored changed, whatever `status.showUntrackedFiles` says. It names each differing
+    /// path with the size and modification time of its file, and reads no content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the status cannot be read.
+    pub fn working_tree_identity(&self) -> Result<String, RiftError> {
+        let unreadable = |error: &dyn std::fmt::Display| {
+            errors::history::storage()
+                .operation("read working tree status")
+                .detail(error)
+                .error()
+        };
+        let paths = self.changed_paths()?;
         let mut described = Vec::new();
         for path in paths {
             described.extend_from_slice(&path);
@@ -258,6 +283,33 @@ impl Repository {
                 linked_git_dir: Some(_),
             })
         )
+    }
+
+    /// The initialized submodule folders inside this workspace.
+    ///
+    /// # Errors
+    /// Reports unreadable submodule configuration.
+    pub fn submodule_paths(&self) -> Result<Vec<PathBuf>, RiftError> {
+        let failure = |error: &dyn std::fmt::Display| {
+            errors::history::storage()
+                .operation("read submodules")
+                .detail(error)
+                .error()
+        };
+        let mut paths = Vec::new();
+        if let Some(modules) = self.inner.submodules().map_err(|error| failure(&error))? {
+            for module in modules {
+                let relative = module.path().map_err(|error| failure(&error))?;
+                let path = self
+                    .worktree_root
+                    .join(gix::path::from_bstr(&relative).map_err(|error| failure(&error))?);
+                if path.starts_with(&self.root) && path.join(".git").exists() {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        Ok(paths)
     }
 
     /// Resolves one revision spelling - a branch, tag, or commit id - to

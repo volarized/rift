@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use state::write_counts;
 pub use state::{IndexInfo, SharedIndex, WorkspaceIndexInfo, current_info, info, served_info};
 pub use worktree_state::{
-    WorktreeEntry, WorktreeRecord, WorktreeState, set_worktree_activity, set_worktree_state,
-    unix_millis, worktree_states, write_worktree_record,
+    SyncStart, WorktreeEntry, WorktreeRecord, WorktreeState, leaving_worktrees,
+    prune_removed_worktrees, record_worktree_synced, set_worktree_activity, set_worktree_state,
+    sync_start, unix_millis, worktree_current, worktree_states, write_worktree_record,
 };
 
 use crate::{BuildCheckout, WorkspaceStorage};
@@ -112,6 +113,39 @@ pub fn served_indexes(
     let mut indexes = vec![(IndexScope::Current, root.to_path_buf())];
     indexes.extend(crate::proxy::served_indexes(root, home)?);
     Ok(indexes)
+}
+
+/// The initialized submodule folders inside `root`.
+///
+/// # Errors
+/// Reports unreadable submodule configuration.
+pub fn submodule_paths(root: &Path) -> Result<Vec<std::path::PathBuf>, RiftError> {
+    match rift_history::Repository::open(root) {
+        Ok(repository) => repository.submodule_paths(),
+        Err(error) if error.slug() == errors::history::unversioned::SLUG => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The folder of the worktree `value` names in the repository that holds `start`: the
+/// value a `worktree=` context takes, `.` for the main worktree, a Git worktree name, or a
+/// folder inside a worktree.
+///
+/// # Errors
+/// Reports a value the repository holds no worktree for, naming the worktrees it holds.
+pub fn worktree_folder(start: &Path, value: &str) -> Result<std::path::PathBuf, RiftError> {
+    let unknown = || {
+        errors::server::context_worktree_unknown()
+            .worktree(value)
+            .worktrees(String::new())
+            .error()
+    };
+    if value.is_empty() || value.contains(['&', '=', '#']) {
+        return Err(unknown());
+    }
+    let context = rift_protocol::context::ReadContext::parse(&format!("worktree={value}"))?;
+    let resolved = crate::context::resolve_context(start, &context)?;
+    Ok(resolved.worktree().root().to_path_buf())
 }
 
 /// Which persisted rows an index sync refreshes.
@@ -308,15 +342,16 @@ pub async fn sync(
     })
 }
 
-/// Starts a detached one-shot sync and returns its process ID; with `projects`, the sync covers
-/// every index the project at `root` serves, one after another.
+/// Starts a detached one-shot sync and returns its process ID; with `selection` arguments
+/// (`--projects`, `--worktree`, `--worktrees`, `--project`), the one process runs that whole
+/// selection, one index after another.
 ///
 /// # Errors
 /// Reports invalid revision limits, a held workspace election, or a failed launch.
 pub fn spawn_sync(
     root: &Path,
     (mode, max_revisions): (SyncMode, Option<u64>),
-    projects: bool,
+    selection: &[String],
 ) -> Result<u32, RiftError> {
     accept_revisions(max_revisions)?;
     let directory = state::state_directory(root)?;
@@ -329,11 +364,15 @@ pub fn spawn_sync(
             "another process holds the workspace index",
         ));
     }
-    // With `projects`, the detached sync hands each served index to its server itself.
-    if !projects && crate::election_claim_blocked(&directory) {
+    // With a selection, the detached sync hands each served index to its server itself.
+    if selection.is_empty() && crate::election_claim_blocked(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
-    state::spawn(root, &directory, (mode.argument(), max_revisions, projects))
+    state::spawn(
+        root,
+        &directory,
+        (mode.argument(), max_revisions, selection),
+    )
 }
 
 /// Claims the workspace's sync lock for a sync this process runs, so `rift index info`
@@ -359,7 +398,8 @@ pub struct Pruned {
     pub free_bytes: u64,
 }
 
-/// Removes stored Git revisions of the repository at `root` and its worktrees. Every
+/// Removes stored Git revisions of the repository at `root` and its worktrees, and the
+/// stored state and index data of worktrees that were removed. Every
 /// worktree's checked-out commit stays, and so do the commits its `[providers.history]`
 /// configuration selects. Reports `progress` as each worktree's history store is visited,
 /// counted out of the worktrees. A project outside Git prunes nothing. A worktree whose
@@ -370,7 +410,12 @@ pub struct Pruned {
 /// Reports a refused repository or a refused configuration at `root`, a worktree whose
 /// checked-out commit cannot be read, a held history writer, or a failed trim.
 pub fn prune(root: &Path, progress: &dyn Fn(usize, usize)) -> Result<Pruned, RiftError> {
-    history::prune(root, progress)
+    let pruned = history::prune(root, progress)?;
+    prune_removed_worktrees(root)?;
+    // The compaction drops the checkout views of removed worktrees, the generations only they
+    // referenced, and the payloads no generation references any more.
+    rift_index::WorkspaceContentCache::compact_repository(root)?;
+    Ok(pruned)
 }
 
 /// Compacts the repository index of a Git workspace, or merges an unversioned workspace's

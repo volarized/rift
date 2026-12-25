@@ -258,8 +258,9 @@ impl Platform {
 
 /// The glyph a status line starts with, naming the kind of step.
 ///
-/// Every glyph is one code point two columns wide: a glyph built with U+FE0F measures one
-/// column short on a line `indicatif` pads, and the redraw leaves a stale line behind.
+/// Every glyph draws two columns wide. A glyph built with U+FE0F measures one column short on
+/// a line `indicatif` pads, and the redraw leaves a stale line behind, so such a glyph
+/// leads only lines written once, never a line a progress bar redraws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Glyph {
     Wait,
@@ -277,12 +278,20 @@ pub(crate) enum Glyph {
     Warn,
     Error,
     Hint,
+    /// A worktree sync opens: the library of indexes.
+    Library,
+    /// A worktree the sync skips.
+    Skip,
+    /// A worktree that leaves the index.
+    Eject,
+    /// A note that a result is partial.
+    Caution,
 }
 
 impl Glyph {
     /// Every glyph, in the order of the vocabulary.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Wait,
         Self::Info,
         Self::Data,
@@ -298,26 +307,34 @@ impl Glyph {
         Self::Warn,
         Self::Error,
         Self::Hint,
+        Self::Library,
+        Self::Skip,
+        Self::Eject,
+        Self::Caution,
     ];
 
     /// The emoji drawn at the start of the line.
-    pub(crate) const fn emoji(self) -> char {
+    pub(crate) const fn emoji(self) -> &'static str {
         match self {
-            Self::Wait => '⏳',
-            Self::Info => '🔍',
-            Self::Data => '📦',
-            Self::Get => '📥',
-            Self::Check => '🔐',
-            Self::Write => '✨',
-            Self::Clean => '🧹',
-            Self::Start => '🚀',
-            Self::Stop => '🛑',
-            Self::Halt => '✋',
-            Self::Idle => '💤',
-            Self::Ok => '✅',
-            Self::Warn => '🚨',
-            Self::Error => '❌',
-            Self::Hint => '💡',
+            Self::Wait => "⏳",
+            Self::Info => "🔍",
+            Self::Data => "📦",
+            Self::Get => "📥",
+            Self::Check => "🔐",
+            Self::Write => "✨",
+            Self::Clean => "🧹",
+            Self::Start => "🚀",
+            Self::Stop => "🛑",
+            Self::Halt => "✋",
+            Self::Idle => "💤",
+            Self::Ok => "✅",
+            Self::Warn => "🚨",
+            Self::Error => "❌",
+            Self::Hint => "💡",
+            Self::Library => "📚",
+            Self::Skip => "⏭\u{FE0F}",
+            Self::Eject => "⏏\u{FE0F}",
+            Self::Caution => "⚠\u{FE0F}",
         }
     }
 
@@ -339,6 +356,10 @@ impl Glyph {
             Self::Warn => "warn",
             Self::Error => "error",
             Self::Hint => "hint",
+            Self::Library => "library",
+            Self::Skip => "skip",
+            Self::Eject => "eject",
+            Self::Caution => "caution",
         }
     }
 
@@ -346,7 +367,7 @@ impl Glyph {
     const fn text_role(self) -> Option<Role> {
         match self {
             Self::Ok => Some(Role::Success),
-            Self::Warn => Some(Role::Warning),
+            Self::Warn | Self::Caution => Some(Role::Warning),
             Self::Hint => Some(Role::Muted),
             _ => None,
         }
@@ -598,7 +619,7 @@ impl StatusLine {
         let mut rendered = String::new();
         if let Some(glyph) = self.glyph {
             if style.glyphs {
-                rendered.push(glyph.emoji());
+                rendered.push_str(glyph.emoji());
             } else {
                 let _ = write!(rendered, "[{}]", glyph.name());
             }
@@ -619,6 +640,12 @@ impl StatusLine {
 
 /// A completed command's outcome, as status lines and as the `--json` document.
 pub(crate) trait Report {
+    /// Whether the `--json` document opens with the `command` field. An outcome whose document
+    /// is its own specified shape leaves it out.
+    fn names_command(&self) -> bool {
+        true
+    }
+
     /// The outcome's stdout lines as `style` shows them.
     fn lines(&self, style: OutputStyle) -> Vec<StatusLine>;
 
@@ -685,7 +712,9 @@ impl Output {
         match self.stdout.format {
             Format::Json => {
                 let mut document = serde_json::Map::new();
-                document.insert("command".to_owned(), command.into());
+                if outcome.names_command() {
+                    document.insert("command".to_owned(), command.into());
+                }
                 if let serde_json::Value::Object(fields) = outcome.json() {
                     document.extend(fields);
                 }
@@ -1257,7 +1286,7 @@ pub(crate) fn rendered(lines: &[StatusLine], style: OutputStyle) -> String {
 
 /// The one line `--quiet` keeps: the last line led by a glyph other than the hint glyph, or
 /// the last line with text when no line carries a glyph.
-fn quiet(lines: Vec<StatusLine>) -> Vec<StatusLine> {
+pub(crate) fn quiet(lines: Vec<StatusLine>) -> Vec<StatusLine> {
     let outcome = lines
         .iter()
         .rposition(|line| line.glyph().is_some_and(|glyph| glyph != Glyph::Hint))
@@ -1455,12 +1484,14 @@ mod tests {
     }
 
     #[test]
-    fn every_glyph_is_one_code_point_two_columns_wide() {
+    fn every_glyph_is_two_columns_wide() {
         for glyph in Glyph::ALL {
             let emoji = glyph.emoji();
-            assert_eq!(emoji.len_utf8(), emoji.to_string().len());
-            assert_eq!(emoji.width(), Some(2), "{glyph:?}");
-            assert_ne!(emoji, '\u{FE0F}');
+            assert_eq!(unicode_width::UnicodeWidthStr::width(emoji), 2, "{glyph:?}");
+            assert!(
+                emoji.chars().count() == 1 || emoji.ends_with('\u{FE0F}'),
+                "{glyph:?}"
+            );
         }
         let names: std::collections::BTreeSet<_> = Glyph::ALL.map(Glyph::name).into();
         assert_eq!(names.len(), Glyph::ALL.len(), "one name per glyph");
@@ -1778,7 +1809,12 @@ mod tests {
         assert_eq!(glyphs.len(), super::HELP_GLYPHS.len());
         for glyph in glyphs {
             assert_eq!(glyph.width(), Some(2), "{glyph}");
-            assert!(Glyph::ALL.iter().all(|status| status.emoji() != glyph));
+            assert!(
+                Glyph::ALL
+                    .iter()
+                    .all(|status| *status == Glyph::Library || status.emoji() != glyph.to_string()),
+                "{glyph}"
+            );
         }
     }
 

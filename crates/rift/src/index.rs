@@ -1,17 +1,13 @@
 //! Local index commands and their terminal output.
 
-use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rift_error::{RiftError, errors};
-use rift_mcp::index_management::{
-    self, IndexInfo, IndexProgress, SharedIndex, SyncMode, SyncWarning, SyncWarningKind,
-};
+use rift_mcp::index_management::{self, IndexProgress, SyncMode, SyncWarning, SyncWarningKind};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
-use rift_protocol::identity::{PROFILE_SEPARATOR, SymbolNamespace};
 use rift_protocol::lock::{
     IndexCompactStep, IndexSyncMode, IndexSyncRequest, IndexSyncStatus, IndexSyncStep, ServerLock,
 };
@@ -19,11 +15,14 @@ use rift_tracing::Readings;
 
 use crate::style::{
     BlockRecords, Format, Glyph, Output, OutputStyle, Report, Role, SPINNER_TICK, StatusLine,
-    Stream, Table, Verbosity, begin_status_block, end_status_block, finished_style, log_prefix,
-    running_style, size, status_target, table_size, thousands,
+    Stream, Verbosity, begin_status_block, end_status_block, finished_style, log_prefix,
+    running_style, size, status_target, thousands,
 };
 
 mod each;
+mod info;
+
+pub(super) use info::InfoReport;
 
 use each::{EntryResult, IndexEntry, IndexOperation};
 
@@ -33,6 +32,47 @@ pub(super) struct IndexSelection {
     /// Also include every registered project and its profiles.
     #[arg(long)]
     projects: bool,
+}
+
+/// Which worktrees a sync builds, besides the folder it runs in.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub(super) struct WorktreeSelection {
+    /// Sync the worktree this value names, as `worktree=` does in a read context: `.`, a Git
+    /// worktree name, or a folder. Repeat the option for more worktrees.
+    #[arg(long, value_name = "WORKTREE")]
+    worktree: Vec<String>,
+    /// Sync the newest worktrees, up to `[server] workspaces`. With `--projects`, the newest
+    /// worktrees of every project.
+    #[arg(long)]
+    worktrees: bool,
+    /// Sync the registered project this name gives instead of the current project.
+    #[arg(long, value_name = "NAME", conflicts_with = "projects")]
+    project: Option<String>,
+}
+
+impl WorktreeSelection {
+    /// The arguments a detached driver runs this selection with, after `index sync`.
+    fn driver_arguments(&self, projects: bool) -> Vec<String> {
+        let mut arguments = Vec::new();
+        if projects {
+            arguments.push("--projects".to_owned());
+        }
+        if self.worktrees {
+            arguments.push("--worktrees".to_owned());
+        }
+        for value in &self.worktree {
+            arguments.push(format!("--worktree={}", absolute_folder(value)));
+        }
+        if let Some(name) = &self.project {
+            arguments.push(format!("--project={name}"));
+        }
+        arguments
+    }
+
+    /// Whether the selection names worktrees.
+    pub(crate) const fn names_worktrees(&self) -> bool {
+        self.worktrees || !self.worktree.is_empty()
+    }
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -60,6 +100,8 @@ pub(super) enum IndexCommand {
         background: bool,
         #[command(flatten)]
         selection: IndexSelection,
+        #[command(flatten)]
+        worktrees: WorktreeSelection,
     },
     /// Remove indexed Git revisions outside the selected history and live checkouts.
     Prune {
@@ -76,10 +118,12 @@ pub(super) enum IndexCommand {
     /// Show the index size, totals, and sync status of the current project and the projects
     /// it serves.
     Info {
-        /// Show every project folder the current project serves, with its worktrees, and the
-        /// shared repository index.
+        /// Open the projects inside the current project, with their profiles and worktrees.
         #[arg(long)]
         projects: bool,
+        /// List the worktrees of the current project.
+        #[arg(long)]
+        worktrees: bool,
     },
 }
 
@@ -126,6 +170,8 @@ pub(super) enum IndexOutcome {
     Info(InfoReport),
     /// A sync of the current project and every index it serves, one entry per index.
     SyncedProjects(SyncReport),
+    /// A sync of selected worktrees, one entry per worktree, with how many are indexed.
+    SyncedWorktrees(WorktreeSyncReport),
     /// A compaction of the current project and every index it serves, one entry per index.
     CompactedProjects(CompactReport),
     /// A prune of the current project and every index it serves, one entry per index.
@@ -472,80 +518,15 @@ impl SyncReport {
     }
 }
 
-/// `rift index info` as its lines and its JSON document read it.
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-pub(super) struct InfoReport {
-    bytes: u64,
-    /// Bytes of the shared repository indexes, read with `--projects` only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    shared_index_bytes: Option<u64>,
-    syncing: bool,
-    paths: Vec<PathReport>,
-}
-
-/// One project folder's row of `rift index info`.
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
-struct PathReport {
-    path: std::path::PathBuf,
-    /// The registration name of a project or profile the current project serves.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(skip)]
-    namespace: SymbolNamespace,
-    /// Bytes of this project's index. Without `--projects`, they include the shared
-    /// repository index it reads.
-    bytes: u64,
-    #[serde(skip)]
-    shared_index: Option<SharedIndex>,
-    symbols: Option<u64>,
-    edges: Option<u64>,
-    syncing: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sync: Option<rift_protocol::lock::ServerIndexStatus>,
-}
-
-impl InfoReport {
-    /// The report of `info`. With `projects`, the shared repository index size stands apart
-    /// from the rows; without, each row includes the shared index its project reads.
-    fn read(info: IndexInfo, projects: bool) -> Self {
-        let shared_index_bytes = info.shared_index_bytes();
-        let bytes = info
-            .workspaces
-            .iter()
-            .fold(shared_index_bytes, |total, workspace| {
-                total.saturating_add(workspace.bytes)
-            });
-        Self {
-            bytes,
-            shared_index_bytes: projects.then_some(shared_index_bytes),
-            syncing: info.workspaces.iter().any(|workspace| workspace.syncing),
-            paths: info
-                .workspaces
-                .into_iter()
-                .map(|workspace| {
-                    let shared_index = workspace.shared_index.filter(|_| !projects);
-                    PathReport {
-                        path: workspace.root,
-                        name: workspace.name,
-                        namespace: workspace.namespace,
-                        bytes: workspace
-                            .bytes
-                            .saturating_add(SharedIndex::total_bytes(&shared_index)),
-                        shared_index,
-                        symbols: workspace.counts.as_ref().map(|counts| counts.symbols),
-                        edges: workspace.counts.as_ref().map(|counts| counts.edges),
-                        syncing: workspace.syncing,
-                        sync: None,
-                    }
-                })
-                .collect(),
-        }
-    }
-}
-
 /// The summed size of every index file `rift index info` counts.
 fn index_size(root: &Path) -> Result<u64, RiftError> {
-    index_management::info(root).map(|info| InfoReport::read(info, true).bytes)
+    let info = index_management::info(root)?;
+    Ok(info
+        .workspaces
+        .iter()
+        .fold(info.shared_index_bytes(), |total, row| {
+            total.saturating_add(row.bytes)
+        }))
 }
 
 pub(super) async fn run(
@@ -561,6 +542,7 @@ pub(super) async fn run(
             max_revisions,
             background,
             selection,
+            worktrees,
         } => {
             let mode = if full {
                 SyncMode::Full
@@ -568,6 +550,15 @@ pub(super) async fn run(
                 SyncMode::Initial
             };
             let sync = (mode, max_revisions);
+            if worktrees.names_worktrees() || worktrees.project.is_some() {
+                return sync_worktrees(
+                    &worktrees,
+                    selection.projects,
+                    (sync, background),
+                    (output, readings),
+                )
+                .await;
+            }
             if !selection.projects {
                 return sync_index(root, sync, background, output, readings)
                     .await
@@ -615,7 +606,12 @@ pub(super) async fn run(
             }
             Ok(outcome)
         }
-        IndexCommand::Info { projects } => info_report(projects).await.map(IndexOutcome::Info),
+        IndexCommand::Info {
+            projects,
+            worktrees,
+        } => info::read(projects, worktrees)
+            .await
+            .map(IndexOutcome::Info),
     }
 }
 
@@ -640,7 +636,7 @@ async fn sync_index(
     if background {
         let launch = root.to_path_buf();
         return super::update::run_blocking(move || {
-            index_management::spawn_sync(&launch, (mode, max_revisions), false)
+            index_management::spawn_sync(&launch, (mode, max_revisions), &[])
         })
         .await
         .map(|pid| SyncOutcome::Launched { pid, served: false })
@@ -696,13 +692,754 @@ async fn sync_projects(
     Ok(outcome)
 }
 
+/// Syncs the worktrees `worktrees` selects in the current project, the project it names, or
+/// with `projects` every project, one after another. One selected folder answers as a plain
+/// sync does; more answer as a report of one entry each.
+async fn sync_worktrees(
+    worktrees: &WorktreeSelection,
+    projects: bool,
+    (sync, background): ((SyncMode, Option<u64>), bool),
+    (output, readings): (&Output, Option<Readings>),
+) -> Result<IndexOutcome, RiftError> {
+    let started = Instant::now();
+    let bases = if projects || worktrees.project.is_some() {
+        let mut bases = each::served_targets()
+            .await?
+            .into_iter()
+            .filter(|target| target.profile.is_none())
+            .collect::<Vec<_>>();
+        if let Some(name) = &worktrees.project {
+            bases.retain(|target| target.project.as_deref() == Some(name.as_str()));
+            if bases.is_empty() {
+                return errors::cli::index_operation_incomplete()
+                    .operation("sync")
+                    .failed(1_u64)
+                    .total(1_u64)
+                    .detail(format!("no registered project is named {name}"))
+                    .fail();
+            }
+        }
+        bases
+    } else {
+        vec![each::Target::current()]
+    };
+    let selection = worktrees.clone();
+    let selected =
+        super::update::run_blocking(move || selected_worktrees(bases, &selection)).await?;
+    if worktrees.names_worktrees() && !background {
+        return sync_listed_worktrees(selected, worktrees, sync, (output, readings)).await;
+    }
+    let targets: Vec<each::Target> = selected.into_iter().map(|(target, _)| target).collect();
+    if let [target] = targets.as_slice()
+        && !projects
+        && worktrees.project.is_none()
+    {
+        return sync_index(&target.root, sync, background, output, readings)
+            .await
+            .map(IndexOutcome::from);
+    }
+    // Unserved targets build one after another in one detached driver that carries the whole
+    // selection, never one process each.
+    let driven = background
+        && targets
+            .iter()
+            .any(|target| rift_mcp::read_serving(&target.root).is_none());
+    if driven {
+        let launch = worktrees.driver_arguments(projects);
+        let root = project_root(Path::new("."));
+        return super::update::run_blocking(move || {
+            index_management::spawn_sync(&root, sync, &launch)
+        })
+        .await
+        .map(|pid| IndexOutcome::Launched { pid, served: false });
+    }
+    let entries = each::for_each_target(output, targets, async |root: &Path| {
+        Box::pin(sync_index(root, sync, background, output, readings.clone())).await
+    })
+    .await;
+    let failure = each::incomplete(IndexOperation::Sync, &entries);
+    let outcome = IndexOutcome::SyncedProjects(SyncReport::read(entries, started.elapsed()));
+    if let Some(failure) = failure {
+        output.report(IndexOperation::Sync.command(), &outcome);
+        return Err(failure);
+    }
+    Ok(outcome)
+}
+
+/// The first eight hex digits of a commit id.
+fn short_head(head: &str) -> &str {
+    head.get(..8).unwrap_or(head)
+}
+
+/// The name a worktree is listed by: its Git name, `.` for the main worktree.
+fn worktree_name(entry: &index_management::WorktreeEntry) -> &str {
+    entry.name.as_deref().unwrap_or(".")
+}
+
+/// Prints `line` on stderr, where the stage lines print: with the time where stderr cannot
+/// redraw, as the other stage lines of a log read.
+fn progress_line(output: &Output, line: &StatusLine) {
+    if output.stderr.format == Format::Human && output.stderr.verbosity != Verbosity::Quiet {
+        let prefix = if output.stderr.redraw {
+            String::new()
+        } else {
+            log_prefix()
+        };
+        output.write_text(
+            Stream::Stderr,
+            &format!("{prefix}{}\n", line.render(output.stderr)),
+        );
+    }
+}
+
+/// `output` with the stage lines of a sync left out: a worktree sync prints its own lines.
+const fn without_stages(output: &Output) -> Output {
+    let mut quiet = *output;
+    quiet.stderr.verbosity = Verbosity::Quiet;
+    quiet
+}
+
+/// One repository a worktree sync touches, with the worktrees it held when the sync began.
+struct SyncedRepository {
+    /// The folder of the main worktree.
+    main: PathBuf,
+    /// How many worktrees the repository's server keeps indexed.
+    limit: u64,
+    /// The worktrees as the last read found them.
+    states: Vec<index_management::WorktreeEntry>,
+}
+
+/// Reads the worktrees of the repository that holds `folder`.
+async fn read_worktrees(
+    folder: PathBuf,
+) -> Result<Vec<index_management::WorktreeEntry>, RiftError> {
+    super::update::run_blocking(move || index_management::worktree_states(&folder)).await
+}
+
+/// The line that opens a worktree sync: what builds and where.
+fn worktree_header(
+    first: &SyncedRepository,
+    plan: &[(each::Target, usize, bool)],
+    newest: bool,
+    repositories: &[SyncedRepository],
+) -> String {
+    let building: Vec<_> = plan.iter().filter(|(_, _, skipped)| !skipped).collect();
+    let place = if rift_mcp::read_serving(&first.main).is_some() {
+        " in the server of "
+    } else {
+        " of "
+    };
+    let place = format!("{place}{}", shown_folder(&first.main));
+    let total = u64::try_from(first.states.len()).unwrap_or(u64::MAX);
+    if newest && total > first.limit {
+        return format!(
+            "Indexing the {} newest of {total} worktrees{place}",
+            first.limit
+        );
+    }
+    if let [(target, index, _)] = building.as_slice() {
+        let name = repositories[*index]
+            .states
+            .iter()
+            .find(|entry| entry.root == target.root)
+            .map_or("?", worktree_name);
+        return format!("Indexing worktree {}{place}", rift_core::visible(name));
+    }
+    let count = u64::try_from(building.len()).unwrap_or(u64::MAX);
+    format!(
+        "Indexing {}{place}",
+        counted(count, "worktree", "worktrees")
+    )
+}
+
+/// The repositories the selected worktrees belong to, and for each worktree the repository
+/// it is in and whether the sync skips it.
+async fn plan_worktrees(
+    selected: Vec<(each::Target, bool)>,
+    reindex: bool,
+) -> Result<(Vec<SyncedRepository>, Vec<(each::Target, usize, bool)>), RiftError> {
+    let mut repositories: Vec<SyncedRepository> = Vec::new();
+    let mut plan = Vec::new();
+    for (target, skippable) in selected {
+        let states = read_worktrees(target.root.clone()).await?;
+        let main = states
+            .iter()
+            .find(|entry| entry.name.is_none())
+            .map_or_else(|| target.root.clone(), |entry| entry.root.clone());
+        let index = if let Some(index) = repositories
+            .iter()
+            .position(|repository| repository.main == main)
+        {
+            index
+        } else {
+            let limit = worktree_limit(&main, &states)?;
+            repositories.push(SyncedRepository {
+                main,
+                limit,
+                states: states.clone(),
+            });
+            repositories.len() - 1
+        };
+        let entry = states
+            .iter()
+            .find(|entry| entry.root == target.root)
+            .cloned();
+        // A sync skips a worktree only when its index matches the live files and nothing asks
+        // for another build: not a full sync, not a revision window.
+        let current = !reindex
+            && skippable
+            && match entry {
+                Some(entry) => {
+                    super::update::run_blocking(move || index_management::worktree_current(&entry))
+                        .await?
+                }
+                None => false,
+            };
+        plan.push((target, index, current));
+    }
+    Ok((repositories, plan))
+}
+
+/// Prints a line for each worktree that leaves the index of `repository` when the worktree at
+/// `built` is indexed.
+fn print_leavers(output: &Output, repository: &SyncedRepository, built: &Path) {
+    let limit = usize::try_from(repository.limit).unwrap_or(usize::MAX);
+    for left in index_management::leaving_worktrees(&repository.states, built, limit) {
+        progress_line(
+            output,
+            &StatusLine::new(Glyph::Eject)
+                .text("Worktree ")
+                .value(rift_core::visible(worktree_name(&left)).into_owned())
+                .text(format!(
+                    " leaves the index: the oldest of the {}, last active {}",
+                    repository.limit,
+                    activity_date(left.activity)
+                )),
+        );
+    }
+}
+
+/// The line that says which index a build starts from and how many files differ from it.
+fn start_line(start: &index_management::SyncStart) -> StatusLine {
+    let name = rift_core::visible(start.from.as_deref().unwrap_or("."));
+    let line = StatusLine::new(Glyph::Info).text("Starts from the index of ");
+    let line = if start.own {
+        line.value(name.into_owned()).text(" on disk")
+    } else {
+        line.text("worktree ").value(name.into_owned())
+    };
+    line.text(", ")
+        .value(counted(start.files_differ, "file", "files"))
+        .text(if start.files_differ == 1 {
+            " differs"
+        } else {
+            " differ"
+        })
+}
+
+/// The line of a worktree the sync skipped for being indexed at its `HEAD`.
+fn skipped_line(name: &str, head: Option<String>) -> StatusLine {
+    StatusLine::new(Glyph::Skip)
+        .text("Worktree ")
+        .value(name.to_owned())
+        .text(" is indexed at HEAD ")
+        .value(short_head(&head.unwrap_or_default()).to_owned())
+}
+
+/// The line of a worktree the sync built.
+fn built_line(
+    name: &str,
+    head: &str,
+    (symbols, edges): (u64, u64),
+    elapsed: Duration,
+) -> StatusLine {
+    StatusLine::new(Glyph::Ok)
+        .text("Worktree ")
+        .value(name.to_owned())
+        .text(" indexed at HEAD ")
+        .value(short_head(head).to_owned())
+        .text(": ")
+        .value(counted(symbols, "symbol", "symbols"))
+        .text(", ")
+        .value(counted(edges, "edge", "edges"))
+        .text(", ")
+        .value(format!("{:.1} s", elapsed.as_secs_f64()))
+}
+
+/// Syncs the selected worktrees in the foreground, one after another, and reports each:
+/// the worktrees that leave the index, the index the build starts from, the worktree built,
+/// and how many of the repository's worktrees are indexed now. A worktree only the newest
+/// selection reached is skipped while its index matches its files; a full sync or a revision
+/// window skips none.
+async fn sync_listed_worktrees(
+    selected: Vec<(each::Target, bool)>,
+    worktrees: &WorktreeSelection,
+    sync: (SyncMode, Option<u64>),
+    (output, readings): (&Output, Option<Readings>),
+) -> Result<IndexOutcome, RiftError> {
+    let reindex = matches!(sync.0, SyncMode::Full) || sync.1.is_some();
+    let (mut repositories, plan) = plan_worktrees(selected, reindex).await?;
+    if let Some(first) = repositories.first() {
+        let line = worktree_header(first, &plan, worktrees.worktrees, &repositories);
+        progress_line(output, &StatusLine::new(Glyph::Library).text(line));
+    }
+    let stages = without_stages(output);
+    let mut synced: Vec<(PathBuf, Duration)> = Vec::new();
+    let mut failures = Vec::new();
+    for (target, index, skipped) in &plan {
+        let entry = repositories[*index]
+            .states
+            .iter()
+            .find(|entry| entry.root == target.root)
+            .cloned();
+        let name = entry.as_ref().map_or_else(
+            || shown_folder(&target.root),
+            |entry| rift_core::visible(worktree_name(entry)).into_owned(),
+        );
+        if *skipped {
+            progress_line(
+                output,
+                &skipped_line(&name, entry.and_then(|entry| entry.head)),
+            );
+            continue;
+        }
+        print_leavers(output, &repositories[*index], &target.root);
+        let root = target.root.clone();
+        if let Some(start) =
+            super::update::run_blocking(move || index_management::sync_start(&root)).await?
+        {
+            progress_line(output, &start_line(&start));
+        }
+        let result = Box::pin(sync_index(
+            &target.root,
+            sync,
+            false,
+            &stages,
+            readings.clone(),
+        ))
+        .await;
+        if let Ok(SyncOutcome::Synced { symbols, edges, .. }) = &result {
+            let (root, totals) = (target.root.clone(), (*symbols, *edges));
+            let limit = usize::try_from(repositories[*index].limit).unwrap_or(usize::MAX);
+            super::update::run_blocking(move || {
+                index_management::record_worktree_synced(&root, totals, limit)
+            })
+            .await?;
+        }
+        let after = read_worktrees(target.root.clone()).await?;
+        let repository = &mut repositories[*index];
+        repository.states = after;
+        match result {
+            Ok(SyncOutcome::Synced {
+                symbols,
+                edges,
+                elapsed,
+                warnings,
+                ..
+            }) => {
+                warn(output, &warnings);
+                let head = repository
+                    .states
+                    .iter()
+                    .find(|entry| entry.root == target.root)
+                    .and_then(|entry| entry.head.clone())
+                    .unwrap_or_default();
+                progress_line(output, &built_line(&name, &head, (symbols, edges), elapsed));
+                synced.push((target.root.clone(), elapsed));
+            }
+            Ok(SyncOutcome::Launched { .. }) => {}
+            Err(error) => {
+                if let Some(refusal) = typed_refusal(error, &name, &mut failures, output) {
+                    return Err(refusal);
+                }
+            }
+        }
+    }
+    worktree_outcome(
+        (&plan, &repositories, &synced, failures),
+        worktrees.worktrees,
+        output,
+    )
+}
+
+/// What a worktree sync ends with: the plan, the repositories as they stand, the builds that
+/// finished, and the failures.
+type WorktreeResult<'a> = (
+    &'a [(each::Target, usize, bool)],
+    &'a [SyncedRepository],
+    &'a [(PathBuf, Duration)],
+    Vec<String>,
+);
+
+/// The answer of a worktree sync: the report with the note of the limit, or, when a worktree
+/// failed, the report followed by the incomplete-operation error that names each failure.
+fn worktree_outcome(
+    (plan, repositories, synced, failures): WorktreeResult<'_>,
+    newest: bool,
+    output: &Output,
+) -> Result<IndexOutcome, RiftError> {
+    let report = WorktreeSyncReport::read(
+        plan.iter()
+            .map(|(target, index, _)| (target.root.clone(), *index))
+            .collect(),
+        repositories,
+        synced,
+        newest,
+    );
+    if newest && report.unindexed() > 0 {
+        let older = report.unindexed();
+        progress_line(
+            output,
+            &StatusLine::new(Glyph::Caution).text(format!(
+                "{} not indexed.",
+                counted(older, "older worktree is", "older worktrees are")
+            )),
+        );
+    }
+    let outcome = IndexOutcome::SyncedWorktrees(report);
+    if failures.is_empty() {
+        return Ok(outcome);
+    }
+    output.report(IndexOperation::Sync.command(), &outcome);
+    errors::cli::index_operation_incomplete()
+        .operation(IndexOperation::Sync.name())
+        .failed(u64::try_from(failures.len()).unwrap_or(u64::MAX))
+        .total(u64::try_from(plan.len()).unwrap_or(u64::MAX))
+        .detail(failures.join("; "))
+        .fail()
+}
+
+/// Sorts the failure of one worktree's sync: the server's limit refusal is returned as it is,
+/// typed, because it has a message and an action of its own and stops the sync; any other
+/// failure is printed and noted in `failures` for the incomplete-operation error at the end.
+fn typed_refusal(
+    error: RiftError,
+    name: &str,
+    failures: &mut Vec<String>,
+    output: &Output,
+) -> Option<RiftError> {
+    if error.slug() == errors::cli::index_worktree_limit::SLUG {
+        return Some(error);
+    }
+    progress_line(output, &each::failed_line(name, &error.to_string()));
+    failures.push(format!("{name}: {error}"));
+    None
+}
+
+/// The day, as `2026-11-02`, of an activity time in milliseconds since the Unix epoch.
+fn activity_date(activity: u64) -> String {
+    i64::try_from(activity)
+        .ok()
+        .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
+        .map_or_else(String::new, |time| {
+            time.to_string().chars().take(10).collect()
+        })
+}
+
+/// `rift index sync --worktree` and `--worktrees`: the worktrees the sync selected as they
+/// stand, and how many of the repository's worktrees are indexed.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct WorktreeSyncReport {
+    worktrees: Vec<SyncedWorktree>,
+    indexed: u64,
+    total: u64,
+    /// How many worktrees the server keeps indexed.
+    #[serde(skip)]
+    limit: u64,
+    /// The newest worktree that is not indexed, which the note offers to index.
+    #[serde(skip)]
+    next: Option<String>,
+    /// Whether the note under the count is printed.
+    #[serde(skip)]
+    note: bool,
+}
+
+/// One worktree a sync selected, as it stands after the sync.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+struct SyncedWorktree {
+    /// The `worktree=` value that names it in a read context.
+    context: String,
+    path: PathBuf,
+    /// The branch it has; absent in the sense of `null` when `HEAD` is detached.
+    branch: Option<String>,
+    head: Option<String>,
+    /// `indexed`, `indexing`, `queued` or `not_indexed`.
+    state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbols: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edges: Option<u64>,
+    /// How long this sync took; absent for a worktree it skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_ms: Option<u64>,
+}
+
+impl WorktreeSyncReport {
+    fn read(
+        selected: Vec<(PathBuf, usize)>,
+        repositories: &[SyncedRepository],
+        synced: &[(PathBuf, Duration)],
+        note: bool,
+    ) -> Self {
+        let mut report = Self {
+            worktrees: Vec::new(),
+            indexed: 0,
+            total: 0,
+            limit: repositories.first().map_or(0, |first| first.limit),
+            next: None,
+            note,
+        };
+        for (position, repository) in repositories.iter().enumerate() {
+            for entry in &repository.states {
+                report.total += 1;
+                if matches!(entry.state, index_management::WorktreeState::Indexed { .. }) {
+                    report.indexed += 1;
+                } else if report.next.is_none() && position == 0 {
+                    report.next = Some(worktree_name(entry).to_owned());
+                }
+            }
+        }
+        for (root, index) in selected {
+            let Some(entry) = repositories[index]
+                .states
+                .iter()
+                .find(|entry| entry.root == root)
+            else {
+                continue;
+            };
+            let (state, symbols, edges) = match &entry.state {
+                index_management::WorktreeState::Indexed { symbols, edges, .. } => {
+                    ("indexed", Some(*symbols), Some(*edges))
+                }
+                index_management::WorktreeState::Indexing { .. } => ("indexing", None, None),
+                index_management::WorktreeState::Queued => ("queued", None, None),
+                index_management::WorktreeState::NotIndexed => ("not_indexed", None, None),
+            };
+            report.worktrees.push(SyncedWorktree {
+                context: format!("worktree={}", worktree_name(entry)),
+                path: rift_core::without_verbatim_prefix(&entry.root).to_path_buf(),
+                branch: entry.branch.clone(),
+                head: entry.head.clone(),
+                state: state.to_owned(),
+                symbols,
+                edges,
+                elapsed_ms: synced
+                    .iter()
+                    .find(|(folder, _)| *folder == root)
+                    .map(|(_, elapsed)| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+            });
+        }
+        report
+    }
+
+    /// The worktrees the limit leaves out of the index.
+    const fn unindexed(&self) -> u64 {
+        self.total - self.indexed
+    }
+
+    /// Whether the limit, not a build, keeps worktrees out of the index.
+    const fn limited(&self) -> bool {
+        self.unindexed() > 0 && self.total > self.limit
+    }
+
+    fn lines(&self) -> Vec<StatusLine> {
+        let star = if self.limited() { " *" } else { "" };
+        let mut lines = vec![
+            StatusLine::bare()
+                .plain("Worktrees: ")
+                .value(format!("{}/{}", self.indexed, self.total))
+                .plain(format!(" indexed{star}")),
+        ];
+        let (true, true, Some(next)) = (self.note, self.limited(), self.next.as_deref()) else {
+            return lines;
+        };
+        let text = |line: &str| StatusLine::bare().plain(line.to_owned());
+        lines.extend([
+            text(""),
+            text(&format!(
+                "* This server keeps the {} newest worktrees indexed. Raise the limit in rift.toml by running:",
+                self.limit
+            )),
+            text(""),
+            StatusLine::bare()
+                .plain("    ")
+                .command(format!("rift config set server.workspaces {}", self.total)),
+            text(""),
+            text("  This restarts the server, so that it uses the new limit, and reads in progress fail."),
+            StatusLine::bare()
+                .plain("  To restart later, add ")
+                .command("--no-restart")
+                .plain(" and run ")
+                .command("rift server restart")
+                .plain(" when it suits you."),
+            text(""),
+        ]);
+        match rift_core::index_sync_command(next) {
+            Some(command) => lines.extend([
+                text("  Or index a specific worktree by running (the oldest indexed worktree leaves the index):"),
+                text(""),
+                StatusLine::bare().plain("    ").command(command),
+            ]),
+            None => lines.push(text(
+                "  Or read a specific worktree directly to index it (the oldest indexed worktree leaves the index).",
+            )),
+        }
+        lines
+    }
+}
+
+/// The worktree folders `selection` names in each base project, the newest ones up to the
+/// project's `[server] workspaces` first; a base with no worktree option stays as it is. A
+/// folder only the newest selection reached is marked: a sync skips it while it is indexed at
+/// its current `HEAD`.
+fn selected_worktrees(
+    bases: Vec<each::Target>,
+    selection: &WorktreeSelection,
+) -> Result<Vec<(each::Target, bool)>, RiftError> {
+    let mut targets: Vec<(each::Target, bool)> = Vec::new();
+    for base in bases {
+        if !selection.names_worktrees() {
+            targets.push((base, false));
+            continue;
+        }
+        let states = index_management::worktree_states(&base.root)?;
+        let mut folders = Vec::new();
+        if selection.worktrees {
+            let limit = worktree_limit(&base.root, &states)?;
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX).max(1);
+            folders.extend(
+                states
+                    .iter()
+                    .take(limit)
+                    .map(|entry| (entry.root.clone(), true)),
+            );
+        }
+        for value in &selection.worktree {
+            let named = absolute_folder(value);
+            let folder = index_management::worktree_folder(&base.root, &named)
+                .map_err(|error| unknown_worktree(error, value, &states))?;
+            folders.push((folder, false));
+        }
+        for (folder, newest) in folders {
+            if let Some((_, skippable)) =
+                targets.iter_mut().find(|(target, _)| target.root == folder)
+            {
+                *skippable &= newest;
+                continue;
+            }
+            let name = states
+                .iter()
+                .find(|entry| entry.root == folder)
+                .map_or_else(
+                    || shown_folder(&folder),
+                    |entry| entry.name.clone().unwrap_or_else(|| ".".to_owned()),
+                );
+            targets.push((
+                each::Target {
+                    label: format!("{} worktree {name}", base.label),
+                    project: base.project.clone(),
+                    profile: None,
+                    path: folder.clone(),
+                    root: folder,
+                },
+                newest,
+            ));
+        }
+    }
+    Ok(targets)
+}
+
+/// `folder` as a status line names it.
+fn shown_folder(folder: &Path) -> String {
+    let folder = rift_core::without_verbatim_prefix(folder).display();
+    rift_core::visible(&folder.to_string()).into_owned()
+}
+
+/// The refusal of a `--worktree` value the repository has no worktree for, listing the
+/// worktrees as `worktree=` values with their folders and branches.
+fn unknown_worktree(
+    error: RiftError,
+    value: &str,
+    states: &[index_management::WorktreeEntry],
+) -> RiftError {
+    if error.slug() != errors::server::context_worktree_unknown::SLUG {
+        return error;
+    }
+    let context = |entry: &index_management::WorktreeEntry| {
+        format!(
+            "worktree={}",
+            rift_core::visible(entry.name.as_deref().unwrap_or("."))
+        )
+    };
+    let widest = |text: &dyn Fn(&index_management::WorktreeEntry) -> usize| {
+        states.iter().map(text).max().unwrap_or(0)
+    };
+    let contexts = widest(&|entry| context(entry).chars().count());
+    let folders = widest(&|entry| shown_folder(&entry.root).chars().count());
+    let rows = states
+        .iter()
+        .map(|entry| {
+            format!(
+                "  {:<contexts$} | {:<folders$} | {}",
+                context(entry),
+                shown_folder(&entry.root),
+                rift_core::visible(entry.branch.as_deref().unwrap_or("detached")),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let project = states
+        .iter()
+        .find(|entry| entry.name.is_none())
+        .map_or(Path::new("."), |entry| {
+            rift_core::without_verbatim_prefix(&entry.root)
+        });
+    errors::cli::index_worktree_unknown()
+        .project(project)
+        .worktree(value)
+        .worktrees(rows)
+        .error()
+}
+
+/// How many worktrees the repository holds at once: the running server's `[server]
+/// workspaces`, else the one the main worktree's configuration sets, never the invoking
+/// linked worktree's own.
+fn worktree_limit(
+    root: &Path,
+    states: &[index_management::WorktreeEntry],
+) -> Result<u64, RiftError> {
+    if let Some(lock) = rift_mcp::read_serving(root) {
+        return Ok(lock.server.workspaces);
+    }
+    let main = states
+        .iter()
+        .find(|entry| entry.name.is_none())
+        .map_or(root, |entry| entry.root.as_path());
+    Ok(rift_server::load_configuration(main)?.server.workspaces)
+}
+
+/// `value` as an absolute folder when it names a relative path that exists, which a
+/// `worktree=` context takes only in absolute form; any other value is unchanged.
+fn absolute_folder(value: &str) -> String {
+    if value != "."
+        && value.contains(['/', '\\'])
+        && !Path::new(value).is_absolute()
+        && let Ok(folder) = std::fs::canonicalize(value)
+    {
+        return folder.display().to_string();
+    }
+    value.to_owned()
+}
+
 /// Starts one detached process that runs `rift index sync --projects`, so the indexes sync one
 /// after another rather than all at once.
 async fn launch_projects(sync: (SyncMode, Option<u64>)) -> Result<IndexOutcome, RiftError> {
     let root = project_root(Path::new("."));
-    super::update::run_blocking(move || index_management::spawn_sync(&root, sync, true))
-        .await
-        .map(|pid| IndexOutcome::Launched { pid, served: false })
+    super::update::run_blocking(move || {
+        index_management::spawn_sync(&root, sync, &["--projects".to_owned()])
+    })
+    .await
+    .map(|pid| IndexOutcome::Launched { pid, served: false })
 }
 
 /// Compacts the index at `root`: in the server that serves it, between its rebuilds, else
@@ -937,46 +1674,6 @@ impl Drop for StepProgress {
     }
 }
 
-/// Reads disk receipts, then takes one bounded status snapshot per live project. The
-/// snapshots run at once, so the command waits one status bound however many servers live.
-async fn info_report(projects: bool) -> Result<InfoReport, RiftError> {
-    let home = std::env::home_dir();
-    let info = super::update::run_blocking(move || {
-        let root = project_root(Path::new("."));
-        if projects {
-            index_management::served_info(&root, home.as_deref())
-        } else {
-            index_management::current_info(&root, home.as_deref())
-        }
-    })
-    .await?;
-    let mut report = InfoReport::read(info, projects);
-    let roots: Vec<_> = report.paths.iter().map(|path| path.path.clone()).collect();
-    let locks = super::update::run_blocking(move || {
-        Ok(roots
-            .into_iter()
-            .map(|root| (rift_mcp::read_serving(&root), root))
-            .collect::<Vec<_>>())
-    })
-    .await?;
-    let mut reads = tokio::task::JoinSet::new();
-    for (row, (lock, root)) in locks.into_iter().enumerate() {
-        if let Some(lock) = lock {
-            reads.spawn(async move { (row, rift_mcp::request_status(&lock, &root).await) });
-        }
-    }
-    while let Some(joined) = reads.join_next().await {
-        if let Ok((row, Some(status))) = joined
-            && let Some(path) = report.paths.get_mut(row)
-        {
-            path.sync = status.index;
-            path.syncing |= path.sync.is_some_and(|sync| sync.indexing);
-        }
-    }
-    report.syncing = report.paths.iter().any(|path| path.syncing);
-    Ok(report)
-}
-
 /// The project that holds `folder`: the folder of the configuration that applies there,
 /// which is the first ancestor holding `.git`, else the nearest `rift.toml`.
 fn project_root(folder: &Path) -> std::path::PathBuf {
@@ -984,6 +1681,26 @@ fn project_root(folder: &Path) -> std::path::PathBuf {
     configuration
         .parent()
         .map_or_else(|| folder.to_path_buf(), Path::to_path_buf)
+}
+
+/// The error of a sync the serving server refused: the worktree limit with the held count,
+/// or the address of the server that did not take it.
+fn refused_sync(listening: String, pid: u32, failure: &rift_mcp::JobRequestFailure) -> RiftError {
+    if let rift_mcp::JobRequestFailure::Workspace(rift_mcp::WorkspaceRefusal::Limit {
+        limit,
+        held,
+    }) = *failure
+    {
+        return errors::cli::index_worktree_limit()
+            .limit(u64::try_from(limit).unwrap_or(u64::MAX))
+            .held(u64::try_from(held).unwrap_or(u64::MAX))
+            .error();
+    }
+    errors::cli::index_sync_served()
+        .listening(listening)
+        .pid(pid)
+        .detail(failure.to_string())
+        .error()
 }
 
 /// How often a sync handed to the serving server reads how far it got.
@@ -999,16 +1716,9 @@ async fn served_sync(
     output: &Output,
 ) -> Result<SyncOutcome, RiftError> {
     let started = Instant::now();
-    let refused = |failure: rift_mcp::JobRequestFailure| {
-        errors::cli::index_sync_served()
-            .listening(format!("127.0.0.1:{}", lock.port))
-            .pid(lock.pid)
-            .detail(failure.to_string())
-            .error()
-    };
     let mut status = rift_mcp::request_index_sync(lock, root, request)
         .await
-        .map_err(refused)?;
+        .map_err(|failure| refused_sync(format!("127.0.0.1:{}", lock.port), lock.pid, &failure))?;
     if background {
         return Ok(SyncOutcome::Launched {
             pid: lock.pid,
@@ -1536,7 +2246,11 @@ fn reclaimed(line: StatusLine, before: u64, after: u64) -> StatusLine {
 }
 
 impl Report for IndexOutcome {
-    fn lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+    fn names_command(&self) -> bool {
+        !matches!(self, Self::SyncedWorktrees(_) | Self::Info(_))
+    }
+
+    fn lines(&self, _style: OutputStyle) -> Vec<StatusLine> {
         match self {
             Self::Synced {
                 symbols,
@@ -1617,10 +2331,18 @@ impl Report for IndexOutcome {
                 });
                 vec![reclaimed(line, *bytes_before, *bytes_after)]
             }
-            Self::Info(info) => info_lines(info, style),
+            Self::Info(info) => info.lines(),
             Self::SyncedProjects(report) => report.lines(),
+            Self::SyncedWorktrees(report) => report.lines(),
             Self::CompactedProjects(report) => report.lines(),
             Self::PrunedAll(report) => report.lines(),
+        }
+    }
+
+    fn quiet_lines(&self, style: OutputStyle) -> Vec<StatusLine> {
+        match self {
+            Self::SyncedWorktrees(report) => report.lines().into_iter().take(1).collect(),
+            _ => crate::style::quiet(self.lines(style)),
         }
     }
 
@@ -1661,372 +2383,26 @@ impl Report for IndexOutcome {
                 detail("bytes after ", report.bytes_after),
                 detail("free bytes  ", report.free_bytes),
             ],
-            Self::Launched { .. } | Self::Info(_) => Vec::new(),
+            Self::Launched { .. } | Self::Info(_) | Self::SyncedWorktrees(_) => Vec::new(),
         }
     }
 
     fn json(&self) -> serde_json::Value {
-        let mut document = serde_json::to_value(self).unwrap_or_default();
-        if let Self::Info(info) = self
-            && let Some(paths) = document["paths"].as_array_mut()
-        {
-            for ((path, row), total) in paths.iter_mut().zip(&info.paths).zip(info.row_totals()) {
-                let (symbols, edges) = row.counts();
-                path["symbols"] = symbols.into();
-                path["edges"] = edges.into();
-                path["total_bytes"] = total.bytes.into();
-                path["total_symbols"] = total.symbols.into();
-                path["total_edges"] = total.edges.into();
-            }
-        }
-        document
-    }
-}
-
-/// Totals for a displayed subtree; any unknown member keeps its column unknown.
-#[derive(Clone, Copy, Debug)]
-struct RowTotals {
-    bytes: u64,
-    symbols: Option<u64>,
-    edges: Option<u64>,
-}
-
-impl RowTotals {
-    fn add(&mut self, other: Self) {
-        let sum = |left: Option<u64>, right: Option<u64>| {
-            left.zip(right)
-                .map(|(left, right)| left.saturating_add(right))
-        };
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        self.symbols = sum(self.symbols, other.symbols);
-        self.edges = sum(self.edges, other.edges);
-    }
-}
-
-impl InfoReport {
-    /// Registration keys encode ownership: `project:profile` belongs to `project`,
-    /// and `:profile` and registered projects belong to the primary row. Disk paths
-    /// cannot express this relationship because a registered project may live elsewhere.
-    fn parents(&self) -> Vec<Option<usize>> {
-        self.paths
-            .iter()
-            .map(|row| {
-                row.name.as_ref()?;
-                match &row.namespace {
-                    SymbolNamespace::NamedProfileLocal { project, .. } => {
-                        self.paths.iter().position(|row| {
-                            matches!(&row.namespace, SymbolNamespace::NamedLocal { name } if name == project)
-                                && row.name.is_some()
-                        })
-                    }
-                    SymbolNamespace::ProfileLocal { .. } | SymbolNamespace::NamedLocal { .. } => {
-                        self.paths.iter().position(|row| row.name.is_none())
-                    }
-                    _ => None,
-                }
-            })
-            .collect()
-    }
-
-    /// Each row's subtree totals. A shared repository index that several rows of one
-    /// subtree read counts once.
-    fn row_totals(&self) -> Vec<RowTotals> {
-        let parents = self.parents();
-        let own: Vec<_> = self
-            .paths
-            .iter()
-            .map(|row| {
-                let (symbols, edges) = row.counts();
-                RowTotals {
-                    bytes: row.folder_bytes(),
-                    symbols,
-                    edges,
-                }
-            })
-            .collect();
-        let mut totals = own.clone();
-        let mut shared: Vec<Vec<&SharedIndex>> = self
-            .paths
-            .iter()
-            .map(|row| row.shared_index.iter().collect())
-            .collect();
-        for (index, own) in own.into_iter().enumerate() {
-            let mut parent = parents[index];
-            while let Some(ancestor) = parent {
-                totals[ancestor].add(own);
-                shared[ancestor].extend(&self.paths[index].shared_index);
-                parent = parents[ancestor];
-            }
-        }
-        for (total, shared) in totals.iter_mut().zip(shared) {
-            total.bytes = total.bytes.saturating_add(SharedIndex::total_bytes(shared));
-        }
-        totals
-    }
-
-    /// Visits children immediately after their parent, with terminal-width tree labels.
-    fn tree_rows(&self) -> Vec<(usize, String)> {
-        fn visit(
-            report: &InfoReport,
-            parents: &[Option<usize>],
-            parent: Option<usize>,
-            prefix: &str,
-            rows: &mut Vec<(usize, String)>,
-        ) {
-            let children: Vec<_> = parents
-                .iter()
-                .enumerate()
-                .filter_map(|(index, candidate)| (*candidate == parent).then_some(index))
-                .collect();
-            for (position, &index) in children.iter().enumerate() {
-                let row = &report.paths[index];
-                let last = position + 1 == children.len();
-                let label = match row.name.as_deref() {
-                    Some(name) if parent.is_none() => name.to_owned(),
-                    Some(name) => format!(
-                        "{prefix}{} {}",
-                        if last { "└──" } else { "├──" },
-                        match &row.namespace {
-                            SymbolNamespace::ProfileLocal { name }
-                            | SymbolNamespace::NamedProfileLocal { name, .. } => {
-                                format!("{PROFILE_SEPARATOR}{name}")
-                            }
-                            _ => name.to_owned(),
-                        }
-                    ),
-                    None => row.path.display().to_string(),
-                };
-                rows.push((index, label));
-                let next = if parent.is_none() {
-                    String::new()
-                } else {
-                    format!("{prefix}{}", if last { "    " } else { "│   " })
-                };
-                visit(report, parents, Some(index), &next, rows);
-            }
-        }
-        let mut rows = Vec::new();
-        visit(self, &self.parents(), None, "", &mut rows);
-        rows
-    }
-
-    /// The indexed totals across the project folders that recorded them, and how many did.
-    fn totals(&self) -> Option<(u64, u64, usize)> {
-        let recorded: Vec<_> = self
-            .paths
-            .iter()
-            .filter_map(|row| {
-                let (symbols, edges) = row.counts();
-                symbols.zip(edges)
-            })
-            .collect();
-        (!recorded.is_empty()).then(|| {
-            recorded.iter().fold(
-                (0_u64, 0_u64, 0_usize),
-                |(symbols, edges, counted), (row_symbols, row_edges)| {
-                    (
-                        symbols.saturating_add(*row_symbols),
-                        edges.saturating_add(*row_edges),
-                        counted + 1,
-                    )
-                },
-            )
-        })
-    }
-
-    fn sync_state(&self) -> &'static str {
-        if self.syncing { "indexing" } else { "idle" }
-    }
-
-    /// The header lines `--projects` prints above the table.
-    fn header_lines(&self, shared_index_bytes: u64) -> Vec<StatusLine> {
-        let totals = match self.totals() {
-            Some((symbols, edges, counted)) => format!(
-                "{}, {} ({counted}/{} paths)",
-                counted_symbols(symbols),
-                counted_edges(edges),
-                self.paths.len()
-            ),
-            None => "unknown".to_owned(),
-        };
-        vec![
-            StatusLine::new(Glyph::Info)
-                .text("Index ")
-                .value(size(self.bytes))
-                .text(" across ")
-                .value(self.paths.len().to_string())
-                .text(" paths, index sync ")
-                .value(self.sync_state()),
-            StatusLine::bare()
-                .plain("   ")
-                .styled(Role::Muted, "Indexed totals           ")
-                .plain(totals),
-            StatusLine::bare()
-                .plain("   ")
-                .styled(Role::Muted, "Shared repository index  ")
-                .plain(size(shared_index_bytes)),
-            StatusLine::bare(),
-        ]
-    }
-
-    fn lines(&self) -> Vec<StatusLine> {
-        let mut lines = self
-            .shared_index_bytes
-            .map(|shared| self.header_lines(shared))
-            .unwrap_or_default();
-        let mut table = Table::new(&[
-            ("PATH", false),
-            ("SIZE", true),
-            ("SYMBOLS", true),
-            ("EDGES", true),
-            ("SYNC", false),
-        ])
-        .with_units(1);
-        let known = |value: Option<u64>| match value {
-            Some(value) => (thousands(value), None),
-            None => ("\u{2014}".to_owned(), Some(Role::Muted)),
-        };
-        let totals = self.row_totals();
-        for (index, label) in self.tree_rows() {
-            let row = &self.paths[index];
-            let total = totals[index];
-            table.row(vec![
-                (label, None),
-                (table_size(total.bytes), None),
-                known(total.symbols),
-                known(total.edges),
-                if row.syncing {
-                    (row.sync_text(thousands), Some(Role::Warning))
-                } else {
-                    ("idle".to_owned(), None)
-                },
-            ]);
-        }
-        lines.extend(table.lines());
-        lines
-    }
-
-    /// The ` | ` rows a pipe reads, below the `Key: value` lines `--projects` adds.
-    fn piped_lines(&self) -> Vec<StatusLine> {
-        let mut lines: Vec<String> = match self.shared_index_bytes {
-            Some(shared) => vec![
-                format!("Index: {}", size(self.bytes)),
-                format!("Paths: {}", self.paths.len()),
-                format!("Index sync: {}", self.sync_state()),
-                match self.totals() {
-                    Some((symbols, edges, counted)) => format!(
-                        "Indexed totals: {} ({counted}/{} paths)",
-                        counts_text(symbols, edges),
-                        self.paths.len()
-                    ),
-                    None => "Indexed totals: unknown".to_owned(),
-                },
-                format!("Shared repository index: {}", size(shared)),
-            ],
-            None => Vec::new(),
-        };
-        for (path, total) in self.paths.iter().zip(self.row_totals()) {
-            let mut row = format!("{} | {}", path.label(), size(total.bytes));
-            match (total.symbols, total.edges) {
-                (Some(symbols), Some(edges)) => {
-                    row.push_str(" | ");
-                    row.push_str(&counts_text(symbols, edges));
-                }
-                (Some(symbols), None) => {
-                    let suffix = if symbols == 1 { "" } else { "s" };
-                    let _ = write!(row, " | {symbols} symbol{suffix}, edges unknown");
-                }
-                (None, Some(edges)) => {
-                    let suffix = if edges == 1 { "" } else { "s" };
-                    let _ = write!(row, " | symbols unknown, {edges} edge{suffix}");
-                }
-                (None, None) => row.push_str(" | totals unknown"),
-            }
-            if path.syncing {
-                row.push_str(" | ");
-                row.push_str(&path.sync_text(|count| count.to_string()));
-            }
-            lines.push(row);
-        }
-        lines
-            .into_iter()
-            .map(|line| StatusLine::bare().plain(line))
-            .collect()
-    }
-}
-
-impl PathReport {
-    /// Bytes of the project folder's own state, without the shared repository index.
-    fn folder_bytes(&self) -> u64 {
-        self.bytes
-            .saturating_sub(SharedIndex::total_bytes(&self.shared_index))
-    }
-
-    /// The symbol and edge counts the row shows: while its server indexes and has counted
-    /// any, the counts so far; otherwise the last published totals.
-    fn counts(&self) -> (Option<u64>, Option<u64>) {
-        match self.sync {
-            Some(sync) if self.syncing && (sync.symbols.is_some() || sync.edges.is_some()) => {
-                (sync.symbols, sync.edges)
-            }
-            _ => (self.symbols, self.edges),
+        match self {
+            Self::SyncedWorktrees(report) => serde_json::to_value(report).unwrap_or_default(),
+            Self::Info(report) => serde_json::to_value(report).unwrap_or_default(),
+            _ => serde_json::to_value(self).unwrap_or_default(),
         }
     }
-
-    /// The project folder's path, or `|- name` for a project the current project serves.
-    fn label(&self) -> String {
-        match &self.name {
-            Some(name) => format!("|- {name}"),
-            None => self.path.display().to_string(),
-        }
-    }
-
-    /// The row's state. While the server reports its phase, the phase with its file
-    /// progress, the recent rate, and the time left at that rate, with `number` spelling
-    /// the counts: `preparing 512/2,944 files, 38 files/s, ~1m 04s`.
-    fn sync_text(&self, number: fn(u64) -> String) -> String {
-        if !self.syncing {
-            return "idle".to_owned();
-        }
-        self.sync
-            .map_or_else(|| "indexing".to_owned(), |sync| sync.progress_text(number))
-    }
-}
-
-/// `rift index info` on a stream an operator watches reads the table; a pipe reads the
-/// lines it has always read.
-fn info_lines(info: &InfoReport, style: OutputStyle) -> Vec<StatusLine> {
-    if style.terminal || style.color {
-        info.lines()
-    } else {
-        info.piped_lines()
-    }
-}
-
-fn counted_symbols(symbols: u64) -> String {
-    counted(symbols, "symbol", "symbols")
-}
-
-fn counted_edges(edges: u64) -> String {
-    counted(edges, "edge", "edges")
-}
-
-fn counts_text(symbols: u64, edges: u64) -> String {
-    let symbol_suffix = if symbols == 1 { "" } else { "s" };
-    let edge_suffix = if edges == 1 { "" } else { "s" };
-    format!("{symbols} symbol{symbol_suffix}, {edges} edge{edge_suffix}")
 }
 
 #[cfg(test)]
 mod tests {
-    use rift_protocol::identity::SymbolNamespace;
-
-    use super::{IndexCommand, IndexOutcome, IndexSelection};
-    use crate::style::{OutputStyle, Report as _};
+    use super::{IndexCommand, IndexOutcome, IndexSelection, refused_sync, typed_refusal};
+    use crate::style::{Output, OutputStyle, Report as _, Verbosity};
     use crate::{Cli, CliCommand};
     use clap::Parser;
     use rift_error::errors;
-    use rift_protocol::lock::{IndexPhase, IndexSyncStep, ServerIndexStatus};
 
     /// The outcome's lines as `style` renders them.
     fn printed(outcome: &IndexOutcome, style: OutputStyle) -> Vec<String> {
@@ -2208,6 +2584,60 @@ mod tests {
         ));
     }
 
+    /// A sync the server refused for the worktree limit names the limit and the held count,
+    /// not the server that did not take it.
+    /// The limit refusal of the server stops a worktree sync as the typed error it is; any
+    /// other failure is noted for the incomplete-operation error.
+    #[test]
+    fn a_worktree_sync_returns_the_limit_refusal_typed() {
+        let output = Output {
+            stdout: OutputStyle::plain(),
+            stderr: OutputStyle {
+                verbosity: Verbosity::Quiet,
+                ..OutputStyle::plain()
+            },
+        };
+        let mut failures = Vec::new();
+        let limit = refused_sync(
+            "127.0.0.1:1".to_owned(),
+            1,
+            &rift_mcp::JobRequestFailure::Workspace(rift_mcp::WorkspaceRefusal::Limit {
+                limit: 16,
+                held: 16,
+            }),
+        );
+        let refusal = typed_refusal(limit, "codex-1", &mut failures, &output).expect("typed");
+        assert_eq!(refusal.slug(), errors::cli::index_worktree_limit::SLUG);
+        assert!(failures.is_empty());
+        let other = errors::cli::index_sync_served()
+            .listening("127.0.0.1:1")
+            .pid(1_u32)
+            .detail("refused")
+            .error();
+        assert!(typed_refusal(other, "codex-1", &mut failures, &output).is_none());
+        assert_eq!(failures.len(), 1);
+    }
+
+    #[test]
+    fn a_sync_refused_for_the_worktree_limit_names_the_limit() {
+        let refused = super::refused_sync(
+            "127.0.0.1:1".to_owned(),
+            1,
+            &rift_mcp::JobRequestFailure::Workspace(rift_mcp::WorkspaceRefusal::Limit {
+                limit: 16,
+                held: 16,
+            }),
+        );
+
+        assert_eq!(refused.slug(), errors::cli::index_worktree_limit::SLUG);
+        assert!(
+            refused.to_string().starts_with(
+                "the server of this repository keeps 16 worktrees and holds 16, and each has a read in progress"
+            ),
+            "{refused}"
+        );
+    }
+
     /// A sync refused because a server holds the workspace election reads its own code and
     /// says what to do, not `internal_error`.
     #[test]
@@ -2251,6 +2681,7 @@ mod tests {
                     max_revisions: None,
                     background: false,
                     selection: IndexSelection { projects: false },
+                    worktrees: _,
                 }
             })
         ));
@@ -2265,6 +2696,7 @@ mod tests {
                     max_revisions: None,
                     background: false,
                     selection: IndexSelection { projects: false },
+                    worktrees: _,
                 }
             })
         ));
@@ -2287,6 +2719,7 @@ mod tests {
                     max_revisions: Some(7),
                     background: true,
                     selection: IndexSelection { projects: true },
+                    worktrees: _,
                 }
             })
         ));
@@ -2295,11 +2728,48 @@ mod tests {
             vec!["--full", "--initial"],
             vec!["--max-revisions=0"],
             vec!["--max-revisions=100001"],
+            vec!["--project=oss", "--projects"],
         ] {
             assert!(
                 Cli::try_parse_from(["rift", "index", "sync"].into_iter().chain(flags)).is_err()
             );
         }
+    }
+
+    #[test]
+    fn start_line_escapes_the_worktree_name() {
+        let start = rift_mcp::index_management::SyncStart {
+            from: Some("a\u{1b}[31m\u{202e}b".to_owned()),
+            own: false,
+            files_differ: 2,
+        };
+        let text = super::start_line(&start).render(OutputStyle::plain());
+        assert!(text.contains("a\\u{1b}[31m\\u{202e}b"), "{text}");
+        assert!(!text.contains(['\u{1b}', '\u{202e}']));
+    }
+
+    #[test]
+    fn sync_takes_worktree_options() {
+        let parsed = Cli::try_parse_from([
+            "rift",
+            "index",
+            "sync",
+            "--worktree=codex-1",
+            "--worktree",
+            ".",
+            "--worktrees",
+            "--project=oss",
+        ])
+        .expect("worktree sync");
+        let Some(CliCommand::Index {
+            command: IndexCommand::Sync { worktrees, .. },
+        }) = parsed.command
+        else {
+            panic!("sync command");
+        };
+        assert_eq!(worktrees.worktree, ["codex-1", "."]);
+        assert!(worktrees.worktrees);
+        assert_eq!(worktrees.project.as_deref(), Some("oss"));
     }
 
     #[test]
@@ -2422,526 +2892,6 @@ mod tests {
         assert_eq!(
             details,
             ["   bytes before  3,400,000", "   bytes after   2,200,000"]
-        );
-    }
-
-    #[test]
-    fn info_reads_a_table_on_a_terminal_and_its_lines_in_a_pipe() {
-        let info = IndexOutcome::Info(super::InfoReport {
-            bytes: 412_600_000,
-            shared_index_bytes: Some(398_100_000),
-            syncing: true,
-            paths: vec![
-                super::PathReport {
-                    path: "/work/project".into(),
-                    name: None,
-                    namespace: SymbolNamespace::Local,
-                    bytes: 9_800_000,
-                    shared_index: None,
-                    symbols: Some(18_234),
-                    edges: Some(40_112),
-                    syncing: false,
-                    sync: None,
-                },
-                super::PathReport {
-                    path: "/work/project-spike".into(),
-                    name: None,
-                    namespace: SymbolNamespace::Local,
-                    bytes: 2_300_000,
-                    shared_index: None,
-                    symbols: None,
-                    edges: None,
-                    syncing: true,
-                    sync: None,
-                },
-            ],
-        });
-        assert_eq!(
-            printed(&info, OutputStyle::plain()),
-            [
-                "Index: 412.6 MB",
-                "Paths: 2",
-                "Index sync: indexing",
-                "Indexed totals: 18234 symbols, 40112 edges (1/2 paths)",
-                "Shared repository index: 398.1 MB",
-                "/work/project | 9.8 MB | 18234 symbols, 40112 edges",
-                "/work/project-spike | 2.3 MB | totals unknown | indexing",
-            ]
-        );
-        let terminal = OutputStyle {
-            terminal: true,
-            ..OutputStyle::plain()
-        };
-        assert_eq!(
-            printed(&info, terminal),
-            [
-                "🔍 Index 412.6 MB across 2 paths, index sync indexing",
-                "   Indexed totals           18,234 symbols, 40,112 edges (1/2 paths)",
-                "   Shared repository index  398.1 MB",
-                "",
-                "PATH                   SIZE  SYMBOLS   EDGES  SYNC",
-                "/work/project        9.8 MB   18,234  40,112  idle",
-                "/work/project-spike  2.3 MB        \u{2014}       \u{2014}  indexing",
-            ]
-        );
-        let document = info.json().to_string();
-        assert!(document.starts_with("{\"outcome\":\"info\""), "{document}");
-    }
-
-    #[test]
-    fn info_defaults_to_the_current_project_and_takes_projects() {
-        let parsed = |arguments: &[&str]| {
-            let Some(CliCommand::Index {
-                command: IndexCommand::Info { projects },
-            }) = Cli::try_parse_from(arguments).expect("arguments").command
-            else {
-                panic!("not index info: {arguments:?}");
-            };
-            projects
-        };
-        assert!(!parsed(&["rift", "index", "info"]));
-        assert!(parsed(&["rift", "index", "info", "--projects"]));
-    }
-
-    fn profile(
-        project: Option<&str>,
-        name: &str,
-        bytes: u64,
-        counts: Option<(u64, u64)>,
-    ) -> super::PathReport {
-        let mut row = served("", bytes, counts, None);
-        row.name = Some(format!("{}:{name}", project.unwrap_or_default()));
-        row.namespace = match project {
-            Some(project) => SymbolNamespace::NamedProfileLocal {
-                project: project.to_owned(),
-                name: name.to_owned(),
-            },
-            None => SymbolNamespace::ProfileLocal {
-                name: name.to_owned(),
-            },
-        };
-        row
-    }
-
-    fn served(
-        name: &str,
-        bytes: u64,
-        counts: Option<(u64, u64)>,
-        sync: Option<ServerIndexStatus>,
-    ) -> super::PathReport {
-        super::PathReport {
-            path: format!("/work/{name}").into(),
-            name: Some(name.to_owned()),
-            namespace: SymbolNamespace::NamedLocal {
-                name: name.to_owned(),
-            },
-            bytes,
-            shared_index: None,
-            symbols: counts.map(|(symbols, _)| symbols),
-            edges: counts.map(|(_, edges)| edges),
-            syncing: sync.is_some_and(|sync| sync.indexing),
-            sync,
-        }
-    }
-
-    #[test]
-    fn info_lists_the_current_project_and_its_registered_projects_as_child_rows() {
-        let preparing = ServerIndexStatus {
-            indexing: true,
-            prepared: Some(512),
-            total: Some(2_944),
-            step: None,
-            phase: Some(IndexPhase::Preparing),
-            files_per_second: Some(38),
-            remaining_seconds: Some(64),
-            symbols: None,
-            edges: None,
-        };
-        let info = IndexOutcome::Info(super::InfoReport {
-            bytes: 14_200_000,
-            shared_index_bytes: None,
-            syncing: true,
-            paths: vec![
-                super::PathReport {
-                    path: "/work/project".into(),
-                    name: None,
-                    namespace: SymbolNamespace::Local,
-                    bytes: 9_800_000,
-                    shared_index: None,
-                    symbols: Some(18_234),
-                    edges: Some(40_112),
-                    syncing: false,
-                    sync: None,
-                },
-                served("docs", 2_100_000, Some((1_204, 2_410)), None),
-                served("tools", 2_300_000, None, Some(preparing)),
-            ],
-        });
-        let terminal = OutputStyle {
-            terminal: true,
-            ..OutputStyle::plain()
-        };
-        assert_eq!(
-            printed(&info, terminal),
-            [
-                "PATH              SIZE  SYMBOLS  EDGES  SYNC",
-                "/work/project  14.2 MB        \u{2014}      \u{2014}  idle",
-                "├── docs        2.1 MB    1,204  2,410  idle",
-                "└── tools       2.3 MB        \u{2014}      \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
-            ]
-        );
-        assert_eq!(
-            printed(&info, OutputStyle::plain()),
-            [
-                "/work/project | 14.2 MB | totals unknown",
-                "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
-                "|- tools | 2.3 MB | totals unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
-            ]
-        );
-        let document = info.json();
-        assert_eq!(document["paths"][1]["name"], "docs", "{document}");
-        assert!(document.get("shared_index_bytes").is_none(), "{document}");
-    }
-
-    #[test]
-    fn rows_that_index_show_the_symbols_and_edges_counted_so_far() {
-        let counted = |phase, prepared, symbols, edges| ServerIndexStatus {
-            indexing: true,
-            prepared: Some(prepared),
-            total: Some(2_944),
-            step: None,
-            phase: Some(phase),
-            files_per_second: (phase == IndexPhase::Preparing).then_some(38),
-            remaining_seconds: (phase == IndexPhase::Preparing).then_some(64),
-            symbols,
-            edges,
-        };
-        let mut parent = served("project", 9_800_000, Some((18_234, 40_112)), None);
-        parent.name = None;
-        parent.syncing = true;
-        parent.sync = Some(counted(
-            IndexPhase::Assembling,
-            2_944,
-            Some(48_210),
-            Some(9_312),
-        ));
-        let info = IndexOutcome::Info(super::InfoReport {
-            bytes: 14_200_000,
-            shared_index_bytes: None,
-            syncing: true,
-            paths: vec![
-                parent,
-                served("docs", 2_100_000, Some((1_204, 2_410)), None),
-                served(
-                    "tools",
-                    2_300_000,
-                    None,
-                    Some(counted(IndexPhase::Preparing, 512, Some(120), None)),
-                ),
-            ],
-        });
-        let terminal = OutputStyle {
-            terminal: true,
-            ..OutputStyle::plain()
-        };
-        assert_eq!(
-            printed(&info, terminal),
-            [
-                "PATH              SIZE  SYMBOLS  EDGES  SYNC",
-                "/work/project  14.2 MB   49,534      \u{2014}  assembling 2,944/2,944 files",
-                "├── docs        2.1 MB    1,204  2,410  idle",
-                "└── tools       2.3 MB      120      \u{2014}  preparing 512/2,944 files, 38 files/s, ~1m 04s",
-            ]
-        );
-        assert_eq!(
-            printed(&info, OutputStyle::plain()),
-            [
-                "/work/project | 14.2 MB | 49534 symbols, edges unknown | assembling 2944/2944 files",
-                "|- docs | 2.1 MB | 1204 symbols, 2410 edges",
-                "|- tools | 2.3 MB | 120 symbols, edges unknown | preparing 512/2944 files, 38 files/s, ~1m 04s",
-            ]
-        );
-        let document = info.json();
-        assert_eq!(document["paths"][0]["symbols"], 48_210);
-        assert_eq!(document["paths"][0]["edges"], 9_312);
-        assert_eq!(document["paths"][0]["total_symbols"], 49_534);
-        assert_eq!(document["paths"][0]["total_edges"], serde_json::Value::Null);
-        assert_eq!(document["paths"][2]["symbols"], 120);
-        assert_eq!(document["paths"][2]["edges"], serde_json::Value::Null);
-        assert_eq!(document["paths"][2]["total_symbols"], 120);
-        assert_eq!(document["paths"][2]["total_edges"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn parent_rows_sum_their_own_indexes_and_all_descendants() {
-        let mut root = served("project", 1_500_000_000, Some((151_711, 2_323)), None);
-        root.name = None;
-        let mut info = super::InfoReport {
-            bytes: 2_890_600_000,
-            shared_index_bytes: None,
-            syncing: false,
-            paths: vec![
-                root,
-                served("cloud", 23_400_000, Some((0, 0)), None),
-                served("oss", 1_300_000_000, Some((300_152, 195_661)), None),
-                profile(Some("oss"), "dev", 40_200_000, Some((2_958, 14_167))),
-                profile(Some("oss"), "docs", 27_000_000, Some((0, 0))),
-            ],
-        };
-        let totals = info.row_totals();
-        assert_eq!(
-            totals[0].bytes,
-            1_500_000_000 + totals[1].bytes + totals[2].bytes
-        );
-        assert_eq!(totals[0].symbols, Some(454_821));
-        assert_eq!(totals[0].edges, Some(212_151));
-        assert_eq!(
-            totals[2].bytes,
-            1_300_000_000 + totals[3].bytes + totals[4].bytes
-        );
-        assert_eq!(totals[2].symbols, Some(303_110));
-        assert_eq!(totals[2].edges, Some(209_828));
-        for &leaf in &[1, 3, 4] {
-            assert_eq!(totals[leaf].bytes, info.paths[leaf].bytes);
-            assert_eq!(
-                (totals[leaf].symbols, totals[leaf].edges),
-                info.paths[leaf].counts()
-            );
-        }
-        info.paths[1].symbols = None;
-        info.paths[1].edges = None;
-        info.paths[4].symbols = None;
-        info.paths[4].edges = None;
-        let totals = info.row_totals();
-        assert_eq!((totals[0].symbols, totals[0].edges), (None, None));
-        assert_eq!((totals[2].symbols, totals[2].edges), (None, None));
-        let outcome = IndexOutcome::Info(info);
-        assert_eq!(
-            printed(
-                &outcome,
-                OutputStyle {
-                    terminal: true,
-                    ..OutputStyle::plain()
-                }
-            ),
-            [
-                "PATH              SIZE  SYMBOLS   EDGES  SYNC",
-                "/work/project   2.9 GB        \u{2014}       \u{2014}  idle",
-                "├── cloud      23.4 MB        \u{2014}       \u{2014}  idle",
-                "└── oss         1.4 GB        \u{2014}       \u{2014}  idle",
-                "    ├── :dev   40.2 MB    2,958  14,167  idle",
-                "    └── :docs  27.0 MB        \u{2014}       \u{2014}  idle",
-            ]
-        );
-        let document = outcome.json();
-        assert_eq!(document["paths"][0]["bytes"], 1_500_000_000_u64);
-        assert_eq!(document["paths"][0]["symbols"], 151_711);
-        assert_eq!(document["paths"][2]["edges"], 195_661);
-        assert_eq!(document["paths"][0]["total_bytes"], 2_890_600_000_u64);
-        assert_eq!(
-            document["paths"][0]["total_symbols"],
-            serde_json::Value::Null
-        );
-        assert_eq!(document["paths"][2]["total_edges"], serde_json::Value::Null);
-        assert_eq!(
-            printed(&outcome, OutputStyle::plain())[0],
-            "/work/project | 2.8 GB | totals unknown"
-        );
-    }
-
-    #[test]
-    fn subtree_counts_require_every_member_for_each_column() {
-        let mut root = served("project", 1, None, None);
-        root.name = None;
-        let mut info = super::InfoReport {
-            bytes: 6,
-            shared_index_bytes: None,
-            syncing: false,
-            paths: vec![
-                root,
-                served("oss", 2, None, None),
-                profile(Some("oss"), "docs", 3, None),
-            ],
-        };
-        assert!(
-            info.row_totals()
-                .iter()
-                .all(|row| row.symbols.is_none() && row.edges.is_none())
-        );
-        info.paths[1].edges = Some(7);
-        assert_eq!(
-            info.piped_lines()[0].render(OutputStyle::plain()),
-            "/work/project | 0.00 MB | totals unknown"
-        );
-        info.paths[2].symbols = Some(0);
-        let totals = info.row_totals();
-        assert_eq!((totals[0].symbols, totals[0].edges), (None, None));
-        assert_eq!((totals[1].symbols, totals[1].edges), (None, None));
-        assert_eq!((totals[2].symbols, totals[2].edges), (Some(0), None));
-        assert_eq!(info.parents(), [None, Some(0), Some(1)]);
-        info.paths[0].symbols = Some(5);
-        info.paths[1].symbols = Some(11);
-        let totals = info.row_totals();
-        assert_eq!((totals[0].symbols, totals[0].edges), (Some(16), None));
-        assert_eq!((totals[1].symbols, totals[1].edges), (Some(11), None));
-        let document = IndexOutcome::Info(info).json();
-        assert_eq!(document["paths"][0]["symbols"], 5);
-        assert_eq!(document["paths"][0]["total_symbols"], 16);
-        assert_eq!(document["paths"][0]["total_edges"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn a_profile_without_its_project_stays_a_root_with_its_full_name() {
-        let mut root = served("project", 10, Some((1, 2)), None);
-        root.name = None;
-        let info = super::InfoReport {
-            bytes: 30,
-            shared_index_bytes: None,
-            syncing: false,
-            paths: vec![root, profile(Some("oss"), "dev", 20, Some((3, 4)))],
-        };
-        assert_eq!(info.parents(), [None, None]);
-        assert_eq!(
-            info.tree_rows(),
-            [(0, "/work/project".to_owned()), (1, "oss:dev".to_owned())]
-        );
-        let totals = info.row_totals();
-        assert_eq!(
-            (totals[0].bytes, totals[0].symbols, totals[0].edges),
-            (10, Some(1), Some(2))
-        );
-        assert_eq!(
-            (totals[1].bytes, totals[1].symbols, totals[1].edges),
-            (20, Some(3), Some(4))
-        );
-    }
-
-    #[test]
-    fn tree_labels_keep_ancestor_branches_and_group_registered_profiles() {
-        let mut root = served("project", 0, None, None);
-        root.name = None;
-        let info = super::InfoReport {
-            bytes: 0,
-            shared_index_bytes: None,
-            syncing: false,
-            paths: vec![
-                root,
-                profile(Some("oss"), "dev", 0, None),
-                served("oss", 0, None, None),
-                profile(None, "docs", 0, None),
-            ],
-        };
-        assert_eq!(
-            info.tree_rows(),
-            [
-                (0, "/work/project".to_owned()),
-                (2, "├── oss".to_owned()),
-                (1, "│   └── :dev".to_owned()),
-                (3, "└── :docs".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn profile_markers_are_part_of_the_table_width_and_projects_keep_plain_names() {
-        let mut root = served("nested", 0, None, None);
-        root.name = None;
-        let info = IndexOutcome::Info(super::InfoReport {
-            bytes: 0,
-            shared_index_bytes: None,
-            syncing: false,
-            paths: vec![
-                root,
-                served("documentation", 0, None, None),
-                profile(None, "documentation", 0, None),
-            ],
-        });
-        let lines = printed(
-            &info,
-            OutputStyle {
-                terminal: true,
-                ..OutputStyle::plain()
-            },
-        );
-        assert!(lines[1].starts_with("/work/nested"));
-        assert!(lines[2].starts_with("├── documentation"));
-        assert!(lines[3].starts_with("└── :documentation"));
-        let columns: Vec<_> = lines[1..]
-            .iter()
-            .map(|line| {
-                let size = line.find("0.0 MB").expect("size cell");
-                unicode_width::UnicodeWidthStr::width(&line[..size])
-            })
-            .collect();
-        assert_eq!(columns, [20, 20, 20]);
-    }
-
-    #[test]
-    fn sync_cell_reads_the_phase_progress_rate_and_time_left() {
-        let text = |sync: ServerIndexStatus| {
-            served("tools", 0, None, Some(sync)).sync_text(crate::style::thousands)
-        };
-        let status = ServerIndexStatus {
-            indexing: true,
-            prepared: Some(1_204),
-            total: None,
-            step: None,
-            phase: Some(IndexPhase::Discovering),
-            files_per_second: None,
-            remaining_seconds: None,
-            symbols: None,
-            edges: None,
-        };
-        assert_eq!(text(status), "discovering 1,204 files");
-        assert_eq!(
-            text(ServerIndexStatus {
-                prepared: Some(512),
-                total: Some(2_944),
-                phase: Some(IndexPhase::Preparing),
-                files_per_second: Some(38),
-                remaining_seconds: Some(64),
-                ..status
-            }),
-            "preparing 512/2,944 files, 38 files/s, ~1m 04s"
-        );
-        assert_eq!(
-            text(ServerIndexStatus {
-                prepared: Some(10),
-                total: Some(90_000),
-                phase: Some(IndexPhase::Preparing),
-                files_per_second: Some(12),
-                remaining_seconds: Some(7_499),
-                ..status
-            }),
-            "preparing 10/90,000 files, 12 files/s, ~2h 04m"
-        );
-        assert_eq!(
-            text(ServerIndexStatus {
-                prepared: Some(10),
-                total: Some(20),
-                phase: Some(IndexPhase::Preparing),
-                files_per_second: Some(0),
-                remaining_seconds: Some(12),
-                ..status
-            }),
-            "preparing 10/20 files, <1 files/s, ~12s"
-        );
-        assert_eq!(
-            text(ServerIndexStatus {
-                prepared: None,
-                phase: Some(IndexPhase::Publishing),
-                step: Some(IndexSyncStep::SourcePrepared),
-                ..status
-            }),
-            "publishing, source prepared"
-        );
-        assert_eq!(
-            text(ServerIndexStatus {
-                prepared: None,
-                phase: None,
-                ..status
-            }),
-            "indexing"
         );
     }
 

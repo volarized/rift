@@ -311,6 +311,18 @@ impl RepositoryContent {
             .map_err(|source| storage_error(path, "compact", source))?;
         let turn = rift_core::write_turn(path);
         let _turn = turn.blocking_lock();
+        // The file may hold only the history store's tables until a workspace publishes; the
+        // generation tables compaction reads are made the way an open makes them.
+        let prepared = (|| -> rusqlite::Result<()> {
+            if !holds_schema(&connection)? {
+                let schema =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                create_schema(&schema)?;
+                schema.commit()?;
+            }
+            Ok(())
+        })();
+        prepared.map_err(|source| storage_error(path, "compact schema", source))?;
         crate::repository_generation::compact(
             &mut connection,
             common_directory,
