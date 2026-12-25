@@ -2545,6 +2545,9 @@ pub struct CandidateFlowStep {
     pub path: Option<String>,
     /// One-based line where the step's declaration begins, with `path`.
     pub line: Option<u64>,
+    /// Name of the package or runtime release that holds the declaration, when it is outside
+    /// the project, as in `stdlib/rust@1.98.1`.
+    pub release: Option<String>,
 }
 /// Reads the edges of each selected candidate of one symbol address, or of a list, at one
 /// namespace and revision: the request of the global API and of a resolved `edges` call.

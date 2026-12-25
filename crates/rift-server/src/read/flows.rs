@@ -10,7 +10,7 @@ use rift_protocol::{
         CandidateFlow, CandidateFlowStep, FlowEndpoint, FlowsToolParams, FlowsToolResult,
         SeveralTargets,
     },
-    occurrence::OccurrenceTarget,
+    occurrence::{OccurrenceTarget, StoredOccurrence},
     read::ReadWarning,
     symbol_read::{
         SymbolBinding, SymbolCandidatesParams, SymbolReadErrorContext, SymbolUnavailableReason,
@@ -31,6 +31,34 @@ impl ReadService {
         request: &FlowsToolParams,
         claims: &ProviderClaims,
     ) -> Result<BTreeSet<rift_protocol::identity::SymbolAddress>, SymbolUnavailableReason> {
+        self.flow_reach(request, claims)
+            .map(|(addresses, _)| addresses)
+    }
+
+    /// Reads the claims the start of a flow owns, and those its targets own in turn, as the
+    /// walk reads them. Targets outside the project name the standard library or a package.
+    ///
+    /// # Errors
+    /// Returns the typed cause of an endpoint or publication failure.
+    pub fn flow_uses(
+        &self,
+        request: &FlowsToolParams,
+        claims: &ProviderClaims,
+    ) -> Result<Vec<rift_protocol::occurrence::StoredOccurrence>, SymbolUnavailableReason> {
+        self.flow_reach(request, claims).map(|(_, uses)| uses)
+    }
+
+    fn flow_reach(
+        &self,
+        request: &FlowsToolParams,
+        claims: &ProviderClaims,
+    ) -> Result<
+        (
+            BTreeSet<rift_protocol::identity::SymbolAddress>,
+            Vec<rift_protocol::occurrence::StoredOccurrence>,
+        ),
+        SymbolUnavailableReason,
+    > {
         use rift_provider::traversal::FlowEvidence as _;
         let context = self
             .local_context()
@@ -40,6 +68,7 @@ impl ReadService {
         let mut pending = endpoint_visits(&mut evidence, &request.from, request)?;
         let mut seen = BTreeSet::new();
         let mut addresses = BTreeSet::new();
+        let mut uses = Vec::new();
         while let Some(visit) = pending.pop() {
             let key = (
                 visit.candidate.clone(),
@@ -50,15 +79,13 @@ impl ReadService {
                 continue;
             }
             addresses.insert(visit.symbol.clone());
-            pending.extend(
-                evidence
-                    .claims(&visit, rift_protocol::read::TraversalDirection::Out)?
-                    .records
-                    .into_iter()
-                    .map(|record| record.target),
-            );
+            let owned = evidence
+                .claims(&visit, rift_protocol::read::TraversalDirection::Out)?
+                .records;
+            pending.extend(owned.iter().map(|record| record.target.clone()));
+            uses.extend(owned);
         }
-        Ok(addresses)
+        Ok((addresses, uses))
     }
 
     /// Walks the flows from `request.from` to `request.to` over the published and supplied claims of this
@@ -73,6 +100,7 @@ impl ReadService {
         request: &FlowsToolParams,
         context: &LocalContext,
         claims: &ProviderClaims,
+        retarget: impl Fn(StoredOccurrence) -> StoredOccurrence,
     ) -> Result<FlowsToolResult, RiftError> {
         rift_protocol::mcp_flows::accept_flows_page(request.page, request.max_results)?;
         let served = self.served_revision()?;
@@ -94,6 +122,7 @@ impl ReadService {
         }
         let mut evidence = match OccurrenceFlowEvidence::new(self.index(), context)
             .and_then(|evidence| evidence.with_claims(claims))
+            .map(|evidence| evidence.with_retarget(&retarget))
         {
             Ok(evidence) => evidence,
             Err(reason) => return unwalked(request, served, reason),
@@ -152,8 +181,19 @@ fn walk_endpoints(
 ) -> Result<FlowWalk, RiftError> {
     let starts = endpoint_visits(evidence, &request.from, request)
         .map_err(|reason| endpoint_error(reads, &request.from, reason))?;
-    let ends = endpoint_visits(evidence, &request.to, request)
-        .map_err(|reason| endpoint_error(reads, &request.to, reason))?;
+    let ends = match endpoint_visits(evidence, &request.to, request) {
+        Ok(ends) => ends,
+        Err(SymbolUnavailableReason::NoResultsFound) if outside_symbol(&request.to).is_some() => {
+            Vec::new()
+        }
+        Err(reason) => return Err(endpoint_error(reads, &request.to, reason)),
+    };
+    // A symbol the project does not hold can still be the last hop: a target accepted outside it.
+    let external = if ends.is_empty() {
+        outside_symbol(&request.to).into_iter().cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
     let end = FlowEnd {
         candidates: ends.iter().map(|visit| visit.candidate.clone()).collect(),
         source: request
@@ -161,6 +201,7 @@ fn walk_endpoints(
             .source()
             .and(ends.first())
             .and_then(|visit| visit.scope.clone().or_else(|| visit.source.clone())),
+        external,
     };
     let flows_max = usize::try_from(request.max_results).unwrap_or(usize::MAX);
     let limits = FlowWalkLimits {
@@ -169,7 +210,7 @@ fn walk_endpoints(
             .unwrap_or(usize::MAX)
             .saturating_mul(flows_max),
     };
-    traversal::walk(
+    let walked = traversal::walk(
         starts,
         &end,
         evidence,
@@ -181,7 +222,23 @@ fn walk_endpoints(
             "flows",
             &SymbolReadErrorContext::new("flow occurrence claims"),
         )
-    })
+    })?;
+    if walked.flows.is_empty() && request.page == 1 && !end.external.is_empty() {
+        return Err(endpoint_error(
+            reads,
+            &request.to,
+            SymbolUnavailableReason::NoResultsFound,
+        ));
+    }
+    Ok(walked)
+}
+
+/// The symbol address of an end endpoint that selects a symbol by address alone.
+fn outside_symbol(endpoint: &FlowEndpoint) -> Option<&rift_protocol::identity::SymbolAddress> {
+    match endpoint {
+        FlowEndpoint::Symbol(symbol) => Some(symbol),
+        FlowEndpoint::Selection(_) | FlowEndpoint::Source(_) => None,
+    }
 }
 
 /// The answer when occurrence evidence cannot be assembled: no flow when no static provider
@@ -346,6 +403,7 @@ fn flow_step(
             .flatten(),
         path,
         line,
+        release: None,
     }
 }
 

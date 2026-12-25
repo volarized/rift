@@ -60,12 +60,17 @@ pub(super) fn flow(
     Ok(())
 }
 
-/// `path:line` of the step's declaration, the path alone without a line, or nothing.
+/// `path:line` of the step's declaration, the path alone without a line, or nothing. A
+/// declaration in a release adds `in release`.
 fn place(step: &CandidateFlowStep) -> Option<String> {
     let path = step.path.as_ref()?;
-    Some(match step.line {
+    let place = match step.line {
         Some(line) => format!("{}:{line}", path.0),
         None => path.0.clone(),
+    };
+    Some(match &step.release {
+        Some(release) => format!("{place} in {release}"),
+        None => place,
     })
 }
 

@@ -159,6 +159,7 @@ fn end(visits: &[&OccurrenceTarget]) -> FlowEnd {
     FlowEnd {
         candidates: visits.iter().map(|visit| visit.candidate.clone()).collect(),
         source: None,
+        external: BTreeSet::new(),
     }
 }
 
@@ -210,6 +211,45 @@ fn related(
     record.kind = ExactKind(exact.to_owned());
     record.kinds = vec![kind];
     Ok(record)
+}
+
+#[test]
+fn an_accepted_external_target_ends_the_branch_as_a_hop() -> TestResult {
+    let load = visit("load", "src/config.rs", 0, 57)?;
+    let read = SymbolAddress::parse("rift://symbol/rust/std/fs#read_to_string")?;
+    let outside = OccurrenceTarget {
+        revision: Some(rift_protocol::revision::Revision::parse(
+            "pkg:cargo/demo@1.0.0",
+        )?),
+        candidate: OccurrenceCandidate {
+            owner: read.clone(),
+            binding: SymbolBinding::default(),
+            provider: "syntax".to_owned(),
+            member: "read_to_string".to_owned(),
+        },
+        symbol: read.clone(),
+        source: Some(source("std/src/fs.rs", 0, 10)?),
+        scope: None,
+    };
+    let mut record = call(&load, (30, 49), &outside)?;
+    record.target.revision.clone_from(&outside.revision);
+    let mut claims = Claims {
+        records: vec![record],
+        ..Claims::default()
+    };
+    let to = FlowEnd {
+        external: BTreeSet::from([read]),
+        ..FlowEnd::default()
+    };
+    let found = run(&mut claims, &load, &to, LIMITS)?;
+    assert_eq!(found.flows.len(), 1);
+    assert_eq!(found.flows[0].len(), 2);
+    assert_eq!(found.flows[0][1].kind, Some(ExactKind("calls".to_owned())));
+    assert!(
+        !claims.asked.contains(&outside),
+        "the walk does not enter the external target"
+    );
+    Ok(())
 }
 
 #[test]

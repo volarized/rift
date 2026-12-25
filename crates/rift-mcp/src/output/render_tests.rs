@@ -3642,6 +3642,7 @@ fn config_step(
         binding: None,
         path: Some(rift_protocol::read::ProjectPath("src/config.rs".to_owned())),
         line,
+        release: None,
     }
 }
 
@@ -3923,6 +3924,7 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
             binding: None,
             path: None,
             line: None,
+            release: None,
         };
         let mut flows = walked_flows(vec![CandidateFlow {
             steps: vec![
