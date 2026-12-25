@@ -25,7 +25,8 @@ fn rift(root: &Path, home: &Path, arguments: &[&str]) -> std::io::Result<Output>
         .output()
 }
 
-/// One git command in `root` with a fixed identity and signing off.
+/// One git command in `root` with a fixed identity and signing off. `root` and every argument
+/// that is a canonical Windows path lose their `\\?\` prefix, which Git reads as `//?/`.
 fn git(root: &Path, arguments: &[&str]) -> TestResult {
     let mut command = Command::new("git");
     for variable in [
@@ -37,7 +38,7 @@ fn git(root: &Path, arguments: &[&str]) -> TestResult {
         command.env_remove(variable);
     }
     let status = command
-        .current_dir(root)
+        .current_dir(rift_core::without_verbatim_prefix(root))
         .args([
             "-c",
             "commit.gpgsign=false",
@@ -46,7 +47,11 @@ fn git(root: &Path, arguments: &[&str]) -> TestResult {
             "-c",
             "user.email=fixture@rift.invalid",
         ])
-        .args(arguments)
+        .args(
+            arguments
+                .iter()
+                .map(|argument| rift_core::without_verbatim_prefix(Path::new(argument))),
+        )
         .status()?;
     assert!(status.success(), "git {arguments:?}");
     Ok(())
@@ -235,6 +240,18 @@ fn repository_with_worktrees() -> Result<
     Ok((directory, main, worktrees))
 }
 
+/// Background worktree indexing is off on Windows: a sync indexes the two newest worktrees of
+/// [`repository_with_worktrees`] there. Every other system indexes them by itself.
+fn index_newest_worktrees_on_windows(main: &Path, home: &Path) -> TestResult {
+    if cfg!(windows) {
+        for worktree in [".", "agent-b"] {
+            let synced = rift(main, home, &["index", "sync", "--worktree", worktree])?;
+            assert!(synced.status.success(), "{synced:?}");
+        }
+    }
+    Ok(())
+}
+
 /// One repository reports the same indexed worktree count through the CLI and MCP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn info_map_and_server_status_agree_on_worktree_counts() -> TestResult {
@@ -276,6 +293,7 @@ async fn info_map_and_server_status_agree_on_worktree_counts() -> TestResult {
     ));
     let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
     await_worktree_ready(&client, "worktree=.").await?;
+    index_newest_worktrees_on_windows(&main, home.path())?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     let map = loop {

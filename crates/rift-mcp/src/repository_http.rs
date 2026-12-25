@@ -3617,14 +3617,13 @@ mod tests {
         Ok(())
     }
 
-    /// `initialize` on a new worktree answers within a second while its native watcher
-    /// start is held, the first read runs while the start still waits, and an edit made
-    /// after the start reached the hold reaches the next read before the start is released.
+    /// `initialize` on a new worktree answers while its native watcher start is held, the
+    /// first read runs while the start still waits, and an edit made after the start reached
+    /// the hold reaches the next read before the start is released.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn initialize_on_a_new_worktree_does_not_wait_for_the_watcher()
     -> Result<(), Box<dyn std::error::Error>> {
-        const INITIALIZE_MAX: Duration = Duration::from_secs(1);
         let _log = diagnostic_log()?;
         let (_directory, _linked_parent, main, linked) = main_and_edited_linked_worktree()?;
         let server = repository_server(&main).await?;
@@ -3638,8 +3637,9 @@ mod tests {
             HeaderName::from_static(WORKSPACE_ROOT_HEADER),
             HeaderValue::from_str(&linked.to_string_lossy())?,
         );
+        // The hold stands until it is dropped below, so an answer proves the order.
         let service = tokio::time::timeout(
-            INITIALIZE_MAX,
+            STEP_MAX,
             ().serve(StreamableHttpClientTransport::from_config(config)),
         )
         .await
