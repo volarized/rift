@@ -4,7 +4,7 @@ use crate::{
 };
 use rift_error::RiftError;
 use rift_protocol::{
-    mcp_symbol::{SymbolsRequest, SymbolsResult},
+    mcp_symbol::{SymbolCandidateReads, SymbolsRequest},
     symbol_read::SymbolSourceInclude,
 };
 
@@ -19,7 +19,7 @@ impl GlobalClient {
     pub async fn symbols_with_evidence(
         &self,
         request: &SymbolsRequest,
-    ) -> Result<rift_protocol::context::PublicationRead<SymbolsResult>, RiftError> {
+    ) -> Result<rift_protocol::context::PublicationRead<SymbolCandidateReads>, RiftError> {
         if !self.inner.enabled {
             return Err(failure::configuration_invalid(
                 "enabled",
@@ -78,7 +78,7 @@ impl GlobalClient {
     }
 }
 
-fn metadata_fits(result: &SymbolsResult, maximum: usize) -> bool {
+fn metadata_fits(result: &SymbolCandidateReads, maximum: usize) -> bool {
     result
         .symbols
         .iter()

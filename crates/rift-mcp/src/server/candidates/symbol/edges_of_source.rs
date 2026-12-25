@@ -1,0 +1,208 @@
+//! The nearest edges of each source an answer of `symbols` shows.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
+use rift_protocol::mcp_edges::{EdgesRequest, EdgesResult};
+use rift_protocol::mcp_symbol::{
+    EdgeGroup, SourceEdge, SourceEdges, SymbolInclude, SymbolsParams, SymbolsRequest, SymbolsResult,
+};
+use rift_protocol::symbol_read::SYMBOL_MAX_RESULTS;
+
+use super::super::RiftMcp;
+use crate::output::Json;
+
+/// The edges one direction shows; `edges` reads the rest.
+const EDGES_PER_DIRECTION: usize = 5;
+
+/// The most pages of edge entries read to count the edges of one source.
+const EDGE_PAGES_MAX: usize = 64;
+
+impl RiftMcp {
+    /// Adds the nearest edges to each local source of `result`, when `params` includes them.
+    /// A source whose edges cannot be read keeps none, and the server log names it.
+    pub(in crate::server) async fn attach_source_edges(
+        &self,
+        result: &mut SymbolsResult,
+        params: &SymbolsParams,
+        request: &SymbolsRequest,
+    ) {
+        if !params.includes(SymbolInclude::Edges) || !request.context.is_local() {
+            return;
+        }
+        for entry in &mut result.symbols {
+            for source in &mut entry.sources {
+                if source.source.namespace() != SourceNamespace::Local {
+                    continue;
+                }
+                if let Ok(edges) = self
+                    .edges_of_source(request, &entry.symbol, &source.source)
+                    .await
+                {
+                    source.edges = Some(edges);
+                } else {
+                    rift_tracing::warn!(
+                        component = "mcp",
+                        operation = "symbols",
+                        symbol = %entry.symbol,
+                        source = %source.source,
+                        "the edges of a source could not be read"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn edges_of_source(
+        &self,
+        request: &SymbolsRequest,
+        symbol: &SymbolAddress,
+        source: &SourceAddress,
+    ) -> Result<SourceEdges, super::super::ToolFailure> {
+        let mut incoming = BTreeSet::new();
+        let mut outgoing = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..EDGE_PAGES_MAX {
+            let edges: EdgesRequest = serde_json::from_value(serde_json::json!({
+                "fqdn": symbol,
+                "source": source,
+                "revision": request.revision,
+                "max_results": SYMBOL_MAX_RESULTS,
+                "edge_cursor": cursor,
+            }))
+            .map_err(|error| {
+                super::super::read_failure(
+                    rift_error::errors::server::read_invalid()
+                        .field("source")
+                        .violation(error.to_string())
+                        .error(),
+                )
+            })?;
+            let Json(EdgesResult { symbols, .. }) = Box::pin(self.read_edges(edges)).await?;
+            for read in symbols {
+                for candidate in read.candidates {
+                    for edge in candidate.edges {
+                        match edge.from_symbol {
+                            Some(from) => incoming.insert((edge.kind.0, from)),
+                            None => outgoing.insert((edge.kind.0, edge.to)),
+                        };
+                    }
+                }
+                cursor = read.next_cursor;
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(SourceEdges {
+            incoming: self.edge_group(request, source, incoming).await,
+            outgoing: self.edge_group(request, source, outgoing).await,
+        })
+    }
+
+    async fn edge_group(
+        &self,
+        request: &SymbolsRequest,
+        near: &SourceAddress,
+        edges: BTreeSet<(String, SymbolAddress)>,
+    ) -> EdgeGroup {
+        let total = u64::try_from(edges.len()).unwrap_or(u64::MAX);
+        let mut items = Vec::new();
+        for (kind, symbol) in edges.into_iter().take(EDGES_PER_DIRECTION) {
+            let (path, line) = self.place_symbol(request, near, &symbol).await;
+            items.push(SourceEdge {
+                kind,
+                symbol,
+                path,
+                line,
+            });
+        }
+        EdgeGroup { total, items }
+    }
+
+    /// The file and line of the local source of `symbol` in the file of `near`, else its first
+    /// local source; none when it has no file. A module spelled in two dialects is placed in
+    /// the dialect of the source whose edges are shown.
+    async fn place_symbol(
+        &self,
+        request: &SymbolsRequest,
+        near: &SourceAddress,
+        symbol: &SymbolAddress,
+    ) -> (Option<String>, Option<u64>) {
+        let sources = self.local_sources(request.revision.as_ref(), symbol).await;
+        let nearest = match near.target() {
+            SourceTarget::Path(path) => sources.iter().find(|source| &source.path == path),
+            _ => None,
+        };
+        nearest
+            .or_else(|| sources.first())
+            .map_or((None, None), |source| {
+                (Some(source.path.clone()), source.line)
+            })
+    }
+
+    /// The local sources of `symbol` with their files and lines, in answer order; empty when
+    /// the symbol has none or cannot be read.
+    pub(in crate::server) async fn local_sources(
+        &self,
+        revision: Option<&rift_protocol::revision::Revision>,
+        symbol: &SymbolAddress,
+    ) -> Vec<PlacedSource> {
+        self.local_sources_of(revision, std::slice::from_ref(symbol))
+            .await
+            .remove(symbol)
+            .unwrap_or_default()
+    }
+
+    /// The local sources of each of `symbols` (at most [`rift_protocol::symbol_read::SYMBOL_FQDNS_MAX`] distinct ones)
+    /// with their files and lines, read in one request; a symbol that has none or cannot be
+    /// read maps to none.
+    pub(in crate::server) async fn local_sources_of(
+        &self,
+        revision: Option<&rift_protocol::revision::Revision>,
+        symbols: &[SymbolAddress],
+    ) -> BTreeMap<SymbolAddress, Vec<PlacedSource>> {
+        let Ok(lookup) = serde_json::from_value::<SymbolsRequest>(serde_json::json!({
+            "fqdn": symbols,
+            "revision": revision,
+            "max_results": SYMBOL_MAX_RESULTS,
+        })) else {
+            return BTreeMap::new();
+        };
+        let Ok(Json(reads)) = Box::pin(self.read_symbols(lookup)).await else {
+            return BTreeMap::new();
+        };
+        reads
+            .symbols
+            .into_iter()
+            .map(|read| {
+                let sources = read
+                    .candidates
+                    .into_iter()
+                    .flat_map(|candidate| candidate.sources)
+                    .filter_map(
+                        |source| match (source.uri.namespace(), source.uri.target()) {
+                            (SourceNamespace::Local, SourceTarget::Path(path)) => {
+                                Some(PlacedSource {
+                                    path: path.clone(),
+                                    line: source.line,
+                                    source: source.uri,
+                                })
+                            }
+                            _ => None,
+                        },
+                    )
+                    .collect();
+                (read.fqdn, sources)
+            })
+            .collect()
+    }
+}
+
+/// One local source of a symbol with its file and line.
+#[derive(Clone, Debug)]
+pub(in crate::server) struct PlacedSource {
+    pub(in crate::server) source: SourceAddress,
+    pub(in crate::server) path: String,
+    pub(in crate::server) line: Option<u64>,
+}

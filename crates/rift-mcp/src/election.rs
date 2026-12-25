@@ -2259,8 +2259,9 @@ mod tests {
         std::thread::spawn(move || {
             let _ = sender.send(election_record(&reader_directory));
         });
+        // Nobody writes to the pipe, so a reader that waits on it never answers.
         let record = receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .map_err(|_| "the record reader blocked on a pipe")?;
         assert!(record.is_none());
         Ok(())

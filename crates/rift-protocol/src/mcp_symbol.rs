@@ -1,4 +1,6 @@
-//! MCP symbol candidate reads.
+//! MCP symbol reads.
+
+mod answer;
 
 use std::collections::BTreeSet;
 
@@ -11,6 +13,10 @@ use crate::identity::SymbolAddress;
 use crate::read::{MAX_RESULTS_DEFAULT, PAGE_DEFAULT};
 use crate::revision::Revision;
 use crate::symbol_read::{self, SYMBOL_MAX_RESULTS, SymbolFqdns};
+
+pub use answer::{
+    EdgeGroup, SourceEdge, SourceEdges, SymbolEntry, SymbolSourceEntry, SymbolsResult,
+};
 
 /// Reads the sources of one symbol, or of a list, in request order.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -27,22 +33,17 @@ pub struct SymbolsParams {
     pub context: Option<ReadContext>,
     /// One symbol address, or a list of up to 100.
     pub symbol: SymbolFqdns,
-    /// One source of the symbol. Absent, every source.
+    /// One source of the symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::identity::SourceAddress>,
-    /// Complete resolver binding. Partial bindings do not match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding: Option<symbol_read::SymbolBinding>,
-    /// Metadata requested beside each source, including sources without bytes.
+    /// Any of `documentation`, `edges`, `preview`.
     #[serde(
         default,
-        deserialize_with = "crate::mcp_projection::deserialize_set",
-        skip_serializing_if = "BTreeSet::is_empty"
+        deserialize_with = "deserialize_include",
+        skip_serializing_if = "Option::is_none"
     )]
-    #[schemars(
-        schema_with = "crate::mcp_projection::optional_set_schema::<symbol_read::SymbolSourceInclude>"
-    )]
-    pub include: BTreeSet<symbol_read::SymbolSourceInclude>,
+    #[schemars(schema_with = "include_schema")]
+    pub include: Option<BTreeSet<SymbolInclude>>,
     /// Page of the answer. Starts at 1.
     #[serde(default = "default_page")]
     #[schemars(range(min = 1_u64))]
@@ -51,6 +52,49 @@ pub struct SymbolsParams {
     #[serde(default = "default_max_results")]
     #[schemars(range(min = 1_u64, max = SYMBOL_MAX_RESULTS))]
     pub max_results: u64,
+}
+
+/// A part of each source that `symbols` adds to its address.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolInclude {
+    /// The doc comment of the source.
+    Documentation,
+    /// The nearest edges of the source in each direction, with their totals.
+    Edges,
+    /// The first lines of the source's code.
+    Preview,
+}
+
+impl SymbolInclude {
+    /// Every part, the default of `include`.
+    pub const ALL: [Self; 3] = [Self::Documentation, Self::Edges, Self::Preview];
+}
+
+/// Reads `include` as a list of distinct parts; `null` and an omitted list select all three.
+fn deserialize_include<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeSet<SymbolInclude>>, D::Error> {
+    let Some(entries) = Option::<Vec<SymbolInclude>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let count = entries.len();
+    let selected: BTreeSet<_> = entries.into_iter().collect();
+    if selected.len() != count {
+        return Err(serde::de::Error::custom("include entries must be distinct"));
+    }
+    Ok(Some(selected))
+}
+
+fn include_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema = crate::mcp_projection::optional_set_schema::<SymbolInclude>(generator);
+    schema.insert(
+        "default".to_owned(),
+        serde_json::json!(["documentation", "edges", "preview"]),
+    );
+    schema
 }
 
 impl SymbolsParams {
@@ -62,16 +106,29 @@ impl SymbolsParams {
     pub fn request(&self, commit: Option<Revision>) -> Result<SymbolsRequest, RiftError> {
         let (context, release) = crate::identity::candidate_context(self.context.as_ref())?;
         let revision = release.or(commit);
+        let include = if self.includes(SymbolInclude::Documentation) {
+            BTreeSet::from([symbol_read::SymbolSourceInclude::Documentation])
+        } else {
+            BTreeSet::new()
+        };
         Ok(SymbolsRequest {
             context,
             fqdn: self.symbol.clone(),
             revision,
             source: self.source.clone(),
-            binding: self.binding.clone(),
-            include: self.include.clone(),
+            binding: None,
+            include,
             page: self.page,
             max_results: self.max_results,
         })
+    }
+
+    /// Whether the answer shows `part` of each source.
+    #[must_use]
+    pub fn includes(&self, part: SymbolInclude) -> bool {
+        self.include
+            .as_ref()
+            .is_none_or(|include| include.contains(&part))
     }
 }
 
@@ -149,14 +206,16 @@ impl SymbolsRequest {
     }
 }
 
-/// Candidate results in the same order as the requested public addresses.
+/// Candidate results in the same order as the requested public addresses: the answer of the
+/// global API, and the server's own read before [`SymbolsResult`] presents it.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "SymbolsResult")]
 #[schemars(extend("examples" = [
     {"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#parse","candidates":[{"symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},"sources":[{"uri":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","language":"typescript","origin":{"location":"project","source_kind":"authored"}}]}],"pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]},
     {"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":"rift://symbol/typescript/app/parser#absent","candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]},
 ]))]
-pub struct SymbolsResult {
+pub struct SymbolCandidateReads {
     /// What the answer read, as its context line names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<crate::context::AnswerContext>,
@@ -170,7 +229,7 @@ pub struct SymbolsResult {
     pub warnings: Vec<crate::read::ReadWarning>,
 }
 
-impl SymbolsResult {
+impl SymbolCandidateReads {
     /// Checks that every result answers its requested public address.
     #[must_use]
     pub fn is_valid_for_request(&self, request: &SymbolsRequest) -> bool {
@@ -255,7 +314,7 @@ mod tests {
                     "signatures":[{"display":"parse(input: string)","language":"typescript:tsx"}],
                     "documentation":[{"format":"markdown","text":"Parses input."}]}]}],
             "pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]});
-        let answer: SymbolsResult =
+        let answer: SymbolCandidateReads =
             serde_json::from_value(value.clone()).expect("fileless candidate");
         assert_eq!(
             serde_json::to_value(&answer).expect("candidate wire"),
@@ -299,7 +358,7 @@ mod tests {
         let request = request();
         {
             let value = json!({"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{"fqdn":request.fqdn,"candidates":[],"pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]});
-            let result: SymbolsResult =
+            let result: SymbolCandidateReads =
                 serde_json::from_value(value.clone()).expect("typed result");
             assert!(result.is_valid_for_request(&request));
             assert_eq!(serde_json::to_value(&result).expect("result wire"), value);
@@ -309,7 +368,7 @@ mod tests {
     #[test]
     fn absence_keeps_publication_selection_and_resolves_git_references() {
         let mut request = request();
-        let mut answer: SymbolsResult = serde_json::from_value(json!({
+        let mut answer: SymbolCandidateReads = serde_json::from_value(json!({
             "revision":"aaaaaaaaaaaaaaaa.1",
             "symbols":[{"fqdn":request.fqdn,"candidates":[],
                 "pagination":{"page":1,"pages":0,"max_results":10,"total":0}}]

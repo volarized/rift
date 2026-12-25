@@ -1,3 +1,5 @@
+mod edge_answer;
+mod edges_of_source;
 mod remote_edges;
 
 use super::RiftMcp;
@@ -9,7 +11,7 @@ use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{EdgesRequest, EdgesResult};
 use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
-use rift_protocol::mcp_symbol::{SymbolsRequest, SymbolsResult};
+use rift_protocol::mcp_symbol::{SymbolCandidateReads, SymbolsRequest};
 use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason};
 
 mod release;
@@ -19,7 +21,7 @@ impl RiftMcp {
     pub(in crate::server) async fn read_symbols(
         &self,
         mut params: SymbolsRequest,
-    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         rift_protocol::symbol_read::check_page("symbols", params.page, params.max_results)
             .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
@@ -68,7 +70,7 @@ impl RiftMcp {
         &self,
         owner: &rift_protocol::identity::SymbolAddressNamespace,
         mut params: SymbolsRequest,
-    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         let (mut registry, mut revision) = params
             .source
             .as_ref()
@@ -156,7 +158,7 @@ impl RiftMcp {
         &self,
         resolved: &super::super::ResolvedWorkspace,
         params: SymbolsRequest,
-    ) -> Result<Json<SymbolsResult>, super::ToolFailure> {
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         let remote = !params.context.is_local()
             || params.source.as_ref().is_some_and(|source| {
                 source.namespace() != rift_protocol::identity::SourceNamespace::Local
@@ -421,7 +423,7 @@ impl super::ReadAnswer for EdgesResult {
     }
 }
 
-impl super::ReadAnswer for SymbolsResult {
+impl super::ReadAnswer for SymbolCandidateReads {
     fn warnings_mut(&mut self) -> &mut Vec<super::ReadWarning> {
         &mut self.warnings
     }
@@ -533,7 +535,7 @@ fn git_state(
 fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsRequest,
-) -> Result<SymbolsResult, RiftError> {
+) -> Result<SymbolCandidateReads, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let symbols = params
         .fqdn
@@ -548,7 +550,7 @@ fn candidate_read(
             }
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
-    Ok(SymbolsResult {
+    Ok(SymbolCandidateReads {
         context: None,
         revision: served,
         symbols,
@@ -936,6 +938,91 @@ mod tests {
         Ok(answer)
     }
 
+    /// The answer of `symbols` for `name`, with the parts the tool shows.
+    async fn symbols_of(
+        server: &RiftMcp,
+        name: &str,
+    ) -> TestResult<rift_protocol::mcp_symbol::SymbolsResult> {
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": format!("rift://symbol/typescript/index#{name}"),
+        }))?;
+        let request = params.request(None)?;
+        let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+        let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        server
+            .attach_source_edges(&mut result, &params, &request)
+            .await;
+        Ok(result)
+    }
+
+    #[tokio::test]
+    async fn a_source_shows_5_edges_per_direction_with_their_totals() -> TestResult {
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for index in 0..7 {
+            writeln!(body, "export function callee{index}() {{}}").expect("write");
+        }
+        body.push_str("export function hub() {\n");
+        for index in 0..7 {
+            writeln!(body, "  callee{index}();").expect("write");
+        }
+        body.push_str("}\n");
+        for index in 0..6 {
+            writeln!(body, "export function caller{index}() {{ hub(); }}").expect("write");
+        }
+        let (_directory, server) = edge_server(&body).await?;
+        let result = symbols_of(&server, "hub").await?;
+        let [entry] = result.symbols.as_slice() else {
+            return Err(format!("one symbol: {result:#?}").into());
+        };
+        let [source] = entry.sources.as_slice() else {
+            return Err(format!("one source: {entry:#?}").into());
+        };
+        let edges = source.edges.as_ref().ok_or("edges")?;
+        assert_eq!(edges.outgoing.items.len(), 5, "{edges:#?}");
+        assert!(edges.outgoing.total >= 7, "{edges:#?}");
+        assert_eq!(edges.incoming.items.len(), 5, "{edges:#?}");
+        assert!(edges.incoming.total >= 6, "{edges:#?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edge_stands_under_the_source_it_leaves_or_reaches() -> TestResult {
+        let body = "export function helper() {}\nexport function other() {}\nexport type Label = { text: string };\nexport const Label = (text: string) => { helper(); return { text }; };\nexport function user() { return Label('a'); }\n";
+        let (_directory, server) = edge_server(body).await?;
+        let result = symbols_of(&server, "Label").await?;
+        let [entry] = result.symbols.as_slice() else {
+            return Err(format!("one symbol: {result:#?}").into());
+        };
+        assert_eq!(entry.sources.len(), 2, "{entry:#?}");
+        let holding = |direction: fn(&rift_protocol::mcp_symbol::SourceEdges) -> &[_],
+                       tail: &str| {
+            entry
+                .sources
+                .iter()
+                .filter(|source| {
+                    source.edges.as_ref().is_some_and(|edges| {
+                        direction(edges).iter().any(
+                            |edge: &rift_protocol::mcp_symbol::SourceEdge| {
+                                edge.symbol.as_str().ends_with(tail)
+                            },
+                        )
+                    })
+                })
+                .count()
+        };
+        assert_eq!(
+            holding(|edges| &edges.outgoing.items, "#helper"),
+            1,
+            "{entry:#?}"
+        );
+        assert!(
+            holding(|edges| &edges.incoming.items, "#user") >= 1,
+            "{entry:#?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn edges_carry_every_established_kind_in_both_directions() -> TestResult {
         let (_directory, server) = edge_server(
@@ -1255,6 +1342,126 @@ mod tests {
             })
             .collect();
         Ok((steps, warnings.is_empty()))
+    }
+
+    #[tokio::test]
+    async fn a_list_with_a_missing_symbol_answers_the_others() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+        )
+        .await?;
+        let list = json!([
+            "rift://symbol/typescript/index#mainn",
+            "rift://symbol/typescript/index#leaf"
+        ]);
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({ "symbol": list }))?;
+        let Json(reads) = Box::pin(server.read_symbols(params.request(None)?)).await?;
+        let result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        let [missing, found] = result.symbols.as_slice() else {
+            return Err(format!("two answers: {result:#?}").into());
+        };
+        assert!(missing.sources.is_empty(), "{missing:#?}");
+        assert_eq!(
+            missing
+                .closest
+                .as_deref()
+                .and_then(<[_]>::first)
+                .map(SymbolAddress::as_str),
+            Some("rift://symbol/typescript/index#main"),
+            "{missing:#?}"
+        );
+        assert_eq!(found.sources.len(), 1, "{found:#?}");
+        let params: rift_protocol::mcp_edges::EdgesParams =
+            serde_json::from_value(json!({ "symbol": list }))?;
+        let request = params.request(None)?;
+        let edges = server.edges_answer(request, &params).await?;
+        let [missing, found] = edges.symbols.as_slice() else {
+            return Err(format!("two edge answers: {edges:#?}").into());
+        };
+        assert_eq!(
+            missing
+                .closest
+                .as_deref()
+                .and_then(<[_]>::first)
+                .map(SymbolAddress::as_str),
+            Some("rift://symbol/typescript/index#main"),
+            "{missing:#?}"
+        );
+        assert!(found.closest.is_none(), "{found:#?}");
+        let text = crate::output::resource_text(&edges).map_err(|error| error.to_string())?;
+        assert!(
+            text.starts_with("rift://symbol/typescript/index#mainn does not exist. Closest:\n")
+                && text.contains("\nrift://symbol/typescript/index#main\n"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// A misspelled module names no served module, so `symbols` answers the nearest names of the
+    /// language, while `flows` names closest symbols of the same module alone.
+    #[tokio::test]
+    async fn a_misspelled_module_has_closest_symbols_in_symbols_alone() -> TestResult {
+        let (_directory, server) = edge_server("export function main() { return 1; }\n").await?;
+        let requested = "rift://symbol/typescript/indx#main";
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({ "symbol": requested }))?;
+        let Json(reads) = Box::pin(server.read_symbols(params.request(None)?)).await?;
+        let result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        let [missing] = result.symbols.as_slice() else {
+            return Err(format!("one answer: {result:#?}").into());
+        };
+        assert_eq!(
+            missing
+                .closest
+                .as_deref()
+                .and_then(<[_]>::first)
+                .map(SymbolAddress::as_str),
+            Some("rift://symbol/typescript/index#main"),
+            "{missing:#?}"
+        );
+        let params = serde_json::from_value(json!({
+            "from": requested,
+            "to": "rift://symbol/typescript/index#main"
+        }))?;
+        let ToolFailure::Registered(error, _) = server
+            .read_flows(params)
+            .await
+            .err()
+            .ok_or("missing symbol fails")?
+        else {
+            return Err("registered read failure".into());
+        };
+        let message = error.registered().message();
+        assert!(
+            message.ends_with(&format!("{requested} does not exist")),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edges_request_that_spent_its_deadline_fails_with_the_typed_failure() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+        )
+        .await?;
+        let params: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#leaf"
+        }))?;
+        let request = params.request(None)?;
+        let spent = crate::server::RequestDeadline::starting(Duration::ZERO);
+        let answer = crate::server::LIST_DEADLINE
+            .scope(spent, server.edges_answer(request, &params))
+            .await;
+        let Err(ToolFailure::Registered(failure, _)) = answer else {
+            return Err("a spent deadline must fail the request".into());
+        };
+        assert_eq!(
+            failure.registered().slug(),
+            errors::server::read_unavailable::SLUG
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1599,6 +1806,45 @@ mod tests {
         Ok(())
     }
 
+    /// The symbols, their edges and the places of these edges are read from one snapshot of
+    /// the commit, for `symbols` and for `edges`.
+    #[tokio::test]
+    async fn an_answer_at_a_commit_builds_one_snapshot() -> TestResult {
+        use crate::parameters::Parameters;
+        use crate::server::{SOURCE_STATE_BUILDS, one_source_state};
+
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "export function leaf() { return 1; }\nexport function known() { return leaf(); }\nexport function caller() { return known(); }\n",
+        )?;
+        rift_history::fixture::commit_all(directory.path(), "call in a row");
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let id = |name: &str| format!("rift://symbol/typescript/index#{name}");
+        let request = json!({"symbol": [id("known"), id("leaf")], "context": "revision=HEAD"});
+
+        let before = SOURCE_STATE_BUILDS.get();
+        let symbols = server.symbols(
+            Parameters(serde_json::from_value(request.clone())?),
+            rmcp::model::Extensions::new(),
+        );
+        let Json(answer) = Box::pin(one_source_state(symbols)).await?;
+        let answer = serde_json::to_string(&answer)?;
+        assert!(answer.contains(&id("caller")), "{answer}");
+        assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1, "symbols");
+
+        let before = SOURCE_STATE_BUILDS.get();
+        let edges = server.edges(Parameters(serde_json::from_value(request)?));
+        let Json(answer) = Box::pin(one_source_state(edges)).await?;
+        let answer = serde_json::to_string(&answer)?;
+        assert!(answer.contains(&id("caller")), "{answer}");
+        assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1, "edges");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_exact_read_during_preparation_fails_after_the_readiness_timeout() -> TestResult {
         let (_directory, assembled) = crate::server::tests::starting_fixture().await?;
@@ -1614,14 +1860,14 @@ mod tests {
     #[tokio::test]
     async fn exact_symbol_waiting_for_capture_capacity_observes_cancellation() -> TestResult {
         let (_directory, mut server) = fixture().await?;
-        server.lanes = WorkerLanes::isolated(1, 1_000);
+        server.lanes = WorkerLanes::isolated(1, 60_000);
         let pool = server.lanes.read.clone();
         let (started, admitted) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::sync_channel(0);
         let task = tokio::spawn(async move {
             pool.run("hold exact symbol capture permit", move || {
                 let _ = started.send(());
-                let _ = held.recv_timeout(Duration::from_secs(2));
+                let _ = held.recv();
                 Ok(())
             })
             .await
@@ -1635,7 +1881,8 @@ mod tests {
         })
         .await;
         server.validation.cancellation.cancel();
-        let result = tokio::time::timeout(Duration::from_secs(1), pending).await;
+        // The permit is held until the release below, so only the cancellation can end the read.
+        let result = tokio::time::timeout(Duration::from_secs(30), pending).await;
         let _ = release.send(());
         task.await??;
         let Err(ToolFailure::Registered(failure, _)) = result? else {

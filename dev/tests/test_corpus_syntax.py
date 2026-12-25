@@ -46,13 +46,13 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
             logical = f"@file/{unit}" if language == "typescript" else "probe"
             identity = f"rift://symbol/local/~/{language}/{logical}#lamp"
             for entry in [
-                {"fqdn": identity, "candidates": []},
+                {"symbol": identity, "sources": [], "closest": []},
                 {
-                    "fqdn": identity,
-                    "outcome": "unavailable",
-                    "reason": "no_results_found",
+                    "symbol": identity,
+                    "sources": [],
+                    "library": {"name": "rust", "version": "1.98.0"},
                 },
-                {"fqdn": identity + "_other", "candidates": []},
+                {"symbol": identity + "_other", "sources": [], "closest": []},
             ]:
                 with self.subTest(language=language, entry=entry):
                     call = AsyncMock(return_value={"symbols": [entry]})
@@ -68,20 +68,18 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
 
     async def read_pages(self, pages: list[dict]) -> AsyncMock:
         exact = {
-            "revision": "aaaaaaaaaaaaaaaa.1",
             "symbols": [
                 {
-                    "fqdn": "rift://symbol/python/probe#lamp",
-                    "candidates": [
+                    "symbol": "rift://symbol/python/probe#lamp",
+                    "name": "lamp",
+                    "sources": [
                         {
-                            "symbol": {"fqdn": "rift://symbol/python/probe#lamp"},
-                            "sources": [
-                                {
-                                    "uri": "rift://source?namespace=local&project=local&worktree=local&path=probe.py#0-4"
-                                }
-                            ],
+                            "source": "rift://source?namespace=local&project=local&worktree=local&path=probe.py#0-4",
+                            "kind": "function",
                         }
                     ],
+                    "page": 1,
+                    "pages": 1,
                 }
             ],
         }

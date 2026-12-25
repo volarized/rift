@@ -88,6 +88,7 @@ impl SourceNamespace {
         match self {
             Self::Local => &[
                 "project",
+                "module",
                 "worktree",
                 "submodule",
                 "revision",

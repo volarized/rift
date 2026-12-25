@@ -1766,6 +1766,8 @@ pub struct ChangeIdentity {
     pub fqdn: Option<String>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub source: String,
+    /// One-based line where the contribution begins in the state it was read from.
+    pub line: Option<u64>,
     pub binding: Option<std::collections::HashMap<String, String>>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, oas3_gen_support::Default)]
@@ -1921,7 +1923,8 @@ impl<'de> serde::Deserialize<'de> for KnownRegistry {
         }
     }
 }
-/// Candidate results in the same order as the requested public addresses.
+/// Candidate results in the same order as the requested public addresses: the answer of the
+/// global API, and the server's own read before [`SymbolsResult`] presents it.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
 #[serde(deny_unknown_fields)]
 pub struct SymbolsResult {
@@ -1975,6 +1978,13 @@ pub struct SymbolCandidatesResult {
     pub candidates: Vec<SymbolCandidate>,
     /// The requested page and the size of its complete result set.
     pub pagination: Pagination,
+    /// The standard library a symbol address belongs to, when Rift does not read that library
+    /// in the project.
+    pub library: Option<SymbolLibrary>,
+    /// The served symbols whose addresses come closest to a requested address that does not
+    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
+    /// does not read.
+    pub closest: Option<Vec<String>>,
 }
 /// Language-established contributions belonging to one independent candidate.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2012,10 +2022,18 @@ pub struct SymbolSource {
     /// Absent from `Symbol` entirely when it says a project declaration, authored, with no
     /// package.
     pub origin: SymbolOrigin,
+    /// One-based line where the source's range begins, when its bytes are served.
+    pub line: Option<u64>,
+    /// How widely the declaration is visible, in the language's own terms, such as `pub`.
+    pub visibility: Option<String>,
     /// Requested callable forms in their authored syntax languages.
     pub signatures: Option<Vec<Signature>>,
     /// Requested documentation in its authored markup.
     pub documentation: Option<Vec<Documentation>>,
+    /// The first lines of the code of a local source, from the served file.
+    pub preview: Option<String>,
+    /// The number of lines of the code of a local source.
+    pub lines: Option<u64>,
 }
 /// The requested page and the size of its complete result set.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2029,6 +2047,17 @@ pub struct Pagination {
     pub max_results: u64,
     /// Total results within the server's result bound.
     pub total: u64,
+}
+/// The standard library a symbol address belongs to, when Rift does not read that library
+/// in the project.
+#[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolLibrary {
+    /// The standard library entry of the dependency context, such as `rust`.
+    pub name: String,
+    /// The version the dependency context names, such as `1.98.0`, or its version
+    /// requirement, such as `~1.98`. Absent when no file states it.
+    pub version: Option<String>,
 }
 /// A source read or a typed refusal of the selected state.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2601,6 +2630,10 @@ pub struct SymbolEdgesResult {
     pub pagination: Pagination,
     /// Opaque continuation of edge entries within this candidate page.
     pub next_cursor: Option<String>,
+    /// The served symbols whose addresses come closest to a requested address that does not
+    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
+    /// does not read.
+    pub closest: Option<Vec<String>>,
 }
 /// One selected candidate and its edges.
 #[derive(Debug, Clone, PartialEq, Deserialize, oas3_gen_support::Default)]
@@ -2644,6 +2677,10 @@ pub struct EdgeEntry {
     pub range: Option<TextRange>,
     /// Source address with namespace-specific origin and state selectors, a recorded path or fileless key, and an optional half-open byte range. Values use canonical percent-encoding and decode once. File length, symlinks, location and access are checked by the reader.
     pub source: Option<String>,
+    /// One-based line where the occurrence is written, in the file that holds
+    /// it: the line of `range`, or where `from` begins when there is no range. Absent when the
+    /// file is not served.
+    pub line: Option<u64>,
     /// How this edge was established. Every edge reaches Rift from a provider, and this field
     /// records whether the provider resolved the edge semantically, read it from syntax, or
     /// inferred it.

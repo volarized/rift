@@ -443,7 +443,7 @@ fn validate_symbol_contract(document: &Value) -> Result<(), String> {
     }
     let response = &operation["responses"]["200"]["content"]["application/json"]["schema"];
     if response != &json!({"$ref": "#/components/schemas/SymbolsResult"}) {
-        return Err("POST /v1/symbols 200 response must use SymbolsResult".to_owned());
+        return Err("POST /v1/symbols 200 response must use SymbolCandidateReads".to_owned());
     }
     let schemas = &document["components"]["schemas"];
     let max_results_max = rift_protocol::read::PAGE_LIMIT_MAX;
@@ -819,7 +819,7 @@ pub fn shared_schemas() -> serde_json::Map<String, Value> {
     let _ = generator.subschema_for::<rift_protocol::read::SearchHit>();
     let _ = generator.subschema_for::<rift_protocol::read::SearchTraversal>();
     let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsRequest>();
-    let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolsResult>();
+    let _ = generator.subschema_for::<rift_protocol::mcp_symbol::SymbolCandidateReads>();
     let _ = generator.subschema_for::<rift_protocol::source_bytes::ReadSourceResult>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsParams>();
     let _ = generator.subschema_for::<rift_protocol::source_read::FindDeclarationsResult>();

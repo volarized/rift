@@ -340,7 +340,8 @@ fn saved_identities(
 
 struct WorkingFile {
     text: String,
-    ranges: BTreeMap<(u64, u64), rift_syntax::ByteRange>,
+    /// Declaration and item range in `text` of each declaration of the indexed file.
+    ranges: BTreeMap<(u64, u64), (rift_syntax::ByteRange, rift_syntax::ByteRange)>,
 }
 impl WorkingFile {
     fn parse(
@@ -373,7 +374,7 @@ impl WorkingFile {
                         symbol.declaration_ordinal,
                         symbol.kind,
                     ),
-                    symbol.range,
+                    (symbol.range, symbol.item_range),
                 )
             })
             .collect::<BTreeMap<_, _>>();
@@ -417,12 +418,33 @@ impl Side<'_> {
         let (text, range) = match self.working.get(file.path().as_str()) {
             Some(Some(working)) => (
                 working.text.as_str(),
-                *working.ranges.get(&(range.start, range.end))?,
+                working.ranges.get(&(range.start, range.end))?.0,
             ),
             Some(None) => return None,
             None => (file.source(), range),
         };
         text.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+    }
+
+    /// One-based line where the item of `symbol` begins in the text this comparison reads.
+    fn declaration_line(
+        &self,
+        file: &rift_index::IndexedFile,
+        symbol: &rift_syntax::SyntaxSymbol,
+    ) -> Option<u64> {
+        let (text, start) = match self.working.get(file.path().as_str()) {
+            Some(Some(working)) => (
+                working.text.as_str(),
+                working
+                    .ranges
+                    .get(&(symbol.range.start, symbol.range.end))?
+                    .1
+                    .start,
+            ),
+            Some(None) => return None,
+            None => (file.source(), symbol.item_range.start),
+        };
+        Some(rift_core::line::line_number_at(text, start))
     }
 
     #[rift_tracing::timed("change.rows", component = "change")]
@@ -528,6 +550,7 @@ impl Side<'_> {
                     identity: ChangeIdentity {
                         fqdn: public.clone(),
                         source: address,
+                        line: self.declaration_line(file, symbol),
                         binding: member.candidate_binding().cloned(),
                     },
                 });

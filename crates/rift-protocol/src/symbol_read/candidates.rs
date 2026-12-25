@@ -264,12 +264,27 @@ pub struct SymbolSource {
     pub language: Language,
     /// Established source owner and source kind.
     pub origin: SymbolOrigin,
+    /// One-based line where the source's range begins, when its bytes are served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
+    /// How widely the declaration is visible, in the language's own terms, such as `pub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub visibility: Option<String>,
     /// Requested callable forms in their authored syntax languages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<Signature>,
     /// Requested documentation in its authored markup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documentation: Vec<Documentation>,
+    /// The first lines of the code of a local source, from the served file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// The number of lines of the code of a local source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub lines: Option<u64>,
 }
 
 /// Language-established contributions belonging to one independent candidate.
@@ -285,6 +300,31 @@ pub struct SymbolCandidate {
     pub sources: Vec<SymbolSource>,
 }
 
+/// The standard library a symbol address belongs to, when Rift does not read that library
+/// in the project.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SymbolLibrary {
+    /// The standard library entry of the dependency context, such as `rust`.
+    #[schemars(length(min = 1, max = 128))]
+    pub name: String,
+    /// The version the dependency context names, such as `1.98.0`, or its version
+    /// requirement, such as `~1.98`. Absent when no file states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub version: Option<String>,
+}
+
+impl std::fmt::Display for SymbolLibrary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.name)?;
+        if let Some(version) = &self.version {
+            write!(formatter, " {version}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Candidates of one requested symbol address.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -296,7 +336,20 @@ pub struct SymbolCandidatesResult {
     pub candidates: Vec<SymbolCandidate>,
     /// Source page and source total after source and full binding selection.
     pub pagination: Pagination,
+    /// The standard library the address belongs to when the project has no candidate and
+    /// Rift does not read that library, so it cannot check whether the symbol exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<SymbolLibrary>,
+    /// The served symbols whose addresses come closest to a requested address that does not
+    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
+    /// does not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = SYMBOL_CLOSEST_MAX))]
+    pub closest: Vec<SymbolAddress>,
 }
+
+/// Most closest addresses one missing symbol answers.
+pub const SYMBOL_CLOSEST_MAX: usize = 2;
 
 impl SymbolCandidatesResult {
     /// Checks the selected address, complete binding, source metadata and source page.
@@ -306,8 +359,13 @@ impl SymbolCandidatesResult {
             fqdn,
             candidates,
             pagination,
+            library,
+            closest,
         } = self;
         fqdn == &request.fqdn
+            && (library.is_none() || candidates.is_empty())
+            && (closest.is_empty() || (candidates.is_empty() && library.is_none()))
+            && closest.len() <= SYMBOL_CLOSEST_MAX
             && request.accepts_page(
                 pagination,
                 candidates
@@ -374,6 +432,8 @@ impl SymbolCandidatesResult {
             fqdn: request.fqdn.clone(),
             candidates: page,
             pagination,
+            library: None,
+            closest: Vec::new(),
         }
     }
 }

@@ -1609,7 +1609,6 @@ fn the_indent_unit_is_one_tab() {
 fn no_line_of_a_sample_of_each_tool_starts_with_a_space() {
     let mut texts = vec![
         rendered(&example::<SearchResult>(0)),
-        rendered(&source_symbols(&syntax_fixture())),
         rendered(&error_data(ErrorCode::InternalError, "first")),
         rendered(&search_result(
             vec![readme_hit(), main_hit(), reload_hit()],
@@ -1860,6 +1859,7 @@ fn change_record(
         source: SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()))
             .build()
             .expect("source"),
+        line: None,
         binding: None,
     };
     ContributionChange {
@@ -2651,6 +2651,8 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
                 .expect("source address"),
             language: logical.language.clone(),
             origin: logical.origin.clone(),
+            line: None,
+            visibility: None,
             signatures: vec![
                 serde_json::from_value(
                     serde_json::json!({"display":declaration.text,"language":logical.language}),
@@ -2658,9 +2660,11 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
                 .expect("source signature"),
             ],
             documentation: logical.documentation.clone(),
+            preview: Some(declaration.text.clone()),
+            lines: Some(1),
         })
         .collect();
-    rift_protocol::mcp_symbol::SymbolsResult {
+    presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
         context: None,
         revision: rift_protocol::revision::Revision::tree("aaaaaaaaaaaaaaaa.1").expect("tree"),
         symbols: vec![SymbolCandidatesResult {
@@ -2676,9 +2680,37 @@ fn source_symbols(fixture: &SyntaxFixture) -> rift_protocol::mcp_symbol::Symbols
                 sources,
             }],
             pagination: fixture.pagination.clone(),
+            library: None,
+            closest: Vec::new(),
         }],
         warnings: fixture.warnings.clone(),
-    }
+    })
+}
+
+/// The `symbols` answer that presents `reads` with every part included.
+fn presented(
+    reads: rift_protocol::mcp_symbol::SymbolCandidateReads,
+) -> rift_protocol::mcp_symbol::SymbolsResult {
+    let symbols = reads
+        .symbols
+        .iter()
+        .map(|read| read.fqdn.clone())
+        .collect::<Vec<_>>();
+    let params: rift_protocol::mcp_symbol::SymbolsParams =
+        serde_json::from_value(json!({ "symbol": symbols })).expect("symbols arguments");
+    rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params)
+}
+
+/// The `symbols` answer of the one read `read`.
+fn presented_one(
+    read: rift_protocol::symbol_read::SymbolCandidatesResult,
+) -> rift_protocol::mcp_symbol::SymbolsResult {
+    presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
+        context: None,
+        revision: tree_revision(),
+        symbols: vec![read],
+        warnings: Vec::new(),
+    })
 }
 
 // Symbol source answers.
@@ -2688,7 +2720,6 @@ fn contributions_render_declaration_location_and_source_without_an_empty_edges_h
     let answer = syntax_fixture();
     let text = rendered(&source_symbols(&answer));
     let declaration = &answer.declarations[0];
-    assert!(text.contains("candidate:"), "{text}");
     assert!(
         text.contains(&format!(
             "path=src/config.rs#{}-{}",
@@ -2705,18 +2736,38 @@ fn contributions_render_declaration_location_and_source_without_an_empty_edges_h
 }
 
 #[test]
+fn a_long_preview_ends_with_the_lines_left_and_the_call_that_reads_them() {
+    let mut response = source_symbols(&syntax_fixture());
+    let source = &mut response.symbols[0].sources[0];
+    source.preview = Some(vec!["line"; 100].join("\n"));
+    source.lines = Some(5012);
+    let address = source.source.to_string();
+    let text = rendered(&response);
+    assert!(
+        text.ends_with(&format!(
+            "      4,912 more lines: call `sources` with {address}\n"
+        )),
+        "{text}"
+    );
+    let source = &mut response.symbols[0].sources[0];
+    source.preview = Some(["line"; 3].join("\n"));
+    source.lines = Some(3);
+    assert!(!rendered(&response).contains("more lines"));
+}
+
+#[test]
 fn contributions_render_empty_declarations_and_continuation() {
     let mut answer = syntax_fixture();
     answer.declarations.clear();
     answer.pagination = Pagination::new(2, 10, 20);
     let response = source_symbols(&answer);
     assert_eq!(
-        serde_json::to_value(&response).expect("source response")["symbols"][0]["pagination"],
-        json!({"page":2,"pages":2,"max_results":10,"total":20})
+        serde_json::to_value(&response).expect("source response")["symbols"][0]["page"],
+        json!(2)
     );
     let text = rendered(&response);
     assert!(!text.contains("source:"));
-    assert!(text.contains("sources 2/2:"));
+    assert!(text.contains("sources (2/2):"), "{text}");
 }
 
 #[test]
@@ -3120,7 +3171,7 @@ fn output_allocation_cost() {
 fn canonical_symbol_render_keeps_source_less_object_without_physical_bindings() {
     let answer =
         candidate_example("rift://source?namespace=stdlib&runtime=rust&revision=1.98&key=A");
-    let text = rendered(&answer);
+    let text = rendered(&presented_one(answer));
     assert!(text.contains("rift://symbol/rust/app/a#A"), "{text}");
     assert!(text.contains("key=A"), "{text}");
     assert!(!text.contains("path="), "{text}");
@@ -3137,16 +3188,14 @@ fn candidate_example(uri: &str) -> rift_protocol::symbol_read::SymbolCandidatesR
 }
 
 #[test]
-fn canonical_symbol_render_keeps_binding_location_and_declaration_continuation() {
+fn canonical_symbol_render_keeps_location_and_documentation() {
     let answer = candidate_example(
         "rift://source?namespace=local&project=local&worktree=local&path=a.rs#0-9",
     );
-    let text = rendered(&answer);
-    assert_eq!(text.lines().nth(1), Some("sources 2/2:"), "{text}");
-    assert!(text.contains("module: app"), "{text}");
-    assert!(text.contains("path=a.rs#0-9"), "{text}");
-    assert!(text.contains("struct A;"), "{text}");
-    assert!(text.contains("A source."), "{text}");
+    let text = rendered(&presented_one(answer));
+    assert_eq!(text.lines().nth(1), Some("sources (2/2):"), "{text}");
+    assert!(text.contains("path=a.rs#0-9 :"), "{text}");
+    assert!(text.contains("doc: A source."), "{text}");
     assert_no_trailing_space(&text);
 }
 
@@ -3157,32 +3206,23 @@ fn local_symbols_render_plural_sources_with_one_based_pages() {
         let mut candidate = candidate_example(uri);
         let rift_protocol::symbol_read::SymbolCandidatesResult { pagination, .. } = &mut candidate;
         pagination.page = page;
-        let answer = rift_protocol::mcp_symbol::SymbolsResult {
-            context: None,
-            revision: tree_revision(),
-            symbols: vec![candidate],
-            warnings: Vec::new(),
-        };
-        let wire = serde_json::to_value(&answer).expect("candidate response");
+        let answer = presented_one(candidate);
+        let wire = serde_json::to_value(&answer).expect("symbols response");
         golden(
             &answer,
             &[
                 "rift://symbol/rust/app/a#A",
-                &format!("sources {page}/2:"),
-                "candidate:",
-                "\tmodule: app",
-                &format!("\t{uri}"),
-                "\t\trust",
-                "\t\tstruct A;",
-                "\t\tA source.",
+                &format!("sources ({page}/2):"),
+                &format!("  {uri} :"),
+                "    doc: A source.",
             ],
         );
         assert_eq!(
             serde_json::to_value(&answer).expect("unchanged response"),
             wire
         );
-        assert_eq!(wire["symbols"][0]["pagination"]["max_results"], 1);
-        assert_eq!(wire["symbols"][0]["pagination"]["total"], 2);
+        assert_eq!(wire["symbols"][0]["page"], page);
+        assert_eq!(wire["symbols"][0]["pages"], 2);
     }
 }
 
@@ -3201,122 +3241,220 @@ fn symbols_render_each_source_with_requested_metadata() {
         .iter()
         .map(|source| source.uri.to_string())
         .collect::<Vec<_>>();
-    let text = rendered(&answer);
-    assert_eq!(text.matches("struct A;").count(), 2);
-    assert_eq!(text.matches("A source.").count(), 2);
+    let text = rendered(&presented_one(answer));
+    assert_eq!(text.matches("doc: A source.").count(), 2);
     for uri in uris {
         assert!(text.contains(&uri), "{text}");
     }
     assert_no_trailing_space(&text);
 }
 
+/// The edges answer of the docs example, as the JSON of the mock holds it.
+fn config_edges() -> rift_protocol::mcp_edges::EdgesToolResult {
+    let at = |source: &str, line: u32, derivation: &str| json!([{"source": format!("rift://source?namespace=local&path={source}"), "line": line, "derivation": derivation}]);
+    let item = |kind: &str, name: &str, place: Option<(&str, u32)>, at: serde_json::Value| {
+        let mut item =
+            json!({"kind": kind, "symbol": format!("rift://symbol/rust/{name}"), "at": at});
+        if let Some((path, line)) = place {
+            item["path"] = json!(path);
+            item["line"] = json!(line);
+        }
+        item
+    };
+    serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project", "branch": "main"},
+        "symbols": [{
+            "symbol": "rift://symbol/rust/example_project/config#load_config",
+            "edges": {
+                "in": {"total": 2, "items": [
+                    item("calls", "example_project/config#load_default_config", Some(("src/config.rs", 17)), at("src/config.rs#478-513", 18, "resolution")),
+                    item("contains", "example_project/config", Some(("src/lib.rs", 1)), at("src/config.rs#225-236", 11, "syntax")),
+                ]},
+                "out": {"total": 6, "items": [
+                    item("calls", "example_project/config#parse_config", Some(("src/config.rs", 21)), at("src/config.rs#334-359", 13, "resolution")),
+                    item("calls", "std/fs#read_to_string", None, at("src/config.rs#298-327", 12, "syntax")),
+                    item("has_type", "example_project/config#Config", Some(("src/config.rs", 6)), at("src/config.rs#260-266", 11, "resolution")),
+                    item("has_type", "example_project/error#ConfigError", Some(("src/error.rs", 2)), at("src/config.rs#268-279", 11, "resolution")),
+                    item("has_type", "core/result#Result", None, at("src/config.rs#253-280", 11, "syntax")),
+                    item("has_type", "std/path#Path", None, at("src/config.rs#244-248", 11, "syntax")),
+                ]},
+            },
+            "page": 1,
+            "pages": 1,
+        }],
+    }))
+    .expect("the edges mock")
+}
+
 #[test]
-fn edges_render_each_candidate_with_its_edges_and_occurrences() {
-    use rift_protocol::{
-        identity::{SourceAddress, SymbolAddress},
-        mcp_edges::{CandidateEdge, CandidateEdges, EdgeEntry, EdgesResult, SymbolEdgesResult},
-        read::{EdgeDerivation, EdgeKind, EdgeProvider, TextRange},
-    };
-    let id = "rift://symbol/rust/app/a#A";
-    let lonely = "rift://symbol/rust/app/d#D";
-    let from = "rift://source?namespace=local&path=src/a.rs#0-40";
-    let target = "rift://source?namespace=local&path=src/b.rs#0-20";
-    let address = |value: &str| SymbolAddress::parse(value).expect("public address");
-    let source = |value: &str| SourceAddress::parse(value).expect("source address");
-    let answer = EdgesResult {
-        context: None,
-        revision: tree_revision(),
-        symbols: vec![
-            SymbolEdgesResult {
-                fqdn: address(id),
-                candidates: vec![CandidateEdges {
-                    binding: None,
-                    sources: vec![source(from)],
-                    edges: vec![CandidateEdge {
-                        from: source(from),
-                        from_symbol: None,
-                        from_binding: None,
-                        to: address("rift://symbol/rust/app/b#B"),
-                        providers: std::collections::BTreeSet::from([EdgeProvider::Static]),
-                        kind: ExactKind("calls".to_owned()),
-                        kinds: vec![EdgeKind::Calls],
-                        entries: vec![EdgeEntry {
-                            range: Some(TextRange { start: 20, end: 23 }),
-                            source: None,
-                            derivation: EdgeDerivation::Resolution,
-                            confidence: None,
-                            target_source: Some(source(target)),
-                            target_binding: None,
-                            producer: None,
-                        }],
-                    }],
-                }],
-                pagination: Pagination::new(1, 10, 1),
-                next_cursor: Some("second-page".to_owned()),
-            },
-            serde_json::from_value(serde_json::json!({
-                "fqdn": "rift://symbol/rust/app/c#C",
-                "candidates": [{"sources": [target], "edges": [{
-                    "from": from,
-                    "from_symbol": id,
-                    "from_binding": {"cfg": "unix"},
-                    "to": "rift://symbol/rust/app/c#C",
-                    "kind": "calls", "kinds": ["calls"],
-                    "entries": [
-                        {"range": {"start": 20, "end": 23}, "derivation": "resolution",
-                         "target_source": target, "target_binding": {"range": {"start": 4, "end": 9}}},
-                        {"range": {"start": 20, "end": 23}, "derivation": "heuristic",
-                         "confidence": 0.5, "target_source": target,
-                         "target_binding": {"facts": {"cfg": "unix"}, "range": {"start": 11, "end": 19}},
-                         "producer": {"name": "demo-indexer", "revision": "0.6.1"}}
-                    ]
-                }]}],
-                "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
-            }))
-            .expect("incoming edges"),
-            SymbolEdgesResult {
-                fqdn: address(lonely),
-                candidates: vec![CandidateEdges {
-                    binding: None,
-                    sources: vec![source(from)],
-                    edges: Vec::new(),
-                }],
-                pagination: Pagination::new(1, 10, 1),
-                next_cursor: None,
-            },
+fn edges_text_of_the_mock() {
+    golden(
+        &config_edges(),
+        &[
+            "rift://symbol/rust/example_project/config#load_config",
+            "context: worktree=. (main worktree)",
+            "",
+            "edges:",
+            "  in 2/2:",
+            "    calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17 | at src/config.rs:18",
+            "    contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1     | at src/config.rs:11",
+            "  out 6/6:",
+            "    calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21 | at src/config.rs:13",
+            "    calls    | rift://symbol/rust/std/fs#read_to_string                      |                  | at src/config.rs:12",
+            "    has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6  | at src/config.rs:11",
+            "    has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2   | at src/config.rs:11",
+            "    has_type | rift://symbol/rust/core/result#Result                         |                  | at src/config.rs:11",
+            "    has_type | rift://symbol/rust/std/path#Path                              |                  | at src/config.rs:11",
         ],
-        warnings: Vec::new(),
-    };
-    let text = rendered(&answer);
-    assert_no_trailing_space(&text);
-    assert!(
-        text.contains("\n\tcalls | ") && text.contains("\n\t\t20-23 | "),
-        "{text:?}"
-    );
-    let text = text
-        .lines()
-        .map(str::trim_start)
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    assert_eq!(
-        text,
-        format!(
-            "{id}\nnext_cursor: second-page\ncandidate:\n{from}\ncalls | {from} | rift://symbol/rust/app/b#B | static\n20-23 | {target} | resolution\n\nrift://symbol/rust/app/c#C\ncandidate:\n{target}\ncalls | {id} | cfg: unix | rift://symbol/rust/app/c#C\n20-23 | {target} | resolution | scope 4-9\n20-23 | {target} | heuristic | confidence 0.5 | scope 11-19 | cfg: unix | demo-indexer 0.6.1\n\n{lonely}\ncandidate:\n{from}\n"
-        )
     );
 }
 
 #[test]
-fn canonical_read_render_keeps_an_empty_selection() {
+fn edges_text_of_the_second_page_counts_the_direction_alone() {
+    let mut answer = config_edges();
+    let entry = &mut answer.symbols[0];
+    entry.page = 2;
+    entry.pages = 15;
+    entry.edges.outgoing = None;
+    let incoming = entry.edges.incoming.as_mut().expect("incoming edges");
+    incoming.total = 148;
+    incoming.first = Some(11);
+    let both = rendered(&answer);
+    assert!(both.contains("\n  in 11-12/148:\n"), "{both}");
+    let incoming = answer.symbols[0]
+        .edges
+        .incoming
+        .as_mut()
+        .expect("incoming edges");
+    incoming.items.truncate(1);
+    incoming.items[0].at[0].line = Some(58);
+    golden(
+        &answer,
+        &[
+            "rift://symbol/rust/example_project/config#load_config",
+            "context: worktree=. (main worktree)",
+            "",
+            "edges:",
+            "  in 11/148:",
+            "    calls | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17 | at src/config.rs:58",
+        ],
+    );
+}
+
+#[test]
+fn an_edge_names_the_source_it_reaches_and_the_tool_that_found_it() {
+    let answer: rift_protocol::mcp_edges::EdgesToolResult = serde_json::from_value(json!({
+        "symbols": [{
+            "symbol": "rift://symbol/java/app/App#run",
+            "edges": {"out": {"total": 1, "items": [{
+                "kind": "calls",
+                "symbol": "rift://symbol/java/app/Parser#parse",
+                "path": "src/Parser.java",
+                "line": 30,
+                "target": "rift://source?namespace=local&path=src/Parser.java#400-520",
+                "at": [{"source": "rift://source?namespace=local&path=src/App.java#100-300", "line": 12, "derivation": "resolution"}],
+                "providers": ["static", "lsp"]
+            }]}},
+            "page": 1,
+            "pages": 1
+        }]
+    }))
+    .expect("an edges answer");
+    let text = rendered(&answer);
+    assert!(
+        text.contains("\n  out 1/1:\n    calls | rift://symbol/java/app/Parser#parse | src/Parser.java:30 | at src/App.java:12 to src/Parser.java:30 | found by lsp, static\n"),
+        "{text}"
+    );
+    assert_no_trailing_space(&text);
+}
+
+#[test]
+fn a_missing_symbol_names_the_closest_symbols_in_text() {
     use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
-    let fqdn = SymbolAddress::parse("rift://symbol/rust/app/a#A").expect("public address");
-    let missing = SymbolCandidatesResult {
-        fqdn: fqdn.clone(),
-        candidates: Vec::new(),
-        pagination: Pagination::new(1, 10, 0),
-    };
-    assert_eq!(rendered(&missing), "rift://symbol/rust/app/a#A\n");
+    let address = |text: &str| SymbolAddress::parse(text).expect("public address");
+    let answer = presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
+        context: Some(answer_context("worktree=.")),
+        revision: tree_revision(),
+        symbols: vec![SymbolCandidatesResult {
+            fqdn: address("rift://symbol/rust/docs_example#beacn"),
+            candidates: Vec::new(),
+            pagination: Pagination::new(1, 10, 0),
+            library: None,
+            closest: vec![
+                address("rift://symbol/rust/docs_example#beacon"),
+                address("rift://symbol/rust/docs_example#data_dir"),
+            ],
+        }],
+        warnings: Vec::new(),
+    });
+    golden(
+        &answer,
+        &[
+            "rift://symbol/rust/docs_example#beacn does not exist. Closest:",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/docs_example#beacon",
+            "rift://symbol/rust/docs_example#data_dir",
+        ],
+    );
+}
+
+#[test]
+fn a_missing_symbol_in_edges_names_the_closest_symbols_in_text() {
+    let answer: rift_protocol::mcp_edges::EdgesToolResult = serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project", "branch": "main"},
+        "symbols": [{
+            "symbol": "rift://symbol/rust/docs_example#beacn",
+            "edges": {"in": {"total": 0, "items": []}, "out": {"total": 0, "items": []}},
+            "closest": [
+                "rift://symbol/rust/docs_example#beacon",
+                "rift://symbol/rust/docs_example#data_dir"
+            ],
+            "page": 1,
+            "pages": 1,
+        }],
+    }))
+    .expect("the missing edges answer");
+    golden(
+        &answer,
+        &[
+            "rift://symbol/rust/docs_example#beacn does not exist. Closest:",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/docs_example#beacon",
+            "rift://symbol/rust/docs_example#data_dir",
+        ],
+    );
+}
+
+#[test]
+fn a_standard_library_symbol_names_its_library_in_text() {
+    use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
+    let fqdn = SymbolAddress::parse("rift://symbol/rust/core/result#Result").expect("address");
+    let answer = presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
+        context: Some(answer_context("worktree=.")),
+        revision: tree_revision(),
+        symbols: vec![SymbolCandidatesResult {
+            fqdn,
+            candidates: Vec::new(),
+            pagination: Pagination::new(1, 10, 0),
+            library: Some(rift_protocol::symbol_read::SymbolLibrary {
+                name: "rust".to_owned(),
+                version: Some("1.98.0".to_owned()),
+            }),
+            closest: Vec::new(),
+        }],
+        warnings: Vec::new(),
+    });
+    golden(
+        &answer,
+        &[
+            "rift://symbol/rust/core/result#Result belongs to the standard library, rust 1.98.0.",
+            "context: worktree=. (main worktree)",
+            "",
+            "Rift does not read that library here, so it cannot check whether the symbol exists.",
+        ],
+    );
 }
 
 fn unavailable_search(
@@ -3332,16 +3470,16 @@ fn unavailable_search(
 
 #[test]
 fn a_symbol_read_renders_candidates_with_operator_diagnostics() {
-    let mut answer = rift_protocol::mcp_symbol::SymbolsResult {
+    let mut answer = presented(rift_protocol::mcp_symbol::SymbolCandidateReads {
         context: None,
         revision: tree_revision(),
         symbols: vec![candidate_example(
             "rift://source?namespace=local&path=a.rs#0-9",
         )],
         warnings: vec![ReadWarning::GlobalAccessDisabled],
-    };
+    });
     answer.log_warnings();
-    assert!(rendered(&answer).contains("struct A;"));
+    assert!(rendered(&answer).contains("doc: A source."));
 }
 
 #[test]
@@ -3590,7 +3728,7 @@ fn syntax_allocation_fixture_keeps_every_element_and_source() {
 }
 
 #[test]
-fn empty_documentation_keeps_the_candidate_symbol_label() {
+fn empty_documentation_keeps_the_symbol_and_its_source() {
     let mut candidate = candidate_example("rift://source?namespace=local&path=a.rs#0-9");
     for source in candidate
         .candidates
@@ -3599,8 +3737,8 @@ fn empty_documentation_keeps_the_candidate_symbol_label() {
     {
         source.documentation.clear();
     }
-    let text = rendered(&candidate);
-    assert!(text.contains("struct A;"), "{text}");
+    let text = rendered(&presented_one(candidate));
+    assert!(text.contains("path=a.rs#0-9 :"), "{text}");
     assert!(text.contains("rift://symbol/rust/app/a#A"), "{text}");
 }
 
@@ -3677,25 +3815,18 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
             context.value,
             "{line}"
         );
-        let pagination = json!({"page": 1, "pages": 1, "max_results": 10, "total": 1});
 
         let mut symbols: rift_protocol::mcp_symbol::SymbolsResult = serde_json::from_value(json!({
-            "revision": "aaaaaaaaaaaaaaaa.1",
-            "symbols": [{"fqdn": head, "candidates": [], "pagination": pagination}],
+            "symbols": [{"symbol": head, "sources": [], "page": 1, "pages": 1}],
         }))
         .expect("a symbols answer");
         symbols.context = Some(context.clone());
         let symbol_text = rendered(&symbols);
         assert_element_head("symbols", &symbol_text, head, line);
-        assert_eq!(symbol_text, format!("{head}\n{line}\n\nsources 1/1:\n"));
+        assert_eq!(symbol_text, format!("{head}\n{line}\n\nsources (1/1):\n"));
 
-        let mut edges: rift_protocol::mcp_edges::EdgesResult = serde_json::from_value(json!({
-            "revision": "aaaaaaaaaaaaaaaa.1",
-            "symbols": [{
-                "fqdn": head,
-                "candidates": [],
-                "pagination": {"page": 1, "pages": 2, "max_results": 1, "total": 2},
-            }],
+        let mut edges: rift_protocol::mcp_edges::EdgesToolResult = serde_json::from_value(json!({
+            "symbols": [{"symbol": head, "edges": {}, "page": 1, "pages": 1}],
         }))
         .expect("an edges answer");
         edges.context = Some(context.clone());
@@ -3770,7 +3901,134 @@ fn a_change_answer_names_both_states_under_its_title() {
 
     assert_eq!(
         text,
-        "0 results\nfrom: worktree=.&revision=HEAD (main worktree)\nto: worktree=. (main worktree)\n\n"
+        "0 changes\nfrom: worktree=.&revision=HEAD (main worktree)\nto: worktree=. (main worktree)\n\n"
+    );
+}
+
+/// A change side of `path` at `line` read through `query`, under the public address `symbol`.
+fn change_side(
+    symbol: &str,
+    query: &str,
+    path: &str,
+    range: &str,
+    line: u64,
+) -> rift_protocol::change::ChangeIdentity {
+    rift_protocol::change::ChangeIdentity {
+        fqdn: Some(rift_protocol::identity::SymbolAddress::parse(symbol).expect("public address")),
+        source: serde_json::from_value(json!(format!(
+            "rift://source?namespace=local{query}&path={path}#{range}"
+        )))
+        .expect("source address"),
+        line: Some(line),
+        binding: None,
+    }
+}
+
+fn change_answer(
+    changes: Vec<rift_protocol::change::ContributionChange>,
+    pagination: rift_protocol::read::Pagination,
+) -> rift_protocol::change::ChangeResult {
+    rift_protocol::change::ChangeResult {
+        from: Some(answer_context("revision=HEAD")),
+        to: Some(answer_context("worktree=.")),
+        changes,
+        pagination,
+    }
+}
+
+#[test]
+fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
+    use rift_protocol::change::{ChangeKind, ContributionChange};
+    let config = "rift://symbol/rust/example_project/config";
+    let revision = "&revision=038ba410ffc77064f73241cbb1101cada0c8dd6f";
+    let answer = change_answer(
+        vec![
+            ContributionChange {
+                kind: ChangeKind::Modified,
+                before: Some(change_side(
+                    &format!("{config}#load_config"),
+                    revision,
+                    "src/config.rs",
+                    "171-314",
+                    9,
+                )),
+                after: Some(change_side(
+                    &format!("{config}#load_config"),
+                    "",
+                    "src/config.rs",
+                    "218-361",
+                    11,
+                )),
+            },
+            ContributionChange {
+                kind: ChangeKind::Added,
+                before: None,
+                after: Some(change_side(
+                    &format!("{config}#load_default_config"),
+                    "",
+                    "src/config.rs",
+                    "412-515",
+                    17,
+                )),
+            },
+            ContributionChange {
+                kind: ChangeKind::Removed,
+                before: Some(change_side(
+                    &format!("{config}#old"),
+                    revision,
+                    "src/legacy/config.rs",
+                    "0-40",
+                    120,
+                )),
+                after: None,
+            },
+        ],
+        rift_protocol::read::Pagination {
+            page: 1,
+            pages: 1,
+            max_results: 10,
+            total: 3,
+        },
+    );
+
+    let text = super::text_of(&answer).expect("change text");
+
+    assert_eq!(
+        text,
+        concat!(
+            "changes 1-3 of 3 | page 1/1\n",
+            "from: worktree=.&revision=HEAD (main worktree)\n",
+            "to: worktree=. (main worktree)\n",
+            "\n",
+            "modified | rift://symbol/rust/example_project/config#load_config\n",
+            "  before src/config.rs:9          | rift://source?namespace=local&revision=038ba410ffc77064f73241cbb1101cada0c8dd6f&path=src/config.rs#171-314\n",
+            "  after  src/config.rs:11         | rift://source?namespace=local&path=src/config.rs#218-361\n",
+            "added    | rift://symbol/rust/example_project/config#load_default_config\n",
+            "  after  src/config.rs:17         | rift://source?namespace=local&path=src/config.rs#412-515\n",
+            "removed  | rift://symbol/rust/example_project/config#old\n",
+            "  before src/legacy/config.rs:120 | rift://source?namespace=local&revision=038ba410ffc77064f73241cbb1101cada0c8dd6f&path=src/legacy/config.rs#0-40\n",
+        )
+    );
+}
+
+#[test]
+fn a_change_answer_past_its_last_page_names_the_page_and_the_total() {
+    let answer = change_answer(
+        Vec::new(),
+        rift_protocol::read::Pagination {
+            page: 3,
+            pages: 1,
+            max_results: 10,
+            total: 2,
+        },
+    );
+
+    let text = super::text_of(&answer).expect("change text");
+
+    assert_eq!(
+        text.lines().next(),
+        Some("0 changes of 2 | page 3/1"),
+        "{text}"
     );
 }
 
@@ -3788,4 +4046,190 @@ fn a_flow_in_a_linked_worktree_names_it_without_the_main_worktree_note() {
         text.lines().nth(1) == Some("context: worktree=agent-a&revision=HEAD~1"),
         "{text}"
     );
+}
+
+/// The `symbols` answer of the wire value `symbols` read in the main worktree.
+fn symbols_wire(symbols: &serde_json::Value) -> rift_protocol::mcp_symbol::SymbolsResult {
+    serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project"},
+        "symbols": symbols,
+    }))
+    .expect("symbols answer")
+}
+
+#[test]
+fn symbols_text_of_a_rust_function_has_doc_edges_and_preview() {
+    let address = "rift://symbol/rust/example_project/config";
+    let edge = |kind: &str, symbol: &str, place: Option<(&str, u64)>| {
+        let mut edge = json!({"kind": kind, "symbol": symbol});
+        if let Some((path, line)) = place {
+            edge["path"] = json!(path);
+            edge["line"] = json!(line);
+        }
+        edge
+    };
+    let answer = symbols_wire(&json!([{
+        "symbol": format!("{address}#load_config"),
+        "name": "load_config",
+        "sources": [{
+            "source": "rift://source?namespace=local&path=src/config.rs#218-361",
+            "path": "src/config.rs", "line": 11, "kind": "function", "visibility": "pub",
+            "documentation": "Loads the workspace configuration from `rift.toml`.",
+            "edges": {
+                "in": {"total": 2, "items": [
+                    edge("calls", &format!("{address}#load_default_config"), Some(("src/config.rs", 17))),
+                    edge("contains", address, Some(("src/lib.rs", 1))),
+                ]},
+                "out": {"total": 6, "items": [
+                    edge("calls", &format!("{address}#parse_config"), Some(("src/config.rs", 21))),
+                    edge("calls", "rift://symbol/rust/std/fs#read_to_string", None),
+                    edge("has_type", &format!("{address}#Config"), Some(("src/config.rs", 6))),
+                    edge("has_type", "rift://symbol/rust/example_project/error#ConfigError", Some(("src/error.rs", 2))),
+                    edge("has_type", "rift://symbol/rust/core/result#Result", None),
+                ]},
+            },
+            "preview": "pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}",
+            "lines": 4,
+        }],
+        "page": 1, "pages": 1,
+    }]));
+    let text = rendered(&answer);
+    assert_no_trailing_space(&text);
+    assert!(!text.contains('\t'), "{text:?}");
+    assert_eq!(
+        text,
+        "rift://symbol/rust/example_project/config#load_config\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&path=src/config.rs#218-361 :\n    doc: Loads the workspace configuration from `rift.toml`.\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17\n        contains | rift://symbol/rust/example_project/config                     | src/lib.rs:1\n      out 5/6:\n        calls    | rift://symbol/rust/example_project/config#parse_config        | src/config.rs:21\n        calls    | rift://symbol/rust/std/fs#read_to_string\n        has_type | rift://symbol/rust/example_project/config#Config              | src/config.rs:6\n        has_type | rift://symbol/rust/example_project/error#ConfigError          | src/error.rs:2\n        has_type | rift://symbol/rust/core/result#Result\n    preview:\n      pub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n          let text = std::fs::read_to_string(path)?;\n          parse_config(path, &text)\n      }\n"
+    );
+}
+
+#[test]
+fn symbols_text_of_a_typescript_label_lists_three_sources() {
+    let contains = |path: &str| {
+        json!({"in": {"total": 1, "items": [{"kind": "contains",
+            "symbol": "rift://symbol/typescript/web/label", "path": path, "line": 1}]},
+            "out": {"total": 0, "items": []}})
+    };
+    let source = |range: &str, path: &str, preview: &str| {
+        json!({
+            "source": format!("rift://source?namespace=local&path={path}#{range}"),
+            "path": path, "line": 1, "kind": "constant",
+            "edges": contains(path), "preview": preview, "lines": 1,
+        })
+    };
+    let answer = symbols_wire(&json!([{
+        "symbol": "rift://symbol/typescript/web/label#Label",
+        "name": "Label",
+        "sources": [
+            source("7-37", "web/label.ts", "type Label = { text: string };"),
+            source("51-94", "web/label.ts", "const Label = (text: string) => ({ text });"),
+            source("13-43", "web/label.tsx", "const Label = () => <label />;"),
+        ],
+        "page": 1, "pages": 1,
+    }]));
+    let text = rendered(&answer);
+    assert_no_trailing_space(&text);
+    let part = |source: &str, file: &str, code: &str| {
+        format!(
+            "  rift://source?namespace=local&path={source} :\n    edges:\n      in 1/1:\n        contains | rift://symbol/typescript/web/label | {file}:1\n    preview:\n      {code}\n"
+        )
+    };
+    assert_eq!(
+        text,
+        format!(
+            "rift://symbol/typescript/web/label#Label\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n{}{}{}",
+            part(
+                "web/label.ts#7-37",
+                "web/label.ts",
+                "type Label = { text: string };"
+            ),
+            part(
+                "web/label.ts#51-94",
+                "web/label.ts",
+                "const Label = (text: string) => ({ text });"
+            ),
+            part(
+                "web/label.tsx#13-43",
+                "web/label.tsx",
+                "const Label = () => <label />;"
+            ),
+        )
+    );
+}
+
+#[test]
+fn symbols_text_of_a_java_parser_in_two_modules_has_previews_only() {
+    let source = |module: &str| {
+        json!({
+            "source": format!("rift://source?namespace=local&module={module}&path=src/com/acme/util/Parser.java#24-64"),
+            "path": "src/com/acme/util/Parser.java", "line": 1, "kind": "class",
+            "preview": "public final class Parser { int depth; }", "lines": 1,
+        })
+    };
+    let answer = symbols_wire(&json!([{
+        "symbol": "rift://symbol/java/com/acme/util#Parser",
+        "name": "Parser",
+        "sources": [source("com.acme.reader"), source("com.acme.writer")],
+        "page": 1, "pages": 1,
+    }]));
+    let text = rendered(&answer);
+    assert_no_trailing_space(&text);
+    assert_eq!(
+        text,
+        "rift://symbol/java/com/acme/util#Parser\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&module=com.acme.reader&path=src/com/acme/util/Parser.java#24-64 :\n    preview:\n      public final class Parser { int depth; }\n  rift://source?namespace=local&module=com.acme.writer&path=src/com/acme/util/Parser.java#24-64 :\n    preview:\n      public final class Parser { int depth; }\n"
+    );
+}
+
+fn cells(row: &[Option<&str>]) -> Vec<Option<String>> {
+    row.iter().map(|cell| cell.map(str::to_owned)).collect()
+}
+
+#[test]
+fn aligned_rows_pad_a_missing_cell_and_stop_after_the_last_filled_one() {
+    let lines = super::layout::aligned_rows(&[
+        cells(&[
+            Some("calls"),
+            Some("a#b"),
+            Some("src/x.rs:1"),
+            Some("at y:2"),
+        ]),
+        cells(&[Some("has_type"), Some("std#Path"), None, Some("at y:3")]),
+        cells(&[Some("calls"), Some("a#c"), Some("s:1"), None]),
+        cells(&[Some("calls"), Some("a#d"), None, None]),
+    ]);
+    assert_eq!(
+        lines,
+        [
+            "calls    | a#b      | src/x.rs:1 | at y:2",
+            "has_type | std#Path |            | at y:3",
+            "calls    | a#c      | s:1",
+            "calls    | a#d",
+        ]
+    );
+    assert_no_trailing_space(&lines.join("\n"));
+}
+
+#[test]
+fn aligned_rows_count_characters_of_a_non_ascii_path() {
+    let lines = super::layout::aligned_rows(&[
+        cells(&[Some("calls"), Some("src/привет.rs:1"), Some("at a")]),
+        cells(&[Some("calls"), Some("src/x.rs:1"), Some("at b")]),
+    ]);
+    assert_eq!(
+        lines,
+        [
+            "calls | src/привет.rs:1 | at a",
+            "calls | src/x.rs:1      | at b",
+        ]
+    );
+}
+
+#[test]
+fn an_address_of_seventy_thousand_characters_pads_the_other_rows_to_the_clamp_alone() {
+    let long = "x".repeat(70_000);
+    let lines = super::layout::aligned_rows(&[
+        cells(&[Some("calls"), Some(&long), Some("p:1")]),
+        cells(&[Some("calls"), Some("a#b"), Some("p:2")]),
+    ]);
+    assert_eq!(lines[0].len(), "calls | ".len() + 70_000 + " | p:1".len());
+    assert_eq!(lines[1], format!("calls | {:<200} | p:2", "a#b"));
 }

@@ -1096,6 +1096,27 @@ impl FreshnessWait {
 tokio::task_local! {
     /// The deadline a list read set for every entry it reads.
     static LIST_DEADLINE: RequestDeadline;
+    /// The last snapshot of committed source the answer in progress built, set by
+    /// [`one_source_state`].
+    static SOURCE_STATE: Arc<tokio::sync::Mutex<Option<HeldSourceState>>>;
+}
+
+/// A snapshot of committed source with the checkout and the state it was built from.
+struct HeldSourceState {
+    root: PathBuf,
+    selection: rift_server::SourceStateSelection,
+    reads: Arc<ReadService>,
+}
+
+/// Runs `answer` so that its reads of one commit share one snapshot, which goes with it.
+async fn one_source_state<T>(answer: impl std::future::Future<Output = T>) -> T {
+    SOURCE_STATE.scope(Arc::default(), answer).await
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The snapshots of committed source the tasks of this thread built.
+    static SOURCE_STATE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The instant every readiness wait inside one request must end by.
@@ -2134,10 +2155,7 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
-    /// Reads the sources of each `symbol`, in request order, in what `context` names.
-    /// Full `binding` and `source` selection precedes grouping, result bounds and paging.
-    /// `include` requests source signatures or documentation, including fileless sources.
-    /// Empty candidates establish absence; unavailable selections report a typed reason.
+    #[doc = "Rift will fetch a symbol (or list of symbols) from the index at a given context (if not provided, the main worktree's current files are used)."]
     #[tool(title = "Read symbols", annotations(read_only_hint = true))]
     async fn symbols(
         &self,
@@ -2151,21 +2169,26 @@ impl RiftMcp {
         };
         let result =
             match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
-                Ok((request, context)) => Box::pin(self.read_symbols(request))
-                    .await
-                    .map(|Json(mut answer)| {
-                        answer.context = Some(context.clone());
-                        Json(answer)
-                    })
-                    .map_err(|failure| {
-                        candidates::naming_context(
+                Ok((request, context)) => {
+                    let selected = request.clone();
+                    match Box::pin(self.read_symbols(request)).await {
+                        Ok(Json(mut answer)) => {
+                            answer.context = Some(context);
+                            let mut result =
+                                rift_protocol::mcp_symbol::SymbolsResult::present(answer, &params);
+                            self.attach_source_edges(&mut result, &params, &selected)
+                                .await;
+                            Ok(Json(result))
+                        }
+                        Err(failure) => Err(candidates::naming_context(
                             failure,
                             "symbols",
                             &params.symbol,
                             params.source.as_ref(),
                             &context,
-                        )
-                    }),
+                        )),
+                    }
+                }
                 Err(error) => Err(candidates::read_failure(error)),
             };
         if let Err(ToolFailure::Registered(failure, _)) = &result
@@ -2176,21 +2199,19 @@ impl RiftMcp {
         result
     }
 
-    /// Reads every edge of each `symbol`, in request order, in what `context` names.
-    /// `source` and `binding` select candidates; `page` and `max_results` page them.
-    /// `direction` reads `in` or `out` alone. Use `flows` for a path between two symbols.
+    #[doc = "Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written.\n\nUse `flows` for a path between two symbols."]
     #[tool(title = "Read edges", annotations(read_only_hint = true))]
     async fn edges(
         &self,
         Parameters(params): Parameters<rift_protocol::mcp_edges::EdgesParams>,
-    ) -> Result<Json<rift_protocol::mcp_edges::EdgesResult>, ToolFailure> {
+    ) -> Result<Json<rift_protocol::mcp_edges::EdgesToolResult>, ToolFailure> {
         params.request(None).map_err(candidates::read_failure)?;
         let (commit, context) = self
             .call_context(params.context.as_ref())
             .await
             .map_err(candidates::read_failure)?;
         let request = params.request(commit).map_err(candidates::read_failure)?;
-        let Json(mut answer) = Box::pin(self.read_edges(request))
+        let mut answer = Box::pin(self.edges_answer(request, &params))
             .await
             .map_err(|failure| {
                 candidates::naming_context(
@@ -3350,11 +3371,41 @@ impl RiftMcp {
             .map_err(candidates::read_failure)
     }
 
+    /// The snapshot of the Git state `selection` names: the one the answer in progress holds,
+    /// else one built now. An answer holds one snapshot at a time, because a request can name
+    /// many commits.
     async fn source_state_snapshot(
         &self,
         resolved: &ResolvedWorkspace,
         selection: rift_server::SourceStateSelection,
     ) -> Result<Arc<ReadService>, ToolFailure> {
+        let Ok(answer) = SOURCE_STATE.try_with(Arc::clone) else {
+            return self.build_source_state(resolved, selection).await;
+        };
+        let mut held = answer.lock().await;
+        if let Some(state) = held
+            .as_ref()
+            .filter(|state| state.root == self.root && state.selection == selection)
+        {
+            return Ok(Arc::clone(&state.reads));
+        }
+        *held = None;
+        let reads = self.build_source_state(resolved, selection.clone()).await?;
+        *held = Some(HeldSourceState {
+            root: self.root.clone(),
+            selection,
+            reads: Arc::clone(&reads),
+        });
+        Ok(reads)
+    }
+
+    async fn build_source_state(
+        &self,
+        resolved: &ResolvedWorkspace,
+        selection: rift_server::SourceStateSelection,
+    ) -> Result<Arc<ReadService>, ToolFailure> {
+        #[cfg(test)]
+        SOURCE_STATE_BUILDS.set(SOURCE_STATE_BUILDS.get() + 1);
         let RevisionRead {
             root,
             limits,
@@ -4713,12 +4764,15 @@ impl ServerHandler for RiftMcp {
                         let _ = context.extensions.insert(SymbolExamples(examples));
                     }
                     let result = if request.name == "search_candidates" {
-                        Box::pin(self.search_candidates_call(request, &operation)).await
+                        Box::pin(one_source_state(
+                            self.search_candidates_call(request, &operation),
+                        ))
+                        .await
                     } else if request.name == "search_retrieval" {
-                        Box::pin(self.search_retrieval_call(request)).await
+                        Box::pin(one_source_state(self.search_retrieval_call(request))).await
                     } else {
                         let routed = ToolCallContext::new(self, request, context);
-                        match self.tool_router.call(routed).await {
+                        match one_source_state(self.tool_router.call(routed)).await {
                             Err(error) => {
                                 let failure = parameter_failure.take().map_or_else(
                                     || ToolFailure::from(error),
@@ -7081,8 +7135,9 @@ done
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         assert_eq!(server.lanes.read.queue_timeout_ms, 1_250);
+        // Work of the new server may hold the permits; how long is not the claim here.
         let held = tokio::time::timeout(
-            Duration::from_millis(server.lanes.read.queue_timeout_ms),
+            Duration::from_secs(30),
             server.lanes.read.operations.acquire(),
         )
         .await??;
@@ -7348,7 +7403,7 @@ done
             .structured_content
             .ok_or("symbols must return structured content")?;
         let structured = &structured["symbols"][0];
-        let source_uri = beacon_candidate_source(structured, &id)?;
+        let source_uri = beacon_entry_source(structured, &id)?;
 
         let search = client
             .call_tool(
@@ -7405,23 +7460,17 @@ done
         Ok(())
     }
 
-    fn beacon_candidate_source(
+    fn beacon_entry_source(
         structured: &serde_json::Value,
         id: &rift_protocol::read::SymbolAddress,
     ) -> TestResult<rift_protocol::identity::SourceAddress> {
         assert!(structured.get("outcome").is_none());
-        assert_eq!(structured["candidates"][0]["symbol"]["name"], "beacon");
-        assert_eq!(structured["fqdn"], symbol_request(id)?["symbol"]);
-        let candidates = structured["candidates"]
-            .as_array()
-            .ok_or("candidate array")?;
-        assert_eq!(candidates.len(), 1);
-        let sources = candidates[0]["sources"]
-            .as_array()
-            .ok_or("candidate sources")?;
+        assert_eq!(structured["name"], "beacon");
+        assert_eq!(structured["symbol"], symbol_request(id)?["symbol"]);
+        let sources = structured["sources"].as_array().ok_or("entry sources")?;
         assert_eq!(sources.len(), 1);
         let source_uri = rift_protocol::identity::SourceAddress::parse(
-            sources[0]["uri"].as_str().ok_or("source address")?,
+            sources[0]["source"].as_str().ok_or("source address")?,
         )?;
         assert_eq!(
             source_uri.target(),
@@ -8692,20 +8741,20 @@ done
         .map_err(|_| "a history read waits on no fill")??
         .0;
         let [
-            rift_protocol::symbol_read::SymbolCandidatesResult {
-                fqdn, candidates, ..
+            rift_protocol::mcp_symbol::SymbolEntry {
+                symbol, sources, ..
             },
         ] = answer.symbols.as_slice()
         else {
             return Err("canonical beacon must be found".into());
         };
         assert_eq!(
-            fqdn.as_str(),
+            symbol.as_str(),
             request["symbol"].as_str().ok_or("public address")?
         );
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].sources.len(), 1);
-        let source = &candidates[0].sources[0].uri;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].line, Some(1));
+        let source = &sources[0].source;
         assert_eq!(
             source.target(),
             &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
@@ -8802,7 +8851,9 @@ done
     #[tokio::test]
     async fn assembly_does_not_wait_for_the_watcher_and_a_read_sees_an_edit_before_it() -> TestResult
     {
-        const ASSEMBLY_MAX: Duration = Duration::from_secs(1);
+        // The watcher is held until the end of the test, so an assembly that waits for it never
+        // answers. The limit only ends such a run and measures no speed.
+        const HUNG: Duration = Duration::from_secs(30);
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("src"))?;
         fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
@@ -8816,7 +8867,7 @@ done
                 unwatched(root, validation)
             };
         let assembled = tokio::time::timeout(
-            ASSEMBLY_MAX,
+            HUNG,
             RiftMcp::assemble_settled(
                 super::absolute_root(directory.path())?,
                 WorkspaceIndexLimits::default(),
@@ -8830,7 +8881,7 @@ done
         .await
         .map_err(|_| "assembly waited for the watcher")??;
         let server = assembled.supervised().await;
-        tokio::time::timeout(UNWAITED_READ_MAX, started_signal)
+        tokio::time::timeout(HUNG, started_signal)
             .await
             .map_err(|_| "the watcher never started")??;
         server.lexical_committed().await?;
@@ -9616,16 +9667,15 @@ done
         let read = || server.symbols(Parameters(params.clone()), rmcp::model::Extensions::new());
         let first = read().await?.0;
         let [
-            rift_protocol::symbol_read::SymbolCandidatesResult {
-                fqdn, candidates, ..
+            rift_protocol::mcp_symbol::SymbolEntry {
+                symbol, sources, ..
             },
         ] = first.symbols.as_slice()
         else {
             return Err(format!("one canonical beacon must be found: {first:?}").into());
         };
-        assert_eq!(fqdn, &params.symbol.as_slice()[0]);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].sources.len(), 1);
+        assert_eq!(symbol, &params.symbol.as_slice()[0]);
+        assert_eq!(sources.len(), 1);
         assert!(
             !first
                 .warnings
@@ -11761,13 +11811,10 @@ done
             .symbols(Parameters(request), rmcp::model::Extensions::default())
             .await
             .map_err(rmcp::ErrorData::from)?;
-        let rift_protocol::symbol_read::SymbolCandidatesResult { candidates, .. } =
-            symbols.symbols.remove(0);
-        assert_eq!(candidates.len(), 1);
-        let found = &candidates[0];
-        assert_eq!(found.symbol.name, "BLOB");
+        let found = symbols.symbols.remove(0);
+        assert_eq!(found.name.as_deref(), Some("BLOB"));
         assert_eq!(found.sources.len(), 1);
-        let uri = found.sources[0].uri.clone();
+        let uri = found.sources[0].source.clone();
         assert_eq!(
             uri.target(),
             &rift_protocol::identity::SourceTarget::Path("src/blob.rs".into())

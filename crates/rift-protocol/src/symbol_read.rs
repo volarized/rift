@@ -2,8 +2,8 @@
 
 mod candidates;
 pub use candidates::{
-    CandidateSymbol, SymbolBinding, SymbolCandidate, SymbolCandidatesParams,
-    SymbolCandidatesResult, SymbolSource, SymbolSourceInclude, check_page,
+    CandidateSymbol, SYMBOL_CLOSEST_MAX, SymbolBinding, SymbolCandidate, SymbolCandidatesParams,
+    SymbolCandidatesResult, SymbolLibrary, SymbolSource, SymbolSourceInclude, check_page,
 };
 
 use schemars::JsonSchema;

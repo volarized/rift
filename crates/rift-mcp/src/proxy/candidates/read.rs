@@ -1,7 +1,7 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
 use rift_error::{RiftError, errors};
 use rift_protocol::context::{ReadContext, Worktree};
-use rift_protocol::mcp_edges::{EdgesParams, EdgesResult};
+use rift_protocol::mcp_edges::{EdgesParams, EdgesToolResult};
 use rift_protocol::mcp_flows::{FlowAddress, FlowsParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolsParams, SymbolsResult};
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -508,8 +508,7 @@ impl CandidateRead for SymbolsParams {
     }
 
     fn answers(&self, answer: &SymbolsResult) -> bool {
-        self.request(None)
-            .is_ok_and(|request| answer.is_valid_for_request(&request))
+        answer.is_valid_for_request(self)
     }
 
     fn answer_context(
@@ -527,7 +526,7 @@ impl CandidateRead for SymbolsParams {
 }
 
 impl CandidateRead for EdgesParams {
-    type Answer = EdgesResult;
+    type Answer = EdgesToolResult;
     fn context(&self) -> Option<&ReadContext> {
         self.context.as_ref()
     }
@@ -543,18 +542,17 @@ impl CandidateRead for EdgesParams {
         &mut self.source
     }
 
-    fn answers(&self, answer: &EdgesResult) -> bool {
-        self.request(None)
-            .is_ok_and(|request| answer.is_valid_for_request(&request))
+    fn answers(&self, answer: &EdgesToolResult) -> bool {
+        answer.is_valid_for_request(self)
     }
 
     fn answer_context(
-        answer: &mut EdgesResult,
+        answer: &mut EdgesToolResult,
     ) -> &mut Option<rift_protocol::context::AnswerContext> {
         &mut answer.context
     }
 
-    fn qualify(answer: &mut EdgesResult, backend: &str) -> Result<(), RiftError> {
+    fn qualify(answer: &mut EdgesToolResult, backend: &str) -> Result<(), RiftError> {
         for entry in &mut answer.symbols {
             super::super::identity::qualify_edges_result(entry, backend)?;
         }
@@ -572,13 +570,12 @@ mod tests {
     }
 
     fn symbols_answer(worktree: &str) -> serde_json::Value {
-        json!({"revision":"aaaaaaaaaaaaaaaa.1","symbols":[{
-            "fqdn":"rift://symbol/typescript/app/parser#parse",
-            "candidates":[{
-                "symbol":{"fqdn":"rift://symbol/typescript/app/parser#parse","name":"parse","kind":"function"},
-                "sources":[{"uri":source(worktree, "parser.ts"),"language":"typescript",
-                    "origin":{"location":"project","source_kind":"authored"}}]}],
-            "pagination":{"page":1,"pages":1,"max_results":10,"total":1}}]})
+        json!({"symbols":[{
+            "symbol":"rift://symbol/typescript/app/parser#parse",
+            "name":"parse",
+            "sources":[{"source":source(worktree, "parser.ts"),"path":"parser.ts","line":1,
+                "kind":"function"}],
+            "page":1,"pages":1}]})
     }
 
     /// A read that selects the served worktree takes the answer of that worktree, by the

@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
-use rift_protocol::symbol_read::SymbolCandidatesResult;
 use rmcp::model::CallToolResult;
 use serde_json::json;
 
@@ -172,23 +171,34 @@ async fn assert_reads_across_projects(
         let request = crate::workspace_client::symbol_source_request(id, &context, "lib.rs")?;
         let answer = proxied_call(client, "edges", &request).await?;
         let entry = &answer["symbols"][0];
-        assert_eq!(entry["fqdn"], request["symbol"], "{answer}");
+        assert_eq!(entry["symbol"], request["symbol"], "{answer}");
         let symbols = proxied_call(client, "symbols", &request).await?;
-        assert_eq!(symbols["fqdn"], request["symbol"]);
-        assert_eq!(
-            entry["candidates"][0]["sources"][0], symbols["candidates"][0]["sources"][0]["uri"],
-            "edges and symbols select the same project contribution"
-        );
+        assert_eq!(symbols["symbol"], request["symbol"]);
         let selected = rift_protocol::identity::SourceAddress::parse(
             request["source"].as_str().ok_or("selected source")?,
         )?;
         let uri = rift_protocol::identity::SourceAddress::parse(
-            entry["candidates"][0]["sources"][0]
+            symbols["sources"][0]["source"]
                 .as_str()
-                .ok_or("edge source")?,
+                .ok_or("symbol source")?,
         )?;
         for key in ["project", "profile"] {
             assert_eq!(uri.selector(key), selected.selector(key), "{answer}");
+        }
+        for direction in ["in", "out"] {
+            let items = entry["edges"][direction]["items"].as_array();
+            for at in items
+                .into_iter()
+                .flatten()
+                .flat_map(|item| item["at"].as_array().into_iter().flatten())
+            {
+                let place = rift_protocol::identity::SourceAddress::parse(
+                    at["source"].as_str().ok_or("edge source")?,
+                )?;
+                for key in ["project", "profile"] {
+                    assert_eq!(place.selector(key), selected.selector(key), "{answer}");
+                }
+            }
         }
     }
     Ok(())
@@ -220,21 +230,14 @@ async fn assert_exact_profile_reads(
         &crate::workspace_client::symbol_source_request(profile_id, &context, "lib.rs")?,
     )
     .await?;
-    let found: SymbolCandidatesResult = serde_json::from_value(found)?;
-    let SymbolCandidatesResult {
-        fqdn, candidates, ..
-    } = found;
-    assert_eq!(fqdn.as_str(), profile_id);
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].sources.len(), 1);
-    assert_eq!(
-        candidates[0].sources[0].uri.selector("project"),
-        Some("other")
-    );
-    assert_eq!(
-        candidates[0].sources[0].uri.selector("profile"),
-        Some("docs")
-    );
+    assert_eq!(found["symbol"], profile_id);
+    let sources = found["sources"].as_array().ok_or("sources")?;
+    assert_eq!(sources.len(), 1);
+    let source = rift_protocol::identity::SourceAddress::parse(
+        sources[0]["source"].as_str().ok_or("source address")?,
+    )?;
+    assert_eq!(source.selector("project"), Some("other"));
+    assert_eq!(source.selector("profile"), Some("docs"));
 
     let syntax = selected_syntax_rows(client, profile_id, PROFILE_CONTEXT).await?;
     let item = syntax

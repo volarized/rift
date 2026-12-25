@@ -1,5 +1,7 @@
 //! The MCP request and result of an edge read: candidate-bound occurrences of each symbol.
 
+mod answer;
+
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
@@ -18,6 +20,8 @@ use crate::symbol_read::{
     SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolBinding, SymbolCandidatesParams,
 };
 use rift_error::RiftError;
+
+pub use answer::{EdgeAt, EdgeDirections, EdgeItem, EdgePage, EdgesToolResult, SymbolEdges};
 
 /// Optional projections of an edge read. An omitted member is `false`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -54,15 +58,12 @@ pub struct EdgesParams {
     pub context: Option<ReadContext>,
     /// One symbol address, or a list of up to 100.
     pub symbol: SymbolFqdns,
-    /// `in` or `out`. Absent, both.
+    /// `in` or `out`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<TraversalDirection>,
-    /// One source of the symbol. Absent, every source.
+    /// One source of the symbol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceAddress>,
-    /// Complete resolver binding of one candidate. Partial bindings do not match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding: Option<SymbolBinding>,
     /// `providers` adds the tool that found each edge.
     #[serde(
         default,
@@ -98,7 +99,7 @@ impl EdgesParams {
             fqdn: self.symbol.clone(),
             revision,
             source: self.source.clone(),
-            binding: self.binding.clone(),
+            binding: None,
             direction: self.direction,
             include,
             page: self.page,
@@ -218,6 +219,12 @@ pub struct EdgeEntry {
     /// Address of an occurrence outside the file of `from`, such as a fileless origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceAddress>,
+    /// One-based line where the occurrence is written, in the file that holds
+    /// it: the line of `range`, or where `from` begins when there is no range. Absent when the
+    /// file is not served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_u64))]
+    pub line: Option<u64>,
     /// How the provider established this occurrence.
     pub derivation: EdgeDerivation,
     /// Likelihood of a `heuristic` occurrence, from 0 to 1.
@@ -288,6 +295,12 @@ pub struct SymbolEdgesResult {
     /// Opaque continuation of edge entries within this candidate page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// The served symbols whose addresses come closest to a requested address that does not
+    /// exist, nearest first. Empty when the address has a candidate or names a library Rift
+    /// does not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = crate::symbol_read::SYMBOL_CLOSEST_MAX))]
+    pub closest: Vec<SymbolAddress>,
 }
 
 impl SymbolEdgesResult {
@@ -310,8 +323,11 @@ impl SymbolEdgesResult {
             candidates,
             pagination,
             next_cursor,
+            closest,
         } = self;
-        next_cursor.as_ref().is_none_or(|cursor| !cursor.is_empty())
+        (closest.is_empty() || candidates.is_empty())
+            && closest.len() <= crate::symbol_read::SYMBOL_CLOSEST_MAX
+            && next_cursor.as_ref().is_none_or(|cursor| !cursor.is_empty())
             && fqdn == &request.fqdn
             && request.accepts_page(pagination, candidates.len())
             && candidates.iter().all(|candidate| {

@@ -83,8 +83,12 @@ impl CandidateContribution {
                 uri,
                 language: facts.language().clone(),
                 origin: super::AssembledSymbol::wire_origin(origin),
+                line: None,
+                visibility: facts.visibility_spelling().map(str::to_owned),
                 signatures: facts.signatures_slice().to_vec(),
                 documentation: facts.documentation_blocks().to_vec(),
+                preview: None,
+                lines: None,
             },
         }
     }
@@ -254,6 +258,8 @@ impl SymbolCandidateCatalog {
             fqdn: request.fqdn.clone(),
             candidates: page,
             pagination,
+            library: None,
+            closest: Vec::new(),
         })
     }
     fn selected<'catalog>(
@@ -329,8 +335,12 @@ fn project(
             uri: source.uri.clone(),
             language: source.language.clone(),
             origin: source.origin.clone(),
+            line: source.line,
+            visibility: source.visibility.clone(),
             signatures: Vec::new(),
             documentation: Vec::new(),
+            preview: None,
+            lines: None,
         };
         for contribution in contributions {
             let source = &contribution.source;

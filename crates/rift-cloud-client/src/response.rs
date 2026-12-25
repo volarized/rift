@@ -42,7 +42,7 @@ pub(crate) fn edges(
 
 pub(crate) fn symbols(
     response: RawResponse,
-) -> Result<Published<rift_protocol::mcp_symbol::SymbolsResult>, RiftError> {
+) -> Result<Published<rift_protocol::mcp_symbol::SymbolCandidateReads>, RiftError> {
     published_response(response, contract::Endpoint::Symbols.operation_id())
 }
 

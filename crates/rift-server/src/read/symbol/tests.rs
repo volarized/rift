@@ -684,6 +684,57 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
     Ok(())
 }
 
+// The project reads no publication of the Rust standard library, so a standard library
+// address answers the library and its version instead of an empty result.
+#[test]
+fn a_standard_library_address_answers_its_library_not_an_empty_result() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub mod config;\n\npub fn load() -> core::result::Result<(), ()> { Ok(()) }\n",
+    )?;
+    std::fs::write(
+        directory.path().join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.98.0\"\n",
+    )?;
+    let service = build(directory.path())?;
+    let read = |address: &str| -> TestResult<SymbolCandidatesResult> {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+        Ok(service.symbol_candidates(&request, &service.local_context()?)?)
+    };
+    let standard = read("rift://symbol/rust/core/result#Result")?;
+    assert!(standard.candidates.is_empty(), "{standard:?}");
+    assert_eq!(
+        standard.library,
+        Some(rift_protocol::symbol_read::SymbolLibrary {
+            name: "rust".to_owned(),
+            version: Some("1.98.0".to_owned()),
+        })
+    );
+    assert!(standard.closest.is_empty(), "{standard:?}");
+    let missing = read("rift://symbol/rust/beacon/config#load_confg")?;
+    assert!(missing.candidates.is_empty(), "{missing:?}");
+    assert_eq!(missing.library, None);
+    assert_eq!(
+        missing
+            .closest
+            .iter()
+            .map(SymbolAddress::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "rift://symbol/rust/beacon/config#load_config",
+            "rift://symbol/rust/beacon/config",
+        ],
+        "{missing:?}"
+    );
+    let found = read("rift://symbol/rust/beacon#load")?;
+    assert_eq!(found.candidates.len(), 1, "{found:?}");
+    assert_eq!(found.library, None);
+    assert!(found.closest.is_empty(), "{found:?}");
+    Ok(())
+}
+
 #[test]
 fn candidates_keep_extensionless_addresses_independent_and_distinguish_absence() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -2282,5 +2333,138 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
             .starts_with("rift://symbol/rust/")
     );
     assert_captured_release_revision(&service, &records, release)?;
+    Ok(())
+}
+
+#[test]
+fn closest_names_keep_the_same_language_and_module() {
+    let requested = SymbolAddress::parse("rift://symbol/rust/example_project/config#load_confg")
+        .expect("symbol");
+    let names = [
+        "rift://symbol/typescript/example_project/config#load_confg",
+        "rift://symbol/rust/example_project/other#load_confg",
+        "rift://symbol/rust/example_project/config#parse_config",
+        "rift://symbol/rust/example_project/config#load_config",
+        "rift://symbol/rust/example_project/config#load_default_config",
+    ]
+    .map(|name| SymbolAddress::parse(name).expect("symbol"));
+    let expected = vec![&names[3], &names[4]];
+    for scope in [ClosestScope::Language, ClosestScope::Module] {
+        assert_eq!(closest_symbols(&requested, scope, names.iter()), expected);
+        assert_eq!(
+            closest_symbols(&requested, scope, names.iter().rev()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_misspelled_module_has_closest_names_in_the_language_alone() {
+    let requested =
+        SymbolAddress::parse("rift://symbol/rust/example_project/absent#load").expect("symbol");
+    let names = ["rift://symbol/rust/example_project/config#load_config"]
+        .map(|name| SymbolAddress::parse(name).expect("symbol"));
+    assert_eq!(
+        closest_symbols(&requested, ClosestScope::Language, names.iter()),
+        [&names[0]]
+    );
+    assert!(closest_symbols(&requested, ClosestScope::Module, names.iter()).is_empty());
+}
+
+#[test]
+fn a_misspelled_name_is_closest_to_its_neighbours() {
+    let requested = SymbolAddress::parse("rift://symbol/rust/docs_example#beacn").expect("symbol");
+    let names = [
+        "rift://symbol/rust/docs_example#data_dir",
+        "rift://symbol/rust/docs_example#beacon",
+    ]
+    .map(|name| SymbolAddress::parse(name).expect("symbol"));
+    let expected = vec![&names[1], &names[0]];
+    for scope in [ClosestScope::Language, ClosestScope::Module] {
+        assert_eq!(closest_symbols(&requested, scope, names.iter()), expected);
+    }
+}
+
+// Each source of a read names the line where it begins and the visibility it declares.
+#[test]
+fn candidate_sources_name_their_line_and_visibility() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub mod config;\n\n/// Loads the configuration.\npub fn load() {}\n",
+    )?;
+    let service = build(directory.path())?;
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": "rift://symbol/rust/beacon#load" }))?;
+    let SymbolCandidatesResult { candidates, .. } =
+        service.symbol_candidates(&request, &service.local_context()?)?;
+    let sources = candidates
+        .iter()
+        .flat_map(|candidate| &candidate.sources)
+        .map(|source| (source.line, source.visibility.as_deref()))
+        .collect::<Vec<_>>();
+    assert_eq!(sources, [(Some(4), Some("pub"))], "{candidates:?}");
+    Ok(())
+}
+
+/// The sources of `symbol` in a package with one file `index.ts` holding `body`.
+fn symbol_sources(
+    body: &str,
+    symbol: &str,
+) -> TestResult<Vec<rift_protocol::symbol_read::SymbolSource>> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("index.ts"), body)?;
+    let reads = build(directory.path())?;
+    let request = SymbolCandidatesParams {
+        fqdn: SymbolAddress::parse(symbol)?,
+        page: 1,
+        max_results: 10,
+        revision: None,
+        source: None,
+        binding: None,
+        include: std::collections::BTreeSet::default(),
+    };
+    let SymbolCandidatesResult { candidates, .. } =
+        reads.symbol_candidates(&request, &reads.local_context()?)?;
+    Ok(candidates
+        .into_iter()
+        .flat_map(|candidate| candidate.sources)
+        .collect())
+}
+
+#[test]
+fn a_preview_stops_after_100_lines_and_the_source_counts_them_all() -> TestResult {
+    use std::fmt::Write as _;
+    let mut body = String::from("export function long() {\n");
+    for index in 0..149 {
+        writeln!(body, "  const line{index} = {index};").expect("write");
+    }
+    body.push_str("}\n");
+    let sources = symbol_sources(&body, "rift://symbol/typescript/index#long")?;
+    let [source] = sources.as_slice() else {
+        return Err(format!("one source: {sources:#?}").into());
+    };
+    assert_eq!(source.lines, Some(151));
+    let preview = source.preview.as_deref().ok_or("preview")?;
+    assert_eq!(preview.split('\n').count(), SYMBOL_PREVIEW_LINES);
+    assert!(preview.starts_with("function long() {\n  const line0"));
+    assert!(preview.ends_with("const line98 = 98;"), "{preview}");
+    Ok(())
+}
+
+#[test]
+fn a_short_preview_holds_the_whole_source() -> TestResult {
+    let sources = symbol_sources(
+        "export function short() {\n  return 1;\n}\n",
+        "rift://symbol/typescript/index#short",
+    )?;
+    let [source] = sources.as_slice() else {
+        return Err(format!("one source: {sources:#?}").into());
+    };
+    assert_eq!(source.lines, Some(3));
+    assert_eq!(
+        source.preview.as_deref(),
+        Some("function short() {\n  return 1;\n}")
+    );
     Ok(())
 }

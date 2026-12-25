@@ -6,6 +6,7 @@
 //! Text copied from a declaration keeps its own whitespace after the layout indent.
 //! Other tool and resource layouts live in the modules below.
 
+mod change;
 mod error;
 mod facts;
 mod flow;
@@ -87,23 +88,7 @@ impl Render for rift_protocol::change::ChangeResult {
     }
 
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        let page = Page {
-            pagination: &self.pagination,
-        };
-        layout::answer_of(out, &page, self.changes.len(), |out| {
-            let contexts = [("from", self.from.as_ref()), ("to", self.to.as_ref())];
-            let contexts = contexts
-                .iter()
-                .filter_map(|(label, context)| context.map(|context| (*label, context)))
-                .collect::<Vec<_>>();
-            layout::context_lines(out, &contexts)?;
-            for change in &self.changes {
-                let value = serde_json::to_string(change)
-                    .map_err(|error| TextError::Custom(error.to_string()))?;
-                out.raw_line(0, &value)?;
-            }
-            Ok(())
-        })
+        change::answer(out, self)
     }
 }
 
@@ -196,12 +181,6 @@ mod tests;
 #[path = "resource_render_tests.rs"]
 mod resource_tests;
 
-impl Render for rift_protocol::symbol_read::SymbolCandidatesResult {
-    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        symbol::canonical(out, self, None)
-    }
-}
-
 impl Render for rift_protocol::mcp_symbol::SymbolsResult {
     fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
         Some(serde::Deserialize::deserialize(structured))
@@ -221,7 +200,7 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
     }
 }
 
-impl Render for rift_protocol::mcp_edges::EdgesResult {
+impl Render for rift_protocol::mcp_edges::EdgesToolResult {
     fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
         Some(serde::Deserialize::deserialize(structured))
     }
@@ -230,8 +209,8 @@ impl Render for rift_protocol::mcp_edges::EdgesResult {
         record_warnings(&mut self.warnings);
     }
 
-    /// Writes the candidate edges of each requested address in request order, a blank line
-    /// between two addresses.
+    /// Writes the edges of each requested address in request order, a blank line between two
+    /// addresses.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
         for (index, symbol) in self.symbols.iter().enumerate() {
             if index > 0 {

@@ -281,9 +281,8 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         };
         let request = crate::workspace_client::symbol_source_request(&id, &context, source_path)?;
         let answer = proxied_call(&client, "symbols", &request).await?;
-        let candidate = &answer["candidates"][0];
-        assert_eq!(candidate["symbol"]["fqdn"], request["symbol"], "{answer}");
-        assert_eq!(candidate["symbol"]["kind"], kind, "{answer}");
+        assert_eq!(answer["symbol"], request["symbol"], "{answer}");
+        assert_eq!(answer["sources"][0]["kind"], kind, "{answer}");
         let expected = container.map(|path| format!("rift://symbol/{path}"));
         let enclosing = proxied_call(
             &client,
@@ -303,7 +302,7 @@ async fn declaration_members_bound_names_and_module_exports_are_addressable() ->
         );
         if kind != "export" {
             assert_eq!(
-                candidate["sources"].as_array().map(Vec::len),
+                answer["sources"].as_array().map(Vec::len),
                 Some(1),
                 "{answer}"
             );
@@ -333,24 +332,24 @@ async fn declaration_pages(
         .structured_content
         .ok_or("symbol candidate result")?;
     let selected = &symbol["symbols"][0];
-    let revision = symbol["revision"].as_str().ok_or("symbol revision")?;
     assert_eq!(
-        selected["pagination"],
-        json!({"page":1,"pages":1,"max_results":1,"total":1})
+        (&selected["page"], &selected["pages"]),
+        (&json!(1), &json!(1)),
+        "{symbol}"
     );
-    assert!(
-        selected["candidates"][0]["symbol"]["kinds"]
-            .as_array()
-            .ok_or("symbol kinds")?
-            .contains(&json!("member"))
+    assert_eq!(
+        selected["sources"][0]["kind"], "field_declaration",
+        "{symbol}"
     );
     let query = format!(
         "SELECT ?kind {{ ?element a :SyntaxElement; :of <{id}>; :index 0; :kind ?kind }} ORDER BY ?kind"
     );
     let syntax_request = json!({"query":query,"page":1,"max_results":1});
     let syntax = proxied_call(client, "search", &syntax_request).await?;
-    assert_eq!(syntax["pagination"], selected["pagination"]);
-    assert_eq!(syntax["revision"], revision);
+    assert_eq!(
+        syntax["pagination"],
+        json!({"page":1,"pages":1,"max_results":1,"total":1})
+    );
     let rows = crate::workspace_client::query::rows(&syntax)?;
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -364,7 +363,7 @@ async fn declaration_pages(
                 request["page"] = json!(2);
                 request
             },
-            "candidates",
+            "sources",
         ),
         (
             "search",
@@ -387,12 +386,16 @@ async fn declaration_pages(
             &selected[field]
         };
         assert_eq!(rows, &json!([]), "{answer}");
-        assert_eq!(
-            selected["pagination"],
-            json!({"page":2,"pages":1,"max_results":1,"total":1})
-        );
         if tool == "search" {
-            assert_eq!(answer["revision"], revision);
+            assert_eq!(
+                selected["pagination"],
+                json!({"page":2,"pages":1,"max_results":1,"total":1})
+            );
+        } else {
+            assert_eq!(
+                (&selected["page"], &selected["pages"]),
+                (&json!(2), &json!(1))
+            );
         }
     }
 

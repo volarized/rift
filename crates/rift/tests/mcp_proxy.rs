@@ -345,9 +345,9 @@ async fn repository_workspace_reads(
         .await
         .map_err(|error| format!("candidates: {error:?}"))?;
     assert_eq!(
-        candidates["candidates"]
+        candidates["sources"]
             .as_array()
-            .ok_or("candidate array")?
+            .ok_or("source array")?
             .len(),
         1
     );
@@ -2109,7 +2109,7 @@ fn caller_source_range(
     exact: &serde_json::Value,
 ) -> TestResult<(rift_protocol::identity::SourceAddress, usize, usize)> {
     let uri = rift_protocol::identity::SourceAddress::parse(
-        exact["candidates"][0]["sources"][0]["uri"]
+        exact["sources"][0]["source"]
             .as_str()
             .ok_or("caller source")?,
     )?;
@@ -2160,8 +2160,8 @@ async fn proxy_query_page_reads_the_files_after_an_edit_and_a_removal() -> TestR
         "lib.rs",
     )?;
     let exact = proxied_call(&client, "symbols", &candidate_request).await?;
-    assert_eq!(exact["fqdn"], candidate_request["symbol"]);
-    let uri = exact["candidates"][0]["sources"][0]["uri"]
+    assert_eq!(exact["symbol"], candidate_request["symbol"]);
+    let uri = exact["sources"][0]["source"]
         .as_str()
         .ok_or("candidate source address")?;
     let resource = client

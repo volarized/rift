@@ -21,9 +21,9 @@ Parameters:
 
 ## edges
 
-Reads every edge of each `symbol`, in request order, in what `context` names.
-`source` and `binding` select candidates; `page` and `max_results` page them.
-`direction` reads `in` or `out` alone. Use `flows` for a path between two symbols.
+Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written.
+
+Use `flows` for a path between two symbols.
 
 Parameters:
 
@@ -31,7 +31,6 @@ Parameters:
 - `symbol` (required) - One symbol address, or a list of up to 100.
 - `direction` - `in` or `out`.
 - `source` - One source of the symbol.
-- `binding` - Complete resolver binding of one candidate.
 - `include` - `providers` adds the tool that found each edge.
 - `page` - Page of the answer.
 - `max_results` - Entries per page.
@@ -88,18 +87,14 @@ Parameters:
 
 ## symbols
 
-Reads the sources of each `symbol`, in request order, in what `context` names.
-Full `binding` and `source` selection precedes grouping, result bounds and paging.
-`include` requests source signatures or documentation, including fileless sources.
-Empty candidates establish absence; unavailable selections report a typed reason.
+Rift will fetch a symbol (or list of symbols) from the index at a given context (if not provided, the main worktree's current files are used).
 
 Parameters:
 
 - `context` - What to read, as `key=value` pairs joined by `&`.
 - `symbol` (required) - One symbol address, or a list of up to 100.
 - `source` - One source of the symbol.
-- `binding` - Complete resolver binding.
-- `include` - Metadata requested beside each source, including sources without bytes.
+- `include` - Any of `documentation`, `edges`, `preview`.
 - `page` - Page of the answer.
 - `max_results` - Entries per page.
 

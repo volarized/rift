@@ -620,3 +620,248 @@ async fn flows_follow_an_engine_only_call() -> TestResult {
     );
     Ok(())
 }
+
+const SYMBOL_SOURCES_TYPESCRIPT: &[(&str, &str)] = &[
+    (
+        "web/label.ts",
+        include_str!("fixtures/symbols_sources/typescript/web/label.ts"),
+    ),
+    (
+        "web/label.tsx",
+        include_str!("fixtures/symbols_sources/typescript/web/label.tsx"),
+    ),
+];
+
+const SYMBOL_SOURCES_OVERLOADS: &[(&str, &str)] = &[(
+    "src/parser.ts",
+    include_str!("fixtures/symbols_sources/overloads/parser.ts"),
+)];
+
+/// The compact text of the settled `tool` answer, as the model reads it.
+async fn rendered_text(
+    client: &Client,
+    tool: &'static str,
+    arguments: &Value,
+) -> TestResult<String> {
+    workspace_client::populated_answer(client, tool, arguments).await?;
+    let result = client
+        .call_tool(workspace_client::tool_request(tool, arguments))
+        .await?;
+    Ok(result
+        .content
+        .first()
+        .and_then(rmcp::model::ContentBlock::as_text)
+        .ok_or("the answer holds its compact text")?
+        .text
+        .clone())
+}
+
+/// The sources of the first symbol `symbols` answers for `symbol`, with edges and preview.
+async fn symbol_sources(client: &Client, symbol: &str) -> TestResult<Vec<Value>> {
+    let arguments = serde_json::json!({"symbol": symbol, "include": ["edges", "preview"]});
+    let (answer, _) = workspace_client::populated_answer(client, "symbols", &arguments).await?;
+    let entry = &answer["symbols"][0];
+    assert_eq!(entry["symbol"], symbol, "{answer:#}");
+    assert_eq!(
+        (&entry["page"], &entry["pages"]),
+        (&1.into(), &1.into()),
+        "{answer:#}"
+    );
+    Ok(entry["sources"]
+        .as_array()
+        .ok_or_else(|| format!("sources: {answer:#}"))?
+        .clone())
+}
+
+/// One name written as a type and a constant in `label.ts` and a constant in `label.tsx`
+/// answers three sources under one symbol: each with its own source address, kind and
+/// preview, the `tsx` one naming its dialect, and each with the module's `contains` edge in.
+#[tokio::test]
+async fn symbols_answer_one_name_as_type_and_constants_in_two_dialects() -> TestResult {
+    let (_directory, client, server_task) =
+        served_workspace(SYMBOL_SOURCES_TYPESCRIPT, None).await?;
+    let symbol = "rift://symbol/typescript/web/label#Label";
+    let sources = symbol_sources(&client, symbol).await?;
+    let text = rendered_text(
+        &client,
+        "symbols",
+        &serde_json::json!({"symbol": symbol, "include": ["edges", "preview"]}),
+    )
+    .await?;
+    client.cancel().await?;
+    server_task.await?;
+    let shape = sources
+        .iter()
+        .map(|source| {
+            (
+                source["path"].as_str().unwrap_or_default(),
+                source["line"].as_u64().unwrap_or_default(),
+                source["kind"].as_str().unwrap_or_default(),
+                source["dialect"].as_str(),
+                source["preview"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shape,
+        [
+            (
+                "web/label.ts",
+                1,
+                "type_alias",
+                None,
+                "type Label = { text: string };"
+            ),
+            (
+                "web/label.ts",
+                3,
+                "variable",
+                None,
+                "Label = (text: string) => ({ text })"
+            ),
+            (
+                "web/label.tsx",
+                1,
+                "variable",
+                Some("tsx"),
+                "Label = () => <label />"
+            ),
+        ],
+        "{sources:#?}"
+    );
+    let addresses = sources
+        .iter()
+        .map(|source| source["source"].as_str().unwrap_or_default())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(addresses.len(), 3, "{sources:#?}");
+    for source in &sources {
+        let incoming = &source["edges"]["in"];
+        assert_eq!(incoming["total"], 1, "{source:#}");
+        assert_eq!(incoming["items"][0]["kind"], "contains", "{source:#}");
+        assert_eq!(
+            incoming["items"][0]["symbol"], "rift://symbol/typescript/web/label",
+            "{source:#}"
+        );
+        assert_eq!(incoming["items"][0]["path"], source["path"], "{source:#}");
+        assert_eq!(source["edges"]["out"]["total"], 0, "{source:#}");
+    }
+    let address = |index: usize| sources[index]["source"].as_str().unwrap_or_default();
+    let block = |index: usize, module: &str, preview: &str| {
+        format!(
+            "  {} :\n    edges:\n      in 1/1:\n        contains | rift://symbol/typescript/web/label | {module}:1\n    preview:\n      {preview}\n",
+            address(index)
+        )
+    };
+    assert_eq!(
+        text,
+        format!(
+            "{symbol}\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n{}{}{}",
+            block(0, "web/label.ts", "type Label = { text: string };"),
+            block(1, "web/label.ts", "Label = (text: string) => ({ text })"),
+            block(2, "web/label.tsx", "Label = () => <label />"),
+        )
+    );
+    Ok(())
+}
+
+/// Overloads of one function answer one source each, and a call to it reaches the
+/// implementation: the `edges` answer names that source as the `target` of the call, in the
+/// JSON and in the rendered row, and each source address selects one source alone.
+#[tokio::test]
+async fn symbols_answer_overloads_as_separate_sources_with_edge_targets() -> TestResult {
+    let (_directory, client, server_task) =
+        served_workspace(SYMBOL_SOURCES_OVERLOADS, None).await?;
+    let symbol = "rift://symbol/typescript/src/parser#parse";
+    let sources = symbol_sources(&client, symbol).await?;
+    let shape = sources
+        .iter()
+        .map(|source| {
+            (
+                source["line"].as_u64().unwrap_or_default(),
+                source["kind"].as_str().unwrap_or_default(),
+                source["preview"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shape,
+        [
+            (5, "function", "function parse(text: string): number;"),
+            (6, "function", "function parse(value: number): number;"),
+            (
+                7,
+                "function",
+                "function parse(input: string | number): number {\n  return helper(Number(input));\n}"
+            ),
+        ],
+        "{sources:#?}"
+    );
+    let addresses = sources
+        .iter()
+        .map(|source| source["source"].as_str().unwrap_or_default())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(addresses.len(), 3, "{sources:#?}");
+    let edge_symbols = |source: &Value, direction: &str, kind: &str| {
+        source["edges"][direction]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|edge| edge["kind"] == kind)
+            .map(|edge| edge["symbol"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let run = "rift://symbol/typescript/src/parser#run".to_owned();
+    let helper = "rift://symbol/typescript/src/parser#helper".to_owned();
+    for declaration in &sources[..2] {
+        assert!(
+            edge_symbols(declaration, "in", "calls").is_empty(),
+            "{sources:#?}"
+        );
+        assert!(
+            edge_symbols(declaration, "out", "calls").is_empty(),
+            "{sources:#?}"
+        );
+    }
+    assert_eq!(
+        edge_symbols(&sources[2], "in", "calls"),
+        std::slice::from_ref(&run),
+        "{sources:#?}"
+    );
+    assert_eq!(
+        edge_symbols(&sources[2], "out", "calls"),
+        [helper],
+        "{sources:#?}"
+    );
+    let arguments = serde_json::json!({"symbol": run});
+    let (answer, _) = workspace_client::populated_answer(&client, "edges", &arguments).await?;
+    let text = rendered_text(&client, "edges", &arguments).await?;
+    let calls = answer["symbols"][0]["edges"]["out"]["items"]
+        .as_array()
+        .ok_or_else(|| format!("edges: {answer:#}"))?
+        .iter()
+        .filter(|edge| edge["kind"] == "calls")
+        .collect::<Vec<_>>();
+    let [call] = calls.as_slice() else {
+        return Err(format!("one calls row: {answer:#}").into());
+    };
+    assert_eq!(call["symbol"], symbol, "{answer:#}");
+    assert_eq!(call["path"], "src/parser.ts", "{answer:#}");
+    assert_eq!(call["line"], 7, "{answer:#}");
+    assert_eq!(call["target"], sources[2]["source"], "{answer:#}");
+    assert!(
+        text.contains(&format!(
+            "calls    | {symbol} | src/parser.ts:7 | at src/parser.ts:12, src/parser.ts:12 to src/parser.ts:7\n"
+        )),
+        "{text}"
+    );
+    let arguments = serde_json::json!({"symbol": symbol, "source": sources[1]["source"]});
+    let (selected, _) = workspace_client::populated_answer(&client, "symbols", &arguments).await?;
+    client.cancel().await?;
+    server_task.await?;
+    let chosen = selected["symbols"][0]["sources"]
+        .as_array()
+        .ok_or_else(|| format!("selected: {selected:#}"))?;
+    assert_eq!(chosen.len(), 1, "{selected:#}");
+    assert_eq!(chosen[0]["source"], sources[1]["source"], "{selected:#}");
+    Ok(())
+}

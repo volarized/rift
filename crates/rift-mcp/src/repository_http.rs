@@ -1794,10 +1794,11 @@ async fn repository_stop_server(State(state): State<RepositoryRouterState>) -> S
 
 #[cfg(test)]
 mod tests {
-    /// An admission that may replace the oldest worktree and waits a few seconds.
+    /// An admission that may replace the oldest worktree. It waits for worktrees that start or
+    /// stop, which a loaded machine does slowly; no test claims how long.
     fn asked() -> super::Admission {
         super::Admission::Read {
-            deadline: super::Instant::now() + super::Duration::from_secs(5),
+            deadline: super::Instant::now() + super::Duration::from_secs(30),
         }
     }
 
@@ -2293,15 +2294,11 @@ mod tests {
         answer: &RepositorySymbol,
         name: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            answer.entry["candidates"][0]["symbol"]["name"], name,
-            "{:?}",
-            answer.entry
-        );
+        assert_eq!(answer.entry["name"], name, "{:?}", answer.entry);
         assert!(answer.entry.get("outcome").is_none());
-        assert_eq!(answer.entry["candidates"].as_array().map(Vec::len), Some(1));
+        assert_eq!(answer.entry["sources"].as_array().map(Vec::len), Some(1));
         let uri: rift_protocol::identity::SourceAddress =
-            serde_json::from_value(answer.entry["candidates"][0]["sources"][0]["uri"].clone())?;
+            serde_json::from_value(answer.entry["sources"][0]["source"].clone())?;
         assert_eq!(
             uri.target(),
             &rift_protocol::identity::SourceTarget::Path("lib.rs".into())
@@ -2462,9 +2459,7 @@ mod tests {
         let address = answer
             .structured_content
             .as_ref()
-            .and_then(|structured| {
-                structured["symbols"][0]["candidates"][0]["sources"][0]["uri"].as_str()
-            })
+            .and_then(|structured| structured["symbols"][0]["sources"][0]["source"].as_str())
             .ok_or_else(|| format!("a source address: {text}"))?
             .to_owned();
         Ok((text, address))
@@ -4186,11 +4181,7 @@ mod tests {
             drop(held);
             let started = tokio::time::Instant::now();
             let answer = tokio::time::timeout(readiness(&main), &mut asked).await??;
-            assert_eq!(
-                answer.entry["candidates"][0]["symbol"]["name"], "cedar",
-                "{:?}",
-                answer.entry
-            );
+            assert_eq!(answer.entry["name"], "cedar", "{:?}", answer.entry);
             rift_tracing::info!(elapsed = ?started.elapsed(), "the asked worktree answered");
         }
         stop_server(server).await
@@ -5334,7 +5325,7 @@ mod tests {
         let newest = extra.path().join("newest");
         let background = |activity| super::Admission::Background {
             activity,
-            deadline: super::Instant::now() + Duration::from_secs(1),
+            deadline: super::Instant::now() + Duration::from_secs(30),
         };
         let refusal = registry
             .workspace_cell(&newest, background(4_000))

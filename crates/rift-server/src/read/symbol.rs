@@ -4,11 +4,14 @@ use rift_error::RiftError;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
-use rift_protocol::symbol_read::SymbolUnavailableReason;
+use rift_protocol::symbol_read::{SYMBOL_CLOSEST_MAX, SymbolUnavailableReason};
 
 use rift_index::WorkspaceSymbolView;
 
 use super::ReadService;
+
+/// The most lines of code a source preview holds.
+const SYMBOL_PREVIEW_LINES: usize = 100;
 
 /// Whether the project tree a service serves holds one owner-qualified symbol.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,7 +106,7 @@ impl ReadService {
         let catalog = catalog
             .in_local_context(context)
             .map_err(|reason| symbol_read_error(reason.reason(), request))?;
-        let answer = catalog
+        let mut answer = catalog
             .read(request)
             .map_err(|reason| symbol_read_error(reason, request))?;
         if !catalog.is_complete() {
@@ -117,7 +120,130 @@ impl ReadService {
                 "declarations of this language lack identity, so other candidates may exist"
             );
         }
+        self.place_sources(&mut answer);
+        if answer.pagination.total == 0 {
+            answer.library = self.unread_library(&request.fqdn)?;
+            if answer.library.is_none() {
+                answer.closest = self.closest_to_missing(&request.fqdn)?;
+            }
+        }
         Ok(answer)
+    }
+
+    /// Sets the line where each local source of `answer` begins, read from the served file.
+    /// A source whose file the index does not hold keeps no line.
+    fn place_sources(&self, answer: &mut rift_protocol::symbol_read::SymbolCandidatesResult) {
+        for source in answer
+            .candidates
+            .iter_mut()
+            .flat_map(|candidate| candidate.sources.iter_mut())
+        {
+            let Some(range) = source.uri.range() else {
+                continue;
+            };
+            let Ok(path) = super::source_bytes::publication_path(&source.uri.without_range())
+            else {
+                continue;
+            };
+            if let Some(file) = self.index.file(&path) {
+                let text = file.source();
+                source.line = Some(rift_core::line::line_number_at(text, range.start));
+                let code = usize::try_from(range.start)
+                    .ok()
+                    .zip(usize::try_from(range.end).ok())
+                    .and_then(|(start, end)| text.get(start..end.min(text.len())));
+                if let Some(code) = code {
+                    let code = code.trim_end_matches('\n');
+                    source.lines =
+                        Some(u64::try_from(code.split('\n').count()).unwrap_or(u64::MAX));
+                    source.preview = Some(
+                        code.split('\n')
+                            .take(SYMBOL_PREVIEW_LINES)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The served symbols closest to `id` when the served tree has no symbol at `id`; empty
+    /// when it has one that the request's source or binding selection left out.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    pub(super) fn closest_to_missing(
+        &self,
+        id: &SymbolAddress,
+    ) -> Result<Vec<SymbolAddress>, RiftError> {
+        let view = self.index.symbol_view()?;
+        if view.objects().any(|(candidate, _)| candidate == id) {
+            return Ok(Vec::new());
+        }
+        Ok(closest_symbols(
+            id,
+            ClosestScope::Language,
+            view.objects().map(|(candidate, _)| candidate),
+        )
+        .into_iter()
+        .cloned()
+        .collect())
+    }
+
+    /// The standard library `id` belongs to when the served tree declares nothing in the
+    /// first module of `id`, with the version the dependency context names.
+    ///
+    /// The static analyzer records a use of such a symbol as an edge to that library with
+    /// no source, and the served tree holds no publication of the library, so a read finds
+    /// no candidate whether the symbol exists or not.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    pub(super) fn unread_library(
+        &self,
+        id: &SymbolAddress,
+    ) -> Result<Option<rift_protocol::symbol_read::SymbolLibrary>, RiftError> {
+        let Some(library) = rift_analysis::standard_library_of(id) else {
+            return Ok(None);
+        };
+        let path = id.path();
+        let Some(head) = path.module().first() else {
+            return Ok(None);
+        };
+        let module = id.with_path(&rift_protocol::identity::SymbolPath::declaration(
+            vec![head.clone()],
+            Vec::new(),
+        ))?;
+        let declared = self.index.symbol_view()?.objects().any(|(candidate, _)| {
+            candidate
+                .as_str()
+                .strip_prefix(module.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
+        });
+        if declared {
+            return Ok(None);
+        }
+        let context = self.dependency_context();
+        let version = context
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.manager == rift_dependency::STANDARD_LIBRARY_MANAGER
+                    && entry.name == library.name()
+            })
+            .and_then(|entry| match context.declared_version(entry) {
+                Some(declared)
+                    if declared.kind == rift_dependency::LanguageVersionKind::Minimum =>
+                {
+                    Some(format!(">={}", declared.value))
+                }
+                Some(declared) => Some(declared.value.clone()),
+                None => entry.version.clone(),
+            });
+        Ok(Some(rift_protocol::symbol_read::SymbolLibrary {
+            name: library.name().to_owned(),
+            version,
+        }))
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.
@@ -265,6 +391,63 @@ fn symbol_read_error(
         "symbols",
         &rift_protocol::symbol_read::SymbolReadErrorContext::symbol(request),
     )
+}
+
+/// The served symbols a missing address may be a misspelling of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClosestScope {
+    /// Every symbol of the language: the module of the address may be the misspelled part.
+    Language,
+    /// The symbols of the language and module of the address alone.
+    Module,
+}
+
+/// The served symbols in `scope` whose addresses come closest to `symbol`, nearest first: the
+/// same module, then the name ranking of `rift-ranking` (identifier match class, then shared
+/// trigrams of the name), then the address. Empty when `scope` holds no served symbol.
+pub(super) fn closest_symbols<'a>(
+    symbol: &rift_protocol::identity::SymbolAddress,
+    scope: ClosestScope,
+    symbols: impl Iterator<Item = &'a rift_protocol::identity::SymbolAddress>,
+) -> Vec<&'a rift_protocol::identity::SymbolAddress> {
+    let language = symbol.language();
+    let module = symbol.path().module().to_vec();
+    let wanted = symbol_name(symbol);
+    let matcher = rift_ranking::IdentifierMatcher::new(&wanted);
+    let wanted_trigrams = rift_ranking::trigram_set(&wanted);
+    let mut closest = Vec::with_capacity(SYMBOL_CLOSEST_MAX);
+    for id in symbols.filter(|id| id.language() == language) {
+        let same_module = id.path().module() == module;
+        if scope == ClosestScope::Module && !same_module {
+            continue;
+        }
+        let name = symbol_name(id);
+        let class = matcher
+            .matches(&name, &id.qualified_path().join("::"))
+            .map(|found| std::cmp::Reverse(found.class()));
+        let shared = rift_ranking::trigram_set(&name)
+            .intersection(&wanted_trigrams)
+            .count();
+        let rank = (same_module, class, shared);
+        let position = closest
+            .iter()
+            .position(
+                |(other_rank, other): &(_, &rift_protocol::identity::SymbolAddress)| {
+                    rank > *other_rank || (rank == *other_rank && id < *other)
+                },
+            )
+            .unwrap_or(closest.len());
+        if position < SYMBOL_CLOSEST_MAX {
+            closest.insert(position, (rank, id));
+            closest.truncate(SYMBOL_CLOSEST_MAX);
+        }
+    }
+    closest.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The last path segment of `id`, the name a ranking compares.
+fn symbol_name(id: &rift_protocol::identity::SymbolAddress) -> String {
+    id.qualified_path().last().cloned().unwrap_or_default()
 }
 
 #[cfg(test)]

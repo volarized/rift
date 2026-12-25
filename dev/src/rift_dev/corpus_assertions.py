@@ -18,13 +18,13 @@ from rift_dev.rift_test_client import (
     Json,
     JsonObject,
     array_value,
-    candidate_sources,
     git_directories,
     object_value,
     require,
     source_range,
     string_value,
     symbol_address,
+    symbol_sources,
 )
 
 SYMBOL_COUNT = 200
@@ -698,7 +698,7 @@ def churn_answer(
     if tool == "symbols":
         if identity is None:
             raise AssertionError("symbols require an established owner")
-        selected = candidate_sources(answer, symbol_address(identity))
+        selected = symbol_sources(answer, symbol_address(identity))
         require(len(selected) == 1, "symbols lost probe source")
         path, start, end = source_range(selected[0])
         require(path == probe_path, "symbols returned another probe path")

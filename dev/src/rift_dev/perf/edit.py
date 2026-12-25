@@ -46,8 +46,6 @@ from rift_dev.rift_test_client import (
     JsonObject,
     Server,
     ToolFailure,
-    array_value,
-    candidate_sources,
     git_directories,
     object_value,
     only_symbol,
@@ -55,6 +53,7 @@ from rift_dev.rift_test_client import (
     source_range,
     string_value,
     symbol_address,
+    symbol_sources,
 )
 
 Corpus = Literal["bun", "fastapi"]
@@ -278,13 +277,13 @@ def declaration(corpus: Corpus, step: int) -> tuple[str, bytes, str]:
 async def read_edit_syntax(
     client: Client,
     symbol: str,
-    revision: str,
+    previous_revision: str,
     path: str,
     content: bytes,
     start: int,
     end: int,
-) -> dict[str, int]:
-    """Acquire the complete edited contribution at the source read's revision."""
+) -> dict[str, Any]:
+    """Acquire the complete edited contribution at one revision after the write."""
     arguments: JsonObject = {
         "query": f"SELECT (<{symbol}> AS ?symbol) ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ "
         f"?element a :SyntaxElement; :of <{symbol}>; :index ?index; :kind ?kind; "
@@ -293,13 +292,16 @@ async def read_edit_syntax(
         "ORDER BY ?unit ?start ?index",
         "max_results": QUERY_MAX_RESULTS,
     }
-    selection = None
+    revision = selection = None
     parents: dict[int, int | None] = {}
     for page in range(1, CONTRIBUTION_PAGES_MAX + 1):
         arguments["page"] = page
         answer = await client.call("search", arguments)
         require(not answer.get("warnings"), "edited syntax requires complete coverage")
-        require(answer.get("revision") == revision, "edited syntax changed revision")
+        served = string_value(answer.get("revision"), "edited revision")
+        require(served != previous_revision, "edited source did not advance revision")
+        require(revision in (None, served), "edited syntax changed revision")
+        revision = served
         pagination = object_value(answer.get("pagination"), "syntax pagination")
         pages = number(pagination.get("pages"), "syntax pages")
         total = number(pagination.get("total"), "syntax total")
@@ -361,7 +363,11 @@ async def read_edit_syntax(
                 ),
                 "edited syntax omitted parent",
             )
-            return {"syntax_pages": pages, "syntax_elements": total}
+            return {
+                "revision": revision,
+                "syntax_pages": pages,
+                "syntax_elements": total,
+            }
     raise AssertionError("edited syntax exceeds page bound")
 
 
@@ -387,48 +393,28 @@ async def read_edit(
             require(
                 not result.get("warnings"), "edited source requires complete coverage"
             )
-            require(result.get("fqdn") == address, "edited source changed symbol")
-            revision = string_value(answer.get("revision"), "edited revision")
-            sources = candidate_sources(answer, address)
-            pagination = object_value(result.get("pagination"), "source pagination")
+            sources = symbol_sources(answer, address)
             if not sources:
                 require(
-                    set(result) == {"fqdn", "candidates", "pagination"}
-                    and pagination
-                    == {"page": 1, "pages": 0, "max_results": 10, "total": 0}
-                    and previous_revision is not None
-                    and revision == previous_revision,
-                    f"edited symbol absence is not from the pre-write revision: {answer}",
+                    set(result) == {"symbol", "sources", "closest"},
+                    f"edited symbol is neither served nor absent: {answer}",
                 )
                 attempts.append(json.dumps(answer, sort_keys=True))
                 attempt_count += 1
                 await asyncio.sleep(0.01)
                 continue
+            require(len(sources) == 1, "edited symbol requires one source")
+            require(result.get("name") == marker, "edited source changed marker")
             require(
-                revision != previous_revision, "edited source did not advance revision"
-            )
-            require(
-                len(array_value(result.get("candidates"), "symbol candidates"))
-                == len(sources)
-                == 1,
-                "edited source requires one candidate and source",
-            )
-            candidate = object_value(
-                array_value(result["candidates"], "symbol candidates")[0], "candidate"
-            )
-            require(
-                object_value(candidate.get("symbol"), "edited symbol").get("name")
-                == marker,
-                "edited source changed marker",
-            )
-            require(
-                pagination == {"page": 1, "pages": 1, "max_results": 10, "total": 1},
-                "edited source omitted candidate pages",
+                result.get("page") == result.get("pages") == 1,
+                "edited source omitted source pages",
             )
             source = sources[0]
             source_path, start, end = source_range(source)
             require(source_path == path, "edited source changed document")
-            data = await client.source(string_value(source.get("uri"), "source URI"))
+            data = await client.source(
+                string_value(source.get("source"), "source address")
+            )
             text = data.decode()
             require(
                 0 <= start < end <= len(content)
@@ -438,10 +424,9 @@ async def read_edit(
                 f"source read missed {marker}: {answer}",
             )
             syntax = await read_edit_syntax(
-                client, symbol, revision, path, content, start, end
+                client, symbol, previous_revision, path, content, start, end
             )
             return {
-                "revision": revision,
                 "warnings": result.get("warnings", []),
                 "attempts": list(attempts),
                 "retry_count": attempt_count,

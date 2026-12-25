@@ -21,7 +21,6 @@ from rift_dev.rift_test_client import (
     Client,
     JsonObject,
     Server,
-    candidate_sources,
     collector_line,
     gate_deadline,
     require,
@@ -29,6 +28,7 @@ from rift_dev.rift_test_client import (
     retained_directory,
     source_range,
     string_value,
+    symbol_sources,
     verify_version,
 )
 from rift_dev.trace import TEST_CASE_KEY, Collector, resource_attribute
@@ -80,8 +80,8 @@ async def symbol_read(client: Client, hit: JsonObject) -> None:
     """Read the observed identity and retain its original declaration location."""
     identity = symbol_fqdn(hit)
     answer = await client.call("symbols", {"symbol": identity})
-    sources = candidate_sources(answer, identity)
-    require(len(sources) == 1, f"expected one candidate source: {answer}")
+    sources = symbol_sources(answer, identity)
+    require(len(sources) == 1, f"expected one source: {answer}")
     source = sources[0]
     path, start, end = source_range(source)
     require(
@@ -93,7 +93,7 @@ async def symbol_read(client: Client, hit: JsonObject) -> None:
         f"symbol declaration changed range: {answer}",
     )
     require(
-        await client.source(string_value(source.get("uri"), "source URI"))
+        await client.source(string_value(source.get("source"), "source address"))
         == literal(hit, "source").encode(),
         f"symbol source disagrees with the selected declaration: {answer}",
     )

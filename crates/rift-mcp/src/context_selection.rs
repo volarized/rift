@@ -85,7 +85,7 @@ impl Workspace {
         // The production transport sends the worktree route on each request.
         let lock = crate::election::read_serving(&main).ok_or("serving repository")?;
         let upstream =
-            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(5), &main).await?;
+            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &main).await?;
         let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
         let (client, connection) =
             crate::proxy::proxied_client(&main, identity, upstream, vec![]).await?;
@@ -242,7 +242,12 @@ fn source_addresses(value: &Value, found: &mut Vec<SourceAddress>) -> TestResult
     Ok(())
 }
 
-fn live_addresses(answer: &CallToolResult) -> TestResult<Vec<SourceAddress>> {
+/// The source addresses of `answer`, structured and printed. `printed_required` is false for
+/// an answer whose text names places by path and line.
+fn live_addresses(
+    answer: &CallToolResult,
+    printed_required: bool,
+) -> TestResult<Vec<SourceAddress>> {
     let mut addresses = Vec::new();
     source_addresses(structured(answer)?, &mut addresses)?;
     assert!(!addresses.is_empty(), "{answer:?}");
@@ -258,7 +263,7 @@ fn live_addresses(answer: &CallToolResult) -> TestResult<Vec<SourceAddress>> {
         addresses.push(SourceAddress::parse(token)?);
         printed += 1;
     }
-    assert!(printed > 0, "{rendered}");
+    assert!(!printed_required || printed > 0, "{rendered}");
     Ok(addresses)
 }
 
@@ -277,7 +282,7 @@ async fn live_addresses_name_their_worktree_in_every_read_answer() -> TestResult
         ] {
             arguments["context"] = json!(context);
             let answer = workspace.call(tool, arguments).await?;
-            let addresses = live_addresses(&answer)?;
+            let addresses = live_addresses(&answer, tool != "edges")?;
             for address in addresses {
                 assert_eq!(address.namespace(), SourceNamespace::Local, "{address}");
                 assert_eq!(address.selector("worktree"), Some(worktree), "{address}");
@@ -290,7 +295,7 @@ async fn live_addresses_name_their_worktree_in_every_read_answer() -> TestResult
             json!({"from": "worktree=.", "to": "worktree=agent-a"}),
         )
         .await?;
-    let addresses = live_addresses(&changed)?;
+    let addresses = live_addresses(&changed, true)?;
     for address in &addresses {
         assert_eq!(address.namespace(), SourceNamespace::Local, "{address}");
         assert!(
@@ -316,7 +321,7 @@ async fn a_source_from_an_answer_reads_back_in_the_worktree_it_names() -> TestRe
         let first = workspace
             .call("symbols", json!({"symbol": SELECTED, "context": context}))
             .await?;
-        let source = live_addresses(&first)?
+        let source = live_addresses(&first, true)?
             .into_iter()
             .next()
             .ok_or("source of the first answer")?;
@@ -327,7 +332,7 @@ async fn a_source_from_an_answer_reads_back_in_the_worktree_it_names() -> TestRe
                 json!({"symbol": SELECTED, "context": context, "source": source.to_string()}),
             )
             .await?;
-        for address in live_addresses(&again)? {
+        for address in live_addresses(&again, true)? {
             assert_eq!(address.selector("worktree"), Some(worktree), "{address}");
         }
         let other = if worktree == "." { "agent-a" } else { "." };
