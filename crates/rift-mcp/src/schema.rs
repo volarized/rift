@@ -110,7 +110,10 @@ const GLOBAL_EXAMPLE_SEARCH: &str = concat!(
 /// examples because their source selection is independent of the search default.
 pub(crate) fn serve_global_examples(tools: &mut [rmcp::model::Tool]) {
     for tool in tools.iter_mut() {
-        if matches!(tool.name.as_ref(), "symbols" | "edges" | "flows") {
+        if matches!(
+            tool.name.as_ref(),
+            "symbols" | "edges" | "flows" | "sources"
+        ) {
             continue;
         }
         drop_local_examples(Arc::make_mut(&mut tool.input_schema));
@@ -313,7 +316,10 @@ mod tests {
             let examples = served.input_schema["examples"]
                 .as_array()
                 .expect("every tool lists examples");
-            if matches!(served.name.as_ref(), "symbols" | "edges" | "flows") {
+            if matches!(
+                served.name.as_ref(),
+                "symbols" | "edges" | "flows" | "sources"
+            ) {
                 assert_eq!(served.input_schema, declared.input_schema);
                 assert_eq!(served.output_schema, declared.output_schema);
                 let schema = serde_json::Value::Object(served.input_schema.as_ref().clone());
@@ -432,7 +438,10 @@ mod tests {
         let mut served = declared.clone();
         serve_global_examples(&mut served);
         for tool in &served {
-            if matches!(tool.name.as_ref(), "symbols" | "edges" | "flows") {
+            if matches!(
+                tool.name.as_ref(),
+                "symbols" | "edges" | "flows" | "sources"
+            ) {
                 let original = declared
                     .iter()
                     .find(|original| original.name == tool.name)
@@ -463,6 +472,7 @@ mod tests {
             ("feedback", "Send feedback"),
             ("flows", "Find flows"),
             ("search", "Search"),
+            ("sources", "Read sources"),
             ("symbols", "Read symbols"),
         ];
         let tools = tool_listing();
@@ -664,7 +674,7 @@ mod tests {
         reading.sort();
         let mut required = context_required_in(&two);
         required.sort();
-        assert_eq!(required, ["edges", "flows", "search", "symbols"]);
+        assert_eq!(required, ["edges", "flows", "search", "sources", "symbols"]);
         assert_eq!(required, reading);
         for name in &reading {
             assert!(super::tool_takes_context(name), "{name}");

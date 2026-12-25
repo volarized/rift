@@ -305,3 +305,183 @@ fn captured_profile_project() -> TestResult<tempfile::TempDir> {
 
     Ok(project)
 }
+
+#[tokio::test]
+async fn the_sources_tool_reads_files_and_ranges_as_pages_of_lines() -> TestResult {
+    use rmcp::model::CallToolRequestParams;
+
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("lib.rs"), "a\nb\nc\n")?;
+    let harness = unsupervised_server(directory.path()).await?;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(a), harness.server.clone().serve(b));
+    let client = client?;
+    let server = server?;
+    let call = |arguments: serde_json::Value| {
+        let arguments = arguments.as_object().cloned();
+        let mut request = CallToolRequestParams::new("sources");
+        request.arguments = arguments;
+        client.call_tool(request)
+    };
+
+    let answer = call(serde_json::json!({"source": [
+        "rift://source?namespace=local&path=lib.rs#2-5",
+        "rift://source?namespace=local&path=lib.rs",
+    ]}))
+    .await?;
+    assert_eq!(answer.is_error, Some(false));
+    let value = answer
+        .structured_content
+        .clone()
+        .ok_or("structured answer")?;
+    let sources = value["sources"].as_array().ok_or("sources")?;
+    assert_eq!(sources.len(), 2);
+    assert_eq!(
+        sources[0]["source"],
+        "rift://source?namespace=local&path=lib.rs#2-5"
+    );
+    assert_eq!(sources[0]["path"], "lib.rs");
+    assert_eq!(sources[0]["first_line"], 2);
+    assert_eq!(sources[0]["last_line"], 3);
+    assert_eq!(sources[0]["text"], "b\nc");
+    assert_eq!(sources[1]["first_line"], 1);
+    assert_eq!(sources[1]["last_line"], 3);
+    assert_eq!(sources[1]["text"], "a\nb\nc");
+    assert_eq!(
+        (sources[1]["page"].clone(), sources[1]["pages"].clone()),
+        (1.into(), 1.into())
+    );
+    let text = answer
+        .content
+        .iter()
+        .find_map(|block| block.as_text().map(|text| text.text.clone()))
+        .ok_or("text block")?;
+    assert!(
+        text.starts_with(
+            "rift://source?namespace=local&path=lib.rs#2-5 | lines 2-3 | page 1/1\ncontext: "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "\n\nb\nc\n\nrift://source?namespace=local&path=lib.rs | lines 1-3 | page 1/1\n"
+        ),
+        "{text}"
+    );
+
+    let paged = call(serde_json::json!({
+        "source": "rift://source?namespace=local&path=lib.rs",
+        "page": 2,
+        "max_results": 2,
+    }))
+    .await?
+    .structured_content
+    .ok_or("structured answer")?;
+    assert_eq!(paged["sources"][0]["first_line"], 3);
+    assert_eq!(paged["sources"][0]["text"], "c");
+    assert_eq!(paged["sources"][0]["pages"], 2);
+
+    for arguments in [
+        serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs", "page": 3, "max_results": 2}),
+        serde_json::json!({"source": "rift://source?namespace=local&path=missing"}),
+        serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs", "page": 0}),
+    ] {
+        let failed = call(arguments).await?;
+        assert_eq!(failed.is_error, Some(true), "{failed:?}");
+    }
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_sources_tool_reads_a_range_of_a_file_over_the_resource_bound() -> TestResult {
+    use rmcp::model::CallToolRequestParams;
+
+    let directory = tempfile::tempdir()?;
+    // Lines of 1000 bytes, more than twice the bytes one resource read returns.
+    let line = format!("{}\n", "x".repeat(999));
+    std::fs::write(directory.path().join("big.txt"), line.repeat(2200))?;
+    std::fs::write(
+        directory.path().join("rift.toml"),
+        "[search.text]\nlarge_files = 'skip'\n",
+    )?;
+    let server =
+        super::RiftMcp::build_settled(directory.path(), super::WorkspaceIndexLimits::default())
+            .await?;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(a), server.serve(b));
+    let client = client?;
+    let server = server?;
+    let mut request = CallToolRequestParams::new("sources");
+    request.arguments = serde_json::json!({
+        "source": "rift://source?namespace=local&path=big.txt#1500000-1501000",
+    })
+    .as_object()
+    .cloned();
+    let answer = client.call_tool(request).await?;
+    assert_eq!(answer.is_error, Some(false), "{answer:?}");
+    let value = answer.structured_content.ok_or("structured answer")?;
+    assert_eq!(value["sources"][0]["first_line"], 1501);
+    assert_eq!(value["sources"][0]["last_line"], 1501);
+    assert_eq!(value["sources"][0]["text"], "x".repeat(999));
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_sources_tool_reads_a_live_address_in_the_worktree_of_the_context() -> TestResult {
+    use rift_history::fixture::{commit_all, git, init};
+    use rmcp::model::CallToolRequestParams;
+
+    let directory = tempfile::tempdir()?;
+    let main = directory.path().canonicalize()?;
+    init(&main);
+    std::fs::write(main.join("lib.rs"), "main bytes\n")?;
+    commit_all(&main, "add library");
+    let agent = main.join(".claude/worktrees/agent-a");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/agent",
+            agent.to_str().ok_or("worktree path")?,
+            "HEAD",
+        ],
+    );
+    std::fs::write(agent.join("lib.rs"), "agent bytes\n")?;
+    let server =
+        super::RiftMcp::build_settled(&main, super::WorkspaceIndexLimits::default()).await?;
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (client, server) = tokio::join!(().serve(a), server.serve(b));
+    let client = client?;
+    let server = server?;
+    let read = |context: Option<&str>| {
+        let mut arguments =
+            serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs"});
+        if let Some(context) = context {
+            arguments["context"] = context.into();
+        }
+        let mut request = CallToolRequestParams::new("sources");
+        request.arguments = arguments.as_object().cloned();
+        client.call_tool(request)
+    };
+    let answer = read(Some("worktree=agent-a")).await?;
+    assert_eq!(answer.is_error, Some(false), "{answer:?}");
+    let value = answer.structured_content.ok_or("structured answer")?;
+    assert_eq!(value["sources"][0]["text"], "agent bytes");
+    assert_eq!(
+        value["sources"][0]["source"],
+        "rift://source?namespace=local&worktree=agent-a&path=lib.rs"
+    );
+    let answer = read(Some("worktree=.")).await?;
+    let value = answer.structured_content.ok_or("structured answer")?;
+    assert_eq!(value["sources"][0]["text"], "main bytes");
+    client.cancel().await?;
+    server.cancel().await?;
+    Ok(())
+}

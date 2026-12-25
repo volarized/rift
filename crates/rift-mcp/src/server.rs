@@ -2226,6 +2226,39 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
+    #[doc = "Reads the code at a source address: a whole file or a byte range of it.\n\nPass one address or a list of up to 100. The answers of the other tools contain these addresses."]
+    #[tool(title = "Read sources", annotations(read_only_hint = true))]
+    async fn sources(
+        &self,
+        Parameters(params): Parameters<rift_protocol::mcp_sources::SourcesParams>,
+    ) -> Result<Json<rift_protocol::mcp_sources::SourcesToolResult>, ToolFailure> {
+        if params.page == 0
+            || params.max_results == 0
+            || params.max_results > rift_protocol::mcp_sources::SOURCES_MAX_RESULTS
+        {
+            let field = if params.page == 0 {
+                "page"
+            } else {
+                "max_results"
+            };
+            return Err(errors::mcp::parameter_invalid()
+                .tool("sources")
+                .field(field)
+                .accepted("page from 1 and max_results from 1 to 10000")
+                .mcp()
+                .tool_failure(wire::ErrorPhase::Read));
+        }
+        let (commit, context, worktree) = self
+            .call_context_worktree(params.context.as_ref())
+            .await
+            .map_err(candidates::read_failure)?;
+        let mut answer = self
+            .read_sources(&params, commit.as_ref(), &worktree)
+            .await?;
+        answer.context = Some(context);
+        Ok(Json(answer))
+    }
+
     /// Finds the paths from one symbol to another along their edges, shortest first.
     ///
     /// Each step names the kind of the edge that reaches it. `page` and `max_results` page the
@@ -5275,7 +5308,7 @@ mod tests {
             "{text}"
         );
         let tools = RiftMcp::tool_router().list_all();
-        for name in ["search", "symbols", "change", "edges", "flows"] {
+        for name in ["search", "symbols", "sources", "change", "edges", "flows"] {
             assert!(
                 tools.iter().any(|tool| tool.name == name),
                 "the served surface must carry {name}"
@@ -7389,7 +7422,9 @@ done
                 .iter()
                 .map(|tool| tool.name.as_ref())
                 .collect::<Vec<_>>(),
-            ["change", "edges", "feedback", "flows", "search", "symbols"]
+            [
+                "change", "edges", "feedback", "flows", "search", "sources", "symbols"
+            ]
         );
         assert!(tools.iter().all(|tool| tool.output_schema.is_some()));
 
