@@ -32,6 +32,10 @@ pub struct WorkspaceMap {
     /// Git state and index state when it answers. Absent outside a Git repository.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worktrees: Vec<MapWorktree>,
+    /// The number of newest worktrees the server keeps indexed, the `server.workspaces`
+    /// value of `rift.toml`. Absent when the server states no worktrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_limit: Option<u32>,
     /// Per-language totals and effective settings. Indexed languages come first; each
     /// group is sorted by language identity. Absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -86,8 +90,25 @@ pub struct MapWorktree {
     /// Full commit id that `HEAD` names. Absent on an unborn branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// Whether the serving process holds a complete index for this worktree.
-    pub indexed: bool,
+    /// Where this worktree stands in the index.
+    pub state: MapWorktreeState,
+}
+
+/// Where one worktree stands in the index.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "state")]
+pub enum MapWorktreeState {
+    /// The index matches the live files.
+    Indexed,
+    /// A build runs.
+    Indexing {
+        /// Share of the build that is done, from 0 to 100.
+        percent: u8,
+    },
+    /// The worktree waits for its build.
+    Queued,
+    /// The worktree has no index.
+    NotIndexed,
 }
 
 /// One package the workspace depends on, with the kind of version stated for it and the
@@ -250,11 +271,17 @@ pub struct MapRecommendation {
     pub install: Option<String>,
     /// Exact `rift config set` commands, one per property, run in order and quoted for this
     /// server's operating system. A new profile's `root` comes first.
-    #[schemars(
-        length(min = 1, max = MAP_RECOMMENDATION_COMMANDS_MAX),
-        inner(length(min = 1))
-    )]
+    /// Absent when a name or path has a character outside letters, digits, `.`, `_`, `/` and
+    /// `-`, which `settings` carries instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAP_RECOMMENDATION_COMMANDS_MAX), inner(length(min = 1)))]
     pub commands: Vec<String>,
+    /// The `property = value` lines to write into `rift.toml` by hand, values as JSON strings,
+    /// when a name or path is not plain enough for a printed command. No command is printed
+    /// for it. Absent when `commands` applies the recommendation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAP_RECOMMENDATION_COMMANDS_MAX), inner(length(min = 1)))]
+    pub settings: Vec<String>,
 }
 
 /// Resolved references reaching from one listed module into another.
@@ -312,6 +339,7 @@ mod tests {
         WorkspaceMap {
             revision: TreeRevision("4e1b6c1ab5d6ddbd.1764460800000123".to_owned()),
             worktrees: Vec::new(),
+            worktree_limit: None,
             languages: vec![MapLanguage::indexed(
                 Language::from_identity_segment("rust").expect("rust language"),
                 214,
@@ -389,13 +417,14 @@ mod tests {
         let mut snapshot = map();
         let commands = vec![
             "rift config set profiles.docs.root docs".to_owned(),
-            "rift config set profiles.docs.languages.typescript.lsp.command \"['typescript-language-server', '--stdio']\"".to_owned(),
+            "rift config set profiles.docs.languages.typescript.lsp.package_manager npm".to_owned(),
         ];
         snapshot.recommendations.push(MapRecommendation {
             language: Language::from_identity_segment("typescript").expect("language identity"),
             root: "docs".to_owned(),
             install: None,
             commands: commands.clone(),
+            settings: Vec::new(),
         });
         let mut value = serde_json::to_value(&snapshot).expect("map serializes");
         assert_eq!(

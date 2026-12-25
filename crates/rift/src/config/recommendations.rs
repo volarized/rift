@@ -197,7 +197,7 @@ mod tests {
             local_executable(root.path(), "node_modules/.bin/typescript-language-server")?,
             local_executable(root.path(), ".venv/bin/pyright-langserver")?,
         ];
-        for folder in ["docs", "docs space"] {
+        for folder in ["docs", "docs-two"] {
             let project = root.path().join(folder);
             std::fs::create_dir(&project)?;
             std::fs::write(project.join("package.json"), "{}")?;
@@ -223,7 +223,7 @@ mod tests {
             "{output}"
         );
         assert!(
-            output.contains("rift config set profiles.project-1.root 'docs space'"),
+            output.contains("rift config set profiles.docs-two.root docs-two"),
             "{output}"
         );
         let commands: Vec<_> = output
@@ -238,10 +238,10 @@ mod tests {
         let primary = rift_server::load_configuration(root.path())?;
         assert_eq!(primary.projects["project-1"], "reserved");
         assert_eq!(primary.profiles["docs"].root, "docs");
-        assert_eq!(primary.profiles["project-1"].root, "docs space");
+        assert_eq!(primary.profiles["docs-two"].root, "docs-two");
         assert!(primary.languages["python"].lsp.is_some());
         assert!(primary.languages["typescript"].lsp.is_some());
-        for folder in ["docs", "docs space"] {
+        for folder in ["docs", "docs-two"] {
             assert!(
                 rift_server::load_configuration(&root.path().join(folder))?.languages["typescript"]
                     .lsp
@@ -256,7 +256,7 @@ mod tests {
                 "python . main.py configured",
                 "typescript . main.ts configured",
                 "typescript docs docs/page.ts configured",
-                "typescript docs space docs space/page.ts configured",
+                "typescript docs-two docs-two/page.ts configured",
             ]
         );
         assert!(!configured.contains("rift config set"), "{configured}");
@@ -314,9 +314,10 @@ mod tests {
                     language: language.to_owned(),
                     root: root.to_owned(),
                     origin: origin.to_owned(),
+                    settings: Vec::new(),
                     status: LspRecommendationStatus::Missing {
                         program: "typescript-language-server".to_owned(),
-                        install: install.to_owned(),
+                        install: Some(install.to_owned()),
                         commands: commands.iter().map(|&command| command.to_owned()).collect(),
                         scope: if root == "." {
                             SearchScope::Local
@@ -555,6 +556,34 @@ mod tests {
         Ok(())
     }
 
+    /// A project folder outside the plain set prints the setting lines and no command.
+    #[test]
+    fn test_hostile_project_folder_prints_settings_and_no_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("main.py"), "answer = 1\n")?;
+        let output = render_items(
+            root.path(),
+            vec![rift_server::LspRecommendation {
+                language: "python".to_owned(),
+                root: "a&b".to_owned(),
+                origin: "main.py".to_owned(),
+                settings: vec![
+                    r#""languages.python.lsp.embedded" = "ty" in project folder "a&b\nc""#
+                        .to_owned(),
+                ],
+                status: LspRecommendationStatus::Embedded {
+                    engine: EmbeddedEngine::Ty,
+                    commands: Vec::new(),
+                    scope: SearchScope::Local,
+                },
+            }],
+        )?;
+        assert!(output.contains("set in rift.toml: "), "{output}");
+        assert!(!output.contains("rift config set"), "{output}");
+        Ok(())
+    }
+
     /// The embedded engine recommendation prints the engine, not an executable to install,
     /// and its command writes `lsp.embedded` through `rift config set`. Regression for
     /// "executable unavailable: ty; install it" beside the engine this build embeds.
@@ -571,6 +600,7 @@ mod tests {
                 language: "python".to_owned(),
                 root: ".".to_owned(),
                 origin: "main.py".to_owned(),
+                settings: Vec::new(),
                 status: LspRecommendationStatus::Embedded {
                     engine: EmbeddedEngine::Ty,
                     commands: vec![command.to_owned()],
@@ -679,17 +709,13 @@ mod tests {
             format!("[projects]\nregistered = {saved}\n"),
         )?;
         let output = recommend(root.path())?.text()?;
-        let command = output
+        assert!(!output.contains("rift config set"), "{output}");
+        let setting = output
             .lines()
             .map(str::trim)
-            .find(|line| line.contains("rift config set"))
+            .find(|line| line.starts_with("set in rift.toml: "))
             .ok_or("project recommendation missing")?;
-        assert!(!command.contains("&&"), "{command}");
-        assert!(!command.contains("cd "), "{command}");
-        assert!(
-            command.contains(registered.to_string_lossy().as_ref()),
-            "{command}"
-        );
+        assert!(setting.contains("registered workspace"), "{setting}");
         Ok(())
     }
 
@@ -737,22 +763,16 @@ mod tests {
                     .to_owned(),
             ]
         );
-        let command = output
+        assert!(!output.contains("--path"), "{output}");
+        let setting = output
             .lines()
             .map(str::trim)
-            .find(|line| line.starts_with("rift config set") && line.contains("--path"))
+            .find(|line| line.starts_with("set in rift.toml: "))
             .ok_or("project recommendation missing")?;
-        assert!(!command.contains("profiles."), "{command}");
-        assert!(!command.contains("&&"), "{command}");
-        assert!(!command.contains("cd "), "{command}");
-        apply_recommendation(root.path(), command)?;
+        assert!(setting.contains("in project folder"), "{setting}");
+        assert!(!setting.contains("&&"), "{setting}");
         assert_eq!(std::fs::read_to_string(primary_path)?, original);
         assert!(!profile.join("rift.toml").exists());
-        assert!(
-            rift_server::load_configuration(&registered)?.languages["typescript"]
-                .lsp
-                .is_some()
-        );
         assert!(
             rift_server::load_configuration(root.path())?.profiles["docs"]
                 .languages

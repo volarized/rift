@@ -2,6 +2,7 @@
 
 mod history;
 mod state;
+mod worktree_state;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) use state::write_counts;
 pub use state::{IndexInfo, SharedIndex, WorkspaceIndexInfo, current_info, info, served_info};
+pub use worktree_state::{
+    WorktreeEntry, WorktreeRecord, WorktreeState, set_worktree_activity, set_worktree_state,
+    unix_millis, worktree_states, write_worktree_record,
+};
 
 use crate::{BuildCheckout, WorkspaceStorage};
 

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use rift_core::acceptance::{ConfigurationEnvironment, accept_configuration_naming};
 use rift_core::constants::WORKSPACE_CONFIGURATION_FILE;
+use rift_core::is_command_word;
 use rift_core::line::{LineEnding, lines_inclusive};
 use rift_error::{RiftError, errors};
 use rift_protocol::configuration::{CONFIGURATION_FILE_BYTES_MAX, WorkspaceConfiguration};
@@ -194,15 +195,30 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
         ServerAction::Restarted { .. } | ServerAction::Unchanged => {}
         ServerAction::Skipped {
             main: Some(main), ..
-        } => lines.extend([
-            StatusLine::new(Glyph::Hint)
-                .text("Nothing restarted. The server reads rift.toml of the main worktree only:"),
-            StatusLine::bare(),
-            StatusLine::bare().plain("    ").command(format!(
-                "rift config set {property} {value} --path {}",
-                command_folder(main)
-            )),
-        ]),
+        } => {
+            let main = command_folder(main);
+            let plain = [property, value, main.as_str()]
+                .into_iter()
+                .all(is_command_word);
+            let hint = StatusLine::new(Glyph::Hint);
+            if plain {
+                lines.extend([
+                    hint.text(
+                        "Nothing restarted. The server reads rift.toml of the main worktree only:",
+                    ),
+                    StatusLine::bare(),
+                    StatusLine::bare()
+                        .plain("    ")
+                        .command(format!("rift config set {property} {value} --path {main}")),
+                ]);
+            } else {
+                lines.push(
+                    hint.text("Nothing restarted. The server reads rift.toml of the main worktree only; set ")
+                        .value(format!("{property} = {value}"))
+                        .text(" there."),
+                );
+            }
+        }
         ServerAction::NotRunning => lines.push(
             StatusLine::new(Glyph::Idle)
                 .text("No rift server runs for ")
@@ -321,6 +337,9 @@ pub(crate) struct RecommendationDocument {
     /// The `rift config set` commands, one per property, that apply the recommendation, in
     /// order. Empty when nothing is to change.
     commands: Vec<String>,
+    /// The `property = value` lines to write by hand, values as JSON strings, when a name or
+    /// path is not plain enough for a printed command. Empty when `commands` applies.
+    settings: Vec<String>,
 }
 
 impl RecommendationDocument {
@@ -334,6 +353,7 @@ impl RecommendationDocument {
             server,
             install: recommendation.status.install().map(str::to_owned),
             commands: recommendation.status.commands().to_vec(),
+            settings: recommendation.settings.clone(),
         }
     }
 }
@@ -506,10 +526,10 @@ fn grouped_recommendation_lines(
         let mut installs_above = BTreeSet::new();
         // Install every root's server before selecting any engine in this language.
         for member in &members {
-            if let LspRecommendationStatus::Missing { install, .. } = &member.status {
-                if seen.insert(install.as_str()) {
+            if let Some(install) = member.status.install() {
+                if seen.insert(install) {
                     lines.push(StatusLine::bare().plain("    ").command(install));
-                } else if previous_groups.contains(install.as_str()) {
+                } else if previous_groups.contains(install) {
                     installs_above.insert(member.root.as_str());
                 }
             }
@@ -527,6 +547,14 @@ fn grouped_recommendation_lines(
                     lines.push(StatusLine::bare().plain("    ").command(command));
                 } else if previous_groups.contains(command.as_str()) {
                     listed_above.insert(member.root.as_str());
+                }
+            }
+        }
+        for member in &members {
+            for setting in &member.settings {
+                if seen.insert(setting.as_str()) {
+                    lines
+                        .push(StatusLine::bare().plain(format!("    set in rift.toml: {setting}")));
                 }
             }
         }
@@ -1231,6 +1259,7 @@ fn line_ending(raw: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::style::rendered;
 
     #[test]
     fn test_stopped_build_reports_forty_percent_and_the_next_start() {
@@ -1244,6 +1273,45 @@ mod tests {
             build_stopped_line(&build).render(OutputStyle::plain()),
             "✋ Index build stopped at 40%; the new server starts it again"
         );
+    }
+
+    #[test]
+    fn test_main_worktree_command_prints_only_for_plain_words() {
+        let hint = |main: &str, value: &str| {
+            let written = Written {
+                path: PathBuf::from(main).join("rift.toml"),
+                folder: PathBuf::from("/work/example-project"),
+                property: "server.workspaces".to_owned(),
+                value: value.to_owned(),
+                keys: keys(),
+                application: Application::ServerStart,
+            };
+            let server = ServerAction::Skipped {
+                running: None,
+                main: Some(PathBuf::from(main)),
+            };
+            rendered(
+                &written_lines(&written, &server, OutputStyle::plain()),
+                OutputStyle::plain(),
+            )
+        };
+        let plain = hint("/work/main", "19");
+        assert!(
+            plain.ends_with("    rift config set server.workspaces 19 --path /work/main\n"),
+            "{plain}"
+        );
+        for (main, value) in [
+            ("/work/a;touch x", "19"),
+            ("/work/a b", "19"),
+            ("/work/main", "\"a b\""),
+            ("/work/main", "-1"),
+            ("/work/a\nb", "19"),
+        ] {
+            let text = hint(main, value);
+            assert!(!text.contains("rift config set"), "{text}");
+            assert_eq!(text.matches("Nothing restarted").count(), 1, "{text:?}");
+            assert!(text.ends_with(" there.\n"), "{text:?}");
+        }
     }
 
     fn disable(user: bool) -> ConfigCommand {

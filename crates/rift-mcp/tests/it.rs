@@ -22,6 +22,8 @@ mod search_traversal;
 mod skills_extension;
 mod source_exclusion;
 mod surface_validation;
+#[cfg(not(windows))]
+mod worktree_indexing;
 
 mod announced_work;
 mod fake_engine;

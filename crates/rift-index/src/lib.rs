@@ -75,13 +75,7 @@ pub struct IndexLayer;
 mod test_occurrences;
 
 #[cfg(test)]
-fn test_capture(text: &str) -> rift_core::FileKey {
-    let file = tempfile::NamedTempFile::new().expect("fixture file");
-    std::fs::write(file.path(), text).expect("fixture bytes");
-    rift_core::FileKey::captured(
-        file.path(),
-        rift_protocol::file_identity::FileIdentity::Stat(rift_core::FileStat::of(
-            &file.as_file().metadata().expect("fixture stat"),
-        )),
-    )
-}
+#[path = "../../rift-analysis/src/test_capture/key.rs"]
+mod fixture_key;
+#[cfg(test)]
+use fixture_key::captured_key as test_capture;

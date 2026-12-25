@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use rift_core::is_command_word;
 use rift_dependency::{JvmBuildFile, JvmBuildSystem};
 use rift_error::{RiftError, errors};
 use rift_index::WorkspaceSourcePolicy;
@@ -26,6 +27,10 @@ pub struct LspRecommendation {
     pub origin: String,
     /// Existing configuration, executable availability, or an apply command.
     pub status: LspRecommendationStatus,
+    /// The `property = value` lines to write by hand when a name or path in the apply
+    /// commands is not a plain command word: no runnable command is printed then. Values are
+    /// JSON strings, so no control character reaches a line. Empty otherwise.
+    pub settings: Vec<String>,
 }
 
 /// Whether a detected language needs a configuration change.
@@ -45,8 +50,9 @@ pub enum LspRecommendationStatus {
     Missing {
         /// Executable the install command provides.
         program: String,
-        /// Native shell command that installs the executable for the project.
-        install: String,
+        /// Native shell command that installs the executable for the project; absent when a
+        /// folder or toolchain name is not a plain command word.
+        install: Option<String>,
         /// Native shell commands, one `rift config set` per property, that select the
         /// installed executable.
         commands: Vec<String>,
@@ -91,7 +97,7 @@ impl LspRecommendationStatus {
     #[must_use]
     pub fn install(&self) -> Option<&str> {
         match self {
-            Self::Missing { install, .. } => Some(install),
+            Self::Missing { install, .. } => install.as_deref(),
             _ => None,
         }
     }
@@ -443,7 +449,7 @@ enum Selection {
     Missing {
         manager: LspPackageManager,
         program: String,
-        install: String,
+        install: Option<String>,
     },
     /// An engine this build links in.
     Embedded(EmbeddedEngine),
@@ -459,13 +465,10 @@ impl Selection {
             }
             Self::Command { program, arguments } => (
                 LspProperty::Command,
-                format!(
-                    "[{}]",
+                toml_array(
                     std::iter::once(program)
                         .chain(arguments)
-                        .map(|part| toml_string(part))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                        .map(String::as_str),
                 ),
             ),
             Self::Embedded(engine) => (LspProperty::Embedded, embedded_name(*engine).to_owned()),
@@ -503,33 +506,29 @@ impl Selection {
 /// is `relative` to the primary project or an absolute registered folder. npm and Bun skip the
 /// workspace's lifecycle scripts and still link `node_modules/.bin`. A Rust project's pinned
 /// toolchain receives the component. uv has none: Python falls back to the embedded engine.
+/// `None` when a folder or toolchain name is not a plain command word: no command is printed
+/// for it.
 fn install_command(manager: LspPackageManager, root: &Path, relative: &str) -> Option<String> {
     let directory = |flag: &str| {
         if relative == "." {
-            String::new()
+            Some(String::new())
         } else {
-            format!(" {flag} {}", quote(relative))
+            is_command_word(relative).then(|| format!(" {flag} {relative}"))
         }
     };
     match manager {
-        LspPackageManager::Cargo => Some(
-            crate::package_manager::rust_toolchain_channel(root).map_or_else(
-                || "rustup component add rust-analyzer".to_owned(),
-                |channel| {
-                    format!(
-                        "rustup component add --toolchain {} rust-analyzer",
-                        quote(&channel)
-                    )
-                },
-            ),
-        ),
+        LspPackageManager::Cargo => match crate::package_manager::rust_toolchain_channel(root) {
+            None => Some("rustup component add rust-analyzer".to_owned()),
+            Some(channel) => is_command_word(&channel)
+                .then(|| format!("rustup component add --toolchain {channel} rust-analyzer")),
+        },
         LspPackageManager::Npm => Some(format!(
             "npm install --ignore-scripts{} --save-dev typescript-language-server typescript",
-            directory("--prefix")
+            directory("--prefix")?
         )),
         LspPackageManager::Bun => Some(format!(
             "bun add --ignore-scripts{} --dev typescript-language-server typescript",
-            directory("--cwd")
+            directory("--cwd")?
         )),
         LspPackageManager::Uv => None,
     }
@@ -609,10 +608,13 @@ impl Candidate {
             return None;
         };
         let manager = crate::package_manager::detect(self.language, root)?;
+        if matches!(manager, LspPackageManager::Uv) {
+            return None;
+        }
         Some(Selection::Missing {
             manager,
             program: self.program.to_owned(),
-            install: install_command(manager, root, relative)?,
+            install: install_command(manager, root, relative),
         })
     }
 }
@@ -726,6 +728,7 @@ fn append_pending(
 ) -> Result<(), RiftError> {
     let mut bytes = 0_u64;
     for item in pending {
+        let mut settings = Vec::new();
         let status = match item.outcome {
             Outcome::Decided(status) => status,
             Outcome::Selected {
@@ -748,18 +751,14 @@ fn append_pending(
                 let (property, value) = selected.lsp();
                 let folder = directory
                     .as_deref()
-                    .map(|directory| format!("--path {}", quote(&written_folder(root, directory))));
-                let commands = commands(&item.language, target, property, &value)
-                    .into_iter()
-                    .map(|command| match &folder {
-                        Some(folder) => format!("{command} {folder}"),
-                        None => command,
-                    })
-                    .collect();
-                selected.status(commands, scope)
+                    .map(|directory| written_folder(root, directory));
+                let apply = commands(&item.language, target, property, &value, folder.as_deref());
+                settings = apply.settings;
+                selected.status(apply.commands, scope)
             }
         };
         let recommendation = LspRecommendation {
+            settings,
             language: item.language,
             root: item.relative,
             origin: item.origin,
@@ -780,9 +779,12 @@ fn append_recommendation(
     let command_bytes = match &recommendation.status {
         status @ (LspRecommendationStatus::Available { .. }
         | LspRecommendationStatus::Embedded { .. }
-        | LspRecommendationStatus::Missing { .. }) => {
-            status.steps().iter().map(|step| step.len()).sum()
-        }
+        | LspRecommendationStatus::Missing { .. }) => status
+            .steps()
+            .iter()
+            .map(|step| step.len())
+            .chain(recommendation.settings.iter().map(String::len))
+            .sum(),
         _ if selection == RecommendationSelection::Available => return Ok(()),
         _ => 0,
     };
@@ -893,37 +895,132 @@ enum Outcome {
     },
 }
 
-/// The `rift config set <property> <value>` commands, one per property, that write `property`
-/// of the `lsp` table for `language`; a new profile's `root` comes first, since a profile
-/// without a root is refused.
-fn commands(language: &str, target: Target<'_>, property: LspProperty, value: &str) -> Vec<String> {
-    let key = property.key();
-    let mut writes = Vec::with_capacity(MAP_RECOMMENDATION_COMMANDS_MAX);
-    let lsp = match target {
-        Target::Project => format!("languages.{language}.lsp.{key}"),
-        Target::Profile { name } => format!("profiles.{name}.languages.{language}.lsp.{key}"),
-        Target::NewProfile { name, root } => {
-            writes.push((format!("profiles.{name}.root"), root));
-            format!("profiles.{name}.languages.{language}.lsp.{key}")
-        }
-    };
-    writes.push((lsp, value));
-    writes
-        .into_iter()
-        .map(|(property, value)| format!("rift config set {} {}", quote(&property), quote(value)))
-        .collect()
+/// How one recommendation's `lsp` property is written.
+struct Apply {
+    /// The `rift config set <property> <value>` commands, one per property; a new profile's
+    /// `root` comes first, since a profile without a root is refused. Empty when a word is
+    /// not plain.
+    commands: Vec<String>,
+    /// The `property = value` lines to write by hand when no command is printed.
+    settings: Vec<String>,
 }
 
-/// Prefer a TOML literal string so ordinary values survive PowerShell's native argument
-/// passing. Otherwise use a basic string, escaping DEL as well as JSON control characters.
-fn toml_string(value: &str) -> String {
-    if !value.contains('\'') && !value.chars().any(char::is_control) {
-        format!("'{value}'")
-    } else {
-        serde_json::to_string(value)
-            .unwrap_or_else(|_| unreachable!("strings always serialize"))
-            .replace('\u{7f}', "\\u007F")
+/// The commands, or the settings when any property, value or folder is not a plain command
+/// word, that write `property` of the `lsp` table for `language` in `folder`, the registered
+/// project's `--path`.
+fn commands(
+    language: &str,
+    target: Target<'_>,
+    property: LspProperty,
+    value: &str,
+    folder: Option<&str>,
+) -> Apply {
+    let key = property.key();
+    let mut writes: Vec<(Vec<String>, &str)> = Vec::with_capacity(MAP_RECOMMENDATION_COMMANDS_MAX);
+    let lsp = match target {
+        Target::Project => vec!["languages", language, "lsp", key],
+        Target::Profile { name } => vec!["profiles", name, "languages", language, "lsp", key],
+        Target::NewProfile { name, root } => {
+            writes.push((["profiles", name, "root"].map(str::to_owned).to_vec(), root));
+            vec!["profiles", name, "languages", language, "lsp", key]
+        }
+    };
+    writes.push((lsp.into_iter().map(str::to_owned).collect(), value));
+    let plain = writes
+        .iter()
+        .all(|(parts, value)| is_command_word(&parts.join(".")) && is_command_word(value))
+        && folder.is_none_or(is_command_word);
+    if plain {
+        let suffix = folder.map_or_else(String::new, |folder| format!(" --path {folder}"));
+        return Apply {
+            commands: writes
+                .into_iter()
+                .map(|(parts, value)| {
+                    format!("rift config set {} {value}{suffix}", parts.join("."))
+                })
+                .collect(),
+            settings: Vec::new(),
+        };
     }
+    let place = folder.map_or_else(String::new, |folder| {
+        format!(" # in project folder {}", json_string(folder))
+    });
+    Apply {
+        commands: Vec::new(),
+        settings: writes
+            .into_iter()
+            .map(|(parts, value)| {
+                let is_list = parts
+                    .last()
+                    .is_some_and(|last| last == LspProperty::Command.key());
+                format!(
+                    "{} = {}{place}",
+                    toml_key(&parts),
+                    toml_value(value, is_list)
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The dotted TOML key of `parts`, each part quoted only when it is not a bare key.
+fn toml_key(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| toml_edit::Key::new(part.as_str()).to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// `value` as the TOML value of a `rift.toml` line, on one line: an array of strings for a
+/// list property, whose text is already an array literal, and a string otherwise.
+fn toml_value(value: &str, is_list: bool) -> String {
+    if is_list
+        && let Ok(toml::Value::Array(items)) = value.parse::<toml::Value>()
+        && let Some(words) = items
+            .iter()
+            .map(toml::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+    {
+        return toml_array(words);
+    }
+    toml_string(value)
+}
+
+/// `text` as one TOML string written by the `toml_writer` serializer: a literal string when
+/// the text allows it (it survives PowerShell argument passing), a basic string with escapes
+/// otherwise. Never a multi-line string, so a value stays on one line.
+fn toml_string(text: &str) -> String {
+    use toml_writer::ToTomlValue as _;
+    let builder = toml_writer::TomlStringBuilder::new(text);
+    builder
+        .as_literal()
+        .unwrap_or_else(|| builder.as_basic())
+        .to_toml_value()
+}
+
+/// `words` as a one-line TOML array of strings written by the `toml_writer` serializer.
+fn toml_array<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
+    use toml_writer::TomlWrite as _;
+    let mut out = String::new();
+    let written = (|| {
+        out.open_array()?;
+        for (index, word) in words.into_iter().enumerate() {
+            if index > 0 {
+                out.val_sep()?;
+                out.space()?;
+            }
+            out.push_str(&toml_string(word));
+        }
+        out.close_array()
+    })();
+    written.unwrap_or_else(|_| unreachable!("writing to a String does not fail"));
+    out
+}
+
+/// `text` as a JSON string, so control characters and quotes are escaped on one line.
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| unreachable!("strings always serialize"))
 }
 
 fn profile_name(root: &str, registrations: &mut BTreeMap<String, String>) -> String {
@@ -962,72 +1059,68 @@ fn slash(path: &Path) -> String {
     }
 }
 
-/// Whether `value` passes through POSIX sh, zsh, and PowerShell unchanged as a bare word:
-/// ASCII letters, digits, and `_-./:=` only, and no leading `=` (zsh expands it to a command
-/// path), `-` (PowerShell 5.1 splits such a word at `.`), or `~` (sh expands it to a home
-/// folder).
-fn plain(value: &str) -> bool {
-    !value.starts_with(['=', '-', '~'])
-        && !value.is_empty()
-        && value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "_-./:=".contains(character))
-}
-
-/// One shell word for a value: as written when it is [`plain`], else quoted for this
-/// operating system's shell.
-fn quote(value: &str) -> String {
-    if plain(value) {
-        value.to_owned()
-    } else {
-        quote_word(value)
-    }
-}
-
-/// `value` quoted for this operating system's shell.
-fn quote_word(value: &str) -> String {
-    if cfg!(windows) {
-        powershell_quote(value)
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
-/// A PowerShell single-quoted string. PowerShell also ends such a string at the Unicode
-/// single quotes U+2018 to U+201B, so each of them is doubled like `'`.
-fn powershell_quote(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
-    quoted.push('\'');
-    for character in value.chars() {
-        if matches!(character, '\'' | '\u{2018}'..='\u{201B}') {
-            quoted.push(character);
-        }
-        quoted.push(character);
-    }
-    quoted.push('\'');
-    quoted
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_recommendation_toml_strings_prefer_literals_and_escape_when_needed()
+    fn test_recommendation_settings_are_pasteable_toml_lines()
     -> Result<(), Box<dyn std::error::Error>> {
-        for value in ["", "ty", r"C:\workspace root", "a\"b"] {
-            assert_eq!(toml_string(value), format!("'{value}'"));
-        }
+        let list = toml_value("['jdtls', '-data', 'a b']", true);
+        let string = toml_value("it's", false);
+        let line = format!(
+            "{} = {list}\n{} = {string}",
+            toml_key(&[
+                "languages".to_owned(),
+                "typescript:tsx".to_owned(),
+                "command".to_owned()
+            ]),
+            toml_key(&["profiles".to_owned(), "docs".to_owned(), "root".to_owned()]),
+        );
+        let table: toml::Table = toml::from_str(&line)?;
+        assert_eq!(
+            table["languages"]["typescript:tsx"]["command"],
+            toml::Value::Array(["jdtls", "-data", "a b"].map(Into::into).to_vec())
+        );
+        assert_eq!(table["profiles"]["docs"]["root"].as_str(), Some("it's"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_recommendation_toml_values_round_trip_and_folder_note_is_a_comment()
+    -> Result<(), Box<dyn std::error::Error>> {
         for value in [
-            "argument's value",
+            "",
+            "ty",
+            r"C:\workspace root",
+            "a\"b",
+            "it's",
             "line\nbreak",
-            "tab\there",
-            "\0",
             "\u{7f}",
         ] {
-            let parsed = toml_string(value).parse::<toml_edit::Value>()?;
-            assert_eq!(parsed.as_str(), Some(value));
+            let line = format!("v = {}", toml_value(value, false));
+            assert!(!line.contains('\n'), "{line:?}");
+            let table: toml::Table = toml::from_str(&line)?;
+            assert_eq!(table["v"].as_str(), Some(value));
         }
+        let list = Selection::Command {
+            program: "jdtls".to_owned(),
+            arguments: vec!["-data".to_owned(), "it's here".to_owned()],
+        }
+        .lsp()
+        .1;
+        let table: toml::Table = toml::from_str(&format!("v = {}", toml_value(&list, true)))?;
+        assert_eq!(
+            table["v"],
+            toml::Value::Array(["jdtls", "-data", "it's here"].map(Into::into).to_vec())
+        );
+        let line = format!(
+            "a.b = {} # in project folder {}",
+            toml_value("x y", false),
+            json_string("my \"dir\"")
+        );
+        let table: toml::Table = toml::from_str(&line)?;
+        assert_eq!(table["a"]["b"].as_str(), Some("x y"));
         Ok(())
     }
 
@@ -1044,7 +1137,7 @@ mod tests {
                 Selection::Missing {
                     manager: LspPackageManager::Npm,
                     program: "typescript-language-server".to_owned(),
-                    install: "npm install --save-dev typescript-language-server".to_owned(),
+                    install: Some("npm install --save-dev typescript-language-server".to_owned()),
                 },
                 Selection::Command {
                     program: "jdtls".to_owned(),
@@ -1054,18 +1147,15 @@ mod tests {
             ];
             let pending = selections
                 .into_iter()
-                .map(|selected| {
-                    assert!(!powershell_quote(&selected.lsp().1).contains('"'));
-                    Pending {
-                        language: "python".to_owned(),
-                        relative: ".".to_owned(),
-                        origin: "main.py".to_owned(),
-                        outcome: Outcome::Selected {
-                            selected,
-                            scope: SearchScope::Local,
-                            directory: directory.clone(),
-                        },
-                    }
+                .map(|selected| Pending {
+                    language: "python".to_owned(),
+                    relative: ".".to_owned(),
+                    origin: "main.py".to_owned(),
+                    outcome: Outcome::Selected {
+                        selected,
+                        scope: SearchScope::Local,
+                        directory: directory.clone(),
+                    },
                 })
                 .collect();
             let mut batch = Vec::new();
@@ -1078,11 +1168,15 @@ mod tests {
             )?;
             assert_eq!(batch.len(), 4);
             for item in batch {
-                for step in item.status.steps() {
-                    assert!(!step.contains('"'), "{step}");
-                    if step.starts_with("rift config set") {
-                        assert_eq!(step.contains("--path"), directory.is_some(), "{step}");
-                    }
+                if directory.is_some() {
+                    assert!(item.status.commands().is_empty());
+                    assert!(!item.settings.is_empty());
+                }
+                for step in item.status.commands() {
+                    assert!(step.split(' ').skip(3).all(is_command_word), "{step}");
+                }
+                for line in &item.settings {
+                    assert!(!line.contains('\n'), "{line}");
                 }
             }
         }
@@ -1311,6 +1405,7 @@ mod tests {
                 commands: vec![command],
                 scope: SearchScope::Local,
             },
+            settings: Vec::new(),
         }
     }
 
@@ -1514,42 +1609,6 @@ mod tests {
         )?;
         assert_eq!(available, complete);
         Ok(())
-    }
-
-    /// Every single quote PowerShell accepts is doubled, so a value stays one string.
-    #[test]
-    fn test_powershell_quote_doubles_every_single_quote() {
-        assert_eq!(
-            powershell_quote("a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f\u{201C}"),
-            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f\u{201C}'"
-        );
-        assert_eq!(powershell_quote(""), "''");
-    }
-
-    #[test]
-    fn test_quote_leaves_plain_words_as_written() {
-        for word in [
-            "languages.typescript:tsx.lsp.package_manager",
-            "fixtures/ts-small",
-            "nightly-2026-10-20",
-            "a=b",
-            "ty",
-        ] {
-            assert_eq!(quote(word), word);
-        }
-        for word in [
-            "",
-            "docs site",
-            "a'b",
-            "$HOME",
-            "['jdtls']",
-            r"C:\work",
-            "=docs",
-            "-a.b",
-            "~x",
-        ] {
-            assert_eq!(quote(word), quote_word(word), "{word}");
-        }
     }
 
     #[test]
@@ -1770,29 +1829,27 @@ mod tests {
             else {
                 unreachable!("installed server is available");
             };
-            let [command] = commands.as_slice() else {
-                unreachable!("the primary project takes one command");
-            };
-            assert!(
-                command.starts_with(&format!(
-                    "rift config set languages.{}.lsp.command ",
-                    server.language_id()
-                )),
-                "{command}"
-            );
+            assert!(commands.is_empty(), "{commands:?}");
             assert_eq!(item.language, server.language_id());
             assert_eq!(program, server.program());
             assert_eq!(scope, SearchScope::Local);
-            assert!(
-                command.contains(&toml_string(&program).replace('\'', "'\\''")),
-                "{command}"
-            );
-            for argument in server.arguments(&path).expect("workspace path is text") {
-                assert!(
-                    command.contains(&toml_string(&argument).replace('\'', "'\\''")),
-                    "{command}"
-                );
-            }
+            let [setting] = item.settings.as_slice() else {
+                unreachable!("the primary project takes one setting");
+            };
+            let key = format!("languages.{}.lsp.command = ", server.language_id());
+            let line = setting
+                .strip_prefix(&key)
+                .unwrap_or_else(|| unreachable!("{setting}"));
+            let table: toml::Table = toml::from_str(setting)?;
+            let parsed = table
+                .get("languages")
+                .and_then(|languages| languages.get(server.language_id()))
+                .and_then(|language| language.get("lsp"))
+                .and_then(|lsp| lsp.get("command"))
+                .cloned()
+                .unwrap_or_else(|| unreachable!("{setting}"));
+            let list = parsed.as_array().unwrap_or_else(|| unreachable!("{line}"));
+            assert_eq!(list[0].as_str(), Some(program.as_str()), "{setting}");
         }
         Ok(())
     }
@@ -1806,46 +1863,96 @@ mod tests {
         .lsp();
         assert_eq!(
             commands(
-                "typescript:tsx",
+                "typescript",
                 Target::NewProfile {
                     name: "docs",
                     root: "docs",
                 },
                 property,
-                &value
-            ),
+                &value,
+                None,
+            )
+            .commands,
             [
                 "rift config set profiles.docs.root docs",
-                "rift config set profiles.docs.languages.typescript:tsx.lsp.package_manager bun",
+                "rift config set profiles.docs.languages.typescript.lsp.package_manager bun",
             ]
         );
-        assert_eq!(
-            commands("rust", Target::Profile { name: "docs" }, property, &value),
-            ["rift config set profiles.docs.languages.rust.lsp.package_manager bun"]
-        );
-        assert_eq!(
-            commands("rust", Target::Project, property, &value),
-            ["rift config set languages.rust.lsp.package_manager bun"]
-        );
-        let (property, value) = Selection::Embedded(EmbeddedEngine::Ty).lsp();
         assert_eq!(
             commands(
-                "python",
-                Target::NewProfile {
-                    name: "project-1",
-                    root: "docs site",
-                },
+                "rust",
+                Target::Profile { name: "docs" },
                 property,
-                &value
-            ),
+                &value,
+                Some("apps/api")
+            )
+            .commands,
             [
-                format!(
-                    "rift config set profiles.project-1.root {}",
-                    quote("docs site")
-                ),
-                "rift config set profiles.project-1.languages.python.lsp.embedded ty".to_owned(),
+                "rift config set profiles.docs.languages.rust.lsp.package_manager bun --path apps/api"
             ]
         );
+        assert_eq!(
+            commands("rust", Target::Project, property, &value, None).commands,
+            ["rift config set languages.rust.lsp.package_manager bun"]
+        );
+    }
+
+    /// A name, value or folder outside the plain set prints no command, only the settings on
+    /// one line each.
+    #[test]
+    fn test_hostile_words_print_settings_and_no_command() {
+        let (property, value) = Selection::Embedded(EmbeddedEngine::Ty).lsp();
+        for hostile in [
+            "docs site",
+            "a;b",
+            "$(id)",
+            "a'b",
+            "a\"b",
+            "a&b",
+            "a|b",
+            "a%b",
+            "-a",
+            "a\nb",
+            "",
+        ] {
+            let target = Target::NewProfile {
+                name: "project-1",
+                root: hostile,
+            };
+            for (apply, folder) in [
+                (commands("python", target, property, &value, None), None),
+                (
+                    commands("python", target, property, &value, Some(hostile)),
+                    Some(hostile),
+                ),
+            ] {
+                assert!(apply.commands.is_empty(), "{hostile:?}");
+                assert_eq!(apply.settings.len(), 2, "{hostile:?}");
+                assert!(
+                    apply.settings.iter().all(|line| !line.contains('\n')),
+                    "{hostile:?}"
+                );
+                assert_eq!(
+                    apply.settings[1].contains("project folder"),
+                    folder.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_install_command_prints_only_for_plain_folders() {
+        let root = Path::new("/work/example-project");
+        assert_eq!(
+            install_command(LspPackageManager::Npm, root, "docs").as_deref(),
+            Some(
+                "npm install --ignore-scripts --prefix docs --save-dev typescript-language-server typescript"
+            )
+        );
+        for hostile in ["docs site", "a;b", "$(id)", "a&b", "-a", "a\nb"] {
+            assert_eq!(install_command(LspPackageManager::Npm, root, hostile), None);
+            assert_eq!(install_command(LspPackageManager::Bun, root, hostile), None);
+        }
     }
 
     #[cfg(unix)]

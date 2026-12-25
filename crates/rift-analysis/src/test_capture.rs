@@ -1,16 +1,8 @@
 use rift_core::FileKey;
-use rift_protocol::file_identity::{FileIdentity, FileStat};
 
-pub(crate) fn digest(text: &str) -> FileKey {
-    let file = tempfile::NamedTempFile::new().expect("fixture file");
-    std::fs::write(file.path(), text).expect("fixture bytes");
-    FileKey::captured(
-        file.path(),
-        FileIdentity::Stat(FileStat::of(
-            &file.as_file().metadata().expect("fixture stat"),
-        )),
-    )
-}
+#[path = "test_capture/key.rs"]
+mod key;
+pub(crate) use key::captured_key as digest;
 
 thread_local! {
     static CAPTURES: std::cell::RefCell<std::collections::BTreeMap<String, FileKey>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };

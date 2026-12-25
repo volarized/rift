@@ -1065,7 +1065,7 @@ async fn docs_map_example_uses_the_example_project_folder() -> TestResult {
         map["json"]["worktrees"][0]["folder"],
         "/work/example-project"
     );
-    assert_eq!(map["json"]["worktrees"][0]["indexed"], true);
+    assert_eq!(map["json"]["worktrees"][0]["state"]["state"], "indexed");
     client.cancel().await?;
     server.await?;
     Ok(())

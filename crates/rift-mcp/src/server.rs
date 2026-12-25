@@ -1487,7 +1487,6 @@ impl RiftMcp {
 
     /// Starts the supervisor with no read behind it, so its whole build registers at the
     /// priority its root collects at.
-    #[cfg(test)]
     pub(crate) async fn supervise_unasked(&self) {
         self.start_supervisor(false).await;
     }
@@ -4453,6 +4452,64 @@ impl RiftMcp {
     }
 }
 
+/// The map state of a worktree: the recorded build or queue entry stands, so a rebuild
+/// keeps its progress, and a served index lifts only a worktree recorded as not indexed.
+fn map_worktree_state(
+    state: &crate::index_management::WorktreeState,
+    served: bool,
+) -> rift_protocol::map::MapWorktreeState {
+    use crate::index_management::WorktreeState;
+    use rift_protocol::map::MapWorktreeState;
+
+    match *state {
+        WorktreeState::Indexing { percent } => MapWorktreeState::Indexing { percent },
+        WorktreeState::Queued => MapWorktreeState::Queued,
+        WorktreeState::Indexed { .. } => MapWorktreeState::Indexed,
+        WorktreeState::NotIndexed if served => MapWorktreeState::Indexed,
+        WorktreeState::NotIndexed => MapWorktreeState::NotIndexed,
+    }
+}
+
+/// The map rows of the repository worktrees: the stored records order them (the main
+/// worktree, then the newest first); a served index counts as indexed only when no
+/// build or queue entry is recorded, so a rebuild keeps its progress.
+fn map_worktree_rows(
+    worktrees: Vec<rift_history::GitWorktree>,
+    stored: Vec<crate::index_management::WorktreeEntry>,
+    indexed: &std::collections::BTreeSet<PathBuf>,
+) -> Vec<rift_protocol::map::MapWorktree> {
+    let mut worktrees = worktrees
+        .into_iter()
+        .map(|worktree| (worktree.root().to_path_buf(), worktree))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    stored
+        .into_iter()
+        .filter_map(|entry| {
+            let worktree = worktrees.remove(&entry.root)?;
+            let state = map_worktree_state(&entry.state, indexed.contains(&entry.root));
+            Some(rift_protocol::map::MapWorktree {
+                context: rift_protocol::context::ReadContext::default()
+                    .with_worktree(
+                        worktree
+                            .name()
+                            .map_or(rift_protocol::context::Worktree::Main, |name| {
+                                rift_protocol::context::Worktree::Name(name.to_owned())
+                            }),
+                    )
+                    .value(),
+                folder: rift_core::without_verbatim_prefix(worktree.root())
+                    .display()
+                    .to_string(),
+                branch: worktree.branch().map(str::to_owned),
+                head: worktree
+                    .head()
+                    .map(rift_history::ResolvedRevision::commit_id),
+                state,
+            })
+        })
+        .collect()
+}
+
 impl RiftMcp {
     /// Answers with cached counts and settings from one publication, updating any live
     /// language server state from the engine pool serving that configuration.
@@ -4481,16 +4538,17 @@ impl RiftMcp {
         }
         let mut map = current.workspace_map().clone();
         let root = self.root.clone();
-        let worktrees = self
+        let (worktrees, stored) = self
             .lanes
             .read
-            .run(
-                "map worktrees",
-                move || match rift_history::Repository::open(&root) {
-                    Ok(repository) => repository.worktrees(),
-                    Err(_) => Ok(Vec::new()),
-                },
-            )
+            .run("map worktrees", move || {
+                let worktrees = match rift_history::Repository::open(&root) {
+                    Ok(repository) => repository.worktrees()?,
+                    Err(_) => return Ok((Vec::new(), Vec::new())),
+                };
+                let stored = crate::index_management::worktree_states(&root)?;
+                Ok((worktrees, stored))
+            })
             .await
             .map_err(|error| error.mcp().tool_error(wire::ErrorPhase::Read))?;
         let indexed = match &self.peers {
@@ -4502,26 +4560,10 @@ impl RiftMcp {
                 .filter(|_| current.preparation.is_none())
                 .collect(),
         };
-        map.worktrees = worktrees
-            .into_iter()
-            .map(|worktree| rift_protocol::map::MapWorktree {
-                context: rift_protocol::context::ReadContext::default()
-                    .with_worktree(
-                        worktree
-                            .name()
-                            .map_or(rift_protocol::context::Worktree::Main, |name| {
-                                rift_protocol::context::Worktree::Name(name.to_owned())
-                            }),
-                    )
-                    .value(),
-                folder: worktree.root().display().to_string(),
-                branch: worktree.branch().map(str::to_owned),
-                head: worktree
-                    .head()
-                    .map(rift_history::ResolvedRevision::commit_id),
-                indexed: indexed.contains(worktree.root()),
-            })
-            .collect();
+        map.worktrees = map_worktree_rows(worktrees, stored, &indexed);
+        if !map.worktrees.is_empty() {
+            map.worktree_limit = u32::try_from(self.server_configuration().await.workspaces).ok();
+        }
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
             return resource::map_answer(uri, &map);
         }
@@ -5148,6 +5190,31 @@ mod global_api;
 #[cfg(test)]
 mod tests {
     mod source_resources;
+
+    /// A served index keeps the progress of a rebuild and the queue, and lifts only a
+    /// worktree recorded as not indexed.
+    #[test]
+    fn a_served_index_keeps_the_recorded_build_and_queue_states() {
+        use crate::index_management::WorktreeState;
+        use rift_protocol::map::MapWorktreeState;
+
+        assert_eq!(
+            super::map_worktree_state(&WorktreeState::Indexing { percent: 40 }, true),
+            MapWorktreeState::Indexing { percent: 40 }
+        );
+        assert_eq!(
+            super::map_worktree_state(&WorktreeState::Queued, true),
+            MapWorktreeState::Queued
+        );
+        assert_eq!(
+            super::map_worktree_state(&WorktreeState::NotIndexed, true),
+            MapWorktreeState::Indexed
+        );
+        assert_eq!(
+            super::map_worktree_state(&WorktreeState::NotIndexed, false),
+            MapWorktreeState::NotIndexed
+        );
+    }
 
     /// `initialize` answers the instructions of the served root, whatever the default scope.
     #[tokio::test]
@@ -9094,6 +9161,44 @@ done
                 .to_string()
                 .contains("captured build paths changed during validation"),
             "{refused}"
+        );
+        Ok(())
+    }
+
+    /// A checkout the watch has not reported leaves the observed epoch as it was: the
+    /// publication is not taken for the index of the new commit, and its rebuild is asked for.
+    #[tokio::test]
+    async fn an_unreported_checkout_is_not_the_served_index() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        super::hermetic_workspace(root, "")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::init(root);
+        rift_history::fixture::commit_all(root, "one function");
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn beacon() {}\npub fn lantern() {}\n",
+        )?;
+        rift_history::fixture::commit_all(root, "two functions");
+        rift_history::fixture::git(root, &["checkout", "-q", "--detach", "HEAD~1"]);
+        let assembled = unsupervised_server(root).await?;
+        let server = &assembled.server;
+        let (epoch, _) = server.live_index().await.ok_or("the index is live")?;
+
+        rift_history::fixture::git(root, &["checkout", "-q", "--detach", "HEAD@{1}"]);
+        assert_eq!(server.indexed().await.0, epoch, "nothing reported the move");
+        assert!(server.live_index().await.is_none());
+        assert!(
+            server.validation.observed_epoch() > epoch,
+            "a rebuild is asked"
+        );
+        assert!(
+            !server
+                .validation
+                .take_pending()
+                .work
+                .covers_whole_workspace(),
+            "the rebuild names the changed file"
         );
         Ok(())
     }

@@ -45,6 +45,8 @@ mod storage;
 pub mod telemetry;
 mod transport;
 mod validation;
+mod worktree_activity;
+mod worktree_indexing;
 
 pub use election::{
     ElectedServer, ElectionGuard, ElectionRecord, RegisteredServer, ServerPresence, StaleReason,
