@@ -13,8 +13,11 @@ use axum::response::{IntoResponse as _, Response};
 use rift_protocol::lock::{IndexJobState, ServerLock};
 
 use crate::http::{WORKSPACE_ROOT_HEADER, WorkspaceRefusal};
+use crate::spawn::START_WAIT_MAX;
 
-/// Bound on one job request: connect, send, and read the answer.
+/// Bound on connecting for one job request, and on one read of a job's status. The request
+/// that starts a job is answered within [`START_WAIT_MAX`]: the server opens the worktree
+/// first when it does not hold it yet.
 const JOB_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most bytes of one job status answer a client reads.
 const JOB_STATUS_BYTES_MAX: usize = 64 * 1024;
@@ -86,7 +89,20 @@ pub enum JobRequestFailure {
 impl std::fmt::Display for JobRequestFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Failed(error) => write!(formatter, "the request failed: {error}"),
+            Self::Failed(error) => {
+                let outcome = if error.is_timeout() {
+                    "timed out"
+                } else {
+                    "failed"
+                };
+                write!(formatter, "the request {outcome}: {error}")?;
+                let mut source = std::error::Error::source(error);
+                while let Some(cause) = source {
+                    write!(formatter, ": {cause}")?;
+                    source = cause.source();
+                }
+                Ok(())
+            }
             Self::Refused(status) => write!(formatter, "the server answered {status}"),
             Self::Busy(mode) => write!(
                 formatter,
@@ -188,11 +204,13 @@ pub(crate) fn json<Status: serde::Serialize>(status: StatusCode, document: &Stat
         .into_response()
 }
 
-fn client() -> Result<reqwest::Client, JobRequestFailure> {
+/// A client whose requests are answered within `answer_max`.
+fn client(answer_max: Duration) -> Result<reqwest::Client, JobRequestFailure> {
     // The server listens on the loopback; a proxy variable must not route the request away.
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(JOB_REQUEST_TIMEOUT)
+        .connect_timeout(JOB_REQUEST_TIMEOUT)
+        .timeout(answer_max)
         .build()
         .map_err(JobRequestFailure::Failed)
 }
@@ -248,7 +266,7 @@ pub(crate) async fn start_job<Status: serde::de::DeserializeOwned>(
     body: Vec<u8>,
 ) -> Result<(reqwest::StatusCode, Status), JobRequestFailure> {
     let response = for_workspace(
-        client()?.post(format!("http://127.0.0.1:{}{path}", lock.port)),
+        client(START_WAIT_MAX)?.post(format!("http://127.0.0.1:{}{path}", lock.port)),
         root,
     )
     .bearer_auth(&lock.token)
@@ -268,7 +286,7 @@ pub(crate) async fn read_job<Status: serde::de::DeserializeOwned>(
     id: u64,
 ) -> Result<Status, JobRequestFailure> {
     let response = for_workspace(
-        client()?.get(format!("http://127.0.0.1:{}{path}/{id}", lock.port)),
+        client(JOB_REQUEST_TIMEOUT)?.get(format!("http://127.0.0.1:{}{path}/{id}", lock.port)),
         root,
     )
     .bearer_auth(&lock.token)
@@ -286,15 +304,22 @@ pub(crate) async fn read_job<Status: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::future::IntoFuture as _;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use rift_protocol::lock::IndexJobState;
+    use axum::http::StatusCode;
+    use rift_protocol::lock::{IndexJobState, ProductIdentity, ServerLock};
+    use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
-    use super::{JobSlots, JobStatus, LinedJobStatus, RETAINED_JOBS_MAX, locked, run_in_line};
+    use super::{
+        JOB_REQUEST_TIMEOUT, JobSlots, JobStatus, LinedJobStatus, RETAINED_JOBS_MAX, json, locked,
+        run_in_line, start_job,
+    };
     use crate::collection_gate::{CollectionGate, CollectionPriority};
+    use crate::spawn::START_WAIT_MAX;
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -352,6 +377,72 @@ mod tests {
             assert!(slots.status(id).is_some(), "job {id} is retained");
         }
         assert_eq!(locked(&slots.recent).jobs.len(), RETAINED_JOBS_MAX);
+    }
+
+    /// The request that starts a job waits past the bound of a status read while the server
+    /// opens the worktree. One that outlasts its own bound names the timeout and its cause.
+    #[tokio::test]
+    async fn a_start_waits_for_the_opening_of_its_worktree() -> TestResult {
+        const PATH: &str = "/job";
+        let asked = Arc::new(Notify::new());
+        let opened = Arc::new(Notify::new());
+        let answer = {
+            let (asked, opened) = (Arc::clone(&asked), Arc::clone(&opened));
+            move || async move {
+                asked.notify_one();
+                opened.notified().await;
+                json(StatusCode::ACCEPTED, &1_u64)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let lock = ServerLock {
+            port: listener.local_addr()?.port(),
+            token: "token".to_owned(),
+            pid: std::process::id(),
+            identity: ProductIdentity {
+                version: "0.0.9".to_owned(),
+            },
+            server: rift_protocol::configuration::ServerConfiguration::default(),
+            root: None,
+            namespace: None,
+        };
+        let router = axum::Router::new().route(PATH, axum::routing::post(answer));
+        let serving = tokio::spawn(axum::serve(listener, router).into_future());
+        let start = || {
+            let lock = lock.clone();
+            tokio::spawn(async move {
+                start_job::<u64>((&lock, Path::new("/work/codex-1")), PATH, Vec::new()).await
+            })
+        };
+
+        let started = start();
+        tokio::time::timeout(STEP_MAX, asked.notified()).await?;
+        passes(JOB_REQUEST_TIMEOUT * 2).await;
+        opened.notify_one();
+        let (code, id) = started.await?.map_err(|failure| failure.to_string())?;
+        assert_eq!((code, id), (reqwest::StatusCode::ACCEPTED, 1));
+
+        let started = start();
+        tokio::time::timeout(STEP_MAX, asked.notified()).await?;
+        passes(START_WAIT_MAX * 2).await;
+        let failure = started
+            .await?
+            .expect_err("the server never answers")
+            .to_string();
+        assert!(
+            failure.starts_with("the request timed out: ")
+                && failure.ends_with(": operation timed out"),
+            "{failure}"
+        );
+        serving.abort();
+        Ok(())
+    }
+
+    /// Moves the runtime's clock on by `time`, without waiting for it.
+    async fn passes(time: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(time).await;
+        tokio::time::resume();
     }
 
     /// Waits until the status `job` holds reads `expected`.
