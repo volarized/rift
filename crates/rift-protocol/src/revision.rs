@@ -246,6 +246,16 @@ impl Revision {
             Point::Commit(_) | Point::Reference(_) | Point::Tree(_) => None,
         }
     }
+
+    /// The name of a package or runtime release as answers write it, such as
+    /// `stdlib/rust@1.98.1` or `cargo/serde@1.0.228`; absent for any other revision.
+    #[must_use]
+    pub fn release_name(&self) -> Option<String> {
+        match &self.0 {
+            Point::Release(owner, version) => Some(owner.release_spelling(version)),
+            Point::Commit(_) | Point::Reference(_) | Point::Tree(_) => None,
+        }
+    }
 }
 
 fn git_point(body: &str) -> Result<Point, RevisionViolation> {

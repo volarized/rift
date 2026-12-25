@@ -1245,7 +1245,7 @@ mod tests {
             );
         }
         let runtime = rift_protocol::read::RuntimeIdentity {
-            runtime: "rustc".to_owned(),
+            runtime: "rust".to_owned(),
             version: "1.98.0".to_owned(),
         }
         .namespace()

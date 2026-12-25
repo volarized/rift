@@ -21,7 +21,17 @@ impl ReadDiagnostics {
     ) -> Result<(Value, Vec<Value>), Box<dyn Error>> {
         let mut diagnostics = Self::capture()?;
         let answer = read.await?;
-        assert!(answer.get("warnings").is_none(), "{answer:#}");
+        // Only the standard library warnings of `edges` are served; they count their targets.
+        assert!(
+            answer["warnings"].as_array().is_none_or(|warnings| warnings
+                .iter()
+                .all(|warning| warning.get("targets").is_some())),
+            "{answer:#}"
+        );
+        assert!(
+            answer.get("warnings").is_none_or(Value::is_array),
+            "{answer:#}"
+        );
         Ok((answer, diagnostics.take()?))
     }
 

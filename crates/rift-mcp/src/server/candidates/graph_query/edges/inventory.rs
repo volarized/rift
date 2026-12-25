@@ -248,6 +248,19 @@ impl RiftMcp {
             || required.adjacency.calls
             || required.adjacency.references)
             .then_some(required);
+        if acquired.captured_inventory.is_some() {
+            let records = super::captured_records(reads)?;
+            acquired.standard_targets = self
+                .name_standard_targets(
+                    resolved,
+                    &records,
+                    &reads.external_target_owners(),
+                    &mut acquired.publication,
+                    deadline.graph_walk_end(resolved.capture_elapsed),
+                )
+                .await;
+            acquired.warn_of_standard_deadline();
+        }
         Ok(acquired)
     }
 

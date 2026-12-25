@@ -155,6 +155,38 @@ impl SymbolCandidatesParams {
         check_page(operation, self.page, self.max_results)
     }
 
+    /// Whether a candidate at `defined`, holding `sources`, answers this request: the requested
+    /// address, or another address of the same name in the same language that the requested
+    /// release itself defines, as `alloc` defines what `std` re-exports. A different address
+    /// is answered only when the request names a release and every source's package or
+    /// runtime is exactly that release.
+    #[must_use]
+    pub fn defines(&self, defined: &SymbolAddress, sources: &[SymbolSource]) -> bool {
+        if defined == &self.fqdn {
+            return true;
+        }
+        let Some(release) = self.revision.as_ref().filter(|revision| {
+            matches!(
+                revision.point(),
+                crate::revision::RevisionPoint::Release(..)
+            )
+        }) else {
+            return false;
+        };
+        defined.language() == self.fqdn.language()
+            && defined.qualified_path().last() == self.fqdn.qualified_path().last()
+            && !sources.is_empty()
+            && sources.iter().all(|source| {
+                let origin = &source.origin;
+                let held = match (&origin.package, &origin.runtime) {
+                    (Some(package), None) => package.release(),
+                    (None, Some(runtime)) => runtime.release(),
+                    _ => return false,
+                };
+                held.is_ok_and(|held| &held == release)
+            })
+    }
+
     /// Whether this source agrees with every explicit source selector and optional range.
     #[must_use]
     pub fn accepts_source(&self, source: &SourceAddress) -> bool {
@@ -374,7 +406,7 @@ impl SymbolCandidatesResult {
                     .sum(),
             )
             && candidates.iter().all(|candidate| {
-                candidate.symbol.fqdn == request.fqdn
+                request.defines(&candidate.symbol.fqdn, &candidate.sources)
                     && request.binding.as_ref().is_none_or(|binding| {
                         candidate
                             .binding
@@ -516,6 +548,62 @@ mod tests {
                 Vec::new(),
             ]
         );
+    }
+
+    /// A one-source candidate answering `request` at `defined`, owned by `origin`.
+    fn defined_at(defined: &str, origin: &serde_json::Value) -> SymbolCandidate {
+        serde_json::from_value(serde_json::json!({
+            "symbol": {"fqdn": defined, "name": "Vec", "kind": "struct"},
+            "sources": [{
+                "uri": "rift://source?namespace=local&path=a.rs#0-1",
+                "language": "rust",
+                "origin": origin
+            }]
+        }))
+        .expect("candidate")
+    }
+
+    fn release_request(revision: &str) -> SymbolCandidatesParams {
+        serde_json::from_value(serde_json::json!({
+            "fqdn": "rift://symbol/rust/std/vec#Vec",
+            "revision": revision
+        }))
+        .expect("request")
+    }
+
+    fn answer_of(request: &SymbolCandidatesParams, candidate: SymbolCandidate) -> bool {
+        SymbolCandidatesResult::source_page(request, vec![candidate]).is_valid_for_request(request)
+    }
+
+    #[test]
+    fn a_defining_address_of_the_requested_release_is_accepted() {
+        let request = release_request("pkg:stdlib/rust@1.98.1");
+        let runtime = |version: &str| serde_json::json!({"location": "stdlib", "runtime": {"runtime": "rust", "version": version}, "source_kind": "authored"});
+        assert!(answer_of(
+            &request,
+            defined_at("rift://symbol/rust/alloc/vec#Vec", &runtime("1.98.1"))
+        ));
+        assert!(!answer_of(
+            &request,
+            defined_at("rift://symbol/rust/alloc/vec#Vec", &runtime("1.98.0"))
+        ));
+    }
+
+    #[test]
+    fn a_same_name_symbol_of_another_package_is_refused() {
+        let request = release_request("pkg:stdlib/rust@1.98.1");
+        let package = serde_json::json!({"location": "dependency", "package": {"manager": "cargo", "registry": "crates.io", "name": "other", "version": "1.98.1"}, "source_kind": "authored"});
+        assert!(!answer_of(
+            &request,
+            defined_at("rift://symbol/rust/other/vec#Vec", &package)
+        ));
+        let unreleased: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({"fqdn": "rift://symbol/rust/std/vec#Vec"}))
+                .expect("request");
+        assert!(!answer_of(
+            &unreleased,
+            defined_at("rift://symbol/rust/alloc/vec#Vec", &package)
+        ));
     }
 
     #[test]

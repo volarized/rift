@@ -295,14 +295,7 @@ fn folder_roots(
     registries: &[PathBuf],
     spellings: RootSpellings<'_>,
 ) -> Vec<PackageRoot> {
-    let mut origin = folder.origin.clone();
-    if let rift_core::SourceLocation::Stdlib {
-        runtime: Some(runtime),
-    } = &mut origin
-        && runtime.runtime == "rustc"
-    {
-        "rust".clone_into(&mut runtime.runtime);
-    }
+    let origin = &folder.origin;
     match &folder.location {
         InstallLocation::Path(path) => spellings
             .of(path)
@@ -875,7 +868,7 @@ mod tests {
             InstallLocation::Path(PathBuf::from("/private/var/ws/node_modules/nanoid")),
         );
         let sysroot = runtime_installed(
-            "rustc",
+            "rust",
             "1.98.1",
             InstallLocation::Path(PathBuf::from("/toolchain/lib/rustlib/src/rust/library")),
         );
@@ -1531,13 +1524,13 @@ mod tests {
     fn a_standard_library_callee_below_the_sysroot_carries_the_stdlib_origin() -> TestResult {
         let rust = rift_core::SourceLocation::Stdlib {
             runtime: Some(rift_protocol::read::RuntimeIdentity {
-                runtime: "rustc".to_owned(),
+                runtime: "rust".to_owned(),
                 version: "1.98.1".to_owned(),
             }),
         };
         let held = callee(
             CalleePackage::Runtime(rift_protocol::read::RuntimeIdentity {
-                runtime: "rustc".to_owned(),
+                runtime: "rust".to_owned(),
                 version: "1.98.1".to_owned(),
             }),
             "std/src/fs.rs",
@@ -1549,19 +1542,19 @@ mod tests {
                 id: SymbolAddress::parse(id).expect("canonical symbol FQDN"),
                 kind: ExactKind("function".to_owned()),
                 origin: rust.clone(),
-                revision: release("pkg:stdlib/rustc@1.98.1"),
+                revision: release("pkg:stdlib/rust@1.98.1"),
                 target_origin: None,
             })
             .ok_or("the id names a language")?;
         let wire = serde_json::to_value(symbol)?;
         assert_eq!(
             wire["origin"],
-            serde_json::json!({"location": "stdlib", "runtime": {"runtime": "rustc", "version": "1.98.1"}, "source_kind": "authored"})
+            serde_json::json!({"location": "stdlib", "runtime": {"runtime": "rust", "version": "1.98.1"}, "source_kind": "authored"})
         );
         assert_eq!(wire["language"], "rust");
         assert_eq!(
             held.unit(&rust).map(|unit| unit.to_string()),
-            Some("rift://source?namespace=stdlib&runtime=rustc&path=std/src/fs.rs".to_owned())
+            Some("rift://source?namespace=stdlib&runtime=rust&path=std/src/fs.rs".to_owned())
         );
         Ok(())
     }
@@ -1579,7 +1572,7 @@ mod tests {
         let library = "/toolchain/lib/rustlib/src/rust/library";
         let installs = [
             runtime_installed(
-                "rustc",
+                "rust",
                 "1.98.1",
                 InstallLocation::Path(PathBuf::from(library)),
             ),
