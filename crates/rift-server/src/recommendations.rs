@@ -1712,6 +1712,110 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn rustup_proxy_recommendation(
+        installed: bool,
+        hard_link: bool,
+    ) -> Result<LspRecommendationStatus, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin)?;
+        let rustup = bin.join("rustup");
+        std::fs::write(
+            &rustup,
+            format!(
+                "#!/bin/sh\n\
+                 [ \"$#\" -eq 2 ] && [ \"$1\" = which ] && [ \"$2\" = rust-analyzer ] || exit 91\n\
+                 [ \"$RUSTUP_AUTO_INSTALL\" = 0 ] || exit 92\n\
+                 printf '/work/example-project/toolchain/bin/rust-analyzer\\n'\n\
+                 exit {}\n",
+                u8::from(!installed),
+            ),
+        )?;
+        std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755))?;
+        let proxy = bin.join("rust-analyzer");
+        if hard_link {
+            std::fs::hard_link(&rustup, &proxy)?;
+        } else {
+            symlink("rustup", &proxy)?;
+        }
+        let mut batch = decisions(
+            &root,
+            &WorkspaceConfiguration::default(),
+            BTreeMap::from([((root.clone(), "rust".to_owned()), root.join("main.rs"))]),
+            &BTreeMap::new(),
+            RecommendationSelection::Available,
+            Some(bin.as_os_str()),
+        )?;
+        assert_eq!(batch.len(), 1);
+        Ok(batch.remove(0).status)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rustup_proxy_without_component_recommends_install()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hard_link in [false, true] {
+            let status = rustup_proxy_recommendation(false, hard_link)?;
+            assert!(
+                matches!(
+                    &status,
+                    LspRecommendationStatus::Missing { program, install, .. }
+                        if program == "rust-analyzer" && install.as_deref() == Some("rustup component add rust-analyzer")
+                ),
+                "{status:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rustup_proxy_with_component_is_available() -> Result<(), Box<dyn std::error::Error>> {
+        for hard_link in [false, true] {
+            let status = rustup_proxy_recommendation(true, hard_link)?;
+            assert!(
+                matches!(
+                    &status,
+                    LspRecommendationStatus::Available { program, .. } if program == "rust-analyzer"
+                ),
+                "{status:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_standalone_rust_analyzer_is_available() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        for program in ["rustup", "rust-analyzer"] {
+            let executable = bin.join(program);
+            std::fs::write(&executable, "#!/bin/sh\nexit 91\n")?;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let selection = Candidate::for_language("rust")
+            .expect("supported language")
+            .selection(
+                root.path(),
+                Some(bin.as_os_str()),
+                &rift_protocol::dependencies::DependenciesConfiguration::default(),
+            );
+        assert!(matches!(
+            selection,
+            Some(Selection::Installed { manager: LspPackageManager::Cargo, program })
+                if program == "rust-analyzer"
+        ));
+        Ok(())
+    }
+
     /// A Python project with no installed language server is offered the engine this build
     /// links in, not an install request for an executable it does not need. Regression for
     /// `rift config recommend` printing "executable unavailable: ty" beside embedded ty.

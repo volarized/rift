@@ -942,7 +942,8 @@ async fn a_flow_into_the_standard_library_ends_at_its_file_line_and_release() ->
             "flow 1 (2 hops):\ncontext: worktree=. (main worktree)\n\n\
              {DOCS_FROM} | src/config.rs:17\n\
              \u{21b3} calls | {DOCS_THROUGH} | src/config.rs:11\n\
-             \u{21b3} calls | {DOCS_TO} | std/src/fs.rs:382 in stdlib/rust@1.98.1\n"
+             \u{21b3} calls | {DOCS_TO:<width$} | std/src/fs.rs:382 in stdlib/rust@1.98.1\n",
+            width = DOCS_THROUGH.len(),
         )
     );
     client.cancel().await?;

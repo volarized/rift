@@ -11,7 +11,8 @@
 //!
 //! Each flow opens with a numbered title that counts its hops and the context line, then an
 //! empty line and its steps from the left margin. The first step is its address and place. Each
-//! further step leads with `↳` and the kind of the edge that reaches it. A place is the path and
+//! further step leads with `↳` and the kind of the edge that reaches it; the kinds, addresses
+//! and places of one flow's hops are aligned in columns, the start line is not. A place is the path and
 //! line of the step's declaration. A blank line separates two flows.
 //!
 //! An answer without a flow names the requested pair. When calls the walk met have several
@@ -24,7 +25,9 @@ use crate::output::text::{TextError, TextWriter};
 
 /// Label of a hop whose edge kind the answer does not name.
 const UNNAMED_EDGE: &str = "edge";
-/// Separator between the cells of one step.
+/// Mark that leads each hop.
+const HOP_MARK: &str = "↳";
+/// Separator between the cells of the start line.
 const CELL_SEPARATOR: &str = " | ";
 
 /// Writes flow `number`: its title, the context line, an empty line, then its steps.
@@ -44,18 +47,28 @@ pub(super) fn flow(
         &format!("flow {number} ({}):", layout::counted(hops, "hop")),
         &layout::context_label(context),
     )?;
-    for (index, step) in flow.steps.iter().enumerate() {
-        let mut cells = Vec::with_capacity(3);
-        if index > 0 {
+    let Some((start, hops)) = flow.steps.split_first() else {
+        return Ok(());
+    };
+    let mut cells = vec![start.symbol.as_str().to_owned()];
+    cells.extend(place(start));
+    out.raw_line(0, &cells.join(CELL_SEPARATOR))?;
+    let rows = hops
+        .iter()
+        .map(|step| {
             let kind = step
                 .kind
                 .as_ref()
                 .map_or(UNNAMED_EDGE, |kind| kind.0.as_str());
-            cells.push(format!("↳ {kind}"));
-        }
-        cells.push(step.symbol.as_str().to_owned());
-        cells.extend(place(step));
-        out.raw_line(0, &cells.join(CELL_SEPARATOR))?;
+            vec![
+                Some(format!("{HOP_MARK} {kind}")),
+                Some(step.symbol.as_str().to_owned()),
+                place(step),
+            ]
+        })
+        .collect::<Vec<_>>();
+    for line in layout::aligned_rows(&rows) {
+        out.raw_line(0, &line)?;
     }
     Ok(())
 }

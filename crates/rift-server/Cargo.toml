@@ -38,6 +38,7 @@ rift-ranking.workspace = true
 rift-search.workspace = true
 rift-syntax.workspace = true
 rift-tracing.workspace = true
+same-file.workspace = true
 semver.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
