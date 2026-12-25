@@ -1806,6 +1806,45 @@ mod tests {
         Ok(())
     }
 
+    /// The symbols, their edges and the places of these edges are read from one snapshot of
+    /// the commit, for `symbols` and for `edges`.
+    #[tokio::test]
+    async fn an_answer_at_a_commit_builds_one_snapshot() -> TestResult {
+        use crate::parameters::Parameters;
+        use crate::server::{SOURCE_STATE_BUILDS, one_source_state};
+
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "export function leaf() { return 1; }\nexport function known() { return leaf(); }\nexport function caller() { return known(); }\n",
+        )?;
+        rift_history::fixture::commit_all(directory.path(), "call in a row");
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let id = |name: &str| format!("rift://symbol/typescript/index#{name}");
+        let request = json!({"symbol": [id("known"), id("leaf")], "context": "revision=HEAD"});
+
+        let before = SOURCE_STATE_BUILDS.get();
+        let symbols = server.symbols(
+            Parameters(serde_json::from_value(request.clone())?),
+            rmcp::model::Extensions::new(),
+        );
+        let Json(answer) = Box::pin(one_source_state(symbols)).await?;
+        let answer = serde_json::to_string(&answer)?;
+        assert!(answer.contains(&id("caller")), "{answer}");
+        assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1, "symbols");
+
+        let before = SOURCE_STATE_BUILDS.get();
+        let edges = server.edges(Parameters(serde_json::from_value(request)?));
+        let Json(answer) = Box::pin(one_source_state(edges)).await?;
+        let answer = serde_json::to_string(&answer)?;
+        assert!(answer.contains(&id("caller")), "{answer}");
+        assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1, "edges");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn an_exact_read_during_preparation_fails_after_the_readiness_timeout() -> TestResult {
         let (_directory, assembled) = crate::server::tests::starting_fixture().await?;
