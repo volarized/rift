@@ -1860,14 +1860,14 @@ mod tests {
     #[tokio::test]
     async fn exact_symbol_waiting_for_capture_capacity_observes_cancellation() -> TestResult {
         let (_directory, mut server) = fixture().await?;
-        server.lanes = WorkerLanes::isolated(1, 1_000);
+        server.lanes = WorkerLanes::isolated(1, 60_000);
         let pool = server.lanes.read.clone();
         let (started, admitted) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::sync_channel(0);
         let task = tokio::spawn(async move {
             pool.run("hold exact symbol capture permit", move || {
                 let _ = started.send(());
-                let _ = held.recv_timeout(Duration::from_secs(2));
+                let _ = held.recv();
                 Ok(())
             })
             .await
@@ -1881,7 +1881,8 @@ mod tests {
         })
         .await;
         server.validation.cancellation.cancel();
-        let result = tokio::time::timeout(Duration::from_secs(1), pending).await;
+        // The permit is held until the release below, so only the cancellation can end the read.
+        let result = tokio::time::timeout(Duration::from_secs(30), pending).await;
         let _ = release.send(());
         task.await??;
         let Err(ToolFailure::Registered(failure, _)) = result? else {

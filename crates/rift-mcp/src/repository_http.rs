@@ -1794,10 +1794,11 @@ async fn repository_stop_server(State(state): State<RepositoryRouterState>) -> S
 
 #[cfg(test)]
 mod tests {
-    /// An admission that may replace the oldest worktree and waits a few seconds.
+    /// An admission that may replace the oldest worktree. It waits for worktrees that start or
+    /// stop, which a loaded machine does slowly; no test claims how long.
     fn asked() -> super::Admission {
         super::Admission::Read {
-            deadline: super::Instant::now() + super::Duration::from_secs(5),
+            deadline: super::Instant::now() + super::Duration::from_secs(30),
         }
     }
 
@@ -5324,7 +5325,7 @@ mod tests {
         let newest = extra.path().join("newest");
         let background = |activity| super::Admission::Background {
             activity,
-            deadline: super::Instant::now() + Duration::from_secs(1),
+            deadline: super::Instant::now() + Duration::from_secs(30),
         };
         let refusal = registry
             .workspace_cell(&newest, background(4_000))

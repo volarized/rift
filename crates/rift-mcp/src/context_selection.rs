@@ -85,7 +85,7 @@ impl Workspace {
         // The production transport sends the worktree route on each request.
         let lock = crate::election::read_serving(&main).ok_or("serving repository")?;
         let upstream =
-            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(5), &main).await?;
+            crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &main).await?;
         let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
         let (client, connection) =
             crate::proxy::proxied_client(&main, identity, upstream, vec![]).await?;

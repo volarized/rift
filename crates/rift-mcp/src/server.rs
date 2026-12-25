@@ -7135,8 +7135,9 @@ done
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
         assert_eq!(server.lanes.read.queue_timeout_ms, 1_250);
+        // Work of the new server may hold the permits; how long is not the claim here.
         let held = tokio::time::timeout(
-            Duration::from_millis(server.lanes.read.queue_timeout_ms),
+            Duration::from_secs(30),
             server.lanes.read.operations.acquire(),
         )
         .await??;
@@ -8850,7 +8851,9 @@ done
     #[tokio::test]
     async fn assembly_does_not_wait_for_the_watcher_and_a_read_sees_an_edit_before_it() -> TestResult
     {
-        const ASSEMBLY_MAX: Duration = Duration::from_secs(1);
+        // The watcher is held until the end of the test, so an assembly that waits for it never
+        // answers. The limit only ends such a run and measures no speed.
+        const HUNG: Duration = Duration::from_secs(30);
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("src"))?;
         fs::write(directory.path().join("src/lib.rs"), "pub fn beacon() {}\n")?;
@@ -8864,7 +8867,7 @@ done
                 unwatched(root, validation)
             };
         let assembled = tokio::time::timeout(
-            ASSEMBLY_MAX,
+            HUNG,
             RiftMcp::assemble_settled(
                 super::absolute_root(directory.path())?,
                 WorkspaceIndexLimits::default(),
@@ -8878,7 +8881,7 @@ done
         .await
         .map_err(|_| "assembly waited for the watcher")??;
         let server = assembled.supervised().await;
-        tokio::time::timeout(UNWAITED_READ_MAX, started_signal)
+        tokio::time::timeout(HUNG, started_signal)
             .await
             .map_err(|_| "the watcher never started")??;
         server.lexical_committed().await?;

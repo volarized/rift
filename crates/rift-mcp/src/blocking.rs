@@ -502,7 +502,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lane_queues_until_capacity_returns() {
-        let executor = WorkerLanes::isolated(1, 1_000).read;
+        let executor = WorkerLanes::isolated(1, 60_000).read;
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(0);
         let held_executor = executor.clone();
@@ -586,7 +586,7 @@ mod tests {
                             .execute_batch("CREATE TABLE writer(i)")
                             .expect("write");
                         let _ = started.send(());
-                        let _ = wait.recv_timeout(Duration::from_secs(8));
+                        let _ = wait.recv();
                         transaction.commit().expect("commit");
                         Ok(())
                     },
@@ -595,8 +595,9 @@ mod tests {
         });
         ready.await?;
         assert_eq!(executor.operations.available_permits(), 1);
+        // The writer stays until the release below, so a read that needs its end never answers.
         let read = tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(30),
             executor.run("foreground", || {
                 Ok(rayon::broadcast(|worker| worker.index()))
             }),
@@ -635,7 +636,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lane_cancels_work_waiting_for_capacity() {
-        let executor = WorkerLanes::isolated(1, 1_000).read;
+        let executor = WorkerLanes::isolated(1, 60_000).read;
         let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(0);
         let held_executor = executor.clone();

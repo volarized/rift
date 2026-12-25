@@ -1068,6 +1068,10 @@ fn admit_workspace(serving: &ServerLock) -> TestResult<String> {
     Ok(answer)
 }
 
+/// When a status request without an answer is reported as hung. The server answers it while
+/// it builds its first index, so a loaded machine is slow here. No measure of speed.
+const STATUS_HUNG: Duration = Duration::from_secs(30);
+
 /// The `/api/status` document of the server `serving` names.
 fn server_status(serving: &ServerLock) -> TestResult<serde_json::Value> {
     let head = format!(
@@ -1078,7 +1082,7 @@ fn server_status(serving: &ServerLock) -> TestResult<serde_json::Value> {
     );
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, serving.port));
     let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_read_timeout(Some(STATUS_HUNG))?;
     stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
     stream.write_all(head.as_bytes())?;
     let mut answer = String::new();

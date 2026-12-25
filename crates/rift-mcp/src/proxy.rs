@@ -3359,7 +3359,10 @@ mod tests {
     /// The watcher of a connection reports the crossing from one checkout to several when a
     /// worktree is added, and back when it is removed; a look that finds no change sends
     /// nothing.
-    #[tokio::test]
+    ///
+    /// The clock is paused: it moves only while no look runs, so the watcher has counted the
+    /// checkouts once before the first wait ends, however slow the machine is.
+    #[tokio::test(start_paused = true)]
     async fn the_checkout_watcher_reports_a_worktree_added_and_removed() -> TestResult {
         let directory = tempfile::tempdir()?;
         let main = directory.path().canonicalize()?;

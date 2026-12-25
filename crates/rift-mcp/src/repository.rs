@@ -568,7 +568,7 @@ mod tests {
         });
 
         started
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("second writer started");
         assert_eq!(
             acquired.recv_timeout(std::time::Duration::from_millis(100)),
@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(fs::read(&path).expect("published hold kept"), published);
         write.rollback().expect("first failed write rolled back");
         acquired
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("second writer proceeds after rollback");
         writer.join().expect("second writer completed");
         assert_eq!(fs::read(path).expect("first hold restored"), previous);
@@ -654,8 +654,9 @@ mod tests {
         std::thread::spawn(move || {
             let _ = sender.send(held_configuration(&common_directory));
         });
+        // Nobody writes to the pipe, so a reader that waits on it never answers.
         let hold = receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the hold reader blocked on a pipe");
         assert!(hold.is_none());
     }

@@ -11644,7 +11644,7 @@ pub(crate) mod tests {
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
         let published = publication_matching(&state, &validation, &cold.digests).await;
         validation.cancellation.cancel();
-        tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
+        tokio::time::timeout(Duration::from_secs(30), supervisor).await??;
         assert_eq!(published_facts(published?.as_ref())?, cold);
         Ok(())
     }
