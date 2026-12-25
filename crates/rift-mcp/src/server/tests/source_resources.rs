@@ -478,7 +478,7 @@ async fn the_sources_tool_reads_a_live_address_in_the_worktree_of_the_context() 
         value["sources"][0]["source"],
         "rift://source?namespace=local&worktree=agent-a&path=lib.rs"
     );
-    let answer = read(None).await?;
+    let answer = read(Some("worktree=.")).await?;
     let value = answer.structured_content.ok_or("structured answer")?;
     assert_eq!(value["sources"][0]["text"], "main bytes");
     client.cancel().await?;

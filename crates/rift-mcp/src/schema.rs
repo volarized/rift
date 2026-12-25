@@ -674,7 +674,7 @@ mod tests {
         reading.sort();
         let mut required = context_required_in(&two);
         required.sort();
-        assert_eq!(required, ["edges", "flows", "search", "symbols"]);
+        assert_eq!(required, ["edges", "flows", "search", "sources", "symbols"]);
         assert_eq!(required, reading);
         for name in &reading {
             assert!(super::tool_takes_context(name), "{name}");
