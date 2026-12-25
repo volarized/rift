@@ -281,6 +281,8 @@ jobs:
       - run: >-
           rustup toolchain install 1.98 --profile minimal
           --component rustfmt
+      - name: Install Rust sources for docs examples
+        run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
       # See `lint` for the secrets this step alone receives.
       - name: Start the build cache
         env:
@@ -295,6 +297,8 @@ jobs:
       - name: Test development tooling
         timeout-minutes: 2
         run: uv run --locked --project dev python -m unittest discover -s dev/tests -p 'test_*.py'
+      - name: Check docs examples
+        run: cargo xtask docs-examples check
       - name: Generated files
         run: just generate-check
       - name: Upload generated docs data

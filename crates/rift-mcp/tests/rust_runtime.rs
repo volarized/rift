@@ -11,17 +11,17 @@ use std::{
 use rift_analysis::{ExactPackageInput, ExactPackageLimits, PackageAnalyzer, PackageSource};
 use rift_core::{ContributionOrigin, ProjectPath, SourceKind, SourceLocation};
 use rift_protocol::{
-    identity::{SymbolAddress, SymbolNamespace},
-    index::{PackagePublication, PackageSymbol},
-    read::RuntimeIdentity,
-    revision::Revision,
+    identity::{SourceAddress, SourceNamespace, SymbolAddress, SymbolNamespace},
+    index::{PackagePublication, PackageSymbol, StoredEdge},
+    read::{Pagination, RuntimeIdentity, SourceUnitSpan, TextRange},
 };
+use serde_json::{Value, json};
 
 /// The Rust release whose rust-src lines the docs answers name.
 pub(crate) const VERSION: &str = "1.98.1";
 
 /// The files of the slice, relative to rust-src's `library/` folder.
-const FILES: [&str; 5] = [
+pub(crate) const FILES: [&str; 5] = [
     "std/src/lib.rs",
     "std/src/fs.rs",
     "std/src/path.rs",
@@ -56,7 +56,7 @@ pub(crate) fn publication(library: &Path, release: &str) -> PackagePublication {
         SourceKind::Authored,
     )
     .expect("Rust standard library origin");
-    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let language = rift_core::ShippedLanguage::Rust.language();
     let read = |names: &[&str]| {
         names
             .iter()
@@ -111,13 +111,34 @@ pub(crate) fn primary_declarations(
     primary
 }
 
+/// `rustc` from the search path. The docs capture runs with a search path that holds no host
+/// tool, so the rustup proxy is then found through the Cargo home.
+fn rustc_program() -> PathBuf {
+    let on_path = std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|directory| directory.join("rustc").is_file())
+    });
+    if on_path {
+        return PathBuf::from("rustc");
+    }
+    let homes = [
+        std::env::var_os("CARGO_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")),
+    ];
+    homes
+        .into_iter()
+        .flatten()
+        .map(|home| home.join("bin/rustc"))
+        .find(|proxy| proxy.is_file())
+        .unwrap_or_else(|| PathBuf::from("rustc"))
+}
+
 /// rust-src's `library/` folder and the exact release pinned by the docs project.
 pub(crate) fn toolchain() -> (PathBuf, String) {
     let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docs-example");
     let install =
         format!("rustup toolchain install {VERSION} --profile minimal --component rust-src");
     let rustc = |arguments: &[&str]| {
-        let output = Command::new("rustc")
+        let output = Command::new(rustc_program())
             .args(arguments)
             .current_dir(&project)
             // Cargo sets this for its own toolchain; the docs project owns this pin.
@@ -158,91 +179,339 @@ pub(crate) fn toolchain() -> (PathBuf, String) {
     (library, release)
 }
 
-#[test]
-fn slice_publishes_std_and_core_at_the_release() {
-    let (library, release) = toolchain();
-    let publication = publication(&library, &release);
-    assert_eq!(publication.units.len(), FILES.len());
-    for file in FILES {
-        let unit = publication
-            .units
-            .iter()
-            .find(|unit| unit.path.0 == file)
-            .unwrap_or_else(|| panic!("{file} has no source unit"));
-        assert!(unit.source_complete, "{file} source is complete");
-    }
-    assert_eq!(
-        publication.revision,
-        Revision::release(&namespace(), VERSION).expect("Rust release revision")
-    );
-    let primary = primary_declarations(&publication);
-    let declared = |address: &str| {
-        let address = SymbolAddress::parse(address).expect("standard library address");
-        let declaration = primary
-            .get(&address)
-            .unwrap_or_else(|| panic!("{address} has no declaration"));
-        (
-            declaration.unit.to_string(),
-            declaration.line,
-            declaration.syntax_element_kind.clone().unwrap_or_default(),
-        )
-    };
-    let unit = |path: &str| format!("rift://source?namespace=stdlib&runtime=rust&path={path}");
-    for (address, path, line, kind) in [
-        (
-            "rift://symbol/rust/std/fs",
-            "std/src/lib.rs",
-            628,
-            "mod_item",
-        ),
-        (
-            "rift://symbol/rust/std/fs#read_to_string",
-            "std/src/fs.rs",
-            382,
-            "function_item",
-        ),
-        (
-            "rift://symbol/rust/std/fs#read_to_string/inner",
-            "std/src/fs.rs",
-            383,
-            "function_item",
-        ),
-        (
-            "rift://symbol/rust/std/path#Path",
-            "std/src/path.rs",
-            2356,
-            "struct_item",
-        ),
-        (
-            "rift://symbol/rust/core/result#Result",
-            "core/src/result.rs",
-            557,
-            "enum_item",
-        ),
-    ] {
-        assert_eq!(
-            declared(address),
-            (unit(path), line, kind.to_owned()),
-            "{address}"
-        );
-    }
-    let read_to_string = SymbolAddress::parse("rift://symbol/rust/std/fs#read_to_string")
-        .expect("standard library address");
-    let range = &primary[&read_to_string].range;
-    assert_eq!((range.start, range.end), (14024, 14496));
+/// The first lines of a declaration the symbols answer previews.
+const PREVIEW_LINES: usize = 3;
+
+/// The computed slice of the standard library and the answers of the global API read from it.
+pub(crate) struct Slice {
+    publication: PackagePublication,
 }
 
-#[test]
-fn slice_publication_bytes_are_identical_across_runs() {
-    let (library, release) = toolchain();
-    let analyze = || {
-        serde_json::to_vec(&publication(&library, &release))
-            .expect("Rust standard library publication bytes")
-    };
-    let first = analyze();
-    let second = analyze();
-    assert!(
-        first == second,
-        "Rust standard library publication bytes differ"
-    );
+/// The slice of the pinned release, analyzed on first use and shared by every fake of the
+/// test executable. Without rust-src this panics with the install command.
+pub(crate) fn computed() -> &'static Slice {
+    static SLICE: std::sync::OnceLock<Slice> = std::sync::OnceLock::new();
+    SLICE.get_or_init(|| {
+        let (library, release) = toolchain();
+        Slice {
+            publication: publication(&library, &release),
+        }
+    })
+}
+
+impl Slice {
+    /// Whether `address` names a symbol of `std` or `core`, the crates the slice holds.
+    pub(crate) fn names(address: &Value) -> bool {
+        address.as_str().is_some_and(|address| {
+            ["std", "core"].iter().any(|library| {
+                address
+                    .strip_prefix("rift://symbol/rust/")
+                    .and_then(|path| path.strip_prefix(library))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
+            })
+        })
+    }
+
+    fn revision(&self) -> Value {
+        json!(self.publication.revision)
+    }
+
+    fn primary(&self, address: &SymbolAddress) -> Option<&PackageSymbol> {
+        primary_declarations(&self.publication)
+            .get(address)
+            .copied()
+    }
+
+    fn unit_text(&self, unit: &SourceAddress) -> Option<&str> {
+        self.publication
+            .units
+            .iter()
+            .find(|candidate| &candidate.unit == unit)
+            .map(|unit| unit.source.as_str())
+    }
+
+    /// The address of the bytes a declaration spans, at the slice's release.
+    fn declaration_address(&self, declaration: &PackageSymbol) -> SourceAddress {
+        self.span_address(&declaration.unit, &declaration.range)
+    }
+
+    fn span_address(&self, unit: &SourceAddress, range: &TextRange) -> SourceAddress {
+        let span = SourceUnitSpan {
+            unit: unit.clone(),
+            range: range.clone(),
+        };
+        rift_protocol::source_bytes::selected_source_address(
+            &span,
+            &self.publication.revision,
+            None,
+        )
+        .expect("standard library source address")
+    }
+
+    /// The one-based line `offset` falls on in `unit`.
+    fn line_at(&self, unit: &SourceAddress, offset: u64) -> Option<u64> {
+        let text = self.unit_text(unit)?;
+        let before = text.get(..usize::try_from(offset).ok()?)?;
+        Some(before.bytes().filter(|byte| *byte == b'\n').count() as u64 + 1)
+    }
+
+    /// The symbols answer of the slice: each asked address with its primary declaration, its
+    /// line, and the documentation or signatures `include` names.
+    pub(crate) fn symbols_answer(&self, body: &Value) -> Value {
+        let included = |name: &str| {
+            body["include"]
+                .as_array()
+                .is_some_and(|include| include.contains(&json!(name)))
+        };
+        let asked_release = body["revision"] == self.revision();
+        let symbols = requested(&body["fqdn"])
+            .into_iter()
+            .map(|asked| {
+                let address = asked
+                    .as_str()
+                    .and_then(|text| SymbolAddress::parse(text).ok());
+                let declaration = address
+                    .as_ref()
+                    .filter(|_| asked_release)
+                    .and_then(|address| self.primary(address));
+                let candidates: Vec<Value> = declaration
+                    .map(|declaration| {
+                        vec![self.candidate(
+                            declaration,
+                            included("documentation"),
+                            included("signatures"),
+                        )]
+                    })
+                    .unwrap_or_default();
+                let page = body["page"].as_u64().unwrap_or(1);
+                let max = body["max_results"].as_u64().unwrap_or(10);
+                json!({
+                    "fqdn": asked,
+                    "candidates": candidates,
+                    "pagination": Pagination::new(page, max, candidates.len() as u64),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"revision": if asked_release { self.revision() } else { body["revision"].clone() }, "symbols": symbols})
+    }
+
+    fn candidate(
+        &self,
+        declaration: &PackageSymbol,
+        documentation: bool,
+        signatures: bool,
+    ) -> Value {
+        let object = self
+            .publication
+            .objects
+            .iter()
+            .find(|object| object.fqdn.as_ref() == Some(&declaration.symbol))
+            .expect("declared symbol object");
+        let pick = |indices: &[u64]| -> Vec<usize> {
+            indices
+                .iter()
+                .filter_map(|index| usize::try_from(*index).ok())
+                .collect()
+        };
+        let mut source = json!({
+            "uri": self.declaration_address(declaration),
+            "language": "rust",
+            "origin": declaration.origin,
+            "line": declaration.line,
+        });
+        let text = self
+            .unit_text(&declaration.unit)
+            .and_then(|unit| {
+                unit.get(
+                    usize::try_from(declaration.range.start).ok()?
+                        ..usize::try_from(declaration.range.end).ok()?,
+                )
+            })
+            .unwrap_or_default();
+        source["preview"] = json!(
+            text.lines()
+                .take(PREVIEW_LINES)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        source["lines"] = json!(text.lines().count());
+        if documentation {
+            let texts: Vec<_> = pick(&declaration.documentation_indices)
+                .into_iter()
+                .filter_map(|index| object.documentation.get(index))
+                .collect();
+            if !texts.is_empty() {
+                source["documentation"] = json!(texts);
+            }
+        }
+        if signatures {
+            let forms: Vec<_> = pick(&declaration.signature_indices)
+                .into_iter()
+                .filter_map(|index| object.signatures.get(index))
+                .collect();
+            if !forms.is_empty() {
+                source["signatures"] = json!(forms);
+            }
+        }
+        json!({
+            "symbol": {
+                "fqdn": declaration.symbol,
+                "name": object.name,
+                "kind": object.kind,
+                "kinds": object.kinds,
+            },
+            "sources": [source],
+        })
+    }
+
+    /// The edges answer of the slice: for each asked address its primary declaration and the
+    /// analyzer's edge records of the asked directions. An edge carries the declaration of its
+    /// other end as the target source (outgoing) or its own source (incoming), and the
+    /// occurrence.
+    pub(crate) fn edges_answer(&self, body: &Value) -> Value {
+        let direction = body["direction"].as_str();
+        let providers = body.pointer("/include/providers").and_then(Value::as_bool) == Some(true);
+        let symbols = requested(&body["fqdn"])
+            .into_iter()
+            .map(|asked| {
+                let address = asked
+                    .as_str()
+                    .and_then(|text| SymbolAddress::parse(text).ok());
+                let declaration = address.as_ref().and_then(|address| self.primary(address));
+                let candidates: Vec<Value> = declaration
+                    .map(|declaration| {
+                        let own = self.declaration_address(declaration);
+                        let mut edges = Vec::new();
+                        if direction != Some("in") {
+                            edges.extend(self.edges_of(declaration, &own, false, providers));
+                        }
+                        if direction != Some("out") {
+                            edges.extend(self.edges_of(declaration, &own, true, providers));
+                        }
+                        vec![json!({"sources": [own], "edges": edges})]
+                    })
+                    .unwrap_or_default();
+                let page = body["page"].as_u64().unwrap_or(1);
+                let max = body["max_results"].as_u64().unwrap_or(10);
+                json!({
+                    "fqdn": asked,
+                    "candidates": candidates,
+                    "pagination": Pagination::new(page, max, candidates.len() as u64),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"revision": self.revision(), "symbols": symbols})
+    }
+
+    /// The records of `declaration`'s edges in one direction, merged by other end and kind,
+    /// each with its occurrences in source order.
+    fn edges_of(
+        &self,
+        declaration: &PackageSymbol,
+        own: &SourceAddress,
+        incoming: bool,
+        providers: bool,
+    ) -> Vec<Value> {
+        let mut merged: Vec<(&StoredEdge, Vec<Value>)> = Vec::new();
+        for edge in &self.publication.edges {
+            let subject = if incoming { &edge.to } else { &edge.from };
+            if subject != &declaration.symbol {
+                continue;
+            }
+            let other = if incoming { &edge.from } else { &edge.to };
+            let owner = self.primary(other);
+            let entry = self.entry(declaration, edge, owner, incoming.then_some(own));
+            match merged.iter_mut().find(|(held, _)| {
+                held.kind == edge.kind && held.from == edge.from && held.to == edge.to
+            }) {
+                Some((_, entries)) => entries.push(entry),
+                None => merged.push((edge, vec![entry])),
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(edge, entries)| {
+                let mut record = json!({
+                    "from": own,
+                    "to": edge.to,
+                    "kind": edge.kind,
+                    "kinds": edge.kinds,
+                    "entries": entries,
+                });
+                if incoming {
+                    let owner = self.primary(&edge.from);
+                    record["from"] = json!(
+                        owner.map_or_else(|| own.clone(), |owner| self.declaration_address(owner))
+                    );
+                    record["from_symbol"] = json!(edge.from);
+                }
+                if providers {
+                    record["providers"] = json!([edge.provider]);
+                }
+                record
+            })
+            .collect()
+    }
+
+    fn entry(
+        &self,
+        declaration: &PackageSymbol,
+        edge: &StoredEdge,
+        other: Option<&PackageSymbol>,
+        target: Option<&SourceAddress>,
+    ) -> Value {
+        let mut entry = json!({"derivation": edge.derivation});
+        if let Some(occurrence) = &edge.occurrence {
+            let home = target.map_or(&declaration.unit, |_| {
+                other.map_or(&occurrence.unit, |other| &other.unit)
+            });
+            if &occurrence.unit == home {
+                entry["range"] = json!(occurrence.range);
+            } else {
+                entry["source"] = json!(self.span_address(&occurrence.unit, &occurrence.range));
+            }
+            if let Some(line) = self.line_at(&occurrence.unit, occurrence.range.start) {
+                entry["line"] = json!(line);
+            }
+        }
+        match target {
+            Some(own) => entry["target_source"] = json!(own),
+            None => {
+                if let Some(other) = other {
+                    entry["target_source"] = json!(self.declaration_address(other));
+                }
+            }
+        }
+        entry
+    }
+
+    /// The bytes of the file or range `body["uri"]` names, when the slice holds its unit.
+    pub(crate) fn sources_answer(&self, body: &Value) -> Option<Value> {
+        let uri = SourceAddress::parse(body["uri"].as_str()?).ok()?;
+        if uri.namespace() != SourceNamespace::Stdlib
+            || uri.selector("runtime") != Some("rust")
+            || uri.selector("revision") != Some(VERSION)
+        {
+            return None;
+        }
+        let unit = self.publication.units.iter().find(|unit| {
+            unit.unit.target() == uri.target() && unit.unit.namespace() == uri.namespace()
+        })?;
+        let (start, end) = match uri.range() {
+            Some(range) => (
+                usize::try_from(range.start).ok()?,
+                usize::try_from(range.end).ok()?,
+            ),
+            None => (0, unit.source.len()),
+        };
+        let text = unit.source.get(start..end)?;
+        Some(json!({"contents": [{"uri": uri, "mimeType": "text/plain", "text": text}]}))
+    }
+}
+
+fn requested(selection: &Value) -> Vec<Value> {
+    selection
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| vec![selection.clone()])
 }

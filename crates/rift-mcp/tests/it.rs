@@ -16,7 +16,6 @@ mod history_store;
 mod http_serve;
 mod index_bounds;
 mod map_resource;
-mod rust_runtime;
 mod search_change;
 mod search_traversal;
 mod skills_extension;
