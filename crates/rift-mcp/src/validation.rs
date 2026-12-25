@@ -5135,6 +5135,11 @@ async fn prepare_initial_workspace_steps(
         if let Some(population) = &context.population {
             population.request(current);
         }
+    } else if validation.serves_reads {
+        // The build ended with nothing complete to read, because its rules or its
+        // configuration moved under it. The watcher starts after it, so no event names
+        // what moved, and the whole workspace is owed.
+        validation.observe_whole_workspace()?;
     }
     Ok(())
 }
@@ -11608,6 +11613,39 @@ pub(crate) mod tests {
             validation.locked_pending().covers_whole_workspace(),
             "the moved selection is owed a whole capture"
         );
+        Ok(())
+    }
+
+    /// Ignore rules that move during the first build refuse its index. No event names them,
+    /// because the watcher starts after the build, so the build itself leaves the whole
+    /// workspace owed and the supervisor publishes the index under the new rules.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_first_build_its_rules_outran_leaves_the_whole_workspace_owed() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub struct Beacon;\n")?;
+        fs::write(root.join(".gitignore"), "old.tmp\n")?;
+        let (context, invalidations) = initial_preparation_context(root)?;
+        let validation = Arc::clone(&context.validation);
+        let state = Arc::clone(&context.published);
+        let initial = super::discover_initial_workspace(&context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        fs::write(root.join(".gitignore"), "future.rs\n")?;
+        super::prepare_initial_workspace_from(&context, initial).await?;
+        assert!(
+            state.read().await.current.preparation.is_some(),
+            "an index of the old rules is not published"
+        );
+        assert!(validation.locked_pending().is_unscoped());
+
+        let cold = published_facts(stable_candidate(root, 0)?.as_ref())?;
+        let watcher = super::unwatched(root, &validation)?;
+        let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
+        let published = publication_matching(&state, &validation, &cold.digests).await;
+        validation.cancellation.cancel();
+        tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
+        assert_eq!(published_facts(published?.as_ref())?, cold);
         Ok(())
     }
 
