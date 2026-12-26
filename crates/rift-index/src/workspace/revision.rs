@@ -348,13 +348,13 @@ impl IndexLineage {
 pub(crate) struct BuildRead {
     proof: ReadProof,
     git: Option<GitIndexSnapshot>,
-    peer: Option<PeerRead>,
+    base: Option<BaseRead>,
 }
 
-/// The complete index of another checkout of the same repository, and how many files this
+/// The index of the main checkout a build lays its tree over, and how many files this
 /// build's reads took from it.
 #[derive(Clone, Debug)]
-struct PeerRead {
+struct BaseRead {
     index: Arc<WorkspaceIndex>,
     taken: Arc<AtomicUsize>,
 }
@@ -369,47 +369,47 @@ impl BuildRead {
                 root_identity: root_identity(root),
             },
             git: git.and_then(GitIndexSource::snapshot),
-            peer: None,
+            base: None,
         }
     }
 
-    /// These reads, taking from `peer` every file Git proves holds the blob `peer` holds
+    /// These reads, taking from `base` every file Git proves holds the blob `base` holds
     /// at the same path.
-    pub(crate) fn beside(mut self, peer: Option<Arc<WorkspaceIndex>>) -> Self {
-        self.peer = peer.map(|index| PeerRead {
+    pub(crate) fn beside(mut self, base: Option<Arc<WorkspaceIndex>>) -> Self {
+        self.base = base.map(|index| BaseRead {
             index,
             taken: Arc::default(),
         });
         self
     }
 
-    /// How many files these reads took from the peer without reading their bytes.
-    pub(crate) fn taken_from_peer(&self) -> usize {
-        self.peer
+    /// How many files these reads took from the base without reading their bytes.
+    pub(crate) fn taken_from_base(&self) -> usize {
+        self.base
             .as_ref()
-            .map_or(0, |peer| peer.taken.load(Ordering::Relaxed))
+            .map_or(0, |base| base.taken.load(Ordering::Relaxed))
     }
 
-    /// The file at `path`, with the content the peer holds there, when the open `file`
+    /// The file at `path`, with the content the base holds there, when the open `file`
     /// holds the same blob: its stat proves its Git index entry as [`Self::stat_blob`]
-    /// reads it, and the peer holds that blob, with the same executable bit, at the same
+    /// reads it, and the base holds that blob, with the same executable bit, at the same
     /// path. No byte of the file is read. Every other file answers nothing and is read.
-    pub(crate) fn take_from_peer(
+    pub(crate) fn take_from_base(
         &self,
         path: &ProjectPath,
         file: &fs::File,
         metadata: &fs::Metadata,
         held: Option<FileStat>,
     ) -> Option<TextSourceFile> {
-        let peer = self.peer.as_ref()?;
+        let base = self.base.as_ref()?;
         let identity = self.stat_blob(path, file, FileStat::of(metadata), held)?;
         let executable = metadata_is_executable(metadata);
-        let content = peer.index.held_content(
+        let content = base.index.held_content(
             path,
             &rift_core::FileKey::captured(std::path::Path::new(path.as_str()), identity),
             executable,
         )?;
-        peer.taken.fetch_add(1, Ordering::Relaxed);
+        base.taken.fetch_add(1, Ordering::Relaxed);
         Some(TextSourceFile::holding(
             path.clone(),
             content,

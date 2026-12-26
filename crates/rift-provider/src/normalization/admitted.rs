@@ -317,6 +317,10 @@ pub(super) fn rebuild(
         candidates,
         references,
         edges,
+        reference_files: std::sync::OnceLock::new(),
+        edge_files: std::sync::OnceLock::new(),
+        candidate_files: std::sync::OnceLock::new(),
+        record_files: std::sync::OnceLock::new(),
     }))
 }
 

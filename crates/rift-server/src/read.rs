@@ -432,7 +432,7 @@ impl ReadService {
     /// Number of normalized symbol records captured across the workspace.
     #[must_use]
     pub fn symbol_count(&self) -> usize {
-        self.index.normalized_graph().record_count()
+        self.index.symbol_count()
     }
 
     /// Workspace orientation snapshot: language totals, the directory tree indexed files sit
@@ -487,14 +487,20 @@ impl ReadService {
 
     /// Captured objects whose identities are unestablished, which edge inventories omit.
     fn edge_identity_omissions(&self) -> usize {
-        let graph = self.index.normalized_graph();
-        (0..graph.record_count())
-            .filter(|&position| {
-                graph
-                    .record_state(position)
-                    .is_some_and(|(_, identity)| identity.is_none())
+        self.index
+            .graph_layers()
+            .map(|layer| {
+                layer
+                    .records()
+                    .filter(|&position| {
+                        layer
+                            .graph()
+                            .record_state(position)
+                            .is_some_and(|(_, identity)| identity.is_none())
+                    })
+                    .count()
             })
-            .count()
+            .sum()
     }
 
     /// Whether edge inventories omit no captured object for an unestablished identity.
@@ -521,7 +527,7 @@ impl ReadService {
     /// Sites static analysis left without a target, counted per edge kind. A whole-inventory
     /// edge read reports them, since its rows cannot name those targets.
     #[must_use]
-    pub fn static_targets_omitted(&self) -> &BTreeMap<rift_protocol::read::EdgeKind, u64> {
+    pub fn static_targets_omitted(&self) -> BTreeMap<rift_protocol::read::EdgeKind, u64> {
         self.index.static_targets_omitted()
     }
 
@@ -568,7 +574,7 @@ impl ReadService {
     /// How many static uses this snapshot captured.
     #[must_use]
     pub fn static_use_count(&self) -> usize {
-        self.index.static_uses().count()
+        self.index.static_use_count()
     }
 
     /// The visibility policy this snapshot reads the filesystem through.
@@ -691,30 +697,84 @@ impl ReadService {
         languages: &LanguageFileSelections,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
+        let rescanned = self.rescan(
+            root,
+            (visibility, text_inclusion, languages),
+            None,
+            cancelled,
+        )?;
+        Ok(rescanned.unwrap_or_else(|| unreachable!("a rescan lies over no new base")))
+    }
+
+    /// Rescans one current-tree snapshot as an overlay of `base`, the publication of the
+    /// main checkout that replaces the one this snapshot lies over. Answers `None` when
+    /// this snapshot is no overlay, or `base` was derived under other inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] as [`Self::rescanned_cancellable`] does.
+    pub fn rebased_cancellable(
+        &self,
+        root: &Path,
+        base: &rift_index::WorkspaceBase,
+        (visibility, text_inclusion, languages): (
+            &SourceVisibility,
+            &TextFileInclusion,
+            &LanguageFileSelections,
+        ),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Self>, RiftError> {
+        self.rescan(
+            root,
+            (visibility, text_inclusion, languages),
+            Some(base),
+            cancelled,
+        )
+    }
+
+    fn rescan(
+        &self,
+        root: &Path,
+        (visibility, text_inclusion, languages): (
+            &SourceVisibility,
+            &TextFileInclusion,
+            &LanguageFileSelections,
+        ),
+        rebase: Option<&rift_index::WorkspaceBase>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Self>, RiftError> {
         let span = rift_tracing::info_span!(
             "index.build",
             component = "index",
-            mode = "rescan",
+            mode = if rebase.is_some() { "rebase" } else { "rescan" },
             files_count = rift_tracing::empty!(),
             tree_revision = rift_tracing::empty!(),
             outcome = rift_tracing::empty!(),
         );
-        span.in_scope(|| -> Result<Self, RiftError> {
-            let built = self
-                .index
-                .rescanned_cancellable(visibility, cancelled)
-                .and_then(|index| {
-                    let source_policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
-                        root,
-                        self.index.limits(),
-                        visibility,
-                        text_inclusion,
-                        languages,
-                        cancelled,
-                    )?;
-                    Ok((index, source_policy))
-                });
-            let (index, source_policy) = built.inspect_err(|_| {
+        span.in_scope(|| -> Result<Option<Self>, RiftError> {
+            let scanned = match rebase {
+                Some(base) => self.index.rebased_cancellable(base, visibility, cancelled),
+                None => self
+                    .index
+                    .rescanned_cancellable(visibility, cancelled)
+                    .map(Some),
+            };
+            let Some(index) = scanned.inspect_err(|_| {
+                span.record("outcome", "error");
+            })?
+            else {
+                span.record("outcome", "kept");
+                return Ok(None);
+            };
+            let source_policy = WorkspaceSourcePolicy::build_with_languages_cancellable(
+                root,
+                self.index.limits(),
+                visibility,
+                text_inclusion,
+                languages,
+                cancelled,
+            )
+            .inspect_err(|_| {
                 span.record("outcome", "error");
             })?;
             let revisions = captured_revisions(&index);
@@ -726,7 +786,7 @@ impl ReadService {
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
-            Ok(Self {
+            Ok(Some(Self {
                 index: Arc::new(index),
                 revisions,
                 revision: self.revision.clone(),
@@ -738,7 +798,7 @@ impl ReadService {
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
                 captured_edges: OnceLock::new(),
-            })
+            }))
         })
     }
 
@@ -1203,20 +1263,21 @@ impl ReadService {
         self.index.repository_file_count()
     }
 
-    /// Saves source facts for the default branch's newest `commits_max` commits, counting
-    /// the files it writes in `files`.
+    /// Saves source facts for the default branch's newest `commits_max` commits under
+    /// the derivation `policy`, counting the files it writes in `files`. A seed that
+    /// finished for the same branch tip, window and policy writes nothing again.
     ///
     /// # Errors
     /// Returns a repository, syntax, or database error if the seed cannot finish.
     pub fn seed_repository_syntax(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
+        window: (usize, &str),
         cache: &WorkspaceContentCache,
         progress: (&rift_index::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
         self.index
-            .seed_repository_syntax(visibility, commits_max, cache, progress)
+            .seed_repository_syntax(visibility, window, cache, progress)
     }
 
     /// Derives lexical rows for retained commit file versions the served generation does

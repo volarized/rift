@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use rift_core::constants::WORKSPACE_IGNORED_DIRECTORIES;
-use rift_core::{CompositionId, ProjectPath, SourceVisibility};
+use rift_core::{CompositionId, FileKey, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
 use rift_history::{Repository, ResolvedRevision, TreeFile};
 use rift_protocol::source::SOURCE_FILES_FIELD;
@@ -50,7 +50,7 @@ impl WorkspaceIndex {
     pub fn seed_repository_syntax(
         &self,
         visibility: &SourceVisibility,
-        commits_max: usize,
+        (commits_max, policy): (usize, &str),
         cache: &crate::WorkspaceContentCache,
         (files_written, cancelled): (&crate::FileProgress, &dyn Fn() -> bool),
     ) -> Result<(), RiftError> {
@@ -63,12 +63,27 @@ impl WorkspaceIndex {
             files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         };
+        // The seed depends on the default branch tip, its window and the derivation policy
+        // alone, never on the checkout: one that finished for them leaves nothing to write
+        // for another checkout, a linked worktree among them.
+        let head_commit = head.commit_id();
+        if cache.syntax_seeded(&head_commit, commits_max, policy) {
+            files_written.skip(crate::WriteStep::Syntax);
+            return Ok(());
+        }
         let bounds = self.limits();
         let language = self.language_policy();
         let paths = RevisionPaths::build(self.root(), visibility)?;
         let includes = |path: &str| paths.includes(path);
         let baseline = repository.tree_files(&head, &includes)?;
-        let seed = |files: &[TreeFile]| -> Result<(), RiftError> {
+        let seed = |files: Vec<TreeFile>| -> Result<(), RiftError> {
+            // A file an overlay takes from its base as this very blob has its syntax facts
+            // in the repository content table already, whichever commit of the window
+            // names it: only the files of the delta go through the table.
+            let files = files
+                .into_iter()
+                .filter(|file| !self.takes_committed_blob_from_base(file.path(), file.blob()))
+                .collect::<Vec<_>>();
             files_written.grow(crate::WriteStep::Syntax, files.len());
             let mut workspace_bytes = 0;
             let mut previous_files = 0;
@@ -90,7 +105,7 @@ impl WorkspaceIndex {
                         file,
                         language,
                         bounds,
-                        cache,
+                        (cache, true),
                         &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
                     )?;
                 }
@@ -101,7 +116,7 @@ impl WorkspaceIndex {
             }
             Ok(())
         };
-        seed(&baseline)?;
+        seed(baseline)?;
         let window = repository.first_parent_window(&head, commits_max)?;
         for pair in window.windows(2) {
             let delta = repository.changed_blobs(
@@ -115,9 +130,10 @@ impl WorkspaceIndex {
                 .filter_map(|change| change.old_blob())
                 .cloned()
                 .collect::<Vec<_>>();
-            seed(&older)?;
+            seed(older)?;
         }
-        Ok(())
+        cache.flush_repository()?;
+        cache.mark_syntax_seeded(&head_commit, commits_max, policy)
     }
 
     /// Builds read index over one committed tree.
@@ -419,7 +435,7 @@ impl WorkspaceIndex {
                     &tree_file,
                     &language,
                     limits,
-                    &cache,
+                    (&cache, false),
                     &mut |file, bytes_max| {
                         if selected_names.contains(file.path()) {
                             read(file, bytes_max)
@@ -558,13 +574,36 @@ fn revision_composition() -> Result<ProviderComposition, RiftError> {
         .map_err(|source| errors::index::workspace_composition().cause(source).error())
 }
 
+/// Whether the repository content table holds the syntax facts of the source file at
+/// `path` under `identity`: a seed writes the facts the table lacks, so a blob it holds
+/// under this analyzer, these limits and this language is neither parsed nor stored again.
+fn stored_facts(
+    cache: &crate::WorkspaceContentCache,
+    (context_path, project_path): (&Path, &ProjectPath),
+    identity: rift_core::FileIdentity,
+    class: ClassifiedPath,
+    limits: WorkspaceIndexLimits,
+) -> bool {
+    let ClassifiedPath::Source(provider) = class else {
+        return false;
+    };
+    cache.holds_syntax(
+        &FileKey::captured(context_path, identity),
+        (
+            limits.syntax(),
+            rift_syntax::syntax_cache_path_mode(provider.language(), project_path),
+        ),
+        provider,
+    )
+}
+
 fn hold_revision_file(
     contents: &mut IndexContents,
     (catalog_bytes, previous_files): (&mut usize, usize),
     tree_file: &TreeFile,
     language: &crate::WorkspaceLanguagePolicy,
     limits: WorkspaceIndexLimits,
-    cache: &crate::WorkspaceContentCache,
+    (cache, skip_stored): (&crate::WorkspaceContentCache, bool),
     read: &mut CommittedBytes<'_>,
 ) -> Result<(), RiftError> {
     let context_path = PathBuf::from(tree_file.path());
@@ -615,6 +654,27 @@ fn hold_revision_file(
     if language.excludes_lockfile(&context_path) {
         return Ok(());
     }
+    let project_path = ProjectPath::new(tree_file.path().to_owned()).map_err(|error| {
+        errors::index::workspace_invalid_path()
+            .path(&context_path)
+            .cause(error)
+            .error()
+    })?;
+    let identity = rift_core::FileIdentity::Blob {
+        id: tree_file.blob(),
+        length: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+    };
+    if skip_stored
+        && stored_facts(
+            cache,
+            (&context_path, &project_path),
+            identity,
+            class,
+            limits,
+        )
+    {
+        return Ok(());
+    }
     let held_count = previous_files.saturating_add(contents.held_count());
     if held_count >= limits.files_max() {
         return errors::index::workspace_too_many_files()
@@ -624,26 +684,13 @@ fn hold_revision_file(
             .maximum(limits.files_max())
             .fail();
     }
-    let project_path = ProjectPath::new(tree_file.path().to_owned()).map_err(|error| {
-        errors::index::workspace_invalid_path()
-            .path(&context_path)
-            .cause(error)
-            .error()
-    })?;
-    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let text_file = super::workspace::included_text_file(
         project_path,
         bytes,
         &context_path,
         limits,
         catalog_bytes,
-        (
-            rift_core::FileIdentity::Blob {
-                id: tree_file.blob(),
-                length,
-            },
-            tree_file.executable(),
-        ),
+        (identity, tree_file.executable()),
     )?;
     match class {
         ClassifiedPath::Source(provider) => {
@@ -667,6 +714,56 @@ mod tests {
     use rift_history::fixture::{commit_all, init};
     use std::fs;
     use std::path::Path;
+
+    /// A seed that finished for a branch tip, window and policy leaves the next one nothing
+    /// to write, whichever index runs it; another policy seeds again.
+    #[test]
+    fn a_finished_seed_is_not_written_again_for_the_same_tip_window_and_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        fs::write(root.join("lib.rs"), "pub fn amber() {}\n")?;
+        commit_all(root, "one");
+        let visibility = SourceVisibility::default();
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let cache = crate::WorkspaceContentCache::default().for_workspace(root)?;
+        let files = crate::FileProgress::over(1);
+        let seed = |policy: &str| {
+            index.seed_repository_syntax(&visibility, (1, policy), &cache, (&files, &|| false))
+        };
+        let rows = || -> Result<i64, Box<dyn std::error::Error>> {
+            let path = crate::WorkspaceContentCache::repository_database_path(root)?
+                .ok_or("repository database")?;
+            Ok(rusqlite::Connection::open(path)?.query_row(
+                "SELECT count(*) FROM source_syntax WHERE inputs NOT LIKE '[\"seed\"%'",
+                [],
+                |row| row.get(0),
+            )?)
+        };
+        let clear = || -> Result<(), Box<dyn std::error::Error>> {
+            let path = crate::WorkspaceContentCache::repository_database_path(root)?
+                .ok_or("repository database")?;
+            rusqlite::Connection::open(path)?.execute(
+                "DELETE FROM source_syntax WHERE inputs NOT LIKE '[\"seed\"%'",
+                [],
+            )?;
+            Ok(())
+        };
+        seed("first")?;
+        assert_eq!(rows()?, 1, "the seed writes the facts of the tip");
+        clear()?;
+        seed("first")?;
+        assert_eq!(rows()?, 0, "the same tip, window and policy write nothing");
+        seed("second")?;
+        assert_eq!(rows()?, 1, "another policy seeds again");
+        Ok(())
+    }
 
     #[test]
     fn default_branch_seed_restores_only_the_selected_commits()
@@ -695,7 +792,7 @@ mod tests {
         )?;
         let cache = crate::WorkspaceContentCache::default().for_workspace(root)?;
         let files = crate::FileProgress::over(4);
-        index.seed_repository_syntax(&visibility, 2, &cache, (&files, &|| false))?;
+        index.seed_repository_syntax(&visibility, (2, "policy"), &cache, (&files, &|| false))?;
         // The seed is one of four write steps, so finishing it moves a quarter of each file.
         assert_eq!(
             files.read(),

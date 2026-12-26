@@ -1,0 +1,732 @@
+//! One index read layer by layer: its own graph, then the graph of the base it lies over.
+//!
+//! The graph of an overlay holds the files that differ from its base and nothing else. A
+//! reader of normalized records takes them from [`WorkspaceIndex::graph_layers`], where
+//! each graph comes with the files the index reads from it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rift_core::{Contribution, ProjectPath, SourceUnitId};
+use rift_error::{RiftError, errors};
+use rift_protocol::identity::SymbolAddress;
+use rift_protocol::read::EdgeKind;
+use rift_protocol::symbol_read::SymbolBinding;
+use rift_provider::{NormalizedGraph, RankedMember};
+use rift_syntax::{ByteRange, ShippedLanguage};
+
+use super::{
+    CANONICAL_EXAMPLES_MAX, IndexedFile, ReadableSymbol, ReadableSymbolMissing, WorkspaceIndex,
+};
+use crate::semantic::WorkspaceSemantics;
+
+/// One graph of an index, and the files the index reads from it.
+///
+/// Record positions belong to [`Self::graph`] of the same layer.
+#[derive(Clone, Copy, Debug)]
+pub struct GraphLayer<'index> {
+    index: &'index WorkspaceIndex,
+    /// The paths a layer above answers for in place of this one.
+    shadowed: Option<&'index BTreeSet<ProjectPath>>,
+}
+
+impl<'index> GraphLayer<'index> {
+    /// The index that holds this layer's files.
+    pub(super) const fn index(self) -> &'index WorkspaceIndex {
+        self.index
+    }
+
+    /// The normalized graph of this layer's files. It can hold rows of files the layer does
+    /// not answer for: [`Self::answers`] tells them apart.
+    #[must_use]
+    pub fn graph(self) -> &'index NormalizedGraph {
+        self.index.semantics.graph()
+    }
+
+    /// Whether the index reads the rows of `unit` from this layer when the layer has any.
+    #[must_use]
+    pub fn answers(self, unit: &SourceUnitId) -> bool {
+        self.shadowed.is_none_or(|shadowed| {
+            unit.resolver().as_str() != "project" || !shadowed.contains(unit.key().as_str())
+        })
+    }
+
+    /// Whether the index takes the parsed file at `path` from this layer.
+    #[must_use]
+    pub fn holds(self, path: &ProjectPath) -> bool {
+        self.index.files.own().contains_key(path)
+            && self
+                .shadowed
+                .is_none_or(|shadowed| !shadowed.contains(path))
+    }
+
+    /// Positions of the records the declarations of the file at `path` reach, none when
+    /// another layer holds the file.
+    #[must_use]
+    pub fn file_records(self, path: &ProjectPath) -> Vec<usize> {
+        let Some(file) = self
+            .holds(path)
+            .then(|| self.index.files.own().get(path))
+            .flatten()
+        else {
+            return Vec::new();
+        };
+        let language = file.syntax().language().identity_segment();
+        file.syntax()
+            .symbols()
+            .iter()
+            .filter_map(|symbol| {
+                self.index
+                    .semantics
+                    .record_position(&symbol.provider_address(&language, path.as_str()))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Positions of the records the index reads from this layer: those with a member in a
+    /// file the layer answers for, and those no file declares.
+    pub fn records(self) -> impl Iterator<Item = usize> {
+        (0..self.graph().record_count()).filter(move |&position| self.reads(position))
+    }
+
+    fn reads(self, position: usize) -> bool {
+        if self.shadowed.is_none() {
+            return true;
+        }
+        let mut declared = false;
+        for source in self
+            .graph()
+            .record_contributions(position)
+            .filter_map(Contribution::source)
+        {
+            if self.answers(source.unit()) {
+                return true;
+            }
+            declared = true;
+        }
+        !declared
+    }
+
+    /// Whether a file this layer does not answer for declares a member of the record at
+    /// `position`.
+    pub(super) fn loses_members(self, position: usize) -> bool {
+        self.shadowed.is_some()
+            && self
+                .graph()
+                .record_contributions(position)
+                .filter_map(Contribution::source)
+                .any(|source| !self.answers(source.unit()))
+    }
+
+    /// Positions of the records of `identity` the index reads from this layer.
+    fn records_of(self, identity: &SymbolAddress) -> impl Iterator<Item = usize> + use<'index> {
+        self.index
+            .candidate_reads
+            .positions(self.graph(), identity)
+            .into_iter()
+            .filter(move |&position| self.reads(position))
+    }
+
+    /// The declarations of the record at `position` in the files this layer answers for.
+    fn members(self, position: usize) -> Vec<&'index Contribution> {
+        self.graph()
+            .record_contributions(position)
+            .filter(|member| {
+                member
+                    .source()
+                    .is_none_or(|source| self.answers(source.unit()))
+            })
+            .collect()
+    }
+
+    /// What the record at `position` holds its identity under. Normalization makes one
+    /// record of the declarations that share it.
+    fn anchor(
+        self,
+        position: usize,
+    ) -> Option<(&'index SymbolAddress, Option<&'index SymbolBinding>)> {
+        self.graph()
+            .record_contributions(position)
+            .find_map(|member| Some((member.identity_anchor()?, member.candidate_binding())))
+    }
+}
+
+/// One symbol record of the tree an index answers for: the records of its layers that
+/// normalization would make one of, had one graph held every file.
+#[derive(Debug)]
+pub(super) struct TreeRecord<'index> {
+    parts: Vec<(GraphLayer<'index>, usize)>,
+}
+
+impl<'index> TreeRecord<'index> {
+    /// The index whose own record is this record: no other layer holds a part of it, and no
+    /// member of it lies in a file the layer does not answer for.
+    pub(super) fn alone(&self) -> Option<&'index WorkspaceIndex> {
+        match self.parts[..] {
+            [(layer, position)] if !layer.loses_members(position) => Some(layer.index),
+            _ => None,
+        }
+    }
+}
+
+impl WorkspaceIndex {
+    /// The graphs this index answers from: its own, then its base's less the files this
+    /// index shadows. An index that holds every file has one layer, which answers for all.
+    pub fn graph_layers(&self) -> impl Iterator<Item = GraphLayer<'_>> {
+        let own = GraphLayer {
+            index: self,
+            shadowed: None,
+        };
+        let base = self.under().map(|(base, shadowed)| GraphLayer {
+            index: base.index().as_ref(),
+            shadowed: Some(shadowed.as_ref()),
+        });
+        std::iter::once(own).chain(base)
+    }
+
+    /// Whether a record this index reads, of its own files or of its base's, has the address
+    /// `identity`. A file can lie in another layer than the one that declares its module.
+    pub(super) fn declares(&self, identity: &SymbolAddress) -> bool {
+        self.graph_layers()
+            .any(|layer| layer.records_of(identity).next().is_some())
+    }
+
+    /// The records of `identity` in the tree this index answers for.
+    pub(super) fn tree_records(&self, identity: &SymbolAddress) -> Vec<TreeRecord<'_>> {
+        let mut records = Vec::<TreeRecord<'_>>::new();
+        let mut anchored = BTreeMap::new();
+        for layer in self.graph_layers() {
+            for position in layer.records_of(identity) {
+                let part = (layer, position);
+                let joined = layer.anchor(position).and_then(|anchor| {
+                    let next = records.len();
+                    let record = *anchored.entry(anchor).or_insert(next);
+                    (record < next).then_some(record)
+                });
+                match joined {
+                    Some(record) => records[record].parts.push(part),
+                    None => records.push(TreeRecord { parts: vec![part] }),
+                }
+            }
+        }
+        records
+    }
+
+    /// The readable object of `record`, assembled from the declarations each layer answers
+    /// for as a whole build assembles its one record.
+    pub(super) fn tree_object(
+        &self,
+        identity: &SymbolAddress,
+        record: &TreeRecord<'_>,
+    ) -> Result<ReadableSymbol, RiftError> {
+        let members = record
+            .parts
+            .iter()
+            .flat_map(|&(layer, position)| {
+                let held = layer.members(position);
+                self.definition_ranks(layer, &held)
+                    .into_iter()
+                    .zip(held)
+                    .map(move |(rank, contribution)| RankedMember {
+                        rank,
+                        graph: layer.graph(),
+                        contribution,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        self.semantics
+            .assembled_members(identity, members)
+            .and_then(ReadableSymbol::new)
+            .ok_or_else(|| {
+                errors::index::workspace_provider()
+                    .source(ReadableSymbolMissing {
+                        identity: identity.as_str().to_owned(),
+                    })
+                    .error()
+            })
+    }
+
+    /// The [`NormalizedGraph::definition_ranks`] of `members`, declarations `layer` holds,
+    /// where a file of either layer can define the type an implementation is for.
+    pub(super) fn definition_ranks(
+        &self,
+        layer: GraphLayer<'_>,
+        members: &[&Contribution],
+    ) -> Vec<u8> {
+        let graph = layer.graph();
+        let implemented = graph
+            .implemented_record(members)
+            .and_then(|position| graph.record_state(position)?.1);
+        let Some(implemented) = implemented.filter(|_| self.base().is_some()) else {
+            return graph.definition_ranks(members);
+        };
+        let defining = self
+            .graph_layers()
+            .flat_map(|layer| {
+                layer
+                    .records_of(implemented)
+                    .flat_map(move |position| layer.graph().defining_units(position))
+                    .filter(move |unit| layer.answers(unit))
+            })
+            .collect();
+        graph.definition_ranks_among(members, &defining)
+    }
+
+    /// Number of normalized symbol records this index answers, those of one graph over its
+    /// whole tree.
+    ///
+    /// An overlay corrects its base's count: less the records the shadowed files alone
+    /// declare, and less those that are one record with an own one. So the count reads the
+    /// overlay's records and never walks the base's.
+    #[must_use]
+    pub fn symbol_count(&self) -> usize {
+        let own = self.semantics.graph();
+        let mut layers = self.graph_layers().skip(1);
+        let (Some(beneath), Some((_, shadowed))) = (layers.next(), self.under()) else {
+            return own.record_count();
+        };
+        let lost = shadowed
+            .iter()
+            .filter_map(|path| SourceUnitId::for_project(path).ok())
+            .flat_map(|unit| beneath.graph().file_record_positions(&unit).to_vec())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|&position| !beneath.reads(position))
+            .count();
+        let joined = (0..own.record_count())
+            .filter_map(|position| {
+                let above = GraphLayer {
+                    index: self,
+                    shadowed: None,
+                };
+                let anchor = above.anchor(position)?;
+                let identity = own.record_state(position)?.1?;
+                beneath
+                    .records_of(identity)
+                    .find(|&position| beneath.anchor(position) == Some(anchor))
+            })
+            .count();
+        let total = own.record_count() + beneath.graph().record_count();
+        total.saturating_sub(lost).saturating_sub(joined)
+    }
+
+    /// The publication that resolved the static uses `unit` states: this overlay's
+    /// resolution for a file it answers for in place of its base, else the base's.
+    ///
+    /// The resolution of an overlay reads every file and resolves the Rust uses of those
+    /// files alone, so its counts for any other file say nothing.
+    fn resolution_of(&self, unit: &SourceUnitId) -> &WorkspaceSemantics {
+        match self.base() {
+            Some(base) if !self.hides_base_uses(unit) => &base.index().semantics,
+            _ => self.own_resolution(),
+        }
+    }
+
+    fn own_resolution(&self) -> &WorkspaceSemantics {
+        self.resolved_edges().unwrap_or(&self.semantics)
+    }
+
+    /// Sites the static pass left without a target, counted per edge kind.
+    ///
+    /// An overlay corrects its base's counts for the files it answers for, so the count
+    /// never walks the base's files.
+    #[must_use]
+    pub fn static_targets_omitted(&self) -> BTreeMap<EdgeKind, u64> {
+        let (Some(base), Some(invalidated)) = (self.base(), self.invalidated()) else {
+            return self.semantics.static_targets_omitted().clone();
+        };
+        let below = &base.index().semantics;
+        let mut omitted = below.static_targets_omitted().clone();
+        for unit in invalidated
+            .iter()
+            .filter_map(|path| SourceUnitId::for_project(path).ok())
+        {
+            for (kind, count) in below.static_targets_omitted_in(&unit).into_iter().flatten() {
+                if let Some(total) = omitted.get_mut(kind) {
+                    *total = total.saturating_sub(*count);
+                }
+            }
+            let own = self.own_resolution().static_targets_omitted_in(&unit);
+            for (kind, count) in own.into_iter().flatten() {
+                let total = omitted.entry(*kind).or_default();
+                *total = total.saturating_add(*count);
+            }
+        }
+        omitted.retain(|_, count| *count > 0);
+        omitted
+    }
+
+    /// Whether captured static calls cover the selected declaration or incoming language set.
+    #[must_use]
+    pub fn static_edge_calls_complete(&self, path: &ProjectPath, range: Option<ByteRange>) -> bool {
+        if self.file(path).is_none() {
+            return false;
+        }
+        match range {
+            Some(range) => SourceUnitId::for_project(path)
+                .is_ok_and(|unit| self.calls_complete_within(&unit, range)),
+            None => self.static_call_evidence_complete(path),
+        }
+    }
+
+    /// Whether static call evidence covers every file of the language of the file at `path`.
+    pub(crate) fn static_call_evidence_complete(&self, path: &ProjectPath) -> bool {
+        let Ok(unit) = SourceUnitId::for_project(path) else {
+            return false;
+        };
+        if self.base().is_none() {
+            return self.warnings.is_empty()
+                && self.semantics.static_call_evidence_complete(&unit, None);
+        }
+        let Some(language) = self.file(path).and_then(call_language) else {
+            return false;
+        };
+        let whole_file = ByteRange {
+            start: 0,
+            end: u64::MAX,
+        };
+        self.files()
+            .filter(|file| call_language(file) == Some(language))
+            .all(|file| {
+                SourceUnitId::for_project(file.path())
+                    .is_ok_and(|unit| self.calls_complete_within(&unit, whole_file))
+            })
+    }
+
+    /// Whether static call evidence covers every call inside one contribution: no build
+    /// warning, and no unresolved call site overlapping its byte range.
+    pub(crate) fn static_call_evidence_complete_within(
+        &self,
+        (unit, start, end): &(SourceUnitId, u64, u64),
+    ) -> bool {
+        self.calls_complete_within(
+            unit,
+            ByteRange {
+                start: *start,
+                end: *end,
+            },
+        )
+    }
+
+    fn calls_complete_within(&self, unit: &SourceUnitId, range: ByteRange) -> bool {
+        self.warnings.is_empty()
+            && self
+                .resolution_of(unit)
+                .static_call_evidence_complete(unit, Some(range))
+    }
+
+    /// Resolved physical usages of one established target in this publication.
+    pub fn static_usages(
+        &self,
+        target: &SymbolAddress,
+    ) -> impl Iterator<
+        Item = (
+            &rift_core::DeclarationBinding,
+            ByteRange,
+            rift_core::FileKey,
+            rift_core::ReferenceRole,
+        ),
+    > {
+        self.static_usage_evidence(target)
+            .map(|usage| (usage.binding, usage.range, usage.file_key, usage.role))
+    }
+
+    /// Resolved physical usages, including each exact target contribution the resolver
+    /// selected: this overlay's for the files it answers for, then the base's.
+    pub fn static_usage_evidence(
+        &self,
+        target: &SymbolAddress,
+    ) -> impl Iterator<Item = rift_analysis::StaticUsage<'_>> {
+        let resolved = self.resolved_edges().is_some();
+        let own = self
+            .own_resolution()
+            .static_usage_evidence(target)
+            .filter(move |usage| !resolved || self.hides_base_uses(usage.binding.unit()));
+        let base = self
+            .base()
+            .into_iter()
+            .flat_map(move |base| base.index().semantics.static_usage_evidence(target))
+            .filter(move |usage| !self.hides_base_uses(usage.binding.unit()));
+        own.chain(base)
+    }
+
+    /// The first example identities of this tree in path order, each file's from the layer
+    /// that holds it, as a whole build samples them.
+    pub(super) fn layered_examples(&self) -> Vec<SymbolAddress> {
+        let mut examples = Vec::<SymbolAddress>::new();
+        for path in self.files.keys() {
+            let Some(layer) = self.graph_layers().find(|layer| layer.holds(path)) else {
+                continue;
+            };
+            for example in layer.index.documentation_declarations.examples(path) {
+                if examples.len() < CANONICAL_EXAMPLES_MAX && !examples.contains(example) {
+                    examples.push(example.clone());
+                }
+            }
+            if examples.len() == CANONICAL_EXAMPLES_MAX {
+                break;
+            }
+        }
+        examples.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        examples
+    }
+}
+
+/// The language whose files must all be resolved before a call into `file` is known to be
+/// the last: JavaScript and TypeScript count as one, because their imports cross.
+fn call_language(file: &IndexedFile) -> Option<ShippedLanguage> {
+    match ShippedLanguage::of(file.syntax().language())?.without_dialect() {
+        ShippedLanguage::JavaScript => Some(ShippedLanguage::TypeScript),
+        language => Some(language),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
+
+    use super::*;
+    use crate::{SymbolMatch, WorkspaceBase, WorkspaceIndexLimits, WorkspaceIndexPreparation};
+
+    /// One path of the overlay's tree with the text written there, or `None` for a deleted
+    /// file.
+    type Edit = (&'static str, Option<&'static str>);
+
+    /// `src/caller.rs` calls what `src/callee.rs` declares and one name nothing declares.
+    const MAIN: &[(&str, &str)] = &[
+        ("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n"),
+        (
+            "src/lib.rs",
+            "pub mod callee;\npub mod caller;\npub mod other;\n",
+        ),
+        ("src/callee.rs", "pub fn callee() {}\n"),
+        (
+            "src/caller.rs",
+            "pub fn caller() {\n    crate::callee::callee();\n    absent();\n}\n",
+        ),
+        ("src/other.rs", "pub fn other() {}\n"),
+        ("pkg/first.py", "def first():\n    return 1\n"),
+        ("pkg/gone.py", "def gone():\n    return missing()\n"),
+        ("pkg/moved.py", MOVED),
+        ("pkg/second.py", "def second():\n    return 2\n"),
+        ("pkg/third.py", "def third():\n    return 3\n"),
+        ("pkg/fourth.py", "def fourth():\n    return 4\n"),
+    ];
+
+    const MOVED: &str = "def moved():\n    return missing()\n";
+
+    const TREES: &[(&str, &[Edit])] = &[
+        ("no own change", &[]),
+        (
+            "a changed file",
+            &[(
+                "src/other.rs",
+                Some("pub fn other() {\n    crate::callee::callee();\n    absent();\n}\n"),
+            )],
+        ),
+        ("a deleted file", &[("pkg/gone.py", None)]),
+        (
+            "a renamed file",
+            &[("pkg/moved.py", None), ("pkg/renamed.py", Some(MOVED))],
+        ),
+    ];
+
+    fn write(root: &Path, path: &str, text: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("fixture parent")).expect("directory");
+        std::fs::write(path, text).expect("fixture file");
+    }
+
+    /// The main checkout of [`MAIN`], and the linked worktree `edits` makes of it with the
+    /// folder that holds it. Every file is older than the Git index of its checkout, so Git
+    /// proves each one no edit names to be the blob of the main checkout.
+    fn checkouts(edits: &[Edit]) -> ([tempfile::TempDir; 2], PathBuf) {
+        use rift_history::fixture::{commit_settled, git, init};
+
+        let [main, parent] = [(); 2].map(|()| tempfile::tempdir().expect("root"));
+        let linked = parent.path().join("linked");
+        let paths = MAIN.iter().map(|(path, _)| path);
+        for (path, text) in MAIN {
+            write(main.path(), path, text);
+        }
+        init(main.path());
+        commit_settled(main.path(), "main", paths.clone());
+        git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().expect("temporary path is UTF-8"),
+                "HEAD",
+            ],
+        );
+        let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for path in paths {
+            std::fs::File::options()
+                .write(true)
+                .open(linked.join(path))
+                .and_then(|file| file.set_modified(settled))
+                .expect("settled file");
+        }
+        git(&linked, &["update-index", "--refresh"]);
+        for (path, text) in edits {
+            match text {
+                Some(text) => write(&linked, path, text),
+                None => std::fs::remove_file(linked.join(path)).expect("deleted file"),
+            }
+        }
+        ([main, parent], linked)
+    }
+
+    /// The tree `edits` makes of [`MAIN`], built over main's index and built whole.
+    fn layered_and_whole(
+        edits: &[Edit],
+    ) -> (WorkspaceIndex, WorkspaceIndex, [tempfile::TempDir; 2]) {
+        let (roots, linked) = checkouts(edits);
+        let limits = WorkspaceIndexLimits::default();
+        let inclusion = TextFileInclusion::default();
+        let visibility = SourceVisibility::default();
+        let whole = |root: &Path| {
+            WorkspaceIndex::build(root, limits, &visibility, &inclusion).expect("whole build")
+        };
+        let mut preparation = WorkspaceIndexPreparation::new(
+            &linked,
+            limits,
+            &inclusion,
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation");
+        let base = Arc::new(whole(roots[0].path()));
+        assert!(preparation.overlay_on(WorkspaceBase::new(Some(7), base)));
+        let total = preparation
+            .discover(&visibility, &|| false)
+            .expect("discovery");
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("overlay build");
+        assert!(index.base().is_some(), "the build lies over main");
+        assert_eq!(
+            preparation.progress().symbols(),
+            u64::try_from(index.symbol_count()).ok(),
+            "progress counts the symbols of both layers"
+        );
+        let whole = whole(&linked);
+        (index, whole, roots)
+    }
+
+    /// Every use of `name`'s declaration as its path and byte range.
+    fn usages(index: &WorkspaceIndex, name: &str) -> Vec<(String, u64, u64)> {
+        let matched: SymbolMatch<'_> = index.symbols(name).expect("matches")[0];
+        let object = index.assembled_symbol(matched).expect("declaration");
+        let target = object.identity().expect("established identity");
+        let mut rows = index
+            .static_usages(target)
+            .map(|(binding, range, ..)| {
+                (
+                    binding.unit().key().as_str().to_owned(),
+                    range.start,
+                    range.end,
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn static_evidence_of_an_overlay_covers_both_layers() {
+        for (tree, edits) in TREES {
+            let (index, whole, _roots) = layered_and_whole(edits);
+            assert!(!usages(&whole, "callee").is_empty(), "{tree}");
+            assert_eq!(usages(&index, "callee"), usages(&whole, "callee"), "{tree}");
+            assert!(!whole.static_targets_omitted().is_empty(), "{tree}");
+            assert_eq!(
+                index.static_targets_omitted(),
+                whole.static_targets_omitted(),
+                "{tree}"
+            );
+            for file in whole.files() {
+                let path = file.path();
+                let every = ByteRange {
+                    start: 0,
+                    end: u64::try_from(file.source().len()).expect("length"),
+                };
+                for range in [None, Some(every)] {
+                    assert_eq!(
+                        index.static_edge_calls_complete(path, range),
+                        whole.static_edge_calls_complete(path, range),
+                        "{tree}: {} {range:?}",
+                        path.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_another_module_line_places_reads_at_its_new_address() {
+        let addresses = |index: &WorkspaceIndex| {
+            let path = ProjectPath::new("src/other.rs").expect("path");
+            let symbols = index.file(&path).expect("indexed file").syntax().symbols();
+            (0..symbols.len())
+                .map(|position| {
+                    let address = index.symbol_fqdn_at(&path, position).expect("directory");
+                    let object = address.as_ref().map(|address| {
+                        let object = index.object_by_identity(address).expect("one object");
+                        format!("{:?}", object.expect("the declared object").facts())
+                    });
+                    (address, object)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (edit, lib) in [
+            (
+                "a renamed module",
+                "pub mod callee;\npub mod caller;\n#[path = \"other.rs\"]\npub mod renamed;\n",
+            ),
+            (
+                "a module in another",
+                "pub mod callee;\npub mod caller;\npub mod inner {\n    #[path = \"../other.rs\"]\n    pub mod other;\n}\n",
+            ),
+            (
+                "a file no module line names",
+                "pub mod callee;\npub mod caller;\n",
+            ),
+        ] {
+            let (index, whole, _roots) = layered_and_whole(&[("src/lib.rs", Some(lib))]);
+            let base = index.base().expect("an overlay has a base").index();
+            assert_ne!(
+                addresses(base),
+                addresses(&whole),
+                "{edit} moves the unchanged file"
+            );
+            assert_eq!(addresses(&index), addresses(&whole), "{edit}");
+            assert_eq!(
+                index.documentation_layer().expect("layer").mapping_count(),
+                whole.documentation_layer().expect("layer").mapping_count(),
+                "{edit}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overlay_samples_the_examples_of_its_tree() {
+        for (tree, edits) in TREES {
+            let (index, whole, _roots) = layered_and_whole(edits);
+            let examples = whole.canonical_examples(2).expect("whole sample");
+            assert_eq!(examples.len(), 2, "{tree}");
+            assert_eq!(
+                index.canonical_examples(2).expect("layered sample"),
+                examples,
+                "{tree}"
+            );
+        }
+    }
+}

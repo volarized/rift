@@ -57,6 +57,9 @@ impl<'source> Index<'source> {
             let Some(file) = self.files.get(path) else {
                 continue;
             };
+            if !self.rust_input.resolves_rust(file.document.path) {
+                continue;
+            }
             let unit = file.document.placement.unit();
             let mut resolved = BTreeSet::new();
             if let Some(calls) = candidates.remove(unit) {

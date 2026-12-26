@@ -33,8 +33,7 @@ impl<'source> Index<'source> {
     ) {
         let start = result.occurrences.len();
         for file in self
-            .files
-            .values()
+            .resolution_files()
             .filter(|file| !file.facts.rust_argument_value_reads().is_empty())
         {
             work.charge();

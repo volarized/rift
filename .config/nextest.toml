@@ -45,6 +45,14 @@ junit.store-success-output = true
 filter = 'package(=rift-syntax) & test(/^wide_syntax_element_extraction::/)'
 threads-required = "num-test-threads"
 
+# This case starts the builds of eighteen linked worktrees at once and bounds every read
+# by the server's `readiness_timeout`. The builds contend for the cores the other tests
+# of the crate use, so beside them the reads finish at the edge of that bound; the case
+# reserves every slot and runs alone.
+[[profile.default.overrides]]
+filter = 'package(=rift-mcp) & test(=repository_http::tests::nineteen_worktrees_share_one_base)'
+threads-required = "num-test-threads"
+
 # The live proxied engine case reads through the real proxy while rust-analyzer
 # starts, and the harness bounds that engine call by `PROXIED_ENGINE_CALL_MAX`:
 # two runs of the fixture's engine retry policy and a start window, past the

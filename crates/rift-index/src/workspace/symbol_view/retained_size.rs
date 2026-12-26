@@ -3,10 +3,7 @@ use super::{
     WorkspaceSymbolView,
 };
 use get_size2::{GetSize, GetSizeTracker, StandardTracker};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 fn map<K: GetSize + Ord, V: GetSize, T: GetSizeTracker>(
     value: &BTreeMap<K, V>,
@@ -21,14 +18,6 @@ fn arc<K: GetSize, T: GetSizeTracker>(value: &Arc<K>, mut tracker: T) -> (usize,
     }
     let (bytes, tracker) = value.as_ref().get_heap_size_with_tracker(tracker);
     (bytes.saturating_add(std::mem::size_of::<K>()), tracker)
-}
-
-fn set<K: GetSize, T: GetSizeTracker>(value: &BTreeSet<K>, tracker: T) -> (usize, T) {
-    let (bytes, tracker) = value.get_heap_size_with_tracker(tracker);
-    (
-        bytes.saturating_add(rift_protocol::btree_material_bytes::<K, ()>(value.len())),
-        tracker,
-    )
 }
 
 impl GetSize for TextSourceFile {
@@ -80,9 +69,7 @@ impl GetSize for SymbolDeclarations {
     }
 
     fn get_heap_size_with_tracker<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (mut bytes, tracker) = set(&self.incomplete_languages, tracker);
-        let (part, tracker) = map(&self.incomplete_packages, tracker);
-        bytes = bytes.saturating_add(part);
+        let (mut bytes, tracker) = map(&self.incomplete, tracker);
         let (part, tracker) = map(&self.canonical, tracker);
         bytes = bytes.saturating_add(part);
         let (part, tracker) = map(&self.provider, tracker);
@@ -176,15 +163,16 @@ impl WorkspaceIndex {
     /// The tracker holds allocation identities without taking ownership of the index.
     #[must_use]
     pub fn retained_view_baseline(&self) -> StandardTracker {
-        let (_, tracker) = map(&self.files, StandardTracker::default());
-        let (_, tracker) = map(&self.text_files, tracker);
-        let (_, tracker) = map(&self.framework_sources, tracker);
+        let (_, tracker) = map(&self.files.flattened(), StandardTracker::default());
+        let (_, tracker) = map(&self.text_files.flattened(), tracker);
+        let (_, tracker) = map(&self.framework_sources.flattened(), tracker);
         // A retained symbol view can share raw syntax but does not carry framework warnings.
-        let (_, tracker) =
-            rift_protocol::retained_map_material(&self.raw_syntax, tracker, |file, tracker| {
-                file.syntax.get_heap_size_with_tracker(tracker)
-            });
-        let (_, tracker) = map(&self.notebooks, tracker);
+        let (_, tracker) = rift_protocol::retained_map_material(
+            &self.raw_syntax.flattened(),
+            tracker,
+            |file, tracker| file.syntax.get_heap_size_with_tracker(tracker),
+        );
+        let (_, tracker) = map(&self.notebooks.flattened(), tracker);
         let (_, tracker) = arc(&self.semantics, tracker);
         let (_, mut tracker) = arc(&self.documentation, tracker);
         if let Some(Ok(declarations)) = self.symbol_declarations.get() {

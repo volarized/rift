@@ -148,6 +148,9 @@ pub fn commit_settled(
     message: &str,
     paths: impl IntoIterator<Item = impl AsRef<Path>>,
 ) {
+    // Staged while its time still tells a file from the one an earlier commit settled in the
+    // same second: Git compares whole seconds and the length before it reads a file again.
+    git(root, &["add", "--all"]);
     let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
     for path in paths {
         std::fs::File::options()
@@ -157,6 +160,26 @@ pub fn commit_settled(
             .expect("a fixture file takes a settled modification time");
     }
     commit_all(root, message);
+}
+
+/// Moves the modification time of each of `paths` below `root`, a linked worktree Git just
+/// checked out, a minute back and has Git record the new times. The checkout writes its files
+/// and its index in one moment, so a coarse file clock gives both one time and Git's racy rule
+/// then proves no file unchanged; settled, each clean file names its blob.
+///
+/// # Panics
+///
+/// Panics when a path cannot be opened or timed, or git cannot run or exits nonzero.
+pub fn settle_worktree(root: &Path, paths: impl IntoIterator<Item = impl AsRef<Path>>) {
+    let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for path in paths {
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(path))
+            .and_then(|file| file.set_modified(settled))
+            .expect("a worktree file takes a settled modification time");
+    }
+    git(root, &["update-index", "--refresh"]);
 }
 
 /// Stages everything in `root` and commits it with `message`, authored and committed at
@@ -235,6 +258,38 @@ pub fn commit_duplicate_path(root: &Path, path: &str, branch: &str) {
     let tree = plumb(root, &["mktree"], entries.as_bytes());
     let commit = plumb(root, &["commit-tree", &tree, "-m", "duplicate path"], b"");
     git(root, &["update-ref", branch, &commit]);
+}
+
+/// Commits the working tree's bytes of the files `names`, each directly below `root`, on top
+/// of `HEAD`, and moves the branch of `HEAD` to that commit.
+///
+/// The tree is written through git plumbing, so the branch is the one Git file that changes:
+/// `git commit` takes and releases `index.lock` first and moves the branch after it.
+///
+/// # Panics
+///
+/// Panics when a file cannot be read, or when git cannot run or exits nonzero.
+pub fn commit_moving_the_branch_alone(root: &Path, message: &str, names: &[&str]) {
+    let mut entries = plumb(root, &["ls-tree", "HEAD"], b"")
+        .lines()
+        .filter(|entry| {
+            entry
+                .split_once('\t')
+                .is_none_or(|(_, name)| !names.contains(&name))
+        })
+        .fold(String::new(), |entries, entry| entries + entry + "\n");
+    for name in names {
+        let bytes = std::fs::read(root.join(name)).expect("a committed file must be readable");
+        let blob = plumb(root, &["hash-object", "-w", "--stdin"], &bytes);
+        writeln!(entries, "100644 blob {blob}\t{name}").expect("a String takes every write");
+    }
+    let tree = plumb(root, &["mktree"], entries.as_bytes());
+    let commit = plumb(
+        root,
+        &["commit-tree", &tree, "-p", "HEAD", "-m", message],
+        b"",
+    );
+    git(root, &["update-ref", "HEAD", &commit]);
 }
 
 /// Commits `count` files `wide/<index>.txt` naming one blob, on top of the

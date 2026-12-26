@@ -450,7 +450,6 @@ impl Side<'_> {
     #[rift_tracing::timed("change.rows", component = "change")]
     fn rows(&self) -> Result<(Vec<Row<'_>>, Coverage), RiftError> {
         let index = self.index.index();
-        let graph = index.normalized_graph();
         let mut rows = Vec::new();
         let mut coverage = Coverage {
             paths: index
@@ -492,68 +491,74 @@ impl Side<'_> {
                 })
             })
             .collect::<BTreeMap<_, _>>();
-        let records = files
-            .iter()
-            .flat_map(|file| index.file_contribution_records(file.path()))
-            .collect::<std::collections::BTreeSet<_>>();
-        for position in records {
-            let Some((_, owner)) = graph.record_state(position) else {
-                continue;
-            };
-            for member in graph
-                .record_contributions(position)
-                .filter(|member| member.facts().is_some())
-            {
-                let Some(source) = member.source() else {
-                    coverage.unknown = true;
+        for layer in index.graph_layers() {
+            let graph = layer.graph();
+            let records = files
+                .iter()
+                .flat_map(|file| layer.file_records(file.path()))
+                .collect::<std::collections::BTreeSet<_>>();
+            for position in records {
+                let Some((_, owner)) = graph.record_state(position) else {
                     continue;
                 };
-                let path = ProjectPath::new(source.unit().key().as_str().to_owned())?;
-                if !self.paths.contains(path.as_str()) {
-                    continue;
+                for member in graph
+                    .record_contributions(position)
+                    .filter(|member| member.facts().is_some())
+                {
+                    let Some(source) = member.source() else {
+                        coverage.unknown = true;
+                        continue;
+                    };
+                    if !layer.answers(source.unit()) {
+                        continue;
+                    }
+                    let path = ProjectPath::new(source.unit().key().as_str().to_owned())?;
+                    if !self.paths.contains(path.as_str()) {
+                        continue;
+                    }
+                    let public = owner.cloned();
+                    let Some(file) = index.file(&path) else {
+                        coverage.paths.insert(path);
+                        continue;
+                    };
+                    let Some(&symbol) =
+                        symbols.get(&(path.clone(), source.range().start(), source.range().end()))
+                    else {
+                        coverage.paths.insert(path);
+                        continue;
+                    };
+                    let identity = index
+                        .captured_file_identity(&path)
+                        .map_or(Stamp::Unknown, Stamp::from);
+                    let address = self.selector.source(path.as_str())?.with_range(
+                        rift_protocol::read::TextRange {
+                            start: source.range().start(),
+                            end: source.range().end(),
+                        },
+                    )?;
+                    let range = symbol.range;
+                    let text = self.declaration_text(file, range);
+                    if text.is_none() {
+                        coverage.paths.insert(path.clone());
+                    }
+                    rows.push(Row {
+                        text,
+                        owner,
+                        member,
+                        stamp: identity,
+                        matched: SymbolMatch {
+                            file,
+                            symbol,
+                            rank: rift_ranking::IdentifierMatchClass::Substring.into(),
+                        },
+                        identity: ChangeIdentity {
+                            fqdn: public.clone(),
+                            source: address,
+                            line: self.declaration_line(file, symbol),
+                            binding: member.candidate_binding().cloned(),
+                        },
+                    });
                 }
-                let public = owner.cloned();
-                let Some(file) = index.file(&path) else {
-                    coverage.paths.insert(path);
-                    continue;
-                };
-                let Some(&symbol) =
-                    symbols.get(&(path.clone(), source.range().start(), source.range().end()))
-                else {
-                    coverage.paths.insert(path);
-                    continue;
-                };
-                let identity = index
-                    .captured_file_identity(&path)
-                    .map_or(Stamp::Unknown, Stamp::from);
-                let address = self.selector.source(path.as_str())?.with_range(
-                    rift_protocol::read::TextRange {
-                        start: source.range().start(),
-                        end: source.range().end(),
-                    },
-                )?;
-                let range = symbol.range;
-                let text = self.declaration_text(file, range);
-                if text.is_none() {
-                    coverage.paths.insert(path.clone());
-                }
-                rows.push(Row {
-                    text,
-                    owner,
-                    member,
-                    stamp: identity,
-                    matched: SymbolMatch {
-                        file,
-                        symbol,
-                        rank: rift_ranking::IdentifierMatchClass::Substring.into(),
-                    },
-                    identity: ChangeIdentity {
-                        fqdn: public.clone(),
-                        source: address,
-                        line: self.declaration_line(file, symbol),
-                        binding: member.candidate_binding().cloned(),
-                    },
-                });
             }
         }
         Ok((rows, coverage))

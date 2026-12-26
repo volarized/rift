@@ -3573,6 +3573,7 @@ mod tests {
     #[test]
     fn test_repository_workspace_bounds_are_enforced() {
         let mut configuration = WorkspaceConfiguration::default();
+        assert_eq!(SERVER_WORKSPACES_DEFAULT, 16);
         assert_eq!(configuration.server.workspaces, SERVER_WORKSPACES_DEFAULT);
         for value in [0, SERVER_WORKSPACES_MAX + 1] {
             configuration.server.workspaces = value;
