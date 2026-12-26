@@ -1,11 +1,13 @@
 mod admitted;
+mod file_rows;
 mod records;
 mod syntax_unit;
+pub use self::file_rows::{FileRuns, LayeredRun, RowLayer};
 use self::records::Records;
 pub use syntax_unit::{NormalizedSyntaxUnit, SyntaxUnitKey, SyntaxUnitReceipt, VerifiedSyntaxUnit};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use rift_core::{
     Contribution, ContributionKey, ContributionReference, DeclarationBinding, EdgeKind,
@@ -225,6 +227,23 @@ pub struct NormalizedGraph {
     candidates: Vec<AssociationCandidate>,
     references: Vec<NormalizedReference>,
     edges: Vec<NormalizedEdge>,
+    /// References by the file that states them, made on the first read by file.
+    reference_files: OnceLock<FileRuns>,
+    /// Edges by the file that states them, made on the first read by file.
+    edge_files: OnceLock<FileRuns>,
+    /// Candidates by the file that states their source, made on the first read by file.
+    candidate_files: OnceLock<FileRuns>,
+    /// Record positions by each file a record is declared in, made on the first read by
+    /// file.
+    record_files: OnceLock<RecordFiles>,
+}
+
+/// Record positions by source file. A record declared in several files is listed under
+/// each of them.
+#[derive(Debug, Default)]
+struct RecordFiles {
+    files: BTreeMap<SourceUnitId, Vec<usize>>,
+    unfiled: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -490,17 +509,26 @@ impl NormalizedGraph {
     /// Implementations of a type no declaration defines rank with the other declarations.
     #[must_use]
     pub fn definition_ranks(&self, contributions: &[&Contribution]) -> Vec<u8> {
-        let blocks = contributions
+        let Some(implemented) = self.implemented_record(contributions) else {
+            return vec![0; contributions.len()];
+        };
+        let defining = self.defining_units(implemented).collect();
+        self.definition_ranks_among(contributions, &defining)
+    }
+
+    /// Position of the record of the type the first implementation among `contributions`
+    /// implements.
+    #[must_use]
+    pub fn implemented_record(&self, contributions: &[&Contribution]) -> Option<usize> {
+        let block = contributions
             .iter()
-            .map(|contribution| self.implementation(contribution))
-            .collect::<Vec<_>>();
-        let defining = blocks
-            .iter()
-            .flatten()
-            .next()
-            .and_then(|block| self.record_position_for(block.key().reference()))
-            .into_iter()
-            .flat_map(|position| self.record_contributions(position))
+            .find_map(|contribution| self.implementation(contribution))?;
+        self.record_position_for(block.key().reference())
+    }
+
+    /// The files that define the type the record at `position` stands for.
+    pub fn defining_units(&self, position: usize) -> impl Iterator<Item = &SourceUnitId> {
+        self.record_contributions(position)
             .filter(|contribution| {
                 !is_implementation(contribution)
                     && contribution
@@ -508,10 +536,19 @@ impl NormalizedGraph {
                         .is_some_and(|facts| facts.symbol_kinds().contains(&SymbolKind::Type))
             })
             .filter_map(|contribution| contribution.source().map(DeclarationBinding::unit))
-            .collect::<BTreeSet<_>>();
-        blocks
-            .into_iter()
-            .map(|block| match block {
+    }
+
+    /// [`Self::definition_ranks`] of a symbol whose type the files `defining` define, some
+    /// of them held by another graph.
+    #[must_use]
+    pub fn definition_ranks_among(
+        &self,
+        contributions: &[&Contribution],
+        defining: &BTreeSet<&SourceUnitId>,
+    ) -> Vec<u8> {
+        contributions
+            .iter()
+            .map(|contribution| match self.implementation(contribution) {
                 Some(block) if !defining.is_empty() => {
                     let unit = block.source().map(DeclarationBinding::unit);
                     1 + u8::from(!unit.is_some_and(|unit| defining.contains(unit)))
@@ -548,6 +585,276 @@ impl NormalizedGraph {
     #[must_use]
     pub fn edges(&self) -> &[NormalizedEdge] {
         &self.edges
+    }
+
+    /// Keeps the edges `keep` accepts and drops every record, reference and candidate: a
+    /// reader of the edges of a few files holds none of the rest of the tree.
+    pub fn retain_edges_only(&mut self, keep: impl Fn(&NormalizedEdge) -> bool) {
+        self.edges.retain(|edge| keep(edge));
+        self.edges.shrink_to_fit();
+        self.records = Records::dense(Vec::new());
+        self.records_by_contribution = BTreeMap::new();
+        self.ordinals = None;
+        self.carried_membership = None;
+        self.candidates = Vec::new();
+        self.references = Vec::new();
+        self.reference_files = OnceLock::new();
+        self.edge_files = OnceLock::new();
+        self.candidate_files = OnceLock::new();
+        self.record_files = OnceLock::new();
+    }
+
+    /// Positions in [`Self::references`] by the file that states each reference.
+    #[must_use]
+    pub fn reference_files(&self) -> &FileRuns {
+        self.reference_files.get_or_init(|| {
+            FileRuns::of(
+                self.references
+                    .iter()
+                    .map(|reference| Some(reference.binding.unit())),
+            )
+        })
+    }
+
+    /// Positions in [`Self::edges`] by the file that states each edge: the file of its
+    /// occurrence, else of the declaration its Contribution binds. An edge of a
+    /// Contribution with no source binding belongs to no file.
+    #[must_use]
+    pub fn edge_files(&self) -> &FileRuns {
+        self.edge_files
+            .get_or_init(|| FileRuns::of(self.edges.iter().map(|edge| self.edge_unit(edge))))
+    }
+
+    fn edge_unit<'a>(&'a self, edge: &'a NormalizedEdge) -> Option<&'a SourceUnitId> {
+        edge.occurrence
+            .as_ref()
+            .or_else(|| self.contribution(&edge.source)?.source())
+            .map(DeclarationBinding::unit)
+    }
+
+    /// The references one file states, in graph order, borrowed from this graph.
+    pub fn file_references(
+        &self,
+        unit: &SourceUnitId,
+    ) -> impl Iterator<Item = &NormalizedReference> {
+        self.reference_files()
+            .file(unit)
+            .iter()
+            .flat_map(|rows| &self.references[rows.clone()])
+    }
+
+    /// The edges one file states, in graph order, borrowed from this graph.
+    pub fn file_edges(&self, unit: &SourceUnitId) -> impl Iterator<Item = &NormalizedEdge> {
+        self.edge_files()
+            .file(unit)
+            .iter()
+            .flat_map(|rows| &self.edges[rows.clone()])
+    }
+
+    /// References of this graph read as an overlay over `base`: this graph's by file,
+    /// then those of each base file this graph does not hold and `hidden` does not name.
+    /// Base rows are borrowed from `base`.
+    pub fn layered_references<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: impl Fn(&SourceUnitId) -> bool + 'a,
+    ) -> impl Iterator<Item = (RowLayer, &'a NormalizedReference)> {
+        self.reference_files()
+            .layered(base.reference_files(), hidden)
+            .flat_map(move |run| {
+                let rows = match run.layer {
+                    RowLayer::Overlay => &self.references[run.rows],
+                    RowLayer::Base => &base.references[run.rows],
+                };
+                rows.iter().map(move |row| (run.layer, row))
+            })
+    }
+
+    /// Edges of this graph read as an overlay over `base`, as
+    /// [`Self::layered_references`] reads references.
+    pub fn layered_edges<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: impl Fn(&SourceUnitId) -> bool + 'a,
+    ) -> impl Iterator<Item = (RowLayer, &'a NormalizedEdge)> {
+        self.edge_files()
+            .layered(base.edge_files(), hidden)
+            .flat_map(move |run| {
+                let rows = match run.layer {
+                    RowLayer::Overlay => &self.edges[run.rows],
+                    RowLayer::Base => &base.edges[run.rows],
+                };
+                rows.iter().map(move |row| (run.layer, row))
+            })
+    }
+
+    /// The file that states the declaration a provider-local reference names, absent for
+    /// a declaration with no source binding or one no current publication holds.
+    #[must_use]
+    pub fn reference_unit(&self, reference: &ContributionReference) -> Option<&SourceUnitId> {
+        let revision = self.publications.provider(reference.provider())?.revision();
+        self.binding_row(reference, revision)
+            .map(|(_, binding)| binding.unit())
+    }
+
+    /// The files one record is declared in, one per Contribution with a source binding.
+    pub fn record_units<'a>(
+        &'a self,
+        record: &'a SymbolRecord,
+    ) -> impl Iterator<Item = &'a SourceUnitId> {
+        record
+            .contributions()
+            .iter()
+            .filter_map(|key| Some(self.contribution(key)?.source()?.unit()))
+    }
+
+    /// Positions in [`Self::candidates`] by the file that states each candidate's source.
+    #[must_use]
+    pub fn candidate_files(&self) -> &FileRuns {
+        self.candidate_files.get_or_init(|| {
+            FileRuns::of(
+                self.candidates
+                    .iter()
+                    .map(|candidate| self.reference_unit(&candidate.source)),
+            )
+        })
+    }
+
+    /// The candidates whose source one file states, in graph order, borrowed from this
+    /// graph.
+    pub fn file_candidates(
+        &self,
+        unit: &SourceUnitId,
+    ) -> impl Iterator<Item = &AssociationCandidate> {
+        self.candidate_files()
+            .file(unit)
+            .iter()
+            .flat_map(|rows| &self.candidates[rows.clone()])
+    }
+
+    /// Candidates of this graph read as an overlay over `base`: this graph's by file, then
+    /// those of each base file this graph does not hold and `hidden` does not name. A base
+    /// candidate whose target a hidden file states is left out with it. Base rows are
+    /// borrowed from `base`.
+    pub fn layered_candidates<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: &'a dyn Fn(&SourceUnitId) -> bool,
+    ) -> impl Iterator<Item = (RowLayer, &'a AssociationCandidate)> {
+        self.candidate_files()
+            .layered(base.candidate_files(), hidden)
+            .flat_map(move |run| {
+                let rows = match run.layer {
+                    RowLayer::Overlay => &self.candidates[run.rows],
+                    RowLayer::Base => &base.candidates[run.rows],
+                };
+                rows.iter().map(move |row| (run.layer, row))
+            })
+            .filter(move |(layer, row)| {
+                *layer == RowLayer::Overlay || !base.reference_unit(&row.target).is_some_and(hidden)
+            })
+    }
+
+    fn record_files(&self) -> &RecordFiles {
+        self.record_files.get_or_init(|| {
+            let mut files = RecordFiles::default();
+            for (position, record) in self.records().iter().enumerate() {
+                let mut declared = false;
+                for unit in self.record_units(record) {
+                    declared = true;
+                    match files.files.get_mut(unit) {
+                        Some(rows) if rows.last() == Some(&position) => {}
+                        Some(rows) => rows.push(position),
+                        None => {
+                            files.files.insert(unit.clone(), vec![position]);
+                        }
+                    }
+                }
+                if !declared {
+                    files.unfiled.push(position);
+                }
+            }
+            files
+        })
+    }
+
+    /// Positions in [`Self::records`] of the records one file declares, in record order.
+    /// A record declared in several files answers for each of them.
+    #[must_use]
+    pub fn file_record_positions(&self, unit: &SourceUnitId) -> &[usize] {
+        self.record_files()
+            .files
+            .get(unit)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The records one file declares, in record order, borrowed from this graph.
+    pub fn file_records(&self, unit: &SourceUnitId) -> impl Iterator<Item = &SymbolRecord> {
+        let records = self.records();
+        self.file_record_positions(unit)
+            .iter()
+            .filter_map(|position| records.get(*position))
+    }
+
+    /// Whether a record of this graph stays visible under an overlay: no file that
+    /// declares it is named by `hidden`.
+    fn record_visible(
+        &self,
+        record: &SymbolRecord,
+        hidden: &dyn Fn(&SourceUnitId) -> bool,
+    ) -> bool {
+        !self.record_units(record).any(hidden)
+    }
+
+    /// Records of this graph read as an overlay over `base`: every record of this graph
+    /// in record order, then the base's by file, then the base's that no file declares.
+    /// `hidden` names every file the overlay holds or shadows and each base file its
+    /// changes invalidate; a base record a hidden file declares is left out, and one
+    /// declared in several files is read once, under the first. Base rows are borrowed
+    /// from `base`.
+    pub fn layered_records<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: &'a dyn Fn(&SourceUnitId) -> bool,
+    ) -> impl Iterator<Item = (RowLayer, &'a SymbolRecord)> {
+        let records = base.records();
+        let under = base.record_files();
+        let filed = under.files.iter().flat_map(move |(unit, rows)| {
+            rows.iter()
+                .filter_map(|position| records.get(*position))
+                .filter(move |record| base.record_units(record).min() == Some(unit))
+        });
+        let unfiled = under
+            .unfiled
+            .iter()
+            .filter_map(|position| records.get(*position));
+        let own = self
+            .records()
+            .iter()
+            .map(|record| (RowLayer::Overlay, record));
+        own.chain(
+            filed
+                .filter(move |record| base.record_visible(record, hidden))
+                .chain(unfiled)
+                .map(|record| (RowLayer::Base, record)),
+        )
+    }
+
+    /// The record a provider-local reference names, read as an overlay over `base`: this
+    /// graph's, else the base's unless a file `hidden` names declares it.
+    #[must_use]
+    pub fn layered_record_for<'a>(
+        &'a self,
+        base: &'a Self,
+        hidden: &dyn Fn(&SourceUnitId) -> bool,
+        reference: &ContributionReference,
+    ) -> Option<(RowLayer, &'a SymbolRecord)> {
+        if let Some(record) = self.record_for(reference) {
+            return Some((RowLayer::Overlay, record));
+        }
+        base.record_for(reference)
+            .filter(|record| base.record_visible(record, hidden))
+            .map(|record| (RowLayer::Base, record))
     }
 
     /// Builds availability at one source position.
@@ -1154,6 +1461,10 @@ fn build_graph(input: GraphBuild<'_>) -> Result<NormalizedGraph, RiftError> {
         candidates,
         references,
         edges,
+        reference_files: OnceLock::new(),
+        edge_files: OnceLock::new(),
+        candidate_files: OnceLock::new(),
+        record_files: OnceLock::new(),
     })
 }
 
@@ -1357,6 +1668,26 @@ impl get_size2::GetSize for NormalizedGraph {
         let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.edges, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
+        for files in [
+            &self.reference_files,
+            &self.edge_files,
+            &self.candidate_files,
+        ] {
+            bytes = bytes.saturating_add(files.get().map_or(0, FileRuns::retained_bytes));
+        }
+        if let Some(records) = self.record_files.get() {
+            let position = std::mem::size_of::<usize>();
+            let files = rift_protocol::btree_material_bytes::<SourceUnitId, Vec<usize>>(
+                records.files.len(),
+            );
+            bytes = records
+                .files
+                .values()
+                .chain(std::iter::once(&records.unfiled))
+                .fold(bytes.saturating_add(files), |bytes, rows| {
+                    bytes.saturating_add(rows.capacity().saturating_mul(position))
+                });
+        }
         (bytes, tracker)
     }
 }
@@ -2011,6 +2342,105 @@ mod tests {
         let graph = normalize(&set, 1, None);
         assert_eq!(graph.records().len(), 1);
         assert_eq!(graph.records()[0].contributions().len(), 2);
+    }
+
+    #[test]
+    fn layered_records_and_candidates_skip_exactly_the_shadowed_file() {
+        use super::RowLayer;
+
+        let syntax = |symbol: &str, path: &str| {
+            exact("syntax", 1, symbol, 1, binding(path, 0), None, vec![])
+        };
+        let native = |symbol: &str, path: &str, target: &str| {
+            let evidence = vec![EquivalenceEvidence::Candidate(reference("syntax", target))];
+            exact("native", 1, symbol, 1, binding(path, 16), None, evidence)
+        };
+        let base = normalize(
+            &publications(vec![
+                publication(
+                    "syntax",
+                    1,
+                    vec![
+                        syntax("Alpha", "src/a.rs"),
+                        syntax("Beta", "src/b.rs"),
+                        syntax("Gamma", "src/c.rs"),
+                    ],
+                ),
+                publication(
+                    "native",
+                    1,
+                    vec![
+                        native("One", "src/a.rs", "Gamma"),
+                        native("Two", "src/c.rs", "Beta"),
+                    ],
+                ),
+                publication("docs", 1, vec![independent("docs", 1, "guide", vec![])]),
+            ]),
+            1,
+            None,
+        );
+        let overlay = normalize(
+            &publications(vec![publication(
+                "syntax",
+                1,
+                vec![syntax("Delta", "src/b.rs")],
+            )]),
+            1,
+            None,
+        );
+        let (a, b, c) = (
+            source_unit("src/a.rs"),
+            source_unit("src/b.rs"),
+            source_unit("src/c.rs"),
+        );
+        let symbol = |record: &rift_core::SymbolRecord| {
+            record.contributions()[0]
+                .reference()
+                .symbol()
+                .as_str()
+                .to_owned()
+        };
+
+        assert_eq!(base.records().len(), 6);
+        let of = |unit| base.file_records(unit).map(symbol).collect::<Vec<_>>();
+        let (in_a, in_b, in_c) = (of(&a), of(&b), of(&c));
+        assert_eq!(in_a.len(), 2);
+        assert_eq!(in_b, ["Beta"]);
+        assert_eq!(in_c.len(), 2);
+        assert_eq!(base.candidates().len(), 2);
+        assert_eq!(base.file_candidates(&a).count(), 1);
+        assert_eq!(base.file_candidates(&c).count(), 1);
+        assert_eq!(base.file_candidates(&b).count(), 0);
+
+        let hidden = |unit: &SourceUnitId| *unit == b;
+        let records = overlay
+            .layered_records(&base, &hidden)
+            .map(|(layer, record)| (layer, symbol(record)))
+            .collect::<Vec<_>>();
+        let mut expected = vec![(RowLayer::Overlay, "Delta".to_owned())];
+        expected.extend(
+            in_a.into_iter()
+                .chain(in_c)
+                .map(|name| (RowLayer::Base, name)),
+        );
+        expected.push((RowLayer::Base, "guide".to_owned()));
+        assert_eq!(records, expected);
+
+        // The candidate stated in `a` stays; the one whose target `b` declared goes with it.
+        let candidates = overlay
+            .layered_candidates(&base, &hidden)
+            .map(|(layer, candidate)| (layer, candidate.source().symbol().as_str().to_owned()))
+            .collect::<Vec<_>>();
+        assert_eq!(candidates, [(RowLayer::Base, "One".to_owned())]);
+
+        let found = |name: &str| {
+            overlay
+                .layered_record_for(&base, &hidden, &reference("syntax", name))
+                .map(|(layer, _)| layer)
+        };
+        assert_eq!(found("Delta"), Some(RowLayer::Overlay));
+        assert_eq!(found("Alpha"), Some(RowLayer::Base));
+        assert_eq!(found("Beta"), None);
     }
 
     #[test]

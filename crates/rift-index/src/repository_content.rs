@@ -176,6 +176,77 @@ impl RepositoryContent {
             .then(|| Arc::new(facts))
     }
 
+    /// Whether the table holds the facts [`Self::restore`] would answer for `identity`,
+    /// without reading or decoding them.
+    pub(crate) fn holds(
+        &self,
+        identity: &FileKey,
+        context: (SyntaxLimits, u8),
+        provider: &dyn SyntaxProvider,
+    ) -> bool {
+        let Some(key) = self.key(identity, context, provider) else {
+            return false;
+        };
+        let Ok(bytes_max) = i64::try_from(SYNTAX_FACTS_BYTES_MAX) else {
+            return false;
+        };
+        self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prepare_cached("SELECT 1 FROM source_syntax WHERE inputs = ?1 AND length(facts) <= ?2")
+            .and_then(|mut read| read.exists(params![key, bytes_max]))
+            .unwrap_or(false)
+    }
+
+    /// The key of the seed of the default branch `head` over a window of `commits_max`
+    /// commits under `policy`: one row that stands for every row that seed writes.
+    fn seed_key(&self, head: &str, commits_max: usize, policy: &str) -> Option<Key> {
+        serde_json::to_vec(&("seed", self.analyzer.as_str(), head, commits_max, policy)).ok()
+    }
+
+    /// Whether the seed of `head` under `policy` finished before: its facts are in the
+    /// table, whichever checkout wrote them.
+    pub(crate) fn seeded(&self, head: &str, commits_max: usize, policy: &str) -> bool {
+        let Some(key) = self.seed_key(head, commits_max, policy) else {
+            return false;
+        };
+        self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prepare_cached("SELECT 1 FROM source_syntax WHERE inputs = ?1")
+            .and_then(|mut read| read.exists([&key]))
+            .unwrap_or(false)
+    }
+
+    /// Records that the seed of `head` under `policy` finished, after its facts were
+    /// flushed. The row carries the analyzer revision, so the retirement of a revision
+    /// retires its seeds with its facts.
+    pub(crate) fn mark_seeded(
+        &self,
+        head: &str,
+        commits_max: usize,
+        policy: &str,
+    ) -> Result<(), RiftError> {
+        let Some(key) = self.seed_key(head, commits_max, policy) else {
+            return Ok(());
+        };
+        let write = || -> rusqlite::Result<()> {
+            let mut connection = open_connection(&self.path, false)?;
+            let _turn = self.writer.blocking_lock();
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            self.retire_other_analyzers(&transaction)?;
+            transaction.prepare_cached(
+                "INSERT OR IGNORE INTO source_syntax(inputs, analyzer, facts) VALUES (?1, ?2, x'')",
+            )?
+            .execute(params![key, self.analyzer.as_str()])?;
+            transaction.commit()?;
+            self.committed();
+            Ok(())
+        };
+        write().map_err(|source| storage_error(&self.path, "write seed record", source))
+    }
+
     pub(crate) fn schedule_flush(self: &Arc<Self>) {
         if self.scheduled.swap(true, Ordering::AcqRel) {
             return;

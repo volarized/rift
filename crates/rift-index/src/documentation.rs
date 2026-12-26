@@ -80,18 +80,14 @@ pub(crate) struct AcceptedDeclarations<'source> {
 pub(crate) struct DeclarationFiles(BTreeMap<CoreProjectPath, Arc<FileDeclarations>>);
 
 impl DeclarationFiles {
-    /// How many paths this index and `other` file under the very same declarations.
-    #[cfg(test)]
-    pub(crate) fn shared_with(&self, other: &Self) -> usize {
+    /// The identities the file at `path` offers as examples, in declaration order.
+    pub(crate) fn examples(
+        &self,
+        path: &CoreProjectPath,
+    ) -> &[rift_protocol::identity::SymbolAddress] {
         self.0
-            .iter()
-            .filter(|(path, filed)| {
-                other
-                    .0
-                    .get(*path)
-                    .is_some_and(|held| Arc::ptr_eq(held, filed))
-            })
-            .count()
+            .get(path)
+            .map_or(&[], |file| file.examples.as_slice())
     }
 }
 
@@ -957,17 +953,12 @@ fn cell_documents_from<'notebooks>(
 }
 
 /// Returns cell text by content owner, without returning parent notebook JSON.
-pub(crate) fn content<'a>(
-    notebooks: &'a NotebookFiles,
+pub(crate) fn cell_content<'a>(
+    notebook: &'a HeldNotebook,
     identity: &DocumentationContentIdentity,
 ) -> Option<&'a str> {
-    let DocumentationSourceIdentity::Project { path } = &identity.source else {
-        return None;
-    };
     let cell_identity = identity.cell.as_ref()?;
-    let path = CoreProjectPath::new(path.0.as_str()).ok()?;
-    notebooks
-        .get(&path)?
+    notebook
         .content()?
         .cells()
         .iter()

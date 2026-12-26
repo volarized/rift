@@ -1603,6 +1603,31 @@ mod tests {
         recovered
     }
 
+    /// The branch file `HEAD` names is a Git control; another branch's file is not.
+    #[test]
+    fn a_move_of_the_checked_out_branch_is_observed() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let git_directory = directory.path().join(".git");
+        std::fs::create_dir(&git_directory)?;
+        std::fs::write(git_directory.join("HEAD"), "ref: refs/heads/topic/main\n")?;
+        let mut roots = super::super::WatchRoots::at(directory.path());
+        roots.git_directory = Some(git_directory.clone());
+        let heads = git_directory.join("refs").join("heads").join("topic");
+        for (branch, epoch) in [("other", 0), ("main", 1)] {
+            let (validation, _receiver) = super::super::IndexValidation::new(100);
+            super::super::report_watch_outcome(
+                &roots,
+                &validation,
+                Ok(
+                    notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                        .add_path(heads.join(branch)),
+                ),
+            );
+            assert_eq!(validation.observed_epoch(), epoch, "{branch}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn git_controls_outside_a_worktree_are_observed_and_repository_store_writes_are_ignored() {
         let root = std::path::Path::new("/worktree");

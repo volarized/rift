@@ -31,6 +31,8 @@ pub struct ModulePlacementInput<'input> {
     dependencies: &'input [super::PackageDependency<'input>],
     build_paths:
         Option<&'input BTreeMap<rift_protocol::read::ProjectPath, Option<ArchiveMemberKind>>>,
+    rust_resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
+    module_preparation: Option<&'input crate::WorkspaceSemantics>,
 }
 
 impl<'input> ModulePlacementInput<'input> {
@@ -56,6 +58,8 @@ impl<'input> ModulePlacementInput<'input> {
             modules: input.modules,
             dependencies: input.dependencies,
             build_paths: input.build_paths,
+            rust_resolution_paths: None,
+            module_preparation: None,
         }
     }
 
@@ -149,7 +153,42 @@ impl<'input> ModulePlacementInput<'input> {
             modules: &[],
             dependencies: &[],
             build_paths: None,
+            rust_resolution_paths: None,
+            module_preparation: None,
         })
+    }
+
+    /// Resolves Rust static uses only for `paths`, retaining every source as lookup context.
+    /// The caller includes every dependent file and reads all other rows from its base.
+    #[must_use]
+    pub const fn with_rust_resolution_paths(
+        mut self,
+        paths: Option<&'input BTreeSet<ProjectPath>>,
+    ) -> Self {
+        self.rust_resolution_paths = paths;
+        self
+    }
+
+    /// Takes the prepared Rust modules of `publication` as the ones this input prepares
+    /// from, in place of the publication it is built after. A preparation is kept only when
+    /// every input it read is as it was, so an earlier publication of another tree answers
+    /// no worse than the one the build follows.
+    #[must_use]
+    pub const fn with_module_preparation_of(
+        mut self,
+        publication: Option<&'input crate::WorkspaceSemantics>,
+    ) -> Self {
+        self.module_preparation = publication;
+        self
+    }
+
+    pub(crate) const fn module_preparation(&self) -> Option<&'input crate::WorkspaceSemantics> {
+        self.module_preparation
+    }
+
+    pub(crate) fn resolves_rust(&self, path: &ProjectPath) -> bool {
+        self.rust_resolution_paths
+            .is_none_or(|paths| paths.contains(path))
     }
 
     /// Supplies the complete configuration flags captured for one selected Cargo manifest.

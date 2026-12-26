@@ -282,6 +282,41 @@ impl WorkspaceContentCache {
             .restore(identity, source, context, provider)
     }
 
+    /// Whether the repository content table holds the syntax facts `restore` would answer
+    /// for `identity`. Reads no payload.
+    pub(crate) fn holds_syntax(
+        &self,
+        identity: &FileKey,
+        context: (SyntaxLimits, u8),
+        provider: &dyn SyntaxProvider,
+    ) -> bool {
+        self.content()
+            .filter(|_| is_registered_provider(provider))
+            .is_some_and(|content| content.holds(identity, context, provider))
+    }
+
+    /// Whether the seed of the default branch `head` over `commits_max` commits under
+    /// `policy` finished in this repository's content table, for any checkout.
+    pub(crate) fn syntax_seeded(&self, head: &str, commits_max: usize, policy: &str) -> bool {
+        self.content()
+            .is_some_and(|content| content.seeded(head, commits_max, policy))
+    }
+
+    /// Records the finished seed of `head`, once every fact of it is flushed.
+    ///
+    /// # Errors
+    /// Returns a database error when the record cannot be written.
+    pub(crate) fn mark_syntax_seeded(
+        &self,
+        head: &str,
+        commits_max: usize,
+        policy: &str,
+    ) -> Result<(), RiftError> {
+        self.content().map_or(Ok(()), |content| {
+            content.mark_seeded(head, commits_max, policy)
+        })
+    }
+
     pub(crate) fn remember(
         &self,
         identity: &FileKey,
@@ -558,6 +593,12 @@ mod tests {
             .ok_or("saved syntax")?;
         assert_eq!(restored.as_ref(), facts.as_ref());
         assert!(!Arc::ptr_eq(&restored, &facts));
+        assert!(
+            cache.holds_syntax(&digest, (limits, 0), provider),
+            "a linked worktree finds the saved facts without reading them"
+        );
+        assert!(!cache.holds_syntax(&digest, (limits, 1), provider));
+        assert!(!cache.holds_syntax(&identity(9, source.len()), (limits, 0), provider));
         assert!(
             cache
                 .restore(

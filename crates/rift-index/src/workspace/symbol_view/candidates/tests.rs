@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::ProjectPath;
 use rift_core::{
     ContributionOrigin, IndexRevision, Language, PortableSymbolFacts, ProviderId, ProviderRevision,
     ProviderSymbolId, SourceApplicability, SourceKind, SourceRevision, TreeRevision,
@@ -10,6 +11,17 @@ use rift_protocol::{
 };
 use rift_provider::{Normalizer, ProviderPublication, PublicationSet};
 use std::sync::Arc;
+
+fn contributions(
+    graph: &NormalizedGraph,
+    request: &SymbolCandidatesParams,
+    positions: &[usize],
+    files: &LayeredMap<Arc<IndexedFile>>,
+) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
+    let mut groups = Vec::new();
+    let complete = record_groups(graph, request, positions, files, &|_| false, &mut groups)?;
+    Ok((candidate_rows(request, &groups)?, complete))
+}
 
 fn graph(rows: Vec<Contribution>) -> NormalizedGraph {
     let publication = ProviderPublication::new(
@@ -633,7 +645,8 @@ fn complete_catalog(
     request: &SymbolCandidatesParams,
 ) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
     let positions = super::CandidateReads::default().positions(graph, &request.fqdn);
-    catalog(graph, request, &positions, true, &BTreeMap::new())
+    let (rows, grouped) = contributions(graph, request, &positions, &LayeredMap::default())?;
+    Ok(rift_provider::SymbolCandidateCatalog::new(rows, grouped))
 }
 
 /// A read of every candidate `address` names.
@@ -644,9 +657,14 @@ fn unselected(address: &SymbolAddress) -> SymbolCandidatesParams {
 /// The candidate contributions a graph-only catalog of `address` holds.
 fn complete_rows(graph: &NormalizedGraph, address: &SymbolAddress) -> Vec<CandidateContribution> {
     let positions = super::CandidateReads::default().positions(graph, address);
-    contributions(graph, &unselected(address), &positions, &BTreeMap::new())
-        .expect("contributions")
-        .0
+    contributions(
+        graph,
+        &unselected(address),
+        &positions,
+        &LayeredMap::default(),
+    )
+    .expect("contributions")
+    .0
 }
 
 /// The candidate contributions `index`'s catalog of `address` holds.
@@ -951,4 +969,36 @@ fn file_module_addresses_retain_each_captured_extension_candidate() {
         .collect::<Vec<_>>();
     assert!(files.contains(&SourceTarget::Path("entry.ts".into())));
     assert!(files.contains(&SourceTarget::Path("entry.d.ts".into())));
+}
+
+#[test]
+fn occurrence_candidates_match_no_left_out_file_per_symbol() {
+    let root = tempfile::tempdir().expect("workspace");
+    let held = (0..12)
+        .map(|i| format!("export function held{i}() {{}}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.path().join("a.ts"), held).expect("held source");
+    std::fs::write(root.path().join("b.ts"), [0xff, 0xfe, 0xff]).expect("left-out source");
+    let index = WorkspaceIndex::build(
+        root.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &rift_core::SourceVisibility::default(),
+        &rift_core::TextFileInclusion::default(),
+    )
+    .expect("index");
+    assert!(
+        index
+            .warnings()
+            .iter()
+            .any(crate::WorkspaceIndexWarning::leaves_inventory_partial),
+        "{:?}",
+        index.warnings()
+    );
+    let before = COVERAGE_READS.with(std::cell::Cell::get);
+    let catalog = index
+        .occurrence_candidates(ShippedLanguage::TypeScript)
+        .expect("candidates");
+    assert!(catalog.contributions().count() >= 12);
+    assert_eq!(COVERAGE_READS.with(std::cell::Cell::get), before);
 }

@@ -8,15 +8,18 @@ use std::collections::BTreeMap;
 
 use rift_core::ProjectPath as CoreProjectPath;
 use rift_core::SourceUnitId as CoreSourceUnitId;
-use rift_core::{Contribution, ProviderId, SymbolRecord};
+use rift_core::{Contribution, ContributionReference, ProviderId};
 use rift_dependency::{DependencyContext, LanguageVersionKind};
 use rift_index::WorkspaceIndex;
 use rift_protocol::dependencies::{PackageContextEntry, REQUIREMENT_ANY};
 use rift_protocol::map::{
     MapHub, MapLanguage, MapModule, MapModuleEdge, MapPackage, MapVersionKind, WorkspaceMap,
 };
-use rift_protocol::read::{Language, ProjectPath, SymbolAddress, SymbolKind, TreeRevision};
-use rift_provider::{NormalizedGraph, NormalizedTarget, SymbolAssembler};
+use rift_protocol::read::{
+    ExactKind, Language, ProjectPath, SymbolAddress, SymbolKind, TreeRevision,
+};
+use rift_protocol::symbol_read::SymbolBinding;
+use rift_provider::{NormalizedGraph, NormalizedReference, NormalizedTarget};
 use rift_syntax::ShippedLanguage;
 
 use crate::read::project_path;
@@ -31,18 +34,28 @@ struct FileSymbolCounts {
 /// Builds the workspace orientation snapshot from one already-loaded index and the
 /// static dependency context.
 ///
-/// Runs once over `index.files()`, once over `index.text_files()`, once over
-/// `graph.records()`, once over `graph.references()`, and once over the context's entries -
-/// each already bounded by the workspace's configured index limits and the resolvers'
-/// package bound, so this stays proportional to what this revision already built.
+/// Runs once over `index.files()`, once over `index.text_files()`, once over the records
+/// and once over the references of each graph the index answers from, and once over the
+/// context's entries - each already bounded by the workspace's configured index limits and
+/// the resolvers' package bound, so this stays proportional to what this revision already
+/// built.
 pub(crate) fn build_workspace_map(
     index: &WorkspaceIndex,
     context: &DependencyContext,
     revision: TreeRevision,
 ) -> WorkspaceMap {
-    let graph = index.normalized_graph();
+    let layers = index
+        .graph_layers()
+        .map(|layer| {
+            (layer.graph(), move |unit: &CoreSourceUnitId| {
+                layer.answers(unit)
+            })
+        })
+        .collect::<Vec<_>>();
     let unit_paths = source_unit_paths(index);
-    let records_by_identity = records_by_identity(graph);
+    let records = tree_records(&layers);
+    let references = tree_references(&layers);
+    let records_by_identity = records_by_identity(&records);
     let mut language_counts: BTreeMap<String, (Language, FileSymbolCounts)> = BTreeMap::new();
     let mut directory_counts: BTreeMap<ProjectPath, FileSymbolCounts> = BTreeMap::new();
     let mut file_languages: BTreeMap<CoreProjectPath, Language> = BTreeMap::new();
@@ -66,8 +79,8 @@ pub(crate) fn build_workspace_map(
         });
     }
 
-    for record in graph.records() {
-        let Some(path) = record_home_path(graph, record, &unit_paths) else {
+    for record in &records {
+        let Some(path) = record.home_path(&unit_paths) else {
             continue;
         };
         credit_directories(&mut directory_counts, path, |counts| {
@@ -92,10 +105,10 @@ pub(crate) fn build_workspace_map(
         worktree_limit: None,
         languages,
         modules: module_tree(&directory_counts),
-        hubs: hubs(graph, &records_by_identity),
-        entry_points: entry_points(graph),
+        hubs: hubs(&records_by_identity, &references),
+        entry_points: entry_points(&records),
         docs: docs(index),
-        module_edges: module_edges(graph, &unit_paths, &records_by_identity),
+        module_edges: module_edges(&references, &unit_paths, &records_by_identity),
         packages: context
             .entries()
             .iter()
@@ -162,38 +175,168 @@ fn source_unit_paths(index: &WorkspaceIndex) -> BTreeMap<CoreSourceUnitId, CoreP
         .collect()
 }
 
-/// The project path a normalized record's declaration belongs to, resolved through its first
-/// contribution of the lowest [`NormalizedGraph::definition_ranks`] that carries a source
-/// binding. `None` for a record with no project-located
-/// contribution: a dependency or standard-library declaration, or one this revision's syntax
-/// pass never bound to a unit this workspace indexed.
-fn record_home_path<'a>(
-    graph: &NormalizedGraph,
-    record: &SymbolRecord,
-    unit_paths: &'a BTreeMap<CoreSourceUnitId, CoreProjectPath>,
-) -> Option<&'a CoreProjectPath> {
-    let declared = record
-        .contributions()
-        .iter()
-        .filter_map(|key| graph.contribution(key))
-        .filter(|contribution| contribution.source().is_some())
-        .collect::<Vec<_>>();
-    graph
-        .definition_ranks(&declared)
-        .into_iter()
-        .zip(declared)
-        .min_by_key(|(rank, _)| *rank)
-        .and_then(|(_, contribution)| contribution.source())
-        .and_then(|binding| unit_paths.get(binding.unit()))
+/// One symbol record of the tree the map describes: the members its files declare, each with
+/// its [`NormalizedGraph::definition_ranks`] rank.
+struct TreeRecord<'graph> {
+    identity: Option<&'graph SymbolAddress>,
+    members: Vec<(u8, &'graph Contribution)>,
 }
 
-/// Every graph record that established an identity, keyed by it. Both rankings need this
-/// index, so it is built once and lent to each.
-fn records_by_identity(graph: &NormalizedGraph) -> BTreeMap<&SymbolAddress, &SymbolRecord> {
-    graph
-        .records()
+impl<'graph> TreeRecord<'graph> {
+    /// The member that comes first by definition rank, then by provider key, among those
+    /// `selected` accepts.
+    fn first_member(
+        &self,
+        selected: impl Fn(&Contribution) -> bool,
+    ) -> Option<&'graph Contribution> {
+        self.members
+            .iter()
+            .copied()
+            .filter(|(_, member)| selected(member))
+            .min_by(|(left_rank, left), (right_rank, right)| {
+                (left_rank, reference(left)).cmp(&(right_rank, reference(right)))
+            })
+            .map(|(_, member)| member)
+    }
+
+    /// The project path this record's declaration belongs to: the file of its first member
+    /// with a source binding. `None` for a record with no project-located
+    /// member: a dependency or standard-library declaration, or one this revision's syntax
+    /// pass never bound to a unit this workspace indexed.
+    fn home_path<'paths>(
+        &self,
+        unit_paths: &'paths BTreeMap<CoreSourceUnitId, CoreProjectPath>,
+    ) -> Option<&'paths CoreProjectPath> {
+        self.first_member(|member| member.source().is_some())
+            .and_then(Contribution::source)
+            .and_then(|binding| unit_paths.get(binding.unit()))
+    }
+
+    /// The kind this record presents: the syntax provider's, then any other provider's.
+    /// `None` when no member carries portable facts.
+    fn kind(&self, syntax: &ProviderId) -> Option<&'graph ExactKind> {
+        self.first_member(|member| {
+            member.facts().is_some() && reference(member).provider() == syntax
+        })
+        .or_else(|| self.first_member(|member| member.facts().is_some()))
+        .and_then(Contribution::facts)
+        .map(rift_core::PortableSymbolFacts::kind)
+    }
+
+    /// Adds the members another layer declares for this symbol. That layer ranks an
+    /// implementation without the type's definition, so once the definition is here the
+    /// implementation ranks behind it, as in one graph over the whole tree.
+    fn join(&mut self, members: Vec<(u8, &'graph Contribution)>) {
+        self.members.extend(members);
+        let defined = self.members.iter().any(|(_, member)| {
+            !is_implementation(member)
+                && member
+                    .facts()
+                    .is_some_and(|facts| facts.symbol_kinds().contains(&SymbolKind::Type))
+        });
+        for (rank, member) in &mut self.members {
+            if defined && *rank == 0 && is_implementation(member) {
+                *rank = 2;
+            }
+        }
+    }
+}
+
+fn reference(member: &Contribution) -> &ContributionReference {
+    member.key().reference()
+}
+
+fn is_implementation(member: &Contribution) -> bool {
+    member
+        .facts()
+        .is_some_and(|facts| facts.kind().0 == "impl_item")
+}
+
+/// The identity a record's members anchor, with the binding it holds under. Normalization
+/// makes one record of the members that share it.
+fn anchor<'graph>(
+    members: &[(u8, &'graph Contribution)],
+) -> Option<(&'graph SymbolAddress, Option<&'graph SymbolBinding>)> {
+    members
         .iter()
-        .filter_map(|record| record.identity().map(|identity| (identity, record)))
+        .copied()
+        .find_map(|(_, member)| Some((member.identity_anchor()?, member.candidate_binding())))
+}
+
+/// The symbol records of the tree `layers` hold together: each graph with the files it
+/// answers for, the overlay's first.
+///
+/// A member declared in a file its graph does not answer for is left out, and so is a
+/// record that has such members alone. Records of two layers that share one anchor are one
+/// record.
+fn tree_records<'graph, Answers: Fn(&CoreSourceUnitId) -> bool>(
+    layers: &[(&'graph NormalizedGraph, Answers)],
+) -> Vec<TreeRecord<'graph>> {
+    let mut records = Vec::<TreeRecord<'graph>>::new();
+    let mut above = BTreeMap::<_, usize>::new();
+    for (position, (graph, answers)) in layers.iter().enumerate() {
+        let below = position + 1 < layers.len();
+        for row in 0..graph.record_count() {
+            let Some((_, identity)) = graph.record_state(row) else {
+                continue;
+            };
+            let all = graph.record_contributions(row).collect::<Vec<_>>();
+            let hidden = |member: &&Contribution| {
+                member
+                    .source()
+                    .is_some_and(|source| !answers(source.unit()))
+            };
+            let lost = all.iter().any(hidden);
+            let held = all
+                .into_iter()
+                .filter(|member| !hidden(member))
+                .collect::<Vec<_>>();
+            if lost && held.iter().all(|member| member.source().is_none()) {
+                continue;
+            }
+            let members = graph
+                .definition_ranks(&held)
+                .into_iter()
+                .zip(held)
+                .collect::<Vec<_>>();
+            if position > 0
+                && let Some(&joined) = anchor(&members).and_then(|anchor| above.get(&anchor))
+            {
+                records[joined].join(members);
+                continue;
+            }
+            if below && let Some(anchor) = anchor(&members) {
+                above.insert(anchor, records.len());
+            }
+            records.push(TreeRecord { identity, members });
+        }
+    }
+    records
+}
+
+/// The resolved references stated in the files each of `layers` answers for.
+fn tree_references<'graph, Answers: Fn(&CoreSourceUnitId) -> bool>(
+    layers: &[(&'graph NormalizedGraph, Answers)],
+) -> Vec<&'graph NormalizedReference> {
+    layers
+        .iter()
+        .flat_map(|(graph, answers)| {
+            graph
+                .references()
+                .iter()
+                .filter(move |reference| answers(reference.binding().unit()))
+        })
+        .collect()
+}
+
+/// Every record that established an identity, keyed by it. Both rankings need this
+/// index, so it is built once and lent to each.
+fn records_by_identity<'records, 'graph>(
+    records: &'records [TreeRecord<'graph>],
+) -> BTreeMap<&'graph SymbolAddress, &'records TreeRecord<'graph>> {
+    records
+        .iter()
+        .filter_map(|record| record.identity.map(|identity| (identity, record)))
         .collect()
 }
 
@@ -213,15 +356,14 @@ fn owning_module(path: &CoreProjectPath) -> Option<ProjectPath> {
 /// contributes one. A reference whose source or target is not project-located contributes
 /// nothing, since a dependency or standard-library declaration is already reported by
 /// `packages`. A pair whose two sides fold to one module is dropped, because a module
-/// referencing itself says nothing about structure. The tally rides the pass over
-/// `graph.references()` the ranking already makes, so it adds no walk.
+/// referencing itself says nothing about structure.
 fn module_edges(
-    graph: &NormalizedGraph,
+    references: &[&NormalizedReference],
     unit_paths: &BTreeMap<CoreSourceUnitId, CoreProjectPath>,
-    records_by_identity: &BTreeMap<&SymbolAddress, &SymbolRecord>,
+    records_by_identity: &BTreeMap<&SymbolAddress, &TreeRecord<'_>>,
 ) -> Vec<MapModuleEdge> {
     let mut counts: BTreeMap<(ProjectPath, ProjectPath), u64> = BTreeMap::new();
-    for reference in graph.references() {
+    for reference in references {
         let Some(from) = unit_paths
             .get(reference.binding().unit())
             .and_then(owning_module)
@@ -234,7 +376,7 @@ fn module_edges(
             };
             let Some(to) = records_by_identity
                 .get(identity)
-                .and_then(|record| record_home_path(graph, record, unit_paths))
+                .and_then(|record| record.home_path(unit_paths))
                 .and_then(owning_module)
             else {
                 continue;
@@ -316,67 +458,51 @@ fn module_syntax_element(
 
 /// Symbols carrying the [`SymbolKind::Entrypoint`] contribution, in identity order. The identity string files a symbol under its language then its
 /// declaring path, so sorting it orders entries by path within each language.
-fn entry_points(graph: &NormalizedGraph) -> Vec<SymbolAddress> {
-    let mut ids: Vec<SymbolAddress> = graph
-        .records()
+fn entry_points(records: &[TreeRecord<'_>]) -> Vec<SymbolAddress> {
+    let mut ids: Vec<SymbolAddress> = records
         .iter()
         .filter_map(|record| {
-            let identity = record.identity()?;
             let is_entrypoint = record
-                .contributions()
+                .members
                 .iter()
-                .filter_map(|key| graph.contribution(key))
-                .filter_map(Contribution::facts)
+                .filter_map(|(_, member)| member.facts())
                 .any(|facts| facts.symbol_kinds().contains(&SymbolKind::Entrypoint));
-            is_entrypoint
-                .then(|| SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN"))
+            record.identity.filter(|_| is_entrypoint).cloned()
         })
         .collect();
     ids.sort();
     ids
 }
 
-/// Every symbol, ranked by reference count descending with identity breaking ties. `records_by_identity` is the caller's one index over the
-/// graph's established identities, shared with [`module_edges`]. A candidate whose
-/// record cannot be assembled - no established identity, or no provider ever contributed
-/// portable facts for it - is skipped
-/// rather than reported with a guessed kind; ranking continues past it toward the next
-/// candidate, bounded by the established records and reference graph the tally walks once.
+/// Every symbol, ranked by reference count descending with identity breaking ties.
+/// `records_by_identity` is the caller's one index over the established identities, shared
+/// with [`module_edges`]. A record for which no provider contributed portable facts is
+/// skipped rather than reported with a guessed kind.
 fn hubs(
-    graph: &NormalizedGraph,
-    records_by_identity: &BTreeMap<&SymbolAddress, &SymbolRecord>,
+    records_by_identity: &BTreeMap<&SymbolAddress, &TreeRecord<'_>>,
+    references: &[&NormalizedReference],
 ) -> Vec<MapHub> {
-    let mut reference_counts: BTreeMap<SymbolAddress, u64> = records_by_identity
-        .keys()
-        .map(|identity| ((*identity).clone(), 0))
-        .collect();
-    for reference in graph.references() {
+    let mut reference_counts: BTreeMap<&SymbolAddress, u64> = BTreeMap::new();
+    for reference in references {
         for target in reference.targets() {
             if let NormalizedTarget::Symbol(identity) = target {
-                *reference_counts.entry(identity.clone()).or_insert(0) += 1;
+                *reference_counts.entry(identity).or_insert(0) += 1;
             }
         }
     }
-    let mut ranked: Vec<(SymbolAddress, u64)> = reference_counts.into_iter().collect();
-    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-
-    let precedence = [syntax_provider_id()];
-
-    let mut hubs = Vec::new();
-    for (identity, references) in ranked {
-        let Some(kind) = records_by_identity
-            .get(&identity)
-            .and_then(|record| SymbolAssembler::assemble(graph, record, &precedence))
-            .and_then(|assembled| assembled.facts().map(|facts| facts.kind().clone()))
-        else {
-            continue;
-        };
-        hubs.push(MapHub {
-            symbol: SymbolAddress::parse(identity.as_str()).expect("canonical symbol FQDN"),
-            kind,
-            references,
-        });
-    }
+    let syntax = syntax_provider_id();
+    let mut hubs = records_by_identity
+        .iter()
+        .filter_map(|(identity, record)| {
+            Some(MapHub {
+                symbol: (*identity).clone(),
+                kind: record.kind(&syntax)?.clone(),
+                references: reference_counts.get(identity).copied().unwrap_or(0),
+            })
+        })
+        .collect::<Vec<_>>();
+    // The map is keyed by identity, so a stable sort by count alone keeps ties in order.
+    hubs.sort_by_key(|hub| std::cmp::Reverse(hub.references));
     hubs
 }
 
@@ -418,7 +544,7 @@ mod tests {
     use rift_index::WorkspaceIndexLimits;
     use rift_protocol::configuration::HistoryConfiguration;
     use rift_protocol::identity::SymbolAddress;
-    use rift_protocol::map::{MapModuleEdge, WorkspaceMap};
+    use rift_protocol::map::{MapHub, MapModuleEdge, WorkspaceMap};
     use rift_protocol::read::ProjectPath;
     use rift_provider::{
         NormalizedGraph, NormalizedReference, NormalizedTarget, Normalizer, ProviderPublication,
@@ -674,6 +800,30 @@ mod tests {
             .collect()
     }
 
+    /// The hub ranking over one graph that answers for every file.
+    fn hubs(graph: &NormalizedGraph) -> Vec<MapHub> {
+        let layers = [(graph, |_: &SourceUnitId| true)];
+        let records = super::tree_records(&layers);
+        super::hubs(
+            &super::records_by_identity(&records),
+            &super::tree_references(&layers),
+        )
+    }
+
+    /// The module edges of one graph that answers for every file.
+    fn module_edges(
+        graph: &NormalizedGraph,
+        unit_paths: &BTreeMap<SourceUnitId, rift_core::ProjectPath>,
+    ) -> Vec<MapModuleEdge> {
+        let layers = [(graph, |_: &SourceUnitId| true)];
+        let records = super::tree_records(&layers);
+        super::module_edges(
+            &super::tree_references(&layers),
+            unit_paths,
+            &super::records_by_identity(&records),
+        )
+    }
+
     /// Every identity a graph's references resolve to. A test expecting no edge checks
     /// this first: an empty answer over a graph that resolves nothing proves nothing.
     fn resolved_targets(graph: &NormalizedGraph) -> Vec<SymbolAddress> {
@@ -824,7 +974,7 @@ mod tests {
                 ),
             ],
         )?;
-        let hubs = super::hubs(&graph, &super::records_by_identity(&graph));
+        let hubs = hubs(&graph);
 
         let ranked: Vec<(&str, u64)> = hubs
             .iter()
@@ -879,7 +1029,7 @@ mod tests {
         references.push(("second_call_ghost", "src/lib.rs", (10_010, 10_020), "ghost"));
         let ghost: &[Definition<'_>] = &[("ghost", GHOST_IDENTITY, "src/lib.rs", (20_000, 20_010))];
         let graph = published_graph(&definitions, ghost, &references)?;
-        let hubs = super::hubs(&graph, &super::records_by_identity(&graph));
+        let hubs = hubs(&graph);
 
         assert_eq!(
             hubs.len(),
@@ -1060,7 +1210,7 @@ mod tests {
             resolved_targets(&graph).contains(&ghost),
             "the ghost target must resolve to an established identity so the skip arm runs"
         );
-        let hubs = super::hubs(&graph, &super::records_by_identity(&graph));
+        let hubs = hubs(&graph);
         assert!(
             hubs.iter()
                 .all(|hub| !hub.symbol.as_str().to_owned().ends_with("/ghost")),
@@ -1086,8 +1236,7 @@ mod tests {
     #[test]
     fn a_resolved_reference_crossing_two_modules_becomes_one_edge() -> TestResult {
         let graph = crossing_graph(ONE_CROSSING_CALL)?;
-        let records = super::records_by_identity(&graph);
-        let edges = super::module_edges(&graph, &unit_paths(CROSSING_UNITS)?, &records);
+        let edges = module_edges(&graph, &unit_paths(CROSSING_UNITS)?);
         assert_eq!(pairs(&edges), [("src", "src/inner", 1)]);
         Ok(())
     }
@@ -1095,8 +1244,7 @@ mod tests {
     #[test]
     fn every_edge_endpoint_names_a_listed_module() -> TestResult {
         let graph = crossing_graph(ONE_CROSSING_CALL)?;
-        let records = super::records_by_identity(&graph);
-        let edges = super::module_edges(&graph, &unit_paths(CROSSING_UNITS)?, &records);
+        let edges = module_edges(&graph, &unit_paths(CROSSING_UNITS)?);
         let listed = listed_modules(CROSSING_UNITS)?;
         assert!(
             !edges.is_empty(),
@@ -1123,8 +1271,7 @@ mod tests {
             ("first_call_helper", "src/lib.rs", (10, 20), "helper"),
             ("second_call_helper", "src/lib.rs", (20, 30), "helper"),
         ])?;
-        let records = super::records_by_identity(&graph);
-        let edges = super::module_edges(&graph, &unit_paths(CROSSING_UNITS)?, &records);
+        let edges = module_edges(&graph, &unit_paths(CROSSING_UNITS)?);
         assert_eq!(pairs(&edges), [("src", "src/inner", 2)]);
         Ok(())
     }
@@ -1148,8 +1295,7 @@ mod tests {
             ],
             &[("beacon_calls_helper", "src/lib.rs", (30, 40), "helper")],
         )?;
-        let records = super::records_by_identity(&graph);
-        let edges = super::module_edges(&graph, &unit_paths(&["src/lib.rs"])?, &records);
+        let edges = module_edges(&graph, &unit_paths(&["src/lib.rs"])?);
         assert!(
             !resolved_targets(&graph).is_empty(),
             "the reference must resolve, or an empty answer proves nothing"
@@ -1180,9 +1326,8 @@ mod tests {
             ],
             &[("beacon_calls_helper", "lib.rs", (10, 20), "helper")],
         )?;
-        let records = super::records_by_identity(&graph);
         let paths = unit_paths(&["lib.rs", "inner/mod.rs"])?;
-        let edges = super::module_edges(&graph, &paths, &records);
+        let edges = module_edges(&graph, &paths);
         assert!(
             !resolved_targets(&graph).is_empty(),
             "the reference must resolve, or an empty answer proves nothing"
@@ -1198,11 +1343,8 @@ mod tests {
     fn module_edges_are_stable_across_two_builds_of_one_tree() -> TestResult {
         let first_graph = crossing_graph(ONE_CROSSING_CALL)?;
         let second_graph = crossing_graph(ONE_CROSSING_CALL)?;
-        let first_records = super::records_by_identity(&first_graph);
-        let second_records = super::records_by_identity(&second_graph);
-        let first = super::module_edges(&first_graph, &unit_paths(CROSSING_UNITS)?, &first_records);
-        let second =
-            super::module_edges(&second_graph, &unit_paths(CROSSING_UNITS)?, &second_records);
+        let first = module_edges(&first_graph, &unit_paths(CROSSING_UNITS)?);
+        let second = module_edges(&second_graph, &unit_paths(CROSSING_UNITS)?);
         assert!(
             !first.is_empty(),
             "the crossing graph answers one edge to compare"
@@ -1215,9 +1357,8 @@ mod tests {
     fn a_graph_with_no_resolved_reference_answers_with_no_edge() -> TestResult {
         let graph = fact_less_target_graph()?;
         let unit_paths = BTreeMap::new();
-        let records = super::records_by_identity(&graph);
         assert!(
-            super::module_edges(&graph, &unit_paths, &records).is_empty(),
+            module_edges(&graph, &unit_paths).is_empty(),
             "a reference whose source unit maps to no project path contributes nothing"
         );
         Ok(())

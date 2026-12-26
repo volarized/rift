@@ -543,3 +543,6 @@ pub(super) fn entry(
         producer: record.producer.clone(),
     }
 }
+
+#[cfg(test)]
+mod worktree_tests;

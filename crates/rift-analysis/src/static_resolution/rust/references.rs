@@ -215,7 +215,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        for file in self.files.values().filter(|file| file.rust_shorthand) {
+        for file in self.resolution_files().filter(|file| file.rust_shorthand) {
             self.rust_local_bindings(file, true, work, result);
         }
         if result.occurrences.len() != start {
@@ -337,7 +337,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        for file in self.files.values() {
+        for file in self.resolution_files() {
             if !file.rust_receivers.is_empty() {
                 self.rust_receivers(file, work, result);
             }
@@ -397,7 +397,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        for file in self.files.values() {
+        for file in self.resolution_files() {
             if file.rust_generics.is_empty() {
                 continue;
             }
@@ -439,7 +439,7 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
     ) {
         let start = result.occurrences.len();
-        for file in self.files.values() {
+        for file in self.resolution_files() {
             let Some(root) = file.rust_library_root else {
                 continue;
             };
@@ -482,7 +482,7 @@ impl<'source> Index<'source> {
         let root = self.rust_library_root_target()?;
         let crate_name = root.file.placement.module_path().first()?;
         let start = result.occurrences.len();
-        for file in self.files.values() {
+        for file in self.resolution_files() {
             if file.document.placement.module().is_none() {
                 continue;
             }
@@ -526,7 +526,7 @@ impl<'source> Index<'source> {
     ) {
         let root = self.rust_library_root_target();
         let start = result.occurrences.len();
-        for file in self.files.values() {
+        for file in self.resolution_files() {
             for &range in file.facts.rust_parent_module_references() {
                 work.charge();
                 if result
@@ -574,7 +574,7 @@ impl<'source> Index<'source> {
     ) {
         let root = self.rust_library_root_target();
         let start = result.occurrences.len();
-        for file in self.files.values() {
+        for file in self.resolution_files() {
             let mut sites = ImportQualifierSites::default();
             for imported in file.facts.rust_uses() {
                 work.charge();

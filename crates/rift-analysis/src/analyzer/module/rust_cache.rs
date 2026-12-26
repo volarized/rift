@@ -53,7 +53,6 @@ impl RustModuleCache {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn shares_preparation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.prepared, &other.prepared)
     }
@@ -244,6 +243,14 @@ fn reuse_preparation(
         if prior_facts
             .source_identity()
             .is_some_and(|identity| file.syntax().source_identity() == Some(identity))
+        {
+            continue;
+        }
+        // A file read again under another identity key holds the bytes it held: the
+        // preparation read the same text under the same limits, so it read the same rows.
+        if source
+            .upgrade()
+            .is_some_and(|old| old.as_str() == file.source())
         {
             continue;
         }

@@ -25,6 +25,30 @@ type Membership = (SymbolCandidateIdentity, ContributionReference);
 type Owners = BTreeMap<SourceUnitId, EnclosingDefinitions<(u64, u64)>>;
 
 impl crate::WorkspaceIndex {
+    /// Located contribution edges from the resolved overlay and its visible base files.
+    fn occurrence_edges(&self) -> Box<dyn Iterator<Item = &rift_provider::NormalizedEdge> + '_> {
+        let own = self
+            .resolved_edges()
+            .map_or_else(|| self.normalized_graph(), |semantics| semantics.graph());
+        let resolved = self.resolved_edges().is_some();
+        let own = own.edges().iter().filter(move |edge| {
+            !resolved
+                || edge.occurrence().is_some_and(|source| {
+                    self.invalidated()
+                        .is_some_and(|paths| paths.contains(source.unit().key().as_str()))
+                })
+        });
+        let base = self.base().into_iter().flat_map(move |base| {
+            base.index().occurrence_edges().filter(move |edge| {
+                !edge.occurrence().is_some_and(|source| {
+                    self.invalidated()
+                        .is_some_and(|paths| paths.contains(source.unit().key().as_str()))
+                })
+            })
+        });
+        Box::new(own.chain(base))
+    }
+
     /// The candidate memberships selected by this request.
     fn selected_members(
         &self,
@@ -79,7 +103,7 @@ impl crate::WorkspaceIndex {
                     records.extend(members.records(&found, revision));
                 }
             }
-            for edge in self.normalized_graph().edges() {
+            for edge in self.occurrence_edges() {
                 if let Some(found) = members.edge_use(edge, &syntax, context)?
                     && found.binds_member()
                 {
@@ -198,7 +222,7 @@ impl crate::WorkspaceIndex {
             number_use(&mut found, row.kind, &mut repeats);
             uses.push(found);
         }
-        for edge in self.normalized_graph().edges() {
+        for edge in self.occurrence_edges() {
             uses.extend(members.edge_use(edge, &syntax, context)?);
         }
         for row in claims
@@ -1051,6 +1075,133 @@ fn ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared_flow_overlay() -> (crate::WorkspaceIndex, [tempfile::TempDir; 2]) {
+        let main = tempfile::tempdir().expect("main");
+        let agent = tempfile::tempdir().expect("agent-a");
+        std::fs::write(
+            main.path().join("flow.mjs"),
+            "export function entry() { middle(); }\nfunction middle() { finish(); }\nfunction finish() {}\n",
+        )
+        .expect("shared source");
+        std::fs::write(main.path().join("changed.mjs"), "export const value = 1;\n")
+            .expect("main source");
+        std::fs::write(
+            agent.path().join("changed.mjs"),
+            "export const value = 2;\n",
+        )
+        .expect("worktree source");
+        let build = |root: &std::path::Path| {
+            crate::WorkspaceIndex::build(
+                root,
+                crate::WorkspaceIndexLimits::default(),
+                &rift_core::SourceVisibility::default(),
+                &rift_core::TextFileInclusion::default(),
+            )
+            .expect("index")
+        };
+        let index = build(agent.path())
+            .over(
+                crate::WorkspaceBase::new(Some(7), std::sync::Arc::new(build(main.path()))),
+                BTreeSet::new(),
+            )
+            .resolve_edges()
+            .expect("overlay edges");
+        (index, [main, agent])
+    }
+
+    #[test]
+    fn shared_edges_and_source_flow_endpoints_read_the_base() {
+        use rift_provider::traversal::{self, FlowEnd, FlowFilter, FlowWalkLimits};
+
+        let (index, _roots) = shared_flow_overlay();
+        assert!(index.takes_from_base(&rift_core::ProjectPath::new("flow.mjs").expect("path")));
+        let context = LocalContext::capture(
+            SourceAddress::parse(
+                "rift://source?namespace=local&project=local&worktree=local&path=flow.mjs",
+            )
+            .expect("source"),
+            rift_protocol::context::ResolverInputs::new(Vec::new()).expect("inputs"),
+        )
+        .expect("context");
+        let selected = |name| {
+            let request: SymbolCandidatesParams = serde_json::from_value(serde_json::json!({
+                "fqdn": format!("rift://symbol/javascript/flow#{name}")
+            }))
+            .expect("request");
+            let catalog = index
+                .symbol_candidates(&request)
+                .expect("catalog")
+                .in_local_context(&context)
+                .expect("contextual catalog");
+            let source = catalog
+                .contributions()
+                .next()
+                .expect("source")
+                .source()
+                .uri
+                .clone();
+            (request, source)
+        };
+        let (entry, from) = selected("entry");
+        let (_, to) = selected("finish");
+        let publication = index
+            .occurrence_publication(
+                &context,
+                &entry,
+                &[TraversalDirection::Out],
+                &crate::ProviderClaims::default(),
+            )
+            .expect("publication");
+        let edges = index
+            .occurrence_read(
+                &publication,
+                &context,
+                &rift_provider::OccurrenceSelection {
+                    symbol: entry,
+                    direction: TraversalDirection::Out,
+                    providers: BTreeSet::new(),
+                    kinds: BTreeSet::new(),
+                },
+            )
+            .expect("read")
+            .expect("edges");
+        assert!(edges.candidates[0].records.iter().any(|record| {
+            record.target.symbol.as_str() == "rift://symbol/javascript/flow#middle"
+        }));
+
+        let mut evidence = OccurrenceFlowEvidence::new(&index, &context).expect("flow evidence");
+        let starts = evidence.source_visits(&from).expect("source start");
+        let ends = evidence.source_visits(&to).expect("source end");
+        let walked = traversal::walk(
+            starts,
+            &FlowEnd {
+                candidates: ends.into_iter().map(|visit| visit.candidate).collect(),
+                source: Some(to),
+                external: std::collections::BTreeSet::new(),
+            },
+            &mut evidence,
+            FlowWalkLimits {
+                flows_max: 10,
+                skip: 0,
+            },
+            &FlowFilter::outgoing(),
+        )
+        .expect("flow");
+        assert!(!walked.flows.is_empty());
+        for flow in &walked.flows {
+            assert_eq!(
+                flow.iter()
+                    .map(|step| step.visit.symbol.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "rift://symbol/javascript/flow#entry",
+                    "rift://symbol/javascript/flow#middle",
+                    "rift://symbol/javascript/flow#finish",
+                ]
+            );
+        }
+    }
 
     #[test]
     fn engine_claim_spans_keep_their_project_file_coordinate() {

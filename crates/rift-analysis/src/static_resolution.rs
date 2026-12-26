@@ -2623,6 +2623,14 @@ impl<'source> Index<'source> {
         self.resolve_files_using(work, resolution, None);
     }
 
+    /// Files whose rows this publication resolves; all files remain lookup context.
+    fn resolution_files(&self) -> impl Iterator<Item = &File<'source>> {
+        self.files.values().filter(|file| {
+            file.language != Some(ShippedLanguage::Rust)
+                || self.rust_input.resolves_rust(file.document.path)
+        })
+    }
+
     fn resolve_files_using(
         &self,
         work: &mut Work,
@@ -2631,7 +2639,7 @@ impl<'source> Index<'source> {
     ) {
         let files_started = Instant::now();
         let mut evaluation = Duration::ZERO;
-        let files = self.files.values().collect::<Vec<_>>();
+        let files = self.resolution_files().collect::<Vec<_>>();
         let mut deferred_references = Vec::new();
         let mut rust_qualifiers = Vec::new();
         let mut pending_python = PendingPythonFiles::new();
@@ -3904,6 +3912,8 @@ fn static_tail_starts(
 pub(crate) struct StaticBatch<'a> {
     pub(crate) internal: OccurrenceRange<'a>,
     pub(crate) external: &'a [ExternalOccurrence],
+    /// Position of the first external row among every external row.
+    pub(crate) external_start: usize,
     pub(crate) mode: FileModuleUse,
 }
 
@@ -3959,6 +3969,7 @@ impl StaticResolution {
             StaticBatch {
                 internal: rows,
                 external: &[],
+                external_start: 0,
                 mode: match index {
                     10 => FileModuleUse::Specifier,
                     11 | 42 => FileModuleUse::Binding,
@@ -3972,11 +3983,16 @@ impl StaticResolution {
                 },
             }
         });
-        batches[0].external = primary_external;
-        batches[1].external = supplemental_external;
-        batches[26].external = alias_external_rows;
-        batches[43].external = qualifier_external_rows;
-        batches[STATIC_BATCHES - 3].external = late_external;
+        for (batch, rows, start) in [
+            (0, primary_external, 0),
+            (1, supplemental_external, external),
+            (26, alias_external_rows, alias_external),
+            (43, qualifier_external_rows, value_qualifier_external),
+            (STATIC_BATCHES - 3, late_external, late_external_start),
+        ] {
+            batches[batch].external = rows;
+            batches[batch].external_start = start;
+        }
         // New ECMAScript references use the capacity left by the earlier stages.
         batches[15..36].rotate_left(11);
         // Preserve the established Rust and ECMAScript order ahead of newer Rust sites.

@@ -16,11 +16,18 @@ use std::{
     sync::Arc,
 };
 
-use super::super::{IndexedFile, ProjectPath, WorkspaceIndex};
+use super::super::{IndexedFile, LayeredMap, WorkspaceIndex};
 use rift_error::RiftError;
 
 mod directory;
 pub(in crate::workspace) use directory::CandidateReads;
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread matched the left-out files of an index against its languages.
+    pub(in crate::workspace) static COVERAGE_READS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 impl WorkspaceIndex {
     /// The language family whose declarations can bind one static use.
@@ -50,16 +57,22 @@ impl WorkspaceIndex {
         // coverage; a candidate read never walks the workspace again.
         let complete = !self.inventory_partial()
             && self
-                .symbol_declarations
-                .get_or_init(|| self.build_symbol_declarations().map(Arc::new))
-                .as_ref()
-                .map_err(Clone::clone)?
+                .declarations()?
                 .semantic_language_complete(&address.language());
-        let graph = self.normalized_graph();
-        let positions = self.candidate_reads.positions(graph, address);
-        let catalog = catalog(graph, request, &positions, complete, &self.files)?;
-        let mut rows = catalog.contributions().cloned().collect::<Vec<_>>();
-        for row in self.file_module_contributions(address)? {
+        let (rows, grouped) = self.contributions_of(request)?;
+        Ok(SymbolCandidateCatalog::new(rows, complete && grouped))
+    }
+
+    /// The contributions [`Self::symbol_candidates`] retains, and whether every record the
+    /// address names holds one with facts. Coverage of the whole index is not read here: it
+    /// is the same for every address, and matching each left-out file against the language
+    /// patterns costs more than the contributions of one symbol.
+    fn contributions_of(
+        &self,
+        request: &SymbolCandidatesParams,
+    ) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
+        let (mut rows, grouped) = self.declared_contributions(request)?;
+        for row in self.file_module_contributions(&request.fqdn)? {
             if selects_coordinates(request, &row.source().uri)
                 && request
                     .binding
@@ -72,7 +85,41 @@ impl WorkspaceIndex {
                 rows.push(row);
             }
         }
-        Ok(SymbolCandidateCatalog::new(rows, catalog.is_complete()))
+        Ok((rows, grouped))
+    }
+
+    /// The part of [`Self::contributions_of`] that records declare.
+    fn declared_contributions(
+        &self,
+        request: &SymbolCandidatesParams,
+    ) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
+        let mut groups = Vec::new();
+        let grouped = self.layer_groups(request, &|_| false, &mut groups)?;
+        Ok((candidate_rows(request, &groups)?, grouped))
+    }
+
+    /// Appends the candidate groups of the records `request`'s address names in this
+    /// index's graph, then in its base's, and answers whether every record holds a
+    /// contribution with facts. A contribution declared in a `hidden` path belongs to a
+    /// layer above and is left out before grouping, so a group weighs visible members
+    /// alone.
+    fn layer_groups<'index>(
+        &'index self,
+        request: &SymbolCandidatesParams,
+        hidden: &dyn Fn(&str) -> bool,
+        groups: &mut Vec<LayerGroup<'index>>,
+    ) -> Result<bool, RiftError> {
+        let graph = self.normalized_graph();
+        let positions = self.candidate_reads.positions(graph, &request.fqdn);
+        let mut grouped = record_groups(graph, request, &positions, &self.files, hidden, groups)?;
+        if let Some((base, shadowed)) = self.under() {
+            grouped &= base.index().layer_groups(
+                request,
+                &|path| hidden(path) || shadowed.contains(path),
+                groups,
+            )?;
+        }
+        Ok(grouped)
     }
 
     /// Reads the finite file spellings of an ECMAScript module without walking other files.
@@ -141,22 +188,31 @@ impl WorkspaceIndex {
     }
 
     /// Candidates of every symbol in `language`, the targets a static use can reach.
+    ///
+    /// A module that another file declares by `declare module` is that one candidate here: with
+    /// its own file as a second one, its uses would name two. [`Self::module_candidates`] holds
+    /// the modules no record declares.
     pub(crate) fn occurrence_candidates(
         &self,
         language: ShippedLanguage,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
-        let graph = self.normalized_graph();
-        let mut rows = Vec::new();
-        for position in 0..graph.record_count() {
-            let Some((_, Some(owner))) = graph.record_state(position) else {
-                continue;
-            };
-            if !ShippedLanguage::of(&owner.language()).is_some_and(|owner| {
-                owner == language || owner.is_ecmascript() && language.is_ecmascript()
-            }) {
-                continue;
+        let mut addresses = BTreeSet::new();
+        let mut layer = Some(self);
+        while let Some(index) = layer {
+            let graph = index.normalized_graph();
+            for position in 0..graph.record_count() {
+                if let Some((_, Some(owner))) = graph.record_state(position)
+                    && ShippedLanguage::of(&owner.language()).is_some_and(|owner| {
+                        owner == language || owner.is_ecmascript() && language.is_ecmascript()
+                    })
+                {
+                    addresses.insert(owner.clone());
+                }
             }
-            let address = owner.clone();
+            layer = index.base().map(|base| base.index().as_ref());
+        }
+        let mut rows = Vec::new();
+        for address in addresses {
             let request = SymbolCandidatesParams {
                 fqdn: address,
                 revision: None,
@@ -166,7 +222,7 @@ impl WorkspaceIndex {
                 max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
                 page: 1,
             };
-            rows.extend(contributions(graph, &request, &[position], &self.files)?.0);
+            rows.extend(self.declared_contributions(&request)?.0);
         }
         Ok(SymbolCandidateCatalog::new(rows, false))
     }
@@ -181,20 +237,17 @@ impl WorkspaceIndex {
             name: language.to_owned(),
             dialect: None,
         });
-        let graph = self.normalized_graph();
-        let declared = (0..graph.record_count())
-            .filter_map(|position| graph.record_state(position)?.1)
-            .collect::<BTreeSet<_>>();
         let origin = rift_core::ContributionOrigin::new(
             Some(SourceLocation::Project { package: None }),
             rift_protocol::read::SourceKind::Authored,
         )?;
+        let mut undeclared = BTreeMap::new();
         let mut modules = BTreeSet::new();
         for row in self.static_uses() {
             let Some(owner) = row.owner else { continue };
-            let module = owner.path().declarations().is_empty()
-                && Self::occurrence_language(&owner.language()) == language
-                && !declared.contains(owner);
+            let module = *undeclared
+                .entry(owner)
+                .or_insert_with(|| self.is_undeclared_module(owner, &language));
             if module {
                 modules.insert((owner, row.source.unit().key().as_str()));
             }
@@ -229,6 +282,18 @@ impl WorkspaceIndex {
         }
         Ok(SymbolCandidateCatalog::new(rows, false))
     }
+
+    /// Whether `owner` is a file module of `language` that no record of this index declares,
+    /// whichever layer holds the record.
+    fn is_undeclared_module(
+        &self,
+        owner: &SymbolAddress,
+        language: &rift_protocol::read::Language,
+    ) -> bool {
+        owner.path().declarations().is_empty()
+            && Self::occurrence_language(&owner.language()) == *language
+            && !self.declares(owner)
+    }
 }
 
 /// The candidate of a file module no record declares: the module is its own member.
@@ -246,54 +311,124 @@ pub(crate) fn module_identity(
     ))
 }
 
-/// Candidates `request` selects among the records at `positions`, the current records its
-/// address names.
-fn catalog(
-    graph: &NormalizedGraph,
-    request: &SymbolCandidatesParams,
-    positions: &[usize],
-    complete: bool,
-    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
-) -> Result<SymbolCandidateCatalog, RiftError> {
-    let (rows, grouped) = contributions(graph, request, positions, files)?;
-    Ok(SymbolCandidateCatalog::new(rows, complete && grouped))
+/// The members of one candidate group in one layer's graph, before its rows are written.
+struct LayerGroup<'graph> {
+    graph: &'graph NormalizedGraph,
+    files: &'graph LayeredMap<Arc<IndexedFile>>,
+    owner: &'graph SymbolAddress,
+    key: (SymbolBinding, CandidateGroup),
+    members: Vec<&'graph Contribution>,
+    /// Whether a layer above took members of the group's record.
+    partial: bool,
 }
 
-/// The candidate contributions `request` selects among the records at `positions`, and
-/// whether every record holds at least one contribution with facts.
-///
-/// Binding and source selection precede grouping and assembly, so an unselected
-/// contribution never fails the read.
-fn contributions(
-    graph: &NormalizedGraph,
+impl LayerGroup<'_> {
+    /// The member whose facts lead the candidate: a declaration before an implementation
+    /// block, then the least provider key.
+    fn lead(&self) -> Option<(bool, &ContributionKey)> {
+        self.members
+            .iter()
+            .map(|member| {
+                let implementation = member
+                    .facts()
+                    .is_some_and(|facts| facts.kind().0 == "impl_item");
+                (implementation, member.key())
+            })
+            .min()
+    }
+
+    /// Whether a provider anchored a member at the address. Normalization makes one record of
+    /// the declarations anchored at one address with one binding.
+    fn anchored(&self) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.identity_anchor() == Some(self.owner))
+    }
+}
+
+/// Appends the candidate groups of the records at `positions` of one graph, and answers
+/// whether every record holds at least one contribution with facts. A record whose
+/// members all lie in `hidden` paths has no group.
+fn record_groups<'graph>(
+    graph: &'graph NormalizedGraph,
     request: &SymbolCandidatesParams,
     positions: &[usize],
-    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
-) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
+    files: &'graph LayeredMap<Arc<IndexedFile>>,
+    hidden: &dyn Fn(&str) -> bool,
+    groups: &mut Vec<LayerGroup<'graph>>,
+) -> Result<bool, RiftError> {
     let mut complete = true;
-    let mut rows = Vec::new();
     for &position in positions {
         let Some((_, Some(owner))) = graph.record_state(position) else {
             continue;
         };
         // A package owner names exactly one registry among its contributions.
         single_registry(graph, position)?;
-        let members = graph
+        let held = graph
             .record_contributions(position)
             .filter(|row| row.facts().is_some())
             .collect::<Vec<_>>();
-        if members.is_empty() {
+        if held.is_empty() {
             complete = false;
             continue;
         }
-        for (binding, members) in candidate_groups(owner, &members, files, request) {
-            append_group(graph, owner, request, binding, &members, files, &mut rows)?;
+        let members = held
+            .iter()
+            .copied()
+            .filter(|member| {
+                !member
+                    .source()
+                    .is_some_and(|source| hidden(source.unit().key().as_str()))
+            })
+            .collect::<Vec<_>>();
+        let partial = members.len() < held.len();
+        for (key, members) in candidate_groups(owner, &members, files, request) {
+            groups.push(LayerGroup {
+                graph,
+                files,
+                owner,
+                key,
+                members,
+                partial,
+            });
         }
     }
-    Ok((rows, complete))
+    Ok(complete)
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+/// Writes the rows of `groups`. Groups of one candidate in several layers are one
+/// candidate: a record a layer above took members from joins the groups of the layer that
+/// holds those members now, and so do records anchored at one address and a declaration group
+/// that both layers key alike.
+fn candidate_rows(
+    request: &SymbolCandidatesParams,
+    groups: &[LayerGroup<'_>],
+) -> Result<Vec<CandidateContribution>, RiftError> {
+    let mut units = Vec::<Vec<&LayerGroup<'_>>>::new();
+    for group in groups {
+        let joined = units.iter_mut().find(|unit| {
+            unit.iter().any(|held| {
+                held.key == group.key
+                    && !std::ptr::eq(held.graph, group.graph)
+                    && (held.partial
+                        || group.partial
+                        || (held.anchored() && group.anchored())
+                        || !matches!(group.key.1, CandidateGroup::Record))
+            })
+        });
+        match joined {
+            Some(unit) => unit.push(group),
+            None => units.push(vec![group]),
+        }
+    }
+    let mut rows = Vec::new();
+    for unit in units {
+        append_unit(request, &unit, &mut rows)?;
+    }
+    Ok(rows)
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum CandidateGroup {
     /// The members of one normalized record, the membership its providers established.
     Record,
@@ -351,7 +486,7 @@ type Group<'graph> = ((SymbolBinding, CandidateGroup), Vec<&'graph Contribution>
 fn candidate_groups<'graph>(
     owner: &SymbolAddress,
     members: &[&'graph Contribution],
-    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+    files: &LayeredMap<Arc<IndexedFile>>,
     request: &SymbolCandidatesParams,
 ) -> Vec<Group<'graph>> {
     // A TypeScript source anchored under a JavaScript owner carries the resolver's
@@ -431,55 +566,67 @@ fn typescript_merge(kind: &str, (classes, enums, functions): (usize, usize, bool
     }
 }
 
-fn append_group(
-    graph: &NormalizedGraph,
-    owner: &SymbolAddress,
+fn append_unit(
     request: &SymbolCandidatesParams,
-    (binding, _): (SymbolBinding, CandidateGroup),
-    members: &[&Contribution],
-    files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
+    unit: &[&LayerGroup<'_>],
     rows: &mut Vec<CandidateContribution>,
 ) -> Result<(), RiftError> {
-    let mut sources = Vec::with_capacity(members.len());
-    for member in members {
-        let Some(source_facts) = member.facts() else {
-            continue;
-        };
-        let uri = match source_address(member) {
-            Ok(uri) if selects_coordinates(request, &uri) => uri,
-            Ok(_) => continue,
-            // A source-selected read cannot select a source without an address.
-            Err(_) if request.source.is_some() => continue,
-            Err(error) => return Err(error),
-        };
-        sources.push((*member, source_facts, uri));
+    let mut sources = Vec::new();
+    for group in unit {
+        for member in &group.members {
+            let Some(source_facts) = member.facts() else {
+                continue;
+            };
+            let uri = match source_address(member) {
+                Ok(uri) if selects_coordinates(request, &uri) => uri,
+                Ok(_) => continue,
+                // A source-selected read cannot select a source without an address.
+                Err(_) if request.source.is_some() => continue,
+                Err(error) => return Err(error),
+            };
+            sources.push((*group, *member, source_facts, uri));
+        }
     }
     if sources.is_empty() {
         return Ok(());
     }
-    // The identity and facts weigh every member of the group, selected or not.
-    let mut keys = members
+    // The members of a candidate are listed in the order one graph holds them.
+    sources.sort_by(|(_, one, ..), (_, other, ..)| one.key().cmp(other.key()));
+    // The identity and facts weigh every member of the candidate, selected or not. The
+    // facts are assembled in the graph of the layer that holds the leading member.
+    let Some(lead) = unit
         .iter()
-        .map(|member| member.key().clone())
-        .collect::<Vec<ContributionKey>>();
-    keys.sort();
-    let Some(representative) = keys.first() else {
+        .filter(|group| group.lead().is_some())
+        .min_by_key(|group| group.lead())
+    else {
         return Ok(());
     };
-    let identity =
-        SymbolCandidateIdentity::new(owner.clone(), binding, representative.reference().clone());
-    let record = SymbolRecord::new(
-        graph.index_revision(),
-        Some(owner.clone()),
-        rift_core::SymbolResolution::Established,
-        keys,
-    )?;
-    let assembled = SymbolAssembler::assemble_declaration_facts(graph, &record, &[])
-        .ok_or_else(|| rift_error::errors::index::workspace_provider().error())?;
-    let facts = assembled
-        .facts()
-        .ok_or_else(|| rift_error::errors::index::workspace_provider().error())?;
-    for (member, source_facts, uri) in sources {
+    let Some(representative) = unit
+        .iter()
+        .flat_map(|group| group.members.iter().map(|member| member.key()))
+        .min()
+    else {
+        return Ok(());
+    };
+    let identity = SymbolCandidateIdentity::new(
+        lead.owner.clone(),
+        lead.key.0.clone(),
+        representative.reference().clone(),
+    );
+    // Each layer assembles its members in its own graph. The leading layer names the
+    // candidate, and every layer adds the categories its members establish.
+    let mut facts = group_facts(lead)?;
+    let mut kinds = facts.symbol_kinds().to_vec();
+    for group in unit.iter().filter(|group| !std::ptr::eq(**group, *lead)) {
+        for kind in group_facts(group)?.symbol_kinds() {
+            if !kinds.contains(kind) {
+                kinds.push(*kind);
+            }
+        }
+    }
+    facts = facts.kinds(kinds);
+    let facts = &facts;
+    for (group, member, source_facts, uri) in sources {
         rows.push(
             CandidateContribution::new(
                 identity.clone(),
@@ -489,11 +636,30 @@ fn append_group(
                 member.origin(),
             )
             .with_member(member.key().reference().clone())
-            .with_language(source_language(member, source_facts, files).clone())
+            .with_language(source_language(member, source_facts, group.files).clone())
             .with_symbol(facts),
         );
     }
     Ok(())
+}
+
+/// The presentation facts of one group's members, assembled in the group's graph.
+fn group_facts(group: &LayerGroup<'_>) -> Result<rift_core::PortableSymbolFacts, RiftError> {
+    let mut keys = group
+        .members
+        .iter()
+        .map(|member| member.key().clone())
+        .collect::<Vec<ContributionKey>>();
+    keys.sort();
+    let record = SymbolRecord::new(
+        group.graph.index_revision(),
+        Some(group.owner.clone()),
+        rift_core::SymbolResolution::Established,
+        keys,
+    )?;
+    SymbolAssembler::assemble_declaration_facts(group.graph, &record, &[])
+        .and_then(|assembled| assembled.facts().cloned())
+        .ok_or_else(|| rift_error::errors::index::workspace_provider().error())
 }
 
 /// Whether `uri` names the namespace, target and range `request`'s source selects. The
@@ -511,7 +677,7 @@ fn selects_coordinates(request: &SymbolCandidatesParams, uri: &SourceAddress) ->
 fn source_language<'source>(
     member: &Contribution,
     facts: &'source rift_core::PortableSymbolFacts,
-    files: &'source BTreeMap<ProjectPath, Arc<IndexedFile>>,
+    files: &'source LayeredMap<Arc<IndexedFile>>,
 ) -> &'source rift_protocol::read::Language {
     member
         .source()

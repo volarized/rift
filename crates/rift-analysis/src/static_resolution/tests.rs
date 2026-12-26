@@ -3454,6 +3454,39 @@ fn deferred_rust_passes_replay_while_their_reads_hold() {
 }
 
 #[test]
+fn a_deferred_rust_pass_names_the_file_it_reads_as_a_dependency() {
+    const RUST: [(&str, &str); 2] = [
+        ("src/lib.rs", "mod leaf; pub fn root() { leaf::run(); }"),
+        ("src/leaf.rs", "pub fn run() {}"),
+    ];
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'replay'\nversion = '0.1.0'\n",
+    );
+    let parsed = parse_sources(&RUST);
+    let mut warm = resolution_from_parsed(
+        "rust",
+        &RUST,
+        &[MANIFEST],
+        &parsed,
+        &|graph, documents, namespace| {
+            super::resolve_reusing(graph, documents, &[], namespace, None)
+        },
+    );
+    let retained = warm.replay.take().expect("retained Rust passes");
+    let readers = |named: &str| {
+        retained
+            .readers_of(&std::collections::BTreeSet::from([named]))
+            .map(|path| path.as_str().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    // The primary pass of src/lib.rs reads nothing from src/leaf.rs; its deferred
+    // path pass reads the declaration of `run`.
+    assert!(readers("src/leaf.rs").contains("src/lib.rs"));
+    assert!(readers("src/lib.rs").contains("src/leaf.rs"));
+}
+
+#[test]
 fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
     const BASE: [(&str, &str); 2] = [
         ("src/lib.rs", "mod leaf; pub fn root() { leaf::run(); }"),

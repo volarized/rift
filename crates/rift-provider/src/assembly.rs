@@ -280,6 +280,50 @@ impl<'graph> AssemblySources<'graph> {
     }
 }
 
+/// One declaration of a symbol whose declarations several graphs hold.
+#[derive(Debug, Clone, Copy)]
+pub struct RankedMember<'graph> {
+    /// Its [`NormalizedGraph::definition_ranks`] rank among all of them.
+    pub rank: u8,
+    /// The graph that holds it.
+    pub graph: &'graph NormalizedGraph,
+    /// The declaration.
+    pub contribution: &'graph Contribution,
+}
+
+impl RankedMember<'_> {
+    /// The references and edges this declaration supplies, in the order of its graph.
+    fn relationships(&self) -> (Vec<crate::NormalizedReference>, Vec<crate::NormalizedEdge>) {
+        let source = self.contribution.key();
+        let Some(unit) = self
+            .contribution
+            .source()
+            .map(rift_core::DeclarationBinding::unit)
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        let references = if self.contribution.references().is_empty() {
+            Vec::new()
+        } else {
+            let runs = self.graph.reference_files().file(unit).iter().cloned();
+            runs.flat_map(|run| &self.graph.references()[run])
+                .filter(|reference| reference.source() == source)
+                .cloned()
+                .collect()
+        };
+        let edges = if self.contribution.edges().is_empty() {
+            Vec::new()
+        } else {
+            let runs = self.graph.edge_files().file(unit).iter().cloned();
+            runs.flat_map(|run| &self.graph.edges()[run])
+                .filter(|edge| edge.source() == source)
+                .cloned()
+                .collect()
+        };
+        (references, edges)
+    }
+}
+
 /// Deterministic readable Symbol assembly.
 #[derive(Debug)]
 pub struct SymbolAssembler;
@@ -339,6 +383,56 @@ impl SymbolAssembler {
         Self::assemble_with(graph, record, precedence, AssemblyRelationships::Omit)
     }
 
+    /// Assembles the symbol `identity` from declarations several graphs hold, each graph
+    /// stating other files of one tree.
+    ///
+    /// Answers what [`Self::assemble`] answers for the one record a graph over the whole
+    /// tree makes of them. `None` when `members` is empty.
+    #[must_use]
+    pub fn assemble_members(
+        index_revision: IndexRevision,
+        identity: &SymbolAddress,
+        mut members: Vec<RankedMember<'_>>,
+        precedence: &[ProviderId],
+    ) -> Option<AssembledSymbol> {
+        members.sort_by_cached_key(|member| {
+            let key = member.contribution.key();
+            (provider_rank(key, precedence), member.rank, key.clone())
+        });
+        let ranked = members
+            .iter()
+            .map(|member| (member.rank, member.contribution))
+            .collect::<Vec<_>>();
+        let (mut references, mut edges) = (Vec::new(), Vec::new());
+        for member in &members {
+            let (stated, related) = member.relationships();
+            references.extend(stated);
+            edges.extend(related);
+        }
+        presented(
+            &ranked,
+            |selected| {
+                let graph = members
+                    .iter()
+                    .find(|member| {
+                        member
+                            .contribution
+                            .facts()
+                            .and_then(PortableSymbolFacts::container_reference)
+                            == Some(selected)
+                    })?
+                    .graph;
+                graph.identity_for(selected).cloned()
+            },
+            (references, edges),
+            (
+                index_revision,
+                Some(identity.clone()),
+                SymbolResolution::Established,
+            ),
+        )
+    }
+
     fn assemble_with(
         graph: &NormalizedGraph,
         record: &SymbolRecord,
@@ -365,66 +459,16 @@ impl SymbolAssembler {
             let key = contribution.key();
             (provider_rank(key, precedence), *rank, key.clone())
         });
-        let contributions = ranked
-            .iter()
-            .map(|(_, contribution)| (contribution.key().clone(), *contribution))
-            .collect::<Vec<_>>();
-        let primary = contributions.first()?.1;
-        let selecting = selecting_facts(&ranked);
-        let primary_facts = selecting.first().copied();
-        let selected_visibility = selecting
-            .iter()
-            .find_map(|facts| facts.visibility_spelling());
-        let selected_container = selecting
-            .iter()
-            .find_map(|facts| facts.container_reference());
-        let facts = primary_facts.map(|facts| {
-            combined_facts(
-                &contributions,
-                facts,
-                selected_visibility,
-                selected_container,
-            )
-        });
-        let container =
-            selected_container.and_then(|reference| graph.identity_for(reference).cloned());
-        let disagreements = primary_facts.map_or_else(Vec::new, |facts| {
-            presentation_disagreements(
-                &contributions,
-                primary,
-                facts,
-                selected_visibility,
-                selected_container,
-            )
-        });
-        let namespaced_material_bytes = contributions.iter().fold(0usize, |bytes, (_, value)| {
-            bytes.saturating_add(value.namespaced_material_bytes())
-        });
-        let namespaced = contributions
-            .iter()
-            .map(|(key, contribution)| {
-                (
-                    key.reference().provider().clone(),
-                    contribution.namespaced().clone(),
-                )
-            })
-            .collect();
-        let (references, edges) =
-            relationships(graph, record, relationships_to_read, &contributions);
-        Some(AssembledSymbol {
-            index_revision: record.index_revision(),
-            identity: record.identity().cloned(),
-            resolution: record.resolution(),
-            contributions: contributions.into_iter().map(|(key, _)| key).collect(),
-            facts,
-            origin: primary.origin().clone(),
-            container,
-            references,
-            edges,
-            namespaced,
-            namespaced_material_bytes,
-            disagreements,
-        })
+        presented(
+            &ranked,
+            |container| graph.identity_for(container).cloned(),
+            relationships(graph, record, relationships_to_read, &ranked),
+            (
+                record.index_revision(),
+                record.identity().cloned(),
+                record.resolution(),
+            ),
+        )
     }
 
     /// Whether [`Self::assemble`] returns a symbol with portable facts for `record`.
@@ -448,11 +492,81 @@ impl SymbolAssembler {
     }
 }
 
+/// The symbol `ranked` presents: its declarations in presentation order, each with its rank.
+/// `container` answers the identity a declaration's container reference names.
+fn presented(
+    ranked: &[(u8, &Contribution)],
+    container: impl FnOnce(&rift_core::ContributionReference) -> Option<SymbolAddress>,
+    (references, edges): (Vec<crate::NormalizedReference>, Vec<crate::NormalizedEdge>),
+    (index_revision, identity, resolution): (
+        IndexRevision,
+        Option<SymbolAddress>,
+        SymbolResolution,
+    ),
+) -> Option<AssembledSymbol> {
+    let contributions = ranked
+        .iter()
+        .map(|(_, contribution)| (contribution.key().clone(), *contribution))
+        .collect::<Vec<_>>();
+    let primary = contributions.first()?.1;
+    let selecting = selecting_facts(ranked);
+    let primary_facts = selecting.first().copied();
+    let selected_visibility = selecting
+        .iter()
+        .find_map(|facts| facts.visibility_spelling());
+    let selected_container = selecting
+        .iter()
+        .find_map(|facts| facts.container_reference());
+    let facts = primary_facts.map(|facts| {
+        combined_facts(
+            &contributions,
+            facts,
+            selected_visibility,
+            selected_container,
+        )
+    });
+    let disagreements = primary_facts.map_or_else(Vec::new, |facts| {
+        presentation_disagreements(
+            &contributions,
+            primary,
+            facts,
+            selected_visibility,
+            selected_container,
+        )
+    });
+    let namespaced_material_bytes = contributions.iter().fold(0usize, |bytes, (_, value)| {
+        bytes.saturating_add(value.namespaced_material_bytes())
+    });
+    let namespaced = contributions
+        .iter()
+        .map(|(key, contribution)| {
+            (
+                key.reference().provider().clone(),
+                contribution.namespaced().clone(),
+            )
+        })
+        .collect();
+    Some(AssembledSymbol {
+        index_revision,
+        identity,
+        resolution,
+        contributions: contributions.into_iter().map(|(key, _)| key).collect(),
+        facts,
+        origin: primary.origin().clone(),
+        container: selected_container.and_then(container),
+        references,
+        edges,
+        namespaced,
+        namespaced_material_bytes,
+        disagreements,
+    })
+}
+
 fn relationships(
     graph: &NormalizedGraph,
     record: &SymbolRecord,
     relationships_to_read: AssemblyRelationships<'_, '_>,
-    contributions: &[(ContributionKey, &Contribution)],
+    contributions: &[(u8, &Contribution)],
 ) -> (Vec<crate::NormalizedReference>, Vec<crate::NormalizedEdge>) {
     match relationships_to_read {
         AssemblyRelationships::Omit => (Vec::new(), Vec::new()),

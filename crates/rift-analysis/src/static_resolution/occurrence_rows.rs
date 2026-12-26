@@ -254,6 +254,11 @@ impl<'rows> OccurrenceRange<'rows> {
         self.end - self.start
     }
 
+    /// Positions of these rows among every occurrence.
+    pub(crate) const fn positions(self) -> Range<usize> {
+        self.start..self.end
+    }
+
     pub(crate) fn slices(self) -> OccurrenceSlices<'rows> {
         let first = self
             .rows
