@@ -1,11 +1,17 @@
-//! The order collection takes its turns in: one build holds the collection lane at a
+//! The order collection takes its turns in: one whole build holds the collection lane at a
 //! time, reads come first, and builds wait by priority.
 //!
 //! A build asks for a turn before each batch and keeps it until the batch ends, so it
 //! pauses between batches, never inside one. A turn is withheld while a read waits for a
 //! read lane permit or while a build of higher priority waits, and granted again when
-//! they finish. The build that held the last turn keeps the lane between its batches;
-//! only a waiting build of higher priority takes it from it.
+//! they finish. The whole build that held the last turn keeps the lane between its batches;
+//! only a waiting whole build of higher priority takes it from it.
+//!
+//! The last batch of a whole build derives every file left, minutes on a large repository.
+//! A rebuild a read waits on therefore runs beside it, in a side slot of one turn, when the
+//! lane has a second worker. It takes no turn from the whole build, so a stream of rebuilds
+//! delays no whole build. On a lane of one worker such a rebuild runs between two batches,
+//! and one rebuild at most goes before the whole build's next batch.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -55,31 +61,109 @@ struct GateState {
     waiting: std::collections::BTreeSet<u64>,
     /// The build that holds the turn now.
     running: Option<u64>,
-    /// The build that held the last turn and has not ended: it keeps the lane between its
-    /// batches.
+    /// Whether the lane has a worker for a rebuild beside the running turn.
+    side_slot: bool,
+    /// The rebuild that holds the side slot now.
+    side: Option<u64>,
+    /// The whole build that held the last turn of one and has not ended: it keeps the lane
+    /// between its batches.
     owner: Option<u64>,
+    /// Whether a rebuild took the turn a whole build waited for since that one's last: the
+    /// next turn is the whole build's.
+    rebuild_passed: bool,
+    /// The sync that held a turn and has not ended. No other sync takes its first turn
+    /// before then: each holds collection permits while it writes and fills history.
+    syncing: Option<u64>,
     /// Read lane runs waiting for a permit.
     read_waits: usize,
+    /// The requests waiting on each root's index now.
+    requests: BTreeMap<PathBuf, usize>,
+    /// The whole build the other worktrees wait for to lay their index over it.
+    deriving: Option<u64>,
+    /// The whole builds waiting for `deriving`.
+    awaiting: std::collections::BTreeSet<u64>,
     /// The roots whose next whole build a read or a sync waits on.
     asked: std::collections::BTreeSet<PathBuf>,
+}
+
+/// What one registered build collects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildKind {
+    /// The whole index of a worktree, in batches.
+    Whole,
+    /// One batch: the rebuild of an edit, a revalidation, or a watcher start.
+    Rebuild,
+    /// The two batches of a served sync, with the store's writes between them.
+    Sync,
 }
 
 struct BuildEntry {
     root: PathBuf,
     priority: CollectionPriority,
-    /// Whether the build held a turn.
+    kind: BuildKind,
+    /// Whether the build held a turn, or, for a sync, the whole build of its root did.
     started: bool,
 }
 
 impl GateState {
+    /// The priority of `build`: its own, or that of a build waiting for the index it
+    /// derives when that one is higher.
     fn priority(&self, build: u64) -> Option<CollectionPriority> {
-        self.builds.get(&build).map(|entry| entry.priority)
+        let own = self.builds.get(&build)?.priority;
+        let waiting = self
+            .awaiting
+            .iter()
+            .filter(|_| self.deriving == Some(build))
+            .filter_map(|waiting| self.builds.get(waiting))
+            .map(|entry| entry.priority)
+            .max();
+        Some(waiting.map_or(own, |waiting| waiting.max(own)))
+    }
+
+    fn kind(&self, build: u64) -> Option<BuildKind> {
+        self.builds.get(&build).map(|entry| entry.kind)
+    }
+
+    /// Whether `build` may take a turn between two batches of the whole build that keeps
+    /// the lane at the same priority: a rebuild a request waits on, or the second batch of
+    /// a sync.
+    fn between_batches(&self, build: u64) -> bool {
+        self.builds
+            .get(&build)
+            .is_some_and(|entry| match entry.kind {
+                BuildKind::Whole => false,
+                BuildKind::Rebuild => entry.priority == CollectionPriority::Asked,
+                BuildKind::Sync => entry.started,
+            })
+    }
+
+    /// Whether `build` takes the side slot: a rebuild a request waits on.
+    fn beside(&self, build: u64) -> bool {
+        self.side_slot
+            && self.kind(build) == Some(BuildKind::Rebuild)
+            && self.priority(build) == Some(CollectionPriority::Asked)
+    }
+
+    /// Whether `build` is a sync that waits for another one to end.
+    fn behind_sync(&self, build: u64) -> bool {
+        self.kind(build) == Some(BuildKind::Sync)
+            && self.syncing.is_some_and(|syncing| syncing != build)
+    }
+
+    /// Whether a whole build waits for a turn, or keeps the lane between two batches.
+    fn whole_waits(&self) -> bool {
+        self.owner.is_some()
+            || self
+                .waiting
+                .iter()
+                .any(|build| self.kind(*build) == Some(BuildKind::Whole))
     }
 
     /// The order key [`Self::next`] grants the next turn by: the larger goes first.
-    fn rank(&self, build: u64) -> (Option<CollectionPriority>, bool, u64, Reverse<u64>) {
+    fn rank(&self, build: u64) -> (Option<CollectionPriority>, bool, bool, u64, Reverse<u64>) {
         (
             self.priority(build),
+            self.between_batches(build),
             Some(build) == self.owner,
             self.activity(build),
             Reverse(build),
@@ -111,26 +195,80 @@ impl GateState {
     }
 
     /// The waiting build the next turn goes to, if one may take it now: highest priority
-    /// first, the build that holds the lane first within a priority, then newest
-    /// activity, then the build that asked first.
+    /// first, within a priority a build that may go between two batches, then the build
+    /// that holds the lane, then newest activity, then the build that asked first. After
+    /// one rebuild a whole build goes before the next rebuild, whatever its priority. A
+    /// sync waits until the one that held a turn before it ended.
     fn next(&self) -> Option<u64> {
         if self.running.is_some() || self.read_waits > 0 {
             return None;
         }
+        let whole_due = self.rebuild_passed && self.whole_waits();
         let best = self
             .waiting
             .iter()
             .copied()
+            .filter(|build| !self.beside(*build) && !self.behind_sync(*build))
+            .filter(|build| !whole_due || self.kind(*build) != Some(BuildKind::Rebuild))
             .max_by_key(|build| self.rank(*build))?;
         if self.held(best) {
             return None;
         }
         if let Some(owner) = self.owner.filter(|owner| *owner != best)
+            && !self.between_batches(best)
             && self.priority(owner) >= self.priority(best)
         {
             return None;
         }
         Some(best)
+    }
+
+    /// The waiting rebuild the side slot goes to, if it is free: newest activity first.
+    fn next_beside(&self) -> Option<u64> {
+        if self.side.is_some() || self.read_waits > 0 {
+            return None;
+        }
+        self.waiting
+            .iter()
+            .copied()
+            .filter(|build| self.beside(*build))
+            .max_by_key(|build| self.rank(*build))
+            .filter(|build| !self.held(*build))
+    }
+
+    /// Gives `id` the side slot when `beside`, and the turn otherwise.
+    fn grant(&mut self, id: u64, beside: bool) {
+        self.waiting.remove(&id);
+        if beside {
+            self.side = Some(id);
+        } else {
+            self.running = Some(id);
+            match self.kind(id) {
+                Some(BuildKind::Whole) => {
+                    self.owner = Some(id);
+                    self.rebuild_passed = false;
+                    self.start_syncs_of(id);
+                }
+                Some(BuildKind::Rebuild) => self.rebuild_passed = self.whole_waits(),
+                Some(BuildKind::Sync) => self.syncing = Some(id),
+                None => {}
+            }
+        }
+        if let Some(entry) = self.builds.get_mut(&id) {
+            entry.started = true;
+        }
+    }
+
+    /// Marks the syncs of the root `whole` builds as started: their line ended with it.
+    fn start_syncs_of(&mut self, whole: u64) {
+        let Some(root) = self.builds.get(&whole).map(|entry| entry.root.clone()) else {
+            return;
+        };
+        for entry in self.builds.values_mut() {
+            if entry.kind == BuildKind::Sync && entry.root == root {
+                entry.started = true;
+            }
+        }
     }
 }
 
@@ -142,6 +280,7 @@ impl std::fmt::Debug for CollectionGate {
             .field("builds", &state.builds.len())
             .field("waiting", &state.waiting.len())
             .field("running", &state.running)
+            .field("side", &state.side)
             .field("read_waits", &state.read_waits)
             .finish_non_exhaustive()
     }
@@ -159,6 +298,13 @@ impl CollectionGate {
                 main,
             }),
         }
+    }
+
+    /// This gate with a side slot for the rebuilds requests wait on, when `workers` leave
+    /// one free beside the running turn.
+    pub(crate) fn beside_with(self, workers: usize) -> Self {
+        self.state().side_slot = workers > 1;
+        self
     }
 
     fn state(&self) -> MutexGuard<'_, GateState> {
@@ -182,10 +328,22 @@ impl CollectionGate {
         self.state().asked.insert(root.to_path_buf());
     }
 
+    /// Records a request that waits on the index of `root` until the answer drops. Every
+    /// live build of `root` is raised to [`CollectionPriority::Asked`], and so is each one
+    /// registered meanwhile.
+    pub(crate) fn request_waiting(&self, root: &Path) -> RequestWaiting {
+        *self.state().requests.entry(root.to_path_buf()).or_default() += 1;
+        self.raise(root);
+        RequestWaiting {
+            gate: self.clone(),
+            root: root.to_path_buf(),
+        }
+    }
+
     /// Raises every live build of `root` below [`CollectionPriority::Asked`] to it: a read
     /// that names a worktree whose build already runs in the background goes before the
     /// builds nobody asked for.
-    pub(crate) fn raise(&self, root: &Path) {
+    fn raise(&self, root: &Path) {
         let mut raised = false;
         for entry in self.state().builds.values_mut() {
             if entry.root == root && entry.priority < CollectionPriority::Asked {
@@ -201,12 +359,15 @@ impl CollectionGate {
     /// The priorities of the live builds of `root`.
     #[cfg(test)]
     pub(crate) fn priorities(&self, root: &Path) -> Vec<CollectionPriority> {
-        self.state()
+        let state = self.state();
+        let priorities = state
             .builds
-            .values()
-            .filter(|entry| entry.root == root)
-            .map(|entry| entry.priority)
-            .collect()
+            .iter()
+            .filter(|(_, entry)| entry.root == root)
+            .filter_map(|(build, _)| state.priority(*build))
+            .collect();
+        drop(state);
+        priorities
     }
 
     /// The priority the next whole build of `root` registers at: asked once, when a read
@@ -221,15 +382,16 @@ impl CollectionGate {
 
     /// The place of build `id` in the line for the collection lane, `1` for the next one:
     /// the builds of other roots that go before it in the order turns are granted, plus
-    /// one. The build that holds the lane is not counted: it is what the line waits on.
-    /// None once a build of the same root held a turn, or when `id` ended.
+    /// one. The build that holds the lane is not counted, as it is what the line waits on,
+    /// and neither is one that goes between two of its batches. None once the sync or a
+    /// whole build of its root held a turn, or when `id` ended.
     fn place(&self, id: u64) -> Option<u64> {
         let state = self.state();
         let root = &state.builds.get(&id)?.root;
         if state
             .builds
             .values()
-            .any(|entry| entry.started && entry.root == *root)
+            .any(|entry| entry.started && entry.kind != BuildKind::Rebuild && entry.root == *root)
         {
             return None;
         }
@@ -239,6 +401,7 @@ impl CollectionGate {
             .iter()
             .filter(|(build, entry)| {
                 entry.root != *root
+                    && !state.between_batches(**build)
                     && Some(**build) != state.owner
                     && Some(**build) != state.running
                     && state.rank(**build) > rank
@@ -247,10 +410,32 @@ impl CollectionGate {
         Some(u64::try_from(ahead).unwrap_or(u64::MAX).saturating_add(1))
     }
 
-    /// Registers one build of `root` at `priority`. The build asks for a turn before each
-    /// batch; dropping it gives up the lane.
+    /// Registers one whole build of `root` at `priority`, or at
+    /// [`CollectionPriority::Asked`] while a request waits on `root`. The build asks for a
+    /// turn before each batch; dropping it gives up the lane.
     pub(crate) fn build(&self, root: &Path, priority: CollectionPriority) -> CollectionBuild {
+        self.register(root, priority, BuildKind::Whole)
+    }
+
+    /// Registers one served sync of `root`, which a request waits on. It takes its place in
+    /// the line for its first turn and does not keep the lane between its turns, but no
+    /// other sync starts before it ends.
+    pub(crate) fn sync(&self, root: &Path) -> CollectionBuild {
+        self.register(root, CollectionPriority::Asked, BuildKind::Sync)
+    }
+
+    fn register(
+        &self,
+        root: &Path,
+        priority: CollectionPriority,
+        kind: BuildKind,
+    ) -> CollectionBuild {
         let mut state = self.state();
+        let priority = if state.requests.contains_key(root) {
+            CollectionPriority::Asked
+        } else {
+            priority
+        };
         let id = state.next_build;
         state.next_build = state.next_build.wrapping_add(1);
         // A new build is new activity of its root; its batches keep it.
@@ -262,6 +447,7 @@ impl CollectionGate {
             BuildEntry {
                 root: root.to_path_buf(),
                 priority,
+                kind,
                 started: false,
             },
         );
@@ -272,15 +458,15 @@ impl CollectionGate {
         }
     }
 
-    /// One turn for a build of a single batch: [`Self::build`], then
-    /// [`CollectionBuild::turn`]. The build ends with the turn.
+    /// One turn for a build of a single batch, at `priority` as [`Self::build`] reads it.
+    /// The build ends with the turn.
     pub(crate) async fn turn(
         &self,
         root: &Path,
         priority: CollectionPriority,
         cancellation: &CancellationToken,
     ) -> Option<CollectionTurn> {
-        let build = self.build(root, priority);
+        let build = self.register(root, priority, BuildKind::Rebuild);
         let mut turn = build.turn(cancellation).await?;
         turn.build = Some(build);
         Some(turn)
@@ -341,6 +527,23 @@ impl CollectionBuild {
         self.gate.place(self.id)
     }
 
+    /// Records until the answer drops that this build waits for the whole index another
+    /// worktree derives, whose build then goes at this one's priority at least.
+    pub(crate) fn awaits_whole(&self) -> AwaitsWhole {
+        self.gate.state().awaiting.insert(self.id);
+        self.gate.changed();
+        AwaitsWhole {
+            gate: self.gate.clone(),
+            id: self.id,
+        }
+    }
+
+    /// Records that this build derives the whole index the other worktrees wait for.
+    pub(crate) fn derives_whole(&self) {
+        self.gate.state().deriving = Some(self.id);
+        self.gate.changed();
+    }
+
     /// Waits for this build's next turn, or answers none once `cancellation` fires. The
     /// wait does not borrow the build; a build dropped meanwhile leaves the line.
     pub(crate) fn turn(
@@ -358,16 +561,13 @@ impl CollectionBuild {
                 notified.as_mut().enable();
                 {
                     let mut state = gate.state();
-                    if state.next() == Some(id) {
-                        state.waiting.remove(&id);
-                        state.running = Some(id);
-                        state.owner = Some(id);
-                        if let Some(entry) = state.builds.get_mut(&id) {
-                            entry.started = true;
-                        }
+                    let beside = state.next_beside() == Some(id);
+                    if beside || state.next() == Some(id) {
+                        state.grant(id, beside);
                         drop(state);
                         return Some(CollectionTurn {
                             gate: gate.clone(),
+                            beside,
                             build: None,
                         });
                     }
@@ -390,8 +590,45 @@ impl Drop for CollectionBuild {
         if state.owner == Some(self.id) {
             state.owner = None;
         }
+        if state.deriving == Some(self.id) {
+            state.deriving = None;
+        }
+        if state.syncing == Some(self.id) {
+            state.syncing = None;
+        }
         drop(state);
         self.gate.changed();
+    }
+}
+
+/// One whole build waiting for the index another worktree derives.
+pub(crate) struct AwaitsWhole {
+    gate: CollectionGate,
+    id: u64,
+}
+
+impl Drop for AwaitsWhole {
+    fn drop(&mut self) {
+        self.gate.state().awaiting.remove(&self.id);
+        self.gate.changed();
+    }
+}
+
+/// One request waiting on the index of a root.
+pub(crate) struct RequestWaiting {
+    gate: CollectionGate,
+    root: PathBuf,
+}
+
+impl Drop for RequestWaiting {
+    fn drop(&mut self) {
+        let mut state = self.gate.state();
+        if let Some(count) = state.requests.get_mut(&self.root) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.requests.remove(&self.root);
+            }
+        }
     }
 }
 
@@ -427,6 +664,8 @@ impl Drop for Waiting<'_> {
 #[must_use = "a turn covers the batch that runs while it lives"]
 pub(crate) struct CollectionTurn {
     gate: CollectionGate,
+    /// Whether the turn is the side slot's.
+    beside: bool,
     /// The build a single-batch turn ended with; it drops after the turn.
     build: Option<CollectionBuild>,
 }
@@ -435,6 +674,7 @@ impl std::fmt::Debug for CollectionTurn {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CollectionTurn")
+            .field("beside", &self.beside)
             .field("build", &self.build)
             .finish_non_exhaustive()
     }
@@ -442,7 +682,13 @@ impl std::fmt::Debug for CollectionTurn {
 
 impl Drop for CollectionTurn {
     fn drop(&mut self) {
-        self.gate.state().running = None;
+        let mut state = self.gate.state();
+        if self.beside {
+            state.side = None;
+        } else {
+            state.running = None;
+        }
+        drop(state);
         self.gate.changed();
     }
 }
@@ -501,7 +747,7 @@ pub mod test_hold {
 
     /// Holds the turns of every build of `root` and of roots below it until the answer
     /// drops. A held build that would take the next turn keeps every other build of its
-    /// gate waiting, as a batch that runs long would.
+    /// gate waiting, as a batch that runs long would, except the rebuilds of the side slot.
     #[must_use]
     pub fn hold(root: &Path) -> GateHold {
         take(root, false)
@@ -814,6 +1060,144 @@ mod tests {
         );
         drop(hold);
         let _resumed = granted(next).await?;
+        Ok(())
+    }
+
+    /// A rebuild a request waits on runs while a whole build of the same priority runs its
+    /// batch, one at a time, and the whole build takes its next turn beside it: a stream of
+    /// rebuilds takes no turn from it.
+    #[tokio::test]
+    async fn an_asked_rebuild_runs_beside_a_whole_build() -> TestResult {
+        let gate = CollectionGate::new(None).beside_with(2);
+        let cancellation = CancellationToken::new();
+        let whole = gate.build(Path::new("/work/agent-a"), CollectionPriority::Asked);
+        let batch = granted(std::pin::pin!(whole.turn(&cancellation))).await?;
+        let root = Path::new("/work/example-project");
+        let first = granted(std::pin::pin!(gate.turn(
+            root,
+            CollectionPriority::Asked,
+            &cancellation
+        )))
+        .await?;
+        let second = gate.turn(
+            Path::new("/work/codex-1"),
+            CollectionPriority::Asked,
+            &cancellation,
+        );
+        tokio::pin!(second);
+        assert!(pending(&mut second).await, "the side slot holds one turn");
+        drop(batch);
+        let _next = granted(std::pin::pin!(whole.turn(&cancellation))).await?;
+        drop(first);
+        let _second = granted(second).await?;
+        Ok(())
+    }
+
+    /// On a lane of one worker a rebuild a request waits on goes between two batches of a
+    /// whole build of the same priority, and the whole build's next batch goes before the
+    /// rebuild after it.
+    #[tokio::test]
+    async fn rebuilds_and_the_batches_of_a_whole_build_take_turns() -> TestResult {
+        let gate = CollectionGate::new(None).beside_with(1);
+        let cancellation = CancellationToken::new();
+        let whole = gate.build(Path::new("/work/agent-a"), CollectionPriority::Asked);
+        let batch = granted(std::pin::pin!(whole.turn(&cancellation))).await?;
+        let later = gate.turn(
+            Path::new("/work/codex-1"),
+            CollectionPriority::Asked,
+            &cancellation,
+        );
+        let sooner = gate.turn(
+            Path::new("/work/example-project"),
+            CollectionPriority::Asked,
+            &cancellation,
+        );
+        tokio::pin!(later, sooner);
+        assert!(pending(&mut later).await, "one turn at a time");
+        assert!(pending(&mut sooner).await, "one turn at a time");
+        drop(batch);
+        // Registered last, so it is the newest activity.
+        drop(granted(sooner).await?);
+        assert!(
+            pending(&mut later).await,
+            "the whole build goes before a second rebuild"
+        );
+        let batch = granted(std::pin::pin!(whole.turn(&cancellation))).await?;
+        drop(batch);
+        let _later = granted(later).await?;
+        Ok(())
+    }
+
+    /// A build registered while a request waits on its root is asked for, and one
+    /// registered after the request ended is not.
+    #[tokio::test]
+    async fn a_build_registered_while_a_request_waits_is_asked() -> TestResult {
+        let gate = CollectionGate::new(Some("/work/example-project".into()));
+        let root = Path::new("/work/agent-a");
+        let waiting = gate.request_waiting(root);
+        let build = gate.build(root, CollectionPriority::Background);
+        assert_eq!(gate.priorities(root), [CollectionPriority::Asked]);
+        drop(build);
+        drop(waiting);
+        let _build = gate.build(root, CollectionPriority::Background);
+        assert_eq!(gate.priorities(root), [CollectionPriority::Background]);
+        Ok(())
+    }
+
+    /// Between its two turns a sync leaves the lane to a whole build of another worktree,
+    /// and its second turn goes between two batches of that build.
+    #[tokio::test]
+    async fn a_sync_keeps_no_lane_between_its_turns() -> TestResult {
+        let gate = CollectionGate::new(None);
+        let cancellation = CancellationToken::new();
+        let sync = gate.sync(Path::new("/work/example-project"));
+        drop(granted(std::pin::pin!(sync.turn(&cancellation))).await?);
+        let whole = gate.build(Path::new("/work/agent-a"), CollectionPriority::Asked);
+        let batch = granted(std::pin::pin!(whole.turn(&cancellation))).await?;
+        let second = sync.turn(&cancellation);
+        tokio::pin!(second);
+        assert!(pending(&mut second).await, "one turn at a time");
+        drop(batch);
+        let _second = granted(second).await?;
+        Ok(())
+    }
+
+    /// A second sync takes no turn before the first one ends, and a build goes meanwhile.
+    #[tokio::test]
+    async fn a_second_sync_waits_until_the_first_ends() -> TestResult {
+        let gate = CollectionGate::new(None);
+        let cancellation = CancellationToken::new();
+        let first = gate.sync(Path::new("/work/example-project"));
+        drop(granted(std::pin::pin!(first.turn(&cancellation))).await?);
+        let second = gate.sync(Path::new("/work/agent-a"));
+        let waiting = second.turn(&cancellation);
+        tokio::pin!(waiting);
+        assert!(pending(&mut waiting).await, "one sync at a time");
+        let whole = gate.build(Path::new("/work/codex-1"), CollectionPriority::Background);
+        drop(granted(std::pin::pin!(whole.turn(&cancellation))).await?);
+        assert!(pending(&mut waiting).await, "the first sync has not ended");
+        drop(whole);
+        drop(first);
+        let _turn = granted(waiting).await?;
+        Ok(())
+    }
+
+    /// A read that waits on a worktree whose build waits for the main worktree's index
+    /// raises the main worktree's build too, also when it comes after the wait began.
+    #[tokio::test]
+    async fn a_build_others_wait_for_goes_at_their_priority() -> TestResult {
+        let main = Path::new("/work/example-project");
+        let linked = Path::new("/work/agent-a");
+        let gate = CollectionGate::new(Some(main.into()));
+        let whole = gate.build(main, CollectionPriority::Main);
+        whole.derives_whole();
+        let overlay = gate.build(linked, CollectionPriority::Background);
+        let awaits = overlay.awaits_whole();
+        assert_eq!(gate.priorities(main), [CollectionPriority::Main]);
+        let _waiting = gate.request_waiting(linked);
+        assert_eq!(gate.priorities(main), [CollectionPriority::Asked]);
+        drop(awaits);
+        assert_eq!(gate.priorities(main), [CollectionPriority::Main]);
         Ok(())
     }
 

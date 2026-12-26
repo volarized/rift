@@ -41,9 +41,6 @@ use crate::storage::{RepositoryDatabases, WorkspaceStorage};
 use crate::validation::IndexSupervisor;
 use crate::validation::{ConfigurationFingerprint, ConfigurationState, configuration_fingerprint};
 
-/// Maximum body bytes read from one index job request.
-const JOB_REQUEST_BYTES_MAX: usize = 65_536;
-
 /// Maximum workspace root bytes accepted from one request.
 const WORKSPACE_ROOT_BYTES_MAX: usize = 4_096;
 
@@ -249,7 +246,6 @@ fn start_background_indexing(
 async fn start_worktree_activity(registry: &RepositoryWorkspaceRegistry, stop: &CancellationToken) {
     match crate::worktree_activity::watch_worktree_activity(
         registry.authority_root.clone(),
-        registry.common_directory.clone(),
         (stop.clone(), Arc::clone(&registry.worktree_changes)),
     )
     .await
@@ -855,7 +851,8 @@ impl RepositoryWorkspaceRegistry {
             .map(|(_, path, cell)| (path, cell))
     }
 
-    /// Stops the workspace at `root` that leaves for a newer worktree and drops its place.
+    /// Stops the workspace at `root` that leaves for a newer worktree and drops its place,
+    /// unless the release pass that runs now released it first.
     async fn release_oldest(
         &self,
         root: &Path,
@@ -864,6 +861,16 @@ impl RepositoryWorkspaceRegistry {
         let Some(workspace) = cell.get() else {
             return Ok(());
         };
+        let _pass = self.release_gate.lock().await;
+        let held = self
+            .workspaces
+            .lock()
+            .await
+            .get(root)
+            .is_some_and(|current| Arc::ptr_eq(current, cell));
+        if !held {
+            return Ok(());
+        }
         let started = Instant::now();
         rift_tracing::info!(
             component = "mcp",
@@ -1019,7 +1026,7 @@ impl RepositoryWorkspaceRegistry {
             crate::index_compact::ServedCompactions::new(server.clone(), Arc::clone(&activity));
         let handler = server.clone();
         let service = StreamableHttpService::new(
-            move || Ok(handler.clone()),
+            move || Ok(handler.for_request()),
             Arc::new(NeverSessionManager::default()),
             StreamableHttpServerConfig::default()
                 .with_legacy_session_mode(false)
@@ -1184,7 +1191,7 @@ impl RepositoryWorkspaceRegistry {
             let changed = self.worktree_changes.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let next = self.next_unindexed(&tried).await;
+            let next = self.next_unindexed(&mut tried).await;
             let wanted = match next {
                 Ok(Some(wanted)) => wanted,
                 Ok(None) => {
@@ -1226,37 +1233,55 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// The first wanted worktree not tried at its current activity whose stored state does
-    /// not match it. The worktrees that wait are stored as queued.
+    /// not match it. The worktrees that wait are stored as queued. One whose state matches is
+    /// recorded as `tried`: the match reads the status of its whole working tree, so it is
+    /// read once for each activity, not once for each build of another worktree.
     #[cfg(not(windows))]
     async fn next_unindexed(
         &self,
-        tried: &std::collections::BTreeMap<PathBuf, u64>,
+        tried: &mut std::collections::BTreeMap<PathBuf, u64>,
     ) -> Result<Option<crate::worktree_indexing::Wanted>, RiftError> {
         use crate::index_management::WorktreeState;
         let root = self.authority_root.clone();
         let limit = self.workspaces_max;
-        let tried = tried.clone();
-        tokio::task::spawn_blocking(move || {
+        let known = tried.clone();
+        let (next, current) = tokio::task::spawn_blocking(move || {
             let mut waiting = Vec::new();
+            let mut current = Vec::new();
             for wanted in crate::worktree_indexing::wanted(&root, limit)? {
-                if tried.get(wanted.root()) == Some(&wanted.activity()) || wanted.is_current()? {
+                if known.get(wanted.root()) == Some(&wanted.activity()) {
                     continue;
                 }
-                waiting.push(wanted);
+                // A worktree whose status cannot be read is built as any other that waits.
+                let is_current = wanted.is_current().unwrap_or_else(|error| {
+                    warn_status_unread(wanted.root(), &error);
+                    false
+                });
+                if is_current {
+                    current.push((wanted.root().to_path_buf(), wanted.activity()));
+                } else {
+                    waiting.push(wanted);
+                }
             }
             for wanted in waiting.iter().skip(1) {
                 if matches!(
                     wanted.state(),
                     WorktreeState::Indexed { .. } | WorktreeState::NotIndexed
                 ) {
-                    wanted.store(&root, WorktreeState::Queued)?;
+                    // Without its state this worktree still waits, and the others are built.
+                    if let Err(error) = wanted.store(&root, WorktreeState::Queued) {
+                        warn_not_stored(&error);
+                    }
                 }
             }
-            waiting
-                .into_iter()
-                .next()
-                .map(crate::worktree_indexing::Wanted::measured)
-                .transpose()
+            // Without its status the build is stored as one that matches no later look.
+            let next = waiting.into_iter().next().map(|wanted| {
+                wanted.clone().measured().unwrap_or_else(|error| {
+                    warn_status_unread(wanted.root(), &error);
+                    wanted
+                })
+            });
+            Ok::<_, RiftError>((next, current))
         })
         .await
         .map_err(|error| {
@@ -1264,7 +1289,9 @@ impl RepositoryWorkspaceRegistry {
                 .operation("worktree indexing plan")
                 .detail(error.to_string())
                 .error()
-        })?
+        })??;
+        tried.extend(current);
+        Ok(next)
     }
 
     /// Admits the worktree, starts its build with no read behind it, and stores its
@@ -1366,12 +1393,7 @@ impl RepositoryWorkspaceRegistry {
 
     async fn store_record(&self, write: impl FnOnce() -> Result<(), RiftError> + Send + 'static) {
         if let Ok(Err(error)) = tokio::task::spawn_blocking(write).await {
-            rift_tracing::warn!(
-                component = "mcp",
-                operation = "worktree.indexing",
-                %error,
-                "the worktree state could not be stored"
-            );
+            warn_not_stored(&error);
         }
     }
 
@@ -1448,6 +1470,26 @@ impl RepositoryWorkspaceRegistry {
             drop(tokio::task::spawn_blocking(move || drop(cell)));
         }
     }
+}
+
+#[cfg(not(windows))]
+fn warn_status_unread(root: &Path, error: &RiftError) {
+    rift_tracing::warn!(
+        component = "mcp",
+        operation = "worktree.indexing",
+        root = %root.display(),
+        %error,
+        "the status of a worktree could not be read"
+    );
+}
+
+fn warn_not_stored(error: &RiftError) {
+    rift_tracing::warn!(
+        component = "mcp",
+        operation = "worktree.indexing",
+        %error,
+        "the worktree state could not be stored"
+    );
 }
 
 /// The roots of `roots` that are no longer folders, read on a blocking thread. A read
@@ -1768,13 +1810,11 @@ async fn repository_start_sync(
     State(state): State<RepositoryRouterState>,
     request: Request,
 ) -> Response {
-    let (syncs, request, _activity) = match state.registry.job(request, |held| &held.syncs).await {
-        Ok(job) => job,
-        Err(refusal) => return state.registry.refusal_response(refusal).await,
-    };
-    match axum::body::to_bytes(request.into_body(), JOB_REQUEST_BYTES_MAX).await {
-        Ok(body) => crate::index_sync::start_sync(State(syncs), body).await,
-        Err(_) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    match state.registry.job(request, |held| &held.syncs).await {
+        Ok((syncs, request, _activity)) => {
+            crate::index_sync::start_sync(State(syncs), request).await
+        }
+        Err(refusal) => state.registry.refusal_response(refusal).await,
     }
 }
 
@@ -2605,31 +2645,31 @@ mod tests {
         Ok(())
     }
 
-    /// Asserts that a client which leaves its open streams gives back the task each holds
-    /// in this process.
+    /// Asserts that a client which leaves its open streams ends them: each open stream is
+    /// one more that waits for a change of `checkouts`.
     async fn assert_left_streams_end(
         peer: &rmcp::service::Peer<rmcp::RoleClient>,
         filter: &rmcp::model::SubscriptionFilter,
+        checkouts: &crate::checkout_watch::CheckoutWatch,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         const STREAMS: usize = 8;
-        let alive = || {
-            tokio::runtime::Handle::current()
-                .metrics()
-                .num_alive_tasks()
+        let reached = |wanted: usize| async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while checkouts.waiting() != wanted {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .map_err(|_| format!("{} wait for a change, not {wanted}", checkouts.waiting()))
         };
+        let others = checkouts.waiting();
         let mut streams = Vec::with_capacity(STREAMS);
         for _ in 0..STREAMS {
             streams.push(peer.listen(filter.clone()).await?);
         }
-        let open = alive();
+        reached(others + STREAMS).await?;
         drop(streams);
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while alive() + STREAMS > open {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .map_err(|_| format!("{open} tasks with {STREAMS} streams, {} after", alive()))?;
+        reached(others).await?;
         Ok(())
     }
 
@@ -2722,9 +2762,11 @@ mod tests {
             assert!(heard.is_err(), "a prompts stream stays silent: {heard:?}");
         }
 
+        let checkouts = crate::checkout_watch::CheckoutWatch::of(&main).await;
         for peer in [direct.peer(), proxied.peer()] {
-            assert_left_streams_end(peer, &tools).await?;
+            assert_left_streams_end(peer, &tools, &checkouts).await?;
         }
+        drop(checkouts);
 
         proxied.cancel().await?;
         earlier.cancel().await?;
@@ -3205,6 +3247,98 @@ mod tests {
         Ok(())
     }
 
+    /// Asks the fresh `server` for syncs of the workspace at `root`: a body one byte over the
+    /// bound answers `413`, one that is no accepted sync request `422`, and a valid one of
+    /// exactly the bound starts the server's first sync, so no refused request started one.
+    /// A request without the token is refused before its body counts.
+    async fn assert_sync_body_bound(
+        server: &HttpServer,
+        root: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_sync::SYNC_REQUEST_BYTES_MAX;
+        use reqwest::StatusCode;
+
+        // The server may close the connection of a refused body, so none is reused.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()?;
+        let url = format!(
+            "http://127.0.0.1:{}{}",
+            server.port(),
+            super::INDEX_SYNC_PATH
+        );
+        let post = |token: &str, body: String| {
+            crate::served_jobs::for_workspace(client.post(&url), root)
+                .bearer_auth(token)
+                .body(body)
+                .send()
+        };
+        // Trailing spaces keep the JSON valid, so the length alone decides.
+        let sized = |length: usize| {
+            let request = r#"{"mode":"initial","max_revisions":1}"#;
+            format!("{request:<length$}")
+        };
+
+        let unauthorized = post("another token", sized(SYNC_REQUEST_BYTES_MAX + 1)).await?;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let oversized = post(server.token(), sized(SYNC_REQUEST_BYTES_MAX + 1)).await?;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        for invalid in ["{}", r#"{"mode":"initial","max_revisions":0}"#] {
+            let refused = post(server.token(), invalid.to_owned()).await?;
+            assert_eq!(
+                refused.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{invalid}"
+            );
+        }
+
+        let accepted = post(server.token(), sized(SYNC_REQUEST_BYTES_MAX)).await?;
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        let mut status: rift_protocol::lock::IndexSyncStatus =
+            serde_json::from_slice(&accepted.bytes().await?)?;
+        assert_eq!(status.id, 1, "a refused request starts no sync: {status:?}");
+        let lock = recorded_lock(server);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !status.state.ended() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("the accepted sync did not end: {status:?}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            status = crate::read_index_sync(&lock, root, status.id)
+                .await
+                .map_err(|failure| failure.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repository_server_bounds_the_body_of_a_sync_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let server = repository_server(&root).await?;
+        assert_sync_body_bound(&server, &root).await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_workspace_server_bounds_the_body_of_a_sync_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let server =
+            crate::http::serve_http(&root, CancellationToken::new(), TokenCheck::Required).await?;
+        assert_sync_body_bound(&server, &root).await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// Waits up to `window` for the server's stop, and answers whether it stopped.
     async fn stops_within(server: &HttpServer, window: Duration) -> bool {
         tokio::time::timeout(window, server.stop.cancelled())
@@ -3233,6 +3367,43 @@ mod tests {
         assert!(
             stops_within(&server, Duration::from_secs(10)).await,
             "the main worktree's uncommitted edit stops the server"
+        );
+        assert!(server.restart().requested(), "the stop is a restart");
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A `[providers.history]` table in the main worktree restarts the server when one of its
+    /// values changed: its default written out beside another `[providers]` table does not.
+    #[tokio::test]
+    async fn only_a_changed_history_value_restarts_the_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+        let revisions = rift_protocol::configuration::HISTORY_REVISIONS_DEFAULT;
+
+        std::fs::write(
+            main.join("rift.toml"),
+            format!(
+                "[providers.history]\nmax_revisions = {revisions}\n\n\
+                 [providers.syntax]\nmax_syntax_elements = 5000000\n"
+            ),
+        )?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "an equal history table and a live providers table restart nothing"
+        );
+        assert!(!server.restart().requested());
+
+        std::fs::write(
+            main.join("rift.toml"),
+            "[providers.history]\nmax_revisions = 7\n",
+        )?;
+        assert!(
+            stops_within(&server, Duration::from_secs(10)).await,
+            "a changed history value stops the server"
         );
         assert!(server.restart().requested(), "the stop is a restart");
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
@@ -5381,6 +5552,49 @@ mod tests {
         Ok(serde_json::from_str(wait.fields())?)
     }
 
+    /// While a whole build of a linked worktree runs a long batch at asked priority, a read
+    /// of the indexed main worktree after an edit answers from the edited file.
+    #[tokio::test]
+    async fn a_read_after_an_edit_answers_while_another_worktree_builds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let _ = repository_symbol(&server, &main, "amber").await?;
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&main)
+            .cloned()
+            .ok_or("the main worktree is retained")?;
+        let gate = cell
+            .get()
+            .ok_or("the main worktree is built")?
+            .server
+            .collection_gate()
+            .clone();
+        let cancellation = CancellationToken::new();
+        let whole = gate.build(&linked, crate::collection_gate::CollectionPriority::Asked);
+        let batch = tokio::time::timeout(STEP_MAX, whole.turn(&cancellation))
+            .await?
+            .ok_or("the whole build takes the lane")?;
+        std::fs::write(
+            main.join("lib.rs"),
+            "pub fn birch() {}\npub fn amber() {}\n",
+        )?;
+        let answer = repository_symbol(&server, &main, "birch").await?;
+        assert_repository_symbol(&answer, "birch")?;
+        // Only now does the batch end: the read did not wait for it.
+        drop(batch);
+        drop(whole);
+        stop_server(server).await
+    }
+
     /// A workspace build waiting at the build gate when the server stops names itself and
     /// the build holding the gate, and its wait ends cancelled.
     #[tokio::test]
@@ -5455,6 +5669,50 @@ mod tests {
         );
         let _lease =
             super::claim(&root).expect("a refused build releases the store lease before answering");
+        Ok(())
+    }
+
+    /// The release of the oldest workspace waits for the release pass that runs, and stops
+    /// nothing when that pass released the workspace first.
+    #[tokio::test]
+    async fn the_oldest_workspace_is_released_once() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let registry = unserved_registry(&root)?;
+        let cell = registry
+            .workspace_cell(&root, asked())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let workspace = cell
+            .get_or_try_init(|| registry.build_workspace(root.clone()))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let pass = registry.release_gate.lock().await;
+        {
+            let mut release = std::pin::pin!(registry.release_oldest(&root, &cell));
+            let waits = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(release.as_mut().poll(context).is_pending())
+            })
+            .await;
+            assert!(waits, "the release waits for the pass");
+            registry.workspaces.lock().await.remove(&root);
+            drop(pass);
+            tokio::time::timeout(STEP_MAX, release)
+                .await?
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        assert!(
+            workspace.lease.lock().await.is_some(),
+            "the workspace the pass released is not stopped again"
+        );
+        registry
+            .workspaces
+            .lock()
+            .await
+            .insert(root.clone(), Arc::clone(&cell));
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
         Ok(())
     }
 
@@ -6079,6 +6337,95 @@ mod tests {
         let held = registry.workspaces.lock().await;
         assert!(held.contains_key(&linked[0]), "the HEAD move keeps agent-a");
         assert!(!held.contains_key(&linked[1]), "codex-1 leaves");
+        Ok(())
+    }
+
+    /// The status of a worktree whose stored state matches it is read once for each activity:
+    /// a look after another worktree's build passes over it, and a `HEAD` move has it read
+    /// again.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_current_worktree_is_read_once_for_each_activity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_dir, _parent, main, linked, registry) = registry_of_linked(&["agent-a"])?;
+        for wanted in crate::worktree_indexing::wanted(&main, 3)? {
+            wanted.measured()?.store_indexed(&main, (1, 1))?;
+        }
+        let mut tried = std::collections::BTreeMap::new();
+        assert!(registry.next_unindexed(&mut tried).await?.is_none());
+        assert_eq!(
+            tried.keys().collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([&main, &linked[0]]),
+            "both worktrees match their stored state"
+        );
+
+        // A look that read this status again would answer the worktree.
+        std::fs::write(linked[0].join("lib.rs"), "pub fn cedar() {}\n")?;
+        assert!(registry.next_unindexed(&mut tried).await?.is_none());
+
+        let moved = crate::index_management::unix_millis(std::time::SystemTime::now()) + 60_000;
+        store_activity(&main, &linked[0], moved)?;
+        let next = registry
+            .next_unindexed(&mut tried)
+            .await?
+            .ok_or("the moved worktree is read again")?;
+        assert_eq!(next.root(), linked[0]);
+        Ok(())
+    }
+
+    /// A record the disk refuses to read keeps no worktree from its build.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_record_stops_no_build() -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_dir, _parent, main, linked, registry) =
+            registry_of_linked(&["agent-a", "codex-1"])?;
+        let records = main.join(".git/.rift/worktree-state");
+        std::fs::create_dir_all(&records)?;
+        let refused = records.join("linked-agent-a.json");
+        // A link to itself refuses every open, whoever runs the test.
+        std::os::unix::fs::symlink(&refused, &refused)?;
+        let mut tried = std::collections::BTreeMap::new();
+        let mut planned = std::collections::BTreeSet::new();
+        while let Some(next) = registry.next_unindexed(&mut tried).await? {
+            tried.insert(next.root().to_path_buf(), next.activity());
+            assert!(planned.insert(next.root().to_path_buf()));
+        }
+        assert_eq!(
+            planned,
+            std::collections::BTreeSet::from([main.clone(), linked[0].clone(), linked[1].clone()])
+        );
+        Ok(())
+    }
+
+    /// A worktree whose Git index is damaged keeps no other worktree from its build.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_worktree_without_a_status_stops_no_build() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_main_dir, _parent, main, linked, registry) =
+            registry_of_linked(&["agent-a", "codex-1"])?;
+        for wanted in crate::worktree_indexing::wanted(&main, 3)? {
+            if wanted.root() != linked[1] {
+                wanted.measured()?.store_indexed(&main, (1, 1))?;
+            }
+        }
+        std::fs::write(main.join(".git/worktrees/agent-a/index"), "damaged")?;
+        let mut unread = crate::worktree_indexing::wanted(&main, 3)?
+            .into_iter()
+            .filter(|wanted| wanted.root() == linked[0]);
+        let unread = unread.next().ok_or("the worktree is wanted")?;
+        assert!(unread.is_current().is_err());
+        assert!(unread.measured().is_err());
+        let mut tried = std::collections::BTreeMap::new();
+        let mut planned = std::collections::BTreeSet::new();
+        while let Some(next) = registry.next_unindexed(&mut tried).await? {
+            tried.insert(next.root().to_path_buf(), next.activity());
+            assert!(planned.insert(next.root().to_path_buf()));
+        }
+        assert_eq!(
+            planned,
+            std::collections::BTreeSet::from([linked[0].clone(), linked[1].clone()])
+        );
         Ok(())
     }
 

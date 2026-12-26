@@ -282,7 +282,10 @@ fn compared_changes(
         return (changes, false);
     };
     let known: std::collections::BTreeSet<_> = preparation.discovered_paths.iter().collect();
-    let known_path_removed = known.iter().any(|path| !root.join(path.as_str()).is_file());
+    let known_path_removed = known.iter().any(|path| {
+        !std::fs::symlink_metadata(root.join(path.as_str()))
+            .is_ok_and(|metadata| metadata.is_file())
+    });
     changes.retain(|path, change| !(change == PathChange::Added && known.contains(path)));
     (changes, known_path_removed)
 }

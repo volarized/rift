@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use rift_core::constants::{METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY};
+use rift_core::constants::{METRICS_DATABASE_FILE_NAME, RIFT_STATE_DIRECTORY, VCS_IGNORE_FILE};
 use rift_index::{DatabaseName, DatabasePool, WorkspaceContentCache, WorkspaceDatabase};
 use rift_tracing::{LogReader, LogStore};
+use tokio::io::AsyncWriteExt as _;
 
 pub(crate) mod owner;
 pub use owner::workspace_state_directory;
@@ -228,6 +229,14 @@ impl WorkspaceStorage {
             let owner: Arc<dyn Send + Sync> = Arc::<crate::ElectionGuard>::clone(guard);
             owner
         });
+        // Before any database exists, so that no `git add` meets one.
+        if let Err(error) = keep_state_out_of_git(&root.join(RIFT_STATE_DIRECTORY)).await {
+            rift_tracing::warn!(
+                component = "storage",
+                %error,
+                "the state folder has no .gitignore; Git lists its files"
+            );
+        }
         // A failed metrics open answers once its writer released the owner.
         let logs = open_log_store(&directory, owner.clone()).await?;
         let opened = async {
@@ -363,6 +372,25 @@ async fn state_directory(root: &Path) -> Result<std::path::PathBuf, rift_error::
     }
 }
 
+/// Writes the state folder's own `.gitignore`, which leaves out every file in the folder,
+/// itself included: `git status` lists none of them and `git add --all` adds none. A file that
+/// exists is kept as it is.
+async fn keep_state_out_of_git(state_directory: &Path) -> std::io::Result<()> {
+    let created = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(state_directory.join(VCS_IGNORE_FILE))
+        .await;
+    match created {
+        Ok(mut file) => {
+            file.write_all(b"*\n").await?;
+            file.flush().await
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn database_failure(
     database: &str,
     path: &Path,
@@ -474,6 +502,32 @@ mod tests {
             database.compact_index(&|_| {}).await.is_err(),
             "the final release closes the shared pool"
         );
+        Ok(())
+    }
+
+    /// A project that becomes a Git repository while its storage is open: Git lists and adds
+    /// the project's files alone, in a state folder Rift created and in one that existed.
+    #[tokio::test]
+    async fn git_leaves_the_state_folder_of_an_open_workspace_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for state_exists in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            std::fs::write(root.join("lib.rs"), "pub fn amber() {}\n")?;
+            if state_exists {
+                std::fs::create_dir(root.join(RIFT_STATE_DIRECTORY))?;
+            }
+            let storage = WorkspaceStorage::open(root).await?;
+            rift_history::fixture::init(root);
+            rift_history::fixture::git(root, &["add", "--all"]);
+            let listed = std::process::Command::new("git")
+                .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+                .current_dir(root)
+                .output()?;
+            assert!(listed.status.success(), "{listed:?}");
+            assert_eq!(String::from_utf8(listed.stdout)?, "lib.rs\n");
+            drop(storage);
+        }
         Ok(())
     }
 

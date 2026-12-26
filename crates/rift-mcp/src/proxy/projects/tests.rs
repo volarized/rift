@@ -27,6 +27,25 @@ fn cli_overrides_saved_names_but_duplicate_cli_names_are_refused() {
     );
 }
 
+/// Windows writes a canonical folder as `\\?\C:\work`; the list of projects prints `C:\work`.
+#[test]
+fn a_listed_project_has_no_verbatim_prefix() {
+    let registrations = Registrations {
+        roots: BTreeMap::from([(
+            "docs-site".to_owned(),
+            Registered {
+                root: r"\\?\C:\work\docs-site".into(),
+                scope: IndexScope::Project("docs-site".to_owned()),
+            },
+        )]),
+        ..Registrations::default()
+    };
+    assert_eq!(
+        registrations.project_rows(),
+        r"context: project=docs-site  | C:\work\docs-site"
+    );
+}
+
 #[test]
 fn merged_budget_is_checked_before_any_root_resolution() {
     let saved = ProjectsConfiguration::default();

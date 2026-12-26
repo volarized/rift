@@ -1,5 +1,6 @@
 //! Evaluation of one admitted query over one dataset, within its answer and time bounds.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -56,8 +57,9 @@ impl std::fmt::Debug for QueryCancellation {
     }
 }
 
-/// One RDF term of an answer.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// One RDF term of an answer. Terms are ordered by their kind, then by their text, so rows
+/// can be compared as sets; the order has no meaning in a query.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GraphTerm {
     /// An IRI, such as a symbol address.
     Iri(String),
@@ -76,6 +78,42 @@ pub enum GraphTerm {
     },
     /// An RDF 1.2 triple term.
     Triple(Box<Triple>),
+}
+
+impl GraphTerm {
+    /// The parts that tell one term from another: its kind, its text, and a literal's
+    /// datatype, language and direction.
+    fn parts(&self) -> (u8, Cow<'_, str>, &str, Option<&str>, Option<bool>) {
+        match self {
+            Self::Iri(iri) => (0, iri.into(), "", None, None),
+            Self::BlankNode(label) => (1, label.into(), "", None, None),
+            Self::Literal {
+                value,
+                datatype,
+                language,
+                direction,
+            } => (
+                2,
+                value.into(),
+                datatype.as_str(),
+                language.as_deref(),
+                direction.map(|direction| direction == RdfDirection::Rtl),
+            ),
+            Self::Triple(triple) => (3, triple.to_string().into(), "", None, None),
+        }
+    }
+}
+
+impl Ord for GraphTerm {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+
+impl PartialOrd for GraphTerm {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// The rows of a `SELECT` answer, in evaluation order.

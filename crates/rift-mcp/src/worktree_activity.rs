@@ -8,20 +8,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use notify::{RecursiveMode, Watcher as _};
 use rift_error::{RiftError, errors};
 use rift_history::Repository;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::checkout_watch::CheckoutWatch;
 use crate::index_management::{set_worktree_activity, unix_millis};
-
-/// How long the watch waits after the first event before it looks, so one `git commit` or
-/// `git worktree add` is read once.
-const SETTLE: Duration = Duration::from_millis(100);
 
 /// What one worktree looked like at the last look.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +37,8 @@ struct Seeing {
 impl Seeing {
     /// Looks at the worktrees of the repository that holds `root` and stores `now` as the
     /// activity of each one that is new or whose `HEAD` commit moved since the last look.
-    /// The first look only records what exists. Answers whether any activity was stored.
+    /// The first look only records what exists. A worktree whose activity cannot be stored
+    /// is tried again at the next look. Answers whether any activity was stored.
     fn look(&mut self, root: &Path, now: u64) -> Result<bool, RiftError> {
         let repository = Repository::open(root)?;
         let live = repository.worktrees()?;
@@ -59,7 +55,10 @@ impl Seeing {
             let name = worktree.name().map(str::to_owned);
             let moved = self.worktrees.get(&name) != Some(&seen);
             if moved && self.seeded {
-                touch(root, name.as_deref(), &seen, now)?;
+                if let Err(error) = touch(root, name.as_deref(), &seen, now) {
+                    warn_failed(worktree.root(), &error);
+                    continue;
+                }
                 touched = true;
             }
             current.insert(name, seen);
@@ -75,59 +74,19 @@ fn touch(root: &Path, name: Option<&str>, seen: &Seen, now: u64) -> Result<(), R
     set_worktree_activity(root, (name, seen.created), now)
 }
 
-/// The Git control folders one repository's activity depends on.
-fn watched_folders(common_directory: &Path) -> [(PathBuf, RecursiveMode); 3] {
-    [
-        (common_directory.to_path_buf(), RecursiveMode::NonRecursive),
-        (common_directory.join("worktrees"), RecursiveMode::Recursive),
-        (common_directory.join("refs"), RecursiveMode::Recursive),
-    ]
-}
-
-/// Starts the watch of the repository at `root` whose Git common directory is
-/// `common_directory`. The watch ends with `stop`; the returned task is the watch itself.
-/// `changed` wakes every waiter after each look that stored new activity.
+/// Starts the watch of the repository at `root`, on the control files [`CheckoutWatch`]
+/// watches for this process. The watch ends with `stop`; the returned task is the watch
+/// itself. `changed` wakes every waiter after each look that stored new activity.
 ///
 /// # Errors
-/// Reports a platform that refuses a watcher, or a common directory that cannot be watched.
+/// Reports control files that cannot be watched, or worktrees that cannot be listed.
 pub(crate) async fn watch_worktree_activity(
     root: PathBuf,
-    common_directory: PathBuf,
     (stop, changed): (CancellationToken, Arc<Notify>),
 ) -> Result<tokio::task::JoinHandle<()>, RiftError> {
-    let refused = |detail: String| {
-        errors::server::read_unavailable()
-            .operation("worktree activity watch")
-            .detail(detail)
-            .error()
-    };
-    let wake = Arc::new(Notify::new());
-    let signal = Arc::clone(&wake);
-    let lost: Arc<[AtomicBool; 3]> = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
-    let folders = watched_folders(&common_directory);
-    let mut watcher = notify::recommended_watcher({
-        let lost = Arc::clone(&lost);
-        move |outcome: notify::Result<notify::Event>| {
-            // Reading a control file reports an access; it never wakes a look.
-            if let Ok(event) = &outcome {
-                if matches!(event.kind, notify::EventKind::Access(_)) {
-                    return;
-                }
-                if matches!(event.kind, notify::EventKind::Remove(_)) {
-                    for ((folder, _), gone) in folders.iter().zip(lost.iter()) {
-                        if event.paths.iter().any(|path| path == folder) {
-                            gone.store(true, Ordering::SeqCst);
-                        }
-                    }
-                }
-            }
-            signal.notify_one();
-        }
-    })
-    .map_err(|error| refused(error.to_string()))?;
-    let mut armed = [false; 3];
-    watch_present(&mut watcher, &common_directory, &mut armed, &lost)
-        .map_err(|error| refused(error.to_string()))?;
+    let checkouts = CheckoutWatch::of(&root).await;
+    // Subscribed before the first look, so a change during it is looked at again.
+    let mut control_changes = checkouts.control_changes()?;
     let mut seeing = Seeing::default();
     let (seeing, first) = tokio::task::spawn_blocking({
         let root = root.clone();
@@ -137,21 +96,25 @@ pub(crate) async fn watch_worktree_activity(
         }
     })
     .await
-    .map_err(|error| refused(error.to_string()))?;
+    .map_err(|error| {
+        errors::server::read_unavailable()
+            .operation("worktree activity watch")
+            .detail(error.to_string())
+            .error()
+    })?;
     first?;
     Ok(tokio::spawn(async move {
+        // The task holds the watch, and the control files are watched while it is held.
+        let _checkouts = checkouts;
         let mut seeing = seeing;
         loop {
             tokio::select! {
                 () = stop.cancelled() => return,
-                () = wake.notified() => {}
-            }
-            tokio::select! {
-                () = stop.cancelled() => return,
-                () = tokio::time::sleep(SETTLE) => {}
-            }
-            if let Err(error) = watch_present(&mut watcher, &common_directory, &mut armed, &lost) {
-                warn_failed(&root, &error);
+                told = control_changes.changed() => {
+                    if told.is_err() {
+                        return;
+                    }
+                }
             }
             let look_root = root.clone();
             let now = unix_millis(SystemTime::now());
@@ -175,45 +138,20 @@ pub(crate) async fn watch_worktree_activity(
     }))
 }
 
-/// Watches each control folder that exists and is not watched yet; the `worktrees` folder
-/// appears with the first linked worktree and goes with the last one. A folder reported
-/// removed drops its registration, so a folder made again is watched again.
-fn watch_present(
-    watcher: &mut notify::RecommendedWatcher,
-    common_directory: &Path,
-    armed: &mut [bool; 3],
-    lost: &[AtomicBool; 3],
-) -> notify::Result<()> {
-    for ((slot, gone), (folder, mode)) in armed
-        .iter_mut()
-        .zip(lost)
-        .zip(watched_folders(common_directory))
-    {
-        if gone.swap(false, Ordering::SeqCst) && *slot {
-            // The watch may already be gone with the folder.
-            let _ = watcher.unwatch(&folder);
-            *slot = false;
-        }
-        if !*slot && folder.is_dir() {
-            watcher.watch(&folder, mode)?;
-            *slot = true;
-        }
-    }
-    Ok(())
-}
-
 fn warn_failed(root: &Path, error: &dyn std::fmt::Display) {
     rift_tracing::warn!(
         component = "mcp",
         operation = "worktree.activity",
         root = %root.display(),
         error = %error,
-        "worktree activity could not be read"
+        "worktree activity could not be read or stored"
     );
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::index_management::worktree_states;
 
@@ -282,12 +220,8 @@ mod tests {
         let common = main.join(".git");
         let stop = CancellationToken::new();
         let changed = Arc::new(Notify::new());
-        let task = watch_worktree_activity(
-            main.clone(),
-            common.clone(),
-            (stop.clone(), Arc::clone(&changed)),
-        )
-        .await?;
+        let task =
+            watch_worktree_activity(main.clone(), (stop.clone(), Arc::clone(&changed))).await?;
 
         let parent = tempfile::tempdir()?;
         let agent = parent.path().join("agent-a");
@@ -339,12 +273,8 @@ mod tests {
         );
         let stop = CancellationToken::new();
         let changed = Arc::new(Notify::new());
-        let task = watch_worktree_activity(
-            main.clone(),
-            common.clone(),
-            (stop.clone(), Arc::clone(&changed)),
-        )
-        .await?;
+        let task =
+            watch_worktree_activity(main.clone(), (stop.clone(), Arc::clone(&changed))).await?;
         rift_history::fixture::git(&main, &["worktree", "remove", "--force", first_path]);
         assert!(
             !common.join("worktrees").exists(),
@@ -372,6 +302,41 @@ mod tests {
 
         stop.cancel();
         task.await?;
+        Ok(())
+    }
+
+    /// A record the disk refuses to read costs its own worktree the activity, no other one.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_record_leaves_the_activity_of_the_others() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let mut seeing = Seeing::default();
+        seeing.look(&main, 0)?;
+        let parent = tempfile::tempdir()?;
+        for name in ["agent-a", "agent-b", "agent-c"] {
+            let path = parent.path().join(name);
+            let path = path.to_str().ok_or("temporary path is UTF-8")?;
+            rift_history::fixture::git(&main, &["worktree", "add", "-q", "-b", name, path]);
+        }
+        let records = main.join(".git/.rift/worktree-state");
+        std::fs::create_dir_all(&records)?;
+        let refused = records.join("linked-agent-b.json");
+        // A link to itself refuses every open, whoever runs the test.
+        std::os::unix::fs::symlink(&refused, &refused)?;
+
+        assert!(seeing.look(&main, 5)?);
+        assert_eq!(activity_of(&main, "agent-a"), Some(5));
+        assert_eq!(activity_of(&main, "agent-c"), Some(5));
+
+        assert!(!seeing.look(&main, 6)?, "no other worktree moved");
+        std::fs::remove_file(&refused)?;
+        assert!(seeing.look(&main, 7)?);
+        assert_eq!(activity_of(&main, "agent-b"), Some(7));
+        assert_eq!(activity_of(&main, "agent-a"), Some(5));
         Ok(())
     }
 

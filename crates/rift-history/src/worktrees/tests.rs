@@ -121,6 +121,57 @@ fn a_removed_linked_folder_leaves_the_list() {
     assert_eq!(names, [None, Some("agent-a".to_owned())]);
 }
 
+/// A worktree with a null `HEAD`, as `git worktree add` writes it first, and one with no
+/// `HEAD` are listed with their cause beside the healthy ones.
+#[test]
+fn an_unreadable_head_marks_only_its_worktree() {
+    let directory = three_checkouts();
+    let root = directory.path();
+    write(root, ".git/worktrees/agent-a/HEAD", &"0".repeat(40));
+    fs::remove_file(root.join(".git/worktrees/codex-1/HEAD")).expect("remove HEAD");
+
+    let worktrees = Repository::open(root)
+        .expect("repository")
+        .worktrees()
+        .expect("worktrees");
+
+    let rows: Vec<_> = worktrees
+        .iter()
+        .map(|worktree| {
+            (
+                worktree.name(),
+                worktree.head().is_some(),
+                worktree.unreadable().is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (None, true, false),
+            (Some("agent-a"), false, true),
+            (Some("codex-1"), false, true),
+        ]
+    );
+}
+
+/// The count agrees with the list, from the common folder every worktree shares, and never
+/// reads a linked worktree's `HEAD`.
+#[test]
+fn the_checkout_count_is_the_length_of_the_list() {
+    let directory = three_checkouts();
+    let root = directory.path();
+    let counted = || {
+        let repository = Repository::open(root).expect("repository");
+        Repository::checkout_count(repository.common_directory()).expect("count")
+    };
+    assert_eq!(counted(), 3);
+    write(root, ".git/worktrees/agent-a/HEAD", &"0".repeat(40));
+    assert_eq!(counted(), 3);
+    fs::remove_dir_all(root.join(".codex/worktrees/codex-1")).expect("remove folder");
+    assert_eq!(counted(), 2);
+}
+
 #[test]
 fn a_tag_wins_over_a_branch_of_the_same_name() {
     let directory = three_checkouts();

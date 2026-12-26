@@ -488,6 +488,8 @@ impl ExampleSchemas {
             (_, Some(actual)) => failures.push(error_failure(example, None, Some(actual))),
             (Expect::Answer, None) if !has_answer(&example["json"]) => failures.push(
                 "empty answer\n\texpected: at least one row, source, edge, flow or byte. Declare Expect::Empty for an empty answer.".to_owned()),
+            (Expect::Empty, None) if has_answer(&example["json"]) => failures.push(
+                "unexpected answer\n\texpected: no row, source, edge, flow or byte, as Expect::Empty declares.".to_owned()),
             _ => {}
         }
         if let Some(tool) = example["tool"].as_str() {
@@ -1998,6 +2000,13 @@ fn docs_checker_requires_entries_unless_declared_empty() -> TestResult {
             .any(|issue| issue.starts_with("empty answer"))
     );
     assert!(schemas.check(&example, Expect::Empty, None).is_empty());
+    let answered = search_checker_example(&json!({"result": "boolean", "value": true}));
+    assert!(
+        schemas
+            .check(&answered, Expect::Empty, None)
+            .iter()
+            .any(|issue| issue.starts_with("unexpected answer"))
+    );
     for answer in [
         json!({"answer": {"result": "bindings", "bindings": [{}]}}),
         json!({"answer": {"result": "graph", "triples": [{}]}}),

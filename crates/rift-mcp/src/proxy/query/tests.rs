@@ -694,7 +694,7 @@ async fn test_a_combined_query_pages_in_its_context() -> TestResult {
     assert_eq!(text.lines().nth(1), Some(line), "{text}");
     assert_eq!(text.lines().nth(2), Some(""), "{text}");
     let first = result(CallToolResponse::Complete(answered))?;
-    let main = primary.path().canonicalize()?.display().to_string();
+    let main = rift_history::fixture::printed_folder(primary.path());
     let named = |answer: &QueryResult| {
         answer
             .context
@@ -800,7 +800,7 @@ async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
         worktree(&first),
         Some((
             "worktree=. (main worktree)".to_owned(),
-            main.display().to_string()
+            rift_history::fixture::printed_folder(&main)
         ))
     );
     let second = result(
@@ -810,7 +810,10 @@ async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
     )?;
     assert_eq!(
         worktree(&second),
-        Some(("worktree=agent-a".to_owned(), agent.display().to_string()))
+        Some((
+            "worktree=agent-a".to_owned(),
+            rift_history::fixture::printed_folder(&agent)
+        ))
     );
     assert_eq!(
         tools(&local),

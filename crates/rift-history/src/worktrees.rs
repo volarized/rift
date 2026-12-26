@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use gix::bstr::ByteSlice as _;
 use rift_error::{RiftError, errors};
 
-use crate::repository::{Repository, ResolvedRevision};
+use crate::repository::{Repository, ResolvedRevision, main_worktree_root};
 
 /// Hex digits of a full SHA-1 commit id.
 const FULL_COMMIT_HEX: usize = 40;
@@ -21,6 +21,7 @@ pub struct GitWorktree {
     branch: Option<String>,
     head: Option<ResolvedRevision>,
     created: Option<SystemTime>,
+    unreadable: Option<String>,
 }
 
 impl GitWorktree {
@@ -58,10 +59,17 @@ impl GitWorktree {
             .map(|name| name.strip_prefix("refs/heads/").unwrap_or(name))
     }
 
-    /// The commit `HEAD` names; `None` on an unborn branch.
+    /// The commit `HEAD` names; `None` on an unborn branch, or when `HEAD` cannot be read.
     #[must_use]
     pub const fn head(&self) -> Option<&ResolvedRevision> {
         self.head.as_ref()
+    }
+
+    /// Why the checkout's `HEAD`, or the commit it names, cannot be read; `None` when it
+    /// can. `git worktree add` writes a `HEAD` that names no commit first.
+    #[must_use]
+    pub fn unreadable(&self) -> Option<&str> {
+        self.unreadable.as_deref()
     }
 
     /// When `git worktree add` made a linked worktree: the time of the folder Git keeps
@@ -97,23 +105,37 @@ impl NamedRevision {
 }
 
 impl Repository {
+    /// How many checkouts [`Self::worktrees`] lists for the repository whose
+    /// [`Self::common_directory`] is `common_directory`, at least one. Reads Git's list of
+    /// worktrees and the folders it names, never a linked worktree's `HEAD`.
+    ///
+    /// # Errors
+    /// Returns a storage refusal when the repository cannot be opened or its worktrees
+    /// cannot be listed.
+    pub fn checkout_count(common_directory: &Path) -> Result<usize, RiftError> {
+        let repository =
+            gix::open(common_directory).map_err(|error| storage("open the repository", &error))?;
+        let main = main_worktree_root(&repository).is_some();
+        let linked = repository
+            .worktrees()
+            .map_err(|error| storage("list worktrees", &error))?;
+        let linked = linked.iter().filter_map(live_root).count();
+        Ok((usize::from(main) + linked).max(1))
+    }
+
     /// The live checkouts of this repository: the main worktree first, unless the
     /// repository is bare, then each linked worktree whose folder exists, by name.
     ///
     /// A linked worktree whose folder is gone is the prunable entry of
-    /// `git worktree list`, and is left out.
+    /// `git worktree list`, and is left out. A checkout whose `HEAD` cannot be read is
+    /// listed with the cause, [`GitWorktree::unreadable`].
     ///
     /// # Errors
-    /// Returns a storage refusal when the worktrees cannot be listed, or a checkout's
-    /// `HEAD` or the commit it names cannot be read.
+    /// Returns a storage refusal when the worktrees cannot be listed.
     pub fn worktrees(&self) -> Result<Vec<GitWorktree>, RiftError> {
         let mut worktrees = Vec::new();
         if let Some(root) = self.main_worktree_root() {
-            let main = self
-                .inner
-                .main_repo()
-                .map_err(|error| storage("open the main worktree", &error))?;
-            worktrees.push(checkout(&main, None, root)?);
+            worktrees.push(checkout(self.inner.main_repo(), None, root));
         }
         let linked = self
             .inner
@@ -127,19 +149,11 @@ impl Repository {
                 .to_str_lossy()
                 .into_owned();
             let created = created(proxy.git_dir());
-            let Some(root) = proxy
-                .base()
-                .ok()
-                .and_then(|base| std::fs::canonicalize(base).ok())
-                .filter(|root| root.is_dir())
-                .filter(|root| points_back(root, proxy.git_dir()))
-            else {
+            let Some(root) = live_root(&proxy) else {
                 continue;
             };
-            let repository = proxy
-                .into_repo_with_possibly_inaccessible_worktree()
-                .map_err(|error| storage("open a linked worktree", &error))?;
-            let mut worktree = checkout(&repository, Some(name), root)?;
+            let repository = proxy.into_repo_with_possibly_inaccessible_worktree();
+            let mut worktree = checkout(repository, Some(name), root);
             worktree.created = created;
             named.push(worktree);
         }
@@ -216,33 +230,55 @@ fn points_back(root: &Path, administrative: &Path) -> bool {
     }
 }
 
-/// The checkout `repository` opens, at `root`.
-fn checkout(
-    repository: &gix::Repository,
+/// The canonical folder of a linked worktree; `None` when the folder is gone or belongs to
+/// another repository.
+fn live_root(proxy: &gix::worktree::Proxy<'_>) -> Option<PathBuf> {
+    proxy
+        .base()
+        .ok()
+        .and_then(|base| std::fs::canonicalize(base).ok())
+        .filter(|root| root.is_dir())
+        .filter(|root| points_back(root, proxy.git_dir()))
+}
+
+/// The checkout `repository` opens, at `root`, with the cause when it cannot be read.
+fn checkout<Failure: std::fmt::Display>(
+    repository: Result<gix::Repository, Failure>,
     name: Option<String>,
     root: PathBuf,
-) -> Result<GitWorktree, RiftError> {
-    let mut head = repository
-        .head()
-        .map_err(|error| storage("read a worktree's HEAD", &error))?;
-    let branch = head
-        .referent_name()
-        .map(|name| name.as_bstr().to_str_lossy().into_owned());
-    let head = if head.is_unborn() {
-        None
-    } else {
-        let commit = head
-            .peel_to_commit()
-            .map_err(|error| storage("resolve a worktree's HEAD", &error))?;
-        Some(ResolvedRevision { commit: commit.id })
-    };
-    Ok(GitWorktree {
+) -> GitWorktree {
+    let mut worktree = GitWorktree {
         name,
         root,
-        branch,
-        head,
+        branch: None,
+        head: None,
         created: None,
-    })
+        unreadable: None,
+    };
+    let repository = match repository {
+        Ok(repository) => repository,
+        Err(error) => {
+            worktree.unreadable = Some(error.to_string());
+            return worktree;
+        }
+    };
+    let mut head = match repository.head() {
+        Ok(head) => head,
+        Err(error) => {
+            worktree.unreadable = Some(error.to_string());
+            return worktree;
+        }
+    };
+    worktree.branch = head
+        .referent_name()
+        .map(|name| name.as_bstr().to_str_lossy().into_owned());
+    if !head.is_unborn() {
+        match head.peel_to_commit() {
+            Ok(commit) => worktree.head = Some(ResolvedRevision { commit: commit.id }),
+            Err(error) => worktree.unreadable = Some(error.to_string()),
+        }
+    }
+    worktree
 }
 
 /// The time Git made the private folder of a linked worktree: its birth time, or the

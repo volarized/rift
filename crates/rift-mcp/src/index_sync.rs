@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequest as _, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
 use rift_protocol::lock::{
@@ -20,6 +20,9 @@ use crate::served_jobs::{
     JobRequestFailure, JobSlots, JobStatus, LinedJobStatus, json, locked, read_job, run_in_line,
     start_job,
 };
+
+/// Most body bytes of one sync request. A request with both fields set takes under 100 bytes.
+pub(crate) const SYNC_REQUEST_BYTES_MAX: usize = 1024;
 
 impl JobStatus for IndexSyncStatus {
     fn id(&self) -> u64 {
@@ -205,9 +208,17 @@ fn record_step(status: &mut IndexSyncStatus, progress: IndexProgress) {
 /// `POST /api/index/sync`: starts a sync unless one waits or runs, and answers `202
 /// Accepted` with the status of the sync that serves the request, queued with its place
 /// while another worktree's build holds the collection lane. A full sync asked for while
-/// an initial one waits or runs answers `409 Conflict` with that sync's status. A body that is not a
-/// sync request with an accepted revision limit answers `422 Unprocessable Entity`.
-pub(crate) async fn start_sync(State(syncs): State<ServedSyncs>, body: Bytes) -> Response {
+/// an initial one waits or runs answers `409 Conflict` with that sync's status. A body over
+/// [`SYNC_REQUEST_BYTES_MAX`] answers `413 Payload Too Large` and is not parsed; one that is
+/// not a sync request with an accepted revision limit answers `422 Unprocessable Entity`.
+///
+/// The body is read here, so the bound holds for every route that starts a sync.
+pub(crate) async fn start_sync(State(syncs): State<ServedSyncs>, mut request: Request) -> Response {
+    DefaultBodyLimit::max(SYNC_REQUEST_BYTES_MAX).apply(&mut request);
+    let body = match Bytes::from_request(request, &()).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let request = match serde_json::from_slice::<IndexSyncRequest>(&body) {
         Ok(request) => request,
         Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),

@@ -1,10 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use rift_history::fixture::{commit_all, git, init};
+use rift_history::fixture::{commit_all, git, init, printed_folder};
 use rift_protocol::context::{ReadContext, Worktree};
 
-use super::{ContextReads, ResolvedContext, resolve_context, worktree_rows};
+use super::{AddressWorktrees, ContextReads, ResolvedContext, resolve_context, worktree_rows};
 
 /// A main worktree on `main` with two commits, `agent-a` on `feat/toml-errors` one commit
 /// ahead, the detached `codex-1` at `main~1`, and the tag and the branch `dual`.
@@ -112,12 +112,43 @@ fn a_worktree_resolves_by_name_and_by_a_folder_inside_it() {
 
     assert_eq!(by_name, by_folder);
     assert_eq!(by_name, by_file);
+    let printed = by_name.answer().worktree;
+    assert_eq!(by_name, fixture.resolve(&format!("worktree={printed}")));
     assert_eq!(by_folder.worktree().root(), fixture.agent());
     assert_eq!(by_folder.worktree().branch(), Some("feat/toml-errors"));
     assert_eq!(by_folder.context().value(), "worktree=agent-a");
     assert_eq!(main_folder.worktree().worktree(), &Worktree::Main);
     let codex = fixture.resolve("worktree=codex-1");
     assert_eq!(codex.worktree().branch(), None);
+}
+
+/// A worktree with a null `HEAD`, as `git worktree add` writes it first, is refused by its
+/// folder; the others resolve, and a refusal that lists worktrees lists them all.
+#[test]
+fn a_worktree_with_a_null_head_leaves_the_others_readable() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.root.join(".git/worktrees/codex-1/HEAD"),
+        format!("{}\n", "0".repeat(40)),
+    )
+    .expect("null HEAD");
+
+    assert_eq!(
+        fixture.resolve("worktree=.").worktree().root(),
+        fixture.root
+    );
+    assert_eq!(
+        fixture.resolve("worktree=agent-a").worktree().root(),
+        fixture.agent()
+    );
+    let broken = ReadContext::parse("worktree=codex-1").expect("context");
+    let error = resolve_context(&fixture.root, &broken).expect_err("unreadable worktree");
+    assert_eq!(error.slug(), rift_error::errors::history::storage::SLUG);
+    assert!(error.message().contains("worktree=codex-1"), "{error}");
+    let listed = AddressWorktrees::of(&fixture.root)
+        .expect("several worktrees")
+        .context_required();
+    assert!(listed.message().contains("worktree=codex-1"), "{listed}");
 }
 
 #[test]
@@ -310,13 +341,9 @@ fn a_package_and_a_profile_resolve() {
 #[test]
 fn an_unknown_worktree_lists_every_worktree() {
     let fixture = Fixture::new();
-    let root = fixture.root.display().to_string();
-    let agent = fixture.agent().display().to_string();
-    let codex = fixture
-        .root
-        .join(".codex/worktrees/codex-1")
-        .display()
-        .to_string();
+    let root = printed_folder(&fixture.root);
+    let agent = printed_folder(&fixture.agent());
+    let codex = printed_folder(&fixture.root.join(".codex/worktrees/codex-1"));
 
     let error = resolve_context(
         &fixture.root,
@@ -347,6 +374,7 @@ fn worktree_rows_match_the_mock_layout() {
             branch: Some("main".to_owned()),
             head: None,
             created: None,
+            unreadable: None,
         },
         super::ContextWorktree {
             worktree: Worktree::Name("agent-a".to_owned()),
@@ -354,6 +382,7 @@ fn worktree_rows_match_the_mock_layout() {
             branch: Some("feat/toml-errors".to_owned()),
             head: None,
             created: None,
+            unreadable: None,
         },
         super::ContextWorktree {
             worktree: Worktree::Name("codex-1".to_owned()),
@@ -361,6 +390,7 @@ fn worktree_rows_match_the_mock_layout() {
             branch: None,
             head: None,
             created: None,
+            unreadable: None,
         },
     ]);
 
@@ -370,6 +400,31 @@ fn worktree_rows_match_the_mock_layout() {
          context: worktree=agent-a  | /work/example-project/.claude/worktrees/agent-a  | feat/toml-errors\n\
          context: worktree=codex-1  | /work/example-project/.codex/worktrees/codex-1   | detached"
     );
+}
+
+/// Windows writes a canonical folder as `\\?\C:\work`; an answer and an error print
+/// `C:\work`, which a context takes back.
+#[test]
+fn a_printed_root_has_no_verbatim_prefix() {
+    let worktree = super::ContextWorktree {
+        worktree: Worktree::Main,
+        root: PathBuf::from(r"\\?\C:\work\example-project"),
+        branch: Some("main".to_owned()),
+        head: None,
+        created: None,
+        unreadable: None,
+    };
+    assert_eq!(
+        worktree_rows(std::slice::from_ref(&worktree)),
+        r"context: worktree=.  | C:\work\example-project  | main"
+    );
+    let resolved = ResolvedContext {
+        context: ReadContext::default(),
+        worktree,
+        reads: ContextReads::Live,
+        profile: None,
+    };
+    assert_eq!(resolved.answer().worktree, r"C:\work\example-project");
 }
 
 #[test]
@@ -384,6 +439,7 @@ fn a_call_without_context_lists_the_main_worktree_then_the_newest_first() {
                 branch: Some("main".to_owned()),
                 head: None,
                 created: None,
+                unreadable: None,
             },
             super::ContextWorktree {
                 worktree: Worktree::Name("agent-a".to_owned()),
@@ -391,6 +447,7 @@ fn a_call_without_context_lists_the_main_worktree_then_the_newest_first() {
                 branch: Some("feat/toml-errors".to_owned()),
                 head: None,
                 created: made(10),
+                unreadable: None,
             },
             super::ContextWorktree {
                 worktree: Worktree::Name("codex-1".to_owned()),
@@ -398,6 +455,7 @@ fn a_call_without_context_lists_the_main_worktree_then_the_newest_first() {
                 branch: None,
                 head: None,
                 created: made(20),
+                unreadable: None,
             },
         ],
     };
@@ -461,7 +519,7 @@ fn the_answer_context_names_the_checkout_and_the_revision() {
         serde_json::to_value(live.answer()).expect("json"),
         serde_json::json!({
             "value": "worktree=.",
-            "worktree": fixture.root.display().to_string(),
+            "worktree": printed_folder(&fixture.root),
             "branch": "main",
             "head": head,
         })
@@ -470,7 +528,7 @@ fn the_answer_context_names_the_checkout_and_the_revision() {
         serde_json::to_value(branch.answer()).expect("json"),
         serde_json::json!({
             "value": "worktree=.&revision=main",
-            "worktree": fixture.root.display().to_string(),
+            "worktree": printed_folder(&fixture.root),
             "ref": "refs/heads/main",
             "commit": head,
         })

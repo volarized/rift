@@ -355,6 +355,9 @@ mod tests {
             "search.ranking.lexical_weight",
             "search.pattern_compiled_size",
             "search",
+            "providers.history.max_revisions",
+            "providers.history",
+            "providers",
         ] {
             assert_eq!(class(property), Application::ServerStart, "{property}");
         }
@@ -370,6 +373,7 @@ mod tests {
             "documentation.enabled",
             "dependencies.command_timeout",
             "lsp.rust-analyzer.command",
+            "providers.syntax.max_syntax_elements",
         ] {
             assert_eq!(class(property), Application::Live, "{property}");
         }

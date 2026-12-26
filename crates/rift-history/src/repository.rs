@@ -1,8 +1,23 @@
 //! One workspace's git repository, opened in place for revision-addressed reads.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use rift_core::FileStat;
 use rift_error::{RiftError, ctx, errors};
+
+use crate::status::RacyFiles;
+
+/// The setting that reads the Git index without hashing the file to verify its checksum.
+const SKIP_INDEX_CHECKSUM: &str = "index.skipHash=true";
+/// Most files [`Repository::working_tree_rows`] answers.
+const WORKING_TREE_ROWS_MAX: usize = 512;
+/// Most path bytes the files of [`Repository::working_tree_rows`] have together.
+const WORKING_TREE_PATH_BYTES_MAX: usize = 64 * 1024;
+
+/// The files where a working tree differs from its `HEAD` commit, each with its stat record,
+/// or `None` where no file is. Paths are relative to the working tree's root.
+pub type WorkingTreeRows = BTreeMap<String, Option<FileStat>>;
 
 /// One revision resolved to the commit it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +97,9 @@ impl Repository {
     /// Opens the repository that versions `root`, discovering it upward the
     /// way git itself does.
     ///
+    /// Reads of its index do not verify the index file's trailing checksum, so no read
+    /// hashes the whole file; [`GitIndexSource`](crate::GitIndexSource) reads it the same way.
+    ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when no repository versions `root`, or when
@@ -102,7 +120,18 @@ impl Repository {
                 )
                 .error()
         };
-        let inner = gix::discover(&root).map_err(|_| unversioned())?;
+        let mut inner = gix::discover(&root).map_err(|_| unversioned())?;
+        let unreadable = |error: gix::Error| {
+            errors::history::storage()
+                .operation("configure index reads")
+                .detail(&error)
+                .error()
+        };
+        let mut configuration = inner.config_snapshot_mut();
+        configuration
+            .append_config([SKIP_INDEX_CHECKSUM], gix::config::Source::Api)
+            .map_err(unreadable)?;
+        configuration.commit().map_err(unreadable)?;
         let workdir = inner.workdir().ok_or_else(unversioned)?;
         let workdir = std::fs::canonicalize(workdir).map_err(|error| {
             errors::history::storage()
@@ -151,90 +180,75 @@ impl Repository {
 
     /// The workspace-relative paths where the working tree differs from its `HEAD` commit:
     /// staged changes, edits of tracked files, and untracked files that are not ignored.
+    /// Rift's own state folder is no part of the working tree.
+    ///
+    /// Stat records alone tell an edit, so no file is read: a tracked file written again with
+    /// the same bytes is a change until Git refreshes its index.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the status cannot be read.
-    pub fn working_tree_changes(&self) -> Result<std::collections::BTreeSet<String>, RiftError> {
+    pub fn working_tree_changes(&self) -> Result<BTreeSet<String>, RiftError> {
         Ok(self
-            .changed_paths()?
+            .changed_paths(RacyFiles::PassedOver)?
             .iter()
             .map(ToString::to_string)
             .collect())
     }
 
-    fn changed_paths(&self) -> Result<std::collections::BTreeSet<gix::bstr::BString>, RiftError> {
-        let unreadable = |error: &dyn std::fmt::Display| {
-            errors::history::storage()
-                .operation("read working tree status")
-                .detail(error)
-                .error()
-        };
-        // `status.showUntrackedFiles` is read when the platform is built, and `no` leaves
-        // no directory walk to enable, so the setting is overridden on a copy first. The copy
-        // knows no `filter` driver, so a tracked file whose attributes name one is compared
-        // as stored and no external program runs.
-        let mut repository = self.driver_free()?;
-        {
-            let mut config = repository.config_snapshot_mut();
-            config
-                .set_value(&gix::config::tree::Status::SHOW_UNTRACKED_FILES, "all")
-                .map_err(|error| unreadable(&error))?;
-        }
-        let changes = repository
-            .status(gix::progress::Discard)
-            .map_err(|error| unreadable(&error))?
-            .untracked_files(gix::status::UntrackedFiles::Files)
-            .index_worktree_submodules(None)
-            .into_iter(Vec::new())
-            .map_err(|error| unreadable(&error))?;
-        let mut paths = std::collections::BTreeSet::new();
-        for change in changes {
-            let change = change.map_err(|error| unreadable(&error))?;
-            paths.insert(change.location().to_owned());
-        }
-        Ok(paths)
-    }
-
-    /// An identity of the working tree's difference from its `HEAD` commit: equal for two
-    /// reads while no staged change, edit of a tracked file, or untracked file that is not
-    /// ignored changed, whatever `status.showUntrackedFiles` says. It names each differing
-    /// path with the size and modification time of its file, and reads no content.
+    /// The files where the working tree differs from its `HEAD` commit, with their stat
+    /// records, for [`Self::working_tree_matches`] to compare later. `None` when more files
+    /// differ than one stored state holds. Reads no file: one whose stat record does not prove
+    /// it unchanged is among them.
     ///
     /// # Errors
     ///
     /// Returns [`RiftError`] when the status cannot be read.
-    pub fn working_tree_identity(&self) -> Result<String, RiftError> {
-        let unreadable = |error: &dyn std::fmt::Display| {
-            errors::history::storage()
-                .operation("read working tree status")
-                .detail(error)
-                .error()
-        };
-        let paths = self.changed_paths()?;
-        let mut described = Vec::new();
-        for path in paths {
-            described.extend_from_slice(&path);
-            described.push(0);
-            let metadata = gix::path::from_bstr(&path)
-                .map_err(|error| unreadable(&error))
-                .map(|relative| std::fs::symlink_metadata(self.root.join(relative)))?;
-            match metadata {
-                Ok(metadata) => {
-                    let modified = metadata
-                        .modified()
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |elapsed| elapsed.as_nanos());
-                    described
-                        .extend_from_slice(format!("{}\0{modified}\n", metadata.len()).as_bytes());
-                }
-                Err(_) => described.extend_from_slice(b"gone\n"),
-            }
+    pub fn working_tree_rows(&self) -> Result<Option<WorkingTreeRows>, RiftError> {
+        let paths = self.changed_paths(RacyFiles::Listed)?;
+        let path_bytes = paths.iter().map(|path| path.len()).sum::<usize>();
+        if paths.len() > WORKING_TREE_ROWS_MAX || path_bytes > WORKING_TREE_PATH_BYTES_MAX {
+            return Ok(None);
         }
-        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &described)
-            .map(|id| id.to_string())
-            .map_err(|error| unreadable(&error))
+        Ok(Some(
+            paths
+                .iter()
+                .map(|path| (path.to_string(), self.file_stat(path.as_bstr())))
+                .collect(),
+        ))
+    }
+
+    /// Whether the working tree still holds the files it held when `rows` was read at the
+    /// same `HEAD` commit: every file that differs from the commit now is in `rows`, and
+    /// every file in `rows` has the stat record stored there. A file that Git no longer
+    /// reports, for example after it refreshed its index, is compared by its record too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the status cannot be read.
+    pub fn working_tree_matches(&self, rows: &WorkingTreeRows) -> Result<bool, RiftError> {
+        let mut listed = BTreeSet::new();
+        for path in self.changed_paths(RacyFiles::Listed)? {
+            let name = path.to_string();
+            if rows.get(&name) != Some(&self.file_stat(path.as_bstr())) {
+                return Ok(false);
+            }
+            listed.insert(name);
+        }
+        Ok(rows
+            .iter()
+            .filter(|(name, _)| !listed.contains(*name))
+            .all(|(name, stat)| self.file_stat(name.as_bytes().as_bstr()) == *stat))
+    }
+
+    /// The stat record of the file at `path` below the working tree's root, or `None` where
+    /// no file can be read.
+    fn file_stat(&self, path: &gix::bstr::BStr) -> Option<FileStat> {
+        let relative = gix::path::from_bstr(path).ok()?;
+        std::fs::symlink_metadata(self.worktree_root.join(relative))
+            .ok()
+            .as_ref()
+            .map(FileStat::of)
     }
 
     /// The existing canonical root of this repository's main worktree.
@@ -683,7 +697,7 @@ fn object_kind(repository: &gix::Repository, id: gix::ObjectId) -> String {
 
 /// The existing canonical root of `repository`'s main worktree, when it is
 /// a readable directory.
-fn main_worktree_root(repository: &gix::Repository) -> Option<PathBuf> {
+pub(crate) fn main_worktree_root(repository: &gix::Repository) -> Option<PathBuf> {
     let main = repository.main_repo().ok()?;
     if main.is_bare() || !main.worktree()?.dot_git_exists() {
         return None;
@@ -725,46 +739,95 @@ mod tests {
         linked
     }
 
+    fn rows(root: &Path) -> WorkingTreeRows {
+        Repository::open(root)
+            .expect("open")
+            .working_tree_rows()
+            .expect("status")
+            .expect("few files differ")
+    }
+
+    fn matches(root: &Path, rows: &WorkingTreeRows) -> bool {
+        Repository::open(root)
+            .expect("open")
+            .working_tree_matches(rows)
+            .expect("status")
+    }
+
     #[test]
-    fn the_working_tree_identity_moves_with_each_difference_from_head() {
+    fn stored_rows_match_until_a_file_of_the_working_tree_changes() {
         let main = repository_fixture();
-        let identity = |root: &Path| {
-            Repository::open(root)
-                .expect("open")
-                .working_tree_identity()
-                .expect("status")
-        };
-        let clean = identity(main.path());
-        assert_eq!(identity(main.path()), clean, "reads of one tree agree");
+        let clean = rows(main.path());
+        assert!(matches(main.path(), &clean), "an unchanged tree");
         fs::write(main.path().join("extra.rs"), "pub fn extra() {}\n").expect("source");
-        let untracked = identity(main.path());
-        assert_ne!(untracked, clean, "an untracked file");
-        assert_eq!(identity(main.path()), untracked, "an unchanged dirty tree");
+        assert!(!matches(main.path(), &clean), "an untracked file");
+        let untracked = rows(main.path());
+        assert!(untracked["extra.rs"].is_some());
+        assert!(matches(main.path(), &untracked), "an unchanged dirty tree");
         git(main.path(), &["config", "status.showUntrackedFiles", "no"]);
-        assert_eq!(
-            identity(main.path()),
-            untracked,
+        assert!(
+            matches(main.path(), &untracked) && !matches(main.path(), &clean),
             "status.showUntrackedFiles does not hide it"
         );
         git(main.path(), &["add", "extra.rs"]);
-        let staged = identity(main.path());
-        assert_ne!(staged, clean, "a staged file");
-        commit_all(main.path(), "add extra");
-        assert_eq!(
-            identity(main.path()),
-            clean,
-            "a commit leaves no difference"
+        assert!(
+            matches(main.path(), &untracked),
+            "staging a file leaves its content"
         );
-        fs::write(main.path().join("extra.rs"), "pub fn extra() { }\n").expect("edit");
-        let edited = identity(main.path());
-        fs::write(main.path().join("extra.rs"), "pub fn extra() {}\n").expect("reset");
-        git(main.path(), &["checkout", "-q", "--", "extra.rs"]);
-        assert_ne!(identity(main.path()), edited, "an edit reset to clean");
+        assert!(!matches(main.path(), &clean), "a staged file");
+        fs::write(main.path().join("extra.rs"), "pub fn extra() -> u8 { 1 }\n").expect("edit");
+        assert!(
+            !matches(main.path(), &untracked),
+            "an edit of a stored file"
+        );
+        fs::remove_file(main.path().join("extra.rs")).expect("remove");
+        assert!(!matches(main.path(), &untracked), "a removed file");
+    }
+
+    #[test]
+    fn stored_rows_do_not_match_a_file_reset_to_its_commit() {
+        let main = repository_fixture();
+        fs::write(main.path().join("lib.rs"), "pub fn edited() -> u8 { 1 }\n").expect("edit");
+        let edited = rows(main.path());
+        git(main.path(), &["checkout", "-q", "--", "lib.rs"]);
+        assert!(!matches(main.path(), &edited), "an edit reset to clean");
+
+        fs::remove_file(main.path().join("lib.rs")).expect("remove");
+        let removed = rows(main.path());
+        assert_eq!(removed["lib.rs"], None, "a removed file has no stat record");
+        assert!(matches(main.path(), &removed));
+        git(main.path(), &["checkout", "-q", "--", "lib.rs"]);
+        assert!(!matches(main.path(), &removed), "a file restored");
+    }
+
+    #[test]
+    fn rows_leave_out_the_state_folder_and_stop_at_their_bound() {
+        let main = repository_fixture();
+        let clean = rows(main.path());
+        fs::create_dir(main.path().join(".rift")).expect("state folder");
+        fs::write(main.path().join(".rift/index"), "rows").expect("state file");
+        assert!(matches(main.path(), &clean), "Rift's own files");
+        fs::create_dir(main.path().join("generated")).expect("folder");
+        for file in 0..=WORKING_TREE_ROWS_MAX {
+            fs::write(main.path().join(format!("generated/{file}.rs")), "").expect("file");
+        }
+        let repository = Repository::open(main.path()).expect("open");
+        assert_eq!(repository.working_tree_rows().expect("status"), None);
+    }
+
+    /// The rows of a workspace below the repository root name files from that root.
+    #[test]
+    fn rows_of_a_nested_workspace_have_the_stat_records_of_its_files() {
+        let main = repository_fixture();
+        fs::create_dir(main.path().join("nested")).expect("folder");
+        fs::write(main.path().join("nested/new.rs"), "pub fn new() {}\n").expect("source");
+        let nested = rows(&main.path().join("nested"));
+        assert!(nested["nested/new.rs"].is_some());
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_working_tree_identity_runs_no_filter_driver() {
+    fn the_working_tree_rows_run_no_filter_driver() {
         let main = repository_fixture();
         fs::write(main.path().join(".gitattributes"), "*.txt filter=mark\n").expect("attributes");
         fs::write(main.path().join("notes.txt"), "notes\n").expect("notes");
@@ -778,7 +841,7 @@ mod tests {
 
         Repository::open(main.path())
             .expect("open")
-            .working_tree_identity()
+            .working_tree_rows()
             .expect("status");
 
         assert!(!marker.exists(), "the filter driver ran");

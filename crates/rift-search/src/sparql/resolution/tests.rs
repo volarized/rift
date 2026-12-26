@@ -7,8 +7,9 @@ use rift_protocol::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
 use super::super::{
     GraphAnswer, GraphDataset, GraphFact, GraphLimits, GraphQuery, GraphTerm, QueryCancellation,
-    SymbolRelation,
+    SolutionTable, SymbolRelation,
 };
+use super::agree;
 
 const PARSER: &str = "rift://symbol/java/com/acme/util#Parser";
 const PARSE: &str = "rift://symbol/java/com/acme/util#Parser/parse";
@@ -318,4 +319,48 @@ fn candidate_metadata_of_distinct_owners_shares_one_public_iri() -> Result<(), R
     let query = format!("ASK {{ <{PARSER}> :kind 'class'; :kind 'interface' }}");
     assert_eq!(outcome(&graph, &query)?, Ok(GraphAnswer::Boolean(false)));
     Ok(())
+}
+
+/// Two resolutions agree on the same rows in any order, counted, and disagree on a literal
+/// that differs in its datatype or its language alone.
+#[test]
+fn resolutions_agree_on_equal_bags_of_rows() {
+    let literal = |datatype: &str, language: Option<&str>| {
+        Some(GraphTerm::Literal {
+            value: "1".to_owned(),
+            datatype: datatype.to_owned(),
+            language: language.map(str::to_owned),
+            direction: None,
+        })
+    };
+    let answer = |rows: &[&Option<GraphTerm>]| {
+        GraphAnswer::Solutions(SolutionTable {
+            variables: vec!["value".to_owned()],
+            rows: rows.iter().map(|term| vec![(*term).clone()]).collect(),
+            candidates: BTreeMap::new(),
+        })
+    };
+    let unbound = None;
+    let iri = Some(GraphTerm::Iri("1".to_owned()));
+    let blank = Some(GraphTerm::BlankNode("1".to_owned()));
+    let string = literal("string", None);
+    let integer = literal("integer", None);
+    let english = literal("string", Some("en"));
+    let terms = [&unbound, &iri, &blank, &string, &integer, &english];
+    for (position, left) in terms.iter().enumerate() {
+        for (other, right) in terms.iter().enumerate() {
+            assert_eq!(
+                agree(&answer(&[*left]), &answer(&[*right])),
+                position == other,
+                "{left:?} {right:?}"
+            );
+        }
+    }
+    let mut reversed = terms;
+    reversed.reverse();
+    assert!(agree(&answer(&terms), &answer(&reversed)));
+    assert!(!agree(
+        &answer(&[&iri, &iri, &blank]),
+        &answer(&[&iri, &blank, &blank])
+    ));
 }

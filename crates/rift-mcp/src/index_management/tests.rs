@@ -965,6 +965,9 @@ fn worktree_state_without_a_record_is_not_indexed_and_creates_nothing() -> TestR
 fn worktree_states_read_back_each_state_newest_first_after_the_main_worktree() -> TestResult {
     use super::{WorktreeRecord, WorktreeState};
     let (_directory, root) = linked_worktree_fixture(&["agent-a", "codex-1", "agent-b"])?;
+    let edited = root.join("edited.rs");
+    fs::write(&edited, "pub fn edited() {}\n")?;
+    let stat = rift_core::FileStat::of(&fs::symlink_metadata(&edited)?);
     let records = [
         (
             None,
@@ -972,7 +975,10 @@ fn worktree_states_read_back_each_state_newest_first_after_the_main_worktree() -
             WorktreeState::Indexed {
                 head: "038ba410".to_owned(),
                 indexed_at: 9,
-                tree: "0000".to_owned(),
+                tree: Some(std::collections::BTreeMap::from([
+                    ("edited.rs".to_owned(), Some(stat)),
+                    ("removed.rs".to_owned(), None),
+                ])),
                 symbols: 98402,
                 edges: 301_870,
             },
@@ -1080,7 +1086,7 @@ fn worktree_recreated_under_the_same_name_does_not_inherit_the_old_record() -> T
 }
 
 #[test]
-fn worktree_record_with_a_corrupt_state_is_refused() -> TestResult {
+fn worktree_record_beyond_its_progress_is_not_written() -> TestResult {
     use super::{WorktreeRecord, WorktreeState};
     let (_directory, root) = linked_worktree_fixture(&[])?;
     let record = WorktreeRecord {
@@ -1091,13 +1097,88 @@ fn worktree_record_with_a_corrupt_state_is_refused() -> TestResult {
         built: None,
     };
     assert!(super::write_worktree_record(&root, &record).is_err());
-    let folder = root.join(".git/.rift/worktree-state");
-    fs::create_dir_all(&folder)?;
-    fs::write(
-        folder.join("main.json"),
-        r#"{"name":null,"created":null,"activity":1,"state":{"state":"queued"},"extra":1}"#,
-    )?;
-    assert!(super::worktree_states(&root).is_err());
+    Ok(())
+}
+
+/// A damaged record, or one of another form, leaves its own worktree not indexed until the
+/// next state replaces it, and hides no other worktree.
+#[test]
+fn worktree_record_that_cannot_be_read_leaves_the_other_worktrees() -> TestResult {
+    use super::WorktreeState;
+    let (_directory, root) = linked_worktree_fixture(&["agent-a", "codex-1"])?;
+    let created = |name: &str| -> Result<Option<u64>, Box<dyn std::error::Error>> {
+        Ok(super::worktree_states(&root)?
+            .into_iter()
+            .find(|entry| entry.name.as_deref() == Some(name))
+            .ok_or("the worktree is listed")?
+            .created)
+    };
+    let state = |name: Option<&str>| -> Result<WorktreeState, Box<dyn std::error::Error>> {
+        let entries = super::worktree_states(&root)?;
+        assert_eq!(entries.len(), 3);
+        Ok(entries
+            .into_iter()
+            .find(|entry| entry.name.as_deref() == name)
+            .ok_or("the worktree is listed")?
+            .state)
+    };
+    let (agent, codex) = (created("agent-a")?, created("codex-1")?);
+    super::set_worktree_state(&root, (None, None), WorktreeState::Queued)?;
+    super::set_worktree_state(&root, (Some("codex-1"), codex), WorktreeState::Queued)?;
+    let path = root.join(".git/.rift/worktree-state/linked-agent-a.json");
+    let written = |state: &str, more: &str| {
+        let created = serde_json::to_string(&agent)?;
+        Ok::<_, serde_json::Error>(format!(
+            r#"{{"name":"agent-a","created":{created},"activity":1,"state":{state},"built":null{more}}}"#
+        ))
+    };
+    for text in [
+        String::new(),
+        "{\"name\":".to_owned(),
+        written(r#"{"state":"queued"}"#, r#","extra":1"#)?,
+        written(r#"{"state":"unknown"}"#, "")?,
+        written(r#"{"state":"indexing","percent":101}"#, "")?,
+        written(
+            r#"{"state":"indexed","head":"0","indexed_at":1,"tree":"0","symbols":1,"edges":1}"#,
+            "",
+        )?,
+    ] {
+        fs::write(&path, &text)?;
+        assert_eq!(state(Some("agent-a"))?, WorktreeState::NotIndexed, "{text}");
+        assert_eq!(state(None)?, WorktreeState::Queued, "{text}");
+        assert_eq!(state(Some("codex-1"))?, WorktreeState::Queued, "{text}");
+    }
+    super::set_worktree_state(&root, (Some("agent-a"), agent), WorktreeState::Queued)?;
+    assert_eq!(state(Some("agent-a"))?, WorktreeState::Queued);
+
+    fs::write(&path, "")?;
+    assert_eq!(super::prune_removed_worktrees(&root)?, 1);
+    assert!(!path.exists());
+    Ok(())
+}
+
+/// A record the disk refuses to read hides no other worktree, and nothing replaces or
+/// deletes it: it may hold a finished build.
+#[cfg(unix)]
+#[test]
+fn worktree_record_the_disk_refuses_is_neither_replaced_nor_deleted() -> TestResult {
+    use super::WorktreeState;
+    let (_directory, root) = linked_worktree_fixture(&["agent-a"])?;
+    super::set_worktree_state(&root, (None, None), WorktreeState::Queued)?;
+    let path = root.join(".git/.rift/worktree-state/linked-agent-a.json");
+    // A link to itself refuses every open, whoever runs the test.
+    std::os::unix::fs::symlink(&path, &path)?;
+    let entries = super::worktree_states(&root)?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].state, WorktreeState::Queued);
+    assert_eq!(entries[1].state, WorktreeState::NotIndexed);
+    let identity = (entries[1].name.as_deref(), entries[1].created);
+    assert!(super::set_worktree_activity(&root, identity, 5).is_err());
+    let removed = path.with_file_name("linked-removed.json");
+    fs::write(&removed, "")?;
+    assert_eq!(super::prune_removed_worktrees(&root)?, 1);
+    assert!(!removed.exists());
+    assert!(path.is_symlink());
     Ok(())
 }
 

@@ -2,8 +2,9 @@ mod coverage;
 mod errors;
 mod typescript;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, Output, Stdio};
 
 const USAGE: &str = "usage: cargo xtask <docs [--check] | analyzer-manifest | errors <generate|check> | docs-examples <generate|check> | cli-reference <generate|check> | coverage-compare --baseline <lcov>... --report <lcov>... | coverage-merge --output <lcov> <lcov>...>";
 
@@ -40,7 +41,7 @@ fn run(arguments: &[String]) -> TaskResult {
         [task, mode]
             if task == "docs-examples" && matches!(mode.as_str(), "generate" | "check") =>
         {
-            capture(root, mode, &[DOCS_EXAMPLES], Command::status)
+            capture(root, mode, &[DOCS_EXAMPLES], shown_output)
         }
         [task, arguments @ ..] if task == "coverage-merge" => {
             println!("{}", coverage::merge_command(arguments)?);
@@ -49,7 +50,7 @@ fn run(arguments: &[String]) -> TaskResult {
         [task, mode]
             if task == "cli-reference" && matches!(mode.as_str(), "generate" | "check") =>
         {
-            capture(root, mode, &[CLI_REFERENCE], Command::status)
+            capture(root, mode, &[CLI_REFERENCE], shown_output)
         }
         [task, arguments @ ..] if task == "coverage-compare" => {
             let summary = coverage::Comparison::parse(arguments)?.run()?;
@@ -134,8 +135,16 @@ const DOCS_EXAMPLES: Capture = Capture {
 /// count as an installed server.
 const EXAMPLES_PATH: &str = "/usr/bin:/bin";
 
+/// The mode of each capture `docs` runs. Git ignores the CLI reference, so every run writes
+/// it. The docs examples are tracked: with `check`, their one capture is compared with the
+/// recorded answers and leaves them as they are.
+const fn docs_captures(check: bool) -> [(&'static str, Capture); 2] {
+    let examples = if check { "check" } else { "generate" };
+    [("generate", CLI_REFERENCE), (examples, DOCS_EXAMPLES)]
+}
+
 /// Exports the docs data and runs both captures from one build; with `check`, also checks
-/// the tracked plugin files and the global contract.
+/// the tracked plugin files, the global contract and the recorded docs examples.
 fn docs(root: &Path, check: bool) -> TaskResult {
     let exporter = build_exporter(root)?;
     let export = |arguments: &[&str]| -> TaskResult {
@@ -154,12 +163,9 @@ fn docs(root: &Path, check: bool) -> TaskResult {
         export(&["--check", "--global-contract", "docs"])?;
     }
     export_errors(root, "generate")?;
-    capture(
-        root,
-        "generate",
-        &[CLI_REFERENCE, DOCS_EXAMPLES],
-        Command::status,
-    )?;
+    for (mode, selected) in docs_captures(check) {
+        capture(root, mode, &[selected], shown_output)?;
+    }
     export_typescript(root)
 }
 
@@ -276,7 +282,7 @@ fn capture(
     root: &Path,
     mode: &str,
     captures: &[Capture],
-    mut run: impl FnMut(&mut Command) -> std::io::Result<ExitStatus>,
+    mut run: impl FnMut(&mut Command) -> std::io::Result<Output>,
 ) -> TaskResult {
     let (examples, tests): (Vec<_>, Vec<_>) = captures
         .iter()
@@ -290,17 +296,13 @@ fn capture(
         for capture in &tests {
             process.env(capture.mode_variable, mode).arg(capture.test);
         }
-        let status = run(&mut process)?;
-        if !status.success() {
-            let failures = tests.iter().map(|capture| capture.failure);
-            return Err(format!("{}: {status}", failures.collect::<Vec<_>>().join("; ")).into());
-        }
+        finish(&tests, &run(&mut process)?)?;
     }
     if !examples.is_empty() {
         let executable = build_test_executable(root, "docs_examples")?;
         let mut process = examples_command(root, mode, &executable);
         remove_repository_variables(root, &mut process)?;
-        finish(&DOCS_EXAMPLES, run(&mut process)?)?;
+        finish(&examples, &run(&mut process)?)?;
     }
     Ok(())
 }
@@ -333,11 +335,48 @@ fn examples_command(root: &Path, mode: &str, executable: &Path) -> Command {
     process
 }
 
-fn finish(capture: &Capture, status: ExitStatus) -> TaskResult {
-    if !status.success() {
-        return Err(format!("{}: {status}", capture.failure).into());
+/// Runs `command`, prints what it wrote to standard output, and returns it. Standard error
+/// is shown as it comes.
+fn shown_output(command: &mut Command) -> std::io::Result<Output> {
+    let output = command.stderr(Stdio::inherit()).output()?;
+    std::io::stdout().write_all(&output.stdout)?;
+    Ok(output)
+}
+
+/// Accepts the run of `captures` that ended in `output`: it succeeded, and each capture ran.
+/// A test binary whose filter names no test succeeds as well.
+fn finish(captures: &[&Capture], output: &Output) -> TaskResult {
+    let named = |name: fn(&Capture) -> &'static str| {
+        let names = captures.iter().map(|capture| name(capture));
+        names.collect::<Vec<_>>().join("; ")
+    };
+    if !output.status.success() {
+        return Err(format!("{}: {}", named(|capture| capture.failure), output.status).into());
+    }
+    let passed = passed_tests(&String::from_utf8_lossy(&output.stdout));
+    if passed != captures.len() {
+        return Err(format!(
+            "{}: {passed} of {} tests ran ({})",
+            named(|capture| capture.failure),
+            captures.len(),
+            named(|capture| capture.test)
+        )
+        .into());
     }
     Ok(())
+}
+
+/// How many tests passed, by the result line of each test binary in `output`.
+fn passed_tests(output: &str) -> usize {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (passed, _) = line
+                .strip_prefix("test result: ok. ")?
+                .split_once(" passed;")?;
+            passed.parse::<usize>().ok()
+        })
+        .sum()
 }
 
 /// The executable of the test target `name` in Cargo's JSON build messages.
@@ -364,12 +403,29 @@ mod tests {
     #[cfg(windows)]
     use std::os::windows::process::ExitStatusExt as _;
     use std::path::Path;
-    use std::process::ExitStatus;
+    use std::process::{ExitStatus, Output};
 
     use super::{
-        CLI_REFERENCE, DOCS_EXAMPLES, SELECTION, USAGE, capture, examples_command, executable,
-        export_errors, finish, run, test_executable,
+        CLI_REFERENCE, DOCS_EXAMPLES, SELECTION, USAGE, capture, docs_captures, examples_command,
+        executable, export_errors, finish, run, test_executable,
     };
+
+    /// What Cargo prints for a capture: the binary that holds the test, and the other one of
+    /// the selection.
+    const ONE_PASSED: &str = "running 1 test\ntest capture ... ok\n\n\
+        test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n\n\
+        running 0 tests\n\n\
+        test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n";
+    const NONE_RAN: &str = "running 0 tests\n\n\
+        test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n";
+
+    fn output(status: ExitStatus, stdout: &str) -> Output {
+        Output {
+            status,
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        }
+    }
 
     fn expected_arguments(test: &str) -> Vec<&str> {
         let mut arguments = vec!["test"];
@@ -412,14 +468,14 @@ mod tests {
                     process.get_args().collect::<Vec<_>>(),
                     expected_arguments("capture_cli_reference")
                 );
-                Ok(ExitStatus::from_raw(0))
+                Ok(output(ExitStatus::from_raw(0), ONE_PASSED))
             })
             .expect("successful capture");
         }
         let error = run(&["cli-reference".to_owned(), "bad".to_owned()]).expect_err("bad mode");
         assert_eq!(error.to_string(), USAGE);
         let error = capture(directory.path(), "check", &[CLI_REFERENCE], |_| {
-            Ok(ExitStatus::from_raw(1 << 8))
+            Ok(output(ExitStatus::from_raw(1 << 8), ""))
         })
         .expect_err("nonzero capture exit");
         assert!(
@@ -438,6 +494,21 @@ mod tests {
         std::fs::write(root.join("docs/public/errors.json"), "{}\n").expect("a stale registry");
         let error = export_errors(root, "check").expect_err("a stale registry must fail");
         assert!(error.to_string().contains("differs from the Rust registry"));
+    }
+
+    /// `just generate-check` compares the recorded docs examples and does not write them.
+    #[test]
+    fn docs_check_compares_the_tracked_examples_and_writes_the_ignored_reference() {
+        for (check, examples) in [(false, "generate"), (true, "check")] {
+            let modes = docs_captures(check).map(|(mode, capture)| (capture.test, mode));
+            assert_eq!(
+                modes,
+                [
+                    ("capture_cli_reference", "generate"),
+                    ("capture_docs_examples", examples)
+                ]
+            );
+        }
     }
 
     #[test]
@@ -488,14 +559,27 @@ mod tests {
         }
 
         let root = Path::new(".");
-        let error =
-            finish(&DOCS_EXAMPLES, ExitStatus::from_raw(1 << 8)).expect_err("nonzero capture exit");
+        let error = finish(&[&DOCS_EXAMPLES], &output(ExitStatus::from_raw(1 << 8), ""))
+            .expect_err("nonzero capture exit");
         assert!(
             error
                 .to_string()
                 .starts_with("docs example capture failed:")
         );
-        finish(&DOCS_EXAMPLES, ExitStatus::from_raw(0)).expect("successful capture");
+        finish(
+            &[&DOCS_EXAMPLES],
+            &output(ExitStatus::from_raw(0), ONE_PASSED),
+        )
+        .expect("successful capture");
+        let error = finish(
+            &[&DOCS_EXAMPLES],
+            &output(ExitStatus::from_raw(0), NONE_RAN),
+        )
+        .expect_err("a filter that names no test");
+        assert_eq!(
+            error.to_string(),
+            "docs example capture failed: 0 of 1 tests ran (capture_docs_examples)"
+        );
         let error = capture(root, "check", &[CLI_REFERENCE], |_| {
             Err(std::io::ErrorKind::NotFound.into())
         })

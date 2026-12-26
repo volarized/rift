@@ -1,21 +1,31 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use rift_core::FileKey;
 use rift_error::RiftError;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
+use super::stage::BusyWait;
 use super::{
     GenerationChange, GenerationFile, GenerationHead, HistoryGap, PublishResult, RepositoryView,
     UnfilledVersion,
 };
-use crate::repository_content::{open_connection, storage_error};
+use crate::repository_content::{WRITE_WAIT, open_connection, storage_error};
+
+/// Whether another connection held the lock `error` names.
+fn busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
 
 struct File<'a> {
     source: Option<FileKey>,
     payload: Option<GenerationFile<'a>>,
 }
 
-struct Delta<'a> {
+pub(super) struct Delta<'a> {
     paths: BTreeMap<&'a str, File<'a>>,
     /// Paths that carry a file, so the write writes rows for them.
     payloads: usize,
@@ -23,7 +33,10 @@ struct Delta<'a> {
 }
 
 impl<'a> Delta<'a> {
-    fn new(view: &'a RepositoryView, changes: &[GenerationChange<'a>]) -> Result<Self, RiftError> {
+    pub(super) fn new(
+        view: &'a RepositoryView,
+        changes: &[GenerationChange<'a>],
+    ) -> Result<Self, RiftError> {
         let mut paths = BTreeMap::new();
         let mut payloads = 0;
         for change in changes {
@@ -56,20 +69,23 @@ impl<'a> Delta<'a> {
         }
     }
 
+    /// Adds this delta's paths to its step. The step covers them once the transaction
+    /// writes them, so a publication that returns early covers none.
+    fn cover(&self) {
+        if let Some((files, step)) = self.files {
+            files.grow(step, self.payloads);
+        }
+    }
+
     /// Writes this delta's rows and answers the change in lexical units it makes against
     /// `base`.
-    fn write(
+    pub(super) fn write(
         &self,
         tx: &Transaction<'_>,
         generation: i64,
         base: Option<i64>,
         scope: &[u8],
     ) -> rusqlite::Result<i64> {
-        // The step covers these paths once the transaction writes them, so a publication
-        // that returns early covers none.
-        if let Some((files, step)) = self.files {
-            files.grow(step, self.payloads);
-        }
         rift_tracing::traced!(
             component = "index",
             operation = "index.repository_payload_write",
@@ -149,8 +165,8 @@ impl<'a> Delta<'a> {
             {
                 lexical_context.execute(params![generation, path, context])?;
             }
-            // The whole generation commits as one transaction, so a path counts once its
-            // rows are written into it: counting at the commit would move once per sync.
+            // One transaction holds thousands of paths, so a path counts once its rows are
+            // written into it: counting at the commit would move in large jumps.
             if let Some((files, step)) = self.files
                 && file.payload.is_some()
             {
@@ -251,15 +267,25 @@ impl RepositoryView {
             }
             let generation = self.add(tx, base, revision, commit, &delta)?;
             apply(tx, generation.id)?;
-            tx.execute(
-                "INSERT INTO repo_views(scope,registration,generation) VALUES(?1,?2,?3)
-                ON CONFLICT(scope,registration) DO UPDATE SET generation=excluded.generation",
-                params![self.scope.as_ref(), self.registration, generation.id],
-            )?;
+            self.select_generation(tx, generation.id)?;
             Ok(PublishResult::Published(generation))
         });
         delta.settled();
         published
+    }
+
+    /// Makes `generation` the head of this checkout.
+    pub(super) fn select_generation(
+        &self,
+        tx: &Transaction<'_>,
+        generation: i64,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO repo_views(scope,registration,generation) VALUES(?1,?2,?3)
+            ON CONFLICT(scope,registration) DO UPDATE SET generation=excluded.generation",
+            params![self.scope.as_ref(), self.registration, generation],
+        )?;
+        Ok(())
     }
 
     /// The head a publication with no change over it renames instead of adding a row:
@@ -506,41 +532,103 @@ impl RepositoryView {
         operation: &'static str,
         write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, RiftError> {
+        self.attempt(WRITE_WAIT, &mut Some(write))
+            .map_err(|error| self.refusal(operation, error))
+    }
+
+    /// Runs one transaction of a staged generation. While another process writes the
+    /// database, `wait` passes the time and the transaction begins again after it.
+    pub(super) fn staged_transaction<T>(
+        &self,
+        operation: &'static str,
+        wait: &BusyWait<'_>,
+        write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, RiftError> {
+        let mut write = Some(write);
+        loop {
+            // No busy timeout: it would pass inside the write turn, where the other
+            // writers of this process wait behind it.
+            match self.attempt(Duration::ZERO, &mut write) {
+                Err(error) if write.is_some() && busy(&error) => {
+                    if !wait.pause()? {
+                        return Err(self.refusal(operation, error));
+                    }
+                }
+                result => {
+                    wait.passed();
+                    return result.map_err(|error| self.refusal(operation, error));
+                }
+            }
+        }
+    }
+
+    /// Runs `write` as one transaction inside the write turn. `write` is left in place when
+    /// the transaction did not begin.
+    fn attempt<T, Write>(
+        &self,
+        busy_timeout: Duration,
+        write: &mut Option<Write>,
+    ) -> rusqlite::Result<T>
+    where
+        Write: FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
+    {
+        const WRITE_CACHE_KIB: i64 = 24 * 1024;
         let _turn = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_writer_wait",
-            { self.store.writer.blocking_lock() }
+            { self.write_turn() }
         );
-        let result = || {
-            const WRITE_CACHE_KIB: i64 = 24 * 1024;
-            let mut db = open_connection(&self.store.path, false)?;
-            db.pragma_update(None, "cache_size", -WRITE_CACHE_KIB)?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            rift_tracing::traced!(
-                component = "index",
-                operation = "index.repository_analyzer_retire",
-                { self.store.retire_other_analyzers(&tx) }
-            )?;
-            let result = write(&tx)?;
-            rift_tracing::traced!(
-                component = "index",
-                operation = "index.repository_wal_commit",
-                { tx.commit() }
-            )?;
-            self.store.committed();
-            self.contexts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            Ok(result)
-        };
-        result().map_err(|error: rusqlite::Error| match error {
+        let mut db = open_connection(&self.store.path, false)?;
+        db.pragma_update(None, "cache_size", -WRITE_CACHE_KIB)?;
+        db.busy_timeout(busy_timeout)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The transaction holds the database's write lock from here on.
+        let write = write.take().expect("a transaction begins once");
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.repository_analyzer_retire",
+            { self.store.retire_other_analyzers(&tx) }
+        )?;
+        let result = write(&tx)?;
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.repository_wal_commit",
+            { tx.commit() }
+        )?;
+        self.store.committed();
+        self.contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        Ok(result)
+    }
+
+    /// The error `operation` answers for a failed transaction: the refusal its callback
+    /// carried, or the database's own.
+    fn refusal(&self, operation: &'static str, error: rusqlite::Error) -> RiftError {
+        match error {
             rusqlite::Error::ToSqlConversionFailure(cause) => match cause.downcast::<RiftError>() {
                 Ok(refusal) => *refusal,
                 Err(cause) => storage_error(&self.store.path, operation, cause),
             },
             error => storage_error(&self.store.path, operation, error),
-        })
+        }
+    }
+
+    /// Adds a generation over `base` that holds no path yet.
+    pub(super) fn insert_generation(
+        &self,
+        tx: &Transaction<'_>,
+        base: Option<i64>,
+        revision: &str,
+        commit: Option<&str>,
+    ) -> rusqlite::Result<i64> {
+        tx.execute("INSERT INTO repo_scopes(scope,analyzer) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET analyzer=excluded.analyzer", params![self.scope, self.store.analyzer.as_str()])?;
+        tx.execute(
+            "INSERT INTO repo_generations(scope,parent,revision,git_commit) VALUES(?1,?2,?3,?4)",
+            params![self.scope.as_ref(), base, revision, commit],
+        )?;
+        Ok(tx.last_insert_rowid())
     }
 
     fn add(
@@ -551,12 +639,8 @@ impl RepositoryView {
         commit: Option<&str>,
         delta: &Delta<'_>,
     ) -> rusqlite::Result<GenerationHead> {
-        tx.execute("INSERT INTO repo_scopes(scope,analyzer) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET analyzer=excluded.analyzer", params![self.scope, self.store.analyzer.as_str()])?;
-        tx.execute(
-            "INSERT INTO repo_generations(scope,parent,revision,git_commit) VALUES(?1,?2,?3,?4)",
-            params![self.scope.as_ref(), base, revision, commit],
-        )?;
-        let id = tx.last_insert_rowid();
+        let id = self.insert_generation(tx, base, revision, commit)?;
+        delta.cover();
         let change = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_delta_write",

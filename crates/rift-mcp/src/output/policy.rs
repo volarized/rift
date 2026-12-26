@@ -11,21 +11,37 @@ use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::{ErrorData, Service};
 use serde_json::json;
 
+use crate::checkout_watch::ListenStreams;
+
 /// Cache lifetime of the server discovery and tool listing, in milliseconds.
 pub(crate) const LISTING_TTL_MS: u64 = 3_600_000;
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
-/// Adds server metadata to every stdio result after rmcp dispatch.
+/// Adds server metadata to every stdio result after rmcp dispatch, and gives each
+/// `subscriptions/listen` request the streams it opens on before rmcp acknowledges it.
 #[derive(Clone)]
-pub(crate) struct ServedResults<S>(pub(crate) S);
+pub(crate) struct ServedResults<S> {
+    pub(crate) service: S,
+    pub(crate) streams: ListenStreams,
+}
 
 impl<S: Service<RoleServer>> Service<RoleServer> for ServedResults<S> {
     async fn handle_request(
         &self,
         request: ClientRequest,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<ServerResult, ErrorData> {
-        server_info(self.0.handle_request(request, context).await?)
+        match &request {
+            // A later stream starts from the count this list was answered on.
+            ClientRequest::ListToolsRequest(_) => {
+                self.streams.checkouts().look().await;
+            }
+            ClientRequest::SubscriptionsListenRequest(_) => {
+                let _ = context.extensions.insert(self.streams.for_request());
+            }
+            _ => {}
+        }
+        server_info(self.service.handle_request(request, context).await?)
     }
 
     async fn handle_notification(
@@ -33,15 +49,17 @@ impl<S: Service<RoleServer>> Service<RoleServer> for ServedResults<S> {
         notification: ClientNotification,
         context: NotificationContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.0.handle_notification(notification, context).await
+        self.service
+            .handle_notification(notification, context)
+            .await
     }
 
     fn get_info(&self) -> ServerConfig {
-        self.0.get_info()
+        self.service.get_info()
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        self.0.supported_protocol_versions()
+        self.service.supported_protocol_versions()
     }
 }
 

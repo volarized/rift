@@ -966,6 +966,33 @@ fn built_line(
         .value(format!("{:.1} s", elapsed.as_secs_f64()))
 }
 
+/// Runs `build`, a sync of the worktree at `root`, and stores the worktree as indexed when it
+/// succeeds: at the commit and the working tree read before the build started, so that a
+/// commit or an edit made while it runs leaves the worktree to the next sync. Answers what
+/// `build` ended with.
+///
+/// # Errors
+/// Reports a worktree state that cannot be read or stored.
+async fn build_and_record(
+    root: &Path,
+    limit: usize,
+    build: impl Future<Output = Result<SyncOutcome, RiftError>>,
+) -> Result<Result<SyncOutcome, RiftError>, RiftError> {
+    let read = root.to_path_buf();
+    let measured =
+        super::update::run_blocking(move || index_management::MeasuredWorktree::read(&read))
+            .await?;
+    let result = build.await;
+    if let (Ok(SyncOutcome::Synced { symbols, edges, .. }), Some(measured)) = (&result, measured) {
+        let totals = (*symbols, *edges);
+        super::update::run_blocking(move || {
+            index_management::record_worktree_synced(measured, totals, limit)
+        })
+        .await?;
+    }
+    Ok(result)
+}
+
 /// Syncs the selected worktrees in the foreground, one after another, and reports each:
 /// the worktrees that leave the index, the index the build starts from, the worktree built,
 /// and how many of the repository's worktrees are indexed now. A worktree only the newest
@@ -1010,22 +1037,15 @@ async fn sync_listed_worktrees(
         {
             progress_line(output, &start_line(&start));
         }
-        let result = Box::pin(sync_index(
+        let limit = usize::try_from(repositories[*index].limit).unwrap_or(usize::MAX);
+        let syncing = Box::pin(sync_index(
             &target.root,
             sync,
             false,
             &stages,
             readings.clone(),
-        ))
-        .await;
-        if let Ok(SyncOutcome::Synced { symbols, edges, .. }) = &result {
-            let (root, totals) = (target.root.clone(), (*symbols, *edges));
-            let limit = usize::try_from(repositories[*index].limit).unwrap_or(usize::MAX);
-            super::update::run_blocking(move || {
-                index_management::record_worktree_synced(&root, totals, limit)
-            })
-            .await?;
-        }
+        ));
+        let result = build_and_record(&target.root, limit, syncing).await?;
         let after = read_worktrees(target.root.clone()).await?;
         let repository = &mut repositories[*index];
         repository.states = after;
@@ -1042,7 +1062,7 @@ async fn sync_listed_worktrees(
                     .states
                     .iter()
                     .find(|entry| entry.root == target.root)
-                    .and_then(|entry| entry.head.clone())
+                    .and_then(|entry| entry.built.clone())
                     .unwrap_or_default();
                 progress_line(output, &built_line(&name, &head, (symbols, edges), elapsed));
                 synced.push((target.root.clone(), elapsed));
@@ -2439,6 +2459,71 @@ mod tests {
         assert_eq!(stopped.len(), 2, "{stopped:?}");
         assert!(stopped[0].ends_with("retained revisions left out of history search"));
         assert!(stopped[1].ends_with(hint));
+    }
+
+    /// Syncs the repository at `root` with a build that is held until `during` has run, and
+    /// answers whether the stored state matches the worktree afterwards.
+    async fn current_after_a_held_build(
+        root: &std::path::Path,
+        during: impl FnOnce(),
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        use rift_mcp::index_management::{worktree_current, worktree_states};
+
+        let (started, starts) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let build = async move {
+            started.send(()).expect("the test waits for the build");
+            released.await.expect("the test releases the build");
+            Ok(super::SyncOutcome::Synced {
+                symbols: 1,
+                edges: 0,
+                pages: 0,
+                revisions: 0,
+                warnings: Vec::new(),
+                elapsed: std::time::Duration::ZERO,
+            })
+        };
+        let edit = async move {
+            starts.await.expect("the build starts");
+            during();
+            release.send(()).expect("the build is held");
+        };
+        let (result, ()) = tokio::join!(super::build_and_record(root, 16, build), edit);
+        result??;
+        let entry = worktree_states(root)?
+            .into_iter()
+            .next()
+            .ok_or("no worktree")?;
+        Ok(worktree_current(&entry)?)
+    }
+
+    /// The stored state is the one before the build: an edit or a commit made while the build
+    /// runs, which it may have read or missed, leaves the worktree to the next sync.
+    #[tokio::test]
+    async fn an_edit_or_a_commit_during_a_build_is_not_recorded_as_indexed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_history::fixture::{commit_all, init};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let source = root.join("lib.rs");
+        init(&root);
+        std::fs::write(&source, "pub fn beacon() {}\n")?;
+        commit_all(&root, "first");
+
+        assert!(current_after_a_held_build(&root, || ()).await?);
+        let edited = current_after_a_held_build(&root, || {
+            std::fs::write(&source, "pub fn beacon(flag: bool) {}\n").expect("edit");
+        })
+        .await?;
+        assert!(!edited, "the edit made during the build is not indexed");
+        assert!(current_after_a_held_build(&root, || ()).await?);
+        let committed = current_after_a_held_build(&root, || commit_all(&root, "second")).await?;
+        assert!(
+            !committed,
+            "the commit made during the build is not indexed"
+        );
+        Ok(())
     }
 
     #[test]

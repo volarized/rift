@@ -240,7 +240,7 @@ the store holds:
   languages={["Rust", "JavaScript", "TypeScript", "Markdown", "JSON", "YAML", "TOML", "Python"]}
 />
 
-A [symbol lookup with history](/docs/mcp#tool-symbols) follows a declaration through the
+A [history query](/docs/mcp#search-change) in `search` follows a declaration through the
 revisions the history store holds, newest first. It shows changes to the declaration's body,
 signature, or decorators, as well as its introduction, removal, or move, and each version names
 the commit's author. A file renamed without a changed byte keeps its timeline, and so does a
@@ -356,7 +356,7 @@ reads the position each puts a result in and combines those by weighted reciproc
 
 <VersionBadge version="v0.0.43" />
 
-The request's `scope` selects its corpus:
+`:scope` in [`SERVICE :search`](/docs/mcp#search-scope) selects the corpus of a search:
 
 - `local`, the default, searches the primary project
 - `local@name` searches one project registered under `[projects]` and accepted by the connection
@@ -368,6 +368,6 @@ The request's `scope` selects its corpus:
 
 <VersionBadge version="v0.0.46" />
 
-A read can also name package versions of its own through [`packages`](/docs/mcp#search-scope),
+A search can also name package versions of its own through [`:packages`](/docs/mcp#search-scope),
 such as an upgrade target or a package the project does not use yet. The global index then
 answers for those versions in place of, or beside, the ones the project resolves.

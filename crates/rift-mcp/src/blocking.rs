@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use rift_error::{RiftError, errors};
+use rift_index::repository_generation::WorkCapacity;
 use rift_protocol::configuration::{SERVER_NUM_WORKERS_MAX, ServerConfiguration};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -299,6 +300,39 @@ impl<Kind: LaneKind> Lane<Kind> {
             .await
     }
 
+    /// Admits one operation as [`Self::run_on_blocking_thread`] does and lends it its permit:
+    /// the work gives the permit back before it waits for something other than the lane's
+    /// threads, such as a database's write turn, and takes one again before it computes.
+    pub(crate) async fn run_lending<Output>(
+        &self,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        work: impl FnOnce(
+            &CancellationToken,
+            &ThreadPool,
+            &Arc<dyn WorkCapacity>,
+        ) -> Result<Output, RiftError>
+        + Send
+        + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
+        let permit = self.admit(operation, &cancellation).await?;
+        let lent = Arc::new(LentPermit {
+            lane: self.clone(),
+            operation,
+            cancellation: cancellation.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            permit: std::sync::Mutex::new(Some(permit)),
+        });
+        let capacity: Arc<dyn WorkCapacity> = Arc::clone(&lent) as Arc<dyn WorkCapacity>;
+        self.run_guarded(lent, operation, cancellation, move |token, pool| {
+            work(token, pool, &capacity)
+        })
+        .await
+    }
+
     /// Waits for one of the lane's permits for `operation`, by the queue timeout, or until
     /// `cancellation`. A caller that orders its work under a lock takes the permit first,
     /// so the lock covers the work and never a permit wait.
@@ -312,6 +346,33 @@ impl<Kind: LaneKind> Lane<Kind> {
         Box::pin(self.admitted(operation, cancellation)).await
     }
 
+    /// Waits for a permit an operation gave back, until `cancellation`. The queue timeout
+    /// bounds the admission of new work; an operation admitted before keeps what it has
+    /// done and waits its turn behind the permits' holders.
+    async fn readmitted(
+        &self,
+        operation: &'static str,
+        cancellation: &CancellationToken,
+    ) -> Result<WorkerPermit, RiftError> {
+        let operations = Arc::clone(&self.operations);
+        let waiting = rift_tracing::lock(Kind::LOCK).acquire_fallible(async move {
+            operations
+                .acquire_owned()
+                .await
+                .map_err(rift_tracing::Refusal::Refused)
+        });
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => errors::server::read_cancelled().fail(),
+            waited = waiting => waited.map_err(|closed| {
+                errors::server::read_task()
+                    .operation(operation)
+                    .detail(closed.to_string())
+                    .error()
+            }),
+        }
+    }
+
     /// Runs one operation under a permit [`Self::admit`] gave. A serial database write runs
     /// on Tokio's blocking thread; its CPU batches can enter the lane's pool.
     pub(crate) async fn run_admitted<Output>(
@@ -322,6 +383,22 @@ impl<Kind: LaneKind> Lane<Kind> {
         work: impl FnOnce(&CancellationToken, &ThreadPool) -> Result<Output, RiftError> + Send + 'static,
     ) -> Result<Output, RiftError>
     where
+        Output: Send + 'static,
+    {
+        self.run_guarded(permit, operation, cancellation, work)
+            .await
+    }
+
+    /// Runs one operation on a blocking thread and drops `permit` when it ends.
+    async fn run_guarded<Permit, Output>(
+        &self,
+        permit: Permit,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        work: impl FnOnce(&CancellationToken, &ThreadPool) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Permit: Send + 'static,
         Output: Send + 'static,
     {
         rift_tracing::debug!(
@@ -367,6 +444,52 @@ impl<Kind: LaneKind> Lane<Kind> {
                 .detail(error.to_string())
                 .error()
         })?
+    }
+}
+
+/// The permit of one operation [`Lane::run_lending`] runs, held or given back.
+struct LentPermit<Kind> {
+    lane: Lane<Kind>,
+    operation: &'static str,
+    cancellation: CancellationToken,
+    /// The runtime a blocking thread waits for a permit on.
+    runtime: tokio::runtime::Handle,
+    permit: std::sync::Mutex<Option<WorkerPermit>>,
+}
+
+impl<Kind> LentPermit<Kind> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<WorkerPermit>> {
+        self.permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<Kind: LaneKind> std::fmt::Debug for LentPermit<Kind> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LentPermit")
+            .field("lane", &Kind::LABEL)
+            .field("operation", &self.operation)
+            .field("held", &self.held().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
+    fn give_back(&self) {
+        drop(self.held().take());
+    }
+
+    fn take(&self) -> Result<(), RiftError> {
+        if self.held().is_some() {
+            return Ok(());
+        }
+        let permit = self
+            .runtime
+            .block_on(self.lane.readmitted(self.operation, &self.cancellation))?;
+        *self.held() = Some(permit);
+        Ok(())
     }
 }
 
@@ -422,6 +545,7 @@ impl WorkerLanes {
         queue_timeout_ms: u64,
         gate: CollectionGate,
     ) -> Result<Self, RiftError> {
+        let gate = gate.beside_with(workers);
         let read = ReadLane::new(workers, queue_timeout_ms, Some(gate.clone()))?;
         let collection = CollectionLane::new(workers, queue_timeout_ms, None)?;
         Ok(Self {
@@ -750,6 +874,164 @@ mod tests {
         assert_eq!(workers, [0, 1]);
         assert_eq!(executor.operations.available_permits(), 2);
         Ok(())
+    }
+
+    /// An operation that gave its permit back takes one again behind the holder before it
+    /// goes on.
+    #[tokio::test]
+    async fn a_lent_permit_is_taken_again_behind_its_new_holder() -> TestResult {
+        let lane = WorkerLanes::isolated(1, 60_000).collection;
+        let (gave_back, given) = tokio::sync::oneshot::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&finished);
+        let lender = lane.clone();
+        let lending = tokio::spawn(async move {
+            lender
+                .run_lending(
+                    "publication",
+                    tokio_util::sync::CancellationToken::new(),
+                    move |_, _, capacity| {
+                        capacity.give_back();
+                        let _ = gave_back.send(());
+                        let _ = wait.recv();
+                        capacity.take()?;
+                        ended.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await
+        });
+        given.await?;
+        let holder =
+            tokio::time::timeout(STEP_MAX, Arc::clone(&lane.operations).acquire_owned()).await??;
+        go_on.send(())?;
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "the operation goes on only under a permit, and this test holds the only one"
+        );
+        drop(holder);
+        tokio::time::timeout(STEP_MAX, lending).await???;
+        assert!(finished.load(Ordering::SeqCst));
+        assert_eq!(lane.operations.available_permits(), 1);
+        Ok(())
+    }
+
+    /// Three worktrees wait for the shared database's write turn, one permit each when they
+    /// started. A fourth build is admitted meanwhile, and once the turn is free all three
+    /// publish.
+    #[tokio::test]
+    async fn a_build_is_admitted_while_three_worktrees_wait_for_the_write_turn() -> TestResult {
+        const WORKTREES: usize = 3;
+        let directory = tempfile::tempdir()?;
+        let folder = std::fs::canonicalize(directory.path())?;
+        let main = folder.join("main");
+        std::fs::create_dir(&main)?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn beacon() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add workspace source");
+        // The main worktree publishes first: it creates the shared database and seeds the
+        // commits, so each linked worktree has one transaction to wait for. A publication
+        // blocks its thread on the write turn, so none runs on the async runtime.
+        let first = main.clone();
+        tokio::task::spawn_blocking(move || publication(&first)?(None)).await??;
+
+        let database = rift_index::WorkspaceContentCache::repository_database_path(&main)?
+            .ok_or("the fixture is a Git repository")?;
+        let lane = WorkerLanes::isolated(WORKTREES, 60_000).collection;
+        let mut publications = Vec::new();
+        for index in 0..WORKTREES {
+            let linked = folder.join(format!("linked-{index}"));
+            rift_history::fixture::git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    linked.to_str().ok_or("fixture path")?,
+                ],
+            );
+            std::fs::write(
+                linked.join("lib.rs"),
+                format!("pub fn cedar_{index}() {{}}\n"),
+            )?;
+            publications.push(tokio::task::spawn_blocking(move || publication(&linked)).await??);
+        }
+        let turn = rift_core::write_turn(&database).lock_owned().await;
+
+        let mut running = Vec::new();
+        for publish in publications {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let lender = lane.clone();
+            running.push(tokio::spawn(async move {
+                lender
+                    .run_lending(
+                        "repository index publication",
+                        tokio_util::sync::CancellationToken::new(),
+                        move |_, _, capacity| {
+                            let _ = started.send(());
+                            publish(Some(capacity))
+                        },
+                    )
+                    .await
+            }));
+            ready.await?;
+        }
+        tokio::time::timeout(STEP_MAX, lane.run("fourth build", || Ok(()))).await??;
+        // Every permit is free at once only when all three wait without one.
+        drop(
+            tokio::time::timeout(
+                STEP_MAX,
+                Arc::clone(&lane.operations).acquire_many_owned(u32::try_from(WORKTREES)?),
+            )
+            .await??,
+        );
+        assert!(
+            running.iter().all(|publication| !publication.is_finished()),
+            "no worktree publishes while the write turn is held"
+        );
+        drop(turn);
+        for publication in running {
+            assert!(tokio::time::timeout(STEP_MAX, publication).await???);
+        }
+        Ok(())
+    }
+
+    type Publication = Box<
+        dyn FnOnce(Option<&Arc<dyn super::WorkCapacity>>) -> Result<bool, super::RiftError> + Send,
+    >;
+
+    /// Builds the index of `root` and answers the write of its checkout generation.
+    fn publication(root: &std::path::Path) -> Result<Publication, super::RiftError> {
+        use rift_index::repository_generation::{PublicationWork, RepositoryLexicalBounds};
+
+        let visibility = rift_core::SourceVisibility::default();
+        let index = rift_index::WorkspaceIndex::build(
+            root,
+            rift_index::WorkspaceIndexLimits::default(),
+            &visibility,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        Ok(Box::new(
+            move |capacity: Option<&Arc<dyn super::WorkCapacity>>| {
+                index.publish_repository_generation_on(
+                    "p",
+                    (
+                        RepositoryLexicalBounds {
+                            unit_bytes_max: 65_536,
+                        },
+                        PublicationWork {
+                            capacity,
+                            ..PublicationWork::default()
+                        },
+                    ),
+                    false,
+                    None,
+                    (&visibility, 1),
+                    (&Arc::default(), &|| false),
+                )
+            },
+        ))
     }
 
     #[tokio::test]

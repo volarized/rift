@@ -9,14 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_error::{RiftError, errors};
-use rift_history::Repository;
+use rift_history::{Repository, WorkingTreeRows};
 
 use super::state::{disk, ensure_directory, replace_file};
 
 /// The folder below the shared state folder that holds one record file per worktree.
 const RECORDS_FOLDER: &str = "worktree-state";
-/// Most bytes one record file holds.
-const RECORD_BYTES_MAX: u64 = 1024;
+/// Most bytes one record file holds: the most rows of a working tree with the longest paths.
+const RECORD_BYTES_MAX: u64 = 1024 * 1024;
 /// Most record files one read lists.
 const RECORDS_MAX: usize = 4096;
 
@@ -34,9 +34,9 @@ pub enum WorktreeState {
         head: String,
         /// When the build finished, in milliseconds since the Unix epoch.
         indexed_at: u64,
-        /// The identity of the working tree the build read: equal while no file differs
-        /// from what was indexed.
-        tree: String,
+        /// The files that differed from the commit when the build read the working tree;
+        /// `None` when too many differed to store, and then the next look indexes again.
+        tree: Option<WorkingTreeRows>,
         /// Symbols the index holds.
         symbols: u64,
         /// Edges the index holds.
@@ -162,32 +162,56 @@ pub fn set_worktree_state(
     })
 }
 
-/// Stores the worktree at `root` as indexed at the commit `HEAD` names and the working tree
-/// it holds now, with the totals the index holds, and as active now. When more than `limit`
-/// worktrees are indexed, the oldest others leave the index, as they do when a read names a
-/// newer worktree: never the main worktree and never `root`. Their indexes stay on disk.
+/// One worktree as it was before a build of it: the state [`record_worktree_synced`] stores
+/// when the build succeeds.
+#[derive(Clone, Debug)]
+pub struct MeasuredWorktree {
+    entry: WorktreeEntry,
+    tree: Option<WorkingTreeRows>,
+}
+
+impl MeasuredWorktree {
+    /// Reads the commit `HEAD` names at `root` and the files that differ from it, before the
+    /// build reads the tree: a commit or an edit made while the build runs no longer matches
+    /// what is stored, and the worktree is indexed again. `None` when `root` is no worktree
+    /// of a repository.
+    ///
+    /// # Errors
+    /// Reports unreadable worktrees or a working tree whose status cannot be read.
+    pub fn read(root: &Path) -> Result<Option<Self>, RiftError> {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let Some(entry) = worktree_states(&root)?
+            .into_iter()
+            .find(|entry| entry.root == root)
+        else {
+            return Ok(None);
+        };
+        let tree = Repository::open(&entry.root)?.working_tree_rows()?;
+        Ok(Some(Self { entry, tree }))
+    }
+}
+
+/// Stores `measured` as indexed at the commit and the working tree it held before its build,
+/// with the totals the index holds, and as active now. When more than `limit` worktrees are
+/// indexed, the oldest others leave the index, as they do when a read names a newer worktree:
+/// never the main worktree and never the measured one. Their indexes stay on disk.
 ///
 /// # Errors
-/// Reports a root that is no worktree of its repository, an unreadable working tree, or an
-/// unwritable state folder.
+/// Reports unreadable worktrees, or an unwritable state folder.
 pub fn record_worktree_synced(
-    root: &Path,
+    measured: MeasuredWorktree,
     (symbols, edges): (u64, u64),
     limit: usize,
 ) -> Result<(), RiftError> {
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let entries = worktree_states(&root)?;
-    let Some(entry) = entries.iter().find(|entry| entry.root == root) else {
-        return Ok(());
-    };
+    let MeasuredWorktree { entry, tree } = measured;
+    let root = entry.root;
     let now = unix_millis(SystemTime::now());
-    let tree = Repository::open(&entry.root)?.working_tree_identity()?;
     let identity = (entry.name.as_deref(), entry.created);
     set_worktree_state(
         &root,
         identity,
         WorktreeState::Indexed {
-            head: entry.head.clone().unwrap_or_default(),
+            head: entry.head.unwrap_or_default(),
             indexed_at: now,
             tree,
             symbols,
@@ -283,14 +307,44 @@ fn write_record(root: &Path, record: &WorktreeRecord) -> Result<(), RiftError> {
     ensure_directory(&directory)?;
     std::fs::create_dir_all(&directory).map_err(|error| disk(&directory, error))?;
     let path = directory.join(record_file(record.name.as_deref()));
+    let stored =
+        serde_json::to_vec(record).map_err(|error| disk(&path, io::Error::other(error)))?;
+    if u64::try_from(stored.len()).unwrap_or(u64::MAX) > RECORD_BYTES_MAX {
+        return Err(refuse(&path, "worktree record exceeds its size bound"));
+    }
     let mut file =
         tempfile::NamedTempFile::new_in(&directory).map_err(|error| disk(&path, error))?;
-    serde_json::to_writer(&mut file, record)
-        .map_err(|error| disk(&path, io::Error::other(error)))?;
+    file.write_all(&stored)
+        .map_err(|error| disk(&path, error))?;
     file.flush().map_err(|error| disk(&path, error))?;
     replace_file(file, &path)
 }
 
+/// The record at `path` for a listing: a record the disk refuses to read leaves its own
+/// worktree not indexed and hides no other worktree.
+fn listed_record(path: &Path) -> Option<WorktreeRecord> {
+    read_record(path).unwrap_or_else(|error| {
+        warn_unreadable(path, &error);
+        None
+    })
+}
+
+fn warn_unreadable(path: &Path, error: &dyn std::fmt::Display) {
+    rift_tracing::warn!(
+        component = "index",
+        operation = "worktree.state",
+        record = %path.display(),
+        %error,
+        "the stored state of a worktree cannot be read, so the worktree counts as not indexed"
+    );
+}
+
+/// The record at `path`, or `None` without one. A record that is damaged or has another form
+/// is none, and the next state replaces it.
+///
+/// # Errors
+/// Reports a record the disk refuses to read: what it holds is not known, so nothing may
+/// replace or delete it.
 fn read_record(path: &Path) -> Result<Option<WorktreeRecord>, RiftError> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -299,28 +353,36 @@ fn read_record(path: &Path) -> Result<Option<WorktreeRecord>, RiftError> {
     };
     let data = file.metadata().map_err(|error| disk(path, error))?;
     if !data.is_file() || data.len() > RECORD_BYTES_MAX {
-        return Err(refuse(
-            path,
-            "worktree record is not a bounded regular file",
-        ));
+        warn_unreadable(path, &"worktree record is not a bounded regular file");
+        return Ok(None);
     }
-    let record: WorktreeRecord = serde_json::from_reader(file.take(RECORD_BYTES_MAX))
-        .map_err(|error| disk(path, io::Error::other(error)))?;
+    let mut text = Vec::new();
+    file.take(RECORD_BYTES_MAX)
+        .read_to_end(&mut text)
+        .map_err(|error| disk(path, error))?;
+    let record: WorktreeRecord = match serde_json::from_slice(&text) {
+        Ok(record) => record,
+        Err(error) => {
+            warn_unreadable(path, &error);
+            return Ok(None);
+        }
+    };
     if matches!(record.state, WorktreeState::Indexing { percent } if percent > 100) {
-        return Err(refuse(path, "indexing progress exceeds 100 percent"));
+        warn_unreadable(path, &"indexing progress exceeds 100 percent");
+        return Ok(None);
     }
     Ok(Some(record))
 }
 
 /// The worktrees of the repository that holds `root` with their stored state, the main
 /// worktree first, then the others from the newest activity to the oldest. A worktree
-/// without a record, or whose record names another creation (a removed checkout of the
-/// same name), is not indexed, and its activity is its creation time. A record of a
+/// without a readable record, or whose record names another creation (a removed checkout of
+/// the same name), is not indexed, and its activity is its creation time. A record of a
 /// worktree that no longer exists is ignored. Reads without starting the server or
 /// creating state. A folder outside any Git repository lists nothing.
 ///
 /// # Errors
-/// Reports unreadable worktrees or a stale or corrupt record file.
+/// Reports unreadable worktrees.
 pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
     let Some(repository) = open_repository(root)? else {
         return Ok(Vec::new());
@@ -334,7 +396,7 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
     for worktree in worktrees {
         let path = directory.join(record_file(worktree.name()));
         let created = worktree.created().map(unix_millis);
-        let record = read_record(&path)?.filter(|record| record.created == created);
+        let record = listed_record(&path).filter(|record| record.created == created);
         let (activity, state, built) = record.map_or_else(
             || (created.unwrap_or(0), WorktreeState::NotIndexed, None),
             |record| (record.activity, record.state, record.built),
@@ -363,11 +425,12 @@ pub fn worktree_states(root: &Path) -> Result<Vec<WorktreeEntry>, RiftError> {
 }
 
 /// Deletes the stored records of worktrees that no longer exist, or whose record names
-/// another creation (a removed checkout of the same name), and answers how many it deleted.
+/// another creation (a removed checkout of the same name), and damaged records, and answers
+/// how many it deleted. The record of a present worktree that the disk refuses to read stays.
 /// A folder outside any Git repository has none.
 ///
 /// # Errors
-/// Reports unreadable worktrees or an undeletable record file.
+/// Reports unreadable worktrees, or a record file the disk refuses to delete.
 pub fn prune_removed_worktrees(root: &Path) -> Result<usize, RiftError> {
     let Some(repository) = open_repository(root)? else {
         return Ok(0);
@@ -406,7 +469,13 @@ pub fn prune_removed_worktrees(root: &Path) -> Result<usize, RiftError> {
         }
         let path = entry.path();
         let current = match live.get(&file) {
-            Some(created) => read_record(&path)?.is_some_and(|record| record.created == *created),
+            Some(created) => match read_record(&path) {
+                Ok(record) => record.is_some_and(|record| record.created == *created),
+                Err(error) => {
+                    warn_unreadable(&path, &error);
+                    true
+                }
+            },
             None => false,
         };
         if !current {
@@ -423,13 +492,18 @@ pub fn prune_removed_worktrees(root: &Path) -> Result<usize, RiftError> {
 /// # Errors
 /// Reports a repository or a working tree status that cannot be read.
 pub fn worktree_current(entry: &WorktreeEntry) -> Result<bool, RiftError> {
-    let WorktreeState::Indexed { head, tree, .. } = &entry.state else {
+    let WorktreeState::Indexed {
+        head,
+        tree: Some(tree),
+        ..
+    } = &entry.state
+    else {
         return Ok(false);
     };
     if entry.head.as_deref() != Some(head.as_str()) {
         return Ok(false);
     }
-    Ok(Repository::open(&entry.root)?.working_tree_identity()? == *tree)
+    Repository::open(&entry.root)?.working_tree_matches(tree)
 }
 
 /// The index a build of a worktree starts from, and how far the worktree is from it.
@@ -497,14 +571,7 @@ pub fn sync_start(root: &Path) -> Result<Option<SyncStart>, RiftError> {
             .filter(|path| !before.contains_key(*path))
             .cloned(),
     );
-    // The state folder holds Rift's own files, which are no change of the worktree.
-    let state_folder = format!("{RIFT_STATE_DIRECTORY}/");
-    differ.extend(
-        repository
-            .working_tree_changes()?
-            .into_iter()
-            .filter(|path| !path.starts_with(&state_folder)),
-    );
+    differ.extend(repository.working_tree_changes()?);
     Ok(Some(SyncStart {
         from: source.name.clone(),
         own: is_own,

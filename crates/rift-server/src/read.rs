@@ -1315,7 +1315,10 @@ impl ReadService {
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
             policy,
-            (bounds, None),
+            (
+                bounds,
+                rift_index::repository_generation::PublicationWork::default(),
+            ),
             refresh,
             changed,
             base,
@@ -1323,8 +1326,8 @@ impl ReadService {
         )
     }
 
-    /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
-    /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    /// Publishes on the caller's blocking thread and derives lexical projections with the
+    /// supplied [`PublicationWork`](rift_index::repository_generation::PublicationWork).
     /// `progress` carries the count of the files written, and whether to stop.
     ///
     /// # Errors
@@ -1334,7 +1337,7 @@ impl ReadService {
         policy: &str,
         projections: (
             rift_index::repository_generation::RepositoryLexicalBounds,
-            Option<&rayon::ThreadPool>,
+            rift_index::repository_generation::PublicationWork<'_>,
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<CoreProjectPath>)>,

@@ -48,6 +48,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::blocking::{CollectionLane, WorkerLanes};
+use crate::checkout_watch::{CheckoutWatch, ListenStreams};
 use crate::failure::{McpErrorExt as _, McpErrorFailExt as _, WireFailure as _};
 use crate::global::{
     GlobalRoute, GlobalState, ReadContext, callee_declarations, captured_package_search,
@@ -1408,6 +1409,9 @@ pub struct RiftMcp {
     candidate_responses: Arc<candidates::CandidateResponses>,
     /// The index supervisor's parts while no request has needed the index yet.
     deferred_supervisor: Arc<DeferredSupervisor>,
+    /// The `subscriptions/listen` streams of this worktree, and the checkout count they and
+    /// the tool list read.
+    streams: ListenStreams,
 }
 
 /// The parts of an index supervisor a served workspace starts on its first request that
@@ -1501,7 +1505,6 @@ impl RiftMcp {
     /// so they start no collection.
     pub(crate) async fn supervise(&self) {
         if self.deferred_supervisor.held().is_none() {
-            self.lanes.gate.raise(&self.root);
             return;
         }
         self.start_supervisor(true).await;
@@ -1886,6 +1889,7 @@ impl RiftMcp {
         let (definitions, bindings) = startup_configuration.lsp_runtime_configuration();
         let engines = Arc::new(EngineHold::new(root.clone(), definitions, bindings));
         validation.feed_engines(Arc::clone(&engines));
+        let streams = ListenStreams::new(CheckoutWatch::of(&root).await);
         let server = Self {
             root: root.clone(),
             source_root,
@@ -1911,6 +1915,7 @@ impl RiftMcp {
             local_views,
             candidate_responses: Arc::default(),
             deferred_supervisor: Arc::default(),
+            streams,
         };
         Ok(AssembledServer {
             server,
@@ -2063,6 +2068,14 @@ impl RiftMcp {
         Arc::clone(&self.activity)
     }
 
+    /// The clone that serves one HTTP request. A `subscriptions/listen` stream it opens
+    /// starts from the checkout count of this moment, before rmcp acknowledges the request.
+    pub(crate) fn for_request(&self) -> Self {
+        let mut serving = self.clone();
+        serving.streams = self.streams.for_request();
+        serving
+    }
+
     /// Returns owned supervisor shutdown access for transport adapters.
     pub(crate) fn index_supervisor(&self) -> IndexSupervisor {
         IndexSupervisor {
@@ -2132,7 +2145,7 @@ impl RiftMcp {
                 .tool_failure(wire::ErrorPhase::Read)
                 .fail();
         }
-        let root = self.root.clone();
+        let RevisionRead { root, .. } = self.revision_read(&resolved.published)?;
         let current = Arc::clone(&resolved.published.reads);
         let limits = current.workspace_limits();
         self.lanes
@@ -2149,7 +2162,7 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
-    #[doc = "Rift will fetch a symbol (or list of symbols) from the index at a given context (if not provided, the main worktree's current files are used)."]
+    #[doc = "Rift will fetch a symbol (or list of symbols) from the index at a given context (with one checkout, the default is its live files)."]
     #[tool(title = "Read symbols", annotations(read_only_hint = true))]
     async fn symbols(
         &self,
@@ -3763,6 +3776,8 @@ impl RiftMcp {
         history: HistoryRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         self.validation.mark_read();
+        // Held until the read answers: a rebuild registered meanwhile is asked for too.
+        let _waiting = self.lanes.gate.request_waiting(&self.root);
         self.supervise().await;
         // The preparation wait is large; boxing it keeps every caller's future small.
         match tokio::time::timeout_at(
@@ -4658,15 +4673,14 @@ impl ServerHandler for RiftMcp {
         &self,
         _requested: &rmcp::model::SubscriptionFilter,
     ) -> Option<rmcp::model::SubscriptionFilter> {
-        Some(crate::proxy::served_subscription())
+        Some(crate::checkout_watch::served_subscription())
     }
 
     async fn listen(
         &self,
         subscription: rmcp::service::SubscriptionContext,
     ) -> Result<(), ErrorData> {
-        crate::proxy::listen_to_checkouts(Arc::from(self.root.as_path()), subscription).await;
-        Ok(())
+        self.streams.serve(subscription).await
     }
 
     fn list_skills(
@@ -4847,11 +4861,7 @@ impl ServerHandler for RiftMcp {
                     published.configuration.search_configuration().default_scope
                         == SearchScope::Global
                 };
-                let root = self.root.clone();
-                let checkouts =
-                    tokio::task::spawn_blocking(move || crate::context::checkout_count(&root))
-                        .await
-                        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                let checkouts = self.streams.checkouts().look().await;
                 let mut tools = self.tool_router.list_all();
                 if reads_global {
                     crate::schema::serve_global_examples(&mut tools);
@@ -5083,7 +5093,7 @@ pub(crate) fn instructions(root: &Path) -> String {
          passes `context`, starting with `worktree=` and the worktree name or the folder you \
          work in, for example `worktree=agent-a`. A call without it is refused, and the \
          refusal lists the worktrees. Each answer repeats the context it read.",
-        root = root.display()
+        root = rift_core::without_verbatim_prefix(root).display()
     )
 }
 
@@ -10724,6 +10734,50 @@ done
         Ok(())
     }
 
+    /// While a served sync waits for its lexical write, a whole build of another worktree
+    /// and a rebuild of the synced one take their turns.
+    #[tokio::test(start_paused = true)]
+    async fn a_served_sync_waiting_for_its_write_leaves_the_lane() -> TestResult {
+        use crate::collection_gate::CollectionPriority;
+        use crate::index_management::{IndexProgress, SyncMode};
+
+        const STEP_MAX: Duration = Duration::from_secs(10);
+        let directory = tempfile::tempdir()?;
+        // The store holds the first write, so the sync's own waits behind it.
+        let (server, _double) = server_over_gated_store(directory.path(), "").await?;
+        let gate = server.collection_gate().clone();
+        let ticket = server.sync_ticket();
+        let (handed, mut written) = tokio::sync::watch::channel(false);
+        // The sync reports its pages once it handed its write.
+        let progress = |step: IndexProgress| {
+            if matches!(step, IndexProgress::DocumentationWritten { .. }) {
+                handed.send_replace(true);
+            }
+        };
+        let sync = Box::pin(server.sync_served((SyncMode::Initial, Some(1)), &ticket, &progress));
+        let builds = async {
+            tokio::time::timeout(STEP_MAX, written.wait_for(|handed| *handed)).await??;
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let other = gate.build(
+                std::path::Path::new("/work/agent-a"),
+                CollectionPriority::Asked,
+            );
+            let batch = tokio::time::timeout(STEP_MAX, other.turn(&cancellation))
+                .await?
+                .ok_or("a build of another worktree takes its turn")?;
+            let rebuild = gate.turn(&server.root, CollectionPriority::Asked, &cancellation);
+            let rebuild = tokio::time::timeout(STEP_MAX, rebuild)
+                .await?
+                .ok_or("a rebuild of the synced worktree takes its turn")?;
+            drop((batch, rebuild));
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        tokio::select! {
+            ended = sync => Err(format!("the held sync ended: {:?}", ended.map(|_| ())).into()),
+            built = builds => built,
+        }
+    }
+
     /// A served sync whose lexical lane ended with the server answers that the server
     /// stopped, instead of reporting a write the lane dropped.
     #[tokio::test(start_paused = true)]
@@ -12645,7 +12699,10 @@ done
         };
         let context = result.context.ok_or("the search names its context")?;
         assert_eq!(context.to_string(), "worktree=agent-a");
-        assert_eq!(context.worktree, agent.display().to_string());
+        assert_eq!(
+            context.worktree,
+            rift_history::fixture::printed_folder(&agent)
+        );
         assert_eq!(context.branch.as_deref(), Some("feat/agent"));
         let replayed = crate::context::resolve_context(
             &main,
@@ -12677,8 +12734,8 @@ done
             .iter()
             .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
             .collect::<String>();
-        let main_folder = main.display().to_string();
-        let agent_folder = agent.display().to_string();
+        let main_folder = rift_history::fixture::printed_folder(&main);
+        let agent_folder = rift_history::fixture::printed_folder(&agent);
         let width = main_folder.len().max(agent_folder.len());
         assert_eq!(
             text,

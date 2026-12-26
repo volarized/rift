@@ -8,6 +8,7 @@ use crate::global_api::{self, FixtureOptions, GlobalFixture, Hold, SymbolFixture
 use crate::workspace_client::{
     ServedWorkspace, TestResult, failed_call, served_workspace, tool_request,
 };
+use rift_history::fixture::printed_folder;
 use rmcp::service::RunningService;
 use serde_json::{Value, json};
 
@@ -30,10 +31,6 @@ async fn read(client: &Client, arguments: Value) -> TestResult<(Value, String)> 
         .ok_or("text block")?;
     let structured = answer.structured_content.ok_or("structured answer")?;
     Ok((structured, text))
-}
-
-fn canonical(path: &std::path::Path) -> TestResult<String> {
-    Ok(path.canonicalize()?.to_string_lossy().into_owned())
 }
 
 fn git(root: &std::path::Path, revision: &str) -> TestResult<String> {
@@ -95,7 +92,7 @@ async fn a_file_a_range_and_a_nested_path_read_as_lines() -> TestResult {
     }
     assert_eq!(
         answer["context"],
-        json!({"value": "worktree=.", "worktree": canonical(directory.path())?})
+        json!({"value": "worktree=.", "worktree": printed_folder(directory.path())})
     );
     let context = "context: worktree=. (main worktree)";
     assert_eq!(
@@ -125,7 +122,7 @@ async fn a_commit_reads_by_context_and_by_address() -> TestResult {
     let first = first.as_str();
     let file = "rift://source?namespace=local&path=src/lib.rs";
 
-    let worktree = canonical(root)?;
+    let worktree = printed_folder(root);
     let head_commit = git(root, "HEAD")?;
     let main = json!({
         "value": "worktree=.",
@@ -394,7 +391,7 @@ async fn a_package_release_reads_from_the_global_fixture() -> TestResult {
     let (answer, text) = read(&client, json!({"source": release})).await?;
     assert_eq!(
         answer["context"],
-        json!({"value": "worktree=.", "worktree": canonical(directory.path())?})
+        json!({"value": "worktree=.", "worktree": printed_folder(directory.path())})
     );
     assert_eq!(
         answer["sources"],

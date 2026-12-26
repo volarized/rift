@@ -246,15 +246,21 @@ impl RebuildRequest {
 /// the per-file byte bound.
 ///
 /// A path the workspace's policy no longer includes reads as absent, so an excluded file
-/// leaves the index exactly as a deleted one does.
+/// leaves the index exactly as a deleted one does. So does a path below a folder that is a
+/// link, which a whole scan never reaches.
 fn observed_records(
     root: &Path,
     reads: &ReadService,
     paths: &BTreeSet<ProjectPath>,
     policy: &WorkspaceSourcePolicy,
 ) -> Option<Vec<(ProjectPath, Option<FileRecord>)>> {
+    let below_links = policy.paths_below_links(paths);
     let mut observed = Vec::with_capacity(paths.len());
     for path in paths {
+        if below_links.contains(path) {
+            observed.push((path.clone(), None));
+            continue;
+        }
         match observed_record(policy, root, reads, path) {
             Ok(record) => observed.push((path.clone(), record)),
             Err(_) => return None,
@@ -444,9 +450,11 @@ impl PublishedWorkspace {
         let policy = self.source_policy.as_deref().unwrap_or_else(|| {
             unreachable!("a complete current-tree publication holds its source policy")
         });
+        let below_links =
+            policy.paths_below_links(paths.iter().filter(|path| reads.file_state(path).is_none()));
         let mut updates = Vec::new();
         for path in paths {
-            let record = if reads.file_state(path).is_some() {
+            let record = if reads.file_state(path).is_some() || below_links.contains(path) {
                 None
             } else {
                 observed_record(policy, root, reads, path)?
@@ -529,7 +537,7 @@ impl PublishedWorkspace {
     }
 
     /// Whether this publication holds files below one of `paths` that is no longer a
-    /// directory on disk.
+    /// directory on disk. A link in its place is no directory, whatever it names.
     ///
     /// Such a path is a directory renamed or removed by an event classified before this
     /// publication held its files: before the first publication, or against an earlier
@@ -537,9 +545,11 @@ impl PublishedWorkspace {
     /// the files it held. Work is one ordered-map probe per path, and a disk probe only for
     /// a path this publication holds files below.
     fn holds_files_below_a_gone_path(&self, root: &Path, paths: &BTreeSet<ProjectPath>) -> bool {
-        paths
-            .iter()
-            .any(|path| self.reads.holds_files_below(path) && !root.join(path.as_str()).is_dir())
+        paths.iter().any(|path| {
+            self.reads.holds_files_below(path)
+                && !std::fs::symlink_metadata(root.join(path.as_str()))
+                    .is_ok_and(|metadata| metadata.is_dir())
+        })
     }
 }
 
@@ -4081,10 +4091,13 @@ impl LexicalQueue {
 /// long it runs, and a missed commit costs a comparison of every file with the digests
 /// the store recorded, never a rewrite of every row.
 ///
-/// Every write runs in parts of at most [`LexicalLaneBounds::transaction_units_max`] units
-/// and [`LexicalLaneBounds::transaction_bytes_max`] bytes. Every part but the last stamps
-/// no publication, so a reader meets no tree rather than a mix of two, and a stop aborts
-/// one part rather than a write of every row.
+/// Every write runs in transactions of at most [`LexicalLaneBounds::transaction_units_max`]
+/// units and [`LexicalLaneBounds::transaction_bytes_max`] bytes, and only the last one makes
+/// the tree readable. In a workspace without Git, every part before it stamps no
+/// publication: a reader meets no tree rather than a mix of two, and the next start keeps
+/// those parts. In a Git repository, a write past either bound is staged as a generation no
+/// checkout names: a reader keeps the generation before it, the other worktrees' writes
+/// take their turns in between, and a stopped write starts again.
 ///
 /// Between writes the lane indexes the file rows the trigram index lacks, one transaction
 /// under the same two bounds at a time, and a held write always runs before the next one.
@@ -4528,6 +4541,10 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             let bounds = rift_index::repository_generation::RepositoryLexicalBounds {
                 unit_bytes_max: self.bounds.unit_bytes_max,
             };
+            let transaction = rift_index::repository_generation::TransactionBounds {
+                units_max: self.bounds.transaction_units_max,
+                bytes_max: self.bounds.transaction_bytes_max,
+            };
             let refresh = matches!(write, LexicalWrite::Refresh);
             let changed = repository_base.and_then(|base| {
                 let paths = match &write {
@@ -4544,13 +4561,18 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             let counted = Arc::clone(&files);
             let shared = self
                 .collection
-                .run_on_blocking_thread(
+                .run_lending(
                     "repository index publication",
                     self.cancellation.clone(),
-                    move |token, workers| {
+                    move |token, workers, capacity| {
+                        let work = rift_index::repository_generation::PublicationWork {
+                            pool: Some(workers),
+                            capacity: Some(capacity),
+                            transaction,
+                        };
                         reads.publish_repository_generation_on(
                             &policy,
-                            (bounds, Some(workers)),
+                            (bounds, work),
                             refresh,
                             changed.as_ref().map(|(base, paths)| (base, paths)),
                             (&visibility, commits_max),
@@ -5018,6 +5040,9 @@ pub(crate) async fn discover_initial_workspace(
     let text_inclusion = configuration.text_inclusion();
     let languages = configuration.language_file_selections();
     let effective_limits = configuration.index_limits(limits)?;
+    if let Some(peers) = &context.peers {
+        peers.preparation_started(&context.root).await;
+    }
     // A checkout already published is taken before anything is read, so the pages read
     // ahead of the sources come from it too. One still preparing is waited for later,
     // after this checkout published its names.
@@ -5224,9 +5249,15 @@ async fn prepare_initial_workspace_steps(
     let (_whole, overlaid) = match &context.peers {
         Some(_) if initial.preparation.is_overlay() => (None, true),
         Some(peers) => {
+            // The build this one waits for goes at this one's priority at least.
+            let awaits = build.awaits_whole();
             let Some(seed) = peers.seed_for(&context.root, &cancellation).await else {
                 return Ok(());
             };
+            drop(awaits);
+            if matches!(seed, crate::peers::PeerSeed::Whole(_)) {
+                build.derives_whole();
+            }
             seed_initial_preparation(context, &mut initial, seed)
         }
         None => (None, false),
@@ -5242,9 +5273,14 @@ async fn prepare_initial_workspace_steps(
         let Some(turn) = build.turn(&cancellation).await else {
             return Ok(());
         };
-        let (next_initial, outcome) =
-            prepare_initial_workspace_batch(context, initial, target, cancellation.clone(), turn)
-                .await?;
+        let (next_initial, outcome) = Box::pin(prepare_initial_workspace_batch(
+            context,
+            initial,
+            target,
+            cancellation.clone(),
+            turn,
+        ))
+        .await?;
         initial = next_initial;
         if outcome == RebuildOutcome::Cancelled {
             return Ok(());
@@ -6315,6 +6351,7 @@ async fn rebuild_captured(
     trigger: &'static str,
 ) -> Result<RebuildOutcome, RiftError> {
     let epoch = request.epoch;
+    let covers_whole_workspace = request.work.covers_whole_workspace();
     let root = context.root.clone();
     let limits = context.limits;
     let captured_state = Arc::clone(&context.published);
@@ -6327,6 +6364,11 @@ async fn rebuild_captured(
     };
     let turn = Arc::new(turn);
     let capture_turn = Arc::clone(&turn);
+    let captured_at = match &context.peers {
+        Some(peers) => peers.head_at_capture(&context.root).await,
+        None => None,
+    }
+    .map(|head| (head, covers_whole_workspace));
     let captured = tokio::select! {
         () = context.validation.cancellation.cancelled() => return Ok(RebuildOutcome::Cancelled),
         captured = context.lanes.collection.run("filesystem index rebuild", move || {
@@ -6358,7 +6400,7 @@ async fn rebuild_captured(
                 ensure_dependency_context_read(context).await;
                 context.lanes.content_cache().schedule_repository_flush();
                 trace_publication(epoch, trigger);
-                offer_published_base(context).await;
+                offer_published_base(context, captured_at).await;
             }
             Ok(outcome)
         }
@@ -6367,7 +6409,7 @@ async fn rebuild_captured(
             let outcome = publish_captured(context, published, unchanged, work, None, turn).await?;
             if outcome == RebuildOutcome::Published {
                 ensure_dependency_context_read(context).await;
-                offer_published_base(context).await;
+                offer_published_base(context, captured_at).await;
             }
             Ok(match outcome {
                 RebuildOutcome::Published => RebuildOutcome::Unchanged,
@@ -6381,9 +6423,22 @@ async fn rebuild_captured(
 
 /// Tells the linked worktrees of the repository that the main checkout published, when this
 /// is the main checkout: they rebase when its `HEAD` moved.
-async fn offer_published_base(context: &IndexSupervisorContext) {
-    if let Some(peers) = &context.peers {
-        peers.main_published(&context.root).await;
+///
+/// `captured_at` is the commit `HEAD` named as the capture started, and whether the capture
+/// covered the whole workspace. A capture of named paths can miss files of a commit whose
+/// events are still on their way, so it is no base: the main checkout is asked for a whole
+/// capture, whose publication is.
+async fn offer_published_base(
+    context: &IndexSupervisorContext,
+    captured_at: Option<(String, bool)>,
+) {
+    let (Some(peers), Some((head, whole))) = (&context.peers, captured_at) else {
+        return;
+    };
+    if whole {
+        peers.main_published(&context.root, head).await;
+    } else if peers.bases_differ_from(&head) {
+        let _ = context.validation.observe_whole_workspace();
     }
 }
 
@@ -8339,11 +8394,11 @@ pub(crate) mod tests {
             "the bounded source stays owed to the next rebuild"
         );
         fs::remove_file(&absolute)?;
-        // A link to itself fails every read with a loop error: an I/O failure that is
-        // neither a missing file nor a directory, which both hold no file.
+        // A named pipe is no regular file: a failure that is neither a missing file, a
+        // directory nor a link, which all hold no file.
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&absolute, &absolute)?;
+            nix::unistd::mkfifo(&absolute, nix::sys::stat::Mode::S_IRUSR)?;
             assert!(
                 published
                     .source_policy
@@ -8360,7 +8415,7 @@ pub(crate) mod tests {
             assert_eq!(
                 state.blocking_read().current.epoch,
                 late_epoch,
-                "an I/O failure must not be accepted as the earlier file bound"
+                "a refused read must not be accepted as the earlier file bound"
             );
             assert_eq!(validation.superseded_after(late_epoch), Some(failed_epoch));
         }
@@ -9393,6 +9448,65 @@ pub(crate) mod tests {
                     .collect(),
             ),
         }
+    }
+
+    /// A file replaced by a link, and one below a folder replaced by a link, leave the
+    /// publication a rebuild naming them makes, as a whole scan leaves them out. The linked
+    /// folder named by itself asks for the whole workspace.
+    #[cfg(unix)]
+    #[test]
+    fn a_rebuild_naming_files_links_replaced_publishes_what_a_whole_scan_does() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        fs::create_dir_all(root.join("nested"))?;
+        fs::write(root.join("kept.rs"), "pub fn kept() {}\n")?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(root.join("nested/held.rs"), "pub fn held() {}\n")?;
+        let outside = tempfile::tempdir()?;
+        for name in ["lib.rs", "held.rs"] {
+            fs::write(outside.path().join(name), "pub fn elsewhere() {}\n")?;
+        }
+        let (validation, _invalidations) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let state = installed_state(root, &validation)?;
+        let previous = Arc::clone(&state.blocking_read().current);
+        fs::remove_file(root.join("lib.rs"))?;
+        std::os::unix::fs::symlink(outside.path().join("lib.rs"), root.join("lib.rs"))?;
+        fs::remove_dir_all(root.join("nested"))?;
+        std::os::unix::fs::symlink(outside.path(), root.join("nested"))?;
+
+        validation.observe_paths([ProjectPath::new("nested")?])?;
+        let folder = change_set_of(root, &validation, &previous);
+        assert_eq!(changed_paths(&folder), None, "{folder:?}");
+
+        validation.observe_paths([
+            ProjectPath::new("lib.rs")?,
+            ProjectPath::new("nested/held.rs")?,
+        ])?;
+        let mut request = validation.take_pending();
+        request.previous = Some(previous);
+        let limits = WorkspaceIndexLimits::default();
+        let WorkspaceCandidate::Stable {
+            published,
+            change_set,
+        } = build_workspace_candidate(root, limits, &request)?
+        else {
+            return Err("fixture configuration must remain stable".into());
+        };
+        assert_eq!(
+            changed_paths(&change_set),
+            Some(vec!["lib.rs".to_owned(), "nested/held.rs".to_owned()]),
+            "{change_set:?}"
+        );
+        let cold = stable_candidate(root, request.epoch)?;
+        assert_eq!(published_facts(&published)?, published_facts(&cold)?);
+        assert_eq!(published.visible_keys, cold.visible_keys);
+        assert_eq!(published.visible_refused, cold.visible_refused);
+        assert_eq!(declarations_named(&published, "kept")?, 1);
+        for gone in ["beacon", "held", "elsewhere"] {
+            assert_eq!(declarations_named(&published, gone)?, 0, "{gone}");
+        }
+        Ok(())
     }
 
     /// Windows reports a directory's last-write time moving as `Modify(Any)` on the
@@ -15230,7 +15344,8 @@ pub(crate) mod tests {
     }
 
     /// A cancelled rebuild answers at once, yet its capture keeps the collection turn
-    /// until it ends: with a free collection permit a second build still waits.
+    /// until it ends: with a free collection permit a second build still waits. No request
+    /// waits on that build, so it does not run beside the turn.
     #[tokio::test]
     async fn a_cancelled_rebuild_keeps_its_turn_until_its_capture_ends() -> TestResult {
         let directory = pinned_workspace()?;
@@ -15261,7 +15376,7 @@ pub(crate) mod tests {
         let other = CancellationToken::new();
         let waiting = lanes.gate.turn(
             std::path::Path::new("/work/agent-a"),
-            crate::collection_gate::CollectionPriority::Asked,
+            crate::collection_gate::CollectionPriority::Main,
             &other,
         );
         tokio::pin!(waiting);

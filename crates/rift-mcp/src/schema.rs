@@ -507,7 +507,7 @@ mod tests {
         };
         assert_eq!(
             description("symbols"),
-            "Rift will fetch a symbol (or list of symbols) from the index at a given context (if not provided, the main worktree's current files are used)."
+            "Rift will fetch a symbol (or list of symbols) from the index at a given context (with one checkout, the default is its live files)."
         );
         assert_eq!(
             description("edges"),

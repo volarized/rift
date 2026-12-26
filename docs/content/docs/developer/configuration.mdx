@@ -31,15 +31,16 @@ The configuration allows you to describe settings read at different points:
 
 | Tables | When changes apply |
 | --- | --- |
-| `[server]`, `[logs]` | On server start; `rift config set` restarts a running server |
+| `[server]`, `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
 | `[search]` keys `pool_slots`, `busy_timeout`, `journal_size_limit`, `pattern_compiled_size`; `[search.lexical]`, `[search.ranking]` | On server start; the index database and search tier keep these settings while running |
-| `[projects]`, `[profiles]` | When `rift mcp` starts; reconnect each agent's MCP client |
+| `[projects]`, and the names and `root` folders in `[profiles]` | When `rift mcp` starts; reconnect each agent's MCP client |
 | `[telemetry]` and user-scope settings | Before each request |
-| Other workspace tables | On later requests after validation; indexing changes rebuild the index |
+| Other workspace tables, and the other settings of an existing profile | On later requests after validation; indexing changes rebuild the index |
 
 Only `rift.toml` at the main worktree's root controls repository server restarts, including
 uncommitted edits. A change to a startup setting there restarts the server.
-A linked worktree's file does not control restarts.
+A linked worktree's file does not control restarts. Its own `[providers.history]` applies to that
+worktree; run `rift server restart` after changing it.
 
 [`rift config set --no-restart`](/docs/cli#rift-config-set) writes the value while the running
 server keeps its startup settings. An equal value leaves the file untouched, and a write with
@@ -144,8 +145,9 @@ workspaces = 16
   A lock retained past the bound is passed and named in the log. The server leaves the lock in place.
 - `workspaces` caps the worktrees one repository's server retains, 1 to 64, with a default of 16.
   The main worktree counts toward the limit and stays indexed. The server indexes the newest
-  linked worktrees in the background, one at a time. A new workspace is refused once that limit
-  is reached. Concurrent admission waits within `worker_queue_timeout` for an available worker.
+  linked worktrees in the background, one at a time. When every place is
+  taken, a newer or requested worktree takes the place of the oldest linked one with no read in
+  progress. A request is refused only while every other place has a read in progress. Concurrent admission waits within `worker_queue_timeout` for an available worker.
 
 The server holds main's base index once per repository, and one database pool serves main and
 its worktrees. For worktrees with 10 to 50 changed files, the measured case used 20 changed Rust
@@ -273,8 +275,7 @@ bytes they hold together, 16mb to 64gb. The server refuses to index a workspace 
 and names the key in the refusal. A change to either key rebuilds the index, as a change to
 `include`, `exclude`, or `force_include` does.
 
-`edges` bounds edges retained together, 1 to 500000000. The index keeps the
-edges that fit and counts the omitted edges. `directory_depth` bounds the directory levels scanned
+`directory_depth` bounds the directory levels scanned
 below the workspace root, 1 to 4096. A deeper directory refuses the rebuild naming this key.
 
 `source` shapes what the index walks: a file it excludes stops reaching `search` and
@@ -288,7 +289,7 @@ into one answer, while this table's `force_include` puts them in the index every
 <VersionBadge version="v0.0.46" />
 
 `documentation` describes which documentation files the index collects for
-[`search`](/docs/mcp#tool-search) with `target: "documentation"` and for the `documentation`
+[`search`](/docs/mcp#tool-search) with `:target "documentation"` in `SERVICE :search` and for the `documentation`
 field of a [`symbols`](/docs/mcp#tool-symbols) hit. By default the index collects every
 visible Markdown, MDX, reStructuredText, and notebook file, and the `.txt` files
 `[search.text].include` selects, except:
@@ -392,7 +393,7 @@ nesting_depth = 32
 - `nesting_depth` caps package names nested in one Bun package key, 1 to 1024
 
 These keys use variables such as `RIFT_DEPENDENCIES_COLLECTION_LOCKFILE_SIZE` and
-`RIFT_DEPENDENCIES_COLLECTION_MANIFESTS`. They pass the same merged configuration validation as
+`RIFT_DEPENDENCIES_COLLECTION_PACKAGES`. They pass the same merged configuration validation as
 the other dependency keys.
 
 ## Package collection
@@ -680,7 +681,8 @@ whose language ships no grammar: what those entries drop is syntax analysis, not
 `stdlib` decides whether the [dependency context](/docs/developer/architecture#standard-libraries)
 names the language's standard library, so a `global` or `all` read can answer for it:
 `stdlib/rust` for `rust`, `stdlib/node` and the npm `typescript` package for `javascript`,
-`typescript`, and `typescript:tsx`, and `stdlib/python` for `python`. It defaults to `true`. A
+`typescript`, and `typescript:tsx`, `stdlib/python` for `python`, `stdlib/java` for `java`, and
+`stdlib/kotlin` with `stdlib/java` for `kotlin` and `kotlin:kts`. It defaults to `true`. A
 Rust repository whose Python is a few build scripts can leave Python's standard library out of
 package reads:
 
@@ -857,7 +859,7 @@ each source once.
 
 <VersionBadge version="v0.0.72" />
 
-Search selects the profile with `scope: "local:docs"`. Its symbols keep their logical
+Search selects the profile with `:scope "local:docs"` in `SERVICE :search`. Its symbols keep their logical
 addresses, for example `rift://symbol/typescript/page#beacon`. An exact symbol read selects
 that profile with `context: "worktree=.&profile=docs"`. A ranked search with `:scope "all"` in `SERVICE :search`
 includes the primary project, profiles, registered [projects](#projects) with their
@@ -1127,8 +1129,8 @@ strips the `v`. A matched tag whose rest is no semantic version, such as `0.10`,
 the server records it under `rift server logs --component history`.
 
 A fill waits a bounded time for the server to run no request before each batch, then parses at
-`cpu_share`, pausing after each commit. The server reads this table at startup, so a change applies
-on the next start. The store keeps one file per server build and strategy, so changing `strategy`
+`cpu_share`, pausing after each commit. The server reads this table at startup;
+[Applying changes](#applying-changes) says when it restarts. The store keeps one file per server build and strategy, so changing `strategy`
 or `releases` fills a new store file.
 
 The commit a live worktree has checked out stays in the store even when `max_revisions` is too low
@@ -1279,8 +1281,8 @@ default_scope = "global"
 - the server refuses `global` and `all` beside a commit in `:context`, `:change`, and a
   [commit search](/docs/mcp#search-commits), so under either value such a
   service selects `:scope "local"` itself
-- under `global`, `tools/list` serves `search`, `symbols`, `edges`, and `flows`
-  examples that read a crates.io release in place of the project examples
+- under `global`, `tools/list` serves a `search` example that reads a crates.io release in place
+  of the project examples
 
 <VersionBadge version="v0.0.46" />
 
@@ -1358,10 +1360,9 @@ mmap_size = "1gb"
 `transaction_units`, 100 to 1000000, and `transaction_size`, 1mb to 1gb, bound one
 transaction of a lexical write. A write past either commits in several transactions, and the
 last one stamps the tree it answers for. One file's units always share a transaction, so a
-file holding more takes one of its own. The bounds are what a server asked to stop waits on:
-it aborts the transaction running, and the next start writes what that transaction did not
-reach. The trigram index behind regex search is filled after each write in transactions under
-the same two bounds.
+file holding more takes one of its own. The bounds are what a server asked to stop waits on,
+and what another worktree's commit waits for while a whole repository is written. The trigram
+index behind regex search is filled after each write in transactions under the same two bounds.
 
 One unit holds at most 16mb of content, the largest chunk `max_chunk` accepts, so every chunk
 the configuration derives fits. A declaration's unit carries its names, signature, and

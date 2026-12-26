@@ -150,9 +150,9 @@ A served workspace keeps two databases under `.rift`:
   record that names none reaches stderr alone
 
 Each database has its own connections and its own writes, so a long index write delays no log
-record and no other database's write. `rift server logs` reads the metrics database alone,
-with or without a running server, and answers while the index database is locked, missing, or
-refused.
+record and no other database's write. The folder's own `.gitignore` keeps every file in it out of
+Git. `rift server logs` reads the metrics database alone, with or without a running server, and
+answers while the index database is locked, missing, or refused.
 
 `rift server status` reports which of these states the workspace is in - a serving server with
 its port, pid, and version, a server still indexing, a stale `.rift/server.json`, or no server
@@ -629,7 +629,7 @@ write clears it before it writes.
 
 #### Documentation
 
-`search` with `target: "documentation"` returns blocks from selected documentation sources.
+`SERVICE :search` with `:target "documentation"` returns blocks from selected documentation sources.
 Workspace selection includes `.md`, `.markdown`, `.mdx`, `.rst`, and `.ipynb`, plus `.txt`
 selected by `[search.text].include`. Source visibility applies before collection.
 
@@ -646,7 +646,7 @@ It neither executes code nor follows links to acquire more sources.
 
 Before fusion, the read maps existing ranked documents to block identities and keeps the best
 position once per ranking input. A heading and its text chunk therefore return one documentation
-hit. Under `target: "all"`, an attached comment keeps its symbol result when that symbol answered.
+hit. Under `:target "all"`, an attached comment keeps its symbol result when that symbol answered.
 A file match outside the comment remains a file result.
 
 For example, a guide containing the inline code `Compass` can contribute context to

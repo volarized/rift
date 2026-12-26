@@ -1469,7 +1469,7 @@ fn info_tree_reads_stored_worktree_states_and_older_head() -> TestResult {
             None | Some("agent-a") => WorktreeState::Indexed {
                 head: entry.head.clone().ok_or("HEAD")?,
                 indexed_at: 1,
-                tree: "tree".to_owned(),
+                tree: None,
                 symbols: 5,
                 edges: 10,
             },
