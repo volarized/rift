@@ -7,7 +7,7 @@
 use rift_syntax::{ByteRange, PythonKeyword, PythonName, StaticBinding, StaticBindingKind};
 
 use super::super::{Binding, File, Index, Work};
-use super::{EdgePythonModules, Scope};
+use super::{Scope, written_module};
 
 /// What a read of a Python name selects once the star imports of its scope are weighed.
 pub(in crate::static_resolution) enum Read<'index, 'source> {
@@ -130,12 +130,12 @@ impl<'source> Index<'source> {
         else {
             return StarName::Unknown;
         };
-        let Some(qualified) = EdgePythonModules::name(file, written) else {
+        let Some(qualified) = written_module(file, written) else {
             return StarName::Unknown;
         };
         let Some(module) = self
-            .edge_python
-            .path(&qualified)
+            .python
+            .module_path(&qualified)
             .and_then(|path| self.files.get(path))
         else {
             return StarName::Unknown;

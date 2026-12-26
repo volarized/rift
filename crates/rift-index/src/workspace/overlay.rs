@@ -2994,7 +2994,6 @@ mod tests {
         ),
     ];
 
-    /// No Python pass is recorded, so the importer is found by its uses.
     #[test]
     fn a_python_rename_resolves_as_a_whole_build() {
         let mut main = PYTHON_FILLER.to_vec();
@@ -3010,6 +3009,113 @@ mod tests {
             ("util.py", "def b():\n    return 1\n"),
             &["main.py"],
             &["other.py", "f2.py"],
+        );
+    }
+
+    /// `edits` of a Python tree over its base, next to a whole build, with the files that
+    /// answer from the overlay and those that keep the base's rows.
+    fn assert_python_edits(
+        main: &[(&str, &str)],
+        edits: &[(&str, Option<&str>)],
+        answered: &[&str],
+    ) {
+        let mut tree = PYTHON_FILLER.to_vec();
+        tree.extend(main);
+        let (index, whole, _roots) = built(&tree, edits);
+        assert_edges_equal_a_whole_build(&index, &whole, &[]);
+        let invalidated = index.invalidated().expect("an overlay invalidates");
+        for name in answered {
+            assert!(
+                invalidated.contains(&path(name)),
+                "{name} answers otherwise"
+            );
+        }
+        for name in ["other.py", "f2.py"] {
+            assert!(!invalidated.contains(&path(name)), "{name} reads the base");
+        }
+    }
+
+    const PYTHON_USER: (&str, &str) = (
+        "main.py",
+        "from pkg import value\n\n\ndef run():\n    return value()\n",
+    );
+
+    /// `main.py` lies outside the folder, and its lookup of the package found nothing in the
+    /// base.
+    #[test]
+    fn an_added_python_package_file_resolves_as_a_whole_build() {
+        assert_python_edits(
+            &[
+                PYTHON_USER,
+                ("pkg/first.py", "def first():\n    return 1\n"),
+            ],
+            &[("pkg/__init__.py", Some("def value():\n    return 1\n"))],
+            &["main.py"],
+        );
+    }
+
+    #[test]
+    fn a_removed_python_package_file_resolves_as_a_whole_build() {
+        assert_python_edits(
+            &[
+                PYTHON_USER,
+                ("pkg/__init__.py", "from .first import value\n"),
+                ("pkg/first.py", "def value():\n    return 1\n"),
+            ],
+            &[("pkg/__init__.py", None)],
+            &["main.py"],
+        );
+    }
+
+    /// A package comes before a module file of the same name.
+    #[test]
+    fn a_python_package_beside_a_module_resolves_as_a_whole_build() {
+        assert_python_edits(
+            &[PYTHON_USER, ("pkg.py", "def value():\n    return 1\n")],
+            &[("pkg/__init__.py", Some("def value():\n    return 2\n"))],
+            &["main.py"],
+        );
+    }
+
+    /// The subclass and the call lie in files the edit does not touch.
+    #[test]
+    fn a_changed_python_base_class_resolves_as_a_whole_build() {
+        assert_python_edits(
+            &[
+                (
+                    "root.py",
+                    "class Root:\n    def go(self):\n        return 1\n",
+                ),
+                (
+                    "middle.py",
+                    "from root import Root\n\n\nclass Middle(Root):\n    pass\n",
+                ),
+                (
+                    "main.py",
+                    "from middle import Middle\n\n\ndef run():\n    item = Middle()\n    return item.go()\n",
+                ),
+            ],
+            &[(
+                "root.py",
+                Some("class Root:\n    def stop(self):\n        return 1\n"),
+            )],
+            &["main.py"],
+        );
+    }
+
+    /// The manifest makes `service/src` an import root.
+    #[test]
+    fn a_new_python_import_root_resolves_as_a_whole_build() {
+        assert_python_edits(
+            &[
+                PYTHON_USER,
+                ("service/src/pkg.py", "def value():\n    return 1\n"),
+            ],
+            &[(
+                "service/pyproject.toml",
+                Some("[project]\nname = 'service'\nversion = '1.0.0'\n"),
+            )],
+            &["main.py"],
         );
     }
 

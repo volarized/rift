@@ -3454,6 +3454,7 @@ pub fn beta() {}
             &[
                 "rift://symbol/python/greeting/core#greet",
                 "rift://symbol/python/builtins#len",
+                "rift://symbol/python/os/path#join",
                 "rift://symbol/python/greeting/core#Base",
             ],
         ))

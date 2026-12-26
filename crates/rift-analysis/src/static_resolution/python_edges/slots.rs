@@ -25,22 +25,18 @@ impl<'source> Index<'source> {
         name: &str,
         work: &mut Work,
     ) -> bool {
-        self.python_writes
-            .get(name)
-            .into_iter()
-            .flatten()
-            .all(|&(path, range)| {
-                work.charge();
-                // A writer static lookup cannot resolve is not attributed to this module.
-                !matches!(
-                    self.python_written_receiver(path, range, work),
-                    Some(Value::Symbol(target))
-                        if target.symbol.kinds.contains(&SymbolKind::Module)
-                            && self.edge_python.same_module(
-                                target.file.path.as_str(), file.document.path.as_str(),
-                            )
-                )
-            })
+        self.python.writes(name).all(|(path, range)| {
+            work.charge();
+            // A writer static lookup cannot resolve is not attributed to this module.
+            !matches!(
+                self.python_written_receiver(path, range, work),
+                Some(Value::Symbol(target))
+                    if target.symbol.kinds.contains(&SymbolKind::Module)
+                        && self.python.same_module(
+                            target.file.path.as_str(), file.document.path.as_str(),
+                        )
+            )
+        })
     }
 
     pub(super) fn python_member_slot_available(
@@ -61,30 +57,30 @@ impl<'source> Index<'source> {
         }
         // An instance write goes through a property's setter and leaves its slot in place.
         let property = declaration.symbol.kinds.contains(&SymbolKind::Property);
-        self.python_writes
-            .get(name)
-            .into_iter()
-            .flatten()
-            .all(|&(path, range)| {
-                work.charge();
-                let (written, instance_write) = match self
-                    .python_written_receiver(path, range, work)
+        if instance
+            && !property
+            && !self.python_instance_slot_available(class, name, declaration, work)
+        {
+            return false;
+        }
+        self.python.writes(name).all(|(path, range)| {
+            work.charge();
+            let (written, instance_write) = match self.python_written_receiver(path, range, work) {
+                Some(Value::Symbol(target))
+                    if target.symbol.kinds.contains(&SymbolKind::Module) =>
                 {
-                    Some(Value::Symbol(target))
-                        if target.symbol.kinds.contains(&SymbolKind::Module) =>
-                    {
-                        return true;
-                    }
-                    Some(Value::Symbol(target)) => (target, false),
-                    Some(Value::Instance(target)) if instance && !property => (target, true),
-                    // A writer static lookup cannot resolve is not attributed to this class.
-                    Some(Value::Instance(_) | Value::Member { .. } | Value::Module(_)) | None => {
-                        return true;
-                    }
-                };
-                self.python_slot_relation(class, written, declaration, instance_write, work)
-                    == Some(false)
-            })
+                    return true;
+                }
+                Some(Value::Symbol(target)) => (target, false),
+                Some(Value::Instance(target)) if instance && !property => (target, true),
+                // A writer static lookup cannot resolve is not attributed to this class.
+                Some(Value::Instance(_) | Value::Member { .. } | Value::Module(_)) | None => {
+                    return true;
+                }
+            };
+            self.python_slot_relation(class, written, declaration, instance_write, work)
+                == Some(false)
+        })
     }
 
     pub(super) fn python_generated_slot_available(
@@ -94,18 +90,13 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> bool {
         self.python_own_member(class, name, work).is_none()
-            && self
-                .python_writes
-                .get(name)
-                .into_iter()
-                .flatten()
-                .all(|&(path, range)| {
-                    !matches!(
-                        self.python_written_receiver(path, range, work),
-                        Some(Value::Symbol(written))
-                            if written.file.path == class.file.path
-                                && written.symbol.item_range == class.symbol.item_range
-                    )
-                })
+            && self.python.writes(name).all(|(path, range)| {
+                !matches!(
+                    self.python_written_receiver(path, range, work),
+                    Some(Value::Symbol(written))
+                        if written.file.path == class.file.path
+                            && written.symbol.item_range == class.symbol.item_range
+                )
+            })
     }
 }

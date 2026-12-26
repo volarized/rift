@@ -869,7 +869,8 @@ fn is_module_scope(path: &str, mut module: bool, scopes: &BTreeMap<&str, Option<
     module
 }
 
-fn captured_metadata(input: &ModulePlacementInput<'_>) -> Option<PackageMetadata> {
+/// The one manifest at the root of `input`, within the bound of a source.
+fn root_manifest<'input>(input: &'input ModulePlacementInput<'_>) -> Option<&'input str> {
     let mut sources = input
         .files()
         .iter()
@@ -879,7 +880,11 @@ fn captured_metadata(input: &ModulePlacementInput<'_>) -> Option<PackageMetadata
     if source.text().len() > input.syntax().source_bytes_max() || sources.next().is_some() {
         return None;
     }
-    let metadata = PackageMetadata::parse(source.text())?;
+    Some(source.text())
+}
+
+fn captured_metadata(input: &ModulePlacementInput<'_>) -> Option<PackageMetadata> {
+    let metadata = PackageMetadata::parse(root_manifest(input)?)?;
     let accepted = match input.namespace() {
         SymbolNamespace::Package { manager, name, .. } => {
             manager == "npm"
@@ -1439,6 +1444,13 @@ struct PackageMetadata {
     module_type: Option<ModuleType>,
 }
 
+/// The private imports a manifest states. They hold for the files beside it, whether or not
+/// the package has a name, a version or an entry.
+#[derive(Deserialize)]
+struct ImportingManifest {
+    imports: Option<CapturedPackageImports>,
+}
+
 impl PackageMetadata {
     fn parse(source: &str) -> Option<Self> {
         let metadata: Self = serde_json::from_str(source).ok()?;
@@ -1577,7 +1589,21 @@ impl PackageImports {
     }
 
     pub(crate) fn captured(input: &ModulePlacementInput<'_>) -> Option<Self> {
-        let CapturedPackageImports::Routes(routes) = captured_metadata(input)?.imports? else {
+        let imports = match input.namespace() {
+            SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => {
+                captured_metadata(input)?.imports
+            }
+            SymbolNamespace::Local
+            | SymbolNamespace::NamedLocal { .. }
+            | SymbolNamespace::ProfileLocal { .. }
+            | SymbolNamespace::NamedProfileLocal { .. } => {
+                let manifest = root_manifest(input)?;
+                serde_json::from_str::<ImportingManifest>(manifest)
+                    .ok()?
+                    .imports
+            }
+        };
+        let CapturedPackageImports::Routes(routes) = imports? else {
             return None;
         };
         let mut exact = BTreeMap::new();

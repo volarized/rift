@@ -6,6 +6,7 @@ use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptKeyword;
 use rift_syntax::{EcmaScriptNodeKind, EcmaScriptSymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use rift_core::ReferenceRole;
 use rift_provider::NormalizedTarget;
@@ -30,6 +31,8 @@ pub(super) struct Callbacks<'source> {
     /// Owning declaration name and position to the parameter name; absent when two
     /// functions share the owner, as overloads do.
     owned: BTreeMap<(ByteRange, u32), Option<ByteRange>>,
+    /// The syntax elements of the file, once a pass has asked for them.
+    source_tree: OnceLock<Option<Box<returned_locals::SourceTree>>>,
     contexts: BTreeMap<ByteRange, StaticFunctionContext>,
     member_initializers: BTreeMap<ByteRange, &'source StaticMemberCallback>,
     member_type_shapes: BTreeMap<ByteRange, ByteRange>,
@@ -584,26 +587,21 @@ impl<'source> Index<'source> {
     }
 
     /// Reads each authored JavaScript destructuring key answered by one returned literal.
-    pub(super) fn resolve_javascript_call_object_selectors(
+    pub(super) fn javascript_call_object_selectors(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.files.values() {
-            if ShippedLanguage::of(file.document.facts.language())
-                != Some(ShippedLanguage::JavaScript)
-                || !file.document.facts.declaration_syntax_complete()
-            {
-                continue;
-            }
-            for &(key, call) in file.facts.call_object_selectors() {
-                work.charge();
-                result.record(self.javascript_call_object_selector(file, key, call, work));
-            }
+        if file.language != Some(ShippedLanguage::JavaScript)
+            || !file.document.facts.declaration_syntax_complete()
+        {
+            return;
         }
-        result.javascript_call_object_selector_start =
-            (result.occurrences.len() != start).then_some(start);
+        for &(key, call) in file.facts.call_object_selectors() {
+            work.charge();
+            result.record(self.javascript_call_object_selector(file, key, call, work));
+        }
     }
 
     fn javascript_call_object_selector(

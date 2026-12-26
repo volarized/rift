@@ -14,13 +14,15 @@ use super::{
     Target, Work,
 };
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default)]
 pub(super) struct ParameterReads {
     pub(super) functions: Vec<ByteRange>,
     pub(super) methods: Vec<ByteRange>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(super) enum ScopedParameterReads {
     Callback,
     Overload,
@@ -63,6 +65,57 @@ pub(super) fn parameter_sites<'source>(
         .collect()
 }
 
+impl StaticResolution {
+    /// The rows of one class of scoped parameter reads, which every file adds to before they
+    /// join together.
+    pub(super) fn scoped_parameter_rows(
+        &mut self,
+        class: ScopedParameterReads,
+    ) -> &mut Vec<StaticOccurrence> {
+        match class {
+            ScopedParameterReads::Callback => &mut self.deferred_callback_parameters,
+            ScopedParameterReads::Overload => &mut self.deferred_overload_parameters,
+            ScopedParameterReads::JavaScriptMethod => {
+                &mut self.deferred_javascript_method_parameters
+            }
+            ScopedParameterReads::JavaScriptScopedFunction => {
+                &mut self.deferred_scoped_javascript_parameters
+            }
+            ScopedParameterReads::TypeScriptType => &mut self.deferred_typescript_type_parameters,
+            ScopedParameterReads::JavaScriptShorthand => {
+                &mut self.deferred_javascript_shorthand_parameters
+            }
+            ScopedParameterReads::JavaScriptWrapped => {
+                &mut self.deferred_javascript_wrapped_parameters
+            }
+            ScopedParameterReads::JavaScriptDestructured => {
+                &mut self.deferred_javascript_destructured_parameters
+            }
+            ScopedParameterReads::TypeScriptMethodType => {
+                &mut self.deferred_typescript_method_type_parameters
+            }
+            ScopedParameterReads::TypeScriptFunctionType => {
+                &mut self.deferred_typescript_function_type_parameters
+            }
+            ScopedParameterReads::TypeScriptDestructured => {
+                &mut self.deferred_typescript_destructured_parameters
+            }
+            ScopedParameterReads::JavaScriptCallbackPattern => {
+                &mut self.deferred_javascript_callback_patterns
+            }
+            ScopedParameterReads::TypeScriptSignatureType => {
+                &mut self.deferred_typescript_signature_type_parameters
+            }
+            ScopedParameterReads::TypeScriptDeclaredSignatureType => {
+                &mut self.deferred_typescript_declared_signature_type_parameters
+            }
+            ScopedParameterReads::TypeScriptInference => {
+                &mut self.deferred_typescript_inference_parameters
+            }
+        }
+    }
+}
+
 impl File<'_> {
     pub(super) fn record_parameter_read(&self, range: ByteRange, reads: &mut ParameterReads) {
         if (self.ecmascript_parameters.is_empty() && self.typescript_method_parameters.is_empty())
@@ -90,31 +143,13 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let (parameters, pending) = match class {
-            ScopedParameterReads::Callback => (
-                &file.javascript_callback_parameters,
-                &mut result.deferred_callback_parameters,
-            ),
-            ScopedParameterReads::JavaScriptCallbackPattern => (
-                &file.javascript_callback_patterns,
-                &mut result.deferred_javascript_callback_patterns,
-            ),
-            ScopedParameterReads::Overload => (
-                &file.typescript_overload_parameters,
-                &mut result.deferred_overload_parameters,
-            ),
-            ScopedParameterReads::JavaScriptMethod => (
-                &file.javascript_method_parameters,
-                &mut result.deferred_javascript_method_parameters,
-            ),
-            ScopedParameterReads::JavaScriptScopedFunction => (
-                &file.scoped_javascript_parameters,
-                &mut result.deferred_scoped_javascript_parameters,
-            ),
-            ScopedParameterReads::JavaScriptShorthand => (
-                &file.javascript_shorthand_parameters,
-                &mut result.deferred_javascript_shorthand_parameters,
-            ),
+        let parameters = match class {
+            ScopedParameterReads::Callback => &file.javascript_callback_parameters,
+            ScopedParameterReads::JavaScriptCallbackPattern => &file.javascript_callback_patterns,
+            ScopedParameterReads::Overload => &file.typescript_overload_parameters,
+            ScopedParameterReads::JavaScriptMethod => &file.javascript_method_parameters,
+            ScopedParameterReads::JavaScriptScopedFunction => &file.scoped_javascript_parameters,
+            ScopedParameterReads::JavaScriptShorthand => &file.javascript_shorthand_parameters,
             ScopedParameterReads::TypeScriptType
             | ScopedParameterReads::JavaScriptWrapped
             | ScopedParameterReads::JavaScriptDestructured
@@ -136,7 +171,7 @@ impl<'source> Index<'source> {
                     self.ecmascript_scoped_parameter_read(file, reference.target, parameters, work)
             {
                 result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
-                pending.push(occurrence);
+                result.occurrences.push(occurrence);
             }
         }
     }
@@ -148,52 +183,39 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let (role, parameters, pending) = match class {
-            ScopedParameterReads::TypeScriptType => (
-                ReferenceRole::Type,
-                &file.typescript_type_parameters,
-                &mut result.deferred_typescript_type_parameters,
-            ),
-            ScopedParameterReads::JavaScriptWrapped => (
-                ReferenceRole::Read,
-                &file.javascript_wrapped_parameters,
-                &mut result.deferred_javascript_wrapped_parameters,
-            ),
+        let (role, parameters) = match class {
+            ScopedParameterReads::TypeScriptType => {
+                (ReferenceRole::Type, &file.typescript_type_parameters)
+            }
+            ScopedParameterReads::JavaScriptWrapped => {
+                (ReferenceRole::Read, &file.javascript_wrapped_parameters)
+            }
             ScopedParameterReads::JavaScriptDestructured => (
                 ReferenceRole::Read,
                 &file.javascript_destructured_parameters,
-                &mut result.deferred_javascript_destructured_parameters,
             ),
-            ScopedParameterReads::TypeScriptMethodType => (
-                ReferenceRole::Type,
-                &file.typescript_method_type_parameters,
-                &mut result.deferred_typescript_method_type_parameters,
-            ),
+            ScopedParameterReads::TypeScriptMethodType => {
+                (ReferenceRole::Type, &file.typescript_method_type_parameters)
+            }
             ScopedParameterReads::TypeScriptFunctionType => (
                 ReferenceRole::Type,
                 &file.typescript_function_type_parameters,
-                &mut result.deferred_typescript_function_type_parameters,
             ),
             ScopedParameterReads::TypeScriptDestructured => (
                 ReferenceRole::Read,
                 &file.typescript_destructured_parameters,
-                &mut result.deferred_typescript_destructured_parameters,
             ),
             ScopedParameterReads::TypeScriptSignatureType => (
                 ReferenceRole::Type,
                 &file.typescript_signature_type_parameters,
-                &mut result.deferred_typescript_signature_type_parameters,
             ),
             ScopedParameterReads::TypeScriptDeclaredSignatureType => (
                 ReferenceRole::Type,
                 &file.typescript_declared_signature_type_parameters,
-                &mut result.deferred_typescript_declared_signature_type_parameters,
             ),
-            ScopedParameterReads::TypeScriptInference => (
-                ReferenceRole::Type,
-                &file.typescript_inference_parameters,
-                &mut result.deferred_typescript_inference_parameters,
-            ),
+            ScopedParameterReads::TypeScriptInference => {
+                (ReferenceRole::Type, &file.typescript_inference_parameters)
+            }
             _ => return,
         };
         for reference in file.facts.references() {
@@ -205,7 +227,7 @@ impl<'source> Index<'source> {
                 self.checked_parameter_use(file, reference.target, role, parameters, work)
             {
                 result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
-                pending.push(occurrence);
+                result.occurrences.push(occurrence);
             }
         }
     }
@@ -264,36 +286,31 @@ impl<'source> Index<'source> {
         Some(occurrence)
     }
 
-    pub(super) fn resolve_javascript_wrapped_arrow_reads(
+    pub(super) fn javascript_wrapped_arrow_reads(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self
-            .files
-            .values()
-            .filter(|file| !file.javascript_arrow_wrapped_parameters.is_empty())
-        {
-            let mut bodies = BTreeMap::new();
-            for &(scope, body) in file.facts.javascript_wrapped_arrow_bodies() {
-                work.charge();
-                bodies.insert(scope, body);
-            }
-            for reference in file.facts.references() {
-                work.charge();
-                if reference.role == ReferenceRole::Read
-                    && !file.members.contains_key(&reference.target)
-                    && let Some(occurrence) =
-                        self.javascript_wrapped_arrow_read(file, reference.target, &bodies, work)
-                {
-                    result.occurrences.push(occurrence);
-                    result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
-                }
+        if file.javascript_arrow_wrapped_parameters.is_empty() {
+            return;
+        }
+        let mut bodies = BTreeMap::new();
+        for &(scope, body) in file.facts.javascript_wrapped_arrow_bodies() {
+            work.charge();
+            bodies.insert(scope, body);
+        }
+        for reference in file.facts.references() {
+            work.charge();
+            if reference.role == ReferenceRole::Read
+                && !file.members.contains_key(&reference.target)
+                && let Some(occurrence) =
+                    self.javascript_wrapped_arrow_read(file, reference.target, &bodies, work)
+            {
+                result.occurrences.push(occurrence);
+                result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
             }
         }
-        result.javascript_wrapped_arrow_read_start =
-            (result.occurrences.len() > start).then_some(start);
     }
 
     fn javascript_wrapped_arrow_read(

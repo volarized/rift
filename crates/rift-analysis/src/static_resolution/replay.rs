@@ -7,7 +7,9 @@ pub(super) mod codec;
 mod ecmascript_tier;
 pub(super) mod lookups;
 mod occurrences;
+pub(super) mod packages;
 mod probes;
+pub(super) mod python;
 mod retained_size;
 mod shared_map;
 mod units;
@@ -28,10 +30,11 @@ use rift_syntax::{
 use crate::analyzer::module::{CargoManifests, CargoTargets, ManifestChanges};
 use crate::{ModulePlacementInput, RustTarget};
 
-use super::javascript::{AssignedMemberSite, ModuleContext};
-use super::javascript_parameters::ParameterReads;
+use super::javascript::ModuleContext;
 use super::javascript_scopes::Scopes;
+use super::javascript_stages::{EcmaScriptPasses, EcmaScriptStep, valid_steps};
 use super::occurrence_rows::{PRIMARY_ROWS_HEADER, PrimaryRows, hidden_usage_charge, shrink_spare};
+use super::python_edges::{PythonPasses, PythonStep};
 use super::rust::{
     Imports, ModuleSelection, PreparedMembers, PreparedReturns, PreparedRust, PriorModules,
     RustLate, RustLateInputs, StatedRows,
@@ -48,6 +51,7 @@ use changed_rows::ChangedRows;
 use ecmascript_tier::EcmascriptTier;
 use lookups::{Asking, Interned, TableGroup, TableName};
 use occurrences::Occurrences;
+use packages::{JavaScriptContext, PackageQuestion};
 use probes::Probes;
 use serde::{Deserialize, Serialize};
 use units::{UnitClaim, UnitLedger, UnitStamp, Units};
@@ -173,6 +177,32 @@ fn record<R>(
         },
         resolve,
     )
+}
+
+/// Runs what the file at `path` adds to the tables at one stage, and lists what it read
+/// for `Askers::register`: every question put to a table, misses included, and every file
+/// it read or whose declaration a row it got names. The file at `path` itself is left out,
+/// since each of its steps runs again after an edit of it.
+///
+/// There is no list for a step that went through all files or read more files than one
+/// step can list. Such a step runs in every publication.
+///
+/// The tables must not change while steps of one stage run, and `interned` is that stage's.
+pub(super) fn record_step<R>(
+    path: &str,
+    interned: &Arc<Interned>,
+    run: impl FnOnce() -> R,
+) -> (R, Option<Questions>) {
+    let (result, mut reads) = Recording::run(
+        Reads {
+            path: path.to_owned(),
+            asking: Asking::filling(interned),
+            ..Reads::default()
+        },
+        run,
+    );
+    let questions = (!reads.uncached).then(|| reads.questions());
+    (result, questions)
 }
 
 fn unrecorded<R>(resolve: impl FnOnce() -> R) -> (R, usize) {
@@ -434,12 +464,6 @@ impl Source {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct JavaScriptContext {
-    modules: ModuleContext,
-    owners: super::external::JavaScriptOwners,
-}
-
 /// Rust resolution indexes crate names and members across the selected Rust files. Reuse
 /// requires the same complete selection for those namespace lookups.
 #[derive(Debug, PartialEq)]
@@ -602,11 +626,7 @@ impl PrimaryWitness {
 }
 
 impl Entry {
-    fn capture(
-        file: &File<'_>,
-        result: &FileResolution<'_>,
-        mut reads: Reads,
-    ) -> Option<Arc<Self>> {
+    fn capture(file: &File<'_>, result: &FileResolution, mut reads: Reads) -> Option<Arc<Self>> {
         if reads.uncached {
             return None;
         }
@@ -638,17 +658,43 @@ impl Entry {
         Some(Arc::new(entry))
     }
 
-    /// Lists what a restored pass read. What it asked the tables of its language is not
-    /// stored.
-    fn list_restored(&mut self, language: Option<ShippedLanguage>) {
+    /// What the pass asked the package manifests; `None` when it also asked a table, whose
+    /// questions are not stored, or keeps no list.
+    fn package_questions(&self) -> Option<Vec<PackageQuestion>> {
+        let mut asked = Vec::new();
+        for question in self.questions.as_slice() {
+            match question.as_ref() {
+                Question::Package(question) => asked.push(question.clone()),
+                Question::File(_) | Question::Unit(_) | Question::Unplaced(_) => {}
+                Question::Row(..)
+                | Question::Present(..)
+                | Question::Below(..)
+                | Question::Whole(_)
+                | Question::Unlisted(_) => return None,
+            }
+        }
+        Some(asked)
+    }
+
+    /// Lists what a restored pass read, with the stored questions to the package manifests.
+    /// Without these the pass asked the tables of its language something that is not stored.
+    fn list_restored(
+        &mut self,
+        packages: Option<Vec<PackageQuestion>>,
+        language: Option<ShippedLanguage>,
+    ) {
         let files = self.files.iter().map(Arc::clone);
         let targets = self
             .targets
             .iter()
             .map(|read| (&read.reference, read.expected.as_ref()));
         let mut questions = read_questions(files, targets);
-        let group = language.and_then(TableGroup::of);
-        questions.extend(group.map(|group| Arc::new(Question::Unlisted(group))));
+        if let Some(packages) = packages {
+            questions.extend(packages.into_iter().map(Question::Package).map(Arc::new));
+        } else {
+            let group = language.and_then(TableGroup::of);
+            questions.extend(group.map(|group| Arc::new(Question::Unlisted(group))));
+        }
         self.questions = questions.into();
     }
 
@@ -664,7 +710,7 @@ impl Entry {
             file.document.placement.unit(),
             &self.primary.source_identity,
             &self.targets,
-            [Some(&mut rows), None, None, None],
+            [Some(&mut rows), None],
         );
         Some(HeldPrimary {
             rows: (!rows.is_empty()).then(|| Arc::new(rows)),
@@ -791,20 +837,20 @@ impl Entry {
         Some(Cow::Owned(entry))
     }
 
-    pub(super) fn append_after_primary<'source>(
+    pub(super) fn append_after_primary(
         &self,
-        file: &File<'source>,
+        file: &File<'_>,
         resolution: &mut StaticResolution,
-    ) -> Option<DeferredReferences<'source>> {
+    ) -> Option<DeferredReferences> {
         self.primary
             .append_into(file, &self.targets, resolution, false)
     }
 
-    fn append_into<'source>(
+    fn append_into(
         &self,
-        file: &File<'source>,
+        file: &File<'_>,
         resolution: &mut StaticResolution,
-    ) -> Option<DeferredReferences<'source>> {
+    ) -> Option<DeferredReferences> {
         self.primary
             .append_into(file, &self.targets, resolution, true)
     }
@@ -1174,6 +1220,12 @@ pub(crate) struct StaticReplay {
     pub(super) askers: Askers,
     /// What the Rust tables answered to the questions in `askers`.
     answers: Answers,
+    /// The Python tables of this publication. Its steps that fill them are in `askers`.
+    python: Option<Arc<python::PythonTables>>,
+    /// How many of those steps this publication ran.
+    pub(crate) python_steps: usize,
+    /// How many of their rows differ from the previous publication.
+    python_rows: usize,
     units: Box<[UnitStamp]>,
     rust_references: BTreeMap<(ProjectPath, RustReferencePass), RustPathEntry>,
     /// The charge of the held passes beside what they share.
@@ -1187,6 +1239,10 @@ pub(crate) struct StaticReplay {
     pub(crate) reused: usize,
     #[cfg(test)]
     pub(crate) reused_rust: usize,
+    #[cfg(test)]
+    pub(crate) reused_python: usize,
+    #[cfg(test)]
+    pub(crate) recomputed_python: usize,
     #[cfg(test)]
     pub(crate) restored: usize,
     #[cfg(test)]
@@ -1222,6 +1278,10 @@ pub(crate) struct StaticReplay {
     pub(crate) recomputed_rust_late: usize,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each states whether one independent part of the previous record holds"
+)]
 pub(super) struct Replay<'index, 'source> {
     previous: Option<&'index StaticReplay>,
     changed: BTreeSet<ProjectPath>,
@@ -1230,7 +1290,11 @@ pub(super) struct Replay<'index, 'source> {
     /// The steps that run again. Each keeps its number when its new result is held.
     pending: BTreeSet<Asker>,
     checks: GraphChecks<'index, 'source>,
-    javascript_matches: bool,
+    /// Whether a held ECMAScript pass can give its result again: the package manifests
+    /// answer as before, or the steps they answer differently are known.
+    javascript_replays: bool,
+    /// How many steps get another answer from the package manifests.
+    differing_packages: usize,
     /// Whether a held Rust pass can give its result again: the tables answer as before, or
     /// `differing` names every question they answer differently.
     rust_replays: bool,
@@ -1238,11 +1302,16 @@ pub(super) struct Replay<'index, 'source> {
     differing_steps: usize,
     /// The index whose questions the answers of `current` belong to.
     answered: Askers,
+    /// Whether the Python tables come from those of the previous publication, so that every
+    /// row that differs is known.
+    python_matches: bool,
     reuse_primary_selection: bool,
     reused_declarations: usize,
     current: StaticReplay,
     reused: usize,
     reused_rust: usize,
+    reused_python: usize,
+    recomputed_python: usize,
     restored: usize,
     reused_rust_paths: usize,
     /// Rust primary passes evaluated in this publication.
@@ -1293,6 +1362,8 @@ pub(super) struct Succession {
     /// The rows that differ in the tables updated from the previous publication, and which
     /// tables these are.
     pub(super) rows: Arc<ChangedRows>,
+    /// The Python tables, built with the steps that `askers` lists.
+    pub(super) python: Option<python::PythonSuccession>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1432,8 +1503,8 @@ pub(super) enum FileWorkOrigin {
 /// A replay worker returns its immutable payload for the ordered join to expand.
 /// Keep the computed run's existing inline storage to avoid one allocation per cold file.
 #[allow(clippy::large_enum_variant)]
-pub(super) enum FileOutput<'source> {
-    Computed(FileResolution<'source>, Option<Arc<Entry>>, usize),
+pub(super) enum FileOutput {
+    Computed(FileResolution, Option<Arc<Entry>>, usize),
     Held(Arc<Entry>, FileWorkOrigin, HeldPrimary),
 }
 
@@ -1442,7 +1513,7 @@ pub(super) struct HeldPrimary {
     shared: bool,
 }
 
-impl FileOutput<'_> {
+impl FileOutput {
     fn held(entry: Arc<Entry>, origin: FileWorkOrigin, file: &File<'_>) -> Option<Self> {
         let rows = entry.primary_chunk(file)?;
         Some(Self::Held(entry, origin, rows))
@@ -1529,10 +1600,11 @@ impl<'index, 'source> Replay<'index, 'source> {
             shifted,
             askers,
             rows,
+            python,
         } = succession;
         let javascript = JavaScriptContext {
             modules: index.javascript.context(),
-            owners: index.owners.javascript_owners(),
+            packages: index.owners.npm_packages(),
         };
         let rust = RustContext::captured(namespace, shared);
         let mut declarations = BTreeMap::new();
@@ -1570,12 +1642,18 @@ impl<'index, 'source> Replay<'index, 'source> {
         let (scopes, scope_bytes) = StaticReplay::retain_scopes(index, &sources);
         let (rust_tables, table_bytes) =
             StaticReplay::retain_rust_tables(index, rust.as_ref(), previous);
-        let javascript_matches =
-            previous.is_some_and(|previous| previous.javascript.as_ref() == Some(&javascript));
+        let differing_packages = previous.and_then(|previous| {
+            let earlier = previous.javascript.as_ref()?;
+            earlier.differing(&javascript, &previous.askers)
+        });
+        let javascript_replays = differing_packages.is_some();
         let rust_matches = previous.is_some_and(|previous| {
             previous.shares_rust_context(rust.as_ref(), &rust_paths, &changed, &shifted)
         });
-        let mut stale = BTreeSet::new();
+        let python_rows = python.as_ref().and_then(|python| python.changed.as_ref());
+        let python_matches = python_rows.is_some();
+        let mut stale = differing_packages.unwrap_or_default();
+        let differing_packages = stale.len();
         let mut differing = Differing::default();
         let rust_replays = rust_matches
             || previous
@@ -1599,10 +1677,13 @@ impl<'index, 'source> Replay<'index, 'source> {
                 });
         let checks = GraphChecks::new(
             index,
-            previous.filter(|_| javascript_matches || rust_replays),
+            previous.filter(|_| javascript_replays || rust_replays || python_matches),
             &changed,
             &mut stale,
         );
+        if let (Some(previous), Some(rows)) = (previous, python_rows) {
+            stale.extend(previous.askers.of_rows(rows, |_, _| None));
+        }
         let changed_inputs = changed
             .len()
             .saturating_add(checks.invalid_reads)
@@ -1613,6 +1694,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let base_bytes = declaration_bytes
             .saturating_add(scope_bytes)
             .saturating_add(table_bytes)
+            .saturating_add(python.as_ref().map_or(0, |python| python.tables.bytes()))
             .saturating_add(2 * std::mem::size_of::<usize>());
         let interned = Arc::new(Interned::beside(&askers));
         let mut replay = Self {
@@ -1621,11 +1703,13 @@ impl<'index, 'source> Replay<'index, 'source> {
             shifted: shifted.len(),
             pending: BTreeSet::new(),
             checks,
-            javascript_matches,
+            javascript_replays,
+            differing_packages,
             rust_replays,
             differing_steps: differing.steps.len(),
             differing,
             answered: Askers::default(),
+            python_matches,
             reuse_primary_selection,
             reused_declarations,
             current: StaticReplay {
@@ -1639,10 +1723,15 @@ impl<'index, 'source> Replay<'index, 'source> {
                 declarations,
                 scopes,
                 askers,
+                python_steps: python.as_ref().map_or(0, |python| python.steps),
+                python_rows: python_rows.map_or(0, changed_rows::ChangedRows::len),
+                python: python.map(|python| python.tables),
                 ..StaticReplay::default()
             },
             reused: 0,
             reused_rust: 0,
+            reused_python: 0,
+            recomputed_python: 0,
             restored: 0,
             reused_rust_paths: 0,
             rust_recomputed: 0,
@@ -1695,16 +1784,16 @@ impl<'index, 'source> Replay<'index, 'source> {
         for path in &self.changed {
             again.extend(previous.steps_of(path));
         }
-        if !self.javascript_matches || !self.rust_replays {
+        if !self.javascript_replays || !self.rust_replays || !self.python_matches {
             let differs = |path: &ProjectPath| {
                 let file = self.index.files.0.get(path.as_str());
-                file.and_then(|file| file.language).is_none_or(|language| {
-                    if language.is_ecmascript() {
-                        !self.javascript_matches
-                    } else {
-                        language == ShippedLanguage::Rust && !self.rust_replays
-                    }
-                })
+                file.and_then(|file| file.language)
+                    .is_none_or(|language| match language {
+                        language if language.is_ecmascript() => !self.javascript_replays,
+                        ShippedLanguage::Rust => !self.rust_replays,
+                        ShippedLanguage::Python => !self.python_matches,
+                        _ => false,
+                    })
             };
             let primary = previous.entries.keys().map(|path| (path, Pass::Primary));
             let deferred = previous.rust_references.keys();
@@ -1720,6 +1809,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             let pass = match asker.step {
                 Step::Primary => Pass::Primary,
                 Step::Rust(pass) => Pass::Rust(pass),
+                Step::Table(_) => continue,
             };
             if self.current.take(&asker.path, pass).is_some() {
                 let asked = previous.askers.questions(&asker);
@@ -1779,7 +1869,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                     let late = held.and_then(|held| held.late.as_ref());
                     late.and_then(|late| late.output.following(&moved))
                 }
-                Step::Primary => None,
+                Step::Primary | Step::Table(_) => None,
             };
             Some((asker, entry, rows, late))
         };
@@ -1799,14 +1889,16 @@ impl<'index, 'source> Replay<'index, 'source> {
                         }
                     }
                 }
+                Step::Table(_) => continue,
             }
             self.following_rows.extend(rows);
             self.following.insert(asker.path.clone());
         }
     }
 
-    /// The Rust files the input leaves to the previous publication: those outside its
-    /// resolution paths whose recorded passes all replay with the rows they had there.
+    /// The Rust and Python files the input leaves to the previous publication: those outside
+    /// its resolution paths whose recorded passes all replay with the rows they had there. No
+    /// Python file when the Python tables were built anew.
     ///
     /// `previous` is the publication of the base here, never an earlier one of the overlay:
     /// a file that differs since the overlay's first edit would count as left to the base.
@@ -1814,8 +1906,8 @@ impl<'index, 'source> Replay<'index, 'source> {
     /// A source several crates compile is never left out: its uses in the other crates come
     /// from a pass that keeps no record and runs for every publication. Neither is a file
     /// that names a module with another place now: its rows differ in that place.
-    pub(super) fn rust_left_to_base(&self) -> BTreeSet<&'source str> {
-        if self.previous.is_none() || !self.rust_replays {
+    pub(super) fn left_to_base(&self) -> BTreeSet<&'source str> {
+        if self.previous.is_none() || !(self.rust_replays || self.python_matches) {
             return BTreeSet::new();
         }
         let shared = self
@@ -1831,11 +1923,18 @@ impl<'index, 'source> Replay<'index, 'source> {
             .iter()
             .filter(|(_, file)| {
                 let path = file.document.path;
-                file.language == Some(ShippedLanguage::Rust)
-                    && !self.index.rust_input.resolves_rust(path)
+                let held = match file.language {
+                    Some(ShippedLanguage::Rust) => {
+                        self.rust_replays && !shared.contains(path) && self.current.holds_rust(path)
+                    }
+                    // One entry holds every pass of a Python file.
+                    Some(ShippedLanguage::Python) => {
+                        self.python_matches && self.current.entries.contains_key(path)
+                    }
+                    _ => false,
+                };
+                held && !self.index.rust_input.resolves(path)
                     && !self.changed.contains(path.as_str())
-                    && !shared.contains(path)
-                    && self.current.holds_rust(path)
                     && !self.following.contains(path)
             })
             .map(|(&path, _)| path)
@@ -1853,11 +1952,12 @@ impl<'index, 'source> Replay<'index, 'source> {
         &self,
         file: &File<'source>,
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
-    ) -> FileOutput<'source> {
+    ) -> FileOutput {
         let path = file.document.path;
         let context_matches = match file.language {
-            Some(language) if language.is_ecmascript() => Some(self.javascript_matches),
+            Some(language) if language.is_ecmascript() => Some(self.javascript_replays),
             Some(ShippedLanguage::Rust) if self.current.rust.is_some() => Some(self.rust_replays),
+            Some(ShippedLanguage::Python) => Some(self.python_matches),
             _ => None,
         };
         let Some(context_matches) =
@@ -1903,14 +2003,14 @@ impl<'index, 'source> Replay<'index, 'source> {
         &self,
         file: &File<'source>,
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
-    ) -> FileOutput<'source> {
+    ) -> FileOutput {
         let (result, location_hits) =
             unrecorded(|| self.index.resolve_file_apart(file, edge_calls));
         FileOutput::Computed(result, None, location_hits)
     }
 
     /// Counts which computed files produced rows without collecting per-file traces.
-    pub(super) fn observe_primary(&mut self, file: &File<'_>, output: &FileOutput<'_>) {
+    pub(super) fn observe_primary(&mut self, file: &File<'_>, output: &FileOutput) {
         let Some(measures) = self.primary.for_language(file.language) else {
             return;
         };
@@ -1936,19 +2036,10 @@ impl<'index, 'source> Replay<'index, 'source> {
                         measures.unrecorded_location_hits.saturating_add(*hits);
                 }
                 let output = &apart.resolution;
-                let emitted = !output.occurrences.is_empty()
-                    || !output.external.is_empty()
-                    || !output.deferred_literal_containment.is_empty()
-                    || !output.deferred_scoped_javascript_lexical.is_empty()
-                    || !output.deferred_typescript_union_properties.is_empty();
+                let emitted = !output.occurrences.is_empty() || !output.external.is_empty();
                 let deferred = apart.deferred_references.is_some()
                     || !output.rust_call_parent_sites.is_empty()
-                    || !output.deferred_python_class_qualifiers.is_empty()
-                    || !output.deferred_python_import_qualifiers.is_empty()
-                    || !output.rust_extern_candidates.is_empty()
-                    || !output.javascript_lexical_alias_candidates.is_empty()
-                    || !output.javascript_assigned_members.is_empty()
-                    || !output.typescript_namespace_type_sites.is_empty();
+                    || !output.rust_extern_candidates.is_empty();
                 measures.emitted += usize::from(emitted);
                 measures.deferred += usize::from(deferred);
                 measures.without_rows_or_deferrals += usize::from(!emitted && !deferred);
@@ -1966,7 +2057,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         macro_imports: Vec<ByteRange>,
         work: &mut Work,
         resolution: &mut StaticResolution,
-    ) -> Option<DeferredReferences<'source>> {
+    ) -> Option<DeferredReferences> {
         let path = file.document.path;
         let before = work.used;
         let index = self.index;
@@ -1999,7 +2090,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 file.document.placement.unit(),
                 &entry.primary.source_identity,
                 &entry.targets,
-                [Some(&mut rows), None, None, None],
+                [Some(&mut rows), None],
             );
             let found = rows
                 .into_iter()
@@ -2053,7 +2144,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         macro_imports: Vec<ByteRange>,
         work: &mut Work,
         resolution: &mut StaticResolution,
-    ) -> Option<DeferredReferences<'source>> {
+    ) -> Option<DeferredReferences> {
         let path = file.document.path;
         let pass = RustReferencePass::MacroImports;
         let before = work.used;
@@ -2229,6 +2320,9 @@ impl<'index, 'source> Replay<'index, 'source> {
         }
         self.reused_rust += usize::from(reused && rust);
         self.rust_recomputed += usize::from(!reused && rust);
+        let python = file.language == Some(ShippedLanguage::Python);
+        self.reused_python += usize::from(reused && python);
+        self.recomputed_python += usize::from(!reused && python);
         self.reused += usize::from(reused);
         self.recomputed += usize::from(!reused);
         let Some(mut entry) = entry else {
@@ -2514,6 +2608,8 @@ impl<'index, 'source> Replay<'index, 'source> {
             operation = "analysis.static_replay",
             reused_files = self.reused,
             reused_rust_files = self.reused_rust,
+            reused_python_files = self.reused_python,
+            recomputed_python_files = self.recomputed_python,
             restored_files = self.restored,
             reused_rust_path_files = self.reused_rust_paths,
             reused_declaration_files = self.reused_declarations,
@@ -2564,10 +2660,16 @@ impl<'index, 'source> Replay<'index, 'source> {
             questions = self.current.askers.len(),
             retained_question_bytes = self.current.askers.bytes(),
             retained_answer_bytes = self.current.answers.bytes(),
+            rust_replays = self.rust_replays,
+            rust_answers_held = self.current.answers.are_held(),
             differing_steps = self.differing_steps,
+            differing_package_steps = self.differing_packages,
             unplaced_declarations = self.current.askers.unplaced().len(),
             carried_graph_reads = self.checks.carried_graph_reads,
             reused_primary_selection = self.reuse_primary_selection,
+            python_table_steps = self.current.python_steps,
+            changed_python_rows = self.current.python_rows,
+            retained_python_table_bytes = self.current.python.as_ref().map_or(0, |python| python.bytes()),
             primary = ?self.primary,
             "Resolved captured static sources"
         );
@@ -2576,6 +2678,10 @@ impl<'index, 'source> Replay<'index, 'source> {
             reused: self.reused,
             #[cfg(test)]
             reused_rust: self.reused_rust,
+            #[cfg(test)]
+            reused_python: self.reused_python,
+            #[cfg(test)]
+            recomputed_python: self.recomputed_python,
             #[cfg(test)]
             restored: self.restored,
             #[cfg(test)]
@@ -2639,7 +2745,7 @@ impl StaticReplay {
             return false;
         };
         let mut reached = None;
-        while let Some(Deferred::Rust { pass, .. }) = &entry.primary.deferred {
+        while let Some(Deferred { pass, .. }) = &entry.primary.deferred {
             // The passes of one file run in their declared order.
             if reached.is_some_and(|reached| *pass <= reached) {
                 return false;
@@ -2676,6 +2782,7 @@ impl StaticReplay {
                 let held = self.rust_references.get(&(asker.path.clone(), pass))?;
                 Some(&held.result)
             }
+            Step::Table(_) => None,
         }
     }
 
@@ -2951,6 +3058,7 @@ impl StaticReplay {
                 .get()
                 .map(|namespaces| Arc::clone(&namespaces.changed_rows))
                 .unwrap_or_default(),
+            python: None,
         }
     }
 
@@ -3000,6 +3108,19 @@ impl StaticReplay {
         const INPUTS_PER_CHANGE: usize = 32;
         self.bytes >= RETAINED_BYTES_MAX - HEADROOM
             && changed_inputs <= (files / INPUTS_PER_CHANGE).max(1)
+    }
+
+    /// How many member writes of a file have a receiver to look up, and how many members its
+    /// classes write through their own receiver.
+    #[cfg(test)]
+    pub(crate) fn python_member_writes(&self, path: &str) -> Option<(usize, usize)> {
+        self.python.as_ref()?.member_writes(path)
+    }
+
+    /// Leaves the next publication without Python tables to start from.
+    #[cfg(test)]
+    pub(crate) fn forget_python_tables(&mut self) {
+        self.python = None;
     }
 
     #[cfg(test)]
@@ -3178,9 +3299,6 @@ struct Primary {
     rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
     external: Vec<ExternalOccurrence>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,
-    lexical_alias_candidates: Option<Vec<StaticCall>>,
-    assigned_members: Option<Vec<AssignedMemberSite>>,
-    namespace_type_sites: Option<Vec<ByteRange>>,
     extern_candidates: Option<Vec<StaticCall>>,
     call_parent_sites: Option<BTreeSet<ByteRange>>,
     edge_calls: Option<EdgeCallCoverage>,
@@ -3188,34 +3306,41 @@ struct Primary {
     analyzed_sources: usize,
     unresolved_sites: usize,
     deferred: Option<Deferred>,
+    /// The later stages of a JavaScript or TypeScript file. Their rows are the second group
+    /// of `occurrences`.
+    ecmascript: Option<EcmaScriptLater>,
+    /// The later stages of a Python file. Their rows are the second group of `occurrences`.
+    /// No artifact holds a Python file.
+    #[serde(skip)]
+    python: Option<PythonLater>,
+}
+
+#[derive(Debug, Clone)]
+struct PythonLater {
+    steps: Vec<PythonStep>,
+    external: Vec<ExternalOccurrence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-enum Deferred {
-    JavaScript {
-        reads: ParameterReads,
-        file_module: bool,
-    },
-    Rust {
-        pass: RustReferencePass,
-        macro_imports: Vec<ByteRange>,
-    },
+struct EcmaScriptLater {
+    steps: Vec<EcmaScriptStep>,
+    external: Vec<ExternalOccurrence>,
+}
+
+/// The first deferred reference pass of a Rust file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Deferred {
+    pass: RustReferencePass,
+    macro_imports: Vec<ByteRange>,
 }
 
 impl Deferred {
-    fn replay<'source>(self) -> DeferredReferences<'source> {
-        match self {
-            Self::JavaScript { reads, file_module } => {
-                DeferredReferences::EcmaScriptParameters { reads, file_module }
-            }
-            Self::Rust {
-                pass,
-                macro_imports,
-            } => DeferredReferences::Rust {
-                pass,
-                macro_imports,
-            },
+    fn replay(self) -> DeferredReferences {
+        DeferredReferences::Rust {
+            pass: self.pass,
+            macro_imports: self.macro_imports,
         }
     }
 }
@@ -3223,36 +3348,42 @@ impl Deferred {
 impl Primary {
     fn capture(
         file: &File<'_>,
-        result: &FileResolution<'_>,
+        result: &FileResolution,
         probes: &[Arc<GraphRead>],
     ) -> Option<Self> {
-        let deferred = match &result.deferred_references {
-            Some(DeferredReferences::EcmaScriptParameters { reads, file_module }) => {
-                Some(Deferred::JavaScript {
-                    reads: reads.clone(),
-                    file_module: *file_module,
-                })
+        let (mut deferred, mut ecmascript, mut python) = (None, None, None);
+        let later: &[StaticOccurrence] = match &result.deferred_references {
+            Some(DeferredReferences::EcmaScript(passes)) => {
+                ecmascript = Some(EcmaScriptLater {
+                    steps: passes.steps().to_vec(),
+                    external: passes.external().to_vec(),
+                });
+                passes.rows()
+            }
+            Some(DeferredReferences::Python(passes)) => {
+                python = Some(PythonLater {
+                    steps: passes.steps().to_vec(),
+                    external: passes.external().to_vec(),
+                });
+                passes.rows()
             }
             Some(DeferredReferences::Rust {
                 pass,
                 macro_imports,
-            }) => Some(Deferred::Rust {
-                pass: *pass,
-                macro_imports: macro_imports.clone(),
-            }),
-            None => None,
-            _ => return None,
+            }) => {
+                deferred = Some(Deferred {
+                    pass: *pass,
+                    macro_imports: macro_imports.clone(),
+                });
+                &[]
+            }
+            None => &[],
         };
         let resolution = &result.resolution;
         let unit = file.document.placement.unit();
         let source_identity = file.document.facts.source_identity()?.clone();
         let occurrences = Occurrences::capture(
-            [
-                resolution.occurrences.unsealed(),
-                &resolution.deferred_literal_containment,
-                &resolution.deferred_scoped_javascript_lexical,
-                &resolution.deferred_typescript_union_properties,
-            ],
+            [resolution.occurrences.unsealed(), later],
             unit,
             &source_identity,
             probes,
@@ -3264,14 +3395,6 @@ impl Primary {
             external: resolution.external.clone(),
             external_references: one_unit(&resolution.external_references, file.document.path)
                 .ok()?,
-            lexical_alias_candidates: one_unit(
-                &resolution.javascript_lexical_alias_candidates,
-                unit,
-            )
-            .ok()?,
-            assigned_members: one_unit(&resolution.javascript_assigned_members, unit).ok()?,
-            namespace_type_sites: one_unit(&resolution.typescript_namespace_type_sites, unit)
-                .ok()?,
             extern_candidates: one_unit(&resolution.rust_extern_candidates, unit).ok()?,
             call_parent_sites: one_unit(&resolution.rust_call_parent_sites, unit).ok()?,
             edge_calls: one_unit(&resolution.edge_calls, unit).ok()?,
@@ -3279,6 +3402,8 @@ impl Primary {
             analyzed_sources: resolution.analyzed_sources,
             unresolved_sites: resolution.unresolved_sites,
             deferred,
+            ecmascript,
+            python,
         })
     }
 
@@ -3294,30 +3419,28 @@ impl Primary {
                     _ => true,
                 }
         };
+        let external = |external: &ExternalOccurrence| {
+            let span = external.binding.range();
+            external.binding.unit() == unit
+                && external.source_identity == self.source_identity
+                && codec::valid_range(source, span.start(), span.end())
+                && range(&external.callee_range)
+        };
         self.occurrences.valid(source, probes)
-            && self.external.iter().all(|external| {
-                let span = external.binding.range();
-                external.binding.unit() == unit
-                    && external.source_identity == self.source_identity
-                    && codec::valid_range(source, span.start(), span.end())
-                    && range(&external.callee_range)
-            })
+            && self.external.iter().all(external)
+            && self
+                .ecmascript
+                .as_ref()
+                .map_or(self.occurrences.later_len() == 0, |later| {
+                    valid_steps(&later.steps, self.occurrences.later_len())
+                        && later.external.iter().all(external)
+                })
             && self
                 .external_references
                 .iter()
                 .flatten()
                 .all(|reference| range(&reference.target))
-            && self.lexical_alias_candidates.iter().flatten().all(call)
             && self.extern_candidates.iter().flatten().all(call)
-            && self
-                .assigned_members
-                .iter()
-                .flatten()
-                .all(|site| match site {
-                    AssignedMemberSite::Call(site) => call(site),
-                    AssignedMemberSite::Read(site) => range(site),
-                })
-            && self.namespace_type_sites.iter().flatten().all(range)
             && self.call_parent_sites.iter().flatten().all(range)
             && self
                 .edge_calls
@@ -3326,37 +3449,28 @@ impl Primary {
             && self
                 .deferred
                 .as_ref()
-                .is_none_or(|deferred| match deferred {
-                    Deferred::JavaScript { reads, .. } => {
-                        reads.functions.iter().chain(&reads.methods).all(range)
-                    }
-                    Deferred::Rust { macro_imports, .. } => macro_imports.iter().all(range),
-                })
+                .is_none_or(|deferred| deferred.macro_imports.iter().all(range))
     }
 
-    fn append_into<'source>(
+    fn append_into(
         &self,
-        file: &File<'source>,
+        file: &File<'_>,
         probes: &[Arc<GraphRead>],
         resolution: &mut StaticResolution,
         include_primary: bool,
-    ) -> Option<DeferredReferences<'source>> {
+    ) -> Option<DeferredReferences> {
         let unit = file.document.placement.unit();
         let mut primary = Vec::with_capacity(if include_primary {
             self.occurrences.primary_len()
         } else {
             0
         });
+        let mut later = Vec::new();
         self.occurrences.append(
             unit,
             &self.source_identity,
             probes,
-            [
-                include_primary.then_some(&mut primary),
-                Some(&mut resolution.deferred_literal_containment),
-                Some(&mut resolution.deferred_scoped_javascript_lexical),
-                Some(&mut resolution.deferred_typescript_union_properties),
-            ],
+            [include_primary.then_some(&mut primary), Some(&mut later)],
         );
         if include_primary {
             resolution.occurrences.append(&mut primary);
@@ -3369,21 +3483,6 @@ impl Primary {
             &mut resolution.external_references,
             file.document.path,
             self.external_references.as_ref(),
-        );
-        append_unit(
-            &mut resolution.javascript_lexical_alias_candidates,
-            unit,
-            self.lexical_alias_candidates.as_ref(),
-        );
-        append_unit(
-            &mut resolution.javascript_assigned_members,
-            unit,
-            self.assigned_members.as_ref(),
-        );
-        append_unit(
-            &mut resolution.typescript_namespace_type_sites,
-            unit,
-            self.namespace_type_sites.as_ref(),
         );
         append_unit(
             &mut resolution.rust_extern_candidates,
@@ -3407,6 +3506,21 @@ impl Primary {
             for (&kind, &count) in &self.omitted {
                 coverage.add_omission(kind, count);
             }
+        }
+        if let Some(ecmascript) = &self.ecmascript {
+            return Some(DeferredReferences::EcmaScript(EcmaScriptPasses::new(
+                ecmascript.steps.clone(),
+                later,
+                ecmascript.external.clone(),
+            )));
+        }
+        if let Some(python) = &self.python {
+            return Some(DeferredReferences::Python(PythonPasses::new(
+                unit.clone(),
+                python.steps.clone(),
+                later,
+                python.external.clone(),
+            )));
         }
         self.deferred.clone().map(Deferred::replay)
     }

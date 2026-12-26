@@ -67,7 +67,11 @@ fn answer<'table>(
         Question::Present(_, key) => Answer::presence(table.row_at(key).is_some()),
         Question::Below(_, prefix) => Answer::presence(table.below(prefix)),
         Question::Whole(_) => Answer::Found(table.every_row().into()),
-        Question::File(_) | Question::Unit(_) | Question::Unplaced(_) | Question::Unlisted(_) => {
+        Question::Package(_)
+        | Question::File(_)
+        | Question::Unit(_)
+        | Question::Unplaced(_)
+        | Question::Unlisted(_) => {
             return None;
         }
     })
@@ -269,7 +273,7 @@ impl Answers {
 }
 
 /// Runs `run` for each of `count` parts, on several workers where there are any.
-fn each_part<R: Send>(count: usize, run: impl Fn(usize) -> R + Send + Sync) -> Vec<R> {
+pub(super) fn each_part<R: Send>(count: usize, run: impl Fn(usize) -> R + Send + Sync) -> Vec<R> {
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};

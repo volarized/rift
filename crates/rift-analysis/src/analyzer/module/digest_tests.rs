@@ -64,14 +64,17 @@ fn anchors(
         ),
     )
     .expect("captured namespace");
-    identity_anchors_with_roots(
+    python_file_module(
         &input,
         &syntax,
-        path.as_str(),
         source,
         &roots,
         &BTreeSet::new(),
+        &BTreeSet::new(),
     )
+    .map_or_else(BTreeMap::new, |module| {
+        python_anchors(&input, &syntax, source, &module)
+    })
 }
 
 #[test]

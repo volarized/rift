@@ -10,7 +10,7 @@ use super::{
 };
 use crate::static_resolution::StaticResolution;
 
-const SOURCES: [(&str, &str); 2] = [
+const SOURCES: [(&str, &str); 3] = [
     (
         "main.ts",
         "import { z } from \"zod\";\n\
@@ -21,6 +21,14 @@ const SOURCES: [(&str, &str); 2] = [
          interface Box { open(): void; }\n",
     ),
     ("other.ts", "export function other() {}\n"),
+    // The property a type selects and the members `keyof` names join in later stages.
+    (
+        "types.d.ts",
+        "export interface Plain { safe: number; }\n\
+         export type Earlier = Plain[\"safe\"];\n\
+         export interface Routes { one: { response: number }; two: { response: string }; }\n\
+         export type Result<R extends keyof Routes> = Routes[R][\"response\"];\n",
+    ),
 ];
 const PACKAGE: [(&str, &str); 1] = [(
     "package.json",
@@ -159,4 +167,65 @@ fn stored_source_keys_require_the_current_placement_and_binding_admission() {
             "{member}"
         );
     }
+}
+
+/// The later stages of a file are stored with it. Stages that do not divide the stored rows
+/// refuse only their own file.
+#[test]
+fn stored_stages_divide_the_stored_rows_exactly() {
+    const FIRST: &str = "\"steps\":[{\"stage\":\"PropertySelectors\",\"rows\":";
+    let (_, artifacts, keys) = stored_rows();
+    let types = ProjectPath::new("types.d.ts").expect("fixture path");
+    let text = String::from_utf8(artifacts[&types].bytes.to_vec()).expect("textual row");
+    assert_eq!(text.matches(FIRST).count(), 1, "{text}");
+    for (changed, name) in [
+        (format!("{FIRST}1"), "more rows than stored"),
+        (
+            FIRST.replace("PropertySelectors", "ReturnedLocalCalls"),
+            "a later stage first",
+        ),
+    ] {
+        let mut supplied = artifacts.clone();
+        supplied.insert(
+            types.clone(),
+            crate::StaticReplayArtifact {
+                bytes: Arc::from(text.replace(FIRST, &changed).into_bytes()),
+                ..artifacts[&types].clone()
+            },
+        );
+        assert_eq!(restored_rows(&supplied, &keys), SOURCES.len() - 1, "{name}");
+    }
+}
+
+#[test]
+fn a_restored_pass_keeps_its_questions_to_the_package_manifests() {
+    const EDITED: [(&str, &str); 1] = [(
+        "package.json",
+        "{\"name\":\"app\",\"dependencies\":{\"zod\":\"npm:zod-next@^4\"}}",
+    )];
+    let (_, artifacts, keys) = stored_rows();
+    let parsed = parse_sources_with_keys(&SOURCES, &keys);
+    let restored = pass(&parsed, Some(&artifacts));
+    let restored = restored.replay.as_deref().expect("restored replay");
+    assert_eq!(restored.restored, SOURCES.len());
+    let mut edited = resolution_from_parsed(
+        "typescript",
+        &SOURCES,
+        &EDITED,
+        &parsed,
+        &|graph, documents, namespace| {
+            crate::static_resolution::resolve_reusing(
+                graph,
+                documents,
+                &[],
+                namespace,
+                Some(restored),
+            )
+        },
+    );
+    let cold = resolution_from_parsed("typescript", &SOURCES, &EDITED, &parsed, &resolve_unshared);
+    let replay = edited.replay.take().expect("new replay");
+    assert_eq!(format!("{edited:?}"), format!("{cold:?}"));
+    // Only the file that names the dependency runs again.
+    assert_eq!(replay.reused, SOURCES.len() - 1);
 }

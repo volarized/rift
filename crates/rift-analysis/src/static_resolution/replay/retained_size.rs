@@ -5,7 +5,7 @@ use rift_syntax::SyntaxFacts;
 use crate::analyzer::module::{CargoManifests, CargoTarget};
 
 use super::PRIMARY_ROWS_HEADER;
-use super::{Deferred, Entry, GraphRead, Primary, RustContext, Source, StaticReplay};
+use super::{Entry, GraphRead, Primary, RustContext, Source, StaticReplay};
 
 impl StaticReplay {
     #[expect(
@@ -47,9 +47,17 @@ impl StaticReplay {
             });
         let (javascript, tracker) = match &self.javascript {
             Some(context) => {
-                let (modules, tracker) = context.modules.retained_size(tracker);
-                let (owners, tracker) = context.owners.get_heap_size_with_tracker(tracker);
-                (modules.saturating_add(owners), tracker)
+                let (modules, tracker) = retained_arc_material(
+                    &context.modules,
+                    tracker,
+                    super::ModuleContext::retained_size,
+                );
+                let (packages, tracker) = retained_arc_material(
+                    &context.packages,
+                    tracker,
+                    super::super::external::NpmPackages::retained_size,
+                );
+                (modules.saturating_add(packages), tracker)
             }
             None => (0, tracker),
         };
@@ -129,6 +137,7 @@ impl StaticReplay {
                 .saturating_add(graph_reads)
                 .saturating_add(self.askers.bytes())
                 .saturating_add(self.answers.bytes())
+                .saturating_add(self.python.as_ref().map_or(0, |python| python.bytes()))
                 .saturating_add(units)
                 .saturating_add(rust_references)
                 .saturating_add(declarations)
@@ -320,11 +329,28 @@ impl Primary {
                 ));
             tracker = next;
         }
-        bytes = bytes.saturating_add(vec_bytes(&self.external));
+        let later = self.python.as_ref();
+        let ecmascript = self.ecmascript.as_ref();
+        bytes = bytes
+            .saturating_add(vec_bytes(&self.external))
+            .saturating_add(later.map_or(0, |later| {
+                later.steps.iter().fold(
+                    vec_bytes(&later.steps).saturating_add(vec_bytes(&later.external)),
+                    |bytes, step| bytes.saturating_add(step.heap_bytes()),
+                )
+            }))
+            .saturating_add(ecmascript.map_or(0, |later| {
+                vec_bytes(&later.steps).saturating_add(vec_bytes(&later.external))
+            }));
         let (patterns, next) = self.rust_pattern_locals.get_heap_size_with_tracker(tracker);
         bytes = bytes.saturating_add(patterns);
         tracker = next;
-        for occurrence in &self.external {
+        for occurrence in self
+            .external
+            .iter()
+            .chain(later.into_iter().flat_map(|later| &later.external))
+            .chain(ecmascript.into_iter().flat_map(|later| &later.external))
+        {
             let (target, next) = occurrence.target.get_heap_size_with_tracker(tracker);
             let (source, next) = occurrence.binding.get_heap_size_with_tracker(next);
             let (from, next) = occurrence.edge_from.get_heap_size_with_tracker(next);
@@ -335,19 +361,14 @@ impl Primary {
             tracker = next;
         }
         let external_references = self.external_references.as_ref().map_or(0, vec_bytes);
-        let aliases = self.lexical_alias_candidates.as_ref().map_or(0, vec_bytes);
-        let members = self.assigned_members.as_ref().map_or(0, vec_bytes);
-        let namespaces = self.namespace_type_sites.as_ref().map_or(0, vec_bytes);
         let externs = self.extern_candidates.as_ref().map_or(0, vec_bytes);
         let parents = self.call_parent_sites.as_ref().map_or(0, |ranges| {
             btree_material_bytes::<rift_syntax::ByteRange, ()>(ranges.len())
         });
-        let parameters = self.deferred.as_ref().map_or(0, |deferred| match deferred {
-            Deferred::JavaScript { reads, .. } => {
-                vec_bytes(&reads.functions).saturating_add(vec_bytes(&reads.methods))
-            }
-            Deferred::Rust { macro_imports, .. } => vec_bytes(macro_imports),
-        });
+        let macros = self
+            .deferred
+            .as_ref()
+            .map_or(0, |deferred| vec_bytes(&deferred.macro_imports));
         let omitted = if self.omitted.is_empty() {
             0
         } else {
@@ -355,10 +376,7 @@ impl Primary {
         };
         let bytes = bytes
             .saturating_add(external_references)
-            .saturating_add(aliases)
-            .saturating_add(members)
-            .saturating_add(namespaces)
-            .saturating_add(parameters)
+            .saturating_add(macros)
             .saturating_add(externs)
             .saturating_add(parents)
             .saturating_add(omitted);

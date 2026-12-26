@@ -7,8 +7,8 @@ use rift_provider::NormalizedGraph;
 use rift_syntax::DocumentPlacement;
 
 use crate::analyzer::module::{
-    CapturedModules, CargoManifests, RustModuleCache, SelectedFile, TypeScriptModuleCache,
-    placed_aliases, prepare_captured_context,
+    CapturedModules, CargoManifests, HeldModules, PythonModuleCache, RustModuleCache, SelectedFile,
+    TypeScriptModuleCache, placed_aliases, prepare_captured_context,
 };
 use crate::static_resolution::{
     CapturedRows, ProjectSymbolOrdinals, StaticReplaySource, StaticSource,
@@ -202,6 +202,7 @@ pub struct PreparedProjectSemantics<'source> {
     cargo_manifests: Arc<CargoManifests>,
     rust_module_cache: Option<Arc<RustModuleCache>>,
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
+    python_module_cache: Option<Arc<PythonModuleCache>>,
     held_definitions: Option<(
         Weak<rift_provider::PublicationSet>,
         Arc<super::owners::UnitDefinitions>,
@@ -331,6 +332,7 @@ impl PreparedProjectSemantics<'_> {
         built.semantics.cargo_manifests = Arc::clone(&cargo_manifests);
         built.semantics.rust_module_cache = self.rust_module_cache;
         built.semantics.typescript_module_cache = self.typescript_module_cache;
+        built.semantics.python_module_cache = self.python_module_cache;
         if !resolve_static && admitted_all {
             built.semantics.defer_static_resolution(&sources);
         }
@@ -447,7 +449,8 @@ impl WorkspaceSemantics {
     }
 
     /// Prepares the module namespaces of one captured workspace, from the Rust preparation
-    /// the input names, or else `previous` holds, and the TypeScript one `previous` holds.
+    /// the input names, or else `previous` holds, and the TypeScript and Python ones
+    /// `previous` holds.
     fn prepared_namespaces(
         input: &ModulePlacementInput<'_>,
         selected: &[SelectedFile<'_>],
@@ -459,15 +462,18 @@ impl WorkspaceSemantics {
                 input,
                 selected,
                 documents,
-                input
-                    .module_preparation()
-                    .or(previous)
-                    .and_then(|prior| prior.rust_module_cache.as_ref()),
-                previous.and_then(|prior| prior.typescript_module_cache.as_deref()),
-                &|file| {
-                    previous?
-                        .captured_sources
-                        .document_anchors(input.namespace(), file)
+                &HeldModules {
+                    rust: input
+                        .module_preparation()
+                        .or(previous)
+                        .and_then(|prior| prior.rust_module_cache.as_ref()),
+                    typescript: previous.and_then(|prior| prior.typescript_module_cache.as_deref()),
+                    python: previous.and_then(|prior| prior.python_module_cache.as_deref()),
+                    documents: &|file| {
+                        previous?
+                            .captured_sources
+                            .document_anchors(input.namespace(), file)
+                    },
                 },
             )
         })
@@ -500,6 +506,7 @@ impl WorkspaceSemantics {
             prepared: mut namespace,
             rust: rust_module_cache,
             typescript: typescript_module_cache,
+            python: python_module_cache,
         } = Self::prepared_namespaces(&placed_by, &selected, documents, previous);
         let prior_sources = previous
             .map(|previous| &previous.captured_sources)
@@ -569,6 +576,7 @@ impl WorkspaceSemantics {
             cargo_manifests,
             rust_module_cache,
             typescript_module_cache,
+            python_module_cache,
             held_definitions: previous.map(|prior| {
                 (
                     Arc::downgrade(prior.graph.publications()),

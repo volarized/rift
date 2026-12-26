@@ -17,6 +17,7 @@ use rift_syntax::{ByteRange, DocumentPlacement, ShippedLanguage, SyntaxSymbol};
 
 use super::super::Target;
 use super::askers::{Askers, Form, Question, Stage};
+use super::packages::PackageQuestion;
 use super::{READS, reads, record_file};
 
 /// One step can put this many distinct questions to the tables. A step with more keeps no
@@ -63,6 +64,29 @@ pub(in crate::static_resolution) enum TableName {
     CargoPackages,
     /// The declaration that stands for the root of the selected library, under one key.
     LibraryRoot,
+    /// The file a module name selects.
+    PythonModules,
+    /// The names a module lies below.
+    PythonPackages,
+    /// The stub a type checker reads for a runtime file.
+    PythonStubs,
+    /// Where the imports of a name in a module lead.
+    PythonImports,
+    /// The class an unchanged module alias holds.
+    PythonAliases,
+    PythonMembers,
+    PythonMemberNames,
+    PythonClassOrders,
+    /// The writes to a member through a receiver that has to be looked up, by the member's
+    /// name.
+    PythonWrites,
+    /// The members the methods of a class write through their own receiver.
+    PythonInstanceWrites,
+    PythonInstanceWriteNames,
+    /// The distributions a manifest selects from the package registry.
+    PythonDistributions,
+    /// The distributions a manifest selects from another source.
+    PythonForeignDistributions,
 }
 
 /// The tables the files of one group of languages fill and read. A step reads only those of
@@ -116,6 +140,19 @@ impl TableName {
             | Self::CrateDependencies
             | Self::CargoPackages
             | Self::LibraryRoot => TableGroup::Rust,
+            Self::PythonModules
+            | Self::PythonPackages
+            | Self::PythonStubs
+            | Self::PythonImports
+            | Self::PythonAliases
+            | Self::PythonMembers
+            | Self::PythonMemberNames
+            | Self::PythonClassOrders
+            | Self::PythonWrites
+            | Self::PythonInstanceWrites
+            | Self::PythonInstanceWriteNames
+            | Self::PythonDistributions
+            | Self::PythonForeignDistributions => TableGroup::Python,
         }
     }
 }
@@ -535,6 +572,7 @@ pub(super) struct Asking {
     seen: HashSet<(usize, bool)>,
     missed_paths: BTreeMap<TableName, BTreeSet<Vec<String>>>,
     missed_keys: BTreeSet<(TableName, Key)>,
+    packages: BTreeSet<PackageQuestion>,
     below: BTreeSet<(TableName, Vec<String>)>,
     /// Addresses of the paths and the symbols of modules.
     modules: HashSet<(usize, usize)>,
@@ -549,14 +587,19 @@ impl Asking {
         }
     }
 
+    pub(super) fn filling(interned: &Arc<Interned>) -> Self {
+        Self {
+            fills: true,
+            ..Self::of(Some(interned))
+        }
+    }
+
     /// The questions of the step; [`Question::Unlisted`] stands for more than
     /// [`QUESTIONS_MAX`].
     pub(super) fn finish(self) -> Vec<Arc<Question>> {
         if self.full {
-            let forms = self.held.iter().filter_map(|question| question.form());
-            let groups = forms
-                .map(|form| form.table.group())
-                .collect::<BTreeSet<_>>();
+            let groups = self.held.iter().filter_map(|question| question.group());
+            let groups = groups.collect::<BTreeSet<_>>();
             let questions = groups.into_iter().map(Question::Unlisted);
             questions.map(Arc::new).collect()
         } else {
@@ -592,6 +635,13 @@ impl Asking {
         if let Some(interned) = &self.interned {
             let question = interned.other(question);
             self.push(question);
+        }
+    }
+
+    /// Something asked of the package manifests.
+    pub(super) fn package(&mut self, question: PackageQuestion) {
+        if !self.full && self.packages.insert(question.clone()) {
+            self.ask(Question::Package(question));
         }
     }
 
@@ -948,7 +998,8 @@ impl<V> Table<Vec<String>, V> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{record, unobserved};
+    use super::super::askers::{Asker, Questions, Step};
+    use super::super::{record, record_step, unobserved};
     use super::*;
 
     fn path(text: &str) -> Vec<String> {
@@ -1001,6 +1052,37 @@ mod tests {
     }
 
     #[test]
+    fn steps_share_a_question_with_each_other_and_with_the_earlier_index() {
+        let table = bases(&["app::a"]);
+        let ask = |interned: &Arc<Interned>| {
+            let ((), questions) = record_step("src/lib.rs", interned, || {
+                table.get(&path("app::a"));
+                table.get(&path("app::b"));
+            });
+            questions.expect("a listed step")
+        };
+        let same = |first: &Questions, second: &Questions| {
+            let (first, second) = (first.as_slice(), second.as_slice());
+            first.len() == second.len()
+                && first
+                    .iter()
+                    .zip(second)
+                    .all(|(first, second)| Arc::ptr_eq(first, second))
+        };
+        let interned = Arc::new(Interned::default());
+        let first = ask(&interned);
+        assert!(same(&first, &ask(&interned)));
+        let mut askers = Askers::default();
+        let asker = Asker {
+            path: rift_core::ProjectPath::new("src/lib.rs").expect("a path"),
+            step: Step::Table(Stage(0)),
+        };
+        askers.register(&asker, first.clone());
+        assert!(same(&first, &ask(&Arc::new(Interned::beside(&askers)))));
+        assert!(!same(&first, &ask(&Arc::new(Interned::default()))));
+    }
+
+    #[test]
     fn a_table_answers_a_question_again_without_a_record() {
         let mut table = Table::new(TableName::Values);
         table.insert(path("app::a"), "first");
@@ -1018,5 +1100,79 @@ mod tests {
             assert_eq!(table.every_row(), [Cell::Count(1), Cell::text("first")]);
         });
         assert!(reads.asking.finish().is_empty());
+    }
+
+    struct DeclaredIn(&'static str);
+
+    impl Row for DeclaredIn {
+        fn cells(&self, cells: &mut Vec<Cell>) {
+            cells.push(Cell::Declared(Box::new(Declared {
+                path: self.0.into(),
+                module: None,
+                identity: None,
+                qualified_name: "Item".into(),
+                ordinal: 0,
+                name: "Item".into(),
+                kind: "struct",
+                kinds: Kinds(Box::default()),
+                container: None,
+                visibility: None,
+                has_name: true,
+                has_body: true,
+                structural: false,
+            })));
+        }
+    }
+
+    #[test]
+    fn a_step_that_fills_the_tables_reads_the_files_its_rows_name() {
+        let mut table = Table::new(TableName::Types);
+        table.insert(path("app::a"), DeclaredIn("src/a.rs"));
+        table.insert(path("app::b"), DeclaredIn("src/lib.rs"));
+        let interned = Arc::new(Interned::default());
+        let read = || {
+            assert!(table.get(&path("app::a")).is_some());
+            assert!(table.get(&path("app::b")).is_some());
+        };
+        let ((), questions) = record_step("src/lib.rs", &interned, read);
+        let files = questions
+            .expect("a listed step")
+            .as_slice()
+            .iter()
+            .filter_map(|question| match question.as_ref() {
+                Question::File(path) => Some(path.to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(files, ["src/a.rs"]);
+        let ((), reads) = record("src/lib.rs", Some(&interned), read);
+        assert!(reads.files.is_empty());
+    }
+
+    /// A row that is read after the list is full names its file all the same: an edit that
+    /// moves the declaration there changes no row.
+    #[test]
+    fn a_step_with_too_many_questions_reads_the_files_its_rows_name() {
+        let last = path("app::zz_last");
+        let mut table = Table::new(TableName::Types);
+        for number in 0..=QUESTIONS_MAX {
+            table.insert(path(&format!("app::a{number}")), DeclaredIn("src/lib.rs"));
+        }
+        table.insert(last.clone(), DeclaredIn("src/last.rs"));
+        let interned = Arc::new(Interned::default());
+        let ((), questions) = record_step("src/lib.rs", &interned, || {
+            for number in 0..=QUESTIONS_MAX {
+                assert!(table.get(&path(&format!("app::a{number}"))).is_some());
+            }
+            assert!(table.get(&last).is_some());
+        });
+        assert_eq!(
+            questions.expect("few files").as_slice(),
+            [
+                Question::File("src/last.rs".into()),
+                Question::Unlisted(TableGroup::Rust)
+            ]
+            .map(Arc::new)
+        );
     }
 }

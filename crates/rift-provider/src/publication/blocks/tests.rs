@@ -427,6 +427,78 @@ fn formatting_merges_and_splits_exact_groups_without_rebinding_other_units() {
     }
 }
 
+/// A file whose declaration takes another address regroups with the files that hold the
+/// earlier or the present one. The others stay carried, those that name the declaration too.
+#[test]
+fn a_declaration_at_another_address_regroups_the_files_of_both_addresses() {
+    const FIRST: &str = "rift://symbol/rust/first/common#Kind";
+    const SECOND: &str = "rift://symbol/rust/second/common#Kind";
+    let changed = |rev, address| {
+        let rows = vec![
+            row("changed.rs", rev, "a", 0, Some(address), None),
+            row("changed.rs", rev, "b", 2, None, None),
+        ];
+        block("changed.rs", rev, rows)
+    };
+    let shared = row("shared.rs", 1, "d", 0, Some(SECOND), None);
+    let stable = row("stable.rs", 1, "e", 0, None, Some("a"));
+    let mut held = set(
+        1,
+        vec![
+            changed(1, FIRST),
+            block("shared.rs", 1, vec![shared]),
+            block("stable.rs", 1, vec![stable]),
+        ],
+        None,
+    );
+    let mut before = graph(&held, 1, None);
+    for (rev, address) in [(2, SECOND), (3, FIRST)] {
+        let old = held.provider(&provider()).expect("previous provider");
+        let carried = |range, path| {
+            old.carry_source(
+                range,
+                &unit(path),
+                (scope(rev - 1).1, scope(rev - 1).2),
+                scope(rev),
+            )
+            .expect("carried block")
+        };
+        let next = set(
+            rev,
+            vec![
+                changed(rev, address),
+                carried(2..3, "shared.rs"),
+                carried(3..4, "stable.rs"),
+            ],
+            Some((old, &[(2..4, 2)])),
+        );
+        let warm = graph(&next, rev, Some(&before));
+        assert_eq!(warm.group_work(), ("regrouped_address", 1));
+        assert_eq!(
+            warm.carried_units_from(&Arc::downgrade(&held))
+                .expect("checked units"),
+            &[unit("changed.rs"), unit("shared.rs")]
+                .into_iter()
+                .collect()
+        );
+        let cold = graph(&next, rev, None);
+        assert_eq!(warm.records(), cold.records());
+        assert_eq!(warm.candidates(), cold.candidates());
+        assert_eq!(warm.edges(), cold.edges());
+        assert_ne!(warm.edges()[0].target(), before.edges()[0].target());
+        assert_eq!(warm.references(), cold.references());
+        let current = next.provider(&provider()).expect("current publication");
+        for row in current.contributions() {
+            assert_eq!(
+                warm.record_position_for(row.key().reference()),
+                cold.record_position_for(row.key().reference())
+            );
+        }
+        before = warm;
+        held = next;
+    }
+}
+
 /// The previous graph, the next publication carrying `a.rs` and `m.rs` from `held`, and a
 /// fresh `z.rs` block.
 fn carried_before_changed(

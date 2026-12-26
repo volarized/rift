@@ -25,32 +25,28 @@ use crate::analyzer::module::typescript::Loader;
 
 impl<'source> Index<'source> {
     /// References local export names at their written declaration namespace sites.
-    pub(super) fn resolve_typescript_namespace_local_exports(
+    pub(super) fn typescript_namespace_local_exports(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.files.values() {
-            let facts = file.document.facts;
-            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
-                || !facts.declaration_syntax_complete()
-                || !is_declaration_file(file.document.path.as_str())
-            {
-                continue;
-            }
-            for export in facts
-                .export_bindings()
-                .unwrap_or_default()
-                .iter()
-                .filter(|export| export.container.is_some())
-            {
-                work.charge();
-                result.record(self.typescript_namespace_local_export(file, export, work));
-            }
+        let facts = file.document.facts;
+        if !file.language.is_some_and(ShippedLanguage::is_typescript)
+            || !facts.declaration_syntax_complete()
+            || !is_declaration_file(file.document.path.as_str())
+        {
+            return;
         }
-        result.typescript_namespace_local_export_start =
-            (result.occurrences.len() != start).then_some(start);
+        for export in facts
+            .export_bindings()
+            .unwrap_or_default()
+            .iter()
+            .filter(|export| export.container.is_some())
+        {
+            work.charge();
+            result.record(self.typescript_namespace_local_export(file, export, work));
+        }
     }
 
     fn typescript_namespace_local_export(
@@ -100,49 +96,42 @@ impl<'source> Index<'source> {
     }
 
     /// Records the enum named by the qualifier of a resolved member type.
-    pub(super) fn resolve_typescript_enum_qualifiers(
+    pub(super) fn typescript_enum_qualifiers(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.files.values() {
-            if !ShippedLanguage::of(file.document.facts.language())
-                .is_some_and(ShippedLanguage::is_typescript)
-            {
+        if !file.language.is_some_and(ShippedLanguage::is_typescript) {
+            return;
+        }
+        for reference in file
+            .facts
+            .references()
+            .iter()
+            .filter(|reference| reference.role == ReferenceRole::Type)
+        {
+            let range = reference.target;
+            let Some((qualifier, member)) = file.text(range).and_then(|text| text.split_once('.'))
+            else {
+                continue;
+            };
+            if member.contains('.') {
                 continue;
             }
-            for reference in file
-                .facts
-                .references()
-                .iter()
-                .filter(|reference| reference.role == ReferenceRole::Type)
-            {
-                let range = reference.target;
-                let Some((qualifier, member)) =
-                    file.text(range).and_then(|text| text.split_once('.'))
-                else {
-                    continue;
-                };
-                if member.contains('.') {
-                    continue;
-                }
-                work.charge();
-                let Ok(width) = u64::try_from(qualifier.trim_end().len()) else {
-                    continue;
-                };
-                let Some(end) = range.start.checked_add(width) else {
-                    continue;
-                };
-                let qualifier = ByteRange {
-                    start: range.start,
-                    end,
-                };
-                result.record(self.checked_typescript_enum_qualifier(file, range, qualifier, work));
-            }
+            work.charge();
+            let Ok(width) = u64::try_from(qualifier.trim_end().len()) else {
+                continue;
+            };
+            let Some(end) = range.start.checked_add(width) else {
+                continue;
+            };
+            let qualifier = ByteRange {
+                start: range.start,
+                end,
+            };
+            result.record(self.checked_typescript_enum_qualifier(file, range, qualifier, work));
         }
-        result.typescript_enum_qualifier_start =
-            (result.occurrences.len() != start).then_some(start);
     }
 
     fn checked_typescript_enum_qualifier(
@@ -175,77 +164,69 @@ impl<'source> Index<'source> {
     }
 
     /// References named selectors after admitting the existing static facts.
-    pub(super) fn resolve_typescript_local_exports(
+    pub(super) fn typescript_local_exports(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.files.values() {
-            let facts = file.document.facts;
-            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
-                || !facts.declaration_syntax_complete()
+        let facts = file.document.facts;
+        if !file.language.is_some_and(ShippedLanguage::is_typescript)
+            || !facts.declaration_syntax_complete()
+        {
+            return;
+        }
+        for export in facts.export_bindings().unwrap_or_default() {
+            work.charge();
+            if let Some((reference, _)) = self.typescript_local_export_reference(file, export, work)
             {
-                continue;
-            }
-            for export in facts.export_bindings().unwrap_or_default() {
-                work.charge();
-                if let Some((reference, _)) =
-                    self.typescript_local_export_reference(file, export, work)
-                {
-                    result.record(Some(reference));
-                }
+                result.record(Some(reference));
             }
         }
-        result.typescript_local_export_start = (result.occurrences.len() != start).then_some(start);
     }
 
     /// Checks local selectors independently in declaration files with parser recovery.
-    pub(super) fn resolve_incomplete_typescript_local_exports(
+    pub(super) fn incomplete_typescript_local_exports(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
-        for file in self.files.values() {
-            let facts = file.document.facts;
-            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
-                || facts.declaration_syntax_complete()
-                || !is_declaration_file(file.document.path.as_str())
+        let facts = file.document.facts;
+        if !file.language.is_some_and(ShippedLanguage::is_typescript)
+            || facts.declaration_syntax_complete()
+            || !is_declaration_file(file.document.path.as_str())
+        {
+            return;
+        }
+        let Some(limits) = facts.syntax_limits() else {
+            return;
+        };
+        let mut candidates = Vec::new();
+        let mut references = Vec::new();
+        for export in facts.export_bindings().unwrap_or_default() {
+            work.charge();
+            if let Some((reference, target)) =
+                self.typescript_local_export_reference(file, export, work)
             {
-                continue;
-            }
-            let Some(limits) = facts.syntax_limits() else {
-                continue;
-            };
-            let mut candidates = Vec::new();
-            let mut references = Vec::new();
-            for export in facts.export_bindings().unwrap_or_default() {
-                work.charge();
-                if let Some((reference, target)) =
-                    self.typescript_local_export_reference(file, export, work)
-                {
-                    candidates.push((export, target));
-                    references.push(reference);
-                }
-            }
-            if !candidates.is_empty()
-                && let Ok(checked) = provider.checked_local_export_selectors(
-                    file.document.syntax_source(),
-                    limits,
-                    &candidates,
-                )
-            {
-                result.occurrences.extend(
-                    references
-                        .into_iter()
-                        .filter(|reference| checked.contains(&reference.callee_range)),
-                );
+                candidates.push((export, target));
+                references.push(reference);
             }
         }
-        result.typescript_incomplete_local_export_start =
-            (result.occurrences.len() != start).then_some(start);
+        let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
+        if !candidates.is_empty()
+            && let Ok(checked) = provider.checked_local_export_selectors(
+                file.document.syntax_source(),
+                limits,
+                &candidates,
+            )
+        {
+            result.occurrences.extend(
+                references
+                    .into_iter()
+                    .filter(|reference| checked.contains(&reference.callee_range)),
+            );
+        }
     }
 
     fn typescript_local_export_reference(
@@ -291,29 +272,24 @@ impl<'source> Index<'source> {
     }
 
     /// Retains selectors of already resolved relative imports after established edges.
-    pub(super) fn resolve_typescript_imported_export_selectors(
+    pub(super) fn typescript_imported_export_selectors(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.files.values().filter(|file| {
-            ShippedLanguage::of(file.document.facts.language())
-                .is_some_and(ShippedLanguage::is_typescript)
-                && file.document.facts.declaration_syntax_complete()
-                && self.javascript_has_file_module(file)
-        }) {
-            for export in file.document.facts.export_bindings().unwrap_or_default() {
-                work.charge();
-                if let Some(reference) =
-                    self.typescript_imported_export_selector(file, export, work)
-                {
-                    result.record(Some(reference));
-                }
+        if !file.language.is_some_and(ShippedLanguage::is_typescript)
+            || !file.document.facts.declaration_syntax_complete()
+            || !self.javascript_has_file_module(file)
+        {
+            return;
+        }
+        for export in file.document.facts.export_bindings().unwrap_or_default() {
+            work.charge();
+            if let Some(reference) = self.typescript_imported_export_selector(file, export, work) {
+                result.record(Some(reference));
             }
         }
-        result.typescript_imported_export_start =
-            (result.occurrences.len() != start).then_some(start);
     }
 
     fn typescript_imported_export_selector(
@@ -581,8 +557,6 @@ impl<'source> Index<'source> {
                 {
                     result
                         .javascript_assigned_members
-                        .entry(file.document.placement.unit().clone())
-                        .or_default()
                         .push(AssignedMemberSite::Read(reference.target));
                 }
             }
@@ -598,8 +572,6 @@ impl<'source> Index<'source> {
             {
                 result
                     .typescript_namespace_type_sites
-                    .entry(file.document.placement.unit().clone())
-                    .or_default()
                     .push(reference.target);
             }
             Self::record_reference(file, reference, (occurrence, local.is_some()), result);
@@ -607,28 +579,20 @@ impl<'source> Index<'source> {
     }
 
     /// Resolves a plain type name when a checked type and namespace share its identity.
-    pub(super) fn resolve_typescript_namespace_type_uses(
+    pub(super) fn typescript_namespace_type_uses(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        let pending = std::mem::take(&mut result.typescript_namespace_type_sites);
-        for file in self.files.values() {
-            let Some(sites) = pending.get(file.document.placement.unit()) else {
-                continue;
-            };
-            for &range in sites {
-                work.charge();
-                if let Some(occurrence) = self.typescript_namespace_type_use(file, range, work) {
-                    result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
-                    Self::settle_type_site(file, range, result);
-                    result.record(Some(occurrence));
-                }
+        for range in std::mem::take(&mut result.typescript_namespace_type_sites) {
+            work.charge();
+            if let Some(occurrence) = self.typescript_namespace_type_use(file, range, work) {
+                result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
+                Self::settle_type_site(file, range, result);
+                result.record(Some(occurrence));
             }
         }
-        result.typescript_namespace_type_start =
-            (result.occurrences.len() > start).then_some(start);
     }
 
     /// Settles the count of a type use a later pass gave a target: a site still waiting
@@ -1080,11 +1044,7 @@ impl<'source> Index<'source> {
             let Some(target_path) = alias.module_target.as_deref() else {
                 continue;
             };
-            let imported = self
-                .files
-                .values()
-                .find(|candidate| candidate.document.placement.identity_path() == target_path);
-            let Some(imported) = imported else {
+            let Some(imported) = self.files.get(target_path) else {
                 continue;
             };
             let mut occurrence = self.javascript_module_occurrence(
@@ -1373,99 +1333,95 @@ impl<'source> Index<'source> {
             && !file.document.facts.has_errors()
     }
 
+    /// Whether `file` is a JavaScript module file whose literal requires name modules.
+    fn has_checked_requires(&self, file: &File<'source>) -> bool {
+        file.language == Some(ShippedLanguage::JavaScript)
+            && self.javascript_has_file_module(file)
+            && file.document.facts.declaration_syntax_complete()
+    }
+
     /// Adds checked literal requires occupying an immediate argument expression.
-    pub(super) fn resolve_commonjs_argument_imports(
+    pub(super) fn commonjs_argument_imports(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.files.values().filter(|file| {
-            (ShippedLanguage::of(file.document.facts.language())
-                == Some(ShippedLanguage::JavaScript))
-                && self.javascript_has_file_module(file)
-                && file.document.facts.declaration_syntax_complete()
+        if !self.has_checked_requires(file) {
+            return;
+        }
+        let mut sites = BTreeSet::new();
+        for reference in file.facts.references().iter().filter(|reference| {
+            reference.role == ReferenceRole::Import
+                && commonjs_argument_call(file, reference.target)
         }) {
-            let mut sites = BTreeSet::new();
-            for reference in file.facts.references().iter().filter(|reference| {
-                reference.role == ReferenceRole::Import
-                    && commonjs_argument_call(file, reference.target)
-            }) {
-                work.charge();
-                sites.insert(reference.target);
-            }
+            work.charge();
+            sites.insert(reference.target);
+        }
+        for call in file.facts.calls() {
             if sites.is_empty() {
-                continue;
+                break;
             }
-            for call in file.facts.calls() {
-                work.charge();
-                if sites.remove(&call.range)
-                    && let Some(module) = commonjs_literal_require(file.document.source, call)
-                    && self.builtin_require(file, call.callee_range.start, work)
-                    && let Some(imported) =
-                        self.javascript_module_specifier(file, module, ImportKind::Require, work)
-                {
-                    result.record(Some(imported));
-                }
-                if sites.is_empty() {
-                    break;
-                }
+            work.charge();
+            if sites.remove(&call.range)
+                && let Some(module) = commonjs_literal_require(file.document.source, call)
+                && self.builtin_require(file, call.callee_range.start, work)
+                && let Some(imported) =
+                    self.javascript_module_specifier(file, module, ImportKind::Require, work)
+            {
+                result.record(Some(imported));
             }
         }
-        result.commonjs_argument_import_start = (result.occurrences.len() > start).then_some(start);
     }
 
     /// Retains literal requires written directly in a checked `CommonJS` export object.
-    pub(super) fn resolve_commonjs_export_imports(
+    pub(super) fn commonjs_export_imports(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        result.commonjs_export_import_start = Some(result.occurrences.len());
-        for file in self.files.values().filter(|file| {
-            (ShippedLanguage::of(file.document.facts.language())
-                == Some(ShippedLanguage::JavaScript))
-                && self.javascript_has_file_module(file)
-                && file.document.facts.declaration_syntax_complete()
-        }) {
-            let Some(export) = file.facts.commonjs_export() else {
-                continue;
-            };
-            let Some(literal) = export.literal else {
-                continue;
-            };
-            let mut pairs = BTreeSet::new();
-            for member in file.facts.body_members() {
-                work.charge();
-                if member.body == literal && member.holder == export.assignment {
-                    pairs.insert(member.member);
-                }
+        if !self.has_checked_requires(file) {
+            return;
+        }
+        let Some((export, literal)) = file
+            .facts
+            .commonjs_export()
+            .and_then(|export| Some((export, export.literal?)))
+        else {
+            return;
+        };
+        let mut pairs = BTreeSet::new();
+        for member in file.facts.body_members() {
+            work.charge();
+            if member.body == literal && member.holder == export.assignment {
+                pairs.insert(member.member);
             }
-            if pairs.is_empty() {
-                continue;
+        }
+        if pairs.is_empty() {
+            return;
+        }
+        let mut calls = BTreeMap::new();
+        for call in file.facts.calls() {
+            work.charge();
+            if literal.encloses(call.range) {
+                calls
+                    .entry(call.range)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(call));
             }
-            let mut calls = BTreeMap::new();
-            for call in file.facts.calls() {
-                work.charge();
-                if literal.encloses(call.range) {
-                    calls
-                        .entry(call.range)
-                        .and_modify(|entry| *entry = None)
-                        .or_insert(Some(call));
-                }
-            }
-            for symbol in file.document.facts.symbols() {
-                work.charge();
-                if symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
-                    && pairs.contains(&symbol.item_range)
-                    && let Some(Some(call)) = symbol.body_range.and_then(|body| calls.get(&body))
-                    && let Some(module) = commonjs_literal_require(file.document.source, call)
-                    && self.builtin_require(file, call.callee_range.start, work)
-                    && let Some(imported) =
-                        self.javascript_module_specifier(file, module, ImportKind::Require, work)
-                {
-                    result.record(Some(imported));
-                }
+        }
+        for symbol in file.document.facts.symbols() {
+            work.charge();
+            if symbol.syntax_element_kind == Some(EcmaScriptNodeKind::Pair.as_str())
+                && pairs.contains(&symbol.item_range)
+                && let Some(Some(call)) = symbol.body_range.and_then(|body| calls.get(&body))
+                && let Some(module) = commonjs_literal_require(file.document.source, call)
+                && self.builtin_require(file, call.callee_range.start, work)
+                && let Some(imported) =
+                    self.javascript_module_specifier(file, module, ImportKind::Require, work)
+            {
+                result.record(Some(imported));
             }
         }
     }

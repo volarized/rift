@@ -215,6 +215,37 @@ pub(super) const PYTHON_STANDARD_MODULES: [&str; 205] = [
     PythonModule::Zoneinfo.as_str(),
 ];
 
+/// Standard-library packages that hold public modules, in byte order.
+///
+/// `pathlib` and `string` hold one each since `CPython` 3.14. An import of the package alone
+/// binds neither, so a name below that import is a member of the package.
+pub(super) const PYTHON_STANDARD_PACKAGES: [&str; 24] = [
+    PythonModule::Asyncio.as_str(),
+    PythonModule::Collections.as_str(),
+    PythonModule::Concurrent.as_str(),
+    PythonModule::Ctypes.as_str(),
+    PythonModule::Curses.as_str(),
+    PythonModule::Dbm.as_str(),
+    PythonModule::Email.as_str(),
+    PythonModule::Encodings.as_str(),
+    PythonModule::Html.as_str(),
+    PythonModule::Http.as_str(),
+    PythonModule::Idlelib.as_str(),
+    PythonModule::Importlib.as_str(),
+    PythonModule::Json.as_str(),
+    PythonModule::Logging.as_str(),
+    PythonModule::Msilib.as_str(),
+    PythonModule::Multiprocessing.as_str(),
+    PythonModule::Sqlite3.as_str(),
+    PythonModule::Tkinter.as_str(),
+    PythonModule::Turtledemo.as_str(),
+    PythonModule::Unittest.as_str(),
+    PythonModule::Urllib.as_str(),
+    PythonModule::Wsgiref.as_str(),
+    PythonModule::Xml.as_str(),
+    PythonModule::Xmlrpc.as_str(),
+];
+
 /// Names of the `CPython` `builtins` module, in byte order.
 pub(super) const PYTHON_BUILTINS: [&str; 139] = [
     PythonBuiltin::ArithmeticError.as_str(),
@@ -479,6 +510,7 @@ mod tests {
     #[test]
     fn name_tables_are_ordered_for_binary_search() {
         assert!(super::PYTHON_STANDARD_MODULES.is_sorted());
+        assert!(super::PYTHON_STANDARD_PACKAGES.is_sorted());
         assert!(super::PYTHON_BUILTINS.is_sorted());
         assert!(super::NODE_BUILTIN_MODULES.is_sorted());
     }

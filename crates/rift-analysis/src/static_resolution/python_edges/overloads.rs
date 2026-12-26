@@ -87,7 +87,7 @@ impl<'source> Index<'source> {
         if file.blocked(decorator.start) {
             return false;
         }
-        if self.edge_python.paths.contains_key(module_name) {
+        if self.python.names_module(module_name) {
             return false;
         }
         let Some(name) = file.text(*binding) else {

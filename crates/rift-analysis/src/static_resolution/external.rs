@@ -9,6 +9,7 @@
 use rift_syntax::ShippedLanguage;
 use rift_syntax::{EcmaScriptExtension, EcmaScriptPackageCondition};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rift_core::{DeclarationBinding, ReferenceRole, SourceRange, SourceUnitId};
 use rift_dependency::StandardLibrary;
@@ -19,8 +20,10 @@ use rift_syntax::{
     StaticCallee,
 };
 
+use super::javascript::directories;
 use super::python_edges::Read;
-use super::replay::lookups::{Answering, Cell, Key, Row, TableName, record_answer};
+use super::replay::lookups::{Answering, Cell, Key, Row, Table, TableName, record_answer};
+use super::replay::packages::{PackageQuestion, record_package};
 use super::{Binding, File, Index, StaticResolution, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::CargoManifest;
@@ -125,13 +128,76 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) declared: bool,
 }
 
-/// Authored npm dependency names by manifest directory, the npm packages the selection
-/// holds, and each installed package's entry language by install directory.
-pub(super) type JavaScriptOwners = (
-    Vec<(String, BTreeMap<String, String>)>,
-    BTreeSet<String>,
-    BTreeMap<String, BTreeMap<String, &'static str>>,
-);
+/// What the npm manifests of one selection state about packages. The ECMAScript passes read
+/// it through [`Owners`], which records what they asked.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(super) struct NpmPackages {
+    /// Manifest directory, then authored dependency name to registry package.
+    dependencies: BTreeMap<String, BTreeMap<String, String>>,
+    /// Names of npm packages the selection itself holds.
+    selected: BTreeSet<String>,
+    /// Directory holding an install folder, then package name to the language its
+    /// manifest's entry is written in.
+    languages: BTreeMap<String, BTreeMap<String, &'static str>>,
+}
+
+impl NpmPackages {
+    /// Records the package one `package.json` describes: a package the selection holds, or
+    /// an installed package with the language of its entry.
+    fn describe(
+        &mut self,
+        directory: &str,
+        manifest: &serde_json::Value,
+        work: &mut Work,
+    ) -> Option<()> {
+        let install = format!("{NPM_INSTALL_DIRECTORY}/");
+        let Some(start) = directory.rfind(&install) else {
+            let name = manifest.get("name").and_then(serde_json::Value::as_str);
+            self.selected.extend(name.map(str::to_owned));
+            return Some(());
+        };
+        let root = directory.get(..start)?;
+        if !root.is_empty() && !root.ends_with('/') {
+            return Some(());
+        }
+        let name = directory.get(start.checked_add(install.len())?..)?;
+        self.languages
+            .entry(root.trim_end_matches('/').to_owned())
+            .or_default()
+            .insert(name.to_owned(), npm_entry_language(manifest, work));
+        Some(())
+    }
+
+    /// The registry package that `name` selects in the nearest manifest of `directory`. A
+    /// package manager links a package the selection holds instead of installing it.
+    pub(super) fn dependency(&self, directory: &str, name: &str) -> Option<&str> {
+        let package = directories(directory)
+            .find_map(|directory| self.dependencies.get(directory))?
+            .get(name)?;
+        (!self.selected.contains(package)).then_some(package.as_str())
+    }
+
+    /// Language of the nearest installed copy of one npm package, when its manifest is
+    /// captured.
+    pub(super) fn entry_language(&self, directory: &str, package: &str) -> Option<&'static str> {
+        directories(directory)
+            .find_map(|directory| self.languages.get(directory)?.get(package))
+            .copied()
+    }
+
+    pub(super) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let (dependencies, tracker) = self.dependencies.get_heap_size_with_tracker(tracker);
+        let (selected, tracker) = self.selected.get_heap_size_with_tracker(tracker);
+        let (languages, tracker) = self.languages.get_heap_size_with_tracker(tracker);
+        (
+            dependencies
+                .saturating_add(selected)
+                .saturating_add(languages),
+            tracker,
+        )
+    }
+}
 
 /// Manifest directory, then library name to registry package.
 #[derive(Default)]
@@ -175,33 +241,53 @@ impl Answering for CargoPackages {
     }
 }
 
+/// What a Python target outside the selection reads of the owners.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PythonOwners {
+    /// The owner of the selection itself.
+    pub(super) owner: Option<SymbolNamespace>,
+    /// Normalized names of the distributions a manifest selects from the package registry.
+    pub(super) selected: BTreeSet<String>,
+    /// Those a manifest selects from another source.
+    pub(super) foreign: BTreeSet<String>,
+}
+
+impl PythonOwners {
+    pub(super) fn bytes(&self) -> usize {
+        let names = self.selected.iter().chain(&self.foreign);
+        names.fold(std::mem::size_of::<Self>(), |bytes, name| {
+            bytes
+                .saturating_add(name.capacity())
+                .saturating_add(std::mem::size_of::<String>())
+        })
+    }
+}
+
 /// Dependency owners named by the manifests captured with one selection.
 pub(super) struct Owners<'source> {
     owner: SymbolNamespace,
     dependencies: &'source [crate::PackageDependency<'source>],
     cargo: CargoPackages,
-    /// Manifest directory, then authored dependency name to registry package.
-    npm: Vec<(String, BTreeMap<String, String>)>,
-    /// Names of npm packages the selection itself holds.
-    npm_selected: BTreeSet<String>,
-    /// Directory holding an install folder, then package name to the language its
-    /// manifest's entry is written in.
-    npm_languages: BTreeMap<String, BTreeMap<String, &'static str>>,
+    npm: Arc<NpmPackages>,
     /// Normalized distribution names.
-    pypi: BTreeSet<String>,
+    pypi: Table<String, ()>,
     /// Normalized distribution names a manifest selects from another source.
-    pypi_foreign: BTreeSet<String>,
+    pypi_foreign: Table<String, ()>,
 }
 
 impl<'source> Owners<'source> {
-    /// Every owner input an ECMAScript external target reads: authored dependency names, the
-    /// packages the selection holds, and the entry language of each installed package.
-    pub(super) fn javascript_owners(&self) -> JavaScriptOwners {
-        (
-            self.npm.clone(),
-            self.npm_selected.clone(),
-            self.npm_languages.clone(),
-        )
+    /// Every owner input an ECMAScript external target reads.
+    pub(super) fn npm_packages(&self) -> Arc<NpmPackages> {
+        Arc::clone(&self.npm)
+    }
+
+    pub(super) fn python_owners(&self) -> PythonOwners {
+        let names = |table: &Table<String, ()>| table.prepared_rows().keys().cloned().collect();
+        PythonOwners {
+            owner: Some(self.owner.clone()),
+            selected: names(&self.pypi),
+            foreign: names(&self.pypi_foreign),
+        }
     }
 
     pub(super) fn new(namespace: &ModulePlacementInput<'source>, work: &mut Work) -> Option<Self> {
@@ -209,12 +295,11 @@ impl<'source> Owners<'source> {
             owner: namespace.namespace().clone(),
             dependencies: namespace.dependencies(),
             cargo: CargoPackages::default(),
-            npm: Vec::new(),
-            npm_selected: BTreeSet::new(),
-            npm_languages: BTreeMap::new(),
-            pypi: BTreeSet::new(),
-            pypi_foreign: BTreeSet::new(),
+            npm: Arc::default(),
+            pypi: Table::new(TableName::PythonDistributions),
+            pypi_foreign: Table::new(TableName::PythonForeignDistributions),
         };
+        let mut npm = NpmPackages::default();
         let mut workspace = Vec::new();
         let mut inherited = Vec::new();
         let manifests = namespace.cargo_manifests();
@@ -238,10 +323,9 @@ impl<'source> Owners<'source> {
                     else {
                         continue;
                     };
-                    owners.npm_package(directory, &manifest, work)?;
-                    owners
-                        .npm
-                        .push((directory.to_owned(), npm_dependencies(&manifest, work)?));
+                    npm.describe(directory, &manifest, work)?;
+                    npm.dependencies
+                        .insert(directory.to_owned(), npm_dependencies(&manifest, work)?);
                 }
                 "pyproject.toml" => {
                     let Ok(manifest) = toml::from_str::<toml::Table>(source.text()) else {
@@ -255,14 +339,17 @@ impl<'source> Owners<'source> {
                         if line.is_empty() {
                             break;
                         }
-                        if let Some(requirement) = line.strip_prefix("Requires-Dist:") {
-                            owners.pypi.extend(requirement_name(requirement));
+                        if let Some(requirement) = line.strip_prefix("Requires-Dist:")
+                            && let Some(name) = requirement_name(requirement)
+                        {
+                            owners.pypi.insert(name, ());
                         }
                     }
                 }
                 _ => {}
             }
         }
+        owners.npm = Arc::new(npm);
         for (directory, pending) in inherited {
             for name in pending {
                 work.charge();
@@ -282,49 +369,10 @@ impl<'source> Owners<'source> {
         Some(owners)
     }
 
-    /// Records the package one `package.json` describes: a package the selection holds, or
-    /// an installed package with the language of its entry.
-    fn npm_package(
-        &mut self,
-        directory: &str,
-        manifest: &serde_json::Value,
-        work: &mut Work,
-    ) -> Option<()> {
-        let install = format!("{NPM_INSTALL_DIRECTORY}/");
-        let Some(start) = directory.rfind(&install) else {
-            let name = manifest.get("name").and_then(serde_json::Value::as_str);
-            self.npm_selected.extend(name.map(str::to_owned));
-            return Some(());
-        };
-        let root = directory.get(..start)?;
-        if !root.is_empty() && !root.ends_with('/') {
-            return Some(());
-        }
-        let name = directory.get(start.checked_add(install.len())?..)?;
-        self.npm_languages
-            .entry(root.trim_end_matches('/').to_owned())
-            .or_default()
-            .insert(name.to_owned(), npm_entry_language(manifest, work));
-        Some(())
-    }
-
-    /// Language of the nearest installed copy of one npm package, when its manifest is
-    /// captured.
     fn npm_language(&self, file: &str, package: &str) -> Option<&'static str> {
-        let mut directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
-        loop {
-            if let Some(language) = self
-                .npm_languages
-                .get(directory)
-                .and_then(|packages| packages.get(package))
-            {
-                return Some(language);
-            }
-            if directory.is_empty() {
-                return None;
-            }
-            directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
-        }
+        let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
+        record_package(|| PackageQuestion::EntryLanguage(directory.into(), package.into()));
+        self.npm.entry_language(directory, package)
     }
 
     /// The registry packages the Cargo manifests name, as the passes ask for them.
@@ -366,7 +414,9 @@ impl<'source> Owners<'source> {
             return Some(StandardLibrary::Python.symbol_namespace());
         }
         let distribution = normalized_distribution(root);
-        if !self.pypi.contains(&distribution) || self.pypi_foreign.contains(&distribution) {
+        if !self.pypi.contains_key(distribution.as_str())
+            || self.pypi_foreign.contains_key(distribution.as_str())
+        {
             return None;
         }
         registry_package("pypi", &distribution)
@@ -398,11 +448,8 @@ impl<'source> Owners<'source> {
             ));
         }
         let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
-        let package = nearest(&self.npm, directory)?.get(name)?;
-        // A package manager links a package the selection holds instead of installing it.
-        if self.npm_selected.contains(package) {
-            return None;
-        }
+        record_package(|| PackageQuestion::Dependency(directory.into(), name.into()));
+        let package = self.npm.dependency(directory, name)?;
         let module = format!("{package}{}", specifier.get(name.len()..)?);
         Some((registry_package("npm", package)?, module))
     }
@@ -682,9 +729,9 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
     for requirements in direct.into_iter().chain(grouped) {
         for requirement in requirements {
             work.charge();
-            owners
-                .pypi
-                .extend(requirement.as_str().and_then(requirement_name));
+            if let Some(name) = requirement.as_str().and_then(requirement_name) {
+                owners.pypi.insert(name, ());
+            }
         }
     }
     let tools = manifest.get("tool");
@@ -694,7 +741,9 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         .and_then(toml::Value::as_table);
     for name in sources.into_iter().flat_map(toml::Table::keys) {
         work.charge();
-        owners.pypi_foreign.insert(normalized_distribution(name));
+        owners
+            .pypi_foreign
+            .insert(normalized_distribution(name), ());
     }
     let poetry = tools
         .and_then(|tool| tool.get("poetry"))
@@ -715,11 +764,13 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
                     .any(|key| table.contains_key(*key))
             });
         if foreign {
-            owners.pypi_foreign.insert(normalized_distribution(name));
+            owners
+                .pypi_foreign
+                .insert(normalized_distribution(name), ());
         } else if rift_protocol::language::ShippedLanguage::from_identity_segment(name)
             != Some(rift_protocol::language::ShippedLanguage::Python)
         {
-            owners.pypi.insert(normalized_distribution(name));
+            owners.pypi.insert(normalized_distribution(name), ());
         }
     }
 }
@@ -876,7 +927,7 @@ impl<'source> Index<'source> {
     /// The identity of one absolute Python path whose root no selected source declares.
     fn python_target(&self, file: &File<'source>, path: &SymbolPath) -> Option<ExternalTarget> {
         let root = path.module().first()?;
-        if self.edge_python.declares_root(root) {
+        if self.python.declares_root(root) {
             return None;
         }
         let owner = self.owners.python(path.module())?;
@@ -1002,12 +1053,13 @@ impl<'source> Index<'source> {
                     } else {
                         let (name, module) = parts.split_last()?;
                         if tail.len() != 1 {
-                            if namespace.len() != 1 || namespace.first() != Some(head) {
-                                return None;
-                            }
                             let authored = module.iter().map(String::as_str).collect::<Vec<_>>();
-                            if !python_imports_module(file, binding, &authored, position, work) {
-                                return None;
+                            if namespace.len() != 1
+                                || namespace.first() != Some(head)
+                                || !python_imports_module(file, binding, &authored, position, work)
+                            {
+                                let path = python_standard_member(&namespace, tail)?;
+                                return self.python_target(file, &path);
                             }
                             namespace = module.to_vec();
                         }
@@ -1019,7 +1071,8 @@ impl<'source> Index<'source> {
                     let (name, module) = parts.split_last()?;
                     let authored = module.iter().map(String::as_str).collect::<Vec<_>>();
                     if !python_imports_module(file, binding, &authored, position, work) {
-                        return None;
+                        let path = python_standard_member(std::slice::from_ref(head), tail)?;
+                        return self.python_target(file, &path);
                     }
                     (module.to_vec(), vec![name.clone()])
                 }
@@ -1035,7 +1088,8 @@ impl<'source> Index<'source> {
             Binding::Blocked => {
                 let path = python_repeated_import(file, head, position, work)?;
                 if path.declarations().is_empty() && tail.len() != 1 {
-                    return None;
+                    let path = python_standard_member(path.module(), tail)?;
+                    return self.python_target(file, &path);
                 }
                 let declarations = path.declarations().iter().chain(tail).cloned().collect();
                 return self.python_target(file, &path.with_declarations(declarations));
@@ -1257,6 +1311,34 @@ fn python_imports_module(
         }
     }
     false
+}
+
+/// The path that two or more names below one imported standard-library module spell.
+///
+/// Only a package holds further modules, and there an import must establish them. `import os`
+/// binds the module `os.path` itself. Every other name is a member of the imported module, at
+/// the address `from os import environ` gives it.
+fn python_standard_member(module: &[String], spelled: &[String]) -> Option<SymbolPath> {
+    let ([root], [first, members @ ..]) = (module, spelled) else {
+        return None;
+    };
+    if members.is_empty()
+        || names::PYTHON_STANDARD_MODULES
+            .binary_search(&root.as_str())
+            .is_err()
+        || names::PYTHON_STANDARD_PACKAGES
+            .binary_search(&root.as_str())
+            .is_ok()
+    {
+        return None;
+    }
+    Some(
+        if PythonModule::Os.matches(root) && PythonModule::Path.matches(first) {
+            SymbolPath::declaration(vec![root.clone(), first.clone()], members.to_vec())
+        } else {
+            SymbolPath::declaration(module.to_vec(), spelled.to_vec())
+        },
+    )
 }
 
 /// Path every import of one Python name spells in the innermost scope that binds it, or

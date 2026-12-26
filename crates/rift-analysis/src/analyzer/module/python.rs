@@ -1,3 +1,4 @@
+pub(super) mod cache;
 pub(super) mod exports;
 pub(super) use exports::prepare as prepare_exports;
 pub(crate) use exports::{importable_namespace, python_import_target};
@@ -166,28 +167,40 @@ impl Selection {
     }
 }
 
-pub(super) fn local_module(input: &ModulePlacementInput<'_>, path: &str) -> Option<Vec<String>> {
-    let metadata = input
+/// The directories that hold a captured `pyproject.toml`, the root one spelled empty.
+pub(super) fn project_directories<'source>(
+    input: &ModulePlacementInput<'source>,
+) -> BTreeSet<&'source str> {
+    input
         .files()
         .iter()
         .chain(input.context_sources())
         .filter_map(|source| {
             let path = source.path().as_str();
-            let parent = if path == "pyproject.toml" {
-                ""
+            if path == "pyproject.toml" {
+                Some("")
             } else {
-                path.strip_suffix("/pyproject.toml")?
-            };
-            Some((parent, *source))
+                path.strip_suffix("/pyproject.toml")
+            }
         })
-        .filter(|(parent, _)| {
-            parent.is_empty()
-                || path
-                    .strip_prefix(parent)
-                    .is_some_and(|tail| tail.starts_with('/'))
-        })
-        .max_by_key(|(parent, _)| parent.len());
-    let parent = metadata.map_or("", |(parent, _)| parent);
+        .collect()
+}
+
+/// The nearest directory above `path` that is one of `projects`.
+fn project_directory<'path>(projects: &BTreeSet<&str>, path: &'path str) -> Option<&'path str> {
+    let mut directory = path;
+    while let Some((parent, _)) = directory.rsplit_once('/') {
+        if projects.contains(parent) {
+            return Some(parent);
+        }
+        directory = parent;
+    }
+    projects.contains("").then_some("")
+}
+
+pub(super) fn local_module(projects: &BTreeSet<&str>, path: &str) -> Option<Vec<String>> {
+    let project = project_directory(projects, path);
+    let parent = project.unwrap_or_default();
     let relative = if parent.is_empty() {
         path
     } else {
@@ -195,7 +208,7 @@ pub(super) fn local_module(input: &ModulePlacementInput<'_>, path: &str) -> Opti
     };
     // Build backends discover a project's packages in its `src` directory; a file outside
     // any project imports from the directory it lies in.
-    let relative = metadata
+    let relative = project
         .and_then(|_| relative.strip_prefix("src/"))
         .unwrap_or(relative);
     let (module, _) = rift_syntax::PythonExtension::split(relative)?;
@@ -466,10 +479,10 @@ fn captured_root(
     syntax: SyntaxLimits,
     paths: &BTreeMap<ObservationPath, Option<ArchiveMemberKind>>,
 ) -> Option<PackageImportRoot> {
+    let config = config(metadata, syntax)?;
     if !regular(paths, metadata.path()) {
         return None;
     }
-    let config = config(metadata, syntax)?;
     if let Some(selection) = &config.selection {
         return captured_modules(&config, selection, files, paths);
     }

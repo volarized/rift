@@ -17,6 +17,7 @@ use rift_core::{ContributionReference, ProjectPath, SourceUnitId};
 use super::super::RustReferencePass;
 use super::changed_rows::ChangedRows;
 use super::lookups::{Key, TableGroup, TableName};
+use super::packages::PackageQuestion;
 use super::shared_map::SharedMap;
 
 /// A stage by its number. The module that runs the stages names them as constants.
@@ -52,6 +53,8 @@ pub(in crate::static_resolution) enum Step {
     Primary,
     /// A Rust pass that follows the first.
     Rust(RustReferencePass),
+    /// What the file adds to the tables at a stage.
+    Table(Stage),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -76,6 +79,8 @@ pub(in crate::static_resolution) enum Question {
     Below(Form, Vec<String>),
     /// Every row of the table.
     Whole(Form),
+    /// What the package manifests and the compiler options state for ECMAScript files.
+    Package(PackageQuestion),
     /// Anything of a file: its text, its facts, a position, or that it exists.
     File(Arc<str>),
     /// The place or the identity of a declaration of this unit in the graph.
@@ -420,7 +425,23 @@ impl Question {
             | Self::Present(form, _)
             | Self::Below(form, _)
             | Self::Whole(form) => Some(*form),
-            Self::File(_) | Self::Unit(_) | Self::Unplaced(_) | Self::Unlisted(_) => None,
+            Self::Package(_)
+            | Self::File(_)
+            | Self::Unit(_)
+            | Self::Unplaced(_)
+            | Self::Unlisted(_) => None,
+        }
+    }
+
+    /// The group of languages whose tables or manifests the question is about.
+    pub(super) const fn group(&self) -> Option<TableGroup> {
+        match self {
+            Self::Package(_) => Some(TableGroup::EcmaScript),
+            Self::Unlisted(group) => Some(*group),
+            _ => match self.form() {
+                Some(form) => Some(form.table.group()),
+                None => None,
+            },
         }
     }
 
@@ -429,6 +450,7 @@ impl Question {
         let heap = match self {
             Self::Row(_, key) | Self::Present(_, key) => key.heap_bytes(),
             Self::Below(_, path) => super::lookups::path_bytes(path),
+            Self::Package(question) => question.heap_bytes(),
             Self::File(path) => path.len(),
             Self::Unit(unit) => unit.key().as_str().len(),
             // The reference stands in the set of its kind as well.
@@ -554,6 +576,12 @@ mod tests {
         removed.state_cells(early, path("a"), cells("one"), None);
         let found = askers.of_rows(&removed, |_, _| None);
         assert_eq!(named(&askers, &found), ["unlisted.rs", "early.rs"]);
+
+        // A step without a list runs again for the tables of its own language only.
+        let mut other = ChangedRows::default();
+        other.state_cells(TableName::PythonAliases, path("a"), None, cells("two"));
+        let found = askers.of_rows(&other, |_, _| None);
+        assert_eq!(named(&askers, &found), ["unlisted.py"]);
     }
 
     #[test]

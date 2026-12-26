@@ -34,7 +34,7 @@ pub struct ModulePlacementInput<'input> {
     dependencies: &'input [super::PackageDependency<'input>],
     build_paths:
         Option<&'input BTreeMap<rift_protocol::read::ProjectPath, Option<ArchiveMemberKind>>>,
-    rust_resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
+    resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
     module_preparation: Option<&'input crate::WorkspaceSemantics>,
     cargo_manifests: Option<&'input Arc<CargoManifests>>,
 }
@@ -62,7 +62,7 @@ impl<'input> ModulePlacementInput<'input> {
             modules: input.modules,
             dependencies: input.dependencies,
             build_paths: input.build_paths,
-            rust_resolution_paths: None,
+            resolution_paths: None,
             module_preparation: None,
             cargo_manifests: None,
         }
@@ -158,24 +158,25 @@ impl<'input> ModulePlacementInput<'input> {
             modules: &[],
             dependencies: &[],
             build_paths: None,
-            rust_resolution_paths: None,
+            resolution_paths: None,
             module_preparation: None,
             cargo_manifests: None,
         })
     }
 
-    /// Resolves Rust static uses for `paths` and leaves the other Rust files to the
+    /// Resolves the static uses of `paths` and leaves the other Rust and Python files to the
     /// publication this input is built after, retaining every source as lookup context.
     ///
     /// A file outside `paths` is left out only when its recorded passes replay in full. When
-    /// that publication recorded none for it, or a declaration, import, macro or manifest of
-    /// the tree changed, which no pass records, it is resolved here too.
+    /// that publication recorded none for it, it is resolved here too, and so is every Rust
+    /// file when a declaration, import, macro or manifest of the tree changed, which no Rust
+    /// pass records.
     #[must_use]
-    pub const fn with_rust_resolution_paths(
+    pub const fn with_resolution_paths(
         mut self,
         paths: Option<&'input BTreeSet<ProjectPath>>,
     ) -> Self {
-        self.rust_resolution_paths = paths;
+        self.resolution_paths = paths;
         self
     }
 
@@ -213,8 +214,8 @@ impl<'input> ModulePlacementInput<'input> {
             .map_or_else(|| CargoManifests::updated(None, self), Arc::clone)
     }
 
-    pub(crate) fn resolves_rust(&self, path: &ProjectPath) -> bool {
-        self.rust_resolution_paths
+    pub(crate) fn resolves(&self, path: &ProjectPath) -> bool {
+        self.resolution_paths
             .is_none_or(|paths| paths.contains(path))
     }
 

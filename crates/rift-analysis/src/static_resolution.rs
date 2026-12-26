@@ -15,6 +15,7 @@ mod javascript_modules;
 mod javascript_parameters;
 mod javascript_reexports;
 mod javascript_scopes;
+mod javascript_stages;
 mod javascript_workspaces;
 mod occurrence_rows;
 mod preparation;
@@ -28,6 +29,8 @@ mod typescript_property_selectors;
 
 use declarations::Declarations;
 use javascript_parameters::{ParameterReads, ScopedParameterReads};
+use javascript_stages::{EcmaScriptPasses, EcmaScriptStage};
+use python_edges::{PythonPasses, PythonStage};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -126,8 +129,6 @@ pub(crate) struct StaticResolution {
     pub(crate) python_initializer_start: Option<usize>,
     /// First keyword reference to a generated dataclass field.
     pub(crate) python_dataclass_initializer_start: Option<usize>,
-    /// Primary Calls retained for the last initializer pass.
-    pub(crate) pending_dataclass_calls: Vec<(ProjectPath, python_edges::InitializerCalls)>,
     /// First Read of a target written in a Python assignment expression.
     pub(crate) python_assignment_expression_start: Option<usize>,
     /// First Read of a parameter declared by a Python lambda.
@@ -147,8 +148,8 @@ pub(crate) struct StaticResolution {
     pub(crate) typescript_imported_export_start: Option<usize>,
     /// First type use of a declaration merged with a namespace, after established edges.
     pub(crate) typescript_namespace_type_start: Option<usize>,
-    /// Unresolved plain type names that can have two checked declaration contributions.
-    pub(crate) typescript_namespace_type_sites: BTreeMap<rift_core::SourceUnitId, Vec<ByteRange>>,
+    /// Unresolved plain type names of one file that can have two checked declarations.
+    pub(crate) typescript_namespace_type_sites: Vec<ByteRange>,
     /// First containment edge of a physically scoped literal declaration.
     pub(crate) literal_start: Option<usize>,
     /// Containment awaiting the capacity left by existing references.
@@ -163,9 +164,8 @@ pub(crate) struct StaticResolution {
     pub(crate) deferred_javascript_callback_patterns: Vec<StaticOccurrence>,
     /// First Call through an unchanged lexical alias, after established edges.
     pub(crate) javascript_lexical_alias_call_start: Option<usize>,
-    /// Unresolved direct calls in ECMAScript units, available for the late alias pass.
-    pub(crate) javascript_lexical_alias_candidates:
-        BTreeMap<rift_core::SourceUnitId, Vec<StaticCall>>,
+    /// Unresolved direct calls of one ECMAScript file, available for its alias pass.
+    pub(crate) javascript_lexical_alias_candidates: Vec<StaticCall>,
     /// First member reference through a checked call-result assignment.
     pub(crate) javascript_assigned_member_start: Option<usize>,
     /// First Call through a checked returned local object.
@@ -174,9 +174,8 @@ pub(crate) struct StaticResolution {
     pub(crate) python_scoped_alias_start: Option<usize>,
     /// First read of a property selected from a returned JavaScript object.
     pub(crate) javascript_call_object_selector_start: Option<usize>,
-    /// Member sites that the ordinary pass could not place.
-    pub(crate) javascript_assigned_members:
-        BTreeMap<rift_core::SourceUnitId, Vec<javascript::AssignedMemberSite>>,
+    /// Member sites of one file that the ordinary pass could not place.
+    pub(crate) javascript_assigned_members: Vec<javascript::AssignedMemberSite>,
     /// First TypeScript overload parameter read after callback parameter reads.
     pub(crate) overload_parameter_start: Option<usize>,
     /// Overload parameter reads awaiting capacity after earlier package edges.
@@ -209,9 +208,13 @@ pub(crate) struct StaticResolution {
     pub(crate) typescript_namespace_local_export_start: Option<usize>,
     /// First internal and external Read of an established Python call receiver.
     pub(crate) python_value_qualifier_start: Option<(usize, usize)>,
-    /// Class qualifier Reads awaiting remaining edge capacity.
+    /// What the passes of each Python file add in the stages still to come.
+    pub(crate) python_passes: BTreeMap<ProjectPath, python_edges::PythonPasses>,
+    /// What the passes of each JavaScript or TypeScript file add in the stages still to come.
+    pub(crate) ecmascript_passes: BTreeMap<ProjectPath, EcmaScriptPasses>,
+    /// Class qualifier Reads of one Python file, set aside for their stage.
     pub(crate) deferred_python_class_qualifiers: Vec<StaticOccurrence>,
-    /// Imported qualifier Reads awaiting remaining edge capacity.
+    /// Imported qualifier Reads of one Python file, set aside for their stage.
     pub(crate) deferred_python_import_qualifiers: Vec<ExternalOccurrence>,
     /// First direct Read of a receiver added for a checked property family.
     pub(crate) python_property_receiver_start: Option<usize>,
@@ -315,8 +318,8 @@ pub(crate) struct StaticResolution {
     pub(crate) unresolved_sites: usize,
     pub(crate) edge_calls: BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
     pub(crate) replay: Option<Arc<StaticReplay>>,
-    /// The Rust files this pass did not resolve: their rows are the earlier publication's.
-    pub(crate) rust_left_to_base: BTreeSet<ProjectPath>,
+    /// The files this pass did not resolve: their rows are the earlier publication's.
+    pub(crate) left_to_base: BTreeSet<ProjectPath>,
     /// The batch boundaries over the rows [`Self::retain_units`] kept. The starts above
     /// name positions of the rows before it.
     retained_boundaries: Option<BatchBoundaries>,
@@ -464,10 +467,7 @@ fn resolve_reusing_from(
         (documents, shared),
         namespace,
         previous,
-        |index, work, resolution| {
-            let succession = previous
-                .map(|previous| previous.succession(index))
-                .unwrap_or_default();
+        |index, work, resolution, succession| {
             let replay =
                 replay::Replay::new(index, namespace, shared, previous, artifacts, succession);
             index.resolve_files_using(work, resolution, Some(replay));
@@ -485,7 +485,13 @@ fn resolve_by<'source>(
     namespace: &ModulePlacementInput<'source>,
     files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
 ) -> StaticResolution {
-    resolve_by_prepared(graph, documents, namespace, None, files)
+    resolve_by_prepared(
+        graph,
+        documents,
+        namespace,
+        None,
+        |index, work, resolution, _| files(index, work, resolution),
+    )
 }
 
 fn resolve_by_prepared<'source>(
@@ -496,7 +502,7 @@ fn resolve_by_prepared<'source>(
     ),
     namespace: &ModulePlacementInput<'source>,
     previous: Option<&StaticReplay>,
-    files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution),
+    files: impl FnOnce(&Index<'source>, &mut Work, &mut StaticResolution, replay::Succession),
 ) -> StaticResolution {
     let mut edge_calls: BTreeMap<_, _> = documents
         .0
@@ -510,7 +516,7 @@ fn resolve_by_prepared<'source>(
         })
         .collect();
     let mut work = Work::new();
-    let Some(index) = rift_tracing::traced!(
+    let Some((index, succession)) = rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.static_prepare",
         { Index::new_prepared(graph, documents, namespace, &mut work, previous) }
@@ -533,7 +539,7 @@ fn resolve_by_prepared<'source>(
         component = "analysis",
         operation = "analysis.static_primary",
         {
-            files(&index, &mut work, &mut resolution);
+            files(&index, &mut work, &mut resolution, succession);
         }
     );
     rift_tracing::traced!(
@@ -553,7 +559,8 @@ fn resolve_late<'source>(
     append_deferred_ecmascript(&mut resolution);
     external::admit_declared(namespace, &mut resolution.external);
     resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
-    index.resolve_python_comprehension_reads(&mut work, &mut resolution);
+    resolution.python_comprehension_start =
+        resolution.append_python_rows(PythonStage::Comprehensions);
     resolution.javascript_callback_pattern_start = append_late_occurrences(
         &mut resolution.occurrences,
         &mut resolution.deferred_javascript_callback_patterns,
@@ -585,14 +592,18 @@ fn resolve_late_after_rust(
     mut work: Work,
     mut resolution: StaticResolution,
 ) -> StaticResolution {
-    index.resolve_javascript_lexical_alias_calls(&mut work, &mut resolution);
-    index.resolve_javascript_assigned_members(&mut work, &mut resolution);
+    resolution.javascript_lexical_alias_call_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::AliasCalls);
+    resolution.javascript_assigned_member_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::AssignedMembers);
     resolution.typescript_signature_type_parameter_start = append_late_occurrences(
         &mut resolution.occurrences,
         &mut resolution.deferred_typescript_signature_type_parameters,
     );
-    index.resolve_typescript_local_exports(&mut work, &mut resolution);
-    resolution.append_python_value_qualifiers();
+    resolution.typescript_local_export_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::LocalExports);
+    resolution.python_value_qualifier_start =
+        resolution.append_python_stage(PythonStage::ValueQualifiers);
     resolution.typescript_declared_signature_type_parameter_start = append_late_occurrences(
         &mut resolution.occurrences,
         &mut resolution.deferred_typescript_declared_signature_type_parameters,
@@ -601,34 +612,79 @@ fn resolve_late_after_rust(
         &mut resolution.occurrences,
         &mut resolution.deferred_typescript_inference_parameters,
     );
-    index.resolve_python_property_receivers(&mut work, &mut resolution);
-    index.resolve_python_annotation_qualifiers(&mut work, &mut resolution);
-    index.resolve_python_direct_annotation_qualifiers(&mut work, &mut resolution);
-    index.resolve_python_wildcard_modules(&mut work, &mut resolution);
-    index.resolve_python_legacy_annotation_qualifiers(&mut work, &mut resolution);
-    index.resolve_python_loop_reads(&mut work, &mut resolution);
-    index.resolve_commonjs_export_imports(&mut work, &mut resolution);
-    index.resolve_incomplete_typescript_local_exports(&mut work, &mut resolution);
-    index.resolve_typescript_imported_export_selectors(&mut work, &mut resolution);
-    let mut inline_modules =
-        index.resolve_typescript_inline_import_types(&mut work, &mut resolution);
-    index.resolve_commonjs_argument_imports(&mut work, &mut resolution);
-    resolution.typescript_inline_import_module_start =
-        append_late_occurrences(&mut resolution.occurrences, &mut inline_modules);
-    index.resolve_typescript_namespace_type_uses(&mut work, &mut resolution);
-    index.resolve_javascript_wrapped_arrow_reads(&mut work, &mut resolution);
-    index.resolve_typescript_enum_qualifiers(&mut work, &mut resolution);
-    index.resolve_javascript_call_object_selectors(&mut work, &mut resolution);
-    index.resolve_typescript_namespace_local_exports(&mut work, &mut resolution);
-    index.resolve_python_dataclass_keywords(&mut work, &mut resolution);
-    index.resolve_python_assignment_expression_reads(&mut work, &mut resolution);
-    let keyof = index.resolve_typescript_property_selectors(&mut work, &mut resolution);
-    index.resolve_python_lambda_parameter_reads(&mut work, &mut resolution);
-    index.resolve_keyof_members(keyof, &mut work, &mut resolution);
+    append_python_annotation_stages(&mut resolution);
+    append_ecmascript_module_stages(&mut resolution);
+    resolution.python_dataclass_initializer_start =
+        resolution.append_python_rows(PythonStage::DataclassKeywords);
+    resolution.python_assignment_expression_start =
+        resolution.append_python_rows(PythonStage::AssignmentExpressions);
+    resolution.typescript_property_selector_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::PropertySelectors);
+    resolution.python_lambda_parameter_start =
+        resolution.append_python_rows(PythonStage::LambdaParameters);
+    resolution.typescript_keyof_member_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::KeyofMembers);
+    resolution.typescript_conditional_keyof_member_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::ConditionalKeyofMembers);
     index.resolve_external_references(&mut work, &mut resolution);
-    index.resolve_javascript_returned_local_calls(&mut work, &mut resolution);
-    index.resolve_python_scoped_alias_reads(&mut work, &mut resolution);
+    resolution.javascript_returned_local_call_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::ReturnedLocalCalls);
+    resolution.python_scoped_alias_start =
+        resolution.append_python_rows(PythonStage::ScopedAliases);
+    let passes = std::mem::take(&mut resolution.ecmascript_passes);
+    debug_assert!(
+        passes.values().all(EcmaScriptPasses::joined),
+        "every JavaScript and TypeScript stage has joined"
+    );
+    let passes = std::mem::take(&mut resolution.python_passes);
+    debug_assert!(
+        passes.values().all(|passes| passes.steps().is_empty()),
+        "every Python stage has joined"
+    );
     resolution
+}
+
+/// Adds the stages of the imports, exports and named members of every JavaScript and
+/// TypeScript file.
+fn append_ecmascript_module_stages(resolution: &mut StaticResolution) {
+    resolution.commonjs_export_import_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::CommonJsExportImports);
+    resolution.typescript_incomplete_local_export_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::IncompleteLocalExports);
+    resolution.typescript_imported_export_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::ImportedExportSelectors);
+    resolution.typescript_inline_import_type_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::InlineImportTypes);
+    resolution.commonjs_argument_import_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::CommonJsArgumentImports);
+    resolution.typescript_inline_import_module_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::InlineImportModules);
+    resolution.typescript_namespace_type_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::NamespaceTypeUses);
+    resolution.javascript_wrapped_arrow_read_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::WrappedArrowReads);
+    resolution.typescript_enum_qualifier_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::EnumQualifiers);
+    resolution.javascript_call_object_selector_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::CallObjectSelectors);
+    resolution.typescript_namespace_local_export_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::NamespaceLocalExports);
+}
+
+/// Adds the property receivers and the annotation stages of every Python file.
+fn append_python_annotation_stages(resolution: &mut StaticResolution) {
+    resolution.python_property_receiver_start =
+        resolution.append_python_rows(PythonStage::PropertyReceivers);
+    resolution.python_annotation_qualifier_start =
+        resolution.append_python_rows(PythonStage::NestedAnnotations);
+    resolution.python_direct_annotation_qualifier_start =
+        resolution.append_python_rows(PythonStage::DirectAnnotations);
+    resolution.python_wildcard_module_start =
+        resolution.append_python_rows(PythonStage::WildcardModules);
+    let written = resolution.append_python_rows(PythonStage::LegacyAnnotations);
+    let quoted = resolution.append_python_rows(PythonStage::QuotedLegacyAnnotations);
+    resolution.python_legacy_annotation_qualifier_start = written.or(quoted);
+    resolution.python_loop_read_start = resolution.append_python_rows(PythonStage::LoopReads);
 }
 
 fn report_static_file_pass(total: Duration, evaluation: Duration) {
@@ -644,10 +700,8 @@ fn report_static_file_pass(total: Duration, evaluation: Duration) {
 }
 
 fn append_deferred_ecmascript(resolution: &mut StaticResolution) {
-    resolution.literal_start = append_late_occurrences(
-        &mut resolution.occurrences,
-        &mut resolution.deferred_literal_containment,
-    );
+    resolution.literal_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::LiteralContainment);
     resolution.callback_parameter_start = append_late_occurrences(
         &mut resolution.occurrences,
         &mut resolution.deferred_callback_parameters,
@@ -664,10 +718,8 @@ fn append_deferred_ecmascript(resolution: &mut StaticResolution) {
         &mut resolution.occurrences,
         &mut resolution.deferred_scoped_javascript_parameters,
     );
-    resolution.scoped_javascript_lexical_start = append_late_occurrences(
-        &mut resolution.occurrences,
-        &mut resolution.deferred_scoped_javascript_lexical,
-    );
+    resolution.scoped_javascript_lexical_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::ScopedLexical);
     resolution.typescript_type_parameter_start = append_late_occurrences(
         &mut resolution.occurrences,
         &mut resolution.deferred_typescript_type_parameters,
@@ -684,10 +736,8 @@ fn append_deferred_ecmascript(resolution: &mut StaticResolution) {
         &mut resolution.occurrences,
         &mut resolution.deferred_javascript_destructured_parameters,
     );
-    resolution.typescript_union_property_start = append_late_occurrences(
-        &mut resolution.occurrences,
-        &mut resolution.deferred_typescript_union_properties,
-    );
+    resolution.typescript_union_property_start =
+        resolution.append_ecmascript_stage(EcmaScriptStage::UnionProperties);
     resolution.typescript_method_type_parameter_start = append_late_occurrences(
         &mut resolution.occurrences,
         &mut resolution.deferred_typescript_method_type_parameters,
@@ -715,39 +765,18 @@ fn append_late_occurrences(
 }
 
 /// What one file's pass adds, held apart until the files join in path order.
-struct FileResolution<'source> {
+struct FileResolution {
     resolution: StaticResolution,
-    deferred_references: Option<DeferredReferences<'source>>,
+    deferred_references: Option<DeferredReferences>,
     /// Work counted for replay retention.
     used: usize,
 }
 
-enum DeferredReferences<'source> {
-    Python {
-        names: Option<python_edges::PythonNameSites>,
-        imports: Vec<python_edges::PythonImportQualifier<'source>>,
-    },
-    PythonQualifiers {
-        imports: Vec<python_edges::PythonImportQualifier<'source>>,
-        names: Vec<(ByteRange, bool)>,
-    },
-    PythonLocals,
-    PythonParameters(Vec<python_edges::ReassignedLocalRead<'source>>),
-    PythonReassignments(Vec<python_edges::ReassignedLocalRead<'source>>),
-    PythonCaptures,
-    PythonReceivers,
-    PythonVariadics,
-    EcmaScriptParameters {
-        reads: ParameterReads,
-        file_module: bool,
-    },
-    TypeScriptMethodParameters {
-        sites: Vec<ByteRange>,
-        file_module: bool,
-    },
-    EcmaScriptModuleSpecifiers,
-    EcmaScriptModuleQualifiers,
-    ScopedParameters(ScopedParameterReads),
+enum DeferredReferences {
+    /// Every pass of a Python file, resolved already and joining stage by stage.
+    Python(PythonPasses),
+    /// Every pass of a JavaScript or TypeScript file, resolved already as well.
+    EcmaScript(EcmaScriptPasses),
     Rust {
         pass: RustReferencePass,
         macro_imports: Vec<ByteRange>,
@@ -790,46 +819,6 @@ struct DeferredImports<'source> {
     python_qualifiers: Vec<python_edges::PythonImportQualifier<'source>>,
     rust_macros: Vec<ByteRange>,
 }
-
-struct PendingPythonReferences<'index, 'source> {
-    file: &'index File<'source>,
-    initializers: Option<python_edges::InitializerCalls>,
-    quoted_types: bool,
-    overload_reads: bool,
-}
-
-impl<'index, 'source> PendingPythonReferences<'index, 'source> {
-    fn capture(
-        file: &'index File<'source>,
-        resolution: &StaticResolution,
-        has_initializers: bool,
-    ) -> Option<Self> {
-        let initializers = if has_initializers {
-            python_edges::InitializerCalls::capture(file, resolution)
-        } else {
-            None
-        };
-        let quoted_types = file.language == Some(ShippedLanguage::Python)
-            && file.facts.references().iter().any(|reference| {
-                reference.role == ReferenceRole::Type
-                    && python_edges::quoted_type_text(file, reference.target).is_some()
-            });
-        let overload_reads = file.facts.python_local_reads().iter().any(|(_, name)| {
-            file.python_parameters.get(name).is_some_and(|symbol| {
-                symbol.is_some_and(rift_syntax::SyntaxSymbol::is_python_overload_parameter)
-            })
-        });
-        (initializers.is_some() || quoted_types || overload_reads).then_some(Self {
-            file,
-            initializers,
-            quoted_types,
-            overload_reads,
-        })
-    }
-}
-
-type PendingPythonFiles<'index, 'source> =
-    BTreeMap<&'index str, PendingPythonReferences<'index, 'source>>;
 
 /// The `append` calls on one Python list, each with its appended expression.
 type PythonAppends = Vec<(ByteRange, ByteRange)>;
@@ -1877,7 +1866,9 @@ impl<'source> File<'source> {
         .find_map(|(class, present)| present.then_some(class))
     }
 
-    fn retained_parameter_pass_without_file_module(&self) -> Option<DeferredReferences<'source>> {
+    /// The first class with sites in a file that is no module of a package. Every later class
+    /// follows by [`Self::scoped_parameter_pass`].
+    fn scoped_parameter_pass_without_file_module(&self) -> Option<ScopedParameterReads> {
         [
             (
                 ScopedParameterReads::TypeScriptType,
@@ -1919,7 +1910,7 @@ impl<'source> File<'source> {
             ),
         ]
         .into_iter()
-        .find_map(|(class, present)| present.then_some(DeferredReferences::ScopedParameters(class)))
+        .find_map(|(class, present)| present.then_some(class))
     }
 
     fn has_python_local_reads(&self) -> bool {
@@ -1941,35 +1932,6 @@ impl<'source> File<'source> {
                 None => true,
             }
         })
-    }
-
-    fn python_local_pass(&self) -> Option<DeferredReferences<'source>> {
-        self.has_python_local_reads()
-            .then_some(DeferredReferences::PythonLocals)
-            .or_else(|| self.python_after_local_pass())
-    }
-
-    fn python_after_local_pass(&self) -> Option<DeferredReferences<'source>> {
-        (!self.facts.python_captured_local_reads().is_empty())
-            .then_some(DeferredReferences::PythonCaptures)
-            .or_else(|| self.python_after_captures_pass())
-    }
-
-    fn python_after_captures_pass(&self) -> Option<DeferredReferences<'source>> {
-        self.facts
-            .python_receiver_reads()
-            .iter()
-            .any(|(_, name)| matches!(self.python_parameters.get(name), Some(Some(_))))
-            .then_some(DeferredReferences::PythonReceivers)
-            .or_else(|| self.python_variadic_pass())
-    }
-
-    fn python_variadic_pass(&self) -> Option<DeferredReferences<'source>> {
-        self.facts
-            .python_variadic_reads()
-            .iter()
-            .any(|(_, name)| matches!(self.python_parameters.get(name), Some(Some(_))))
-            .then_some(DeferredReferences::PythonVariadics)
     }
 
     fn callable_at(&self, start: u64, end: u64) -> Option<&'source SyntaxSymbol> {
@@ -2318,9 +2280,9 @@ struct Index<'source> {
     rust_namespaces: OnceLock<rust::Namespaces<'source>>,
     /// The input a namespace build on first use reads.
     rust_input: ModulePlacementInput<'source>,
-    /// The Rust files whose rows the caller reads from the earlier publication, set before
+    /// The files whose rows the caller reads from the earlier publication, set before
     /// the first file is resolved. Unset, every file is resolved.
-    rust_left_to_base: OnceLock<BTreeSet<&'source str>>,
+    left_to_base: OnceLock<BTreeSet<&'source str>>,
     /// The earlier tables a namespace build on first use reuses.
     rust_prior: replay::RustTables,
     /// The work charged while preparing Rust namespaces.
@@ -2332,14 +2294,10 @@ struct Index<'source> {
     /// that read those namespaces is then resolved again without its carry.
     javascript: javascript::PackageModes<'source>,
     owners: external::Owners<'source>,
-    edge_python: python_edges::EdgePythonModules,
-    edge_python_classes: python_edges::ClassOrders<'source>,
-    python_imports: python_edges::ImportTargets<'source>,
-    python_aliases: python_edges::ClassAliases<'source>,
-    /// The classes that declare a member, by the member's name.
-    python_members: python_edges::MemberOwners<'source>,
-    python_writes: BTreeMap<&'source str, Vec<(&'source str, ByteRange)>>,
-    has_dataclass_import: bool,
+    /// The Python tables. Their lookups are recorded.
+    python: Arc<replay::python::PythonTables>,
+    /// The class orders this publication derived from them.
+    python_orders: python_edges::ClassOrders,
     syntax_publication: rift_core::ProviderRevision,
     unavailable_sources: usize,
     /// Work every file pass performed, joined or not.
@@ -2418,9 +2376,11 @@ impl<'source> Index<'source> {
         namespace: &ModulePlacementInput<'source>,
         work: &mut Work,
     ) -> Option<Self> {
-        Self::new_prepared(graph, documents, namespace, work, None)
+        let (index, _) = Self::new_prepared(graph, documents, namespace, work, None)?;
+        Some(index)
     }
 
+    /// Builds the index, and states what the replay of `previous` takes over with it.
     fn new_prepared(
         graph: &'source NormalizedGraph,
         documents: (
@@ -2430,7 +2390,7 @@ impl<'source> Index<'source> {
         namespace: &ModulePlacementInput<'source>,
         work: &mut Work,
         previous: Option<&StaticReplay>,
-    ) -> Option<Self> {
+    ) -> Option<(Self, replay::Succession)> {
         let provider = ProviderId::new(SYNTAX_PROVIDER_ID).ok();
         let syntax_publication = provider
             .as_ref()
@@ -2457,25 +2417,6 @@ impl<'source> Index<'source> {
                 )
             }
         )?;
-        let edge_python = python_edges::EdgePythonModules::build_edge(&files, work);
-        let mut python_writes = BTreeMap::<_, Vec<_>>::new();
-        let mut has_dataclass_import = false;
-        for file in files
-            .values()
-            .filter(|file| file.language == Some(ShippedLanguage::Python))
-        {
-            for binding in file.facts.bindings() {
-                work.charge();
-                if let StaticBindingKind::PythonMemberWrite { receiver } = binding.kind {
-                    python_writes
-                        .entry(file.text(binding.name)?)
-                        .or_default()
-                        .push((file.document.path.as_str(), receiver));
-                } else if let StaticBindingKind::PythonImport { module, .. } = binding.kind {
-                    has_dataclass_import |= file.text(module) == Some("dataclasses");
-                }
-            }
-        }
         let files = Arc::new(files);
         let rust = RustPreparation::new(
             graph,
@@ -2498,30 +2439,24 @@ impl<'source> Index<'source> {
             rust_library_root: OnceLock::new(),
             rust_namespaces: rust.namespaces,
             rust_input: *namespace,
-            rust_left_to_base: OnceLock::new(),
+            left_to_base: OnceLock::new(),
             rust_prior: rust.prior,
             rust_namespace_used: rust.used,
             rust_carried: rust.carried,
             javascript,
             owners,
-            edge_python,
-            edge_python_classes: python_edges::ClassOrders::default(),
-            python_imports: python_edges::ImportTargets::default(),
-            python_aliases: python_edges::ClassAliases::default(),
-            python_members: python_edges::MemberOwners::default(),
-            python_writes,
-            has_dataclass_import,
+            python: Arc::default(),
+            python_orders: python_edges::ClassOrders::default(),
             syntax_publication: syntax_publication?,
             unavailable_sources,
             #[cfg(test)]
             performed: std::sync::atomic::AtomicUsize::new(0),
         };
-        let (imports, aliases) = index.python_import_targets(work)?;
-        index.python_imports = imports;
-        index.python_members = index.python_member_owners(work);
-        index.edge_python_classes = index.python_class_orders(work);
-        index.python_aliases = index.python_class_alias_targets(aliases, work);
-        Some(index)
+        let mut succession = previous
+            .map(|previous| previous.succession(&index))
+            .unwrap_or_default();
+        replay::python::prepare(&mut index, previous, &mut succession, work);
+        Some((index, succession))
     }
 
     fn admitted_binding(
@@ -2614,10 +2549,9 @@ impl<'source> Index<'source> {
             .filter(|file| !self.leaves_to_base(file.document.path))
     }
 
-    /// Whether this publication leaves the rows of the Rust file at `path` to the earlier
-    /// one.
+    /// Whether this publication leaves the rows of the file at `path` to the earlier one.
     fn leaves_to_base(&self, path: &ProjectPath) -> bool {
-        self.rust_left_to_base
+        self.left_to_base
             .get()
             .is_some_and(|left| left.contains(path.as_str()))
     }
@@ -2631,10 +2565,8 @@ impl<'source> Index<'source> {
         let files_started = Instant::now();
         let mut evaluation = Duration::ZERO;
         if let Some(replay) = &replay {
-            let left = self
-                .rust_left_to_base
-                .get_or_init(|| replay.rust_left_to_base());
-            resolution.rust_left_to_base = self
+            let left = self.left_to_base.get_or_init(|| replay.left_to_base());
+            resolution.left_to_base = self
                 .files
                 .values()
                 .map(|file| file.document.path)
@@ -2645,10 +2577,6 @@ impl<'source> Index<'source> {
         let files = self.resolution_files().collect::<Vec<_>>();
         let mut deferred_references = Vec::new();
         let mut rust_qualifiers = Vec::new();
-        let mut pending_python = PendingPythonFiles::new();
-        let has_initializers = files
-            .iter()
-            .any(|file| !file.facts.python_initializers().is_empty());
         {
             let run = files.as_slice();
             let resolve = |file: &&File<'source>| match &replay {
@@ -2674,13 +2602,6 @@ impl<'source> Index<'source> {
                 work.used = work.used.saturating_add(used);
                 let (sites, entry, origin, rows) = match output {
                     replay::FileOutput::Computed(apart, entry, _) => {
-                        if let Some(pending) = PendingPythonReferences::capture(
-                            file,
-                            &apart.resolution,
-                            has_initializers,
-                        ) {
-                            pending_python.insert(file.document.path.as_str(), pending);
-                        }
                         resolution.join(file, apart.resolution);
                         (
                             apart.deferred_references,
@@ -2700,6 +2621,15 @@ impl<'source> Index<'source> {
                 if let Some(replay) = &mut replay {
                     replay.retain(file, entry, origin, used, rows);
                 }
+                let sites = match sites {
+                    Some(DeferredReferences::Python(passes)) => {
+                        resolution.queue_or_hold_python(file, passes)
+                    }
+                    Some(DeferredReferences::EcmaScript(passes)) => {
+                        resolution.queue_or_hold_ecmascript(file, passes)
+                    }
+                    sites => sites,
+                };
                 if let Some(sites) = sites {
                     let queue = if matches!(sites, DeferredReferences::Rust { .. }) {
                         &mut rust_qualifiers
@@ -2717,7 +2647,6 @@ impl<'source> Index<'source> {
                 deferred_references,
                 work,
                 resolution,
-                &mut pending_python,
                 replay.as_mut(),
             );
         }
@@ -2756,20 +2685,18 @@ impl<'source> Index<'source> {
     #[rift_tracing::timed("analysis.static_deferred_references", component = "analysis")]
     fn resolve_deferred_references(
         &self,
-        references: Vec<(&File<'source>, DeferredReferences<'source>)>,
+        references: Vec<(&File<'source>, DeferredReferences)>,
         work: &mut Work,
         resolution: &mut StaticResolution,
-        pending_python: &mut PendingPythonFiles<'_, 'source>,
         mut replay: Option<&mut replay::Replay<'_, 'source>>,
     ) {
         if !references.is_empty() {
             resolution.supplemental_start =
                 Some((resolution.occurrences.len(), resolution.external.len()));
         }
-        let (ecmascript_parameter_sites, mut existing): (VecDeque<_>, VecDeque<_>) =
-            references.into_iter().partition(|(_, sites)| {
-                matches!(sites, DeferredReferences::EcmaScriptParameters { .. })
-            });
+        let (ecmascript_parameter_sites, mut existing): (VecDeque<_>, VecDeque<_>) = references
+            .into_iter()
+            .partition(|(_, sites)| matches!(sites, DeferredReferences::EcmaScript(_)));
         let (mut javascript_parameter_sites, mut typescript_parameter_sites): (
             VecDeque<_>,
             VecDeque<_>,
@@ -2787,6 +2714,7 @@ impl<'source> Index<'source> {
         let mut python_captured_sites = VecDeque::new();
         let mut python_receiver_sites = VecDeque::new();
         let mut python_variadic_sites = VecDeque::new();
+        let mut python_tail = true;
         let mut module_specifiers = VecDeque::new();
         let mut module_qualifiers = VecDeque::new();
         let mut scoped_parameters: [_; ScopedParameterReads::COUNT] =
@@ -2805,7 +2733,9 @@ impl<'source> Index<'source> {
             .or_else(|| python_receiver_sites.pop_front())
             .or_else(|| python_variadic_sites.pop_front())
             .or_else(|| {
-                self.resolve_python_tail(std::mem::take(pending_python), work, resolution);
+                if std::mem::take(&mut python_tail) {
+                    resolution.append_python_tail();
+                }
                 None
             })
             .or_else(|| module_specifiers.pop_front())
@@ -2823,30 +2753,25 @@ impl<'source> Index<'source> {
             work.used = work.used.saturating_add(used);
             if let Some(next) = next {
                 let queue = match next {
-                    DeferredReferences::PythonLocals => &mut python_local_sites,
-                    DeferredReferences::PythonParameters(_) => &mut python_parameter_sites,
-                    DeferredReferences::PythonReassignments(_) => &mut python_reassigned_sites,
-                    DeferredReferences::PythonCaptures => &mut python_captured_sites,
-                    DeferredReferences::PythonReceivers => &mut python_receiver_sites,
-                    DeferredReferences::PythonVariadics => &mut python_variadic_sites,
-                    DeferredReferences::EcmaScriptParameters { .. }
-                        if file.language == Some(ShippedLanguage::JavaScript) =>
-                    {
-                        &mut javascript_parameter_sites
-                    }
-                    DeferredReferences::EcmaScriptParameters { .. } => {
-                        &mut typescript_parameter_sites
-                    }
-                    DeferredReferences::TypeScriptMethodParameters { .. } => {
-                        &mut typescript_method_sites
-                    }
-                    DeferredReferences::EcmaScriptModuleSpecifiers => &mut module_specifiers,
-                    DeferredReferences::EcmaScriptModuleQualifiers => &mut module_qualifiers,
-                    DeferredReferences::ScopedParameters(class) => {
-                        &mut scoped_parameters[class as usize]
-                    }
-                    DeferredReferences::Python { .. }
-                    | DeferredReferences::PythonQualifiers { .. } => &mut existing,
+                    DeferredReferences::Python(ref passes) => match passes.queued() {
+                        Some(PythonStage::Locals) => &mut python_local_sites,
+                        Some(PythonStage::Parameters) => &mut python_parameter_sites,
+                        Some(PythonStage::Reassignments) => &mut python_reassigned_sites,
+                        Some(PythonStage::Captures) => &mut python_captured_sites,
+                        Some(PythonStage::Receivers) => &mut python_receiver_sites,
+                        Some(PythonStage::Variadics) => &mut python_variadic_sites,
+                        _ => &mut existing,
+                    },
+                    DeferredReferences::EcmaScript(ref passes) => match passes.queued() {
+                        Some(EcmaScriptStage::MethodParameters) => &mut typescript_method_sites,
+                        Some(EcmaScriptStage::ModuleSpecifiers) => &mut module_specifiers,
+                        Some(EcmaScriptStage::ModuleQualifiers) => &mut module_qualifiers,
+                        Some(EcmaScriptStage::ScopedParameters(class)) => {
+                            &mut scoped_parameters[class as usize]
+                        }
+                        // The turn of the parameters is the first one and never comes back.
+                        _ => &mut existing,
+                    },
                     DeferredReferences::Rust {
                         pass: RustReferencePass::LocalBindings,
                         ..
@@ -2858,66 +2783,14 @@ impl<'source> Index<'source> {
         }
     }
 
-    fn resolve_python_tail(
-        &self,
-        mut pending: PendingPythonFiles<'_, 'source>,
-        work: &mut Work,
-        resolution: &mut StaticResolution,
-    ) {
-        if pending.is_empty() {
-            return;
-        }
-        #[cfg(test)]
-        let initial_work = work.used;
-        resolution.python_initializer_start = Some(resolution.occurrences.len());
-        for site in pending.values_mut() {
-            let Some(calls) = site.initializers.take() else {
-                continue;
-            };
-            {
-                let file = site.file;
-                self.python_initializer_keywords(
-                    file,
-                    &calls,
-                    python_edges::InitializerLibrary::Attrs,
-                    work,
-                    resolution,
-                );
-            }
-            if self.has_dataclass_import {
-                site.initializers = Some(calls);
-            }
-        }
-        resolution.python_quoted_type_start = Some(resolution.occurrences.len());
-        for site in pending.values_mut().filter(|site| site.quoted_types) {
-            self.python_quoted_type_references(site.file, work, resolution);
-        }
-        resolution.python_overload_parameter_start = Some(resolution.occurrences.len());
-        for site in pending.values_mut().filter(|site| site.overload_reads) {
-            self.python_overload_parameter_reads(site.file, work, resolution);
-        }
-        if self.has_dataclass_import {
-            resolution.pending_dataclass_calls.extend(
-                pending
-                    .into_values()
-                    .filter_map(|site| Some((site.file.document.path.clone(), site.initializers?))),
-            );
-        }
-        #[cfg(test)]
-        self.performed.fetch_add(
-            work.used.saturating_sub(initial_work),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
     fn resolve_queued(
         &self,
         file: &File<'source>,
-        sites: DeferredReferences<'source>,
+        sites: DeferredReferences,
         work: &mut Work,
         resolution: &mut StaticResolution,
         replay: Option<&mut replay::Replay<'_, 'source>>,
-    ) -> Option<DeferredReferences<'source>> {
+    ) -> Option<DeferredReferences> {
         match (sites, replay) {
             (
                 DeferredReferences::Rust {
@@ -2933,91 +2806,16 @@ impl<'source> Index<'source> {
     fn resolve_deferred_sites(
         &self,
         file: &File<'source>,
-        sites: DeferredReferences<'source>,
+        sites: DeferredReferences,
         work: &mut Work,
         resolution: &mut StaticResolution,
-    ) -> Option<DeferredReferences<'source>> {
+    ) -> Option<DeferredReferences> {
         match sites {
-            DeferredReferences::Python { names, imports } => {
-                self.resolve_python_names(file, names, imports, work, resolution)
+            DeferredReferences::Python(passes) => {
+                resolution.append_queued_python_step(file, passes)
             }
-            DeferredReferences::PythonQualifiers { imports, names } => {
-                self.python_module_qualifiers(file, imports, names, work, resolution);
-                file.python_local_pass()
-            }
-            DeferredReferences::PythonLocals => self.resolve_python_locals(file, work, resolution),
-            DeferredReferences::PythonParameters(reassigned) => {
-                let _ = self.python_local_reads(file, work, resolution, true);
-                (!reassigned.is_empty())
-                    .then_some(DeferredReferences::PythonReassignments(reassigned))
-                    .or_else(|| file.python_after_local_pass())
-            }
-            DeferredReferences::PythonReassignments(reassigned) => {
-                self.python_reassigned_local_reads(file, reassigned, work, resolution);
-                file.python_after_local_pass()
-            }
-            DeferredReferences::PythonCaptures => {
-                self.python_captured_local_reads(file, work, resolution);
-                file.python_after_captures_pass()
-            }
-            DeferredReferences::PythonReceivers => {
-                self.python_receiver_reads(file, work, resolution);
-                file.python_variadic_pass()
-            }
-            DeferredReferences::PythonVariadics => {
-                self.python_variadic_reads(file, work, resolution);
-                None
-            }
-            DeferredReferences::EcmaScriptParameters { reads, file_module } => {
-                self.ecmascript_parameter_reads(
-                    file,
-                    reads.functions,
-                    &file.ecmascript_parameters,
-                    work,
-                    resolution,
-                );
-                if reads.methods.is_empty() {
-                    file_module
-                        .then_some(DeferredReferences::EcmaScriptModuleSpecifiers)
-                        .or_else(|| file.retained_parameter_pass_without_file_module())
-                } else {
-                    Some(DeferredReferences::TypeScriptMethodParameters {
-                        sites: reads.methods,
-                        file_module,
-                    })
-                }
-            }
-            DeferredReferences::TypeScriptMethodParameters { sites, file_module } => {
-                self.ecmascript_parameter_reads(
-                    file,
-                    sites,
-                    &file.typescript_method_parameters,
-                    work,
-                    resolution,
-                );
-                file_module
-                    .then_some(DeferredReferences::EcmaScriptModuleSpecifiers)
-                    .or_else(|| file.retained_parameter_pass_without_file_module())
-            }
-            DeferredReferences::EcmaScriptModuleSpecifiers => {
-                resolution
-                    .file_module_start
-                    .get_or_insert(resolution.occurrences.len());
-                self.javascript_module_specifiers(file, work, resolution);
-                Some(DeferredReferences::EcmaScriptModuleQualifiers)
-            }
-            DeferredReferences::EcmaScriptModuleQualifiers => {
-                resolution
-                    .file_module_qualifier_start
-                    .get_or_insert(resolution.occurrences.len());
-                self.javascript_module_qualifiers(file, work, resolution);
-                file.scoped_parameter_pass(None)
-                    .map(DeferredReferences::ScopedParameters)
-            }
-            DeferredReferences::ScopedParameters(class) => {
-                self.ecmascript_scoped_parameter_reads(file, class, work, resolution);
-                file.scoped_parameter_pass(Some(class))
-                    .map(DeferredReferences::ScopedParameters)
+            DeferredReferences::EcmaScript(passes) => {
+                resolution.append_ecmascript_turn(file, passes)
             }
             DeferredReferences::Rust {
                 pass,
@@ -3028,38 +2826,6 @@ impl<'source> Index<'source> {
                     pass,
                     macro_imports,
                 }),
-        }
-    }
-
-    fn resolve_python_names(
-        &self,
-        file: &File<'source>,
-        names: Option<python_edges::PythonNameSites>,
-        imports: Vec<python_edges::PythonImportQualifier<'source>>,
-        work: &mut Work,
-        resolution: &mut StaticResolution,
-    ) -> Option<DeferredReferences<'source>> {
-        let names = names.map_or_else(Vec::new, |sites| {
-            self.python_name_references(file, sites, work, resolution)
-        });
-        (!names.is_empty() || !imports.is_empty())
-            .then_some(DeferredReferences::PythonQualifiers { imports, names })
-            .or_else(|| file.python_local_pass())
-    }
-
-    fn resolve_python_locals(
-        &self,
-        file: &File<'source>,
-        work: &mut Work,
-        resolution: &mut StaticResolution,
-    ) -> Option<DeferredReferences<'source>> {
-        let reassigned = self.python_local_reads(file, work, resolution, false);
-        if file.python_parameters.values().any(Option::is_some) {
-            Some(DeferredReferences::PythonParameters(reassigned))
-        } else {
-            (!reassigned.is_empty())
-                .then_some(DeferredReferences::PythonReassignments(reassigned))
-                .or_else(|| file.python_after_local_pass())
         }
     }
 
@@ -3099,7 +2865,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         edge_calls: &BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
-    ) -> FileResolution<'source> {
+    ) -> FileResolution {
         let mut work = Work::new();
         let mut resolution = StaticResolution::default();
         let unit = file.document.placement.unit();
@@ -3169,11 +2935,7 @@ impl<'source> Index<'source> {
                     .language()
                     .is_some_and(ShippedLanguage::is_ecmascript)
             {
-                result
-                    .javascript_lexical_alias_candidates
-                    .entry(file.document.placement.unit().clone())
-                    .or_default()
-                    .push(*call);
+                result.javascript_lexical_alias_candidates.push(*call);
             }
             if occurrence.is_none()
                 && !file.facts.assigned_calls().is_empty()
@@ -3181,8 +2943,6 @@ impl<'source> Index<'source> {
             {
                 result
                     .javascript_assigned_members
-                    .entry(file.document.placement.unit().clone())
-                    .or_default()
                     .push(javascript::AssignedMemberSite::Call(*call));
             }
             if occurrence.is_none()
@@ -3211,7 +2971,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
-    ) -> Option<DeferredReferences<'source>> {
+    ) -> Option<DeferredReferences> {
         for range in file.unsupported() {
             if file.inactive(*range) {
                 continue;
@@ -3249,34 +3009,13 @@ impl<'source> Index<'source> {
             self.javascript_edges(file, work, result, &mut parameter_reads);
         }
         let deferred = match file.language {
-            Some(language) if language.is_ecmascript() => {
-                let file_module = self.javascript_has_file_module(file);
-                (file_module
-                    || !parameter_reads.functions.is_empty()
-                    || !parameter_reads.methods.is_empty()
-                    || !file.typescript_type_parameters.is_empty()
-                    || !file.javascript_wrapped_parameters.is_empty()
-                    || !file.javascript_destructured_parameters.is_empty()
-                    || !file.typescript_method_type_parameters.is_empty()
-                    || !file.typescript_function_type_parameters.is_empty()
-                    || !file.typescript_destructured_parameters.is_empty()
-                    || !file.typescript_signature_type_parameters.is_empty()
-                    || !file
-                        .typescript_declared_signature_type_parameters
-                        .is_empty()
-                    || !file.typescript_inference_parameters.is_empty())
-                .then_some(DeferredReferences::EcmaScriptParameters {
-                    reads: parameter_reads,
-                    file_module,
-                })
-            }
+            Some(language) if language.is_ecmascript() => self
+                .ecmascript_passes(file, parameter_reads, work, result)
+                .map(DeferredReferences::EcmaScript),
             Some(ShippedLanguage::Python) => {
                 let names = self.python_references(file, work, result);
-                (names.is_some()
-                    || !imports.is_empty()
-                    || file.has_python_local_reads()
-                    || file.python_after_local_pass().is_some())
-                .then_some(DeferredReferences::Python { names, imports })
+                self.python_passes(file, names, imports, work, result)
+                    .map(DeferredReferences::Python)
             }
             Some(ShippedLanguage::Rust) => {
                 self.rust_references(file, work, result);
@@ -3653,46 +3392,47 @@ impl<'source> Index<'source> {
 }
 
 impl StaticResolution {
-    fn append_python_value_qualifiers(&mut self) {
-        if self.deferred_python_class_qualifiers.is_empty()
-            && self.deferred_python_import_qualifiers.is_empty()
-        {
-            return;
-        }
-        self.python_value_qualifier_start = Some((self.occurrences.len(), self.external.len()));
-        self.occurrences
-            .append(&mut self.deferred_python_class_qualifiers);
-        self.external
-            .append(&mut self.deferred_python_import_qualifiers);
+    /// Adds the Python stages between the deferred references and the module specifiers.
+    fn append_python_tail(&mut self) {
+        self.python_initializer_start = self.append_python_rows(PythonStage::AttrsKeywords);
+        self.python_quoted_type_start = self.append_python_rows(PythonStage::QuotedTypes);
+        self.python_overload_parameter_start = self.append_python_rows(PythonStage::OverloadReads);
     }
 
-    fn mark_late_admission(&mut self, sites: &DeferredReferences<'_>) {
-        if matches!(sites, DeferredReferences::PythonReassignments(_)) {
-            self.python_reassignment_start
-                .get_or_insert(self.occurrences.len());
-        }
-        if matches!(sites, DeferredReferences::PythonCaptures) {
-            self.python_capture_start
-                .get_or_insert(self.occurrences.len());
-        }
-        if matches!(sites, DeferredReferences::PythonReceivers) {
-            self.python_receiver_start
-                .get_or_insert(self.occurrences.len());
-        }
-        if matches!(sites, DeferredReferences::PythonVariadics) {
-            self.python_variadic_start
-                .get_or_insert(self.occurrences.len());
+    fn mark_late_admission(&mut self, sites: &DeferredReferences) {
+        let python = match sites {
+            DeferredReferences::Python(passes) => passes.queued(),
+            _ => None,
+        };
+        let start = match python {
+            Some(PythonStage::Locals | PythonStage::Parameters) => {
+                Some(&mut self.late_supplemental_start)
+            }
+            Some(PythonStage::Reassignments) => Some(&mut self.python_reassignment_start),
+            Some(PythonStage::Captures) => Some(&mut self.python_capture_start),
+            Some(PythonStage::Receivers) => Some(&mut self.python_receiver_start),
+            Some(PythonStage::Variadics) => Some(&mut self.python_variadic_start),
+            _ => None,
+        };
+        if let Some(start) = start {
+            start.get_or_insert(self.occurrences.len());
         }
         if matches!(
             sites,
             DeferredReferences::Rust {
                 pass: RustReferencePass::LocalBindings,
                 ..
-            } | DeferredReferences::PythonLocals
-                | DeferredReferences::PythonParameters(_)
-                | DeferredReferences::EcmaScriptParameters { .. }
-                | DeferredReferences::TypeScriptMethodParameters { .. }
-                | DeferredReferences::EcmaScriptModuleSpecifiers
+            }
+        ) || matches!(
+            sites,
+            DeferredReferences::EcmaScript(passes) if matches!(
+                passes.queued(),
+                Some(
+                    EcmaScriptStage::Parameters
+                        | EcmaScriptStage::MethodParameters
+                        | EcmaScriptStage::ModuleSpecifiers
+                )
+            )
         ) {
             self.late_supplemental_start
                 .get_or_insert(self.occurrences.len());
@@ -3704,29 +3444,13 @@ impl StaticResolution {
         self.occurrences.append_unsealed(&mut apart.occurrences);
         self.rust_pattern_locals
             .append(&mut apart.rust_pattern_locals);
-        self.deferred_literal_containment
-            .append(&mut apart.deferred_literal_containment);
-        self.deferred_scoped_javascript_lexical
-            .append(&mut apart.deferred_scoped_javascript_lexical);
-        self.deferred_typescript_union_properties
-            .append(&mut apart.deferred_typescript_union_properties);
         self.rust_call_parent_sites
             .append(&mut apart.rust_call_parent_sites);
         self.external.append(&mut apart.external);
         self.external_references
             .append(&mut apart.external_references);
-        self.deferred_python_class_qualifiers
-            .append(&mut apart.deferred_python_class_qualifiers);
-        self.deferred_python_import_qualifiers
-            .append(&mut apart.deferred_python_import_qualifiers);
         self.rust_extern_candidates
             .append(&mut apart.rust_extern_candidates);
-        self.javascript_lexical_alias_candidates
-            .append(&mut apart.javascript_lexical_alias_candidates);
-        self.javascript_assigned_members
-            .append(&mut apart.javascript_assigned_members);
-        self.typescript_namespace_type_sites
-            .append(&mut apart.typescript_namespace_type_sites);
         self.add_file_counts(
             apart.omitted.iter().map(|(&kind, &count)| (kind, count)),
             apart.analyzed_sources,
@@ -3808,6 +3532,24 @@ impl StaticResolution {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.omitted.remove(&kind);
+            }
+        }
+    }
+
+    /// Takes back the calls at `ranges`, which were counted without a target before a later
+    /// pass gave them one.
+    fn recover_calls(&mut self, unit: &rift_core::SourceUnitId, ranges: &BTreeSet<ByteRange>) {
+        if ranges.is_empty() {
+            return;
+        }
+        if let Some(coverage) = self.edge_calls.get_mut(unit) {
+            coverage.unresolved.retain(|range| !ranges.contains(range));
+            coverage.recover(EdgeKind::Calls, ranges.len());
+        }
+        if let Some(count) = self.omitted.get_mut(&EdgeKind::Calls) {
+            *count = count.saturating_sub(u64::try_from(ranges.len()).unwrap_or(u64::MAX));
+            if *count == 0 {
+                self.omitted.remove(&EdgeKind::Calls);
             }
         }
     }

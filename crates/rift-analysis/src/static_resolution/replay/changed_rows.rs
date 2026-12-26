@@ -6,14 +6,14 @@
 //! derived ones included. A table that was built without its predecessor has no such list,
 //! and the keys the passes asked it for are looked up again (`super::answers`).
 //!
-//! Rows are compared as the cells of [`Row`](super::lookups::Row). These name declarations
-//! without their positions, so a declaration that only moved differs in no row, except in
-//! one that states a range.
+//! Rows are compared as the cells of [`Row`]. These name declarations without their
+//! positions, so a declaration that only moved differs in no row, except in one that
+//! states a range.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::askers::Form;
-use super::lookups::{Cell, Key};
+use super::lookups::{Asked, Cell, Key, Row, written_out};
 
 /// One row before and after; `None` where the table has no row at the key.
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +57,22 @@ impl ChangedRows {
     /// States the row at `key` before and after a step of the update. A key stated in
     /// several steps keeps its first row before and its last row after, and leaves the
     /// list when these are equal.
+    pub(in crate::static_resolution) fn state<Q: Asked + ?Sized>(
+        &mut self,
+        table: impl Into<Form>,
+        key: &Q,
+        before: Option<&dyn Row>,
+        after: Option<&dyn Row>,
+    ) {
+        self.state_cells(
+            table,
+            key.key(),
+            before.map(written_out),
+            after.map(written_out),
+        );
+    }
+
+    /// The same for rows that are written out already.
     pub(in crate::static_resolution) fn state_cells(
         &mut self,
         table: impl Into<Form>,

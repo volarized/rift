@@ -254,6 +254,7 @@ text_enum! {
         Optparse => "optparse",
         Os => "os",
         Ossaudiodev => "ossaudiodev",
+        Path => "path",
         Pathlib => "pathlib",
         Pdb => "pdb",
         Pickle => "pickle",

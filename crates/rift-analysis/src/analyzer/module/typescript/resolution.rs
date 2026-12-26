@@ -306,6 +306,17 @@ impl ResolutionModes {
         nearest(&self.configs, from)
     }
 
+    /// The loader of an import call and that of a static import in the files of `directory`.
+    /// The extension of a file can decide the second in place of the manifest, but only where
+    /// the options select Node module modes.
+    pub(crate) fn loaders(&self, directory: &str) -> (Loader, Loader) {
+        let within = format!("{directory}/");
+        match nearest(&self.configs, &within) {
+            Loader::Module => (Loader::Module, nearest(&self.packages, &within)),
+            Loader::CommonJs => (Loader::CommonJs, Loader::CommonJs),
+        }
+    }
+
     pub(crate) fn mode(&self, from: &str) -> Loader {
         if nearest(&self.configs, from) != Loader::Module {
             return Loader::CommonJs;
