@@ -7574,13 +7574,15 @@ pub(crate) mod tests {
         super::IndexSupervisorContext,
         tokio::sync::mpsc::Receiver<()>,
     )> {
-        preparation_context(root, IndexValidation::new)
+        preparation_context(root, IndexValidation::new, WorkerLanes::isolated(2, 60_000))
     }
 
-    /// The preparation context of `root` over the validation `validation` makes.
-    fn preparation_context(
+    /// The preparation context of `root` over the validation `validation` makes, in a
+    /// server that runs on `lanes`. Its checkouts share the content cache of these lanes.
+    pub(crate) fn preparation_context(
         root: &std::path::Path,
         validation: fn(usize) -> (Arc<IndexValidation>, tokio::sync::mpsc::Receiver<()>),
+        lanes: WorkerLanes,
     ) -> TestResult<(
         super::IndexSupervisorContext,
         tokio::sync::mpsc::Receiver<()>,
@@ -7592,7 +7594,7 @@ pub(crate) mod tests {
             limits,
             ConfigurationState::accept(root),
             0,
-            &rift_index::WorkspaceContentCache::default(),
+            &lanes.content_cache(),
         )?;
         validation.prepare_initial(preparation);
         let published = Arc::new(RwLock::new(IndexState {
@@ -7607,7 +7609,7 @@ pub(crate) mod tests {
                 limits,
                 published,
                 validation,
-                lanes: WorkerLanes::isolated(2, 60_000),
+                lanes,
                 population: None,
                 lexical: None,
             },
@@ -12739,8 +12741,11 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
-        let (mut context, _invalidations) =
-            preparation_context(root, IndexValidation::new_for_sync)?;
+        let (mut context, _invalidations) = preparation_context(
+            root,
+            IndexValidation::new_for_sync,
+            WorkerLanes::isolated(2, 60_000),
+        )?;
         let reader = HeldContextReader::install(&mut context);
         let complete = pending_complete_publication(&context).await?;
         assert_eq!(declarations_named(&complete, "beacon")?, 1);

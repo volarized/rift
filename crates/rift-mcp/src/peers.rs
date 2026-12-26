@@ -391,7 +391,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::validation::tests::initial_preparation_context;
+    use crate::blocking::WorkerLanes;
+    use crate::validation::tests::preparation_context;
     use crate::validation::{
         CaptureWorkspace, IndexSupervisorContext, RebuildOutcome, RebuildRequest,
         WorkspaceCandidate, build_workspace_candidate, prepare_initial_workspace,
@@ -447,8 +448,9 @@ mod tests {
             std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
 
             let peers = PeerIndexes::new(&main);
-            let (main, main_invalidations) = served_context(&peers, &main)?;
-            let (linked, linked_invalidations) = served_context(&peers, &linked)?;
+            let lanes = WorkerLanes::isolated(2, 60_000);
+            let (main, main_invalidations) = served_context(&peers, &main, &lanes)?;
+            let (linked, linked_invalidations) = served_context(&peers, &linked, &lanes)?;
             Ok(Self {
                 _folders: [folder, parent],
                 _invalidations: [main_invalidations, linked_invalidations],
@@ -458,11 +460,14 @@ mod tests {
         }
     }
 
+    /// The context of the checkout at `root` in the server that runs on `lanes`.
     fn served_context(
         peers: &PeerIndexes,
         root: &Path,
+        lanes: &WorkerLanes,
     ) -> TestResult<(IndexSupervisorContext, mpsc::Receiver<()>)> {
-        let (mut context, invalidations) = initial_preparation_context(root)?;
+        let (mut context, invalidations) =
+            preparation_context(root, IndexValidation::new, lanes.clone())?;
         peers.serve(root, &context.published, &context.validation);
         context.peers = Some(peers.clone());
         Ok((context, invalidations))
