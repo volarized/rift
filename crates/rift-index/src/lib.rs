@@ -33,7 +33,7 @@ pub use content_cache::WorkspaceContentCache;
 pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, WorkspaceDatabase,
 };
-pub use edge::{AddressChoices, OccurrenceFlowEvidence, ProviderClaims};
+pub use edge::{AddressChoices, OccurrenceFlowEvidence, ProviderClaims, PublicationEnd};
 pub use file_progress::{FileProgress, WriteStep};
 pub use language::{EffectiveLanguage, WorkspaceLanguagePolicy};
 pub use lexical::{

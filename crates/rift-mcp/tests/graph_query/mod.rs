@@ -51,7 +51,7 @@ async fn engine_inventory_resolves_inferred_calls_past_sixty_four_declarations()
         max_results: 100,
         ..Default::default()
     }).await?;
-    assert_eq!(occurrences["pagination"]["total"], 80, "{occurrences}");
+    assert_eq!(occurrences["total"], 80, "{occurrences}");
     client.cancel().await?;
     Ok(())
 }
@@ -154,7 +154,7 @@ async fn engine_calls_cover_value_initializers_and_module_statements() -> TestRe
         "SELECT ?from ?to { ?s :calls ?t . ?s :name ?from . ?t :name ?to; :name 'perform' }",
     )
     .await?;
-    assert_eq!(calls["pagination"]["total"], 2, "{calls}");
+    assert_eq!(calls["total"], 2, "{calls}");
     assert!(
         named_pairs(&calls, "from", "to")?.contains(&("result", "perform")),
         "{calls}"
@@ -383,7 +383,7 @@ async fn overloaded_call_annotations_keep_each_occurrence_and_the_bound_contribu
         );
         assert_eq!(
             query::iri(row, "unit")?,
-            "rift://source?namespace=local&project=local&worktree=local&path=graph.py"
+            "rift://source?namespace=local&path=graph.py"
         );
         assert_eq!(
             query::literal(row, "contribution")?.parse::<usize>()?,
@@ -438,7 +438,7 @@ async fn graph_paths_and_physical_usages_select_exact_pages() -> TestResult {
     assert_eq!(empty["answer"], json!({"result":"boolean", "value":false}));
 
     let first = statement(&client, format!("SELECT ?u ?start ?source {{ <{leaf}> :usages ?u . ?u :range/:start ?start; :source ?source }} ORDER BY ?start")).await?;
-    assert_eq!(first["pagination"]["pages"], 2);
+    assert_eq!(first["pages"], 2);
     let parameters = QueryParams {
         context: rift_protocol::identity::SymbolNamespace::Local,
         include: rift_protocol::query::QueryInclude::default(),
@@ -450,7 +450,6 @@ async fn graph_paths_and_physical_usages_select_exact_pages() -> TestResult {
     };
     let parameters = query::result_page(&parameters, 2);
     let second = query_after_population(&client, &parameters).await?;
-    assert_eq!(second["revision"], first["revision"]);
     let mut ranges = Vec::new();
     let mut usages = BTreeSet::new();
     for row in query::rows(&first)?.iter().chain(query::rows(&second)?) {
@@ -500,7 +499,7 @@ async fn anchored_call_usages_keep_exact_invocation_ranges() -> TestResult {
         assert_eq!(query::literal(row, "source")?, source);
         assert_eq!(
             query::iri(row, "unit")?,
-            "rift://source?namespace=local&project=local&worktree=local&path=graph.py"
+            "rift://source?namespace=local&path=graph.py"
         );
     }
     let limited = statement(&client, format!("{} LIMIT 1", select(""))).await?;
@@ -605,7 +604,6 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
     let text = format!(
         "SELECT ?edge {{ <{seed}> :calls ?target . ?edge a :Edge; :from <{seed}>; :to ?target; :kinds :calls }}"
     );
-    let mut revision = None;
     for included in [false, true, false] {
         let request = rift_protocol::query::QueryParams {
             context: rift_protocol::identity::SymbolNamespace::Local,
@@ -624,14 +622,7 @@ async fn static_edge_provider_filters_captured_calls() -> TestResult {
             rows[0]["edge"].get("providers"),
             included.then(|| json!(["static"])).as_ref()
         );
-        assert_eq!(answer["pagination"]["total"], 1);
-        if let Some(revision) = &revision {
-            assert_eq!(
-                &answer["revision"], revision,
-                "the context keeps its revision"
-            );
-        }
-        revision = Some(answer["revision"].clone());
+        assert_eq!(answer["total"], 1);
     }
     client.cancel().await?;
     task.await?;
@@ -957,7 +948,7 @@ async fn default_local_symbol_inventory_answers_complete_empty_and_populated_cap
         };
         assert_eq!(query::literal(row, "n")?.parse::<u64>()?, expected);
         let page = statement(&client, SYMBOL_PAGE).await?;
-        assert_eq!(page["pagination"]["total"], expected, "{page}");
+        assert_eq!(page["total"], expected, "{page}");
         let answer = statement(&client, SYMBOL_EXISTS).await?;
         assert_eq!(answer["answer"]["value"], expected > 0, "{answer}");
         client.cancel().await?;
@@ -983,9 +974,7 @@ async fn a_left_out_file_makes_the_symbol_inventory_partial_but_answered() -> Te
     )
     .await?;
     assert_eq!(
-        inventory["pagination"]["total"]
-            .as_u64()
-            .map(|total| total > 0),
+        inventory["total"].as_u64().map(|total| total > 0),
         Some(true),
         "{inventory}"
     );
@@ -995,7 +984,7 @@ async fn a_left_out_file_makes_the_symbol_inventory_partial_but_answered() -> Te
             .await?;
     assert_eq!(
         query::literal(&query::rows(&count)?[0], "n")?.parse::<u64>()?,
-        inventory["pagination"]["total"]
+        inventory["total"]
             .as_u64()
             .ok_or("expected inventory size")?,
     );
@@ -1073,9 +1062,7 @@ async fn an_oversized_file_leaves_symbol_enumeration_counts_and_groups_answering
         "{enumeration}"
     );
     assert!(!names.contains("above_bound"), "{enumeration}");
-    let total = enumeration["pagination"]["total"]
-        .as_u64()
-        .ok_or("pagination total")?;
+    let total = enumeration["total"].as_u64().ok_or("pagination total")?;
     assert_eq!(total, u64::try_from(names.len())?, "{enumeration}");
     let mut answers = vec![enumeration.clone()];
 
@@ -1170,11 +1157,11 @@ async fn a_walk_pages_every_collected_callee() -> TestResult {
             "functions={functions}: {walk}"
         );
         assert_eq!(
-            walk["pagination"]["total"],
+            walk["total"],
             json!(acquired),
             "functions={functions}: {walk}"
         );
-        assert_eq!(walk["pagination"]["pages"], json!(acquired.div_ceil(10)));
+        assert_eq!(walk["pages"], json!(acquired.div_ceil(10)));
         let limited = statement_page(
             &client,
             &format!("SELECT DISTINCT ?t {{ <{entry}> :calls+ ?t }} LIMIT 5"),

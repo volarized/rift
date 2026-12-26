@@ -1891,6 +1891,20 @@ fn static_uses_by_file_are_the_static_uses_of_the_whole_build() {
 }
 
 #[test]
+fn the_use_directory_of_an_overlay_names_the_files_it_answers_for_alone() {
+    let stating = |view: &WorkspaceSemantics| {
+        let mut units = view.use_units().stating().to_vec();
+        units.sort();
+        units
+    };
+    let (base, _) = layered_projects();
+    assert_eq!(stating(&base), ["a.mjs", "b.mjs", "c.mjs"].map(layer_unit));
+    let answered = ProjectPath::new("b.mjs").expect("project path");
+    let overlay = base.answering(&std::collections::BTreeSet::from([answered]));
+    assert_eq!(stating(&overlay), [layer_unit("b.mjs")]);
+}
+
+#[test]
 fn layered_static_uses_keep_complete_base_rows_of_unshadowed_files() {
     use rift_provider::RowLayer;
 

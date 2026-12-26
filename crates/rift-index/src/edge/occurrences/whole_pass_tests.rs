@@ -1,0 +1,533 @@
+//! Reads of one symbol against a pass that binds every use of the workspace through every
+//! declaration of it: the records, the coverage, and the page an edges read serves.
+
+use super::*;
+use rift_protocol::read::{Extensions, Language, SourceUnitSpan};
+
+/// Every use of a workspace, bound through all members of one language.
+struct Whole {
+    members: OccurrenceMembers,
+    uses: Vec<Use>,
+}
+
+impl Whole {
+    fn new(
+        index: &crate::WorkspaceIndex,
+        language: &Language,
+        context: &LocalContext,
+        claims: &crate::ProviderClaims,
+    ) -> Self {
+        let syntax = syntax();
+        let members = OccurrenceMembers::new(index, language, context).expect("members");
+        let mut uses = Vec::new();
+        let mut repeats = BTreeMap::new();
+        for row in index.static_uses() {
+            let mut found = members.static_use(&row, context).expect("static use");
+            number_use(&mut found, row.kind, &mut repeats);
+            uses.push(found);
+        }
+        for edge in index.occurrence_edges() {
+            uses.extend(members.edge_use(edge, &syntax, context).expect("edge use"));
+        }
+        for row in &claims.rows {
+            uses.extend(members.claim_use(row, context).expect("claim"));
+        }
+        Self { members, uses }
+    }
+
+    fn publication(
+        &self,
+        index: &crate::WorkspaceIndex,
+        context: &LocalContext,
+        (request, directions): (&SymbolCandidatesParams, &[TraversalDirection]),
+        claims: &crate::ProviderClaims,
+    ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
+        let provider = index.normalized_graph().publications().provider(&syntax());
+        let mut publication = Publication {
+            selected: index
+                .selected_members(context, request)?
+                .iter()
+                .map(membership)
+                .collect(),
+            outgoing: directions.contains(&TraversalDirection::Out),
+            incoming: directions.contains(&TraversalDirection::In),
+            revision: provider.expect("syntax publication").revision().get(),
+            records: Vec::new(),
+            reached: BTreeMap::new(),
+            contested: None,
+            complete: calls_complete(index)?,
+        };
+        for found in &self.uses {
+            publication.add(&self.members, found)?;
+        }
+        if !publication.reached.is_empty() {
+            publication.contested = Some(std::mem::take(&mut publication.reached));
+            for found in &self.uses {
+                publication.add(&self.members, found)?;
+            }
+        }
+        let mut coverage = claims.coverage.clone();
+        coverage.insert(EdgeProvider::Static, publication.complete);
+        OccurrencePublication::new(
+            publication.records,
+            coverage,
+            context.clone(),
+            index.occurrence_evidence()?,
+        )
+    }
+}
+
+fn syntax() -> ProviderId {
+    ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID).expect("provider")
+}
+
+fn context() -> LocalContext {
+    LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=local&worktree=local&path=use.mjs",
+        )
+        .expect("source"),
+        rift_protocol::context::ResolverInputs::new(Vec::new()).expect("inputs"),
+    )
+    .expect("context")
+}
+
+fn request(symbol: &SymbolAddress) -> SymbolCandidatesParams {
+    serde_json::from_value(serde_json::json!({ "fqdn": symbol })).expect("request")
+}
+
+/// The records in a form that ignores their order and keeps every repeat.
+fn encoded<'a>(records: impl IntoIterator<Item = &'a StoredOccurrence>) -> Vec<String> {
+    let mut rows = records
+        .into_iter()
+        .map(|record| serde_json::to_string(record).expect("record"))
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+/// Every address a record declares or a use names, in every layer of `index`.
+fn addresses(index: &crate::WorkspaceIndex) -> BTreeSet<SymbolAddress> {
+    let mut addresses = BTreeSet::new();
+    let mut layer = Some(index);
+    while let Some(index) = layer {
+        let records = index.normalized_graph().records().iter();
+        addresses.extend(records.filter_map(|record| record.identity().cloned()));
+        layer = index.base().map(|base| base.index().as_ref());
+    }
+    for row in index.static_uses() {
+        addresses.extend(row.owner.cloned());
+        if let NormalizedTarget::Symbol(target) = row.target {
+            addresses.insert(target);
+        }
+    }
+    addresses
+}
+
+/// About how many claims one fixture gets: each read binds all of them.
+const CLAIMS_MAX: usize = 40;
+
+/// Engine claims beside the static uses: some repeat a use, some give it another target or
+/// owner, and some lie where no use is. One use in `step` gets a claim.
+fn claims(
+    index: &crate::WorkspaceIndex,
+    context: &LocalContext,
+    step: usize,
+) -> crate::ProviderClaims {
+    let named = addresses(index).into_iter().collect::<Vec<_>>();
+    let span = |binding: &DeclarationBinding, moved: bool| {
+        let unit = SourceAddress::local_file(binding.unit().key().as_str()).expect("file");
+        SourceUnitSpan {
+            unit: context.qualify_source(&unit).expect("local file"),
+            range: if moved {
+                TextRange { start: 0, end: 1 }
+            } else {
+                TextRange {
+                    start: binding.range().start(),
+                    end: binding.range().end(),
+                }
+            },
+        }
+    };
+    let mut rows = Vec::new();
+    for (position, row) in index.static_uses().step_by(step).enumerate() {
+        let NormalizedTarget::Symbol(target) = &row.target else {
+            continue;
+        };
+        let other = |step: usize| named[position * step % named.len()].clone();
+        let same_target = !position.is_multiple_of(3);
+        rows.push(StoredEdge {
+            from: row.owner.cloned().unwrap_or_else(|| other(5)),
+            kind: ExactKind(row.kind.as_ref().to_owned()),
+            kinds: vec![row.kind],
+            to: if same_target {
+                target.clone()
+            } else {
+                other(7)
+            },
+            occurrence: Some(span(row.source, position.is_multiple_of(5))),
+            target_source: row
+                .target_source
+                .filter(|source| {
+                    same_target && position.is_multiple_of(2) && rift_analysis::in_project(source)
+                })
+                .map(|source| span(source, false)),
+            target_revision: None,
+            provider: EdgeProvider::Engine,
+            derivation: EdgeDerivation::Resolution,
+            confidence: None,
+            producer: None,
+            extensions: Extensions::default(),
+        });
+    }
+    assert!(!rows.is_empty(), "the fixture states claims");
+    crate::ProviderClaims {
+        rows,
+        coverage: BTreeMap::from([(EdgeProvider::Engine, true)]),
+    }
+}
+
+/// The page an edges read cuts from `publication`: its records in order, totals and coverage.
+fn page(
+    index: &crate::WorkspaceIndex,
+    context: &LocalContext,
+    publication: &OccurrencePublication,
+    symbol: &SymbolCandidatesParams,
+    direction: TraversalDirection,
+) -> String {
+    let read = index.occurrence_read(
+        publication,
+        context,
+        &rift_provider::OccurrenceSelection {
+            symbol: symbol.clone(),
+            direction,
+            providers: BTreeSet::new(),
+            kinds: BTreeSet::new(),
+        },
+    );
+    format!("{:?}", read.expect("occurrence read"))
+}
+
+/// The directions an edges read can ask for.
+static DIRECTIONS: [&[TraversalDirection]; 3] = [
+    &[TraversalDirection::In],
+    &[TraversalDirection::Out],
+    &[TraversalDirection::In, TraversalDirection::Out],
+];
+
+/// Asserts that every symbol of `index`, whole and by each of its sources, with and without
+/// engine claims, reads what the whole pass gives. Each read is made in each of
+/// [`DIRECTIONS`], or in one of them: with a `turn`, the reads of a pass take them in turn,
+/// and the pass with claims starts one further. Returns how many records the reads held.
+fn assert_reads(index: &crate::WorkspaceIndex, turn: Option<usize>) -> usize {
+    let context = context();
+    let mut held = 0;
+    let uses = index.static_uses().count();
+    let step = if turn.is_some() {
+        uses.div_ceil(CLAIMS_MAX)
+    } else {
+        uses / CLAIMS_MAX
+    };
+    let engine = claims(index, &context, step.max(1));
+    let passes = [&crate::ProviderClaims::default(), &engine];
+    for (pass, claims) in passes.into_iter().enumerate() {
+        let mut languages = BTreeMap::new();
+        for (position, symbol) in addresses(index).into_iter().enumerate() {
+            let language = symbol.language();
+            if !produces_calls(&language) {
+                continue;
+            }
+            let whole = languages
+                .entry(language.name.clone())
+                .or_insert_with(|| Whole::new(index, &language, &context, claims));
+            let every = request(&symbol);
+            let sources = index
+                .selected_members(&context, &every)
+                .expect("candidates")
+                .iter()
+                .map(|member| member.source().uri.clone())
+                .collect::<BTreeSet<_>>();
+            let one = sources.into_iter().map(|source| SymbolCandidatesParams {
+                source: Some(source),
+                ..every.clone()
+            });
+            for (read, asked) in std::iter::once(every.clone()).chain(one).enumerate() {
+                let directions = turn.map_or(&DIRECTIONS[..], |turn| {
+                    let taken = (turn + pass + position + read) % DIRECTIONS.len();
+                    &DIRECTIONS[taken..=taken]
+                });
+                held += assert_read(index, &context, whole, (&asked, directions), claims);
+            }
+        }
+    }
+    held
+}
+
+fn assert_read(
+    index: &crate::WorkspaceIndex,
+    context: &LocalContext,
+    whole: &Whole,
+    (asked, directions): (&SymbolCandidatesParams, &[&[TraversalDirection]]),
+    claims: &crate::ProviderClaims,
+) -> usize {
+    let mut held = 0;
+    for &directions in directions {
+        let place = format!("{} {:?} {directions:?}", asked.fqdn, asked.source);
+        let expected = whole
+            .publication(index, context, (asked, directions), claims)
+            .expect("whole pass");
+        let read = index
+            .occurrence_publication(context, asked, directions, claims)
+            .expect("publication");
+        assert_eq!(
+            encoded(read.records()),
+            encoded(expected.records()),
+            "{place}"
+        );
+        for direction in directions {
+            assert_eq!(
+                page(index, context, &read, asked, *direction),
+                page(index, context, &expected, asked, *direction),
+                "{place}"
+            );
+        }
+        held += read.records().len();
+    }
+    held
+}
+
+/// Asserts that the records and the owner looked up by target are those of the whole pass.
+/// Returns how many targets a package or runtime owns.
+fn assert_targets(index: &crate::WorkspaceIndex) -> usize {
+    let context = context();
+    let whole = index.occurrence_records(&context).expect("records");
+    let mut owners = BTreeMap::new();
+    for row in index.static_uses() {
+        if let (NormalizedTarget::Symbol(target), Some(owner)) = (row.target, row.target_owner)
+            && matches!(
+                owner,
+                rift_protocol::identity::SymbolNamespace::Runtime { .. }
+                    | rift_protocol::identity::SymbolNamespace::Package { .. }
+            )
+        {
+            owners.insert(target, owner);
+        }
+    }
+    for target in addresses(index) {
+        let read = index
+            .target_records(&context, std::slice::from_ref(&target))
+            .expect("target records");
+        let named = whole.iter().filter(|row| row.target.symbol == target);
+        assert_eq!(encoded(&read), encoded(named), "{target}");
+        assert_eq!(
+            index.external_target_owner(&target),
+            owners.get(&target).copied(),
+            "{target}"
+        );
+    }
+    owners.len()
+}
+
+fn indexed(files: &[(&str, &str)]) -> (crate::WorkspaceIndex, tempfile::TempDir) {
+    let root = tempfile::tempdir().expect("workspace");
+    for (path, body) in files {
+        let file = root.path().join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("directory");
+        std::fs::write(file, body).expect("source");
+    }
+    let index = crate::WorkspaceIndex::build(
+        root.path(),
+        crate::WorkspaceIndexLimits::default(),
+        &rift_core::SourceVisibility::default(),
+        &rift_core::TextFileInclusion::default(),
+    )
+    .expect("index");
+    (index, root)
+}
+
+/// Local bindings, merged declarations, overloads, heritage, types, re-exports, library
+/// targets, uses at file level, and `JavaScript` that uses `TypeScript`.
+const ECMASCRIPT: &[(&str, &str)] = &[
+    (
+        "shapes.ts",
+        "export interface Shape { area(): number; }\nexport interface Shape { name: string; }\nexport function make(kind: string): Shape;\nexport function make(kind: number): Shape;\nexport function make(kind: unknown): Shape { const local = () => new Circle(); function inner() { return local(); } return inner(); }\nexport namespace make { export const count = 1; }\nexport class Circle implements Shape { name = 'c'; area(): number { return size(this); } }\nexport class Ring extends Circle { inner: Circle = new Circle(); }\nexport type Any = Shape | Circle;\nfunction size(shape: Shape): number { return shape.area(); }\n",
+    ),
+    (
+        "index.ts",
+        "export { make as build, Circle } from './shapes';\nexport * from './shapes';\nexport * as shapes from './shapes';\nimport { build } from './index';\nexport const made = build('x');\n",
+    ),
+    (
+        "use.mjs",
+        "import { readFileSync } from 'node:fs';\nimport * as shapes from './shapes.ts';\nimport { build } from './index.ts';\nimport { twin } from './twin.mjs';\nexport function user() { readFileSync('a'); return build(build('b')); }\nshapes.make('c');\nuser();\ntwin();\n",
+    ),
+    (
+        "twin.mjs",
+        "import { user } from './use.mjs';\nexport function twin() { function helper() { return user(); } return helper(); }\n",
+    ),
+    (
+        "twin.cjs",
+        "const fs = require('node:fs');\nconst { missing } = require('absent');\nfunction twin() { missing(); return fs.readFileSync('t'); }\nmodule.exports = { twin };\ntwin();\n",
+    ),
+];
+
+/// A module, a trait with its implementations, one source two modules hold, macros and the
+/// standard library.
+const RUST: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    ),
+    (
+        "src/lib.rs",
+        "pub mod area;\n#[path = \"shared.rs\"]\npub mod left;\n#[path = \"shared.rs\"]\npub mod right;\npub use area::Area as Measured;\npub fn both() -> u8 { left::shared() + right::shared() }\n",
+    ),
+    (
+        "src/area.rs",
+        "use std::collections::BTreeMap;\npub trait Area { fn area(&self) -> u8; fn twice(&self) -> u8 { self.area() + self.area() } }\npub struct Square { pub side: u8 }\nimpl Area for Square { fn area(&self) -> u8 { fn inner(side: u8) -> u8 { side } inner(self.side) } }\nimpl Square { pub fn new() -> Self { Square { side: 1 } } }\npub fn held() -> BTreeMap<u8, Square> { let mut map = BTreeMap::new(); map.insert(1, Square::new()); map }\n",
+    ),
+    (
+        "src/shared.rs",
+        "pub fn shared() -> u8 { nested::leaf() }\nmod nested { pub fn leaf() -> u8 { crate::area::Square::new().side } }\n",
+    ),
+];
+
+const PYTHON: &[(&str, &str)] = &[
+    (
+        "pack/__init__.py",
+        "from .base import Base\nfrom .base import make as build\n",
+    ),
+    (
+        "pack/base.py",
+        "import os\nfrom typing import List\n\nclass Base:\n    def run(self) -> int:\n        return helper(os.getcwd())\n\ndef helper(value):\n    def inner():\n        return value\n    return inner()\n\ndef make() -> Base:\n    return Base()\n",
+    ),
+    (
+        "pack/child.py",
+        "from . import build\nfrom .base import Base\n\nclass Child(Base):\n    def run(self) -> int:\n        return super().run()\n\nbuild().run()\nChild().run()\n",
+    ),
+];
+
+/// A module that re-exports a name, a file that imports it there, and a third file that
+/// declares more of the module, and with it the module.
+const AUGMENTED: &[(&str, &str)] = &[
+    (
+        "package.json",
+        "{ \"name\": \"room\", \"version\": \"1.0.0\", \"type\": \"module\" }\n",
+    ),
+    ("src/a.ts", "export function make(): number { return 1; }\n"),
+    ("src/index.ts", "export { make } from './a';\n"),
+    (
+        "src/use.ts",
+        "import { make } from './index';\nexport function read(): number { return make(); }\n",
+    ),
+    (
+        "src/adds.ts",
+        "declare module './index' { export interface Claimed { fifth: number; } }\nexport {};\n",
+    ),
+];
+
+/// Compares every read of `files`, and returns how many targets lie outside them.
+fn assert_whole(files: &[(&str, &str)]) -> usize {
+    let (index, _root) = indexed(files);
+    assert!(assert_reads(&index, None) > 0);
+    assert_targets(&index)
+}
+
+#[test]
+fn ecmascript_reads_hold_what_a_pass_over_every_use_gives() {
+    assert!(assert_whole(ECMASCRIPT) > 0, "`node:fs` is outside");
+}
+
+/// The declaration in the third file and the module's own file are one member, so every use of
+/// the module has one record.
+#[test]
+fn a_module_another_file_declares_is_one_candidate_of_its_uses() {
+    let (index, _root) = indexed(AUGMENTED);
+    let context = context();
+    let module = SymbolAddress::parse("rift://symbol/typescript/src/index").expect("module");
+    for language in index.captured_languages().into_values() {
+        let members = index.record_members(&language, &context).expect("members");
+        assert_eq!(members.owned_by(&module).len(), 1);
+    }
+    let records = index.occurrence_records(&context).expect("records");
+    let imports = records
+        .iter()
+        .filter(|record| {
+            record.target.symbol == module && record.kinds.contains(&EdgeKind::Imports)
+        })
+        .count();
+    assert_eq!(imports, 1, "the import of `src/use.ts`");
+    assert!(assert_reads(&index, None) > 0);
+    assert_targets(&index);
+}
+
+#[test]
+fn rust_reads_hold_what_a_pass_over_every_use_gives() {
+    assert_whole(RUST);
+}
+
+#[test]
+fn python_reads_hold_what_a_pass_over_every_use_gives() {
+    assert_whole(PYTHON);
+}
+
+#[test]
+fn worktree_reads_hold_what_a_pass_over_every_use_gives() {
+    const CHANGED: &[(&str, &str)] = &[
+        // Changed: the declaration moves, and a use of it is new.
+        (
+            "shapes.ts",
+            "export interface Shape { area(): number; }\nexport class Circle implements Shape { area(): number { return 2; } }\nexport function make(kind: string): Shape { return new Circle(); }\nexport const again = make('again');\n",
+        ),
+        // Renamed from `twin.mjs`.
+        (
+            "moved.mjs",
+            "import { user } from './use.mjs';\nexport function twin() { function helper() { return user(); } return helper(); }\n",
+        ),
+        // Added.
+        (
+            "added.mjs",
+            "import { make } from './shapes.ts';\nimport { f0 } from './apart/f0.mjs';\nmake('added');\nf0();\n",
+        ),
+        ("src/shared.rs", "pub fn shared() -> u8 { 3 }\n"),
+    ];
+    // Files that name nothing of the fixture: the edits invalidate less than half of the tree.
+    // Two of them declare a function; the others only count.
+    let apart = (0..14)
+        .map(|i| {
+            if i < 2 {
+                (
+                    format!("apart/f{i}.mjs"),
+                    format!("export function f{i}() {{}}\nf{i}();\n"),
+                )
+            } else {
+                (format!("apart/f{i}.toml"), "# Holds nothing.\n".to_owned())
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut main = [ECMASCRIPT, RUST].concat();
+    main.extend(
+        apart
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str())),
+    );
+    let over = || {
+        let (base, main) = indexed(&main);
+        let (delta, worktree) = indexed(CHANGED);
+        let removed = ["twin.mjs", "twin.cjs"]
+            .map(|path| rift_core::ProjectPath::new(path).expect("path"))
+            .into();
+        let base = crate::WorkspaceBase::new(Some(7), std::sync::Arc::new(base));
+        (delta.over(base, removed), [main, worktree])
+    };
+    // The two passes over each index start at other turns, so together the four make reads in
+    // every direction. The tests of one tree above make each read in each direction.
+    let (unresolved, _roots) = over();
+    assert!(unresolved.resolved_edges().is_none());
+    assert!(assert_reads(&unresolved, Some(0)) > 0);
+
+    let (index, _roots) = over();
+    let index = index.resolve_edges().expect("resolved edges");
+    assert!(index.base().is_some() && index.resolved_edges().is_some());
+    assert!(assert_reads(&index, Some(2)) > 0);
+    assert!(assert_targets(&index) > 0);
+}

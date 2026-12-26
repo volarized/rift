@@ -290,6 +290,15 @@ fn source_byte_bound_applies_to_whole_files_and_slices() -> TestResult {
     for state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         let whole = address(&state, "file.bin");
         assert!(read(&whole).is_err());
+        let (_, bytes) = super::local_file_bytes(&whole, &policy, &cache)?;
+        assert_eq!(bytes.len(), bound + 1, "a whole file has its own bound");
+        let missing = super::local_file_bytes(&address(&state, "absent"), &policy, &cache)
+            .expect_err("no such file");
+        assert_eq!(
+            missing.slug(),
+            rift_error::errors::server::read_not_found::SLUG,
+            "{state:?}"
+        );
         let slice = whole.with_range(rift_protocol::read::TextRange {
             start: 0,
             end: bound as u64,

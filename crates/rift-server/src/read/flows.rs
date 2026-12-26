@@ -1,6 +1,7 @@
 //! Flows walked over the candidate-bound call claims of one read.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use rift_error::RiftError;
 use rift_index::{OccurrenceFlowEvidence, ProviderClaims};
@@ -31,12 +32,19 @@ impl ReadService {
         request: &FlowsToolParams,
         claims: &ProviderClaims,
     ) -> Result<BTreeSet<rift_protocol::identity::SymbolAddress>, SymbolUnavailableReason> {
-        self.flow_reach(request, claims)
-            .map(|(addresses, _)| addresses)
+        let context = self
+            .local_context()
+            .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
+        let mut evidence =
+            OccurrenceFlowEvidence::new(self.index(), &context)?.with_claims(claims)?;
+        flow_reach(&mut evidence, request).map(|(addresses, _)| addresses)
     }
 
     /// Reads the claims the start of a flow owns, and those its targets own in turn, as the
     /// walk reads them. Targets outside the project name the standard library or a package.
+    ///
+    /// Only a flow that ends outside the project passes such a target, so a request whose end
+    /// the project holds reads none.
     ///
     /// # Errors
     /// Returns the typed cause of an endpoint or publication failure.
@@ -44,63 +52,42 @@ impl ReadService {
         &self,
         request: &FlowsToolParams,
         claims: &ProviderClaims,
-    ) -> Result<Vec<rift_protocol::occurrence::StoredOccurrence>, SymbolUnavailableReason> {
-        self.flow_reach(request, claims).map(|(_, uses)| uses)
-    }
-
-    fn flow_reach(
-        &self,
-        request: &FlowsToolParams,
-        claims: &ProviderClaims,
-    ) -> Result<
-        (
-            BTreeSet<rift_protocol::identity::SymbolAddress>,
-            Vec<rift_protocol::occurrence::StoredOccurrence>,
-        ),
-        SymbolUnavailableReason,
-    > {
-        use rift_provider::traversal::FlowEvidence as _;
+    ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        if outside_symbol(&request.to).is_none() {
+            return Ok(Vec::new());
+        }
         let context = self
             .local_context()
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
         let mut evidence =
             OccurrenceFlowEvidence::new(self.index(), &context)?.with_claims(claims)?;
-        let mut pending = endpoint_visits(&mut evidence, &request.from, request)?;
-        let mut seen = BTreeSet::new();
-        let mut addresses = BTreeSet::new();
-        let mut uses = Vec::new();
-        while let Some(visit) = pending.pop() {
-            let key = (
-                visit.candidate.clone(),
-                visit.source.as_ref().map(ToString::to_string),
-                visit.scope.as_ref().map(ToString::to_string),
-            );
-            if !seen.insert(key) {
-                continue;
+        match endpoint_visits(&mut evidence, &request.to, request) {
+            Err(SymbolUnavailableReason::NoResultsFound) => {
+                flow_reach(&mut evidence, request).map(|(_, uses)| uses)
             }
-            addresses.insert(visit.symbol.clone());
-            let owned = evidence
-                .claims(&visit, rift_protocol::read::TraversalDirection::Out)?
-                .records;
-            pending.extend(owned.iter().map(|record| record.target.clone()));
-            uses.extend(owned);
+            Ok(_) => Ok(Vec::new()),
+            Err(reason) => Err(reason),
         }
-        Ok((addresses, uses))
     }
 
     /// Walks the flows from `request.from` to `request.to` over the published and supplied claims of this
     /// snapshot in `context`. Both endpoints are selected before the walk. Selectors that
     /// disagree return an invalid request; a missing endpoint returns an error naming it.
-    /// A walk that finds no flow returns `Unavailable` with `NoResultsFound` and its warnings.
+    /// A walk that finds no flow lists none, with the requested page of the callers it did not
+    /// follow and its warnings.
+    /// A walk that reaches `ends_at` or its step bound answers a page it filled without
+    /// `total` and `pages`.
     ///
     /// # Errors
-    /// Returns revision, selection, missing endpoint and publication failures.
+    /// Returns revision, selection, missing endpoint and publication failures, and
+    /// `read_flows_bound` when the walk ends before the page is full.
     pub fn flows_in_context(
         &self,
         request: &FlowsToolParams,
         context: &LocalContext,
         claims: &ProviderClaims,
         retarget: impl Fn(StoredOccurrence) -> StoredOccurrence,
+        ends_at: Option<Instant>,
     ) -> Result<FlowsToolResult, RiftError> {
         rift_protocol::mcp_flows::accept_flows_page(request.page, request.max_results)?;
         let served = self.served_revision()?;
@@ -125,21 +112,17 @@ impl ReadService {
             .map(|evidence| evidence.with_retarget(&retarget))
         {
             Ok(evidence) => evidence,
-            Err(reason) => return unwalked(request, served, reason),
+            Err(reason) => return unwalked(request, reason),
         };
-        let walked = walk_endpoints(self, &mut evidence, request)?;
+        let walked = walk_endpoints(self, &mut evidence, request, ends_at)?;
         let warnings = walk_warnings(&walked);
-        if walked.flows.is_empty() && request.page == 1 {
-            return Ok(FlowsToolResult::Unavailable {
-                context: None,
-                from: request.from.clone(),
-                to: request.to.clone(),
-                revision: served,
-                reason: SymbolUnavailableReason::NoResultsFound,
-                several_targets: several_targets(&walked),
-                warnings,
-            });
-        }
+        let per_page = request.max_results.max(1);
+        // Only an answer without a flow names the callers the walk did not follow.
+        let (several_targets, caller_pages) = if walked.total == Some(0) {
+            several_targets(&walked, request.page, per_page)
+        } else {
+            (Vec::new(), 0)
+        };
         let flows = walked
             .flows
             .iter()
@@ -150,14 +133,18 @@ impl ReadService {
                     .collect(),
             })
             .collect();
+        let total = walked
+            .total
+            .map(|total| u64::try_from(total).unwrap_or(u64::MAX));
         Ok(FlowsToolResult::Flows {
             context: None,
             from: request.from.clone(),
             to: request.to.clone(),
-            revision: served,
             flows,
+            total,
             page: request.page,
-            more: walked.more,
+            pages: total.map(|total| total.div_ceil(per_page).max(caller_pages)),
+            several_targets,
             warnings,
         })
     }
@@ -173,11 +160,47 @@ impl ReadService {
     }
 }
 
+/// The symbol addresses the start of a flow reaches, and the claims owned on the way.
+fn flow_reach(
+    evidence: &mut OccurrenceFlowEvidence<'_>,
+    request: &FlowsToolParams,
+) -> Result<
+    (
+        BTreeSet<rift_protocol::identity::SymbolAddress>,
+        Vec<StoredOccurrence>,
+    ),
+    SymbolUnavailableReason,
+> {
+    use rift_provider::traversal::FlowEvidence as _;
+    let mut pending = endpoint_visits(evidence, &request.from, request)?;
+    let mut seen = BTreeSet::new();
+    let mut addresses = BTreeSet::new();
+    let mut uses = Vec::new();
+    while let Some(visit) = pending.pop() {
+        let key = (
+            visit.candidate.clone(),
+            visit.source.as_ref().map(ToString::to_string),
+            visit.scope.as_ref().map(ToString::to_string),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        addresses.insert(visit.symbol.clone());
+        let owned = evidence
+            .claims(&visit, rift_protocol::read::TraversalDirection::Out)?
+            .records;
+        pending.extend(owned.iter().map(|record| record.target.clone()));
+        uses.extend(owned);
+    }
+    Ok((addresses, uses))
+}
+
 /// Selects both endpoints, then walks between them.
 fn walk_endpoints(
     reads: &ReadService,
     evidence: &mut OccurrenceFlowEvidence<'_>,
     request: &FlowsToolParams,
+    ends_at: Option<Instant>,
 ) -> Result<FlowWalk, RiftError> {
     let starts = endpoint_visits(evidence, &request.from, request)
         .map_err(|reason| endpoint_error(reads, &request.from, reason))?;
@@ -216,14 +239,19 @@ fn walk_endpoints(
         evidence,
         limits,
         &traversal::FlowFilter::outgoing(),
+        ends_at,
     )
-    .map_err(|reason| {
-        reason.read_error(
-            "flows",
-            &SymbolReadErrorContext::new("flow occurrence claims"),
-        )
-    })?;
-    if walked.flows.is_empty() && request.page == 1 && !end.external.is_empty() {
+    .map_err(|reason| walk_error(request, ends_at, reason))?;
+    if walked.total.is_none() {
+        log_walk_end(request, ends_at);
+    }
+    // No flow into a symbol outside the project is an answer: the project cannot tell whether
+    // that symbol exists. A name in a module the project declares is a missing symbol.
+    if walked.total == Some(0)
+        && let Some(symbol) = end.external.first()
+        && reads.declares_first_module(symbol)?
+        && reads.external_target_owner(symbol).is_none()
+    {
         return Err(endpoint_error(
             reads,
             &request.to,
@@ -231,6 +259,44 @@ fn walk_endpoints(
         ));
     }
     Ok(walked)
+}
+
+/// The failure of a walk: the bound it reached before the page was full, else the read error
+/// for `reason`.
+fn walk_error(
+    request: &FlowsToolParams,
+    ends_at: Option<Instant>,
+    reason: SymbolUnavailableReason,
+) -> RiftError {
+    if reason != SymbolUnavailableReason::ResultBound {
+        return reason.read_error(
+            "flows",
+            &SymbolReadErrorContext::new("flow occurrence claims"),
+        );
+    }
+    log_walk_end(request, ends_at);
+    rift_error::errors::server::read_flows_bound()
+        .from(SymbolReadErrorContext::endpoint(&request.from).detail)
+        .page(request.page)
+        .to(SymbolReadErrorContext::endpoint(&request.to).detail)
+        .error()
+}
+
+/// Logs what ended a walk before it counted every flow.
+fn log_walk_end(request: &FlowsToolParams, ends_at: Option<Instant>) {
+    let cause = if ends_at.is_some_and(|ends_at| Instant::now() >= ends_at) {
+        "read deadline"
+    } else {
+        "step bound"
+    };
+    rift_tracing::info!(
+        component = "flows",
+        operation = "flows.walk",
+        cause,
+        steps_max = traversal::FLOW_STEPS_MAX,
+        page = request.page,
+        "the flow walk ended before it counted every flow"
+    );
 }
 
 /// The symbol address of an end endpoint that selects a symbol by address alone.
@@ -245,7 +311,6 @@ fn outside_symbol(endpoint: &FlowEndpoint) -> Option<&rift_protocol::identity::S
 /// published occurrences, else the read error for `reason`.
 fn unwalked(
     request: &FlowsToolParams,
-    served: rift_protocol::revision::Revision,
     reason: SymbolUnavailableReason,
 ) -> Result<FlowsToolResult, RiftError> {
     if reason != SymbolUnavailableReason::NoResultsFound {
@@ -254,12 +319,14 @@ fn unwalked(
             &SymbolReadErrorContext::new("static occurrence publication"),
         ));
     }
-    Ok(FlowsToolResult::Unavailable {
+    Ok(FlowsToolResult::Flows {
         context: None,
         from: request.from.clone(),
         to: request.to.clone(),
-        revision: served,
-        reason,
+        flows: Vec::new(),
+        total: Some(0),
+        page: request.page,
+        pages: Some(0),
         several_targets: Vec::new(),
         warnings: Vec::new(),
     })
@@ -273,6 +340,16 @@ fn endpoint_error(
     let context = SymbolReadErrorContext::endpoint(endpoint);
     if reason != SymbolUnavailableReason::NoResultsFound {
         return reason.read_error("flows", &context);
+    }
+    if let FlowEndpoint::Source(source) = endpoint
+        && super::source_bytes::publication_path(source)
+            .is_ok_and(|path| reads.workspace_index().file(&path).is_some())
+    {
+        let detail = format!(
+            "{} is not the exact source of a declaration",
+            context.detail
+        );
+        return reason.read_error("flows", &SymbolReadErrorContext::new(&detail));
     }
     let mut detail = format!("{} does not exist", context.detail);
     let symbol = match endpoint {
@@ -428,9 +505,10 @@ fn place(
     (Some(rift_protocol::read::ProjectPath(path.clone())), line)
 }
 
-/// The symbols whose calls stopped the walk with several possible targets, each with its
-/// count of such calls, in address order. Ambiguity of other relations is not a call.
-fn several_targets(walked: &FlowWalk) -> Vec<SeveralTargets> {
+/// The symbols on `page` whose calls stopped the walk with several possible targets, each with
+/// its count of such calls, in address order, and the pages they fill: zero when they fit on
+/// one. Ambiguity of other relations is not a call.
+fn several_targets(walked: &FlowWalk, page: u64, per_page: u64) -> (Vec<SeveralTargets>, u64) {
     let mut calls = std::collections::BTreeMap::<_, u64>::new();
     for caller in walked
         .stopped
@@ -439,10 +517,17 @@ fn several_targets(walked: &FlowWalk) -> Vec<SeveralTargets> {
     {
         *calls.entry(caller.clone()).or_default() += 1;
     }
-    calls
+    let pages = u64::try_from(calls.len())
+        .unwrap_or(u64::MAX)
+        .div_ceil(per_page);
+    let skip = page.saturating_sub(1).saturating_mul(per_page);
+    let listed = calls
         .into_iter()
+        .skip(usize::try_from(skip).unwrap_or(usize::MAX))
+        .take(usize::try_from(per_page).unwrap_or(usize::MAX))
         .map(|(symbol, calls)| SeveralTargets { symbol, calls })
-        .collect()
+        .collect();
+    (listed, if pages > 1 { pages } else { 0 })
 }
 
 /// Operator warnings for a walk that a coverage gap or stopped branch interrupted.
@@ -466,7 +551,7 @@ fn binding(binding: &SymbolBinding) -> Option<SymbolBinding> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FlowsToolParams, FlowsToolResult, SymbolUnavailableReason, unwalked};
+    use super::{FlowsToolParams, FlowsToolResult, SymbolUnavailableReason, unwalked, walk_error};
 
     #[test]
     fn no_published_occurrences_answer_no_flow() -> Result<(), Box<dyn std::error::Error>> {
@@ -474,28 +559,46 @@ mod tests {
             "from": "rift://symbol/javascript/flow#entry",
             "to": "rift://symbol/javascript/flow#finish",
         }))?;
-        let served =
-            rift_protocol::revision::Revision::parse("1f2080e49da12fee4431e6872630509355cd62d1")?;
-        let answer = unwalked(
-            &request,
-            served.clone(),
-            SymbolUnavailableReason::NoResultsFound,
-        )?;
-        assert!(matches!(
-            answer,
-            FlowsToolResult::Unavailable {
-                reason: SymbolUnavailableReason::NoResultsFound,
-                ..
-            }
-        ));
-        let error = unwalked(
-            &request,
-            served,
-            SymbolUnavailableReason::CorruptPublication,
-        )
-        .expect_err("a corrupt publication fails");
+        let answer = unwalked(&request, SymbolUnavailableReason::NoResultsFound)?;
+        assert!(answer.is_valid_for_request(&request), "{answer:?}");
+        assert!(
+            matches!(answer, FlowsToolResult::Flows { total: Some(0), .. }),
+            "{answer:?}"
+        );
+        let error = unwalked(&request, SymbolUnavailableReason::CorruptPublication)
+            .expect_err("a corrupt publication fails");
         assert_eq!(
             error.slug(),
+            rift_error::errors::server::read_corrupt_publication::SLUG
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_walk_that_did_not_fill_its_page_names_the_pair_and_the_way_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let request: FlowsToolParams = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/javascript/flow#entry",
+            "to": "rift://symbol/javascript/flow#finish",
+            "page": 3,
+        }))?;
+        let error = walk_error(&request, None, SymbolUnavailableReason::ResultBound);
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::server::read_flows_bound::SLUG
+        );
+        assert_eq!(
+            error.message(),
+            "the walk from rift://symbol/javascript/flow#entry to \
+             rift://symbol/javascript/flow#finish stopped before it filled page 3"
+        );
+        assert_eq!(
+            error.action(),
+            "choose a `from` and a `to` that are closer together, or lower `max_results` or `page`"
+        );
+        let other = walk_error(&request, None, SymbolUnavailableReason::CorruptPublication);
+        assert_eq!(
+            other.slug(),
             rift_error::errors::server::read_corrupt_publication::SLUG
         );
         Ok(())

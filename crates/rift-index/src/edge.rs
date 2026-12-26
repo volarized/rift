@@ -1,5 +1,5 @@
 mod occurrences;
-pub use occurrences::{AddressChoices, OccurrenceFlowEvidence};
+pub use occurrences::{AddressChoices, OccurrenceFlowEvidence, PublicationEnd};
 
 /// Claims of language engines and servers for one read, with the coverage each established.
 #[derive(Clone, Debug, Default)]

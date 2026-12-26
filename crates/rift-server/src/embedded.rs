@@ -203,6 +203,20 @@ impl Exchange<'_> {
     fn conversion_text<'own>(&'own self, database_text: &'own str) -> &'own str {
         self.sent_text.unwrap_or(database_text)
     }
+
+    /// `path` as the session spells it: below its own root when the canonical root holds
+    /// the file, unchanged otherwise.
+    ///
+    /// On Windows the canonical root is `\\?\C:\work`, and ty spells a file of the project's
+    /// environment `C:\work\.venv\...`, so the prefix counts on neither side.
+    fn spelled(&self, path: &Path) -> PathBuf {
+        let path = rift_core::without_verbatim_prefix(path);
+        path.strip_prefix(rift_core::without_verbatim_prefix(self.canonical_root))
+            .map_or_else(
+                |_| path.to_path_buf(),
+                |relative| self.spelled_root.join(relative),
+            )
+    }
 }
 
 /// The open documents by URI, holding the text the session sent: answers
@@ -874,14 +888,7 @@ fn target_location(
     let uri = if let Some(vendored) = path.as_vendored_path() {
         vendored_uri(vendored)
     } else if let Some(system_path) = path.as_system_path() {
-        let spelled = system_path
-            .as_std_path()
-            .strip_prefix(exchange.canonical_root)
-            .map_or_else(
-                |_| system_path.as_std_path().to_path_buf(),
-                |relative| exchange.spelled_root.join(relative),
-            );
-        path_to_uri(&spelled)?
+        path_to_uri(&exchange.spelled(system_path.as_std_path()))?
     } else {
         return Ok(None);
     };
@@ -1550,6 +1557,30 @@ mod tests {
                 directory.path().join("pkg").join("service.py")
             ))
         );
+    }
+
+    /// ty spells a file of the project's environment without the verbatim prefix the
+    /// canonical root carries on Windows, and the answer still names it below the root the
+    /// session uses. The separators below the root are the host's own, so the paths split
+    /// the same way on every platform.
+    #[test]
+    fn test_a_file_below_the_canonical_root_takes_the_root_spelling_of_the_session() {
+        let session = Path::new(r"C:\WORK~1");
+        let exchange = Exchange {
+            spelled_root: session,
+            canonical_root: Path::new(r"\\?\C:\workspace"),
+            sent_text: None,
+        };
+        let module = Path::new(".venv").join("greeting").join("core.py");
+        for root in [r"\\?\C:\workspace", r"C:\workspace"] {
+            assert_eq!(
+                exchange.spelled(&Path::new(root).join(&module)),
+                session.join(&module),
+                "{root}"
+            );
+        }
+        let outside = Path::new(r"C:\python").join("greeting.py");
+        assert_eq!(exchange.spelled(&outside), outside);
     }
 
     #[test]

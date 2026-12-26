@@ -338,13 +338,12 @@ async def _read_sample_query(
     answer = await settled_local(client, "search", request)
     warnings(answer)
     rows = bindings(answer)
-    pagination = object_value(answer.get("pagination"), "sample pagination")
-    count = number(pagination.get("pages"), "sample page count")
+    count = number(answer.get("pages"), "sample page count")
     require(
         0 <= count <= len(paths) * PATH_HIT_LIMIT, "sample page count exceeds hit bound"
     )
     grouped: list[list[JsonObject]] = [[] for _ in paths]
-    revision = answer.get("revision")
+    context = answer.get("context")
     previous = -1
     for page in range(max(count, 1)):
         if page:
@@ -352,10 +351,9 @@ async def _read_sample_query(
             answer = await client.call("search", request)
             warnings(answer)
             rows = bindings(answer)
-            require(answer.get("revision") == revision, "sample revision changed")
-            pagination = object_value(answer.get("pagination"), "sample pagination")
+            require(answer.get("context") == context, "sample context changed")
         require(
-            pagination.get("page") == page + 1 and pagination.get("pages") == count,
+            answer.get("page") == page + 1 and answer.get("pages") == count,
             "sample pagination changed",
         )
         require(count > 0 or not rows, "sample returned rows without pages")
@@ -1243,7 +1241,7 @@ class Corpus:
         """Require the source address, resource bytes and every syntax page for the sampled source."""
         address = symbol_address(identity)
         uri = (
-            "rift://source?namespace=local&project=local&worktree=local&path="
+            "rift://source?namespace=local&path="
             + quote(unit, safe="/._-!$&'()*+,;=:@")
             + f"#{start}-{end}"
         )
@@ -1269,7 +1267,7 @@ class Corpus:
             ":range [ :unit ?unit; :start ?start; :end ?end ] } ORDER BY ?unit ?start ?index",
         }
         found = False
-        selected_revision = selected_pages = None
+        selected_context = selected_pages = None
         for _ in range(CONTRIBUTION_PAGES_MAX):
             answer = await client.call("search", arguments)
             require(
@@ -1284,17 +1282,13 @@ class Corpus:
                 == end
                 for element in elements
             )
-            pagination = object_value(answer.get("pagination"), "syntax pagination")
-            page = number(pagination.get("page"), "syntax page")
-            pages = number(pagination.get("pages"), "syntax pages")
+            page = number(answer.get("page"), "syntax page")
+            pages = number(answer.get("pages"), "syntax pages")
             require(page == arguments.get("page", 1), "syntax page changed selection")
-            revision = answer.get("revision")
-            require(isinstance(revision, str), "syntax page requires selected revision")
-            require(
-                selected_revision in (None, revision), "syntax pages changed revision"
-            )
+            context = object_value(answer.get("context"), "syntax context")
+            require(selected_context in (None, context), "syntax pages changed context")
             require(selected_pages in (None, pages), "syntax pages changed page count")
-            selected_revision, selected_pages = revision, pages
+            selected_context, selected_pages = context, pages
             if page >= pages:
                 require(
                     found,

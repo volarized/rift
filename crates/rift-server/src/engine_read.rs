@@ -777,6 +777,45 @@ async fn resolve_binding_callees(
     }
 }
 
+/// Where the file an engine was asked about can lie: below the workspace root the engine was
+/// started with, or below that root with its symbolic links resolved.
+#[derive(Clone, Debug)]
+struct EngineFile {
+    path: ProjectPath,
+    roots: [TreeRoot; 2],
+}
+
+impl EngineFile {
+    /// Whether `uri` names this file. Engines spell one address in several ways: a
+    /// percent-encoded `@` or `(`, or a drive letter in lower case. The decoded project paths
+    /// are compared, so an address outside both roots names no file.
+    fn is_named_by(&self, uri: &Uri) -> bool {
+        self.roots
+            .iter()
+            .any(|root| root.project_path(uri).is_ok_and(|named| named == self.path))
+    }
+
+    /// Whether `uri` names no file of the project.
+    fn is_outside(&self, uri: &Uri) -> bool {
+        self.roots
+            .iter()
+            .all(|root| root.project_path(uri).is_err())
+    }
+
+    /// Logs that `declarations` of this file have no edges of `operation` from the engine,
+    /// which prepared items at addresses outside the project alone, such as `uri`.
+    fn warn_of_unplaced_items(&self, operation: &str, declarations: usize, uri: &Uri) {
+        rift_tracing::warn!(
+            component = "engine",
+            operation,
+            path = %self.path,
+            declarations,
+            uri = uri.as_str(),
+            "engine prepared declarations at addresses outside the project"
+        );
+    }
+}
+
 /// Every callee one outgoing calls answer named.
 struct CalleeReport {
     calls: Vec<CallHierarchyOutgoingCall>,
@@ -790,31 +829,30 @@ async fn calls_on_engine(
     exact_seed: bool,
     deadline: Instant,
 ) -> Result<OutgoingAnswer<CalleeReport>, RiftError> {
-    let request_path = target.path.clone();
+    let target_file = target.file.clone();
     let utf8 = target.utf8;
     let utf16 = target.utf16;
-    let uri = target.uri.clone();
-    let canonical_uri = target.canonical_uri.clone();
     slot.request_outgoing(
         target.opening(),
         move |session: &mut EngineSession| {
-            let path = request_path.clone();
-            let uri = uri.clone();
-            let canonical_uri = canonical_uri.clone();
+            let file = target_file.clone();
             Box::pin(async move {
                 let encoding = session.capabilities().position_encoding;
                 let position = match encoding {
                     PositionEncoding::Utf8 => utf8,
                     PositionEncoding::Utf16 => utf16,
                 };
-                let items = session.prepare_call_hierarchy(&path, position).await?;
-                if items.is_empty() {
+                let items = session.prepare_call_hierarchy(&file.path, position).await?;
+                let Some(first) = items.first() else {
                     return Ok(None);
+                };
+                if items.iter().all(|item| file.is_outside(&item.uri)) {
+                    file.warn_of_unplaced_items("callHierarchy", 1, &first.uri);
                 }
                 let mut calls = Vec::new();
                 let mut exact_caller = true;
                 for item in items {
-                    let selected = (item.uri == uri || item.uri == canonical_uri)
+                    let selected = file.is_named_by(&item.uri)
                         && item.selection_range.start <= position
                         && position < item.selection_range.end;
                     if exact_seed && !selected {
@@ -1852,13 +1890,11 @@ fn symbol_references(
 
 #[derive(Debug)]
 struct ReferenceTarget {
-    path: ProjectPath,
+    file: EngineFile,
     language: String,
     source: String,
     utf8: Position,
     utf16: Position,
-    uri: lsp_types::Uri,
-    canonical_uri: lsp_types::Uri,
 }
 
 impl ReferenceTarget {
@@ -1870,7 +1906,7 @@ impl ReferenceTarget {
         &'session mut EngineSession,
     ) -> SessionFuture<'session, Result<(), RiftError>>
     + use<> {
-        let path = self.path.clone();
+        let path = self.file.path.clone();
         let language = self.language.clone();
         let source = self.source.clone();
         move |session: &mut EngineSession| {
@@ -1889,7 +1925,7 @@ impl ReferenceTarget {
         &self,
     ) -> impl for<'session> FnMut(&'session mut EngineSession) -> SessionFuture<'session, ()> + use<>
     {
-        let path = self.path.clone();
+        let path = self.file.path.clone();
         move |session: &mut EngineSession| {
             let path = path.clone();
             Box::pin(async move {
@@ -1924,25 +1960,20 @@ impl ReferenceTarget {
         canonical_root: &std::path::Path,
         file: &IndexedFile,
     ) -> Result<Self, RiftError> {
+        let root = |root| {
+            TreeRoot::new(root).map_err(|error| {
+                errors::server::read_task()
+                    .operation("reference URI conversion")
+                    .detail(error.detail())
+                    .error()
+            })
+        };
         Ok(Self {
-            path: file.path().clone(),
+            file: EngineFile {
+                path: file.path().clone(),
+                roots: [root(workspace_root)?, root(canonical_root)?],
+            },
             language: file.syntax().language().name.clone(),
-            uri: TreeRoot::new(workspace_root)
-                .and_then(|root| root.document_uri(file.path()))
-                .map_err(|error| {
-                    errors::server::read_task()
-                        .operation("reference URI conversion")
-                        .detail(error.detail())
-                        .error()
-                })?,
-            canonical_uri: TreeRoot::new(canonical_root)
-                .and_then(|root| root.document_uri(file.path()))
-                .map_err(|error| {
-                    errors::server::read_task()
-                        .operation("reference URI conversion")
-                        .detail(error.detail())
-                        .error()
-                })?,
             source: file.source().to_owned(),
             utf8: Position::default(),
             utf16: Position::default(),
@@ -2065,7 +2096,7 @@ async fn references_on_engine(
     (resolve_targets, sources): (bool, &DocumentSources),
     deadline: impl Into<EngineWalkDeadline>,
 ) -> Result<(ReferenceReport, bool), RiftError> {
-    let request_path = target.path.clone();
+    let request_path = target.file.path.clone();
     let sources = sources.clone();
     let utf8 = target.utf8;
     let utf16 = target.utf16;
@@ -5106,6 +5137,102 @@ done
         let references = result?;
         assert_eq!(references.dropped_callees, u64::try_from(count)?);
         assert!(references.analysis_unavailable().is_none());
+        Ok(())
+    }
+
+    /// An engine can spell the address of a file otherwise than the request did. Every
+    /// spelling that decodes to the file names it, below either root; an address of another
+    /// file, or outside both roots, does not.
+    #[test]
+    fn an_engine_file_is_named_by_every_spelling_of_its_address() -> TestResult {
+        let file = |roots: [&str; 2], path: &str| -> Result<_, crate::RiftError> {
+            Ok(super::EngineFile {
+                path: ProjectPath::new(path)?,
+                roots: [
+                    TreeRoot::from_slash_form(roots[0])?,
+                    TreeRoot::from_slash_form(roots[1])?,
+                ],
+            })
+        };
+        let unix = file(["/work/app", "/private/work/app"], "a b/@scope/(id).ts")?;
+        let windows = file(["c:/work/app", "C:/work/app"], "src/lib.rs")?;
+        for (file, named, uri) in [
+            (&unix, true, "file:///work/app/a%20b/%40scope/%28id%29.ts"),
+            (&unix, true, "file:///work/app/a%20b/@scope/(id).ts"),
+            (
+                &unix,
+                true,
+                "file:///private/work/app/a%20b/@scope/%28id%29.ts",
+            ),
+            (&unix, false, "file:///work/app/a%20b/@scope/id.ts"),
+            (&unix, false, "file:///work/app/x/../a%20b/@scope/(id).ts"),
+            (&windows, true, "file:///C:/work/app/src/lib.rs"),
+            (&windows, true, "file:///c:/work/app/src/lib.rs"),
+            (&windows, true, "file:///c%3A/work/app/src/lib.rs"),
+            (&windows, false, "file:///d:/work/app/src/lib.rs"),
+        ] {
+            let uri = rift_lsp::uri::parse_uri(uri)?;
+            assert_eq!(file.is_named_by(&uri), named, "{}", uri.as_str());
+        }
+        for (outside, uri) in [
+            (false, "file:///work/app/other.ts"),
+            (true, "file:///work/application/a%20b/@scope/(id).ts"),
+            (true, "file:///work/app/%2E%2E/secret.ts"),
+            (true, "file://host/work/app/a%20b/@scope/(id).ts"),
+            (true, "untitled:/work/app/a%20b/@scope/(id).ts"),
+        ] {
+            let uri = rift_lsp::uri::parse_uri(uri)?;
+            assert_eq!(unix.is_outside(&uri), outside, "{}", uri.as_str());
+            assert!(!unix.is_named_by(&uri), "{}", uri.as_str());
+        }
+        Ok(())
+    }
+
+    /// An engine that writes `@`, `(` and `)` as they are in the address it answers prepares
+    /// the declaration it was asked about, so its calls are read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn calls_are_read_from_an_item_whose_address_is_spelled_otherwise() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("app@1 (copy)");
+        fs::create_dir(&root)?;
+        fs::write(
+            root.join("lib.rs"),
+            "pub fn beacon() { leaf(); }\npub fn leaf() {}\n",
+        )?;
+        let reads = reads(&root)?;
+        let mut leaf = item(location(&root, "lib.rs", 1, 7, 11), "leaf");
+        leaf.from_ranges
+            .push(Range::new(Position::new(0, 18), Position::new(0, 22)));
+        let payload = serde_json::to_string(&[leaf])?.replace('"', "\\\"");
+        let outgoing =
+            format!(r#"frame "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{payload}}}""#);
+        let prepare = format!(
+            "uri=$(printf '%s' \"$uri\" | sed 's/%40/@/g; s/%28/(/g; s/%29/)/g')\n      \
+             {PREPARED_BEACON}"
+        );
+        let engine = tempfile::tempdir()?;
+        let steps = MethodSteps {
+            capabilities: CALL_HIERARCHY,
+            prepare: &prepare,
+            outgoing: &outgoing,
+        };
+        let engines = method_engine(&root, engine.path(), &steps)?;
+        let result = Box::pin(super::graph_calls(
+            &reads,
+            &engines,
+            &CalleeRoots::default(),
+            &symbol(&reads, "beacon"),
+            rift_protocol::read::TraversalDirection::Out,
+            far(),
+        ))
+        .await;
+        engines.shutdown().await;
+        let graph = result?;
+        assert!(
+            graph.corroboration.iter().any(|record| record.agrees),
+            "the engine's call confirms the captured one: {graph:?}"
+        );
         Ok(())
     }
 

@@ -183,25 +183,25 @@ fn test_click_calls_on_container_elements_are_stored() -> Result<(), Box<dyn std
     )?;
     for (from, to) in [
         (
-            "core/Command/parse_args",
-            "core/Parameter/handle_parse_result",
+            "core#Command/parse_args",
+            "core#Parameter/handle_parse_result",
         ),
         (
-            "core/Command/shell_complete",
-            "core/Command/get_short_help_str",
+            "core#Command/shell_complete",
+            "core#Command/get_short_help_str",
         ),
-        ("core/Command/to_info_dict", "core/Parameter/to_info_dict"),
+        ("core#Command/to_info_dict", "core#Parameter/to_info_dict"),
         (
-            "core/Group/format_commands",
-            "core/Command/get_short_help_str",
+            "core#Group/format_commands",
+            "core#Command/get_short_help_str",
         ),
         (
-            "core/Group/shell_complete",
-            "core/Command/get_short_help_str",
+            "core#Group/shell_complete",
+            "core#Command/get_short_help_str",
         ),
-        ("core/Group/invoke", "core/Command/invoke"),
-        ("core/Group/invoke", "core/Command/make_context"),
-        ("types/Tuple/to_info_dict", "types/ParamType/to_info_dict"),
+        ("core#Group/invoke", "core#Command/invoke"),
+        ("core#Group/invoke", "core#Command/make_context"),
+        ("types#Tuple/to_info_dict", "types#ParamType/to_info_dict"),
     ] {
         assert!(
             owned_occurrences(&index).into_iter().any(|edge| {

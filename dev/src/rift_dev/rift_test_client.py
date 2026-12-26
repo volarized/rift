@@ -156,10 +156,7 @@ def source_range(source: JsonObject) -> tuple[str, int, int]:
         len(fields) == len(selectors) and fields.get("namespace") == "local",
         "local source selectors required",
     )
-    require(
-        fields.get("project") == fields.get("worktree") == "local",
-        "source changed local selection",
-    )
+    require(set(fields) == {"namespace", "path"}, "source changed local selection")
     path = string_value(fields.get("path"), "source path")
     require(
         re.fullmatch(r"[0-9]+-[0-9]+", uri.fragment) is not None,

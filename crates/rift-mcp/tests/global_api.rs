@@ -66,6 +66,9 @@ pub(crate) const PAGE_LIMIT_ADVERTISED: u64 = 200;
 /// another: the client's own bound.
 const DEPENDENCY_ENTRIES_ADVERTISED: u64 = 20_000;
 
+/// The `source_bytes_max` the fixture's capabilities advertise.
+const SOURCE_BYTES_ADVERTISED: usize = 1_048_576;
+
 /// The query the fixture answers with `beacon` matched inside its body: a word no
 /// declaration name holds, so the hit claims the `unknown` class and `file_content`.
 pub(crate) const BODY_MATCH_QUERY: &str = "handshake";
@@ -83,6 +86,22 @@ pub(crate) const GREETING: (&str, &str, &str) = ("pypi", "greeting", "1.0.0");
 
 pub(crate) const GREETING_SOURCE: &str =
     "def greet(name: str) -> str:\n    return name\n\n\ndef quiet() -> None:\n    return None\n";
+
+/// One line of [`large_source`]: 257 bytes, with a two-byte character at bytes 15 and 16. The
+/// 1 MiB one read answers is 16 bytes past a multiple of 257, so a read of that length from the
+/// start of a line ends inside that character.
+pub(crate) fn large_source_line() -> String {
+    format!("abcdefghijklmno\u{e9}{}\n", "x".repeat(239))
+}
+
+/// The lines of [`large_source`].
+pub(crate) const LARGE_SOURCE_LINES: usize = 6000;
+
+/// A file larger than one read, which the sources endpoint holds at every path under
+/// [`FixtureOptions::large_source`].
+pub(crate) fn large_source() -> String {
+    large_source_line().repeat(LARGE_SOURCE_LINES)
+}
 
 /// One declaration a Python collection names at a package position.
 pub(crate) struct NamedPosition {
@@ -161,6 +180,10 @@ pub(crate) enum Hold {
     Read(Duration),
     /// The declarations endpoint's answer.
     Declarations(Duration),
+    /// The symbol endpoint's answers after its first.
+    LaterSymbols(Duration),
+    /// The source endpoint's answers.
+    Sources(Duration),
 }
 
 /// How the fixture answers, beyond the collection it holds.
@@ -206,9 +229,15 @@ pub(crate) struct FixtureOptions {
     pub(crate) standard_declaration_line: Option<u64>,
     /// The status of the problem the symbol endpoint answers to a Rust standard library read.
     pub(crate) standard_library_problem: Option<StatusCode>,
+    /// Whether a Rust standard library read finds no candidate for any address.
+    pub(crate) standard_library_empty: bool,
     /// Whether the symbols, edges and sources endpoints answer the `std` and `core` addresses
     /// of the Rust standard library slice that rust-src computes, at their rust-src lines.
     pub(crate) computed_standard_library: bool,
+    /// Whether the sources endpoint answers the bytes of [`large_source`] at every path.
+    pub(crate) large_source: bool,
+    /// Answers every request with this status.
+    pub(crate) problem: Option<StatusCode>,
 }
 
 impl Default for FixtureOptions {
@@ -230,7 +259,10 @@ impl Default for FixtureOptions {
             rust_standard_library: false,
             standard_declaration_line: None,
             standard_library_problem: None,
+            standard_library_empty: false,
             computed_standard_library: false,
+            large_source: false,
+            problem: None,
         }
     }
 }
@@ -287,6 +319,30 @@ impl FixtureState {
         }
     }
 
+    /// Waits out the hold of the symbol answers after the first.
+    async fn hold_later_symbols(&self) {
+        let Some(Hold::LaterSymbols(delay)) = self.options.hold else {
+            return;
+        };
+        let asked = self
+            .requests
+            .lock()
+            .await
+            .iter()
+            .filter(|request| request.path().ends_with("/symbols"))
+            .count();
+        if asked > 1 {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Waits out the source hold.
+    async fn hold_sources(&self) {
+        if let Some(Hold::Sources(delay)) = self.options.hold {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     /// Waits out the declarations hold, when the fixture holds declaration answers.
     async fn hold_declarations(&self) {
         if let Some(Hold::Declarations(delay)) = self.options.hold {
@@ -300,6 +356,13 @@ pub(crate) struct ObservedRequest {
     pub(crate) telemetry_disabled: bool,
     pub(crate) uri: String,
     pub(crate) body: Option<Value>,
+}
+
+impl ObservedRequest {
+    /// The request path without its query.
+    pub(crate) fn path(&self) -> &str {
+        self.uri.split('?').next().unwrap_or_default()
+    }
 }
 
 impl GlobalFixture {
@@ -412,6 +475,9 @@ async fn global_handler(
     });
     let body = body.unwrap_or(Value::Null);
     let options = state.options;
+    if let Some(status) = options.problem {
+        return problem_response(status);
+    }
     if options.empty {
         return empty_response(&state, &path, &body, page_number, max_results);
     }
@@ -444,18 +510,7 @@ async fn global_handler(
         return flows_unavailable_response(&state, &body, reason);
     }
     if path.ends_with("/search") && body.get("pattern").is_some() {
-        return pattern_page(&body).map_or_else(
-            || StatusCode::BAD_REQUEST.into_response(),
-            |mut page| {
-                if options
-                    .changed_pattern
-                    .is_some_and(|pattern| body["pattern"] == pattern)
-                {
-                    page["analyzer_revision"] = json!("analyzer-v2");
-                }
-                state.response(numbered_result(page, "items", page_number, max_results))
-            },
-        );
+        return pattern_response(&state, &body, page_number, max_results);
     }
     if path.ends_with("/search") {
         state.hold_read().await;
@@ -465,6 +520,7 @@ async fn global_handler(
     }
     if path.ends_with("/symbols") {
         state.hold_read().await;
+        state.hold_later_symbols().await;
         if options.rust_standard_library {
             return standard_library_response(&state, &body);
         }
@@ -478,9 +534,30 @@ async fn global_handler(
     }
     if path.ends_with("/sources") {
         state.hold_read().await;
+        state.hold_sources().await;
+        if options.large_source {
+            return large_source_response(&state, &body);
+        }
         return sources_response(&state, options.symbol, &body);
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// One page of a pattern search, under another analyzer revision for the changed pattern.
+fn pattern_response(
+    state: &FixtureState,
+    body: &Value,
+    page_number: u64,
+    max_results: u64,
+) -> Response {
+    let Some(mut page) = pattern_page(body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let changed = state.options.changed_pattern;
+    if changed.is_some_and(|pattern| body["pattern"] == pattern) {
+        page["analyzer_revision"] = json!("analyzer-v2");
+    }
+    state.response(numbered_result(page, "items", page_number, max_results))
 }
 
 /// The typed failure the flows endpoint answers for `body`.
@@ -490,11 +567,9 @@ fn flows_unavailable_response(
     reason: rift_protocol::symbol_read::SymbolUnavailableReason,
 ) -> Response {
     let request = serde_json::from_value(body.clone()).expect("flow request");
-    let revision =
-        rift_protocol::revision::Revision::parse("pkg:cargo/demo@1.0.0").expect("fixture release");
     state.response(
         serde_json::to_value(rift_protocol::mcp_flows::FlowsToolResult::unavailable(
-            &request, revision, reason,
+            &request, reason,
         ))
         .expect("flow failure"),
     )
@@ -523,10 +598,15 @@ fn computed_answer(state: &FixtureState, path: &str, body: &Value) -> Option<Val
 fn standard_library_response(state: &FixtureState, body: &Value) -> Response {
     state.options.standard_library_problem.map_or_else(
         || {
-            state.response(rust_standard_symbols(
-                body,
-                state.options.standard_declaration_line,
-            ))
+            let mut answer = rust_standard_symbols(body, state.options.standard_declaration_line);
+            if state.options.standard_library_empty {
+                for symbol in answer["symbols"].as_array_mut().into_iter().flatten() {
+                    symbol["candidates"] = json!([]);
+                    symbol["pagination"]["pages"] = json!(0);
+                    symbol["pagination"]["total"] = json!(0);
+                }
+            }
+            state.response(answer)
         },
         problem_response,
     )
@@ -603,7 +683,7 @@ fn capabilities(options: &FixtureOptions) -> Value {
             "page_limit_max": options.page_limit_max,
             "page_limit_default": options.page_limit_max.min(10),
             "warnings_max": 32,
-            "source_bytes_max": 1_048_576
+            "source_bytes_max": SOURCE_BYTES_ADVERTISED
         }
     });
     let documented = ["documentation_search", "symbol_documentation"]
@@ -1067,6 +1147,35 @@ fn source_fixture_range(
             usize::try_from(range.end).ok()?,
         )),
     }
+}
+
+/// The bytes of [`large_source`] that `body` selects, as base64 when they are no text on their
+/// own, or the refusal of a selection over the advertised `source_bytes_max`.
+fn large_source_response(state: &FixtureState, body: &Value) -> Response {
+    use rift_protocol::identity::SourceAddress;
+    let source = large_source();
+    let Some((uri, bytes)) = body["uri"]
+        .as_str()
+        .and_then(|value| SourceAddress::parse(value).ok())
+        .and_then(|uri| {
+            let (start, end) = source_fixture_range(&uri, source.len())?;
+            Some((uri, source.as_bytes().get(start..end)?))
+        })
+    else {
+        return problem_response(StatusCode::BAD_REQUEST);
+    };
+    if bytes.len() > SOURCE_BYTES_ADVERTISED {
+        return state.response(json!({"outcome": "unavailable", "reason": "result_bound"}));
+    }
+    let content = match std::str::from_utf8(bytes) {
+        Ok(text) => json!({"uri": uri, "mimeType": "text/plain", "text": text}),
+        Err(_) => json!({
+            "uri": uri,
+            "mimeType": "application/octet-stream",
+            "blob": data_encoding::BASE64.encode(bytes),
+        }),
+    };
+    state.response(json!({"contents": [content]}))
 }
 
 fn sources_response(state: &FixtureState, fixture: SymbolFixture, body: &Value) -> Response {

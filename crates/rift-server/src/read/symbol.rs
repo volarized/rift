@@ -215,21 +215,7 @@ impl ReadService {
         let Some(library) = rift_analysis::standard_library_of(id) else {
             return Ok(None);
         };
-        let path = id.path();
-        let Some(head) = path.module().first() else {
-            return Ok(None);
-        };
-        let module = id.with_path(&rift_protocol::identity::SymbolPath::declaration(
-            vec![head.clone()],
-            Vec::new(),
-        ))?;
-        let declared = self.index.symbol_view()?.objects().any(|(candidate, _)| {
-            candidate
-                .as_str()
-                .strip_prefix(module.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
-        });
-        if declared {
+        if self.declares_first_module(id)? {
             return Ok(None);
         }
         let context = self.dependency_context();
@@ -252,6 +238,27 @@ impl ReadService {
         Ok(Some(rift_protocol::symbol_read::SymbolLibrary {
             name: library.name().to_owned(),
             version,
+        }))
+    }
+
+    /// Whether the served tree declares the first module of `id` or anything in it.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    pub(super) fn declares_first_module(&self, id: &SymbolAddress) -> Result<bool, RiftError> {
+        let path = id.path();
+        let Some(head) = path.module().first() else {
+            return Ok(false);
+        };
+        let module = id.with_path(&rift_protocol::identity::SymbolPath::declaration(
+            vec![head.clone()],
+            Vec::new(),
+        ))?;
+        Ok(self.index.symbol_view()?.objects().any(|(candidate, _)| {
+            candidate
+                .as_str()
+                .strip_prefix(module.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
         }))
     }
 
@@ -363,7 +370,8 @@ impl ReadService {
     /// # Errors
     /// Returns the context failure, or the read failure of unavailable candidate metadata.
     pub fn project_uses_of(&self, targets: &[SymbolAddress]) -> Result<Vec<ProjectUse>, RiftError> {
-        let records = self.occurrence_records()?.map_err(|reason| {
+        let records = self.index.target_records(&self.local_context()?, targets);
+        let records = records.map_err(|reason| {
             reason.read_error(
                 "symbols",
                 &rift_protocol::symbol_read::SymbolReadErrorContext::new(
@@ -373,7 +381,6 @@ impl ReadService {
         })?;
         let uses = records
             .iter()
-            .filter(|record| targets.contains(&record.target.symbol))
             .filter_map(|record| {
                 let from = record.owner.as_ref()?.symbol.clone();
                 Some(record.kinds.iter().map(move |kind| ProjectUse {

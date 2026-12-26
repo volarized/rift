@@ -307,11 +307,16 @@ fn captured_profile_project() -> TestResult<tempfile::TempDir> {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one served workspace answers every form of the request"
+)]
 async fn the_sources_tool_reads_files_and_ranges_as_pages_of_lines() -> TestResult {
     use rmcp::model::CallToolRequestParams;
 
     let directory = tempfile::tempdir()?;
     std::fs::write(directory.path().join("lib.rs"), "a\nb\nc\n")?;
+    std::fs::write(directory.path().join("bytes.txt"), b"a\xff\n")?;
     let harness = unsupervised_server(directory.path()).await?;
     let (a, b) = tokio::io::duplex(64 * 1024);
     let (client, server) = tokio::join!(().serve(a), harness.server.clone().serve(b));
@@ -381,8 +386,41 @@ async fn the_sources_tool_reads_files_and_ranges_as_pages_of_lines() -> TestResu
     assert_eq!(paged["sources"][0]["text"], "c");
     assert_eq!(paged["sources"][0]["pages"], 2);
 
+    let listed = call(serde_json::json!({
+        "source": [
+            "rift://source?namespace=local&path=lib.rs",
+            "rift://source?namespace=local&path=lib.rs#0-1",
+            "rift://source?namespace=local&path=missing",
+            "rift://source?namespace=local&path=lib.rs#0-900",
+            "rift://source?namespace=local&path=bytes.txt",
+        ],
+        "page": 2,
+        "max_results": 2,
+    }))
+    .await?;
+    assert_eq!(listed.is_error, Some(false), "{listed:?}");
+    let listed = listed.structured_content.ok_or("structured answer")?;
+    let sources = listed["sources"].as_array().ok_or("sources")?;
+    assert_eq!(sources.len(), 4, "the range ends on page 1: {listed}");
+    assert_eq!(sources[0]["text"], "c");
+    for (source, path, code) in [
+        (&sources[1], "missing", "resource_not_found"),
+        (&sources[2], "lib.rs#0-900", "invalid_request"),
+        (&sources[3], "bytes.txt", "content_unavailable"),
+    ] {
+        assert_eq!(
+            source["source"],
+            format!("rift://source?namespace=local&path={path}")
+        );
+        assert_eq!(source["code"], code, "{listed}");
+    }
+
     for arguments in [
         serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs", "page": 3, "max_results": 2}),
+        serde_json::json!({"source": [
+            "rift://source?namespace=local&path=lib.rs",
+            "rift://source?namespace=local&path=lib.rs#0-1",
+        ], "page": 3, "max_results": 2}),
         serde_json::json!({"source": "rift://source?namespace=local&path=missing"}),
         serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs", "page": 0}),
     ] {
@@ -425,6 +463,20 @@ async fn the_sources_tool_reads_a_range_of_a_file_over_the_resource_bound() -> T
     assert_eq!(value["sources"][0]["first_line"], 1501);
     assert_eq!(value["sources"][0]["last_line"], 1501);
     assert_eq!(value["sources"][0]["text"], "x".repeat(999));
+
+    let mut request = CallToolRequestParams::new("sources");
+    request.arguments = serde_json::json!({
+        "source": "rift://source?namespace=local&path=big.txt",
+        "page": 2200,
+        "max_results": 1,
+    })
+    .as_object()
+    .cloned();
+    let answer = client.call_tool(request).await?;
+    assert_eq!(answer.is_error, Some(false), "{answer:?}");
+    let value = answer.structured_content.ok_or("structured answer")?;
+    assert_eq!(value["sources"][0]["first_line"], 2200);
+    assert_eq!(value["sources"][0]["pages"], 2200);
     client.cancel().await?;
     server.cancel().await?;
     Ok(())

@@ -316,14 +316,15 @@ async fn flows_from_subfolder(linked: bool) -> TestResult {
             serde_json::json!({
                 "from": entry,
                 "to": finish,
-                "revision": answer["revision"],
                 "context": answer_context(
                     &answer,
                     if linked { "worktree=agent-a" } else { "worktree=." },
                     &checkout
                 )?,
                 "flows": expected_flows,
-                "page": 1
+                "total": 4,
+                "page": 1,
+                "pages": 1
             })
         );
         for step in answer["flows"]
@@ -410,12 +411,13 @@ async fn flows_tool_names_the_caller_of_a_call_with_several_targets() -> TestRes
     assert_eq!(
         answer,
         serde_json::json!({
-            "outcome": "unavailable",
             "from": caller,
             "to": unreached,
-            "revision": answer["revision"],
             "context": answer_context(&answer, "worktree=.", fixture.path())?,
-            "reason": "no_results_found",
+            "flows": [],
+            "total": 0,
+            "page": 1,
+            "pages": 0,
             "several_targets": [{"symbol": caller, "calls": 1}]
         })
     );
@@ -453,14 +455,15 @@ fn unreached() {}
         serde_json::json!({
             "from": entry,
             "to": finish,
-            "revision": answer["revision"],
             "context": answer_context(&answer, "worktree=.", fixture.path())?,
             "flows": [{"steps": [
                 {"symbol": entry, "path": RUST_PATH, "line": 2},
                 {"symbol": middle, "kind": "calls", "path": RUST_PATH, "line": 3},
                 {"symbol": finish, "kind": "calls", "path": RUST_PATH, "line": 7}
             ]}],
-            "page": 1
+            "total": 1,
+            "page": 1,
+            "pages": 1
         })
     );
     let tools = client.list_all_tools().await?;
@@ -482,12 +485,13 @@ fn unreached() {}
     assert_eq!(
         answer,
         serde_json::json!({
-            "outcome": "unavailable",
             "from": entry,
             "to": unreached,
-            "revision": answer["revision"],
             "context": answer_context(&answer, "worktree=.", fixture.path())?,
-            "reason": "no_results_found"
+            "flows": [],
+            "total": 0,
+            "page": 1,
+            "pages": 0
         })
     );
     client.cancel().await?;
@@ -952,19 +956,15 @@ async fn a_flow_into_the_standard_library_ends_at_its_file_line_and_release() ->
 }
 
 #[tokio::test]
-async fn with_the_global_index_off_the_standard_library_target_is_unknown_and_no_flow_is_listed()
--> TestResult {
+async fn with_the_global_index_off_no_flow_into_the_standard_library_is_listed() -> TestResult {
     let (_directory, client, task) =
         served_workspace(&DOCS_FILES, Some("[global]\nenabled = false\n".to_owned())).await?;
     captured_seed(&client, "load_default_config", DOCS_CONFIG).await?;
     let (failed, text) = docs_flows_text(&client).await?;
-    assert!(failed, "{text}");
+    assert!(!failed, "{text}");
     assert_eq!(
         text,
-        format!(
-            "error - resource not found\nno result exists during flows: {DOCS_TO} does not exist; \
-             use one of the closest names, or search for a symbol or source\n"
-        )
+        format!("no flow from {DOCS_FROM} to {DOCS_TO}\ncontext: worktree=. (main worktree)\n")
     );
     client.cancel().await?;
     task.await?;

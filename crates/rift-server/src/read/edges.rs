@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use rift_error::RiftError;
+use rift_index::PublicationEnd;
 use rift_protocol::{
     context::{LocalContext, PublicationEvidence},
     identity::SourceAddress,
@@ -135,20 +136,58 @@ impl ReadService {
         retarget: impl FnMut(StoredOccurrence) -> StoredOccurrence,
     ) -> Result<SymbolEdgesResult, RiftError> {
         request.check_page("edges")?;
-        let unavailable = |reason: SymbolUnavailableReason| {
-            Err(reason.read_error(
-                "edges",
-                &rift_protocol::symbol_read::SymbolReadErrorContext::symbol(request),
-            ))
-        };
-        let publication = match self
-            .index
-            .occurrence_publication(context, request, directions, claims)
-            .and_then(|publication| publication.map_records(retarget))
-        {
-            Ok(publication) => publication,
-            Err(reason) => return unavailable(reason),
-        };
+        let publication = self
+            .edge_publication(request, directions, context, claims, &|| false)?
+            .map_records(retarget)
+            .map_err(|reason| edge_error(reason, request))?;
+        self.published_edges(
+            &publication,
+            request,
+            directions,
+            include,
+            edge_cursor,
+            context,
+        )
+    }
+
+    /// The occurrences adjacent to the candidates `request` selects, in `directions`, that
+    /// every page of an edges read serves. The read stops soon after `cancelled` holds.
+    ///
+    /// # Errors
+    /// Returns the failure of a read whose candidates or context cannot be selected, and a
+    /// cancelled read.
+    pub fn edge_publication(
+        &self,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+        context: &LocalContext,
+        claims: &rift_index::ProviderClaims,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<rift_provider::OccurrencePublication, RiftError> {
+        self.index
+            .occurrence_publication_cancellable(context, request, directions, claims, cancelled)
+            .map_err(|end| match end {
+                PublicationEnd::Unavailable(reason) => edge_error(reason, request),
+                PublicationEnd::Cancelled => rift_error::errors::server::read_cancelled().error(),
+            })
+    }
+
+    /// Reads one page of the edges `publication` holds. The publication is the one
+    /// [`Self::edge_publication`] gave for the same `request` and `directions`.
+    ///
+    /// # Errors
+    /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
+    pub fn published_edges(
+        &self,
+        publication: &rift_provider::OccurrencePublication,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+        include: EdgesInclude,
+        edge_cursor: Option<&str>,
+        context: &LocalContext,
+    ) -> Result<SymbolEdgesResult, RiftError> {
+        request.check_page("edges")?;
+        let unavailable = |reason: SymbolUnavailableReason| Err(edge_error(reason, request));
         let mut pagination: Option<Pagination> = None;
         let mut candidates = BTreeMap::<SymbolCandidateIdentity, CandidateEdgeProjection>::new();
         let mut uncovered = Vec::new();
@@ -159,7 +198,7 @@ impl ReadService {
                 providers: std::collections::BTreeSet::new(),
                 kinds: std::collections::BTreeSet::new(),
             };
-            let read = match self.occurrence_read(&publication, context, &selection)? {
+            let read = match self.occurrence_read(publication, context, &selection)? {
                 Ok(read) => read,
                 Err(reason) => return unavailable(reason),
             };
@@ -234,23 +273,54 @@ impl ReadService {
     }
 }
 
+fn edge_error(reason: SymbolUnavailableReason, request: &SymbolCandidatesParams) -> RiftError {
+    reason.read_error(
+        "edges",
+        &rift_protocol::symbol_read::SymbolReadErrorContext::symbol(request),
+    )
+}
+
+/// The target `row` names outside the project, with the package or runtime that owns it.
+fn external_target(
+    row: rift_analysis::StaticUse<'_>,
+) -> Option<(
+    rift_protocol::identity::SymbolAddress,
+    rift_protocol::identity::SymbolAddressNamespace,
+)> {
+    let owner = row.target_owner?;
+    let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
+        return None;
+    };
+    matches!(
+        owner,
+        rift_protocol::identity::SymbolNamespace::Runtime { .. }
+            | rift_protocol::identity::SymbolNamespace::Package { .. }
+    )
+    .then(|| (target, owner.address_namespace()))
+}
+
 impl ReadService {
-    /// The original records of the edge publication that `request` selects from, before any
-    /// candidate selection.
-    ///
-    /// # Errors
-    /// Returns the context failure; unavailable candidate metadata remains a typed outcome.
-    pub fn edge_publication_records(
+    /// The part of [`Self::external_target_owners`] that names a target of `records` without
+    /// a source, looked up by address.
+    #[must_use]
+    pub fn external_target_owners_of<'record>(
         &self,
-        request: &SymbolCandidatesParams,
-        directions: &[TraversalDirection],
-        context: &LocalContext,
-        claims: &rift_index::ProviderClaims,
-    ) -> Result<Result<Vec<StoredOccurrence>, SymbolUnavailableReason>, RiftError> {
-        Ok(self
-            .index
-            .occurrence_publication(context, request, directions, claims)
-            .map(|publication| publication.records().to_vec()))
+        records: impl IntoIterator<Item = &'record StoredOccurrence>,
+    ) -> BTreeMap<
+        rift_protocol::identity::SymbolAddress,
+        rift_protocol::identity::SymbolAddressNamespace,
+    > {
+        records
+            .into_iter()
+            .filter(|record| record.target.source.is_none())
+            .map(|record| &record.target.candidate.owner)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|target| {
+                let owner = self.index.external_target_owner(target)?;
+                Some((target.clone(), owner.address_namespace()))
+            })
+            .collect()
     }
 
     /// The owner outside the project of each target address that analysis named by syntax:
@@ -264,19 +334,19 @@ impl ReadService {
     > {
         self.index
             .static_uses()
-            .filter_map(|row| {
-                let owner = row.target_owner?;
-                let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
-                    return None;
-                };
-                matches!(
-                    owner,
-                    rift_protocol::identity::SymbolNamespace::Runtime { .. }
-                        | rift_protocol::identity::SymbolNamespace::Package { .. }
-                )
-                .then(|| (target, owner.address_namespace()))
-            })
+            .filter_map(external_target)
             .collect()
+    }
+
+    /// The owner [`Self::external_target_owners`] holds for `address`.
+    pub(super) fn external_target_owner(
+        &self,
+        address: &rift_protocol::identity::SymbolAddress,
+    ) -> Option<rift_protocol::identity::SymbolAddressNamespace> {
+        self.index
+            .static_uses()
+            .filter_map(external_target)
+            .find_map(|(target, owner)| (&target == address).then_some(owner))
     }
 
     /// Sets the line of each occurrence, read from the served file that holds it: the line of

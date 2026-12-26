@@ -12,6 +12,54 @@ use crate::workspace_client::{
     ServedWorkspace, TestResult, call_retrying_acceptance, served_workspace, tool_request,
 };
 
+/// The `sh` function `messages`, which writes each LSP message of standard input as one line
+/// and ends after `exit`. One `perl` process reads every message of an engine, so a
+/// message starts no process: a loaded machine starts one slowly enough that a `dd` per
+/// message outlasts a 1 s `readiness_timeout`. No byte is read past the current message, and
+/// with an argument a message of 64 KiB or more is read that many seconds late, after the line
+/// `late` on standard error.
+///
+/// `sh` reads a line byte by byte, so a large line can outlast a read on a loaded machine. A
+/// message of 64 KiB or more is written as its first 4 KiB, which hold its method.
+#[cfg(unix)]
+const MESSAGES: &str = r#"messages() {
+  exec perl -e '
+    use strict;
+    $| = 1;
+    my $late = shift;
+    sub line {
+      my $line = "";
+      while (sysread(STDIN, my $byte, 1)) {
+        return $line if $byte eq "\n";
+        $line .= $byte;
+      }
+      exit;
+    }
+    while (1) {
+      my ($length) = line() =~ /([0-9]+)/;
+      line();
+      my $large = $length >= 65536;
+      if ($late && $large) {
+        print STDERR "late\n";
+        sleep $late;
+      }
+      my $body = "";
+      while (length($body) < $length) {
+        sysread(STDIN, $body, $length - length($body), length($body)) or exit;
+      }
+      print $large ? substr($body, 0, 4096) : $body, "\n";
+      exit if index($body, "\"method\":\"exit\"") >= 0;
+    }
+  ' -- "$@"
+}
+"#;
+
+/// Answers `script` with the function `messages` defined before it.
+#[cfg(unix)]
+pub(crate) fn reading_messages(script: &str) -> String {
+    format!("{MESSAGES}{script}")
+}
+
 /// A `sh` engine serving references and call hierarchy that begins and ends its work at
 /// start, so the session reads it ready once quiet, and answers every request `null`: a
 /// prepare that gives no item.

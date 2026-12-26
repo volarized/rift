@@ -1,11 +1,8 @@
 # Replays answers recorded from typescript-language-server 6.1.0 with TypeScript 6.0.2 for the fixture this suite serves.
-# Generated: one arm per distinct answer, keyed by method, document and position.
+# Generated: one arm per distinct answer, keyed by method, document and position. The suite
+# defines `messages` before this script.
 frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
-while IFS= read -r header; do
-  IFS= read -r blank
-  length=${header%?}
-  length=${length##*[!0-9]}
-  body=$(dd bs=1 count="$length" 2>/dev/null)
+messages | while IFS= read -r body; do
   case "$body" in
     *'"method":"'*) ;;
     *) continue ;;

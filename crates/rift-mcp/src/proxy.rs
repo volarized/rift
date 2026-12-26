@@ -27,12 +27,13 @@ use rift_protocol::lock::{ProductIdentity, ServerLock};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::CallToolRequest;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientRequest, Extensions, GetExtensions as _,
-    Implementation, ListResourceTemplatesRequest, ListResourceTemplatesRequestMethod,
-    ListResourceTemplatesResult, ListResourcesRequest, ListResourcesRequestMethod,
-    ListResourcesResult, ListToolsRequest, ListToolsRequestMethod, ListToolsResult,
-    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-    ServerCapabilities, ServerConfig, ServerPeerInfo, ServerResult, SubscriptionFilter,
+    CallToolRequestParams, CallToolResponse, CancelledNotificationParam, ClientRequest, Extensions,
+    GetExtensions as _, Implementation, ListResourceTemplatesRequest,
+    ListResourceTemplatesRequestMethod, ListResourceTemplatesResult, ListResourcesRequest,
+    ListResourcesRequestMethod, ListResourcesResult, ListToolsRequest, ListToolsRequestMethod,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, ServerPeerInfo, ServerResult,
+    SubscriptionFilter,
 };
 use rmcp::service::{
     Peer, PeerRequestOptions, QuitReason, RequestContext, RoleClient, RoleServer, RunningService,
@@ -1054,7 +1055,8 @@ impl RiftProxy {
     /// ends, rmcp's `RequestHandle::await_response` cancels the request:
     /// over Streamable HTTP that closes the request's response stream, which
     /// the MCP specification makes the cancellation signal, so the server
-    /// stops the request instead of answering into a dropped channel.
+    /// stops the request instead of answering into a dropped channel. A client that stops
+    /// waiting for its own request cancels it on the server the same way.
     ///
     /// # Cancel safety
     ///
@@ -1078,7 +1080,19 @@ impl RiftProxy {
                 // send's id replaces the first.
                 rift_tracing::Span::current().record("request_id", handle.id.to_string().as_str());
                 rift_tracing::debug!(component = "mcp", request_id = %handle.id, "forwarded request awaiting response");
-                let result = handle.await_response().await;
+                let id = handle.id.clone();
+                let result = tokio::select! {
+                    biased;
+                    result = handle.await_response() => result,
+                    () = crate::blocking::request_ended() => {
+                        let ended = CancelledNotificationParam::new(Some(id), None);
+                        if let Err(error) = peer.notify_cancelled(ended).await {
+                            rift_tracing::debug!(component = "mcp", %error,
+                                "the server was not told that the client ended the request");
+                        }
+                        Err(ServiceError::Cancelled { reason: None })
+                    }
+                };
                 rift_tracing::debug!(
                     component = "mcp",
                     is_error = result.is_err(),
@@ -2108,14 +2122,20 @@ impl ServerHandler for RiftProxy {
                     // as a tool result with `isError`, which steers the agent to a context.
                     _ => {
                         let mut request = request;
+                        let ended = context.ct.clone();
                         match self.call_route(&mut request, &context.meta).await {
                             Err(refusal) => {
                                 operation.record("error.type", refusal.slug().as_str());
                                 Ok(refusal.mcp().tool_failure(phase).into_call_tool_result())
                             }
-                            Ok(None) => self.read_call(request).await,
+                            Ok(None) => {
+                                crate::blocking::answering(ended, Box::pin(self.read_call(request)))
+                                    .await
+                            }
                             Ok(Some(route)) => {
-                                CALL_ROUTE.scope(route, self.read_call(request)).await
+                                let read =
+                                    CALL_ROUTE.scope(route, Box::pin(self.read_call(request)));
+                                crate::blocking::answering(ended, read).await
                             }
                         }
                     }
@@ -3592,6 +3612,55 @@ mod tests {
         Ok(())
     }
 
+    /// A client that stops waiting for a request ends its forward at once, and the server
+    /// receives the cancellation of that request.
+    #[tokio::test]
+    async fn a_request_its_client_ends_is_cancelled_on_the_server() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+        let (running, upstream_silent) = direct_upstream();
+        {
+            let mut slot = proxy.upstream.lock().await;
+            slot.connected = Some(Upstream {
+                running,
+                generation: 0,
+            });
+            slot.generation_next = 1;
+        }
+        let ended = tokio_util::sync::CancellationToken::new();
+        let forward = Box::pin(crate::blocking::answering(
+            ended.clone(),
+            proxy.forward(super::list_tools_request(None), |_answer| {
+                None::<ListToolsResult>
+            }),
+        ));
+        let mut received = tokio::io::BufReader::new(upstream_silent).lines();
+        let server = async {
+            let request = received.next_line().await?.ok_or("the request")?;
+            ended.cancel();
+            let cancellation = received.next_line().await?.ok_or("the cancellation")?;
+            Ok::<_, Box<dyn std::error::Error>>((request, cancellation))
+        };
+        let (answered, lines) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(forward, server)
+        })
+        .await?;
+        assert!(answered.is_err(), "a cancelled forward answers nothing");
+        let (request, cancellation) = lines?;
+        let request: serde_json::Value = serde_json::from_str(&request)?;
+        let cancellation: serde_json::Value = serde_json::from_str(&cancellation)?;
+        assert_eq!(
+            cancellation["method"],
+            json!("notifications/cancelled"),
+            "{cancellation}"
+        );
+        assert_eq!(
+            cancellation["params"]["requestId"], request["id"],
+            "{cancellation}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn mirror_skips_an_upstream_without_negotiated_info() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -4340,8 +4409,9 @@ mod tests {
                 }
                 "search" => Ok(CallToolResult::structured(json!({
                     "answer": {"result":"bindings", "variables":["symbol"], "bindings":[]},
-                    "view": {"id":"claims.primary", "expires_at":"2099-01-01T00:00:00Z"},
-                    "pagination": {"page": 1, "pages": 0, "max_results": 10, "total": 0}
+                    "total": 0,
+                    "page": 1,
+                    "pages": 0
                 }))
                 .into()),
                 "failing" => Ok(CallToolResult::structured_error(json!({"code": "failed"})).into()),
@@ -4746,7 +4816,7 @@ mod tests {
                 )?),
             )
             .await?;
-        let primary: rift_protocol::query::QueryResult = serde_json::from_value(
+        let primary: rift_protocol::query::QueryToolPage = serde_json::from_value(
             primary
                 .structured_content
                 .ok_or("primary search returns structured content")?,
@@ -4758,13 +4828,7 @@ mod tests {
                 bindings: Vec::new()
             }
         );
-        assert_eq!(primary.pagination.as_ref().expect("pagination").page, 1);
-        assert_eq!(primary.pagination.as_ref().expect("pagination").pages, 0);
-        let view = primary
-            .view
-            .ok_or("primary search retains its captured view")?;
-        assert_eq!(view.id.as_str(), "claims.primary");
-        assert_eq!(view.expires_at, "2099-01-01T00:00:00Z");
+        assert_eq!((primary.page, primary.pages), (Some(1), Some(0)));
         let records = drain.queued_records();
         let completed = records
             .iter()
@@ -4912,6 +4976,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one connected pair of projects answers every selector"
+    )]
     async fn sources_read_each_address_from_the_project_its_selectors_name() -> TestResult {
         use rmcp::ServiceExt as _;
         let primary = tempfile::tempdir()?;
@@ -4991,7 +5059,57 @@ mod tests {
         assert_eq!(sources[2]["last_line"], 2);
         assert_eq!(
             sources[2]["source"],
-            "rift://source?namespace=local&project=sample&worktree=local&path=index.ts"
+            "rift://source?namespace=local&project=sample&path=index.ts"
+        );
+        let folder = |index: usize| sources[index]["context"]["worktree"].clone();
+        assert_ne!(folder(0), folder(1), "{value}");
+        assert_eq!(folder(1), folder(2), "{value}");
+        let project = sources[1]["context"]["value"].as_str().ok_or("context")?;
+        assert!(project.contains("project=sample"), "{value}");
+        // Page 2 of the first file does not exist, and one address of the other project is wrong.
+        let second =
+            CallToolRequestParams::new("sources").with_arguments(serde_json::from_value(json!({
+                "source": [
+                    "rift://source?namespace=local&path=main.ts",
+                    "rift://source?namespace=local&project=sample&path=index.ts",
+                    "rift://source?namespace=local&project=sample&path=gone.ts",
+                    "rift://source?namespace=local&project=unknown&path=index.ts",
+                ],
+                "page": 2,
+                "max_results": 1,
+            }))?);
+        let CallToolResponse::Complete(second) =
+            proxy.routed_read(&second).await?.ok_or("routed read")??
+        else {
+            return Err("complete sources answer".into());
+        };
+        assert_ne!(second.is_error, Some(true), "{second:?}");
+        let second = second.structured_content.ok_or("structured sources")?;
+        let sources = second["sources"].as_array().ok_or("sources")?;
+        assert_eq!(sources.len(), 3, "{second}");
+        assert_eq!(sources[0]["text"], "export const two = 2;", "{second}");
+        assert_eq!(sources[1]["code"], "resource_not_found", "{second}");
+        assert_eq!(
+            sources[1]["source"],
+            "rift://source?namespace=local&project=sample&path=gone.ts"
+        );
+        assert_eq!(
+            sources[2]["source"],
+            "rift://source?namespace=local&project=unknown&path=index.ts"
+        );
+        assert!(sources[2]["message"].is_string(), "{second}");
+        let explicit =
+            CallToolRequestParams::new("sources").with_arguments(serde_json::from_value(json!({
+                "source": "rift://source?namespace=local&project=local&worktree=local&path=main.ts"
+            }))?);
+        let CallToolResponse::Complete(explicit) =
+            proxy.routed_read(&explicit).await?.ok_or("routed read")??
+        else {
+            return Err("complete sources answer".into());
+        };
+        assert_eq!(
+            explicit.structured_content.ok_or("structured sources")?["sources"][0]["source"],
+            "rift://source?namespace=local&path=main.ts"
         );
         root_serving.cancel().await?;
         project_serving.cancel().await?;
@@ -5285,10 +5403,9 @@ mod tests {
     }
 
     fn assert_selected_pattern(answer: CallToolResult, identity: &str) -> TestResult {
-        use rift_protocol::query::{QueryAnswer, QueryResult, RdfTerm};
-        let result: QueryResult =
+        use rift_protocol::query::{QueryAnswer, QueryToolPage, RdfTerm};
+        let result: QueryToolPage =
             serde_json::from_value(answer.structured_content.ok_or("typed query result")?)?;
-        assert!(result.view.is_some());
         let QueryAnswer::Bindings { bindings, .. } = result.answer else {
             return Err("expected bindings".into());
         };
@@ -5547,7 +5664,6 @@ mod tests {
         ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> {
             let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
             let context = json!({"value": "worktree=.", "worktree": self.worktree});
-            let revision = "aaaaaaaaaaaaaaaa.1";
             let answer = match request.name.as_ref() {
                 "symbols" => json!({
                     "context": context,
@@ -5568,12 +5684,13 @@ mod tests {
                     }]
                 }),
                 "flows" => json!({
-                    "outcome": "unavailable",
                     "context": context,
                     "from": arguments["from"],
                     "to": arguments["to"],
-                    "revision": revision,
-                    "reason": "no_results_found"
+                    "flows": [],
+                    "total": 0,
+                    "page": 1,
+                    "pages": 0
                 }),
                 other => {
                     return std::future::ready(Err(ErrorData::invalid_params(
@@ -6191,7 +6308,8 @@ mod tests {
             .structured_content
             .as_ref()
             .ok_or("structured search result")?;
-        let result_view: rift_protocol::query::QueryResult = serde_json::from_value(value.clone())?;
+        let result_view: rift_protocol::query::QueryToolPage =
+            serde_json::from_value(value.clone())?;
         assert_eq!(
             result_view.answer,
             rift_protocol::query::QueryAnswer::Bindings {
@@ -6199,11 +6317,6 @@ mod tests {
                 bindings: Vec::new()
             }
         );
-        let view = result_view
-            .view
-            .ok_or("search preserves its captured view")?;
-        assert_eq!(view.id.as_str(), "claims.primary");
-        assert_eq!(view.expires_at, "2099-01-01T00:00:00Z");
         assert_eq!(result.content.len(), 1, "content must stay: {result:?}");
         Ok(())
     }

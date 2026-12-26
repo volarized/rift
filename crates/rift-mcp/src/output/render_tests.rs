@@ -3612,11 +3612,12 @@ fn walked_flows(
 
     FlowsToolResult::Flows {
         context: Some(answer_context("worktree=.")),
+        total: Some(flows.len() as u64),
+        several_targets: Vec::new(),
         page: 1,
-        more: false,
+        pages: Some(u64::from(!flows.is_empty())),
         from: FlowEndpoint::Symbol(config_address("load_default_config")),
         to: FlowEndpoint::Symbol(config_address("parse_config")),
-        revision: tree_revision(),
         flows,
         warnings: Vec::new(),
     }
@@ -3667,6 +3668,33 @@ fn a_flow_names_each_step_with_its_kind_and_place() {
             "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
             "↳ calls | rift://symbol/rust/example_project/config#load_config  | src/config.rs:11",
             "↳ calls | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21",
+        ],
+    );
+}
+
+#[test]
+fn a_page_of_flows_without_a_count_names_the_next_page() {
+    use rift_protocol::mcp_flows::{CandidateFlow, FlowsToolResult};
+
+    let mut answer = walked_flows(vec![CandidateFlow {
+        steps: vec![
+            config_step("load_default_config", None, Some(17)),
+            config_step("parse_config", Some("calls"), Some(21)),
+        ],
+    }]);
+    let FlowsToolResult::Flows { total, pages, .. } = &mut answer else {
+        panic!("a walked answer");
+    };
+    (*total, *pages) = (None, None);
+    golden(
+        &answer,
+        &[
+            "flow 1 (1 hop):",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://symbol/rust/example_project/config#load_default_config | src/config.rs:17",
+            "↳ calls | rift://symbol/rust/example_project/config#parse_config | src/config.rs:21",
+            "next page 2",
         ],
     );
 }
@@ -3737,19 +3765,20 @@ fn two_flows_each_carry_their_context_a_blank_line_between_them() {
     );
 }
 
-/// An unavailable flows answer from `parse_config` to `load_default_config`.
-fn unavailable_flows(
-    reason: rift_protocol::symbol_read::SymbolUnavailableReason,
+/// A flows answer from `parse_config` to `load_default_config` whose walk found no flow.
+fn no_flow_answer(
     several_targets: Vec<rift_protocol::mcp_flows::SeveralTargets>,
 ) -> rift_protocol::mcp_flows::FlowsToolResult {
     use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
 
-    FlowsToolResult::Unavailable {
+    FlowsToolResult::Flows {
         context: Some(answer_context("worktree=.")),
         from: FlowEndpoint::Symbol(config_address("parse_config")),
         to: FlowEndpoint::Symbol(config_address("load_default_config")),
-        revision: tree_revision(),
-        reason,
+        flows: Vec::new(),
+        total: Some(0),
+        page: 1,
+        pages: Some(0),
         several_targets,
         warnings: Vec::new(),
     }
@@ -3757,10 +3786,8 @@ fn unavailable_flows(
 
 #[test]
 fn no_flow_names_the_requested_pair_and_its_context() {
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
-
     golden(
-        &unavailable_flows(SymbolUnavailableReason::NoResultsFound, Vec::new()),
+        &no_flow_answer(Vec::new()),
         &[
             "no flow from rift://symbol/rust/example_project/config#parse_config \
              to rift://symbol/rust/example_project/config#load_default_config",
@@ -3772,7 +3799,6 @@ fn no_flow_names_the_requested_pair_and_its_context() {
 #[test]
 fn no_flow_names_each_caller_whose_calls_have_several_targets() {
     use rift_protocol::mcp_flows::SeveralTargets;
-    use rift_protocol::symbol_read::SymbolUnavailableReason;
 
     let several = vec![
         SeveralTargets {
@@ -3785,7 +3811,7 @@ fn no_flow_names_each_caller_whose_calls_have_several_targets() {
         },
     ];
     golden(
-        &unavailable_flows(SymbolUnavailableReason::NoResultsFound, several),
+        &no_flow_answer(several),
         &[
             "no flow from rift://symbol/rust/example_project/config#parse_config \
              to rift://symbol/rust/example_project/config#load_default_config",
@@ -3800,11 +3826,43 @@ fn no_flow_names_each_caller_whose_calls_have_several_targets() {
 }
 
 #[test]
-fn an_empty_flow_walk_names_the_requested_pair() {
+fn no_flow_names_the_next_page_of_callers() {
+    use rift_protocol::mcp_flows::{FlowsToolResult, SeveralTargets};
+
+    let mut answer = no_flow_answer(vec![SeveralTargets {
+        symbol: config_address("load_config"),
+        calls: 1,
+    }]);
+    if let FlowsToolResult::Flows { pages, .. } = &mut answer {
+        *pages = Some(2);
+    }
+    golden(
+        &answer,
+        &[
+            "no flow from rift://symbol/rust/example_project/config#parse_config \
+             to rift://symbol/rust/example_project/config#load_default_config",
+            "context: worktree=. (main worktree)",
+            "",
+            "1 call in rift://symbol/rust/example_project/config#load_config has several \
+             possible targets. Read its edges to see them.",
+            "next page 2",
+        ],
+    );
+}
+
+#[test]
+fn a_failed_flow_read_names_the_pair_and_its_reason() {
+    use rift_protocol::mcp_flows::{FlowEndpoint, FlowsToolResult};
     use rift_protocol::symbol_read::SymbolUnavailableReason;
 
     golden(
-        &unavailable_flows(SymbolUnavailableReason::Selection, Vec::new()),
+        &FlowsToolResult::Unavailable {
+            context: Some(answer_context("worktree=.")),
+            from: FlowEndpoint::Symbol(config_address("parse_config")),
+            to: FlowEndpoint::Symbol(config_address("load_default_config")),
+            reason: SymbolUnavailableReason::Selection,
+            warnings: Vec::new(),
+        },
         &[
             "flows from rift://symbol/rust/example_project/config#parse_config \
              to rift://symbol/rust/example_project/config#load_default_config",
@@ -4012,7 +4070,8 @@ fn a_change_answer_names_both_states_under_its_title() {
         },
     };
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text,
@@ -4106,7 +4165,8 @@ fn a_change_answer_lists_modified_added_and_removed_in_aligned_columns() {
         },
     );
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text,
@@ -4138,7 +4198,8 @@ fn a_change_answer_past_its_last_page_names_the_page_and_the_total() {
         },
     );
 
-    let text = super::text_of(&answer).expect("change text");
+    let text = super::text_of(&rift_protocol::change::ChangeToolResult::from(answer))
+        .expect("change text");
 
     assert_eq!(
         text.lines().next(),
@@ -4250,6 +4311,48 @@ fn symbols_text_of_a_standard_library_function_has_callers_and_inner_function() 
     assert_eq!(
         text,
         "rift://symbol/rust/std/fs#read_to_string\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=std/src/fs.rs#14024-14496 :\n    doc: Reads the entire contents of a file into a string.\n    edges:\n      in 2/2:\n        calls    | rift://symbol/rust/example_project/config#load_config | src/config.rs:11\n        contains | rift://symbol/rust/std/fs                             | std/src/lib.rs:628\n      out 3/3:\n        contains | rift://symbol/rust/std/fs#read_to_string/inner        | std/src/fs.rs:383\n        calls    | rift://symbol/rust/std/fs#read_to_string/inner        | std/src/fs.rs:383\n        has_type | rift://symbol/rust/std/path#Path                      | std/src/path.rs:2356\n    preview:\n      pub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {\n          fn inner(path: &Path) -> io::Result<String> {\n              let mut file = File::open(path)?;\n"
+    );
+}
+
+#[test]
+fn symbols_text_of_a_source_without_edges_goes_on_with_its_preview() {
+    let answer = symbols_wire(&json!([{
+        "symbol": "rift://symbol/rust/example_project/config#LIMIT",
+        "name": "LIMIT",
+        "sources": [{
+            "source": "rift://source?namespace=local&path=src/config.rs#0-22",
+            "path": "src/config.rs", "line": 1, "kind": "constant",
+            "edges": {"in": {"total": 0, "items": []}, "out": {"total": 0, "items": []}},
+            "preview": "const LIMIT: u32 = 10;", "lines": 1,
+        }],
+        "page": 1, "pages": 1,
+    }]));
+    assert_eq!(
+        rendered(&answer),
+        "rift://symbol/rust/example_project/config#LIMIT\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=local&path=src/config.rs#0-22 :\n    preview:\n      const LIMIT: u32 = 10;\n"
+    );
+}
+
+#[test]
+fn symbols_text_of_a_source_without_the_outgoing_direction_lists_the_incoming_edges() {
+    let answer = symbols_wire(&json!([{
+        "symbol": "rift://symbol/rust/std/fs#read_to_string",
+        "name": "read_to_string",
+        "sources": [{
+            "source": "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=std/src/fs.rs#14024-14496",
+            "path": "std/src/fs.rs", "line": 382, "kind": "function",
+            "edges": {"in": {"total": 1, "items": [{"kind": "calls",
+                "symbol": "rift://symbol/rust/example_project/config#load_config",
+                "path": "src/config.rs", "line": 11}]}},
+        }],
+        "page": 1, "pages": 1,
+    }]));
+    let structured = serde_json::to_value(&answer).expect("answer serializes");
+    let edges = &structured["symbols"][0]["sources"][0]["edges"];
+    assert!(edges.get("out").is_none(), "{edges}");
+    assert_eq!(
+        rendered(&answer),
+        "rift://symbol/rust/std/fs#read_to_string\ncontext: worktree=. (main worktree)\n\nsources (1/1):\n  rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=std/src/fs.rs#14024-14496 :\n    edges:\n      in 1/1:\n        calls | rift://symbol/rust/example_project/config#load_config | src/config.rs:11\n"
     );
 }
 
@@ -4409,4 +4512,37 @@ fn sources_text_matches_the_mock() {
         rendered(&answer),
         "rift://source?namespace=local&path=src/config.rs#218-361 | lines 11-14 | page 1/1\ncontext: worktree=. (main worktree)\n\npub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}\n\nrift://source?namespace=local&path=src/lib.rs | lines 1-2 | page 1/1\ncontext: worktree=. (main worktree)\n\npub mod config;\npub mod error;\n"
     );
+}
+
+#[test]
+fn sources_text_names_each_address_that_could_not_be_read() {
+    let answer: rift_protocol::mcp_sources::SourcesToolResult = serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project"},
+        "sources": [
+            {
+                "source": "rift://source?namespace=local&path=src/gone.rs",
+                "code": "resource_not_found", "message": "no such file; search first",
+            },
+            {
+                "source": "rift://source?namespace=local&project=web&path=logo.png",
+                "context": {"value": "worktree=.&project=web", "worktree": "/work/web"},
+                "code": "content_unavailable", "message": "not text",
+            },
+        ],
+    }))
+    .expect("sources answer");
+    let text = rendered(&answer);
+    let (first, second) = text
+        .split_once("\n\nrift://source?namespace=local&project=web&path=logo.png ")
+        .expect("two entries");
+    assert_eq!(
+        first,
+        "rift://source?namespace=local&path=src/gone.rs does not exist.\ncontext: worktree=. (main worktree)\n\nno such file; search first"
+    );
+    assert!(
+        second.starts_with("could not be read.\ncontext: "),
+        "{second}"
+    );
+    assert!(second.contains("project=web"), "{second}");
+    assert!(second.ends_with("\n\nnot text\n"), "{second}");
 }

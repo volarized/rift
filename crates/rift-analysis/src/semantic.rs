@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 mod captured;
 pub(crate) mod owners;
+mod use_units;
 pub use captured::PreparedProjectSemantics;
+pub use use_units::{UseUnits, in_project};
 
 use rift_core::{
     ContributionReference, IndexRevision, ProjectPath, ProviderId, ProviderRevision,
@@ -64,6 +66,9 @@ pub struct WorkspaceSemantics {
     /// How many static uses each file retains, counted on the first read by file.
     static_use_file_counts:
         std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, usize>>,
+    /// The files that state the uses of each declaration file, address and owner, made on
+    /// the first read by symbol.
+    use_units: std::sync::OnceLock<UseUnits>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
     binding_dependents: Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
@@ -401,6 +406,7 @@ impl PreparedSemantics {
             static_use_files: std::sync::OnceLock::new(),
             static_use_total: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
+            use_units: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
             binding_dependents: Arc::default(),
@@ -953,6 +959,7 @@ impl WorkspaceSemantics {
         self.static_use_files = std::sync::OnceLock::new();
         self.static_use_total = std::sync::OnceLock::new();
         self.static_use_file_counts = std::sync::OnceLock::new();
+        self.use_units = std::sync::OnceLock::new();
     }
 
     /// Leaves the static pass to a later publication of the same sources: this one holds
@@ -1080,6 +1087,7 @@ impl WorkspaceSemantics {
             edge.occurrence()
                 .is_some_and(|source| answered.contains(source.unit().key().as_str()))
         });
+        self.use_units = std::sync::OnceLock::new();
         self.static_resolution.replay = None;
         self.typescript_module_cache = None;
         self.captured_sources = captured::AdmittedSources::default();
@@ -1279,6 +1287,55 @@ impl WorkspaceSemantics {
                     .file_static_uses(unit)
                     .map(move |used| (layer, used))
             })
+    }
+
+    /// The files that state the uses of a declaration file, an address or an owner. It reads
+    /// every row of this publication once, on the first read, and is held with it. The
+    /// resolution of an overlay can hold rows of files it does not answer for: they are left
+    /// out, because their base's directory names them.
+    pub fn use_units(&self) -> &UseUnits {
+        self.use_units.get_or_init(|| {
+            let resolved_modules = &self.captured_sources.resolved_modules;
+            let uses = self
+                .static_resolution
+                .batches()
+                .into_iter()
+                .flat_map(|rows| {
+                    let internal = rows
+                        .internal
+                        .iter()
+                        .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+                        .map(move |row| internal_use(row, rows.mode, resolved_modules));
+                    internal.chain(rows.external.iter().map(external_use))
+                })
+                .filter(|row| self.answers(row.source.unit()));
+            UseUnits::of(uses, self.graph.edges().iter())
+        })
+    }
+
+    /// The package or runtime of the last external use that names `target` in a file
+    /// `within` accepts.
+    pub fn external_target_owner(
+        &self,
+        target: &rift_protocol::identity::SymbolAddress,
+        within: &dyn Fn(&rift_core::SourceUnitId) -> bool,
+    ) -> Option<&rift_protocol::identity::SymbolNamespace> {
+        use rift_protocol::identity::SymbolNamespace;
+        let external = &self.static_resolution.external;
+        let order = &self.external_occurrence_order;
+        let start = order.partition_point(|index| external[*index].target < *target);
+        let end = order.partition_point(|index| external[*index].target <= *target);
+        order[start..end]
+            .iter()
+            .rev()
+            .map(|index| &external[*index])
+            .find(|row| {
+                matches!(
+                    row.target_owner,
+                    SymbolNamespace::Runtime { .. } | SymbolNamespace::Package { .. }
+                ) && within(row.binding.unit())
+            })
+            .map(|row| &row.target_owner)
     }
 
     /// Static uses in resolution batch order, with repeated rows retained in their first batch.
@@ -1483,6 +1540,7 @@ impl WorkspaceSemantics {
             static_use_files: std::sync::OnceLock::new(),
             static_use_total: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
+            use_units: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
             binding_dependents: Arc::default(),
@@ -1709,6 +1767,10 @@ impl get_size2::GetSize for WorkspaceSemantics {
                     )
                 })
         });
+        let files = self
+            .use_units
+            .get()
+            .map_or(files, |units| files.saturating_add(units.retained_bytes()));
         (
             bytes
                 .saturating_add(static_resolution)

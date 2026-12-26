@@ -202,15 +202,81 @@ impl WorkspaceIndex {
             let graph = index.normalized_graph();
             for position in 0..graph.record_count() {
                 if let Some((_, Some(owner))) = graph.record_state(position)
-                    && ShippedLanguage::of(&owner.language()).is_some_and(|owner| {
-                        owner == language || owner.is_ecmascript() && language.is_ecmascript()
-                    })
+                    && binds_language(owner, language)
                 {
                     addresses.insert(owner.clone());
                 }
             }
             layer = index.base().map(|base| base.index().as_ref());
         }
+        self.address_candidates(addresses)
+    }
+
+    /// The addresses of the `language` symbols the file `unit` declares, in every layer.
+    pub(crate) fn unit_addresses(
+        &self,
+        language: ShippedLanguage,
+        unit: &rift_core::SourceUnitId,
+    ) -> BTreeSet<SymbolAddress> {
+        let mut addresses = BTreeSet::new();
+        let mut layer = Some(self);
+        while let Some(index) = layer {
+            let graph = index.normalized_graph();
+            addresses.extend(
+                graph
+                    .file_record_positions(unit)
+                    .iter()
+                    .filter_map(|&position| graph.record_state(position)?.1)
+                    .filter(|address| binds_language(address, language))
+                    .cloned(),
+            );
+            layer = index.base().map(|base| base.index().as_ref());
+        }
+        addresses
+    }
+
+    /// The addresses of the records that hold the contribution `reference`, one per layer.
+    pub(crate) fn contribution_addresses(
+        &self,
+        reference: &ContributionReference,
+    ) -> BTreeSet<SymbolAddress> {
+        let mut addresses = BTreeSet::new();
+        let mut layer = Some(self);
+        while let Some(index) = layer {
+            addresses.extend(index.normalized_graph().identity_for(reference).cloned());
+            layer = index.base().map(|base| base.index().as_ref());
+        }
+        addresses
+    }
+
+    /// Candidates of those `addresses` of `language` that a record declares: the part of
+    /// [`Self::occurrence_candidates`] these addresses name.
+    pub(crate) fn declared_candidates(
+        &self,
+        language: ShippedLanguage,
+        addresses: BTreeSet<SymbolAddress>,
+    ) -> Result<SymbolCandidateCatalog, RiftError> {
+        self.address_candidates(
+            addresses
+                .into_iter()
+                .filter(|address| binds_language(address, language) && self.holds_record(address)),
+        )
+    }
+
+    fn holds_record(&self, address: &SymbolAddress) -> bool {
+        !self
+            .candidate_reads
+            .positions(self.normalized_graph(), address)
+            .is_empty()
+            || self
+                .base()
+                .is_some_and(|base| base.index().holds_record(address))
+    }
+
+    fn address_candidates(
+        &self,
+        addresses: impl IntoIterator<Item = SymbolAddress>,
+    ) -> Result<SymbolCandidateCatalog, RiftError> {
         let mut rows = Vec::new();
         for address in addresses {
             let request = SymbolCandidatesParams {
@@ -237,10 +303,6 @@ impl WorkspaceIndex {
             name: language.to_owned(),
             dialect: None,
         });
-        let origin = rift_core::ContributionOrigin::new(
-            Some(SourceLocation::Project { package: None }),
-            rift_protocol::read::SourceKind::Authored,
-        )?;
         let mut undeclared = BTreeMap::new();
         let mut modules = BTreeSet::new();
         for row in self.static_uses() {
@@ -249,21 +311,75 @@ impl WorkspaceIndex {
                 .entry(owner)
                 .or_insert_with(|| self.is_undeclared_module(owner, &language));
             if module {
-                modules.insert((owner, row.source.unit().key().as_str()));
+                modules.insert((owner, row.source.unit().key().as_str().to_owned()));
             }
         }
+        self.module_rows(modules)
+    }
+
+    /// The part of [`Self::module_candidates`] that `addresses` name.
+    pub(crate) fn named_modules(
+        &self,
+        language: &str,
+        addresses: &BTreeSet<SymbolAddress>,
+    ) -> Result<SymbolCandidateCatalog, RiftError> {
+        let language = Self::occurrence_language(&rift_protocol::read::Language {
+            name: language.to_owned(),
+            dialect: None,
+        });
+        let mut modules = BTreeSet::new();
+        for owner in addresses {
+            if self.is_undeclared_module(owner, &language) {
+                let units = self.units_of_uses(&|directory, units| {
+                    units.extend(directory.owned_by(owner).cloned());
+                });
+                // The directory also names a file whose every such row repeats an earlier use,
+                // which `static_uses` drops.
+                modules.extend(
+                    units
+                        .into_iter()
+                        .filter(|unit| {
+                            self.unit_static_uses(unit)
+                                .any(|row| row.owner == Some(owner))
+                        })
+                        .map(|unit| (owner, unit.key().as_str().to_owned())),
+                );
+            }
+        }
+        self.module_rows(modules)
+    }
+
+    /// Whether `owner` is a file module of `language` that no record of this index declares,
+    /// whichever layer holds the record.
+    fn is_undeclared_module(
+        &self,
+        owner: &SymbolAddress,
+        language: &rift_protocol::read::Language,
+    ) -> bool {
+        owner.path().declarations().is_empty()
+            && Self::occurrence_language(&owner.language()) == *language
+            && !self.declares(owner)
+    }
+
+    fn module_rows(
+        &self,
+        modules: BTreeSet<(&SymbolAddress, String)>,
+    ) -> Result<SymbolCandidateCatalog, RiftError> {
+        let origin = rift_core::ContributionOrigin::new(
+            Some(SourceLocation::Project { package: None }),
+            rift_protocol::read::SourceKind::Authored,
+        )?;
         let mut rows = Vec::with_capacity(modules.len());
         for (owner, path) in modules {
-            let Some(file) = self.files.get(path) else {
+            let Some(file) = self.files.get(path.as_str()) else {
                 continue;
             };
-            let uri =
-                SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path.to_owned()))
-                    .range(TextRange {
-                        start: 0,
-                        end: file.source().len() as u64,
-                    })
-                    .build()?;
+            let uri = SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(path))
+                .range(TextRange {
+                    start: 0,
+                    end: file.source().len() as u64,
+                })
+                .build()?;
             let name = owner.path().specifier();
             let facts = rift_core::PortableSymbolFacts::new(
                 file.syntax().language().clone(),
@@ -282,18 +398,12 @@ impl WorkspaceIndex {
         }
         Ok(SymbolCandidateCatalog::new(rows, false))
     }
+}
 
-    /// Whether `owner` is a file module of `language` that no record of this index declares,
-    /// whichever layer holds the record.
-    fn is_undeclared_module(
-        &self,
-        owner: &SymbolAddress,
-        language: &rift_protocol::read::Language,
-    ) -> bool {
-        owner.path().declarations().is_empty()
-            && Self::occurrence_language(&owner.language()) == *language
-            && !self.declares(owner)
-    }
+/// Whether a static use of `language` can bind the declarations of `address`.
+fn binds_language(address: &SymbolAddress, language: ShippedLanguage) -> bool {
+    ShippedLanguage::of(&address.language())
+        .is_some_and(|owner| owner == language || owner.is_ecmascript() && language.is_ecmascript())
 }
 
 /// The candidate of a file module no record declares: the module is its own member.

@@ -18,8 +18,8 @@ use rift_protocol::read::{
 use tokio::time::Instant;
 
 use super::{
-    CallGraphSource, CalleeReport, CapturedCalls, GraphCalls, GraphReferences, ReferenceReport,
-    ReferenceTarget, graph_call_coverage, map_graph_calls,
+    CallGraphSource, CalleeReport, CapturedCalls, EngineFile, GraphCalls, GraphReferences,
+    ReferenceReport, ReferenceTarget, graph_call_coverage, map_graph_calls,
 };
 use crate::engine::{EngineWalkDeadline, OutgoingAnswer};
 use crate::traversal::graph_bindings;
@@ -124,13 +124,13 @@ impl ReadService {
             if selection.calls {
                 let file = self
                     .index()
-                    .file(&group.target.path)
+                    .file(&group.target.file.path)
                     .ok_or_else(graph_call_coverage)?;
                 group.call_sites = inventory_call_sites(self, file, &group.seeds)?;
             }
             let file = self
                 .index()
-                .file(&group.target.path)
+                .file(&group.target.file.path)
                 .ok_or_else(graph_call_coverage)?;
             group.target_sites = targets::sites(self, file, &group.seeds, selection)?;
             files.push(group);
@@ -286,7 +286,7 @@ impl EngineInventoryFile {
             return Ok(None);
         };
         let positions = self.positions.clone();
-        let path = self.target.path.clone();
+        let file = self.target.file.clone();
         let sites = self.call_sites.clone();
         let target_sites = self.target_sites.clone();
         let callers = self.seeds.clone();
@@ -296,14 +296,16 @@ impl EngineInventoryFile {
                 self.target.opening(),
                 move |session| {
                     let positions = positions.clone();
-                    let path = path.clone();
+                    let mut file = file.clone();
                     let sites = sites.clone();
                     let target_sites = target_sites.clone();
                     let callers = callers.clone();
                     let sources = sources.clone();
                     Box::pin(async move {
+                        file.roots[0] = session.root().clone();
+                        let path = file.path.clone();
                         let mut report =
-                            read_positions(session, &path, &positions, (selection, &sources))
+                            read_positions(session, &file, &positions, (selection, &sources))
                                 .await?;
                         if selection.calls
                             && has_static_calls
@@ -346,7 +348,7 @@ impl EngineInventoryFile {
         };
         Ok(Some(EngineInventoryAnswer {
             provider: slot.edge_provider(),
-            path: self.target.path.clone(),
+            path: self.target.file.path.clone(),
             workspace_root: slot.workspace_root().to_path_buf(),
             selection,
             encoding: report.encoding,
@@ -379,9 +381,32 @@ struct InventoryReport {
     definitions: Vec<InventoryDefinition>,
     targets: Vec<targets::Answer>,
     definition_callers: BTreeSet<SymbolAddress>,
+    /// The declarations the engine prepared at addresses outside the project alone, for each
+    /// hierarchy asked, with one of those addresses.
+    unplaced: BTreeMap<&'static str, (usize, lsp_types::Uri)>,
 }
 
 impl InventoryReport {
+    /// Counts one declaration of `file` when the engine prepared items for it and every one
+    /// of their addresses, `uris`, lies outside the project.
+    fn note_unplaced<'item>(
+        &mut self,
+        hierarchy: &'static str,
+        file: &EngineFile,
+        uris: impl IntoIterator<Item = &'item lsp_types::Uri>,
+    ) {
+        let mut uris = uris.into_iter().peekable();
+        let Some(first) = uris.peek().copied() else {
+            return;
+        };
+        if uris.all(|uri| file.is_outside(uri)) {
+            self.unplaced
+                .entry(hierarchy)
+                .or_insert_with(|| (0, first.clone()))
+                .0 += 1;
+        }
+    }
+
     fn supertypes(
         &mut self,
         seed: &SymbolAddress,
@@ -422,10 +447,11 @@ struct InventoryHeritage {
 
 async fn read_positions(
     session: &mut EngineSession,
-    path: &ProjectPath,
+    file: &EngineFile,
     positions: &[InventoryPosition],
     (selection, sources): (EngineInventorySelection, &super::DocumentSources),
 ) -> Result<InventoryReport, RiftError> {
+    let path = &file.path;
     let encoding = session.capabilities().position_encoding;
     let mut report = InventoryReport {
         encoding,
@@ -437,6 +463,7 @@ async fn read_positions(
         definitions: Vec::new(),
         targets: Vec::new(),
         definition_callers: BTreeSet::new(),
+        unplaced: BTreeMap::new(),
     };
     let maximum = selection
         .batch_inputs
@@ -467,11 +494,14 @@ async fn read_positions(
             types::read(session, path, chunk, &requests, maximum, &mut report).await?;
         }
         if selection.types.extends || selection.types.implements {
-            read_heritage(session, chunk, &requests, selection, &mut report).await?;
+            read_heritage(session, file, chunk, &requests, selection, &mut report).await?;
         }
         if selection.calls && session.capabilities().call_hierarchy {
-            read_calls(session, chunk, &requests, maximum, &mut report).await?;
+            read_calls(session, file, chunk, &requests, maximum, &mut report).await?;
         }
+    }
+    for (hierarchy, (declarations, uri)) in &report.unplaced {
+        file.warn_of_unplaced_items(hierarchy, *declarations, uri);
     }
     let locations: Vec<_> = report
         .references
@@ -486,6 +516,7 @@ async fn read_positions(
 
 async fn read_calls(
     session: &mut EngineSession,
+    file: &EngineFile,
     positions: &[InventoryPosition],
     requests: &[(ProjectPath, Position)],
     maximum: usize,
@@ -493,16 +524,16 @@ async fn read_calls(
 ) -> Result<(), RiftError> {
     let prepared = session.prepare_call_hierarchy_batch(requests).await?;
     let mut items = Vec::new();
-    for ((position, (path, at)), prepared) in positions.iter().zip(requests).zip(prepared) {
+    for ((position, (_, at)), prepared) in positions.iter().zip(requests).zip(prepared) {
+        report.note_unplaced("callHierarchy", file, prepared.iter().map(|item| &item.uri));
         report.calls.push(InventoryCalls {
             symbol: position.symbol.clone(),
             calls: (!prepared.is_empty()).then(Vec::new),
         });
-        let uri = session.root().document_uri(path)?;
         let accepted: Vec<_> = prepared
             .into_iter()
             .filter(|item| {
-                item.uri == uri
+                file.is_named_by(&item.uri)
                     && item.selection_range.start <= *at
                     && *at < item.selection_range.end
             })
@@ -758,6 +789,7 @@ impl ReadService {
 
 async fn read_heritage(
     session: &mut EngineSession,
+    file: &EngineFile,
     positions: &[InventoryPosition],
     requests: &[(ProjectPath, Position)],
     selection: EngineInventorySelection,
@@ -778,9 +810,9 @@ async fn read_heritage(
     if session.capabilities().edges.type_hierarchy {
         let prepared = session.prepare_type_hierarchy_batch(&requests).await?;
         let mut items = Vec::new();
-        for ((position, (path, at)), prepared) in selected.iter().zip(prepared) {
-            let uri = session.root().document_uri(path)?;
-            position.append_type_items(&uri, *at, prepared, &mut items);
+        for ((position, (_, at)), prepared) in selected.iter().zip(prepared) {
+            report.note_unplaced("typeHierarchy", file, prepared.iter().map(|item| &item.uri));
+            position.append_type_items(file, *at, prepared, &mut items);
         }
         read_supertypes(session, items, selection, report).await?;
     }
@@ -793,13 +825,15 @@ async fn read_heritage(
 impl InventoryPosition {
     fn append_type_items(
         &self,
-        uri: &lsp_types::Uri,
+        file: &EngineFile,
         at: Position,
         prepared: Vec<lsp_types::TypeHierarchyItem>,
         items: &mut Vec<(SymbolAddress, lsp_types::TypeHierarchyItem)>,
     ) {
         for item in prepared {
-            if item.uri == *uri && item.selection_range.start <= at && at < item.selection_range.end
+            if file.is_named_by(&item.uri)
+                && item.selection_range.start <= at
+                && at < item.selection_range.end
             {
                 items.push((self.symbol.clone(), item));
             }

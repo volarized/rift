@@ -130,7 +130,9 @@ impl RiftMcp {
             first.page = 1;
             first.max_results = SYMBOL_MAX_RESULTS;
             first.edge_cursor = None;
-            let Json(mut answer) = Box::pin(self.read_edges(first)).await?;
+            // Every page of the direction is cut from the evidence its first read holds.
+            let mut held = None;
+            let Json(mut answer) = Box::pin(self.read_edges_held(first, &mut held)).await?;
             warnings.append(&mut answer.warnings);
             merge_library(&mut library, answer.library);
             for ((symbol, read), group) in names.iter().zip(answer.symbols).zip(&mut groups) {
@@ -153,7 +155,7 @@ impl RiftMcp {
                     more.page = 1;
                     more.max_results = SYMBOL_MAX_RESULTS;
                     more.edge_cursor = Some(next);
-                    let Json(mut answer) = Box::pin(self.read_edges(more)).await?;
+                    let Json(mut answer) = Box::pin(self.read_edges_held(more, &mut held)).await?;
                     warnings.append(&mut answer.warnings);
                     merge_library(&mut library, answer.library);
                     for read in answer.symbols {
@@ -264,8 +266,7 @@ impl RiftMcp {
             place_in_release(&mut kind, &standard);
             kind.sort_by(|left, right| left.symbol.cmp(&right.symbol));
             let wanted = left_to_skip.saturating_add(left_to_take);
-            let mut placed = Vec::new();
-            let mut unplaced = Vec::new();
+            let mut ordered = PlacedFirst::default();
             // The places of a kind come in batched reads of one list each, in address order,
             // and stop once the page is filled.
             let mut batches = kind.chunks(SYMBOL_FQDNS_MAX);
@@ -285,20 +286,18 @@ impl RiftMcp {
                     {
                         place(&mut item, sources);
                     }
-                    if item.path.is_some() {
-                        placed.push(item);
-                    } else {
-                        unplaced.push(item);
-                    }
+                    let is_placed = item.path.is_some();
+                    ordered.push(item, is_placed);
                 }
-                if placed.len() >= wanted {
+                if ordered.placed_len() >= wanted {
                     break;
                 }
             }
-            unplaced.extend(batches.flatten().cloned());
-            let taken = placed
-                .into_iter()
-                .chain(unplaced)
+            for item in batches.flatten() {
+                ordered.push(item.clone(), false);
+            }
+            let taken = ordered
+                .into_ordered()
                 .skip(left_to_skip)
                 .take(left_to_take)
                 .collect::<Vec<_>>();
@@ -315,6 +314,45 @@ impl RiftMcp {
             },
             total.div_ceil(per_page).max(1),
         ))
+    }
+}
+
+/// The edges of one kind in the order every answer shows them: those with a place first,
+/// then those without, each group in the order they were pushed (address order). `edges` and
+/// the edges a source of `symbols` shows both order through it.
+#[derive(Debug)]
+pub(in crate::server) struct PlacedFirst<T> {
+    placed: Vec<T>,
+    unplaced: Vec<T>,
+}
+
+impl<T> Default for PlacedFirst<T> {
+    fn default() -> Self {
+        Self {
+            placed: Vec::new(),
+            unplaced: Vec::new(),
+        }
+    }
+}
+
+impl<T> PlacedFirst<T> {
+    /// Adds `item` after those already added of its group.
+    pub(in crate::server) fn push(&mut self, item: T, placed: bool) {
+        if placed {
+            self.placed.push(item);
+        } else {
+            self.unplaced.push(item);
+        }
+    }
+
+    /// How many items with a place were added.
+    pub(in crate::server) const fn placed_len(&self) -> usize {
+        self.placed.len()
+    }
+
+    /// The items with a place, then those without.
+    pub(in crate::server) fn into_ordered(self) -> impl Iterator<Item = T> {
+        self.placed.into_iter().chain(self.unplaced)
     }
 }
 
@@ -383,6 +421,12 @@ fn collect(
     let reaching = direction == TraversalDirection::In;
     for candidate in read.candidates {
         for edge in candidate.edges {
+            // A read keeps every claim at a use that reaches the symbol, so a claim can reach
+            // another one: the name of an overriding method is where its class `contains` it
+            // and where it `overrides` the base method. Such an edge belongs to its own target.
+            if reaching && edge.to != read.fqdn {
+                continue;
+            }
             let other = if reaching {
                 edge.from_symbol.clone().unwrap_or_else(|| edge.to.clone())
             } else {
@@ -643,6 +687,19 @@ mod tests {
         );
         assert_eq!((groups.incoming.len(), groups.outgoing.len()), (1, 1));
         Ok(())
+    }
+
+    #[test]
+    fn placed_edges_come_before_unplaced_ones_in_push_order() {
+        let mut ordered = PlacedFirst::default();
+        for (name, placed) in [("a", false), ("b", true), ("c", false), ("d", true)] {
+            ordered.push(name, placed);
+        }
+        assert_eq!(ordered.placed_len(), 2);
+        assert_eq!(
+            ordered.into_ordered().collect::<Vec<_>>(),
+            ["b", "d", "a", "c"]
+        );
     }
 
     #[test]

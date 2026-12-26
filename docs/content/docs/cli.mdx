@@ -19,6 +19,8 @@ lines; their outcome output keeps its existing format.
 <CliCommand path="config set" />
 
 Changes to `[server]` and `[logs]` restart the running server so that it reads the new value.
+The search database, ranking and compiled pattern settings also require a restart; the
+[configuration reference](/docs/developer/configuration#applying-changes) lists these keys.
 The restart stops reads in progress. Add `--no-restart` to write the file and restart later
 with `rift server restart`:
 
@@ -38,6 +40,10 @@ server. `--path <dir>` selects the folder whose configuration changes and whose 
 restarts. In a Git repository, only the `rift.toml` at the main worktree's root controls
 restarts; the command names that file when run in a linked worktree or in a folder below the
 root.
+
+Changes to `[projects]` or `[profiles]` ask each agent to reconnect its MCP client.
+Indexing settings, including `[source]`, `[languages]` and `[search.text]`, apply to later requests.
+A restart cancels an index build in progress; the new server starts indexing again.
 
 ### rift config recommend
 
@@ -66,6 +72,10 @@ rift index sync --project web --worktree codex-1
 rift index sync --projects --worktrees
 ```
 
+When a server serves the repository, sync runs in that server and follows its progress.
+An explicit older worktree takes a place from the oldest indexed worktree; a worktree with a
+read in progress stays indexed. Without `--project`, selection starts at the current project.
+
 ### rift index prune
 
 <CliCommand path="index prune" />
@@ -78,6 +88,10 @@ rift index sync --projects --worktrees
 
 <CliCommand path="index info" />
 
+The output is a tree: each project's index, its profiles, its worktrees, then projects inside
+it. Registered projects and Git submodules each form a project block. A profile row uses
+`project:profile`. The header counts the projects, profiles and worktrees shown.
+
 `rift index info` shows the current project, its profiles, its worktree count, and each project
 inside it as one row. `--worktrees` lists the current project's worktrees; `--projects` opens
 the projects inside it with their own profiles and worktrees:
@@ -87,6 +101,12 @@ rift index info
 rift index info --worktrees
 rift index info --projects
 ```
+
+Worktree rows name the branch, `HEAD` and indexing state: `indexed`, `indexing`, `queued`,
+or `not indexed`. The main worktree comes first, then linked worktrees from newest to oldest.
+The state matches `rift://map` and `rift server status`; `index info` also works while the
+server is stopped. A `*` marks a row that needs attention, with a command below the tree to
+index it or raise the limit.
 
 ## rift server
 

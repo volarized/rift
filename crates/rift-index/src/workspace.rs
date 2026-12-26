@@ -2258,6 +2258,17 @@ impl WorkspaceIndexPreparation {
             .saturating_add(self.lockfile_position)
     }
 
+    /// How many source, text, and lockfile paths are prepared, each counted from the start
+    /// of its own list. [`Self::read_pages`] prepares text pages while most sources still
+    /// wait, so the total alone does not say which paths are prepared.
+    const fn prepared_of_each_kind(&self) -> (usize, usize, usize) {
+        (
+            self.source_position,
+            self.text_position,
+            self.lockfile_position,
+        )
+    }
+
     /// Project-relative paths whose capture and analysis have finished.
     ///
     /// # Errors
@@ -2267,14 +2278,7 @@ impl WorkspaceIndexPreparation {
         let Some(paths) = &self.discovered else {
             return Ok(Vec::new());
         };
-        self.relative_paths(
-            paths,
-            (
-                self.source_position,
-                self.text_position,
-                self.lockfile_position,
-            ),
-        )
+        self.relative_paths(paths, self.prepared_of_each_kind())
     }
 
     /// Replaces prepared file contents with the result of an incremental rebuild of this
@@ -2328,12 +2332,7 @@ impl WorkspaceIndexPreparation {
         let Some(paths) = &self.discovered else {
             return Ok((TreeCapture::default(), LastCapture::default()));
         };
-        let mut remaining = self.prepared();
-        let source_count = remaining.min(paths.source.len());
-        remaining -= source_count;
-        let text_count = remaining.min(paths.text.len());
-        remaining -= text_count;
-        let lockfile_count = remaining.min(paths.lockfiles.len());
+        let (source_count, text_count, lockfile_count) = self.prepared_of_each_kind();
         let mut source = paths.source[..source_count]
             .iter()
             .map(|(path, _)| path)
@@ -2392,12 +2391,7 @@ impl WorkspaceIndexPreparation {
         let Some(paths) = &self.discovered else {
             return Ok((Vec::new(), Vec::new()));
         };
-        let mut remaining = self.prepared();
-        let source_count = remaining.min(paths.source.len());
-        remaining -= source_count;
-        let text_count = remaining.min(paths.text.len());
-        remaining -= text_count;
-        let lockfile_count = remaining.min(paths.lockfiles.len());
+        let (source_count, text_count, lockfile_count) = self.prepared_of_each_kind();
         let project_path = |path: &PathBuf| {
             let relative = path.strip_prefix(&self.root).map_err(|error| {
                 errors::index::workspace_invalid_path()
@@ -5841,6 +5835,105 @@ impl WorkspaceIndex {
             })
         });
         Box::new(own.chain(base)) as Box<dyn Iterator<Item = rift_analysis::StaticUse<'_>> + '_>
+    }
+
+    /// The uses of [`Self::static_uses`] that the file `unit` states, in its order.
+    pub(crate) fn unit_static_uses<'a>(
+        &'a self,
+        unit: &'a rift_core::SourceUnitId,
+    ) -> Box<dyn Iterator<Item = rift_analysis::StaticUse<'a>> + 'a> {
+        let hidden = self.hides_base_uses(unit);
+        let own = match self.resolved_edges() {
+            Some(edges) => hidden.then_some(edges),
+            None => Some(&self.semantics),
+        };
+        let own = own
+            .into_iter()
+            .flat_map(move |semantics| semantics.file_static_uses(unit));
+        let base = self.base().filter(|_| !hidden);
+        Box::new(
+            own.chain(
+                base.into_iter()
+                    .flat_map(move |base| base.index().unit_static_uses(unit)),
+            ),
+        )
+    }
+
+    /// The located contribution edges the file `unit` states, from the layer that answers
+    /// for its uses.
+    pub(crate) fn unit_edges<'a>(
+        &'a self,
+        unit: &'a rift_core::SourceUnitId,
+    ) -> Box<dyn Iterator<Item = &'a rift_provider::NormalizedEdge> + 'a> {
+        let hidden = self.hides_base_uses(unit);
+        let own = match self.resolved_edges() {
+            Some(edges) => hidden.then_some(edges),
+            None => Some(&self.semantics),
+        };
+        let own = own
+            .into_iter()
+            .flat_map(move |semantics| semantics.graph().file_edges(unit))
+            .filter(|edge| edge.occurrence().is_some());
+        let base = self.base().filter(|_| !hidden);
+        Box::new(
+            own.chain(
+                base.into_iter()
+                    .flat_map(move |base| base.index().unit_edges(unit)),
+            ),
+        )
+    }
+
+    /// The files `select` takes from the use directory of each layer, without those another
+    /// layer answers for.
+    pub(crate) fn units_of_uses(
+        &self,
+        select: &dyn Fn(&rift_analysis::UseUnits, &mut BTreeSet<rift_core::SourceUnitId>),
+    ) -> BTreeSet<rift_core::SourceUnitId> {
+        let resolved = self.resolved_edges();
+        let mut units = BTreeSet::new();
+        select(resolved.unwrap_or(&self.semantics).use_units(), &mut units);
+        if resolved.is_some() {
+            units.retain(|unit| self.hides_base_uses(unit));
+        }
+        if let Some(base) = self.base() {
+            units.extend(
+                base.index()
+                    .units_of_uses(select)
+                    .into_iter()
+                    .filter(|unit| !self.hides_base_uses(unit)),
+            );
+        }
+        units
+    }
+
+    /// The package or runtime that owns `target`, which a use names outside the project.
+    #[must_use]
+    pub fn external_target_owner(
+        &self,
+        target: &rift_protocol::identity::SymbolAddress,
+    ) -> Option<&rift_protocol::identity::SymbolNamespace> {
+        self.external_target_owner_within(target, &|_| true)
+    }
+
+    fn external_target_owner_within(
+        &self,
+        target: &rift_protocol::identity::SymbolAddress,
+        within: &dyn Fn(&rift_core::SourceUnitId) -> bool,
+    ) -> Option<&rift_protocol::identity::SymbolNamespace> {
+        // The base's rows follow the overlay's in `static_uses`, and the last one counts.
+        let base = self.base().and_then(|base| {
+            base.index().external_target_owner_within(target, &|unit| {
+                within(unit) && !self.hides_base_uses(unit)
+            })
+        });
+        base.or_else(|| {
+            let resolved = self.resolved_edges();
+            resolved
+                .unwrap_or(&self.semantics)
+                .external_target_owner(target, &|unit| {
+                    within(unit) && (resolved.is_none() || self.hides_base_uses(unit))
+                })
+        })
     }
 
     /// How many uses [`Self::static_uses`] yields. An overlay reads its base's held count
@@ -11082,6 +11175,57 @@ mod tests {
             .capture_prepared_paths(&complete, &last, &|| false)
             .expect("capture complete paths");
         assert!(complete_capture.is_current());
+    }
+
+    /// Text pages are read ahead of the sources: the capture of a part of an untouched tree
+    /// compares the files that were read, and finds each as it was read.
+    #[test]
+    fn a_partial_capture_after_pages_read_ahead_finds_an_untouched_tree_current() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            fs::write(directory.path().join(name), "pub fn beacon() {}\n").expect("source");
+        }
+        for name in ["first.txt", "second.txt"] {
+            fs::write(directory.path().join(name), "Beacon notes.\n").expect("text page");
+        }
+        let cancelled = || false;
+        let mut preparation = WorkspaceIndexPreparation::new(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )
+        .expect("preparation configuration");
+        let total = preparation
+            .discover(&SourceVisibility::default(), &cancelled)
+            .expect("selected paths");
+        assert_eq!(total, 5);
+        preparation.read_pages(&cancelled).expect("pages");
+        assert_eq!(preparation.prepared(), 2, "both text pages are read ahead");
+
+        let partial = preparation.advance_to(3, &cancelled).expect("one source");
+        let (captured, last) = preparation
+            .capture_prepared_paths(&partial, &LastCapture::default(), &cancelled)
+            .expect("partial capture");
+        assert!(captured.is_current(), "{captured:?}");
+        let (sources, others) = preparation
+            .prepared_path_classes()
+            .expect("prepared path classes");
+        let names = |paths: &[ProjectPath]| {
+            paths
+                .iter()
+                .map(|path| path.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&sources), ["a.rs"]);
+        assert_eq!(names(&others), ["first.txt", "second.txt"]);
+
+        let complete = preparation.advance_to(total, &cancelled).expect("complete");
+        let (captured, _) = preparation
+            .capture_prepared_paths(&complete, &last, &cancelled)
+            .expect("complete capture");
+        assert!(captured.is_current(), "{captured:?}");
+        assert_eq!(complete.text_file_count(), total);
     }
 
     #[test]

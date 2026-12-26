@@ -33,6 +33,7 @@ mod canonical;
 mod captured;
 mod edges;
 mod flows;
+mod holders;
 mod source_bytes;
 mod symbol;
 pub use canonical::{
@@ -40,6 +41,7 @@ pub use canonical::{
 };
 pub use captured::{CapturedEdge, CapturedEdges};
 pub use edges::{CandidateEdgeProjection, page_candidate_edges};
+pub use holders::DependencyHolders;
 pub use symbol::{ProjectUse, SymbolPresence};
 
 /// Inputs for one cancellable current-tree read-service build.

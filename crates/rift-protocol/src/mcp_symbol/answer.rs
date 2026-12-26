@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
+use crate::identity::{SourceAddress, SourceTarget, SymbolAddress};
 use crate::read::ExactKind;
 use crate::symbol_read::{
     SYMBOL_CLOSEST_MAX, SymbolCandidatesParams, SymbolCandidatesResult, SymbolLibrary,
@@ -15,7 +15,7 @@ use super::{SymbolCandidateReads, SymbolInclude, SymbolsParams};
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#parse","name":"parse","sources":[{"source":"rift://source?namespace=local&project=local&worktree=local&path=parser.ts#0-24","path":"parser.ts","line":1,"kind":"function","visibility":"export","preview":"export function parse() {}","lines":1}],"page":1,"pages":1}]},
+    {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#parse","name":"parse","sources":[{"source":"rift://source?namespace=local&path=parser.ts#0-24","path":"parser.ts","line":1,"kind":"function","visibility":"export","preview":"export function parse() {}","lines":1}],"page":1,"pages":1}]},
     {"symbols":[{"symbol":"rift://symbol/typescript/app/parser#absent","sources":[],"closest":["rift://symbol/typescript/app/parser#parse"]}]},
 ]))]
 pub struct SymbolsResult {
@@ -99,12 +99,13 @@ pub struct SymbolSourceEntry {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceEdges {
-    /// Edges that reach this source.
+    /// Edges that reach this source. Without `out`, only the uses in the project.
     #[serde(rename = "in")]
     pub incoming: EdgeGroup,
-    /// Edges that leave this source.
-    #[serde(rename = "out")]
-    pub outgoing: EdgeGroup,
+    /// Edges that leave this source. Absent when the global index did not give the edges of a
+    /// standard library source; a total of 0 says that there are none.
+    #[serde(rename = "out", default, skip_serializing_if = "Option::is_none")]
+    pub outgoing: Option<EdgeGroup>,
 }
 
 /// The first edges of one direction and their total. `edges` pages through all of them.
@@ -235,8 +236,8 @@ impl SymbolSourceEntry {
         kind: ExactKind,
         params: &SymbolsParams,
     ) -> Self {
-        let path = match (source.uri.namespace(), source.uri.target()) {
-            (SourceNamespace::Local, SourceTarget::Path(path)) => Some(path.clone()),
+        let path = match source.uri.target() {
+            SourceTarget::Path(path) => Some(path.clone()),
             _ => None,
         };
         let documentation = (params.includes(SymbolInclude::Documentation)

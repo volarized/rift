@@ -385,8 +385,6 @@ pub struct SymbolReadErrorContext<'a> {
     pub release: String,
     /// Source and, when named, symbol selected by the request.
     pub selection: Option<(&'a SourceAddress, Option<&'a SymbolAddress>)>,
-    /// Captured view selected by the request.
-    pub view: Option<&'a str>,
 }
 
 impl<'a> SymbolReadErrorContext<'a> {
@@ -399,7 +397,6 @@ impl<'a> SymbolReadErrorContext<'a> {
             argument: None,
             release: SERVED_WORKSPACE.to_owned(),
             selection: None,
-            view: None,
         }
     }
 
@@ -492,7 +489,7 @@ impl SymbolUnavailableReason {
                 .operation(operation)
                 .detail(context.detail)
                 .error(),
-            Self::Selection => server::read_selection()
+            Self::Selection | Self::ViewExpired | Self::ViewContext => server::read_selection()
                 .operation(operation)
                 .detail(context.selection.map_or_else(
                     || format!("selection {}", context.detail),
@@ -524,17 +521,6 @@ impl SymbolUnavailableReason {
                 .operation(operation)
                 .detail(context.detail)
                 .error(),
-            Self::ViewExpired | Self::ViewContext => match context.view {
-                None => Self::Selection.read_error(operation, context),
-                Some(view) if self == Self::ViewExpired => server::search_view_expired()
-                    .operation(operation)
-                    .view(view)
-                    .error(),
-                Some(view) => server::search_view_context()
-                    .operation(operation)
-                    .view(view)
-                    .error(),
-            },
         }
     }
 }

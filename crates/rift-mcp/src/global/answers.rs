@@ -70,9 +70,16 @@ impl StandardAnswers {
     }
 
     /// Keeps a miss when `generation` is current.
-    pub(crate) fn miss(&mut self, generation: u64, key: StandardKey, now: Instant, ttl: Duration) {
+    pub(crate) fn miss(
+        &mut self,
+        generation: u64,
+        key: StandardKey,
+        miss: Miss,
+        now: Instant,
+        ttl: Duration,
+    ) {
         if generation == self.generation {
-            self.answers.miss(key, now, ttl);
+            self.answers.miss(key, miss, now, ttl);
         }
     }
 
@@ -82,19 +89,28 @@ impl StandardAnswers {
     }
 }
 
+/// Why the index's answer for a key was not kept as an accepted one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Miss {
+    /// The index answered that it holds no candidate.
+    Absent,
+    /// The index answered without a candidate that could be accepted.
+    Refused,
+}
+
 /// What the cache knows about one key.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Known<V> {
     /// The index answered and the answer was accepted.
     Accepted(V),
-    /// The index did not hold the key, and the failure lifetime has not passed.
-    Missing,
+    /// The index gave no accepted answer, and the failure lifetime has not passed.
+    Missing(Miss),
     /// Nothing is held: ask the index.
     Unknown,
 }
 
 /// Accepted answers for the server's life, at most [`ACCEPTED_ANSWERS_MAX`], and keys the
-/// index did not hold until their failure lifetime passes.
+/// index gave no accepted answer for until their failure lifetime passes.
 ///
 /// A release never changes, so an accepted answer cannot go stale. When the bound is
 /// reached the oldest answer leaves first. Nothing hashes content.
@@ -102,7 +118,7 @@ pub(crate) enum Known<V> {
 pub(crate) struct Answers<K, V> {
     accepted: HashMap<K, V>,
     order: VecDeque<K>,
-    missing: HashMap<K, Instant>,
+    missing: HashMap<K, (Instant, Miss)>,
     bound: usize,
 }
 
@@ -148,7 +164,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Answers<K, V> {
             return Known::Accepted(value.clone());
         }
         match self.missing.get(key) {
-            Some(until) if *until > now => Known::Missing,
+            Some((until, miss)) if *until > now => Known::Missing(*miss),
             Some(_) => {
                 self.missing.remove(key);
                 Known::Unknown
@@ -171,18 +187,18 @@ impl<K: Clone + Eq + Hash, V: Clone> Answers<K, V> {
         }
     }
 
-    /// Keeps that the index did not hold `key`, until `ttl` after `now`.
-    pub(crate) fn miss(&mut self, key: K, now: Instant, ttl: Duration) {
+    /// Keeps that the index gave no accepted answer for `key`, until `ttl` after `now`.
+    pub(crate) fn miss(&mut self, key: K, miss: Miss, now: Instant, ttl: Duration) {
         if self.accepted.contains_key(&key) {
             return;
         }
         if self.missing.len() >= self.bound {
-            self.missing.retain(|_, until| *until > now);
+            self.missing.retain(|_, (until, _)| *until > now);
         }
         if self.missing.len() >= self.bound {
             return;
         }
-        self.missing.insert(key, now + ttl);
+        self.missing.insert(key, (now + ttl, miss));
     }
 }
 
@@ -205,7 +221,7 @@ mod tests {
     async fn clearing_forgets_answers_and_misses() {
         let mut answers = Answers::<u32, &str>::default();
         answers.accept(1, "one");
-        answers.miss(2, Instant::now(), TTL);
+        answers.miss(2, Miss::Refused, Instant::now(), TTL);
         answers.clear();
         assert_eq!(answers.known(&1, Instant::now()), Known::Unknown);
         assert_eq!(answers.known(&2, Instant::now()), Known::Unknown);
@@ -214,21 +230,31 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_missing_key_is_kept_for_the_failure_lifetime() {
         let mut answers = Answers::<u32, &str>::default();
-        answers.miss(1, Instant::now(), TTL);
-        assert_eq!(answers.known(&1, Instant::now()), Known::Missing);
-        tokio::time::advance(Duration::from_millis(29_999)).await;
-        assert_eq!(answers.known(&1, Instant::now()), Known::Missing);
+        answers.miss(1, Miss::Absent, Instant::now(), TTL);
+        answers.miss(2, Miss::Refused, Instant::now(), TTL);
+        for advanced in [Duration::ZERO, Duration::from_millis(29_999)] {
+            tokio::time::advance(advanced).await;
+            assert_eq!(
+                answers.known(&1, Instant::now()),
+                Known::Missing(Miss::Absent)
+            );
+            assert_eq!(
+                answers.known(&2, Instant::now()),
+                Known::Missing(Miss::Refused)
+            );
+        }
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(answers.known(&1, Instant::now()), Known::Unknown);
+        assert_eq!(answers.known(&2, Instant::now()), Known::Unknown);
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_answer_replaces_a_miss_and_a_miss_never_replaces_an_answer() {
         let mut answers = Answers::<u32, &str>::default();
-        answers.miss(1, Instant::now(), TTL);
+        answers.miss(1, Miss::Refused, Instant::now(), TTL);
         answers.accept(1, "one");
         assert_eq!(answers.known(&1, Instant::now()), Known::Accepted("one"));
-        answers.miss(1, Instant::now(), TTL);
+        answers.miss(1, Miss::Refused, Instant::now(), TTL);
         assert_eq!(answers.known(&1, Instant::now()), Known::Accepted("one"));
     }
 
@@ -250,11 +276,11 @@ mod tests {
     async fn missing_keys_stop_at_the_bound() {
         let mut answers = Answers::<usize, usize>::default();
         for key in 0..ACCEPTED_ANSWERS_MAX + 10 {
-            answers.miss(key, Instant::now(), TTL);
+            answers.miss(key, Miss::Refused, Instant::now(), TTL);
         }
         assert_eq!(answers.missing.len(), ACCEPTED_ANSWERS_MAX);
         tokio::time::advance(TTL).await;
-        answers.miss(usize::MAX, Instant::now(), TTL);
+        answers.miss(usize::MAX, Miss::Refused, Instant::now(), TTL);
         assert_eq!(answers.missing.len(), 1);
     }
 }

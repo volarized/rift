@@ -669,13 +669,7 @@ impl RiftMcp {
                     frontier.extend(cached.iter().cloned());
                     continue;
                 }
-                if walk
-                    .acquired
-                    .owner(&seed)
-                    .is_none_or(|owner| owner.is_local())
-                    || (walk.step.direction == TraversalDirection::Out
-                        && walk.acquired.installed.contains_key(&seed))
-                {
+                if walk.steps_locally(&seed) {
                     let mut reached = BTreeSet::new();
                     walk.local_step(&seed, &mut reached).await?;
                     if selected.has_distinct_steps() {
@@ -686,18 +680,20 @@ impl RiftMcp {
                     visited.insert(seed);
                 } else if walk.step.direction == TraversalDirection::Out
                     && walk.step.kind == EdgeKind::Calls
-                    && !walk.configuration.enabled
+                    && (!walk.configuration.enabled
+                        || depth > 0 && walk.index_capabilities().await.is_none())
                 {
-                    // With global access off, an outgoing call step reads a dependency
-                    // target only from its installed source. A target without one leaves
-                    // its calls out of the walk, and every fact acquired so far stands.
+                    // With global access off, or an index that does not answer, an outgoing
+                    // call step reads a dependency target only from its installed source. A
+                    // target without one leaves its calls out of the walk, and every fact
+                    // acquired so far stands.
                     walk.acquired.partial = true;
                     let warning = ReadWarning::EdgeCoverageMissing {
                         kinds: vec![EdgeKind::Calls],
-                        detail:
-                            "global access is off and some dependency targets of this walk have \
-                                 no installed source, so their calls are missing from this answer"
-                                .to_owned(),
+                        detail: "the global index is off or does not answer, and some dependency \
+                                 targets of this walk have no installed source, so their calls \
+                                 are missing from this answer"
+                            .to_owned(),
                     };
                     if !walk.acquired.warnings.contains(&warning) {
                         walk.acquired.warnings.push(warning);
@@ -767,6 +763,8 @@ struct AdjacencyWalk<'request> {
     local_reverse: Option<BTreeMap<SymbolAddress, BTreeSet<SymbolAddress>>>,
     /// Each local step has proved it used only its accepted capture after a readiness refusal.
     use_installed: Option<bool>,
+    /// A request of this walk to the global index failed, so the walk asks it nothing more.
+    index_failed: bool,
     /// Package analyses this walk's installed targets were placed in, one per source set.
     installed_analyses: InstalledAnalyses,
 }
@@ -793,6 +791,7 @@ impl<'request> AdjacencyWalk<'request> {
             captured: None,
             local_reverse: None,
             use_installed: None,
+            index_failed: false,
             installed_analyses: InstalledAnalyses::default(),
         }
     }
@@ -817,6 +816,16 @@ impl<'request> AdjacencyWalk<'request> {
             .await?;
         self.local = Some((engines, roots));
         Ok(())
+    }
+
+    /// Whether the project answers this step of `seed`: it is no symbol of a dependency, or
+    /// an outgoing step reads it from its installed source.
+    fn steps_locally(&self, seed: &SymbolAddress) -> bool {
+        self.acquired
+            .owner(seed)
+            .is_none_or(|owner| owner.is_local())
+            || (self.step.direction == TraversalDirection::Out
+                && self.acquired.installed.contains_key(seed))
     }
 
     async fn local_step(
@@ -1286,7 +1295,9 @@ impl<'request> AdjacencyWalk<'request> {
                 self.resolved.published.reads.dependency_context(),
                 &self.configuration.registries,
             )?;
-            let capabilities = client.capabilities().await?;
+            let capabilities = client
+                .answer_by(self.deadline.at(), "getStats", client.capabilities())
+                .await?;
             self.acquired.revisions = std::mem::take(&mut domain.revisions);
             self.remote = Some(RemoteSelection {
                 client,
@@ -1368,19 +1379,19 @@ impl<'request> AdjacencyWalk<'request> {
                 self.acquired
                     .remote_revision(&SymbolAddress::parse(seed.as_str())?)?;
             }
-            let page = tokio::time::timeout_at(
-                self.deadline.at(),
-                remote::acquire(
-                    &remote.client,
-                    seeds,
-                    step,
-                    &self.acquired.remote_revision(&seeds[0])?.iri.revision()?,
-                    needs_source,
-                    &mut self.acquired.publication,
-                ),
-            )
-            .await
-            .map_err(|_| coverage_failure())??;
+            let revision = self.acquired.remote_revision(&seeds[0])?.iri.revision()?;
+            let read = remote::acquire(
+                &remote.client,
+                seeds,
+                step,
+                &revision,
+                needs_source,
+                &mut self.acquired.publication,
+            );
+            let page = remote
+                .client
+                .answer_by(self.deadline.at(), "edges", read)
+                .await?;
             self.acquired.admit_remote(page, step, frontier)?;
             if incoming {
                 Box::pin(self.acquire_local_reverse()).await?;

@@ -111,7 +111,7 @@ impl CapturedEdges {
             let (Some(owner), EdgeProvider::Static) = (&record.owner, record.provider) else {
                 continue;
             };
-            let Some(occurrence) = binding(&record.source)? else {
+            let Some(occurrence) = binding(&record.source, SourceRange::new)? else {
                 continue;
             };
             let from = &owner.candidate.owner;
@@ -122,7 +122,7 @@ impl CapturedEdges {
             }
             let key = record.key.split('#').next().unwrap_or_default();
             let target_source = match &record.target.source {
-                Some(source) => binding(source)?,
+                Some(source) => binding(source, SourceRange::restore)?,
                 None => None,
             };
             for &kind in &record.kinds {
@@ -212,9 +212,12 @@ impl CapturedEdges {
     }
 }
 
-/// The project unit and byte range of `source`; `None` outside project files or without a
-/// range.
-fn binding(source: &SourceAddress) -> Result<Option<DeclarationBinding>, RiftError> {
+/// The project unit and byte range of `source`, which `range_of` checks; `None` outside
+/// project files or without a range. A use is never empty; the module of an empty file is.
+fn binding(
+    source: &SourceAddress,
+    range_of: fn(u64, u64) -> Result<SourceRange, RiftError>,
+) -> Result<Option<DeclarationBinding>, RiftError> {
     let (SourceNamespace::Local, SourceTarget::Path(path), Some(range)) =
         (source.namespace(), source.target(), source.range())
     else {
@@ -223,7 +226,7 @@ fn binding(source: &SourceAddress) -> Result<Option<DeclarationBinding>, RiftErr
     let unit = SourceUnitId::for_project(&ProjectPath::new(path)?)?;
     Ok(Some(DeclarationBinding::new(
         unit,
-        SourceRange::new(range.start, range.end)?,
+        range_of(range.start, range.end)?,
     )))
 }
 

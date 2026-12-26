@@ -26,11 +26,11 @@ pub enum FeedbackField {
     "include": ["os", "rift_version"]
 }))]
 pub struct FeedbackParams {
-    /// Report text sent verbatim. The caller MUST send nonblank text of at most 4096 UTF-8 bytes.
+    /// The report, up to 4,096 bytes.
     #[serde(deserialize_with = "report_text")]
     #[schemars(length(min = 1, max = TEXT_BYTES_MAX), regex(pattern = r"\S"))]
     pub text: String,
-    /// Diagnostic fields to send alongside `text`. Omitted sends no diagnostic field.
+    /// `os`, `rift_version`.
     #[serde(default, deserialize_with = "crate::mcp_projection::deserialize_set")]
     #[schemars(schema_with = "crate::mcp_projection::optional_set_schema::<FeedbackField>")]
     pub include: BTreeSet<FeedbackField>,

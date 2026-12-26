@@ -20,7 +20,7 @@ use super::super::exact::candidate_owner;
 use super::{
     AdjacencyWalk, candidate_pages, candidate_request, candidate_symbol, coverage_failure,
 };
-use crate::global::answers::{Known, StandardAnswers, StandardTarget};
+use crate::global::answers::{Known, Miss, StandardAnswers, StandardTarget};
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
@@ -86,25 +86,76 @@ impl AdjacencyWalk<'_> {
         let installed = if let Some(installed) = self.use_installed {
             installed
         } else {
-            let installed = if self.configuration.enabled {
-                let client = self.server.global.client(&self.configuration).await?;
-                let capabilities = client.capabilities().await?;
-                !capabilities
-                    .supported_features
-                    .iter()
-                    .any(|feature| feature == "declarations")
-            } else {
-                true
-            };
+            let installed = !self.index_names_declarations().await;
             self.use_installed = Some(installed);
             installed
         };
-        if installed {
-            self.capture_installed_targets(callees, kind).await
-        } else {
-            self.name_published_targets(callees, kind, lookup_details)
-                .await
+        if !installed {
+            let client = self.server.global.client(&self.configuration).await?;
+            let end = self.index_end();
+            let request = Box::pin(self.name_published_targets(callees, kind, lookup_details));
+            match client.answer_by(end, "symbols", request).await {
+                Ok(named) => return Ok(named),
+                Err(error) if is_index_failure(&error) => self.continue_without_index(&error),
+                Err(error) => return Err(error),
+            }
         }
+        self.capture_installed_targets(callees, kind).await
+    }
+
+    /// When the walk stops waiting for the global index, so installed sources still name the
+    /// targets before the read deadline.
+    fn index_end(&self) -> tokio::time::Instant {
+        self.deadline.graph_walk_end(self.resolved.capture_elapsed)
+    }
+
+    /// Whether the global index names declarations for this walk: access is on, the index
+    /// answers, and it advertises the feature.
+    async fn index_names_declarations(&mut self) -> bool {
+        self.index_capabilities().await.is_some_and(|capabilities| {
+            capabilities
+                .supported_features
+                .iter()
+                .any(|feature| feature == "declarations")
+        })
+    }
+
+    /// What the global index advertises; none with access off, or once a request of this walk
+    /// failed.
+    pub(super) async fn index_capabilities(&mut self) -> Option<rift_cloud_client::Capabilities> {
+        if !self.configuration.enabled || self.index_failed {
+            return None;
+        }
+        let answer = match self.server.global.client(&self.configuration).await {
+            Ok(client) => {
+                client
+                    .answer_by(self.index_end(), "getStats", client.capabilities())
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match answer {
+            Ok(capabilities) => Some(capabilities),
+            Err(error) => {
+                self.continue_without_index(&error);
+                None
+            }
+        }
+    }
+
+    /// Names the package targets of the rest of this walk from their installed sources, as
+    /// with global access off, after a request to the global index failed with `error`.
+    fn continue_without_index(&mut self, error: &RiftError) {
+        self.server
+            .global
+            .observe(crate::global::failure_state(error));
+        rift_tracing::warn!(
+            component = "edges",
+            %error,
+            "the global index names no package target of this walk; installed sources do"
+        );
+        self.index_failed = true;
+        self.use_installed = Some(true);
     }
 
     async fn name_published_targets(
@@ -303,6 +354,14 @@ impl AdjacencyWalk<'_> {
     }
 }
 
+/// Whether a request to the global index ended in `error`, rather than a check of what it
+/// answered.
+fn is_index_failure(error: &RiftError) -> bool {
+    let slug = error.slug();
+    slug.as_str().starts_with("rift.client.")
+        || slug == rift_error::errors::server::read_unavailable::SLUG
+}
+
 fn type_target(kind: EdgeKind) -> bool {
     matches!(
         kind,
@@ -333,7 +392,8 @@ fn release_matches(
 }
 
 /// Owners outside the project of the addresses that analysis named by syntax.
-pub(super) type TargetOwners = BTreeMap<SymbolAddress, SymbolAddressNamespace>;
+pub(in crate::server::candidates) type TargetOwners =
+    BTreeMap<SymbolAddress, SymbolAddressNamespace>;
 
 /// Accepted declarations of name-only targets, by asked address and release.
 #[derive(Clone, Debug, Default)]
@@ -341,6 +401,8 @@ pub(in crate::server::candidates) struct StandardTargets {
     /// The release each asked address resolves at.
     releases: BTreeMap<SymbolAddress, Revision>,
     accepted: BTreeMap<(SymbolAddress, Revision), StandardTarget>,
+    /// The asked addresses the index answered it holds no candidate for.
+    absent: BTreeSet<SymbolAddress>,
     /// The read deadline passed before every request was answered.
     deadline_passed: bool,
     /// The state of the global index at the first request that failed.
@@ -375,6 +437,11 @@ impl StandardTargets {
         record
     }
 
+    /// Whether no declaration was accepted, so that every record keeps its target.
+    pub(in crate::server::candidates) fn names_none(&self) -> bool {
+        self.accepted.is_empty()
+    }
+
     /// Where the accepted declaration that defines `symbol` is, when one was accepted.
     pub(in crate::server::candidates) fn place_of(
         &self,
@@ -389,6 +456,23 @@ impl StandardTargets {
             line: target.line,
             release: target.revision.release_name()?,
         })
+    }
+
+    /// Whether the index answered that it holds no candidate for `symbol`.
+    pub(in crate::server::candidates) fn is_absent(&self, symbol: &SymbolAddress) -> bool {
+        self.absent.contains(symbol)
+    }
+
+    /// The address of the accepted declaration that defines `asked`, such as the one in
+    /// `alloc` for a `std` address.
+    pub(in crate::server::candidates) fn definition_of(
+        &self,
+        asked: &SymbolAddress,
+    ) -> Option<&SymbolAddress> {
+        let release = self.releases.get(asked)?;
+        self.accepted
+            .get(&(asked.clone(), release.clone()))
+            .map(|target| &target.id)
     }
 
     fn accepted(&self, record: &StoredOccurrence) -> Option<&StandardTarget> {
@@ -591,28 +675,58 @@ fn library_warning(state: crate::global::RouteState, targets: u64) -> Option<Edg
     }
 }
 
-/// Splits `addresses` into those the server must ask for and the accepted answers it
-/// already holds; an address the index was found not to hold is in neither.
+/// `addresses` by what the server holds for them. An address whose answer was refused is in
+/// none of the parts.
+#[derive(Debug, Default)]
+struct KnownTargets {
+    /// Nothing is held: the server must ask.
+    asked: Vec<SymbolAddress>,
+    accepted: Vec<StandardTarget>,
+    /// The index answered that it holds no candidate.
+    absent: BTreeSet<SymbolAddress>,
+}
+
+/// Splits `addresses` by what the server already holds for them.
 fn split_known(
     answers: &mut StandardAnswers,
     generation: u64,
     (release, registry): &AskedRelease,
     addresses: BTreeSet<SymbolAddress>,
-) -> (Vec<SymbolAddress>, Vec<StandardTarget>) {
+) -> KnownTargets {
     let now = tokio::time::Instant::now();
-    let (mut asked, mut known) = (Vec::new(), Vec::new());
+    let mut known = KnownTargets::default();
     for address in addresses {
         match answers.known(
             generation,
             &(address.clone(), release.clone(), registry.clone()),
             now,
         ) {
-            Known::Accepted(target) => known.push(target),
-            Known::Missing => {}
-            Known::Unknown => asked.push(address),
+            Known::Accepted(target) => known.accepted.push(target),
+            Known::Missing(Miss::Absent) => {
+                known.absent.insert(address);
+            }
+            Known::Missing(Miss::Refused) => {}
+            Known::Unknown => known.asked.push(address),
         }
     }
-    (asked, known)
+    known
+}
+
+/// The addresses of `asked` that `answer`, read at `release`, holds no candidate for.
+pub(in crate::server::candidates) fn absent_targets(
+    answer: &SymbolCandidateReads,
+    asked: &BTreeSet<SymbolAddress>,
+    (release, _): &AskedRelease,
+) -> BTreeSet<SymbolAddress> {
+    if &answer.revision != release {
+        return BTreeSet::new();
+    }
+    answer
+        .symbols
+        .iter()
+        .filter(|result| result.candidates.is_empty() && asked.contains(&result.fqdn))
+        .map(|result| result.fqdn.clone())
+        .collect()
 }
 
 /// The targets of `answer` at `release`, each with exactly one candidate that the release's
@@ -708,49 +822,8 @@ impl RiftMcp {
     }
 
     /// The standard library and package targets the global index names for the name-only
-    /// uses that an edges read serves.
-    pub(in crate::server::candidates) async fn standard_targets_of_edges(
-        &self,
-        resolved: &ResolvedWorkspace,
-        params: &rift_protocol::mcp_edges::EdgesRequest,
-        claims: &rift_index::ProviderClaims,
-        deadline: tokio::time::Instant,
-    ) -> StandardTargets {
-        let reads = Arc::clone(&resolved.published.reads);
-        let (params, claims) = (params.clone(), claims.clone());
-        let found = self
-            .lanes
-            .read
-            .run("edge name-only uses", move || {
-                let context = reads.local_context()?;
-                let directions = params.directions();
-                let mut languages = Vec::new();
-                let mut records = Vec::new();
-                for fqdn in &params.fqdn {
-                    let language = fqdn.language();
-                    if languages.contains(&language) {
-                        continue;
-                    }
-                    languages.push(language);
-                    let request = params.candidate(fqdn);
-                    if let Ok(found) =
-                        reads.edge_publication_records(&request, &directions, &context, &claims)?
-                    {
-                        records.extend(found);
-                    }
-                }
-                Ok((records, reads.external_target_owners()))
-            })
-            .await;
-        let Ok((records, owners)) = found else {
-            return StandardTargets::default();
-        };
-        self.standard_targets_of_uses(resolved, &records, &owners, deadline)
-            .await
-    }
-
-    /// The standard library and package targets the global index names for the name-only
-    /// uses a flows read walks.
+    /// uses a flows read walks. A flow to a symbol the project holds needs none, so that read
+    /// sends no request.
     pub(in crate::server::candidates) async fn standard_targets_of_flows(
         &self,
         resolved: &ResolvedWorkspace,
@@ -763,7 +836,7 @@ impl RiftMcp {
         let found = self
             .lanes
             .read
-            .run("flow name-only uses", move || {
+            .run_while_awaited("flow name-only uses", move |_| {
                 let uses = reads.flow_uses(&params, &claims).map_err(|reason| {
                     reason.read_error(
                         "flows",
@@ -772,20 +845,24 @@ impl RiftMcp {
                         ),
                     )
                 })?;
-                Ok((uses, reads.external_target_owners()))
+                let owners = reads.external_target_owners_of(&uses);
+                Ok((uses, owners))
             })
             .await;
         let Ok((records, owners)) = found else {
             return StandardTargets::default();
         };
+        let records = records.iter().collect::<Vec<_>>();
         self.standard_targets_of_uses(resolved, &records, &owners, deadline)
             .await
     }
 
-    async fn standard_targets_of_uses(
+    /// The standard library and package targets the global index names for the name-only
+    /// uses among `records`.
+    pub(in crate::server::candidates) async fn standard_targets_of_uses(
         &self,
         resolved: &ResolvedWorkspace,
-        records: &[StoredOccurrence],
+        records: &[&StoredOccurrence],
         owners: &TargetOwners,
         deadline: tokio::time::Instant,
     ) -> StandardTargets {
@@ -795,7 +872,8 @@ impl RiftMcp {
             .global_configuration()
             .enabled
         {
-            let targets = u64::try_from(library_targets(records, owners).len()).unwrap_or(u64::MAX);
+            let targets = u64::try_from(library_targets(records.iter().copied(), owners).len())
+                .unwrap_or(u64::MAX);
             return StandardTargets {
                 library: library_warning(crate::global::RouteState::Disabled, targets)
                     .into_iter()
@@ -805,7 +883,13 @@ impl RiftMcp {
         }
         let mut publication = rift_protocol::context::PublicationAgreement::Unread;
         let mut named = self
-            .name_standard_targets(resolved, records, owners, &mut publication, deadline)
+            .name_standard_targets(
+                resolved,
+                records.iter().copied(),
+                owners,
+                &mut publication,
+                deadline,
+            )
             .await;
         if let Some(state) = named.failure {
             let context = resolved.published.reads.dependency_context();
@@ -814,7 +898,7 @@ impl RiftMcp {
                 .configuration
                 .global_configuration()
                 .registries;
-            let unnamed = name_only_groups(records, owners, context, registries)
+            let unnamed = name_only_groups(records.iter().copied(), owners, context, registries)
                 .into_values()
                 .flatten()
                 .filter(|address| is_library(owners, address))
@@ -826,14 +910,15 @@ impl RiftMcp {
         named
     }
 
-    /// Keeps the accepted answers for the server's life, and that the index did not hold the
-    /// other addresses of `asked`, until `failure_ttl` passes.
+    /// Keeps the accepted answers for the server's life, and that the index gave none for the
+    /// other addresses of `asked`, `absent` or refused, until `failure_ttl` passes.
     pub(in crate::server::candidates) fn remember_standard_answers(
         &self,
         generation: u64,
         (release, registry): &AskedRelease,
         asked: &BTreeSet<SymbolAddress>,
         accepted: &[StandardTarget],
+        absent: &BTreeSet<SymbolAddress>,
         failure_ttl: std::time::Duration,
     ) {
         self.global.with_standard_answers(|answers| {
@@ -847,9 +932,15 @@ impl RiftMcp {
             }
             for address in asked {
                 if !accepted.iter().any(|target| &target.asked == address) {
+                    let miss = if absent.contains(address) {
+                        Miss::Absent
+                    } else {
+                        Miss::Refused
+                    };
                     answers.miss(
                         generation,
                         (address.clone(), release.clone(), registry.clone()),
+                        miss,
                         now,
                         failure_ttl,
                     );
@@ -904,15 +995,17 @@ impl RiftMcp {
         let mut client = None;
         for (asked_release, addresses) in groups {
             let release = asked_release.0.clone();
-            let (asked_now, known) = self.global.with_standard_answers(|answers| {
+            let known = self.global.with_standard_answers(|answers| {
                 split_known(answers, generation, &asked_release, addresses)
             });
+            named.absent.extend(known.absent);
             let held = known
+                .accepted
                 .iter()
                 .map(|target| target.asked.clone())
                 .collect::<BTreeSet<_>>();
-            named.extend(&held, &release, known);
-            for batch in asked_now.chunks(SYMBOL_FQDNS_MAX) {
+            named.extend(&held, &release, known.accepted);
+            for batch in known.asked.chunks(SYMBOL_FQDNS_MAX) {
                 if client.is_none() {
                     match crate::global::served_client(&slot, context, &configuration.registries) {
                         Ok(built) => client = Some(built),
@@ -933,32 +1026,31 @@ impl RiftMcp {
                     fqdn,
                     ..candidate_request(&batch[0], &release, None)
                 };
-                let answer = match tokio::time::timeout_at(
-                    deadline,
-                    client.symbols_with_evidence(&request),
-                )
-                .await
+                let answer = match client
+                    .answer_by(deadline, "symbols", client.symbols_with_evidence(&request))
+                    .await
                 {
-                    Ok(Ok(answer)) => {
+                    Ok(answer) => {
                         self.global.observe(crate::global::RouteState::Available);
                         answer
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         let state = crate::global::failure_state(&error);
                         self.global.observe(state);
+                        if tokio::time::Instant::now() >= deadline {
+                            named.fail_at_deadline(batch.len());
+                            return named;
+                        }
                         named.fail(state);
                         rift_tracing::debug!(component = "edges", %error, "standard library request failed");
                         continue;
-                    }
-                    Err(_) => {
-                        named.fail_at_deadline(batch.len());
-                        return named;
                     }
                 };
                 if publication.observe(&answer.evidence).is_err() {
                     continue;
                 }
                 let asked = batch.iter().cloned().collect::<BTreeSet<_>>();
+                let absent = absent_targets(&answer.value, &asked, &asked_release);
                 let accepted = accepted_targets(answer.value, &asked, &asked_release);
                 rift_tracing::debug!(
                     component = "edges",
@@ -971,8 +1063,10 @@ impl RiftMcp {
                     &asked_release,
                     &asked,
                     &accepted,
+                    &absent,
                     failure_ttl,
                 );
+                named.absent.extend(absent);
                 named.extend(&asked, &release, accepted);
             }
         }
@@ -1224,6 +1318,37 @@ mod tests {
         assert_eq!(applied.target.symbol, defined);
         assert_eq!(applied.target.revision, Some(release));
         assert_eq!(named.apply_owned(row.clone()), applied.into_owned());
+        assert_eq!(named.definition_of(&address(vec)), Some(&defined));
+        assert_eq!(named.definition_of(&address(READ_TO_STRING)), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_without_candidates_is_absent_and_stays_so_in_the_held_answers() {
+        let release = Revision::parse(RELEASE).expect("release");
+        let at = (release.clone(), None);
+        let path = "rift://symbol/rust/std/path#Path";
+        let asked = BTreeSet::from([address(READ_TO_STRING), address(path)]);
+        let reads = answer(RELEASE, &[(READ_TO_STRING, 0), (path, 2)]);
+        let absent = absent_targets(&reads, &asked, &at);
+        assert_eq!(absent, BTreeSet::from([address(READ_TO_STRING)]));
+        let other = answer("pkg:stdlib/rust@1.98.0", &[(READ_TO_STRING, 0)]);
+        assert!(absent_targets(&other, &asked, &at).is_empty());
+
+        let mut answers = StandardAnswers::default();
+        let generation = 0;
+        let now = tokio::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(30);
+        for (text, miss) in [(READ_TO_STRING, Miss::Absent), (path, Miss::Refused)] {
+            let key = (address(text), release.clone(), None);
+            answers.miss(generation, key, miss, now, ttl);
+        }
+        let known = split_known(&mut answers, generation, &at, asked.clone());
+        assert_eq!(known.absent, absent);
+        assert!(known.asked.is_empty() && known.accepted.is_empty());
+        tokio::time::advance(ttl).await;
+        let known = split_known(&mut answers, generation, &at, asked);
+        assert!(known.absent.is_empty());
+        assert_eq!(known.asked.len(), 2);
     }
 
     #[test]

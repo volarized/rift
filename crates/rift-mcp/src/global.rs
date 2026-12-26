@@ -175,35 +175,15 @@ impl GlobalState {
     }
 
     /// Resolves the read's canonical entries through the global API, within the entry
-    /// bound its capabilities advertise.
+    /// bound its capabilities advertise. A global API that does not answer by `deadline`
+    /// leaves the route unavailable.
     pub(crate) async fn route(
         &self,
         configuration: &GlobalConfiguration,
         read: &ReadContext,
+        deadline: tokio::time::Instant,
     ) -> GlobalRoute {
-        let route = self.route_inner(configuration, read).await;
-        route.record_observation();
-        route
-    }
-
-    /// The route of a read whose enclosing MCP request deadline expired before the
-    /// global API answered.
-    pub(crate) fn deadline_exceeded(
-        &self,
-        read: &ReadContext,
-        source: tokio::time::error::Elapsed,
-    ) -> GlobalRoute {
-        let route = GlobalRoute::unanswered(
-            &read.context,
-            failure_state(
-                &errors::client::request_failed()
-                    .operation("global route")
-                    .reason("global request deadline elapsed")
-                    .source(source)
-                    .error(),
-            ),
-            Arc::clone(&self.observation),
-        );
+        let route = self.route_inner(configuration, read, deadline).await;
         route.record_observation();
         route
     }
@@ -227,14 +207,18 @@ impl GlobalState {
     }
 
     /// Routes exact callee source owners through the configured global client.
-    /// Callees select their importer-established package and runtime versions.
+    /// Callees select their importer-established package and runtime versions. A global API
+    /// that does not answer by `deadline` leaves the route unavailable.
     pub(crate) async fn callee_route(
         &self,
         configuration: &GlobalConfiguration,
         read: &ReadContext,
         callees: &[PackageCallee],
+        deadline: tokio::time::Instant,
     ) -> GlobalRoute {
-        let route = self.callee_route_inner(configuration, read, callees).await;
+        let route = self
+            .callee_route_inner(configuration, read, callees, deadline)
+            .await;
         route.record_observation();
         route
     }
@@ -244,6 +228,7 @@ impl GlobalState {
         configuration: &GlobalConfiguration,
         read: &ReadContext,
         callees: &[PackageCallee],
+        deadline: tokio::time::Instant,
     ) -> GlobalRoute {
         let context = &read.context;
         let unanswered =
@@ -261,7 +246,8 @@ impl GlobalState {
         };
         match served_callee_client(&client, context, &configuration.registries, &callees) {
             Ok(client) => {
-                if let Err(error) = client.capabilities().await {
+                let capabilities = client.capabilities();
+                if let Err(error) = client.answer_by(deadline, "getStats", capabilities).await {
                     return unanswered(failure_state(&error));
                 }
                 let mut route = unanswered(RouteState::Available);
@@ -278,6 +264,7 @@ impl GlobalState {
         &self,
         configuration: &GlobalConfiguration,
         read: &ReadContext,
+        deadline: tokio::time::Instant,
     ) -> GlobalRoute {
         let unanswered = |context: &Arc<DependencyContext>, state| {
             GlobalRoute::unanswered(context, state, Arc::clone(&self.observation))
@@ -308,7 +295,8 @@ impl GlobalState {
             Ok(client) => client,
             Err(error) => return unanswered(&read.context, failure_state(&error)),
         };
-        let entries_max = match client.dependency_entries_max().await {
+        let entries_max = client.dependency_entries_max();
+        let entries_max = match client.answer_by(deadline, "getStats", entries_max).await {
             Ok(maximum) => maximum,
             Err(error) => return unanswered(&read.context, failure_state(&error)),
         };
@@ -2522,7 +2510,10 @@ mod tests {
         let configuration = rift_protocol::configuration::GlobalConfiguration::default();
         let context = Arc::new(DependencyContext::default());
 
-        let route = state.route(&configuration, &read_context(&context)).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let route = state
+            .route(&configuration, &read_context(&context), deadline)
+            .await;
 
         assert_eq!(route.state, RouteState::Available);
         assert!(route.client.is_none());
@@ -2550,7 +2541,8 @@ mod tests {
             .await
             .expect("client");
         let ttl = std::time::Duration::from_secs(60);
-        state.with_standard_answers(|answers| answers.miss(first, key.clone(), now, ttl));
+        let miss = super::answers::Miss::Absent;
+        state.with_standard_answers(|answers| answers.miss(first, key.clone(), miss, now, ttl));
         let (_, same) = state
             .client_generation(&configuration("https://one.example.test/rift/rest"))
             .await
@@ -2558,7 +2550,7 @@ mod tests {
         assert_eq!(same, first);
         assert_eq!(
             state.with_standard_answers(|answers| answers.known(first, &key, now)),
-            super::answers::Known::Missing
+            super::answers::Known::Missing(miss)
         );
         let (_, second) = state
             .client_generation(&configuration("https://two.example.test/rift/rest"))
@@ -2570,7 +2562,7 @@ mod tests {
             super::answers::Known::Unknown
         );
         // A response of the old endpoint that completes after the replacement is dropped.
-        state.with_standard_answers(|answers| answers.miss(first, key.clone(), now, ttl));
+        state.with_standard_answers(|answers| answers.miss(first, key.clone(), miss, now, ttl));
         assert_eq!(
             state.with_standard_answers(|answers| answers.known(second, &key, now)),
             super::answers::Known::Unknown
@@ -2592,7 +2584,10 @@ mod tests {
         };
         let context = context_with_path_dependencies(0);
 
-        let route = state.route(&configuration, &read_context(&context)).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let route = state
+            .route(&configuration, &read_context(&context), deadline)
+            .await;
 
         let route_state = route.state;
         assert!(

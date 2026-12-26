@@ -277,13 +277,12 @@ def declaration(corpus: Corpus, step: int) -> tuple[str, bytes, str]:
 async def read_edit_syntax(
     client: Client,
     symbol: str,
-    previous_revision: str,
     path: str,
     content: bytes,
     start: int,
     end: int,
-) -> dict[str, Any]:
-    """Acquire the complete edited contribution at one revision after the write."""
+) -> dict[str, int]:
+    """Acquire the complete edited contribution from one context."""
     arguments: JsonObject = {
         "query": f"SELECT (<{symbol}> AS ?symbol) ?index ?kind ?language ?source ?unit ?start ?end ?parent {{ "
         f"?element a :SyntaxElement; :of <{symbol}>; :index ?index; :kind ?kind; "
@@ -292,23 +291,20 @@ async def read_edit_syntax(
         "ORDER BY ?unit ?start ?index",
         "max_results": QUERY_MAX_RESULTS,
     }
-    revision = selection = None
+    context = selection = None
     parents: dict[int, int | None] = {}
     for page in range(1, CONTRIBUTION_PAGES_MAX + 1):
         arguments["page"] = page
         answer = await client.call("search", arguments)
         require(not answer.get("warnings"), "edited syntax requires complete coverage")
-        served = string_value(answer.get("revision"), "edited revision")
-        require(served != previous_revision, "edited source did not advance revision")
-        require(revision in (None, served), "edited syntax changed revision")
-        revision = served
-        pagination = object_value(answer.get("pagination"), "syntax pagination")
-        pages = number(pagination.get("pages"), "syntax pages")
-        total = number(pagination.get("total"), "syntax total")
-        require(pagination.get("page") == page, "edited syntax changed page")
+        served = object_value(answer.get("context"), "edited context")
+        require(context in (None, served), "edited syntax changed context")
+        context = served
+        pages = number(answer.get("pages"), "syntax pages")
+        total = number(answer.get("total"), "syntax total")
+        require(answer.get("page") == page, "edited syntax changed page")
         require(
-            pagination.get("max_results") == QUERY_MAX_RESULTS
-            and 1 <= page <= pages <= CONTRIBUTION_PAGES_MAX
+            1 <= page <= pages <= CONTRIBUTION_PAGES_MAX
             and pages == (total + QUERY_MAX_RESULTS - 1) // QUERY_MAX_RESULTS,
             "edited syntax exceeds page bound or changed selection",
         )
@@ -363,11 +359,7 @@ async def read_edit_syntax(
                 ),
                 "edited syntax omitted parent",
             )
-            return {
-                "revision": revision,
-                "syntax_pages": pages,
-                "syntax_elements": total,
-            }
+            return {"syntax_pages": pages, "syntax_elements": total}
     raise AssertionError("edited syntax exceeds page bound")
 
 
@@ -379,7 +371,6 @@ async def read_edit(
     *,
     path: str,
     content: bytes,
-    previous_revision: str,
 ) -> dict[str, Any]:
     attempts: deque[str] = deque(maxlen=64)
     attempt_count = 0
@@ -423,9 +414,7 @@ async def read_edit(
                 and f"return {step}" in text,
                 f"source read missed {marker}: {answer}",
             )
-            syntax = await read_edit_syntax(
-                client, symbol, previous_revision, path, content, start, end
-            )
+            syntax = await read_edit_syntax(client, symbol, path, content, start, end)
             return {
                 "warnings": result.get("warnings", []),
                 "attempts": list(attempts),
@@ -525,7 +514,6 @@ class EditRun:
                 step,
                 path=PATHS[options.corpus],
                 content=original + body,
-                previous_revision=previous_revision,
             )
             read = time.perf_counter_ns()
         ended = time.perf_counter_ns()

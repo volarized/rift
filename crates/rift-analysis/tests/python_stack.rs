@@ -471,6 +471,11 @@ fn a_long_base_class_chain_keeps_the_edges_of_its_file() {
             "module -> module#C0/m",
         ],
     );
+}
+
+#[test]
+fn a_long_chain_of_super_calls_keeps_the_edges_of_its_file() {
+    let sentinel = "class Zed:\n    def m(self): pass\ndef sentinel(z: Zed):\n    z.m()\n";
     let links =
         chain(|link, before| format!("class C{link}(C{before}):\n    def m(self): super().m()"));
     let found = chained(format!(

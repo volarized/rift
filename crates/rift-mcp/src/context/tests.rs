@@ -488,3 +488,20 @@ fn the_answer_context_names_the_checkout_and_the_revision() {
     assert_eq!(parent_answer.commit, Some(head));
     assert_eq!(tag.answer().reference.as_deref(), Some("refs/tags/dual"));
 }
+
+/// A source read and a preview hold authored bytes: a file that is one complete explicit
+/// address keeps its bytes, while the typed address fields beside them are spelled short.
+#[test]
+fn authored_text_and_previews_keep_a_complete_address() {
+    let explicit = "rift://source?namespace=local&project=local&worktree=local&path=a.rs";
+    let mut answer = serde_json::json!({
+        "sources": [{"source": explicit, "text": explicit}],
+        "symbols": [{"sources": [{"source": explicit, "preview": explicit}]}],
+    });
+    assert!(super::name_typed(None, &mut answer));
+    let short = "rift://source?namespace=local&path=a.rs";
+    assert_eq!(answer["sources"][0]["source"], short);
+    assert_eq!(answer["sources"][0]["text"], explicit);
+    assert_eq!(answer["symbols"][0]["sources"][0]["source"], short);
+    assert_eq!(answer["symbols"][0]["sources"][0]["preview"], explicit);
+}

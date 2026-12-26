@@ -4,6 +4,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::identity::{
     Registry, SourceAddress, SourceNamespace, SymbolAddressNamespace, SymbolNamespace,
 };
+use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
 
 /// The package or runtime owner a collected source names, or `None` for a source another
@@ -229,15 +230,19 @@ fn served_symbol(
 
 /// The package a symbol address names that the dependency context records as not canonical or
 /// at a registry the global index does not serve. A bare address names no registry, so every
-/// recorded package whose name opens its module path is checked.
+/// recorded package whose name opens its module path is checked. Where the language of the
+/// address has a package manager, only the packages of that manager are.
 pub(in crate::server::candidates) fn unserved_package(
     symbol: &rift_protocol::identity::SymbolAddress,
     dependencies: &rift_dependency::DependencyContext,
     registries: &rift_protocol::configuration::RegistryConfiguration,
 ) -> Option<rift_protocol::identity::SymbolAddressNamespace> {
+    let manager =
+        ShippedLanguage::of(&symbol.language()).and_then(ShippedLanguage::package_manager);
     dependencies
         .entries()
         .iter()
+        .filter(|entry| manager.is_none_or(|manager| entry.manager == manager))
         .filter(|entry| in_package(symbol, &entry.name))
         .map(|entry| SymbolNamespace::Package {
             manager: entry.manager.clone(),
@@ -275,6 +280,53 @@ fn module_key(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// crates.io serves `semver`; the npm package of that name sits at a private registry.
+    #[test]
+    fn a_package_of_another_manager_does_not_refuse_an_address()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_protocol::dependencies::{
+            PackageAvailability, PackageContextEntry, PackageSelector,
+        };
+
+        let entry = |manager: &str, registry: &str, availability| {
+            let version = PackageSelector::Version("1.0.0".to_owned());
+            let mut entry = PackageContextEntry::new(manager, "semver", version, availability);
+            entry.registry = Some(registry.to_owned());
+            entry
+        };
+        let mut context = rift_dependency::DependencyContext::default();
+        context.add_standard_libraries(rift_dependency::StandardLibraryAnswer {
+            entries: vec![
+                entry("cargo", "crates.io", PackageAvailability::Canonical),
+                entry(
+                    "npm",
+                    "npm.private.example.test",
+                    PackageAvailability::PrivateRegistry,
+                ),
+            ],
+            ..rift_dependency::StandardLibraryAnswer::default()
+        });
+        let registries = rift_protocol::configuration::RegistryConfiguration::default();
+        let npm = SymbolNamespace::Package {
+            manager: "npm".to_owned(),
+            registry: (),
+            name: "semver".to_owned(),
+        };
+        for (address, refused) in [
+            ("rift://symbol/rust/semver#Version", None),
+            ("rift://symbol/typescript/semver#SemVer", Some(&npm)),
+            ("rift://symbol/javascript/semver#SemVer", Some(&npm)),
+        ] {
+            let address = rift_protocol::identity::SymbolAddress::parse(address)?;
+            assert_eq!(
+                unserved_package(&address, &context, &registries).as_ref(),
+                refused,
+                "{address}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn global_flow_source_and_context_registries_must_agree()

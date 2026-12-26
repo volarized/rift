@@ -1,5 +1,7 @@
 //! Edge queries through the public MCP client.
 
+#[cfg(unix)]
+use crate::fake_engine;
 use crate::workspace_client;
 
 use rift_protocol::query::{QueryLanguage, QueryParams};
@@ -374,11 +376,9 @@ async fn test_edge_readiness_deadline_fails_with_engine_progress_for_calls_and_s
 #[cfg(unix)]
 const SLOW_BATCH_ENGINE: &str = r#"echo start >> "$1"
 started=$(date +%s)
+slow=1
 frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
-while IFS= read -r header; do
-  IFS= read -r blank
-  length=${header%?}; length=${length##*[!0-9]}
-  body=$(dd bs=1 count="$length" 2>/dev/null)
+messages | while IFS= read -r body; do
   case "$body" in *'"id":'*) id=${body#*\"id\":}; id=${id%%[!0-9]*} ;; *) id= ;; esac
   case "$body" in *'"uri":"'*) uri=${body#*\"uri\":\"}; uri=${uri%%\"*} ;; *) uri= ;; esac
   case "$body" in
@@ -388,7 +388,9 @@ while IFS= read -r header; do
       frame '{"jsonrpc":"2.0","method":"$/progress","params":{"token":"fake/analysis","value":{"kind":"end"}}}' ;;
     *'"method":"$/cancelRequest"'*) ;;
     *'"method":"textDocument/prepareCallHierarchy"'*)
-      if [ $(( $(date +%s) - started )) -lt 2 ]; then sleep 0.3; fi
+      if [ "$slow" -eq 1 ]; then
+        if [ $(( $(date +%s) - started )) -lt 2 ]; then sleep 0.3; else slow=0; fi
+      fi
       frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":[{\"name\":\"entry\",\"kind\":12,\"uri\":\"$uri\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":16}},\"selectionRange\":{\"start\":{\"line\":0,\"character\":7},\"end\":{\"line\":0,\"character\":12}}}]}" ;;
     *'"method":"callHierarchy/outgoingCalls"'*)
       frame "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":[]}" ;;
@@ -409,7 +411,7 @@ async fn test_edge_inventory_reads_cut_at_their_deadline_keep_the_engine() -> Te
     let engine = tempfile::tempdir()?;
     let script = engine.path().join("engine.sh");
     let log = engine.path().join("engine.log");
-    std::fs::write(&script, SLOW_BATCH_ENGINE)?;
+    std::fs::write(&script, fake_engine::reading_messages(SLOW_BATCH_ENGINE))?;
     let configuration = format!(
         "[server]\nreadiness_timeout = \"1s\"\n\n\
          [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\"]\n",
@@ -471,17 +473,15 @@ async fn test_edge_inventory_reads_cut_at_their_deadline_keep_the_engine() -> Te
 }
 
 /// The `sh` engine of [`SLOW_BATCH_ENGINE`], which also reads no document of 64 KiB or more
-/// for 3 s, during each of its first four starts: a read that opens such a document is
-/// dropped at its deadline with the frame part-written, and the slot discards the session.
+/// for 3 s, until four were read late: a read that opens such a document is dropped at its
+/// deadline with the frame part-written, and the slot discards the session. Each document it
+/// reads late appends `late` to the file its first argument names.
 #[cfg(unix)]
 const SLOW_READER_ENGINE: &str = r#"echo start >> "$1"
-starts=$(grep -c start "$1")
+late=0
+if [ "$(grep -c late "$1")" -lt 4 ]; then late=3; fi
 frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
-while IFS= read -r header; do
-  IFS= read -r blank
-  length=${header%?}; length=${length##*[!0-9]}
-  if [ "$length" -ge 65536 ] && [ "$starts" -le 4 ]; then sleep 3; fi
-  body=$(dd bs=1 count="$length" 2>/dev/null)
+messages "$late" 2>> "$1" | while IFS= read -r body; do
   case "$body" in *'"id":'*) id=${body#*\"id\":}; id=${id%%[!0-9]*} ;; *) id= ;; esac
   case "$body" in *'"uri":"'*) uri=${body#*\"uri\":\"}; uri=${uri%%\"*} ;; *) uri= ;; esac
   case "$body" in
@@ -510,10 +510,14 @@ done
 #[tokio::test]
 async fn test_edge_inventory_reads_dropped_mid_write_do_not_spend_the_restart_budget() -> TestResult
 {
+    /// The documents [`SLOW_READER_ENGINE`] reads late.
+    const CUT_WRITES: usize = 4;
+    /// Failure bound on the reads that open them; never a way to order two events.
+    const CUTS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
     let engine = tempfile::tempdir()?;
     let script = engine.path().join("engine.sh");
     let log = engine.path().join("engine.log");
-    std::fs::write(&script, SLOW_READER_ENGINE)?;
+    std::fs::write(&script, fake_engine::reading_messages(SLOW_READER_ENGINE))?;
     // A healthy replacement settles well inside the same deadline that cuts the stalled write.
     let configuration = format!(
         "[server]\nreadiness_timeout = \"1s\"\n\n\
@@ -539,17 +543,36 @@ async fn test_edge_inventory_reads_dropped_mid_write_do_not_spend_the_restart_bu
         revision: None,
         include: rift_protocol::query::QueryInclude::default(),
     };
-    for _read in 0..4 {
-        query_after_population(&client, &params).await?;
-    }
+    let arguments = serde_json::to_value(workspace_client::query::tool_params(&params)?)?;
+    let search = workspace_client::tool_request("search", &arguments);
+    let cut_writes = || {
+        let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+        recorded.lines().filter(|line| *line == "late").count()
+    };
+    // The cut writes are counted, not the reads: a slow start can outlast a read as well.
+    tokio::time::timeout(CUTS_WAIT_MAX, async {
+        while cut_writes() < CUT_WRITES {
+            let outcome = client.call_tool(search.clone()).await;
+            // The reader of a cut write outlives its session, so the last `late` can come after
+            // the count above: the engine then started reads in time and answers.
+            if cut_writes() >= CUT_WRITES {
+                break;
+            }
+            let refusal = workspace_client::failed_call(outcome)?;
+            assert_eq!(
+                refusal.code,
+                rift_protocol::error::ErrorCode::TemporarilyUnavailable,
+                "{refusal:?}"
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await
+    .map_err(|_elapsed| format!("{} of {CUT_WRITES} writes were cut", cut_writes()))??;
     let mut settled = None;
     for _read in 0..10 {
-        let (answer, warnings) = workspace_client::populated_answer(
-            &client,
-            "search",
-            &serde_json::to_value(workspace_client::query::tool_params(&params)?)?,
-        )
-        .await?;
+        let (answer, warnings) =
+            workspace_client::populated_answer(&client, "search", &arguments).await?;
         assert!(answer.get("warnings").is_none());
         let unavailable = warnings
             .iter()
@@ -932,17 +955,15 @@ async fn test_edge_queries_page_targets_at_the_same_revision() -> TestResult {
     };
     let first = query_after_population(&client, &params).await?;
     assert_eq!(
-        first["pagination"],
-        json!({"page": 1, "pages": 2, "max_results": 1, "total": 2}),
+        (&first["page"], &first["pages"], &first["total"]),
+        (&json!(1), &json!(2), &json!(2)),
         "{first}"
     );
-    let revision = first["revision"].clone();
     params.page = 2;
     let second = query_after_population(&client, &params).await?;
-    assert_eq!(second["revision"], revision);
     assert_eq!(
-        second["pagination"],
-        json!({"page": 2, "pages": 2, "max_results": 1, "total": 2}),
+        (&second["page"], &second["pages"], &second["total"]),
+        (&json!(2), &json!(2), &json!(2)),
         "{second}"
     );
     let first_target =
@@ -952,11 +973,10 @@ async fn test_edge_queries_page_targets_at_the_same_revision() -> TestResult {
     assert!(first_target < second_target, "{first}; {second}");
     params.page = 3;
     let empty = query_after_population(&client, &params).await?;
-    assert_eq!(empty["revision"], revision);
     assert!(workspace_client::query::rows(&empty)?.is_empty(), "{empty}");
     assert_eq!(
-        empty["pagination"],
-        json!({"page": 3, "pages": 2, "max_results": 1, "total": 2}),
+        (&empty["page"], &empty["pages"], &empty["total"]),
+        (&json!(3), &json!(2), &json!(2)),
         "{empty}"
     );
     client.cancel().await?;
@@ -1103,7 +1123,7 @@ async fn test_python_static_inventory_survives_dependency_context_and_many_symbo
             let params = QueryParams {
             context: rift_protocol::identity::SymbolNamespace::Local, query: format!("SELECT ?from ?to {{ ?from :{predicate} ?to }}"), language: QueryLanguage::Sparql, ..Default::default() };
             let answer = query_after_population(&client, &params).await?;
-            assert_eq!(answer["pagination"]["total"], json!(70), "{predicate}: {answer}");
+            assert_eq!(answer["total"], json!(70), "{predicate}: {answer}");
         }
         client.cancel().await?;
         task.await?;
@@ -1172,6 +1192,33 @@ async fn test_python_declarations_include_locals_empty_modules_and_project_files
         Some((0, 0)),
         "{read}"
     );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_search_by_address_answers_beside_an_imported_empty_module() -> TestResult {
+    let files = [
+        ("pkg/__init__.py", ""),
+        ("pkg/mod.py", "value = 1\n"),
+        ("app.py", "from pkg import mod\n"),
+        ("other.py", "def run(): pass\n"),
+    ];
+    let (_directory, client, task) = served_workspace(&files, None).await?;
+    let answer = query_after_population(
+        &client,
+        &QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
+            query: "SELECT ?index { ?element a :SyntaxElement; \
+                    :of <rift://symbol/python/other#run>; :index ?index }"
+                .to_owned(),
+            language: QueryLanguage::Sparql,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(workspace_client::query::rows(&answer)?.len(), 5, "{answer}");
     client.cancel().await?;
     task.await?;
     Ok(())

@@ -1,8 +1,13 @@
 //! The `sources` tool through a served workspace: a whole file, a byte range, a commit by
-//! context and by address, a nested path, and a package release read from the global fixture.
+//! context and by address, a nested path, and a package release read from the global fixture:
+//! whole, in pieces, and while the endpoint does not answer.
 
-use crate::global_api::{GlobalFixture, SymbolFixture};
-use crate::workspace_client::{ServedWorkspace, TestResult, served_workspace, tool_request};
+use std::time::Duration;
+
+use crate::global_api::{self, FixtureOptions, GlobalFixture, Hold, SymbolFixture};
+use crate::workspace_client::{
+    ServedWorkspace, TestResult, failed_call, served_workspace, tool_request,
+};
 use rmcp::service::RunningService;
 use serde_json::{Value, json};
 
@@ -51,6 +56,8 @@ async fn served(configuration: Option<String>) -> TestResult<ServedWorkspace> {
                 "version = 4\n\n[[package]]\nname = \"probe\"\nversion = \"0.1.0\"\n",
             ),
             ("src/lib.rs", LIB),
+            ("src/a.rs", "pub mod b;\n"),
+            ("src/a/b.rs", "pub mod c;\n"),
             (NESTED_PATH, NESTED),
         ],
         configuration,
@@ -177,15 +184,213 @@ async fn a_commit_reads_by_context_and_by_address() -> TestResult {
     Ok(())
 }
 
+/// The file of the package release the global fixture holds.
+const RELEASE: &str =
+    "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
+
+/// A workspace that depends on the package of [`RELEASE`], served with `fixture` as its global
+/// index.
+async fn served_with_release(fixture: &GlobalFixture) -> TestResult<ServedWorkspace> {
+    served(Some(format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"1m\"\n\n[[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"1.0.0\"\n",
+        fixture.endpoint,
+    )))
+    .await
+}
+
+/// The byte ranges of [`RELEASE`] that `fixture` was asked for, in order; an empty text stands
+/// for the whole file.
+async fn requested_ranges(fixture: &GlobalFixture) -> Vec<String> {
+    fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.uri.ends_with("/sources"))
+        .filter_map(|request| request.body?["uri"].as_str().map(str::to_owned))
+        .map(|uri| {
+            uri.split_once('#')
+                .map_or_else(String::new, |(_, range)| range.to_owned())
+        })
+        .collect()
+}
+
+/// A range over the 1 MiB of one read arrives in pieces, and so do the bytes before a range,
+/// which give its first line. A piece may end inside a character.
+#[tokio::test]
+async fn a_global_range_over_one_read_arrives_in_pieces() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        large_source: true,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, server_task) = served_with_release(&fixture).await?;
+    let line = global_api::large_source_line();
+    let width = line.len();
+    let (first, last) = (width, width * 5001);
+    let read_max = usize::try_from(rift_protocol::read::SOURCE_READ_BYTES_MAX)?;
+
+    let long = format!("{RELEASE}#{first}-{last}");
+    let (answer, _) = read(&client, json!({"source": long, "max_results": 10000})).await?;
+    let source = &answer["sources"][0];
+    assert_eq!(source["source"], long);
+    assert_eq!(
+        (
+            &source["first_line"],
+            &source["last_line"],
+            &source["pages"]
+        ),
+        (&json!(2), &json!(5001), &json!(1))
+    );
+    let expected = line.repeat(5000);
+    assert!(
+        source["text"].as_str() == expected.strip_suffix('\n'),
+        "the text must equal the range of the source"
+    );
+    assert_eq!(
+        requested_ranges(&fixture).await,
+        [
+            format!("0-{first}"),
+            format!("{first}-{}", first + read_max),
+            format!("{}-{last}", first + read_max),
+        ]
+    );
+
+    let late = format!("{RELEASE}#{}-{last}", last - width);
+    let (answer, _) = read(&client, json!({"source": late})).await?;
+    let source = &answer["sources"][0];
+    assert_eq!(
+        (&source["first_line"], &source["last_line"]),
+        (&json!(5001), &json!(5001))
+    );
+    assert_eq!(source["text"].as_str(), line.strip_suffix('\n'));
+    assert_eq!(
+        requested_ranges(&fixture).await[3..],
+        [
+            format!("0-{read_max}"),
+            format!("{read_max}-{}", last - width),
+            format!("{}-{last}", last - width),
+        ]
+    );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// A whole global file over the bound of one read asks for a byte range.
+#[tokio::test]
+async fn a_whole_global_file_over_one_read_asks_for_a_range() -> TestResult {
+    let fixture = GlobalFixture::start_with(FixtureOptions {
+        large_source: true,
+        ..FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, server_task) = served_with_release(&fixture).await?;
+    let failure = failed_call(
+        client
+            .call_tool(tool_request("sources", &json!({"source": RELEASE})))
+            .await,
+    )?;
+    assert_eq!(
+        failure.code,
+        rift_protocol::error::ErrorCode::InvalidRequest
+    );
+    assert_eq!(failure.retry, rift_protocol::error::RetryDirective::Never);
+    assert!(
+        failure
+            .message
+            .contains("the source is larger than one read; name a byte range"),
+        "{}",
+        failure.text
+    );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// How long the fixture holds each source answer: past the end of the test.
+const HELD: Duration = Duration::from_mins(10);
+
+/// The default `[server] readiness_timeout`, which this workspace keeps, so the local part of the
+/// call has the time every other read of the suite has.
+const READINESS_DEFAULT: Duration = Duration::from_secs(10);
+
+/// An endpoint that accepts a request and never answers it leaves the local addresses of the
+/// call answered. All global addresses share the one deadline of the call: with a deadline each,
+/// the call could end only after [`READINESS_DEFAULT`] times their number.
+#[tokio::test]
+async fn a_silent_endpoint_leaves_the_local_addresses_answered() -> TestResult {
+    let fixture =
+        GlobalFixture::start_holding(SymbolFixture::Valid, Some(Hold::Read(HELD))).await?;
+    let (_directory, client, server_task) = served_with_release(&fixture).await?;
+    let file = "rift://source?namespace=local&path=src/lib.rs";
+    let nested = format!("rift://source?namespace=local&path={NESTED_PATH}");
+    let global = ["", "#0-10", "#0-11", "#0-12"].map(|range| format!("{RELEASE}{range}"));
+    let started = tokio::time::Instant::now();
+    let (answer, _) = read(
+        &client,
+        json!({"source": [global[0], file, global[1], global[2], nested, global[3]]}),
+    )
+    .await?;
+    assert!(
+        started.elapsed() < READINESS_DEFAULT * 4,
+        "one deadline bounds the call"
+    );
+    let sources = answer["sources"].as_array().ok_or("sources")?;
+    assert_eq!(sources.len(), 6, "{answer}");
+    assert_eq!(sources[1]["source"], file);
+    assert_eq!(sources[1]["text"], LIB.trim_end());
+    assert_eq!(sources[4]["source"], nested);
+    assert_eq!(sources[4]["text"], NESTED.trim_end());
+    for (index, address) in [0, 2, 3, 5].into_iter().zip(&global) {
+        let source = &sources[index];
+        assert_eq!(source["source"], *address);
+        assert_eq!(source["code"], "temporarily_unavailable", "{answer}");
+        assert!(
+            source["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("deadline")),
+            "{answer}"
+        );
+    }
+    assert_eq!(
+        requested_ranges(&fixture).await.first().map(String::as_str),
+        Some(""),
+        "the endpoint received the first global read"
+    );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// A list whose addresses all fail is an answer, as a list of missing symbols is for `symbols`.
+#[tokio::test]
+async fn a_list_of_failing_addresses_is_an_answer_for_sources_and_symbols() -> TestResult {
+    let (_directory, client, server_task) = served(None).await?;
+    let missing = ["a.rs", "b.rs"].map(|path| format!("rift://source?namespace=local&path={path}"));
+    let (answer, _) = read(&client, json!({"source": missing})).await?;
+    let sources = answer["sources"].as_array().ok_or("sources")?;
+    assert_eq!(sources.len(), 2, "{answer}");
+    for (source, address) in sources.iter().zip(&missing) {
+        assert_eq!(source["source"], *address);
+        assert_eq!(source["code"], "resource_not_found", "{answer}");
+    }
+    let symbols = client
+        .call_tool(tool_request(
+            "symbols",
+            &json!({"symbol": ["rift://symbol/rust/probe#gone", "rift://symbol/rust/probe#lost"]}),
+        ))
+        .await?;
+    assert_eq!(symbols.is_error, Some(false), "{symbols:?}");
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_package_release_reads_from_the_global_fixture() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
-    let configuration = format!(
-        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n[[dependencies.packages]]\nmanager = \"cargo\"\nregistry = \"crates.io\"\nname = \"demo\"\nversion = \"1.0.0\"\n",
-        fixture.endpoint,
-    );
-    let (directory, client, server_task) = served(Some(configuration)).await?;
-    let release = "rift://source?namespace=cargo&registry=crates.io&package=demo&revision=1.0.0&path=src/lib.rs";
+    let (directory, client, server_task) = served_with_release(&fixture).await?;
+    let release = RELEASE;
     let (answer, text) = read(&client, json!({"source": release})).await?;
     assert_eq!(
         answer["context"],

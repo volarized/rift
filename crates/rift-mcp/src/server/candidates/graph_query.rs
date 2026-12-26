@@ -39,6 +39,39 @@ pub(crate) struct QueryPageOptions<'a> {
     pub(crate) display: QueryDisplay,
 }
 
+/// An address of a query that the project does not declare.
+struct UndeclaredAddress {
+    /// The dependencies that can hold it.
+    holders: rift_server::DependencyHolders,
+    /// Whether an edge of the project names it.
+    used: bool,
+}
+
+/// The addresses the project does not declare.
+type Undeclared =
+    std::collections::BTreeMap<rift_protocol::identity::SymbolAddress, UndeclaredAddress>;
+
+/// Whether an edge the project captured starts or ends at `address`.
+fn has_project_edge(
+    reads: &rift_server::ReadService,
+    address: &rift_protocol::identity::SymbolAddress,
+) -> Result<bool, RiftError> {
+    let edges = reads.edges()?;
+    Ok(!edges.incoming(address).is_empty() || !edges.outgoing(address).is_empty())
+}
+
+/// What the dependencies answered for the addresses the project does not declare.
+#[derive(Default)]
+struct ReleasedCandidates {
+    /// The defining addresses the asked releases hold for each address.
+    owners: std::collections::BTreeMap<
+        rift_protocol::identity::SymbolAddress,
+        std::collections::BTreeSet<rift_protocol::identity::SymbolAddress>,
+    >,
+    /// The refusal of a query no address of which resolves.
+    refusal: Option<ToolFailure>,
+}
+
 struct QueryGuard(QueryCancellation);
 
 impl Drop for QueryGuard {
@@ -48,84 +81,139 @@ impl Drop for QueryGuard {
 }
 
 impl RiftMcp {
-    /// The release symbols the locked dependencies answer for each address a query names.
+    /// The dependencies that can hold each address the project does not declare.
     ///
-    /// The query names an address, not a dependency, so a dependency the global index does
-    /// not serve, or one the lockfile pins at several releases, is left out and counted in
-    /// the log. A dependency `requested` names is read as asked. A failed request fails the
-    /// search. An address in a package the global index does not serve is in no request. The
-    /// left-out package an address names is returned beside the symbols: the search is refused
-    /// with it when the project does not hold the address either.
+    /// An address the project declares needs no released candidate, so it is in no entry and
+    /// its name reaches no request.
+    async fn undeclared_addresses(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
+        addresses: Vec<rift_protocol::identity::SymbolAddress>,
+        deadline: RequestDeadline,
+    ) -> Result<Undeclared, ToolFailure> {
+        let reads = Arc::clone(&resolved.published.reads);
+        tokio::time::timeout_at(
+            deadline.at(),
+            self.lanes.read.run("dependency holders", move || {
+                let mut undeclared = Undeclared::new();
+                for address in addresses {
+                    if let Some(holders) = reads.dependency_holders(&address)? {
+                        let used = has_project_edge(&reads, &address)?;
+                        undeclared.insert(address, UndeclaredAddress { holders, used });
+                    }
+                }
+                Ok(undeclared)
+            }),
+        )
+        .await
+        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+        .map_err(read_failure)
+    }
+
+    /// The release symbols the dependencies answer for each undeclared address of a query.
+    ///
+    /// Only a dependency that can hold the address is asked, or the one `params` names. One
+    /// the global index does not serve, or the lockfile pins at several releases, is left
+    /// out and counted in the log. A failed request is logged where an edge of the project
+    /// names the address, which then answers the search, and fails the search elsewhere. An
+    /// address in a package the global index does not serve is in no request. `refusal` says
+    /// what the caller can do when the project does not hold the address either.
     async fn released_graph_candidates(
         &self,
         resolved: &super::super::ResolvedWorkspace,
         addresses: Vec<rift_protocol::identity::SymbolAddress>,
-        requested: Option<&rift_protocol::revision::Revision>,
+        params: &QueryParams,
         deadline: RequestDeadline,
-    ) -> Result<
-        (
-            std::collections::BTreeMap<
-                rift_protocol::identity::SymbolAddress,
-                std::collections::BTreeSet<rift_protocol::identity::SymbolAddress>,
-            >,
-            Option<rift_protocol::identity::SymbolAddressNamespace>,
-        ),
-        ToolFailure,
-    > {
-        let mut unserved = None;
-        let mut released = std::collections::BTreeMap::new();
+    ) -> Result<ReleasedCandidates, ToolFailure> {
+        let mut answer = ReleasedCandidates::default();
         let configuration = resolved.published.configuration.global_configuration();
-        let release = requested.filter(|revision| revision.release_version().is_some());
+        if !configuration.enabled {
+            return Ok(answer);
+        }
+        let undeclared = self
+            .undeclared_addresses(resolved, addresses, deadline)
+            .await?;
+        let named = named_dependency(params);
+        let release = params
+            .revision
+            .as_ref()
+            .filter(|revision| revision.release_version().is_some());
         let dependencies = resolved.published.reads.dependency_context();
         let mut left_out = std::collections::BTreeSet::new();
-        if configuration.enabled {
-            for address in addresses {
-                let mut owners = std::collections::BTreeSet::new();
-                if let Some(owner) = super::symbol::release::unserved_package(
-                    &address,
-                    dependencies,
-                    &configuration.registries,
-                ) {
-                    left_out.insert(owner.clone());
-                    unserved = Some(owner);
-                    released.insert(address, owners);
+        for (address, UndeclaredAddress { holders, used }) in undeclared {
+            if let Some(owner) = super::symbol::release::unserved_package(
+                &address,
+                dependencies,
+                &configuration.registries,
+            ) {
+                answer.refusal = Some(super::symbol::unserved_target(&owner));
+                left_out.insert(owner);
+                continue;
+            }
+            let mut unplaced = None;
+            let mut owners = std::collections::BTreeSet::new();
+            // The entries stand in manager order, so the runtime comes after every package.
+            for entry in dependencies.entries() {
+                let Some((owner, source)) =
+                    release_selection(entry, &address).map_err(read_failure)?
+                else {
+                    continue;
+                };
+                let asked = named.as_ref().map_or_else(
+                    || {
+                        holders.owners.contains(&owner)
+                            || (owners.is_empty() && holders.fallback.as_ref() == Some(&owner))
+                    },
+                    |named| named == &owner,
+                );
+                if !asked {
+                    if named.is_none() && !holders.placed && owner.is_package() {
+                        unplaced = Some(entry.manager.as_str());
+                    }
                     continue;
                 }
-                for entry in dependencies.entries() {
-                    let Some((owner, source)) =
-                        release_selection(entry, &address).map_err(read_failure)?
-                    else {
-                        continue;
-                    };
-                    if requested.is_some_and(|revision| matches!(revision.point(), rift_protocol::revision::RevisionPoint::Release(selected, _) if selected != &owner)) { continue; }
-                    let registry = source
-                        .selector("registry")
-                        .map(rift_protocol::identity::Registry::parse)
-                        .transpose()
-                        .map_err(read_failure)?;
-                    if release.is_none()
-                        && crate::global::served_release(
-                            dependencies,
-                            &owner,
-                            registry.as_ref(),
-                            None,
-                            &configuration.registries,
-                        )
-                        .is_err()
-                    {
-                        if super::symbol::release::in_package(&address, &entry.name) {
-                            unserved = Some(owner.clone());
-                        }
-                        left_out.insert(owner);
-                        continue;
-                    }
-                    owners.extend(
-                        self.graph_release_candidates(&owner, &source, &address, release, deadline)
-                            .await?,
-                    );
+                let registry = source
+                    .selector("registry")
+                    .map(rift_protocol::identity::Registry::parse)
+                    .transpose()
+                    .map_err(read_failure)?;
+                if release.is_none()
+                    && crate::global::served_release(
+                        dependencies,
+                        &owner,
+                        registry.as_ref(),
+                        None,
+                        &configuration.registries,
+                    )
+                    .is_err()
+                {
+                    answer.refusal = Some(super::symbol::unserved_target(&owner));
+                    left_out.insert(owner);
+                    continue;
                 }
-                released.insert(address, owners);
+                match self
+                    .graph_release_candidates(resolved, &owner, &source, &address, release)
+                    .await
+                {
+                    Ok(found) => owners.extend(found),
+                    Err(error) if used => rift_tracing::warn!(
+                        component = "search",
+                        %error,
+                        "a dependency request failed; the search reads the project's edges"
+                    ),
+                    Err(error) => return Err(error),
+                }
             }
+            if let Some(manager) = unplaced
+                && answer.refusal.is_none()
+            {
+                rift_tracing::info!(
+                    component = "search",
+                    "no locked package is known to hold a searched symbol"
+                );
+                answer.refusal = Some(unplaced_address(&address, manager));
+            }
+            answer.owners.insert(address, owners);
         }
         if !left_out.is_empty() {
             rift_tracing::info!(
@@ -134,7 +222,7 @@ impl RiftMcp {
                 "search left out dependencies without one served release"
             );
         }
-        Ok((released, unserved))
+        Ok(answer)
     }
 
     async fn resolved_graph_queries(
@@ -184,10 +272,13 @@ impl RiftMcp {
                 .select_release_origin(owner, None, Some(requested))
                 .is_err()
         {
-            return Ok(Err(unavailable(SymbolUnavailableReason::ViewContext)));
+            return Ok(Err(unavailable(SymbolUnavailableReason::Selection)));
         }
-        let (released, unserved) = self
-            .released_graph_candidates(&resolved, addresses, params.revision.as_ref(), deadline)
+        let ReleasedCandidates {
+            owners: released,
+            refusal,
+        } = self
+            .released_graph_candidates(&resolved, addresses, params, deadline)
             .await?;
         let reads = Arc::clone(&resolved.published.reads);
         let requested_revision = params
@@ -214,8 +305,7 @@ impl RiftMcp {
                         .contributions()
                         .map(|row| row.identity().owner().clone())
                         .collect::<std::collections::BTreeSet<_>>();
-                    let edges = reads.edges()?;
-                    if !edges.incoming(address).is_empty() || !edges.outgoing(address).is_empty() {
+                    if has_project_edge(&reads, address)? {
                         owners.insert(address.clone());
                     }
                     owners.extend(released.get(address).into_iter().flatten().cloned());
@@ -233,9 +323,9 @@ impl RiftMcp {
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
         if queries.is_empty()
-            && let Some(owner) = unserved
+            && let Some(refusal) = refusal
         {
-            return Err(super::symbol::unserved_target(&owner));
+            return Err(refusal);
         }
         Ok(Ok((resolved, queries)))
     }
@@ -315,7 +405,7 @@ impl RiftMcp {
                 .map_err(read_failure)?
         else {
             return Ok(Json(
-                QueryReadResult::Unavailable(unavailable(SymbolUnavailableReason::ViewContext))
+                QueryReadResult::Unavailable(unavailable(SymbolUnavailableReason::Selection))
                     .into(),
             ));
         };
@@ -469,15 +559,10 @@ impl RiftMcp {
         requested_revision: Option<&rift_protocol::revision::Revision>,
         context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Result<AcquiredGraph, SearchUnavailable>, ToolFailure> {
-        let mut selected = query.adjacency_selection();
-        let local_semantics = if selected.is_none() || query.names_local_graph() {
-            query.semantic_inventory()
-        } else {
-            None
-        };
-        if local_semantics.is_some() {
-            selected = None;
-        }
+        let selected = query.adjacency_selection();
+        let reads_local = selected.is_none() || query.names_local_graph();
+        let local_semantics = reads_local.then(|| query.semantic_inventory()).flatten();
+        let selected = selected.filter(|_| local_semantics.is_none());
         let configuration = resolved
             .published
             .configuration
@@ -485,7 +570,13 @@ impl RiftMcp {
             .query;
         let exact = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.acquire_exact_graph(resolved, query, requested_revision, context)),
+            Box::pin(self.acquire_exact_graph(
+                resolved,
+                query,
+                requested_revision,
+                context,
+                deadline,
+            )),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
@@ -521,7 +612,12 @@ impl RiftMcp {
         };
         let retrieved = match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.prepare_retrievals(resolved, query, deadline)),
+            // A search of its own deadline would outlast this one, and a request to the global
+            // index that ends here leaves no failure for the next read.
+            Box::pin(
+                crate::server::LIST_DEADLINE
+                    .scope(deadline, self.prepare_retrievals(resolved, query, deadline)),
+            ),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))??
@@ -546,13 +642,8 @@ impl RiftMcp {
         }
         let reads = Arc::clone(&resolved.published.reads);
         let mut warnings = acquired.take_warnings();
-        if local_semantics.is_some() {
-            warnings.extend(reads.edge_identity_warning());
-        }
-        warnings.extend(resolved.stale.iter().cloned());
-        warnings.extend(resolved.context_pending.iter().cloned());
-        let retrieved_warnings = retrieved.iter().flat_map(|entry| &entry.result.warnings);
-        extend_warnings(&mut warnings, retrieved_warnings.cloned());
+        warnings.extend(local_semantics.and_then(|_| reads.edge_identity_warning()));
+        add_read_warnings(&mut warnings, resolved, &retrieved);
         Ok(Ok(AcquiredGraph {
             limits,
             reads,
@@ -666,6 +757,34 @@ fn accept_query_page(params: &QueryParams) -> Result<(), ToolFailure> {
     rift_server::accepted_max_results(params.max_results, rift_protocol::query::QUERY_MAX_RESULTS)
         .map_err(read_failure)?;
     Ok(())
+}
+
+/// The package or runtime `params` names, by its release or by its context.
+fn named_dependency(
+    params: &QueryParams,
+) -> Option<rift_protocol::identity::SymbolAddressNamespace> {
+    if let Some(revision) = &params.revision
+        && let rift_protocol::revision::RevisionPoint::Release(owner, _) = revision.point()
+    {
+        return Some(owner.clone());
+    }
+    (!params.context.is_local()).then(|| params.context.address_namespace())
+}
+
+/// The refusal of an address that no rule places in one of the locked packages.
+fn unplaced_address(
+    address: &rift_protocol::identity::SymbolAddress,
+    manager: &str,
+) -> ToolFailure {
+    let module = address.path().module().join("/");
+    read_failure(
+        errors::server::read_invalid()
+            .field("context")
+            .violation(format!(
+                "no locked package is known to hold `{module}`; name the package in `context`, such as `package=pkg:{manager}/<name>@<version>`"
+            ))
+            .error(),
+    )
 }
 
 /// The release source that can establish this address among the accepted dependency entries.
@@ -795,6 +914,18 @@ fn selected_query_revision(
         .flatten()
         .filter(|(revision, _)| revision == requested)
         .map(|(revision, _)| revision))
+}
+
+/// Adds what the publication and the acquired retrievals warn about.
+fn add_read_warnings(
+    warnings: &mut Vec<ReadWarning>,
+    resolved: &super::super::ResolvedWorkspace,
+    retrieved: &[AcquiredRetrieval],
+) {
+    warnings.extend(resolved.stale.iter().cloned());
+    warnings.extend(resolved.context_pending.iter().cloned());
+    let retrieved = retrieved.iter().flat_map(|entry| &entry.result.warnings);
+    extend_warnings(warnings, retrieved.cloned());
 }
 
 fn extend_warnings(target: &mut Vec<ReadWarning>, warnings: impl IntoIterator<Item = ReadWarning>) {
@@ -3293,14 +3424,14 @@ pub fn beta() {}
                 "use std::fmt;\npub struct Task;\nimpl fmt::Display for Task {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) }\n}\npub fn encode(task: &Task) -> String { task.label(); serde_json::to_string(&1).unwrap_or_default() }\n",
             ),
         ];
-        assert_external_edges(
+        Box::pin(assert_external_edges(
             &files,
             ":implements",
             &[
                 "rift://symbol/rust/serde_json#to_string",
                 "rift://symbol/rust/std/fmt#Display",
             ],
-        )
+        ))
         .await
     }
 
@@ -3317,7 +3448,7 @@ pub fn beta() {}
                 "import os\nfrom greeting.core import greet, Base\n\nclass Child(Base):\n    pass\n\ndef encode(items):\n    greet()\n    items.sort()\n    return len(os.path.join('a', 'b'))\n",
             ),
         ];
-        assert_external_edges(
+        Box::pin(assert_external_edges(
             &files,
             ":extends",
             &[
@@ -3325,7 +3456,7 @@ pub fn beta() {}
                 "rift://symbol/python/builtins#len",
                 "rift://symbol/python/greeting/core#Base",
             ],
-        )
+        ))
         .await
     }
 
@@ -3342,14 +3473,14 @@ pub fn beta() {}
                 "import { parse, ZodType } from \"zod\";\nexport class Shape implements ZodType {}\nexport function encode() { undeclared(); return parse(1); }\n",
             ),
         ];
-        assert_external_edges(
+        Box::pin(assert_external_edges(
             &files,
             ":implements",
             &[
                 "rift://symbol/typescript/zod#parse",
                 "rift://symbol/typescript/zod#ZodType",
             ],
-        )
+        ))
         .await
     }
 

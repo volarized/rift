@@ -55,6 +55,30 @@ pub(crate) trait LaneKind: Send + Sync + 'static {
     const POOL: &'static str;
 }
 
+tokio::task_local! {
+    /// Fires when the client stops waiting for the request this task answers.
+    static REQUEST_ENDED: CancellationToken;
+}
+
+/// Runs `answer`, the answer to one request whose client stops waiting when `ended` fires.
+/// The MCP library leaves the answering task running then, so the reads that
+/// [`Lane::run_while_awaited`] starts inside `answer` look at `ended` themselves.
+pub(crate) async fn answering<Output>(
+    ended: CancellationToken,
+    answer: impl Future<Output = Output>,
+) -> Output {
+    REQUEST_ENDED.scope(ended, answer).await
+}
+
+/// Waits until the client stops waiting for the request this task answers, see
+/// [`answering`]. Outside a request it waits for ever.
+pub(crate) async fn request_ended() {
+    match REQUEST_ENDED.try_with(CancellationToken::clone) {
+        Ok(ended) => ended.cancelled().await,
+        Err(_) => std::future::pending().await,
+    }
+}
+
 /// Reads and the control steps of a request.
 #[derive(Debug)]
 pub(crate) enum Read {}
@@ -154,6 +178,27 @@ impl<Kind: LaneKind> Lane<Kind> {
     {
         self.run_with_cancellation(operation, CancellationToken::new(), move |_| work())
             .await
+    }
+
+    /// Runs one operation for its caller alone. The token `work` receives fires when the
+    /// caller drops this future or its request ends, see [`answering`], and `work` looks at
+    /// it to stop early and free its permit.
+    ///
+    /// `work` must not look at the token while it fills a value other callers share, such as
+    /// a `OnceLock`: they wait for that value.
+    pub(crate) async fn run_while_awaited<Output>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
+        let awaited = REQUEST_ENDED
+            .try_with(CancellationToken::child_token)
+            .unwrap_or_default();
+        let _ends_with_the_caller = awaited.clone().drop_guard();
+        self.run_with_cancellation(operation, awaited, work).await
     }
 
     /// Waits for one of the lane's permits for `operation`, by the queue timeout, or until
@@ -564,6 +609,101 @@ mod tests {
             queued_started.load(Ordering::SeqCst),
             "queued work must start after capacity returns"
         );
+    }
+
+    /// One read held at a known point: it reports its start, waits for the release, and then
+    /// answers whether its caller still waited.
+    async fn held_read(
+        lane: super::ReadLane,
+        started: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        seen: tokio::sync::oneshot::Sender<bool>,
+    ) -> Result<(), rift_error::RiftError> {
+        lane.run_while_awaited("held read", move |awaited| {
+            let _ = started.send(());
+            let _ = release.recv();
+            let _ = seen.send(awaited.is_cancelled());
+            if awaited.is_cancelled() {
+                return errors::server::read_cancelled().fail();
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// A read whose caller is dropped while the read is held sees that at its next look, and
+    /// its permit serves the next read.
+    #[tokio::test]
+    async fn a_dropped_caller_ends_its_read_and_frees_the_permit() -> TestResult {
+        let lane = WorkerLanes::isolated(1, 60_000).read;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (seen, saw) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(held_read(lane.clone(), started, held, seen));
+        ready.await?;
+        assert_eq!(lane.operations.available_permits(), 0);
+
+        caller.abort();
+        assert!(caller.await.is_err_and(|error| error.is_cancelled()));
+        release.send(())?;
+
+        assert!(tokio::time::timeout(STEP_MAX, saw).await??);
+        tokio::time::timeout(STEP_MAX, lane.run("next read", || Ok(()))).await??;
+        Ok(())
+    }
+
+    /// The MCP library fires the request's token and leaves the answering task running: the
+    /// read ends with the request all the same.
+    #[tokio::test]
+    async fn an_ended_request_ends_its_read() -> TestResult {
+        let lane = WorkerLanes::isolated(1, 60_000).read;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (seen, saw) = tokio::sync::oneshot::channel();
+        let ended = tokio_util::sync::CancellationToken::new();
+        let caller = tokio::spawn(super::answering(
+            ended.clone(),
+            held_read(lane.clone(), started, held, seen),
+        ));
+        ready.await?;
+
+        ended.cancel();
+        release.send(())?;
+
+        assert!(tokio::time::timeout(STEP_MAX, saw).await??);
+        let error = caller.await?.expect_err("the ended request's read stops");
+        assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
+        Ok(())
+    }
+
+    /// A value two reads share is filled to its end when the caller that began it is dropped.
+    #[tokio::test]
+    async fn a_dropped_caller_leaves_the_value_it_fills_to_the_other_reads() -> TestResult {
+        let lane = WorkerLanes::isolated(2, 60_000).read;
+        let shared = Arc::new(std::sync::OnceLock::new());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (filling_lane, value) = (lane.clone(), Arc::clone(&shared));
+        let caller = tokio::spawn(async move {
+            filling_lane
+                .run_while_awaited("filling read", move |_| {
+                    value.get_or_init(|| {
+                        let _ = started.send(());
+                        let _ = held.recv();
+                        1_u8
+                    });
+                    Ok(())
+                })
+                .await
+        });
+        ready.await?;
+        caller.abort();
+        assert!(caller.await.is_err_and(|error| error.is_cancelled()));
+
+        release.send(())?;
+        let read = lane.run_while_awaited("other read", move |_| Ok(*shared.get_or_init(|| 2_u8)));
+        assert_eq!(tokio::time::timeout(STEP_MAX, read).await??, 1);
+        Ok(())
     }
 
     #[tokio::test]
