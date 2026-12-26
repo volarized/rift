@@ -4,7 +4,7 @@ use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{RustKeyword, RustSymbolKind, StaticCallee, StaticRustFieldSite};
 
-use super::{Namespace, Namespaces, path_segments};
+use super::{Namespace, Namespaces, TableName, path_segments, record_declarations};
 use crate::static_resolution::{File, Index, StaticResolution, Target, Work};
 
 impl<'source> Index<'source> {
@@ -72,6 +72,7 @@ impl<'source> Namespaces<'source> {
         let name = owner.symbol.name_range?;
         // The stored local declaration is usable only in its actual textual block.
         // A same-name declaration from a sibling block must not supply its fields.
+        record_declarations(owner.file.path.as_str());
         if owner.file.facts.static_facts().is_some_and(|facts| {
             facts.rust_local_types().iter().any(|(item, scope)| {
                 item.encloses(name)
@@ -82,13 +83,16 @@ impl<'source> Namespaces<'source> {
         }
         let mut path = self.key_path(owner)?;
         path.push(file.text(site.field)?.to_owned());
-        self.fields.get(&path).copied().flatten().filter(|field| {
-            field.file.path == owner.file.path
-                && field.symbol.container.as_deref() == Some(owner.symbol.qualified_name.as_str())
-                && self.available(*field)
-                && (RustSymbolKind::Variant.matches(owner.symbol.kind)
-                    || self.declaration_visible(file, position, *field, work))
-        })
+        self.stated(TableName::Fields, &path)
+            .target()
+            .filter(|field| {
+                field.file.path == owner.file.path
+                    && field.symbol.container.as_deref()
+                        == Some(owner.symbol.qualified_name.as_str())
+                    && self.available(*field)
+                    && (RustSymbolKind::Variant.matches(owner.symbol.kind)
+                        || self.declaration_visible(file, position, *field, work))
+            })
     }
 
     fn pattern_field_owner(

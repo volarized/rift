@@ -410,6 +410,19 @@ fn invocation<'a>(
     ))
 }
 
+/// Whether the file defines a macro with a [`Rule`]. No other definition makes an item, and
+/// the facts of the file tell this without its syntax rows.
+fn defines_rule(file: &SelectedFile<'_>, limits: SyntaxLimits) -> bool {
+    let mut macros = file.syntax.symbols().iter();
+    macros.any(|symbol| {
+        RustSymbolKind::Macro.matches(symbol.kind)
+            && symbol.name_range.is_some_and(|definition| {
+                tokens(file.source, symbol.item_range, limits)
+                    .is_some_and(|tokens| rule(&tokens, &symbol.name, definition).is_some())
+            })
+    })
+}
+
 pub(super) fn collect(
     file: &SelectedFile<'_>,
     configuration: &Configuration<'_>,
@@ -418,9 +431,11 @@ pub(super) fn collect(
     if !file.source.contains(RustKeyword::MACRO_RULES)
         || file.syntax.has_errors()
         || file.syntax.left_out_declaration_count() != 0
+        || !defines_rule(file, limits)
     {
         return Vec::new();
     }
+    // The facts of a file hold no syntax rows, so it is parsed as a whole once more.
     let source = file.syntax_source();
     let Ok(document) = RustSyntaxProvider::default().analyze(source, limits) else {
         return Vec::new();
@@ -645,4 +660,59 @@ pub(super) fn retain(
         }
     }
     retained
+}
+
+#[cfg(test)]
+mod tests {
+    use rift_core::ProjectPath;
+    use rift_syntax::{RustSyntaxProvider, SyntaxLimits, SyntaxProvider, SyntaxSource};
+
+    use super::{SelectedFile, defines_rule};
+
+    #[test]
+    fn only_a_macro_that_takes_identifiers_defines_a_rule() {
+        let key = rift_core::FileKey::released(
+            concat!(module_path!(), "::defines_a_rule").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let path = ProjectPath::new("src/lib.rs").expect("a path");
+        let limits = SyntaxLimits::default();
+        for (source, expected) in [
+            (
+                "macro_rules! made { ($name:ident) => { struct $name; } }",
+                true,
+            ),
+            (
+                "mod inner { macro_rules! made { ($($name:ident),*) => { enum E { $($name),* } } } }",
+                true,
+            ),
+            (
+                "macro_rules! read { ($value:expr) => { $value } }\n\
+                 macro_rules! made { ($name:ident) => { struct $name; } }",
+                true,
+            ),
+            ("macro_rules! read { ($value:expr) => { $value } }", false),
+            ("fn text() -> &'static str { \"macro_rules! made\" }", false),
+        ] {
+            let syntax = RustSyntaxProvider::default()
+                .analyze(
+                    SyntaxSource {
+                        path: &path,
+                        text: source,
+                        identity: Some(&key),
+                    },
+                    limits,
+                )
+                .expect("a source")
+                .into_facts();
+            let file = SelectedFile {
+                path: &path,
+                source,
+                syntax: &syntax,
+                identity: key.clone(),
+            };
+            assert_eq!(defines_rule(&file, limits), expected, "{source}");
+        }
+    }
 }

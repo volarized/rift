@@ -73,6 +73,8 @@ pub struct WorkspaceSemantics {
     rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
     binding_dependents: Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     captured_sources: captured::AdmittedSources,
+    /// The Cargo manifests of the captured workspace, held for the next publication.
+    cargo_manifests: Arc<crate::analyzer::module::CargoManifests>,
     rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
     typescript_module_cache: Option<Arc<crate::analyzer::module::TypeScriptModuleCache>>,
     definitions: Arc<owners::UnitDefinitions>,
@@ -163,6 +165,22 @@ fn file_use_runs<'a>(
     }
     if let Some((current, first)) = open {
         close(current, first..end);
+    }
+}
+
+/// Whether two publications state the same rows of one file, in the same order. A replayed
+/// row is the base's own, so most compare by address alone.
+fn same_rows<'a, Row: PartialEq + 'a>(
+    mut own: impl Iterator<Item = (FileModuleUse, &'a Row)>,
+    mut base: impl Iterator<Item = (FileModuleUse, &'a Row)>,
+) -> bool {
+    loop {
+        match (own.next(), base.next()) {
+            (None, None) => return true,
+            (Some((own_mode, own)), Some((base_mode, base)))
+                if own_mode == base_mode && (std::ptr::eq(own, base) || own == base) => {}
+            _ => return false,
+        }
     }
 }
 
@@ -411,6 +429,7 @@ impl PreparedSemantics {
             rust_crates: std::collections::BTreeMap::new(),
             binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
+            cargo_manifests: Arc::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
             definitions,
@@ -513,7 +532,11 @@ impl WorkspaceSemantics {
 
     /// The files an overlay of this publication must resolve again for `changed`: the
     /// changed, added and deleted files, the files `placed` names because the delta changes
-    /// their module placement, and the files whose recorded static pass read one of them.
+    /// their module placement, the files whose recorded static pass read one of them, and
+    /// the files that state a use of one of their declarations.
+    ///
+    /// Not every pass is recorded, so another file can answer otherwise too: the overlay
+    /// finds those with [`Self::files_stating_other_uses`] once its tree is resolved.
     ///
     /// A `root` among the changed files, a crate root, a module file or a manifest, is read
     /// by every file it places, and a pass records the read for each: it names only the
@@ -538,13 +561,13 @@ impl WorkspaceSemantics {
         if let Some(replay) = self.static_resolution.replay.as_deref() {
             readers.extend(replay.readers_of(&named).cloned());
         }
-        let rooted = roots
+        let declaring = invalidated
             .iter()
-            .filter(|path| !placed.contains(*path))
+            .chain(roots)
             .map(rift_core::ProjectPath::as_str)
             .collect::<std::collections::BTreeSet<_>>();
         readers.extend(
-            self.users_of(&rooted)
+            self.users_of(&declaring)
                 .into_iter()
                 .filter_map(|path| rift_core::ProjectPath::new(path).ok()),
         );
@@ -554,19 +577,92 @@ impl WorkspaceSemantics {
     }
 
     /// The files that state a use whose target this publication declares in one of `paths`.
-    fn users_of(&self, paths: &std::collections::BTreeSet<&str>) -> Vec<String> {
+    fn users_of(
+        &self,
+        paths: &std::collections::BTreeSet<&str>,
+    ) -> std::collections::BTreeSet<&str> {
         if paths.is_empty() {
-            return Vec::new();
+            return std::collections::BTreeSet::new();
         }
-        self.static_uses()
-            .filter(|used| {
-                used.target_source.is_some_and(|target| {
+        self.static_resolution
+            .occurrences
+            .iter()
+            .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+            .filter(|row| {
+                row.target_binding.as_ref().is_some_and(|target| {
                     target.unit().resolver().as_str() == "project"
                         && paths.contains(target.unit().key().as_str())
                 })
             })
-            .map(|used| used.source.unit().key().as_str().to_owned())
+            .map(|row| row.binding.unit().key().as_str())
             .collect()
+    }
+
+    /// The project files this publication resolved whose static rows are not those `base`
+    /// states: an overlay answers for them, and every other file reads from `base`.
+    ///
+    /// `base` is the publication this one was built after. The Rust files left to it are
+    /// not compared: their recorded passes replay, so their rows are the base's.
+    #[must_use]
+    pub fn files_stating_other_uses(
+        &self,
+        base: &Self,
+    ) -> std::collections::BTreeSet<rift_core::ProjectPath> {
+        let units = self
+            .static_use_files()
+            .keys()
+            .chain(base.static_use_files().keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        units
+            .into_iter()
+            .filter(|unit| unit.resolver().as_str() == "project")
+            .filter_map(|unit| {
+                let path = rift_core::ProjectPath::new(unit.key().as_str()).ok()?;
+                (!(self.static_resolution.rust_left_to_base.contains(&path)
+                    || same_rows(self.internal_rows(unit), base.internal_rows(unit))
+                        && same_rows(self.external_rows(unit), base.external_rows(unit))))
+                .then_some(path)
+            })
+            .collect()
+    }
+
+    /// The static rows of one file with the file module interpretation of their batch.
+    fn internal_rows<'a>(
+        &'a self,
+        unit: &rift_core::SourceUnitId,
+    ) -> impl Iterator<Item = (FileModuleUse, &'a StaticOccurrence)> + use<'a> {
+        self.use_runs(unit)
+            .iter()
+            .filter(|run| !run.external)
+            .flat_map(move |run| {
+                let rows = self.static_resolution.occurrences.range(run.rows.clone());
+                rows.iter().map(move |row| (run.mode, row))
+            })
+    }
+
+    /// The external rows of one file with the file module interpretation of their batch.
+    fn external_rows<'a>(
+        &'a self,
+        unit: &rift_core::SourceUnitId,
+    ) -> impl Iterator<
+        Item = (
+            FileModuleUse,
+            &'a crate::static_resolution::ExternalOccurrence,
+        ),
+    > + use<'a> {
+        self.use_runs(unit)
+            .iter()
+            .filter(|run| run.external)
+            .flat_map(move |run| {
+                let rows = &self.static_resolution.external[run.rows.clone()];
+                rows.iter().map(move |row| (run.mode, row))
+            })
+    }
+
+    fn use_runs(&self, unit: &rift_core::SourceUnitId) -> &[UseRun] {
+        self.static_use_files()
+            .get(unit)
+            .map_or(&[][..], Vec::as_slice)
     }
 
     /// The files and manifests whose module placement is declared by `path`'s parent: the
@@ -1087,10 +1183,20 @@ impl WorkspaceSemantics {
             edge.occurrence()
                 .is_some_and(|source| answered.contains(source.unit().key().as_str()))
         });
-        self.use_units = std::sync::OnceLock::new();
-        self.static_resolution.replay = None;
+        let answers = |unit: &rift_core::SourceUnitId| {
+            unit.resolver().as_str() != "project" || answered.contains(unit.key().as_str())
+        };
+        let mut resolution = std::mem::take(&mut self.static_resolution);
+        resolution.replay = None;
+        resolution.rust_left_to_base = std::collections::BTreeSet::new();
+        resolution.retain_units(answers);
+        self.hold_static_resolution(resolution, None);
         self.typescript_module_cache = None;
+        // The uses of a source several crates compile name their owner through its module.
+        let mut resolved_modules = std::mem::take(&mut self.captured_sources.resolved_modules);
+        resolved_modules.retain(|unit, _| answers(unit));
         self.captured_sources = captured::AdmittedSources::default();
+        self.captured_sources.resolved_modules = resolved_modules;
         self.modules.retain(|unit, _| {
             unit.resolver().as_str() != "project" || answered.contains(unit.key().as_str())
         });
@@ -1545,6 +1651,7 @@ impl WorkspaceSemantics {
             rust_crates: std::collections::BTreeMap::new(),
             binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
+            cargo_manifests: Arc::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
             definitions,
@@ -1712,6 +1819,12 @@ impl get_size2::GetSize for WorkspaceSemantics {
         bytes = bytes.saturating_add(field);
         let (captured, tracker) = self.captured_sources.retained_size(tracker);
         bytes = bytes.saturating_add(captured);
+        let (manifests, tracker) = rift_protocol::retained_arc_material(
+            &self.cargo_manifests,
+            tracker,
+            crate::analyzer::module::CargoManifests::retained_size,
+        );
+        bytes = bytes.saturating_add(manifests);
         let (namespace, tracker) = match &self.rust_module_cache {
             Some(namespace) => rift_protocol::retained_arc_material(
                 namespace,

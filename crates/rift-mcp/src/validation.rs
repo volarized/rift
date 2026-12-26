@@ -940,8 +940,9 @@ pub(crate) struct IndexValidation {
     pub(crate) preparation_rate: SyncMutex<PreparationSampler>,
     /// The publication of the main checkout this linked worktree's index is to lie over: the
     /// newest one the main checkout published for a new `HEAD`. Held until the next one
-    /// replaces it, or until a capture finds it refused; a capture whose publication lies
-    /// over another base rebases onto it.
+    /// replaces it, or until a capture finds that the index cannot lie over it. A capture
+    /// whose publication lies over another base rebases onto it, and a whole capture of a
+    /// publication that holds every file is laid over it.
     rebase_target: SyncMutex<Option<rift_index::WorkspaceBase>>,
 }
 
@@ -1434,9 +1435,26 @@ impl IndexValidation {
         (!Arc::ptr_eq(held.index(), target.index())).then_some(target)
     }
 
-    /// Drops `refused`, a target derived under other inputs than this worktree's index,
-    /// unless a newer one replaced it. The index stays over the base it lies over, and the
-    /// next edit reads the files it names, until the main checkout records another target.
+    /// The base a worktree whose index holds every file is to be laid over at its next
+    /// whole capture. The worktree is not asked to capture for it, as its index holds no
+    /// former base in memory.
+    pub(crate) fn whole_index_target(
+        &self,
+        previous: &PublishedWorkspace,
+    ) -> Option<rift_index::WorkspaceBase> {
+        if previous.preparation.is_some() || previous.reads.workspace_index().base().is_some() {
+            return None;
+        }
+        self.rebase_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Drops `refused`, a target this worktree's index cannot lie over: one derived under
+    /// other inputs, or one that shares less than half of the tree. A newer target that
+    /// replaced it stays. The index stays as it is, and the next edit reads the files it
+    /// names, until the main checkout records another target.
     fn drop_refused_target(&self, refused: &rift_index::WorkspaceBase) {
         let mut target = self
             .rebase_target
@@ -3099,8 +3117,25 @@ impl<'request> RebaseTarget<'request> {
         Some(Self { base, observation })
     }
 
-    /// Records that the worktree's index cannot lie over this base. Both indexes keep the
-    /// inputs they were derived under, so a later capture would be refused as well.
+    /// The target recorded for the worktree whose whole capture `request` describes, when
+    /// its publication holds every file.
+    fn recorded_for_whole_index(request: &'request RebuildRequest) -> Option<Self> {
+        let observation = request.observation.as_ref()?;
+        let previous = request.previous.as_deref()?;
+        let base = observation.upgrade()?.whole_index_target(previous)?;
+        Some(Self { base, observation })
+    }
+
+    /// Whether `reads` answer from an index that lies over this base.
+    fn holds(&self, reads: &ReadService) -> bool {
+        reads
+            .workspace_index()
+            .base()
+            .is_some_and(|held| Arc::ptr_eq(held.index(), self.base.index()))
+    }
+
+    /// Records that the worktree's index cannot lie over this base: a later capture would
+    /// be refused, or built whole, as well.
     fn refused(&self) {
         if let Some(validation) = self.observation.upgrade() {
             validation.drop_refused_target(&self.base);
@@ -3151,6 +3186,12 @@ fn build_workspace_candidate_with_cache(
     } else {
         request.change_set(root, &configuration)
     };
+    // One whose index holds every file takes the base with a capture that is whole anyway.
+    let rebase = rebase.or_else(|| {
+        matches!(change_set, ChangeSet::Full)
+            .then(|| RebaseTarget::recorded_for_whole_index(request))
+            .flatten()
+    });
     let running = RunningCapture::new(request);
     let cancelled = || request.cancellation.is_cancelled() || running.is_superseded();
     let captured = match &change_set {
@@ -3265,7 +3306,9 @@ fn complete_visible_keys(
 /// files that moved.
 ///
 /// A `rebase` target the publication's index refuses is dropped, and the capture goes on as
-/// one without a target.
+/// one without a target. A target the rebuilt index does not lie over, because it shares
+/// less than half of the tree, is dropped as well: kept, it would make every later capture
+/// a whole one.
 fn whole_workspace_candidate(
     root: &Path,
     limits: WorkspaceIndexLimits,
@@ -3288,7 +3331,7 @@ fn whole_workspace_candidate(
                 (&visibility, &text_inclusion, &languages),
                 cancelled,
             )?;
-            if rebased.is_none() {
+            if !rebased.as_ref().is_some_and(|reads| target.holds(reads)) {
                 target.refused();
             }
             rebased
@@ -5313,6 +5356,9 @@ async fn prepare_initial_workspace_steps(
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
     if current.preparation.is_none() {
+        if let Some(peers) = &context.peers {
+            peers.main_prepared(&context.root).await;
+        }
         start_dependency_context_read(context, &current);
         if let Some(population) = &context.population {
             population.request(current);

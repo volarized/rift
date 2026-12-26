@@ -7,7 +7,9 @@ use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticRustValueRead};
 
-use super::{Namespace, Namespaces, is_value_binding, path_segments, replaced_item_use};
+use super::{
+    Namespace, Namespaces, is_value_binding, path_segments, record_declarations, replaced_item_use,
+};
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
 
 impl<'source> Index<'source> {
@@ -26,29 +28,19 @@ impl<'source> Index<'source> {
     }
 
     /// Resolves authored argument value paths after the established edge passes.
-    pub(in crate::static_resolution) fn resolve_rust_argument_values(
+    pub(super) fn rust_argument_values(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self
-            .resolution_files()
-            .filter(|file| !file.facts.rust_argument_value_reads().is_empty())
-        {
-            work.charge();
-            let candidates =
-                file.facts
-                    .rust_argument_value_reads()
-                    .iter()
-                    .map(|&range| StaticRustValueRead {
-                        range,
-                        pattern: false,
-                        plain_let: false,
-                    });
-            self.rust_value_candidates(file, candidates, work, result);
-        }
-        result.rust_argument_value_start = (result.occurrences.len() != start).then_some(start);
+        let reads = file.facts.rust_argument_value_reads().iter();
+        let candidates = reads.map(|&range| StaticRustValueRead {
+            range,
+            pattern: false,
+            plain_let: false,
+        });
+        self.rust_value_candidates(file, candidates, work, result);
     }
 
     fn rust_value_candidates(
@@ -371,6 +363,7 @@ fn shadows_value(kind: StaticBindingKind) -> bool {
 }
 
 fn value_constructor(target: Target<'_>) -> bool {
+    record_declarations(target.file.path.as_str());
     target.symbol.body_range.is_none_or(|body| {
         usize::try_from(body.start)
             .ok()

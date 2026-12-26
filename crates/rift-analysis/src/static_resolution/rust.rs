@@ -1,17 +1,20 @@
 //! Resolves Rust paths admitted by the captured crate and module inventory.
 
 mod deref;
-mod emissions;
 mod extern_crates;
 mod field_sites;
 mod imports;
+mod late;
 mod local_crates;
 mod macro_calls;
 pub(super) use macro_calls::admit_macro_imports;
 mod members;
+mod module_selection;
 mod receivers;
 mod references;
 mod returns;
+mod sorted_map;
+mod stated_rows;
 mod value_reads;
 
 /// Nested receiver lookups one site recurses through. The recursion follows initializers,
@@ -22,6 +25,7 @@ use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use rift_core::ProjectPath;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
@@ -30,11 +34,20 @@ use rift_syntax::{
 };
 
 use self::receivers::ArgumentSite;
+use super::replay::askers::Stage;
+use super::replay::changed_rows::ChangedRows;
+use super::replay::is_rust_module;
+use super::replay::lookups::{Cell, Row, Table, TableName, record_declarations, record_module};
 use super::{Binding, File, StaticSource, Target, Work};
-pub(super) use emissions::{Emissions, FileEmissions, PriorEmissions};
+use crate::analyzer::module::{CargoTargets, ManifestChanges};
 pub(super) use imports::Imports;
+pub(super) use late::{RustLate, RustLateInputs, RustLibraryRoot};
 pub(super) use members::PreparedMembers;
+pub(super) use module_selection::ModuleSelection;
+use module_selection::Reselected;
 pub(super) use returns::PreparedReturns;
+pub(super) use stated_rows::StatedRows;
+use stated_rows::{FileModulePaths, Placed, Restated, STATED, Sources, Stated};
 
 /// Whether an item that a replaced prelude attribute adds to a block can take the path
 /// written at `path`. Such an item captures only the first segment of a relative path:
@@ -92,54 +105,56 @@ impl<'source> ReadCrate<'source> {
 }
 
 /// Qualified Rust declarations grouped by their admitted crate and module path.
-#[derive(Default)]
+///
+/// The passes over one file are replayed while everything they read holds, so each lookup is
+/// recorded. A row that several files decide is in a [`Table`] or in `stated`, whose lookups
+/// record it. The other fields need none: `shared_files` and `placed` follow from the
+/// placements of the shared sources, which a replay compares as a whole; no pass reads
+/// `crate_roots`; `calls` and `bounds` state one file each, which the pass reads through
+/// `source_files` or records with [`record_declarations`].
 pub(super) struct Namespaces<'source> {
-    files: BTreeMap<&'source str, FileModulePaths<'source>>,
-    shared_files: BTreeMap<(&'source str, &'source SymbolAddress), FileModulePaths<'source>>,
+    /// What each file states by itself. The tables no later stage adds to are read here.
+    pub(super) stated: Arc<StatedRows>,
+    shared_files: BTreeMap<(&'source str, &'source SymbolAddress), FileModulePaths>,
+    placed: Placed<'source>,
     /// The file scopes where type aliases declare their right-hand types.
     source_files: super::replay::Files<'source>,
-    values: BTreeMap<Vec<String>, Option<Target<'source>>>,
-    constants_and_statics: BTreeMap<Vec<String>, Option<Target<'source>>>,
-    types: BTreeMap<Vec<String>, Option<Target<'source>>>,
-    structural_types: BTreeMap<(String, String), Option<Target<'source>>>,
-    methods: BTreeMap<Vec<String>, Vec<Method<'source>>>,
-    members: BTreeMap<Vec<String>, Option<Target<'source>>>,
-    fields: BTreeMap<Vec<String>, Option<Target<'source>>>,
-    exported_macros: BTreeMap<Vec<String>, Option<Target<'source>>>,
+    values: Table<Vec<String>, Option<Target<'source>>>,
+    types: Table<Vec<String>, Option<Target<'source>>>,
+    methods: Table<Vec<String>, Vec<Method<'source>>>,
+    members: Table<Vec<String>, Option<Target<'source>>>,
     calls: BTreeMap<&'source str, StaticCallLookup<'source>>,
-    field_types: BTreeMap<Vec<String>, FieldType<'source>>,
+    field_types: Table<Vec<String>, FieldType<'source>>,
     /// The nominal type of each field of a file in each other crate that declares it, by
     /// the position of that crate among the file's crate contexts.
-    context_field_types: BTreeMap<(&'source str, usize, ByteRange), FieldType<'source>>,
+    context_field_types: Table<(&'source str, usize, ByteRange), FieldType<'source>>,
     bounds: BTreeMap<(&'source str, ByteRange), Vec<ByteRange>>,
-    unavailable: BTreeSet<(&'source str, ByteRange)>,
-    return_owners: BTreeMap<(&'source str, ByteRange), CallableReturn<'source>>,
+    return_owners: Table<(&'source str, ByteRange), CallableReturn<'source>>,
     /// The return owners of each shared placement, read in the crate of that placement.
     shared_return_owners:
-        BTreeMap<(&'source str, &'source SymbolAddress, ByteRange), CallableReturn<'source>>,
+        Table<(&'source str, &'source SymbolAddress, ByteRange), CallableReturn<'source>>,
     /// The return owners of each file in each other crate that declares it, by the
     /// position of that crate among the file's crate contexts.
-    context_return_owners: BTreeMap<(&'source str, usize, ByteRange), CallableReturn<'source>>,
-    local_deref: BTreeMap<deref::WrapperKey<'source>, Option<deref::Implementation<'source>>>,
-    referents: BTreeMap<(&'source str, ByteRange), (Target<'source>, Target<'source>)>,
-    conditional_modules: BTreeSet<Vec<String>>,
-    inactive_modules: BTreeSet<Vec<String>>,
-    /// Module path of each selected file.
-    bases: BTreeSet<Vec<String>>,
-    modules: BTreeMap<Vec<String>, Option<Target<'source>>>,
-    /// The files at the root of each crate name's module tree.
-    root_files: BTreeMap<String, BTreeSet<&'source str>>,
+    context_return_owners: Table<(&'source str, usize, ByteRange), CallableReturn<'source>>,
+    local_deref: Table<deref::WrapperKey<'source>, Option<deref::Implementation<'source>>>,
+    referents: Table<(&'source str, ByteRange), (Target<'source>, Target<'source>)>,
     /// The crate root of each crate name and each target crate key: `None` when library
     /// roots of several packages share the name.
     crate_roots: BTreeMap<String, Option<&'source str>>,
+    single_roots: Table<String, local_crates::SingleRoot>,
     /// The crate keys of the files of a target that shares its crate name with another
-    /// crate, its own first: see [`local_crates::crate_modules`].
-    crate_keys: BTreeMap<&'source str, Vec<String>>,
-    /// The module paths of a file in each crate that declares it other than its own, in
-    /// the order of its crate keys after the first.
-    crate_contexts: BTreeMap<&'source str, Vec<FileModulePaths<'source>>>,
+    /// crate, its own first: see [`module_selection`].
+    crate_keys: Table<&'source str, Vec<String>>,
     local_crates: local_crates::LocalCrates,
-    pub(super) emissions: Arc<Emissions>,
+    pub(super) module_selection: Arc<ModuleSelection>,
+    pub(super) cargo_targets: Arc<CargoTargets>,
+    /// What the module selection decided differently for single files; `None` when it was
+    /// built from every file.
+    reselected: Option<Reselected>,
+    /// The rows that differ from the earlier publication's, for each table updated from it.
+    pub(super) changed_rows: Arc<ChangedRows>,
+    /// The files whose stated rows are those of the earlier publication.
+    pub(super) reused_module_files: usize,
     pub(super) imports: Arc<Imports>,
     pub(super) reused_imports: bool,
     pub(super) member_types: Option<Arc<PreparedMembers>>,
@@ -148,24 +163,104 @@ pub(super) struct Namespaces<'source> {
     pub(super) reused_returns: bool,
 }
 
+impl Default for Namespaces<'_> {
+    fn default() -> Self {
+        Self {
+            stated: Arc::default(),
+            shared_files: BTreeMap::new(),
+            placed: Placed::new(),
+            source_files: super::replay::Files::default(),
+            values: Table::new(TableName::Values),
+            types: Table::new(TableName::Types),
+            methods: Table::new(TableName::Methods),
+            members: Table::new(TableName::Members),
+            calls: BTreeMap::new(),
+            field_types: Table::new(TableName::FieldTypes),
+            context_field_types: Table::new(TableName::ContextFieldTypes),
+            bounds: BTreeMap::new(),
+            return_owners: Table::new(TableName::ReturnOwners),
+            shared_return_owners: Table::new(TableName::SharedReturnOwners),
+            context_return_owners: Table::new(TableName::ContextReturnOwners),
+            local_deref: Table::new(TableName::LocalDeref),
+            referents: Table::new(TableName::Referents),
+            crate_roots: BTreeMap::new(),
+            single_roots: Table::new(TableName::CrateRoots),
+            crate_keys: Table::new(TableName::CrateKeys),
+            local_crates: local_crates::LocalCrates::default(),
+            module_selection: Arc::default(),
+            cargo_targets: Arc::default(),
+            reselected: None,
+            changed_rows: Arc::default(),
+            reused_module_files: 0,
+            imports: Arc::default(),
+            reused_imports: false,
+            member_types: None,
+            reused_member_types: false,
+            returns: None,
+            reused_returns: false,
+        }
+    }
+}
+
+/// The module files each crate selected in the earlier publication, with what differs since.
+pub(super) struct PriorModules<'previous> {
+    pub(super) selection: &'previous Arc<ModuleSelection>,
+    pub(super) targets: &'previous Arc<CargoTargets>,
+    pub(super) stated: &'previous Arc<StatedRows>,
+    /// The Rust files that were added, removed or changed, those with another
+    /// configuration or other placements included.
+    pub(super) changed: Vec<ProjectPath>,
+    pub(super) manifests: ManifestChanges,
+}
+
 /// Checked preparations from the same Rust source set and namespace.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(super) struct PreparedRust<'previous> {
-    pub(super) emissions: Option<PriorEmissions<'previous>>,
+    pub(super) modules: Option<PriorModules<'previous>>,
     pub(super) imports: Option<&'previous Arc<Imports>>,
     pub(super) member_types: Option<&'previous Arc<PreparedMembers>>,
     pub(super) returns: Option<&'previous Arc<PreparedReturns>>,
-}
-
-struct FileModulePaths<'source> {
-    base: Vec<String>,
-    inline: Vec<(&'source SyntaxSymbol, Vec<String>)>,
 }
 
 #[derive(Clone, Copy)]
 struct Method<'source> {
     target: Target<'source>,
     implementation: &'source rift_syntax::StaticInherentImpl,
+}
+
+fn path_cells(path: &[String], cells: &mut Vec<Cell>) {
+    cells.push(Cell::Count(path.len()));
+    cells.extend(path.iter().map(|part| Cell::text(part)));
+}
+
+/// The implementation header is read only after [`Namespaces::methods_at`] recorded the
+/// file of the method.
+impl Row for Method<'_> {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        self.target.cells(cells);
+    }
+}
+
+impl Row for ReadCrate<'_> {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        cells.push(Cell::text(self.path));
+        cells.push(self.context.map_or(Cell::Nothing, Cell::Count));
+    }
+}
+
+impl Row for CallableReturn<'_> {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        self.owner.cells(cells);
+        cells.push(Cell::Range(self.written));
+        self.ended.cells(cells);
+    }
+}
+
+impl Row for FieldType<'_> {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        self.owner.cells(cells);
+        self.ended.cells(cells);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -234,6 +329,31 @@ struct FieldType<'source> {
 }
 
 impl<'source> Namespaces<'source> {
+    /// The table with this name, when it is one of these. The others are read as the files
+    /// state them, and `changed_rows` names their differing rows.
+    pub(super) fn table(&self, name: TableName) -> Option<&dyn super::replay::lookups::Answering> {
+        let table: &dyn super::replay::lookups::Answering = match name {
+            TableName::Values => &self.values,
+            TableName::Types => &self.types,
+            TableName::Methods => &self.methods,
+            TableName::Members => &self.members,
+            TableName::FieldTypes => &self.field_types,
+            TableName::ContextFieldTypes => &self.context_field_types,
+            TableName::ReturnOwners => &self.return_owners,
+            TableName::SharedReturnOwners => &self.shared_return_owners,
+            TableName::ContextReturnOwners => &self.context_return_owners,
+            TableName::LocalDeref => &self.local_deref,
+            TableName::Referents => &self.referents,
+            TableName::Imports => &self.imports.named,
+            TableName::CrateRoots => &self.single_roots,
+            TableName::CrateKeys => &self.crate_keys,
+            TableName::LinkingCrates => &self.local_crates.linking,
+            TableName::CrateDependencies => &self.local_crates.dependencies,
+            _ => return None,
+        };
+        Some(table)
+    }
+
     pub(super) fn edge_type_target(
         &self,
         file: &File<'source>,
@@ -289,11 +409,9 @@ impl<'source> Namespaces<'source> {
         if file.text(range)?.starts_with('(') {
             let crate_name = self.module(file, range.start, work)?.first()?.clone();
             let name = file.text(range)?.split_whitespace().collect::<String>();
+            work.charge();
             return self
-                .structural_types
-                .get(&(crate_name, name))
-                .copied()
-                .flatten()
+                .structural_type(&crate_name, &name)
                 .filter(|target| self.available(*target))
                 .map(read);
         }
@@ -438,6 +556,10 @@ impl<'source> Namespaces<'source> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass builds every table of the Rust files"
+    )]
     pub(super) fn new(
         files: &Arc<BTreeMap<&'source str, File<'source>>>,
         shared: &'source [StaticSource<'source>],
@@ -450,64 +572,90 @@ impl<'source> Namespaces<'source> {
             source_files: super::replay::Files(Arc::clone(files)),
             ..Self::default()
         };
+        let PreparedRust {
+            modules,
+            imports: prior_imports,
+            member_types: prior_member_types,
+            returns: prior_returns,
+        } = previous;
         let files = files.as_ref();
-        let targets = crate::analyzer::module::cargo_targets(input, files);
+        let targets = Arc::new(crate::analyzer::module::cargo_targets(input, files));
+        namespaces.cargo_targets = Arc::clone(&targets);
+        let modules = modules.map(|modules| PriorModules {
+            manifests: modules.manifests.with_targets(modules.targets, &targets),
+            ..modules
+        });
+        if let Some(modules) = &modules {
+            rift_tracing::info!(
+                component = "analysis",
+                operation = "analysis.static_rust_manifests",
+                packages = modules.manifests.packages().len(),
+                roots = modules.manifests.roots().len(),
+                files = modules.changed.len(),
+                "Compared the Cargo manifests with the earlier publication"
+            );
+        }
         rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_rust_modules",
             {
-                let alternatives = rift_tracing::traced!(
+                let selection = rift_tracing::traced!(
                     component = "analysis",
                     operation = "analysis.static_rust_module_selection",
+                    { namespaces.select_modules(input, files, &targets, work, modules.as_ref()) }
+                );
+                rift_tracing::info!(
+                    component = "analysis",
+                    operation = "analysis.static_rust_module_selection",
+                    updated = namespaces.reselected.is_some(),
+                    rekeyed = namespaces
+                        .reselected
+                        .as_ref()
+                        .map_or(0, |reselected| reselected.keys.len()),
+                    "Selected the module files of each crate"
+                );
+                namespaces.module_selection = selection;
+                rift_tracing::traced!(
+                    component = "analysis",
+                    operation = "analysis.static_rust_stated_rows",
                     {
-                        let chain = unadmitted_chain_modules(files, work);
-                        let (alternatives, keys) =
-                            local_crates::crate_modules(input, files, chain, &targets, work);
-                        namespaces.crate_keys = keys;
-                        alternatives
+                        let previous = modules
+                            .as_ref()
+                            .map(|modules| (modules.stated, modules.changed.as_slice()));
+                        namespaces.place_shared(files, shared);
+                        namespaces.state_rows(files, admitted_binding, work, previous);
                     }
                 );
-                let mut emissions = Emissions::default();
-                for file in files
-                    .values()
-                    .filter(|file| file.language == Some(ShippedLanguage::Rust))
-                {
-                    if alternatives.contains(file.document.path.as_str()) {
-                        continue;
-                    }
-                    namespaces.index_file(
-                        file,
-                        admitted_binding,
-                        work,
-                        previous.emissions,
-                        shared.is_empty() && input.namespace().is_local(),
-                        &mut emissions,
-                    );
-                }
-                namespaces.emissions = Arc::new(emissions);
-                for document in shared {
-                    if let Some(file) = files.get(document.path.as_str()) {
-                        namespaces.index_shared(document, file, admitted_binding, work);
-                    }
-                }
             }
         );
         rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_rust_imports",
             {
-                namespaces.crate_roots =
-                    local_crates::crate_roots(std::mem::take(&mut namespaces.root_files), work);
+                let roots = namespaces.stated.roots().iter().map(|(name, roots)| {
+                    let roots = roots
+                        .iter()
+                        .filter_map(|path| files.get_key_value(path.as_str()))
+                        .map(|(&path, _)| path);
+                    (name.clone(), roots.collect())
+                });
+                namespaces.crate_roots = local_crates::crate_roots(roots.collect(), work);
+                for (name, root) in &namespaces.crate_roots {
+                    let single = local_crates::SingleRoot(root.is_some());
+                    namespaces.single_roots.insert(name.clone(), single);
+                }
                 namespaces.local_crates = local_crates::LocalCrates::from_manifests(
                     input,
                     &namespaces.crate_roots,
                     &targets,
-                    &namespaces.crate_keys,
+                    namespaces.crate_keys.prepared_rows(),
                     files,
                     work,
                 )?;
                 let (imports, reused) =
-                    Imports::prepare(&mut namespaces, files, work, previous.imports)?;
+                    Imports::prepare(&mut namespaces, files, work, prior_imports)?;
+                namespaces.types.set_stage(Stage::FINISHED);
+                namespaces.values.set_stage(Stage::FINISHED);
                 namespaces.imports = imports;
                 namespaces.reused_imports = reused;
             }
@@ -515,12 +663,135 @@ impl<'source> Namespaces<'source> {
         namespaces.prepare_members(
             files,
             work,
-            previous,
+            (prior_member_types, prior_returns),
             shared.is_empty() && input.namespace().is_local(),
         )?;
         namespaces.index_shared_members(shared, input, admitted_binding, work);
         namespaces.index_context_returns(files, input, admitted_binding, work);
         Some(namespaces)
+    }
+
+    /// Selects the module files each crate compiles, from the earlier selection when there
+    /// is one, and takes over the crate keys of the files.
+    fn select_modules(
+        &mut self,
+        input: &crate::ModulePlacementInput<'_>,
+        files: &BTreeMap<&'source str, File<'source>>,
+        targets: &BTreeMap<String, crate::analyzer::module::CargoTarget>,
+        work: &mut Work,
+        previous: Option<&PriorModules<'_>>,
+    ) -> Arc<ModuleSelection> {
+        let roots = local_crates::target_root_keys(input, files, targets, work);
+        let held = previous.map(|modules| (modules.selection.as_ref(), modules.changed.as_slice()));
+        let (selection, reselected) = ModuleSelection::updated(held, files, roots);
+        // Every test that publishes twice compares the update with a selection built from
+        // every file.
+        #[cfg(test)]
+        if let Some((_, changed)) = held {
+            let roots = local_crates::target_root_keys(input, files, targets, &mut Work::new());
+            assert_eq!(
+                selection,
+                ModuleSelection::updated(None, files, roots).0,
+                "the module selection after a change of {changed:?}"
+            );
+        }
+        self.reselected = held.map(|_| reselected);
+        work.used = work.used.saturating_add(selection.used());
+        let keys = selection.keys().filter_map(|(path, keys)| {
+            let (&path, _) = files.get_key_value(path.as_str())?;
+            Some((path, keys.clone()))
+        });
+        self.crate_keys.set_rows(keys.collect());
+        Arc::new(selection)
+    }
+
+    /// Takes over what the files state by themselves: from the earlier rows where there
+    /// are some, except for the files that differ, have other crate keys or other
+    /// placements, or are left out or admitted now and were not. The tables later stages
+    /// add to start with these rows.
+    fn state_rows(
+        &mut self,
+        files: &BTreeMap<&'source str, File<'source>>,
+        admitted: &impl Fn(Target<'source>) -> bool,
+        work: &mut Work,
+        previous: Option<(&Arc<StatedRows>, &[ProjectPath])>,
+    ) {
+        let rust = |file: &&File<'source>| file.language == Some(ShippedLanguage::Rust);
+        let every = || {
+            let rust = files.values().filter(rust);
+            rust.map(|file| file.document.path.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let keyed = self.crate_keys.prepared_rows();
+        let state = |path: &ProjectPath| {
+            let Some(file) = files.get(path.as_str()).filter(rust) else {
+                return Restated::default();
+            };
+            let keys = keyed.get(path.as_str()).map(Vec::as_slice);
+            let selected = !self.module_selection.leaves_out(path.as_str());
+            let placed = self
+                .placed
+                .get(path.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            Restated::of(file, placed, (keys, selected), admitted)
+        };
+        let sources = Sources {
+            files,
+            placed: &self.placed,
+        };
+        let (stated, changed, restated) =
+            if let (Some((held, changed)), Some(reselected)) = (previous, &self.reselected) {
+                let touched = changed
+                    .iter()
+                    .chain(reselected.keys.keys())
+                    .chain(&reselected.admission)
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                let stated = StatedRows::updated(Some(held), &touched, state);
+                let rows = stated.changed_since(held, &touched, sources);
+                // Every test that publishes twice compares the update with rows stated by
+                // every file.
+                #[cfg(test)]
+                stated.check_update(
+                    &StatedRows::updated(None, &every(), state),
+                    (held, &rows),
+                    &touched,
+                    sources,
+                );
+                let restated = touched.iter().filter(|path| stated.has(path)).count();
+                (stated, rows, restated)
+            } else {
+                let stated = StatedRows::updated(None, &every(), state);
+                let restated = stated.file_count();
+                (stated, ChangedRows::default(), restated)
+            };
+        work.used = work.used.saturating_add(stated.used());
+        rift_tracing::info!(
+            component = "analysis",
+            operation = "analysis.static_rust_stated_rows",
+            files = stated.file_count(),
+            restated,
+            changed_rows = changed.len(),
+            "Stated the rows of the Rust files"
+        );
+        self.reused_module_files = stated.file_count().saturating_sub(restated);
+        self.stated = Arc::new(stated);
+        self.changed_rows = Arc::new(changed);
+        self.start_tables();
+    }
+
+    /// Fills the tables later stages add to with the stated rows.
+    fn start_tables(&mut self) {
+        let types = self.bound_rows(TableName::Types).collect();
+        let values = self.bound_rows(TableName::Values).collect();
+        let members = self.bound_rows(TableName::Members).collect();
+        let methods = self.bound_methods().collect();
+        self.types.set_rows(types);
+        self.types.set_stage(STATED);
+        self.values.set_rows(values);
+        self.values.set_stage(STATED);
+        self.members.set_rows(members);
+        self.methods.set_rows(methods);
     }
 
     /// Adds the inherent methods and associated functions of each shared source under the
@@ -607,15 +878,14 @@ impl<'source> Namespaces<'source> {
         admitted_binding: &impl Fn(Target<'source>) -> bool,
         work: &mut Work,
     ) {
-        if self.crate_contexts.is_empty() {
+        let contexts = self
+            .crate_context_files()
+            .map(|path| (path, self.crate_context_count(path)))
+            .collect::<Vec<_>>();
+        if contexts.is_empty() {
             return;
         }
         let configurations = crate::analyzer::module::RustConfigurations::new(input);
-        let contexts = self
-            .crate_contexts
-            .iter()
-            .map(|(&path, contexts)| (path, contexts.len()))
-            .collect::<Vec<_>>();
         for (path, count) in contexts {
             work.charge();
             let Some(primary) = files.get(path) else {
@@ -764,7 +1034,10 @@ impl<'source> Namespaces<'source> {
         &mut self,
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
-        previous: PreparedRust<'_>,
+        (prior_member_types, prior_returns): (
+            Option<&Arc<PreparedMembers>>,
+            Option<&Arc<PreparedReturns>>,
+        ),
         capture: bool,
     ) -> Option<()> {
         rift_tracing::traced!(
@@ -774,7 +1047,7 @@ impl<'source> Namespaces<'source> {
                 let (member_types, reused) = rift_tracing::traced!(
                     component = "analysis",
                     operation = "analysis.static_rust_member_types",
-                    { PreparedMembers::prepare(self, files, work, previous.member_types, capture) }
+                    { PreparedMembers::prepare(self, files, work, prior_member_types, capture) }
                 )?;
                 self.member_types = member_types;
                 self.reused_member_types = reused;
@@ -786,7 +1059,7 @@ impl<'source> Namespaces<'source> {
                 let (returns, reused) = rift_tracing::traced!(
                     component = "analysis",
                     operation = "analysis.static_rust_returns",
-                    { PreparedReturns::prepare(self, files, work, previous.returns, capture) }
+                    { PreparedReturns::prepare(self, files, work, prior_returns, capture) }
                 );
                 self.returns = returns;
                 self.reused_returns = reused;
@@ -965,7 +1238,7 @@ impl<'source> Namespaces<'source> {
         mut relocations: Option<&mut members::Relocations>,
     ) -> Option<()> {
         let mut members = BTreeMap::new();
-        for (path, target) in std::mem::take(&mut self.members) {
+        for (path, target) in self.members.take_rows() {
             work.charge();
             let canonical = if let Some(target) = target {
                 let file = files.get(target.file.path.as_str())?;
@@ -989,7 +1262,7 @@ impl<'source> Namespaces<'source> {
                 .and_modify(|entry| *entry = None)
                 .or_insert(target);
         }
-        self.members = members;
+        self.members.set_rows(members);
         Some(())
     }
 
@@ -1000,7 +1273,7 @@ impl<'source> Namespaces<'source> {
         mut relocations: Option<&mut members::Relocations>,
     ) -> Option<()> {
         let mut methods = BTreeMap::<_, Vec<_>>::new();
-        for (path, candidates) in std::mem::take(&mut self.methods) {
+        for (path, candidates) in self.methods.take_rows() {
             for method in candidates {
                 work.charge();
                 let file = files.get(method.target.file.path.as_str())?;
@@ -1023,7 +1296,7 @@ impl<'source> Namespaces<'source> {
                 }
             }
         }
-        self.methods = methods;
+        self.methods.set_rows(methods);
         Some(())
     }
 
@@ -1033,7 +1306,7 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<()> {
         let mut types = BTreeMap::new();
-        for (path, target) in &self.fields {
+        for (path, target) in self.bound_rows(TableName::Fields) {
             work.charge();
             let Some(target) = target.filter(|target| {
                 RustSymbolKind::Field.matches(target.symbol.kind) && self.available(*target)
@@ -1042,10 +1315,10 @@ impl<'source> Namespaces<'source> {
             };
             let file = files.get(target.file.path.as_str())?;
             if let Some(declared) = self.declared_field_type(file, target, work) {
-                types.insert(path.clone(), declared);
+                types.insert(path, declared);
             }
         }
-        self.field_types = types;
+        self.field_types.set_rows(types);
         Some(())
     }
 
@@ -1096,52 +1369,23 @@ impl<'source> Namespaces<'source> {
         Some((read.owner, read.ended.unwrap_or(declared)))
     }
 
-    fn index_shared(
+    /// Takes in the other placements of each file several crates compile.
+    fn place_shared(
         &mut self,
-        document: &'source StaticSource<'source>,
-        physical: &File<'source>,
-        admitted_binding: &impl Fn(Target<'source>) -> bool,
-        work: &mut Work,
+        files: &BTreeMap<&'source str, File<'source>>,
+        shared: &'source [StaticSource<'source>],
     ) {
-        let base = document.placement.module_path();
-        self.bases.insert(base.to_vec());
-        if let Some(module) = document.placement.module() {
-            self.shared_files.insert(
-                (document.path.as_str(), module),
-                FileModulePaths {
-                    base: base.to_vec(),
+        for document in shared {
+            let Some((&path, _)) = files.get_key_value(document.path.as_str()) else {
+                continue;
+            };
+            self.placed.entry(path).or_default().push(document);
+            if let Some(module) = document.placement.module() {
+                let paths = FileModulePaths {
+                    base: document.placement.module_path().to_vec(),
                     inline: Vec::new(),
-                },
-            );
-        }
-        for symbol in document.facts.symbols() {
-            work.charge();
-            if symbol.container.is_some()
-                || !physical.is_module_item(symbol)
-                || physical.conditional(symbol.item_range)
-            {
-                continue;
-            }
-            let target = Target {
-                file: document,
-                symbol,
-            };
-            let Some(path) = self.key_path(target) else {
-                continue;
-            };
-            if !admitted_binding(target) {
-                continue;
-            }
-            if RustSymbolKind::Constant.matches(symbol.kind)
-                || RustSymbolKind::Static.matches(symbol.kind)
-            {
-                insert(&mut self.constants_and_statics, path, target);
-            } else if symbol.kinds.contains(&SymbolKind::Type)
-                && !RustSymbolKind::Module.matches(symbol.kind)
-            {
-                insert(&mut self.types, path, target);
-            } else if RustSymbolKind::Function.matches(symbol.kind) {
-                insert(&mut self.values, path, target);
+                };
+                self.shared_files.insert((path, module), paths);
             }
         }
     }
@@ -1248,8 +1492,8 @@ impl<'source> Namespaces<'source> {
         let scope = namespace
             .inline
             .iter()
-            .find(|(_, inline)| inline.as_slice() == path)
-            .and_then(|(symbol, _)| symbol.body_range)
+            .find(|inline| inline.path.as_slice() == path)
+            .map(|inline| inline.body)
             .map_or(
                 rift_syntax::ScopeRange::File,
                 rift_syntax::ScopeRange::Inner,
@@ -1419,20 +1663,10 @@ impl<'source> Namespaces<'source> {
         for base in [module, module.get(..1)?] {
             let mut prefix = base.to_vec();
             prefix.push(head.clone());
-            let from = || prefix.clone()..;
-            let starts = |path: &Vec<String>| path.starts_with(&prefix);
-            if self.modules.contains_key(&prefix)
-                || self.bases.range(from()).next().is_some_and(starts)
-                || self
-                    .types
-                    .range(from())
-                    .next()
-                    .is_some_and(|row| starts(row.0))
-                || self
-                    .values
-                    .range(from())
-                    .next()
-                    .is_some_and(|row| starts(row.0))
+            if self.states(TableName::Modules, &prefix)
+                || self.base_below(&prefix)
+                || self.types.holds_below(&prefix)
+                || self.values.holds_below(&prefix)
             {
                 return None;
             }
@@ -1631,7 +1865,7 @@ impl<'source> Namespaces<'source> {
                 continue;
             };
             path.push((*member).to_owned());
-            for method in self.methods.get(&path).into_iter().flatten() {
+            for method in self.methods_at(&path).into_iter().flatten() {
                 work.charge();
                 let facts = method.target.file.facts.static_facts()?;
                 let implemented = facts
@@ -1704,7 +1938,7 @@ impl<'source> Namespaces<'source> {
         if let Some(owner) = owner {
             let mut path = self.key_path(owner)?;
             path.push(cast.member.to_owned());
-            for method in self.methods.get(&path).into_iter().flatten() {
+            for method in self.methods_at(&path).into_iter().flatten() {
                 work.charge();
                 let declared = self.source_files.get(method.target.file.path.as_str())?;
                 let facts = method.target.file.facts.static_facts()?;
@@ -1800,7 +2034,7 @@ impl<'source> Namespaces<'source> {
         }
         let mut path = self.key_path(owner)?;
         path.push(member.to_owned());
-        let candidates = self.methods.get(&path)?;
+        let candidates = self.methods_at(&path)?;
         let mut inherent = Vec::new();
         let mut implemented = Vec::new();
         for method in candidates {
@@ -1871,6 +2105,26 @@ impl<'source> Namespaces<'source> {
             .map(|(target, _)| target)
     }
 
+    /// The one declaration a namespace has at `path`.
+    fn declared(&self, namespace: Namespace, path: &[String]) -> Option<Target<'source>> {
+        match namespace {
+            Namespace::Type => self.types.get(path).copied().flatten(),
+            Namespace::Value => self.values.get(path).copied().flatten(),
+            Namespace::ConstantOrStatic => {
+                self.stated(TableName::ConstantsAndStatics, path).target()
+            }
+        }
+    }
+
+    /// Whether any declaration claims `path` in a namespace.
+    fn claimed(&self, namespace: Namespace, path: &[String]) -> bool {
+        match namespace {
+            Namespace::Type => self.types.contains_key(path),
+            Namespace::Value => self.values.contains_key(path),
+            Namespace::ConstantOrStatic => self.states(TableName::ConstantsAndStatics, path),
+        }
+    }
+
     /// The declaration at `path`, with the crate the path ends in: the reader's, or the
     /// crate a `use` binding on the way names under another crate key.
     fn lookup_in_crate(
@@ -1882,11 +2136,6 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let written = path;
-        let index = match namespace {
-            Namespace::Type => &self.types,
-            Namespace::Value => &self.values,
-            Namespace::ConstantOrStatic => &self.constants_and_statics,
-        };
         // A `use` binding of a module names its target there. Without a declaration or an
         // alias at the path, a visible binding (a private import of an ancestor module, too)
         // is followed to its target; a cycle of bindings resolves nothing.
@@ -1902,7 +2151,7 @@ impl<'source> Namespaces<'source> {
             ) {
                 return None;
             }
-            if index.contains_key(path.as_ref()) {
+            if self.claimed(namespace, path.as_ref()) {
                 break;
             }
             if !followed.insert(path.to_vec()) {
@@ -1911,10 +2160,8 @@ impl<'source> Namespaces<'source> {
             binding_module = Some(&export.module);
             path = std::borrow::Cow::Owned(export.target.clone());
         }
-        let target = index
-            .get(path.as_ref())
-            .copied()
-            .flatten()
+        let target = self
+            .declared(namespace, path.as_ref())
             .filter(|target| self.available(*target))?;
         // Through a binding, the item needs to be visible where the last binding names it;
         // the modules on its own path need not be visible from the source, but each must be
@@ -1936,10 +2183,24 @@ impl<'source> Namespaces<'source> {
         }
     }
 
+    /// The methods at `path`. Its readers go on to the implementation headers and the
+    /// facts of the declaring files.
+    fn methods_at(&self, path: &[String]) -> Option<&Vec<Method<'source>>> {
+        let methods = self.methods.get(path)?;
+        for method in methods {
+            record_declarations(method.target.file.path.as_str());
+        }
+        Some(methods)
+    }
+
     fn available(&self, target: Target<'source>) -> bool {
-        !self
-            .unavailable
-            .contains(&(target.file.path.as_str(), target.symbol.item_range))
+        let path = target.file.path.as_str();
+        if is_rust_module(target) {
+            record_module(path, target.symbol);
+        } else {
+            record_declarations(path);
+        }
+        !self.left_open(target)
     }
 
     fn accessible(
@@ -1992,17 +2253,17 @@ impl<'source> Namespaces<'source> {
             if self.module_unavailable(module) {
                 return false;
             }
-            if let Some(target) = self.modules.get(module) {
-                let Some(target) = target else {
-                    return false;
-                };
-                if !namespace_visible(
+            let visible = match self.stated(TableName::Modules, module) {
+                Stated::Missing => true,
+                Stated::Ambiguous => false,
+                Stated::Declared(target) => namespace_visible(
                     source,
                     &module[..length - 1],
                     target.symbol.visibility.as_deref(),
-                ) {
-                    return false;
-                }
+                ),
+            };
+            if !visible {
+                return false;
             }
         }
         true
@@ -2037,13 +2298,7 @@ impl<'source> Namespaces<'source> {
                 path.extend(tail.iter().map(|part| (*part).to_owned()));
                 return read(path);
             }
-            let implementation = file
-                .facts
-                .inherent_impls()
-                .iter()
-                .filter(|implementation| implementation.range.contains(position))
-                .min_by_key(|implementation| implementation.range.end - implementation.range.start);
-            let Some(implementation) = implementation else {
+            let Some(implementation) = enclosing_inherent_impl(file, position) else {
                 let member = file.enclosing_callable(ByteRange {
                     start: position,
                     end: position,
@@ -2085,11 +2340,11 @@ impl<'source> Namespaces<'source> {
             let scope = namespace
                 .inline
                 .iter()
-                .find(|(_, path)| path.as_slice() == module)
-                .and_then(|(symbol, _)| symbol.body_range)
-                .unwrap_or(crate::analyzer::module::rust_file_scope(
-                    file.document.source,
-                )?);
+                .find(|inline| inline.path.as_slice() == module)
+                .map_or(
+                    crate::analyzer::module::rust_file_scope(file.document.source)?,
+                    |inline| inline.body,
+                );
             if imported.scope == scope {
                 return None;
             }
@@ -2208,7 +2463,7 @@ impl<'source> Namespaces<'source> {
                     if previous == scope
                         && selected
                             .target()
-                            .is_none_or(|previous| previous.symbol != target.symbol) =>
+                            .is_none_or(|previous| !same_symbol(previous, target)) =>
                 {
                     GlobTarget::Ambiguous
                 }
@@ -2239,33 +2494,50 @@ impl<'source> Namespaces<'source> {
     }
 
     fn module_at(&self, file: &str, position: u64, work: &mut Work) -> Option<&[String]> {
-        let scope = self.files.get(file)?;
+        record_declarations(file);
+        let scope = self.own_modules(file)?;
         self.module_in(scope, position, work).map(|(path, _)| path)
     }
 
     /// The module paths of `file` in the crate it is read in: a shared placement's own,
     /// the crate context the file was opened in, or its own crate's.
-    fn file_module_paths(&self, file: &File<'source>) -> Option<&FileModulePaths<'source>> {
+    fn file_module_paths(&self, file: &File<'source>) -> Option<&FileModulePaths> {
         let document = file.document;
         let path = document.path.as_str();
         if let Some(context) = file.rust_crate_context {
-            return self.crate_contexts.get(path)?.get(context);
+            return self.context_modules(path).get(context);
         }
         document
             .placement
             .module()
             .and_then(|module| self.shared_files.get(&(path, module)))
-            .or_else(|| self.files.get(path))
+            .or_else(|| self.own_modules(path))
     }
 
     /// The number of other crates whose module tree declares the file at `path`.
     pub(super) fn crate_context_count(&self, path: &str) -> usize {
-        self.crate_contexts.get(path).map_or(0, Vec::len)
+        self.stated.contexts(path)
+    }
+
+    /// In how many other crates a step reads the file at `path`.
+    fn crate_contexts_of(&self, path: &str) -> usize {
+        let contexts = self.context_modules(path).len();
+        if contexts == 0 {
+            return 0;
+        }
+        self.crate_keys
+            .get(path)
+            .filter(|keys| keys.len() > 1)
+            .map_or(0, |_| contexts)
     }
 
     /// The files other crates' module trees declare as well.
     pub(super) fn crate_context_files(&self) -> impl Iterator<Item = &'source str> + '_ {
-        self.crate_contexts.keys().copied()
+        self.crate_keys
+            .prepared_rows()
+            .iter()
+            .filter(|(path, keys)| keys.len() > 1 && self.stated.contexts(path) > 0)
+            .map(|(&path, _)| path)
     }
 
     fn module_scope(
@@ -2289,7 +2561,7 @@ impl<'source> Namespaces<'source> {
 
     fn module_in<'scope>(
         &self,
-        namespace: &'scope FileModulePaths<'source>,
+        namespace: &'scope FileModulePaths,
         position: u64,
         work: &mut Work,
     ) -> Option<(&'scope [String], Option<ByteRange>)> {
@@ -2297,19 +2569,17 @@ impl<'source> Namespaces<'source> {
         let mut scope = None;
         let crate_name = path.first()?;
         if self
-            .crate_roots
+            .single_roots
             .get(crate_name)
-            .is_some_and(Option::is_none)
+            .is_some_and(|single| !single.0)
         {
             return None;
         }
-        for (symbol, inline) in &namespace.inline {
+        for inline in &namespace.inline {
             work.charge();
-            if inline.len() > path.len()
-                && let Some(body) = symbol.body_range.filter(|body| body.contains(position))
-            {
-                path = inline;
-                scope = Some(body);
+            if inline.path.len() > path.len() && inline.body.contains(position) {
+                path = &inline.path;
+                scope = Some(inline.body);
             }
         }
         for length in 1..=path.len() {
@@ -2321,8 +2591,8 @@ impl<'source> Namespaces<'source> {
     }
 
     fn module_unavailable(&self, path: &[String]) -> bool {
-        self.conditional_modules.contains(path)
-            || self.inactive_modules.contains(path) && !self.types.contains_key(path)
+        self.states(TableName::ConditionalModules, path)
+            || self.states(TableName::InactiveModules, path) && !self.types.contains_key(path)
     }
 }
 
@@ -2424,31 +2694,74 @@ fn owner_site(file: &File<'_>, callee: ByteRange, parts: &[&str]) -> ArgumentSit
 }
 
 /// The innermost inherent implementation whose range contains `position`.
-fn enclosing_inherent_impl<'source>(
+pub(super) fn enclosing_inherent_impl<'source>(
     file: &File<'source>,
     position: u64,
 ) -> Option<&'source rift_syntax::StaticInherentImpl> {
-    file.facts
-        .inherent_impls()
-        .iter()
-        .filter(|implementation| implementation.range.contains(position))
-        .min_by_key(|implementation| implementation.range.end - implementation.range.start)
+    let end = position.checked_add(1)?;
+    let &place = file.implementations().resolve(position, end)?;
+    file.facts.inherent_impls().get(place)
 }
 
-fn inherent_member<'source>(
+/// The implementation `symbol` is a member of.
+pub(super) fn inherent_member<'source>(
     file: &File<'source>,
     symbol: &SyntaxSymbol,
 ) -> Option<&'source rift_syntax::StaticInherentImpl> {
     let container = symbol.container.as_deref()?;
-    file.facts.inherent_impls().iter().find(|implementation| {
-        implementation.range.encloses(symbol.item_range)
-            && file
-                .target_at(implementation.type_path)
-                .is_some_and(|target| {
-                    RustSymbolKind::Impl.matches(target.symbol.kind)
-                        && target.symbol.qualified_name == container
-                })
+    file.first_implementation_around(symbol.item_range, |implementation| {
+        file.target_at(implementation.type_path)
+            .is_some_and(|target| {
+                RustSymbolKind::Impl.matches(target.symbol.kind)
+                    && target.symbol.qualified_name == container
+            })
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many implementations this thread looked at in
+    /// [`File::first_implementation_around`].
+    pub(super) static IMPLEMENTATIONS_READ: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+impl<'source> File<'source> {
+    fn implementations(&self) -> &crate::EnclosingDefinitions<usize> {
+        self.implementations.get_or_init(|| {
+            let implementations = self.facts.inherent_impls().iter().enumerate();
+            crate::EnclosingDefinitions::new(implementations.map(|(place, implementation)| {
+                (implementation.range.start, implementation.range.end, place)
+            }))
+        })
+    }
+
+    /// The first implementation of the file that encloses `range` and that `accepts`
+    /// takes. Implementations nest or stay apart, so this looks only at those around the
+    /// range, as many as they nest deep.
+    fn first_implementation_around(
+        &self,
+        range: ByteRange,
+        accepts: impl Fn(&rift_syntax::StaticInherentImpl) -> bool,
+    ) -> Option<&'source rift_syntax::StaticInherentImpl> {
+        let implementations = self.facts.inherent_impls();
+        let accepts = |implementation: &rift_syntax::StaticInherentImpl| {
+            #[cfg(test)]
+            IMPLEMENTATIONS_READ.set(IMPLEMENTATIONS_READ.get() + 1);
+            accepts(implementation)
+        };
+        match self.implementations().containing(range.start, range.end) {
+            Some(around) => {
+                let accepted = around
+                    .copied()
+                    .filter(|&place| implementations.get(place).is_some_and(accepts));
+                implementations.get(accepted.min()?)
+            }
+            None => implementations
+                .iter()
+                .find(|&held| held.range.encloses(range) && accepts(held)),
+        }
+    }
 }
 
 /// Adds a method to the candidates at one path. A file several crates declare lists each
@@ -2464,7 +2777,7 @@ fn push_method<'source>(methods: &mut Vec<Method<'source>>, method: Method<'sour
 
 /// A declaration's qualified path under its file's own crate key: the address path, with
 /// the crate name of a target that shares its name with another crate replaced by its key.
-fn keyed_path(keys: &BTreeMap<&str, Vec<String>>, target: Target<'_>) -> Option<Vec<String>> {
+fn keyed_path(keys: &Table<&str, Vec<String>>, target: Target<'_>) -> Option<Vec<String>> {
     let mut path = target.admitted_path()?;
     if let (Some(keys), Some(first)) = (keys.get(target.file.path.as_str()), path.first_mut())
         && keys[0]
@@ -2476,82 +2789,12 @@ fn keyed_path(keys: &BTreeMap<&str, Vec<String>>, target: Target<'_>) -> Option<
     Some(path)
 }
 
-/// Files of modules a conditional item chain declares whose branch the configuration does
-/// not admit or leaves unknown. They keep their declarations and contribute no resolved
-/// facts or endpoints, as an unadmitted `#[path]` alternative does. A module an ordinary
-/// `mod` item also declares keeps that item's admission.
-fn unadmitted_chain_modules<'source>(
-    files: &BTreeMap<&'source str, File<'source>>,
-    work: &mut Work,
-) -> BTreeSet<&'source str> {
-    let mut unadmitted = BTreeSet::new();
-    if files.values().all(|file| file.chain_modules.is_empty()) {
-        return unadmitted;
-    }
-    let mut bases = BTreeMap::<&'source str, &'source [String]>::new();
-    let mut declared = BTreeSet::<Vec<String>>::new();
-    for (&path, file) in files
-        .iter()
-        .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
-    {
-        let base = file.document.placement.module_path();
-        if !base.is_empty() {
-            bases.insert(path, base);
-        }
-        for symbol in file.document.facts.symbols() {
-            work.charge();
-            if RustSymbolKind::Module.matches(symbol.kind)
-                && symbol.body_range.is_none()
-                && let Some(qualified) = (Target {
-                    file: file.document,
-                    symbol,
-                })
-                .admitted_path()
-            {
-                declared.insert(qualified);
-            }
-        }
-    }
-    for (&parent, file) in files {
-        for (&name, &admitted) in &file.chain_modules {
-            if admitted == Some(true) {
-                continue;
-            }
-            let directories = [
-                parent.strip_suffix("/mod.rs"),
-                parent.strip_suffix(".rs"),
-                Some(
-                    parent
-                        .rsplit_once('/')
-                        .map_or("", |(directory, _)| directory),
-                ),
-            ];
-            for directory in directories.into_iter().flatten() {
-                let stem = if directory.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{directory}/{name}")
-                };
-                for candidate in [format!("{stem}.rs"), format!("{stem}/mod.rs")] {
-                    work.charge();
-                    let Some((&path, base)) = bases.get_key_value(candidate.as_str()) else {
-                        continue;
-                    };
-                    let Some((last, module)) = base.split_last() else {
-                        continue;
-                    };
-                    if last != name
-                        || declared.contains(*base)
-                        || bases.get(parent).is_some_and(|parent| *parent != module)
-                    {
-                        continue;
-                    }
-                    unadmitted.insert(path);
-                }
-            }
-        }
-    }
-    unadmitted
+/// Whether two lookups found the same symbol. The places of both decide, so the step reads
+/// their files.
+fn same_symbol(first: Target<'_>, second: Target<'_>) -> bool {
+    record_declarations(first.file.path.as_str());
+    record_declarations(second.file.path.as_str());
+    first.symbol == second.symbol
 }
 
 /// The final segment of a written trait path, without generic arguments.
@@ -2595,6 +2838,7 @@ fn reference_operand(file: &File<'_>, mut range: ByteRange) -> Option<ByteRange>
 
 /// Whether a method belongs to a trait implementation rather than an inherent one.
 fn trait_method(method: &Method<'_>) -> Option<bool> {
+    record_declarations(method.target.file.path.as_str());
     Some(
         method
             .target
@@ -2624,6 +2868,7 @@ enum SelfKind {
 
 /// The receiver form written on a method's `self` parameter.
 fn self_kind(method: Target<'_>) -> Option<SelfKind> {
+    record_declarations(method.file.path.as_str());
     let source = method.file.source;
     let facts = method.file.facts.static_facts()?;
     let Some(binding) = facts.bindings().iter().find(|binding| {
@@ -2669,7 +2914,7 @@ fn structural_owner(target: Target<'_>) -> bool {
     target.symbol.is_rust_structural_impl()
 }
 
-fn insert<T>(index: &mut BTreeMap<Vec<String>, Option<T>>, path: Vec<String>, target: T) {
+fn insert<T>(index: &mut Table<Vec<String>, Option<T>>, path: Vec<String>, target: T) {
     index
         .entry(path)
         .and_modify(|entry| *entry = None)

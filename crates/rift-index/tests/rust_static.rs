@@ -28,7 +28,7 @@ fn test_rust_static_edges_keep_declared_types_and_members() {
     )
     .expect("index");
     let owners = index
-        .normalized_graph()
+        .own_graph()
         .records()
         .iter()
         .filter_map(|record| record.identity())

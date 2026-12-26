@@ -7,7 +7,10 @@ use rift_syntax::{EcmaScriptExtension, ShippedLanguage, SyntaxFacts};
 
 use crate::{ArchiveMemberKind, IndexedFile, ModulePlacementInput};
 
-use super::{PreparedModule, SelectedFile, finish_context, prepare_partitions, rust};
+use super::{
+    CargoManifests, PreparedModule, SelectedFile, finish_context, manifest_directory,
+    prepare_partitions, rust,
+};
 
 #[derive(Debug)]
 pub(crate) struct RustModuleCache {
@@ -319,8 +322,12 @@ fn source_witnesses(documents: &[&IndexedFile]) -> Vec<SourceWitness> {
 
 /// An ECMAScript source can occupy a probed Rust module path. Its presence still enters
 /// the key. The resolver validates the Rust language before reading that source as Rust.
-/// Cargo configuration and every other context input are checked in full.
+/// The inventory compares the Cargo manifests by what they state. Every other context input
+/// is checked in full.
 fn checks_source(file: &IndexedFile) -> bool {
+    if manifest_directory(file.path().as_str()).is_some() {
+        return false;
+    }
     let ecmascript =
         ShippedLanguage::of(file.syntax().language()).is_some_and(ShippedLanguage::is_ecmascript);
     let extension = file
@@ -347,7 +354,10 @@ struct Inventory {
     limits: [usize; 3],
     documents: Vec<(rift_core::ProjectPath, bool)>,
     files: Vec<rift_core::ProjectPath>,
+    /// The context files other than Cargo manifests.
     context: Vec<(rift_core::ProjectPath, FileKey)>,
+    /// Compared by what they state, wherever the input lists them.
+    manifests: Arc<CargoManifests>,
     build_paths: Option<Vec<(String, Option<ArchiveMemberKind>)>>,
 }
 
@@ -371,6 +381,11 @@ impl Inventory {
                 (bytes.saturating_add(heap).saturating_add(identity), tracker)
             },
         );
+        let (manifests, tracker) = rift_protocol::retained_arc_material(
+            &self.manifests,
+            tracker,
+            CargoManifests::retained_size,
+        );
         let paths = self.build_paths.as_ref().map_or(0, |paths| {
             paths.iter().fold(
                 paths
@@ -387,6 +402,7 @@ impl Inventory {
                 documents,
                 files,
                 context,
+                manifests,
                 paths,
             ]
             .into_iter()
@@ -397,7 +413,7 @@ impl Inventory {
 }
 
 /// Inputs read by preparation apart from the checked sources. Context files enter by
-/// path and captured identity; a missing identity declines reuse.
+/// path and captured identity, and Cargo manifests by what they state; a missing identity declines reuse.
 fn inventory_key(
     input: &ModulePlacementInput<'_>,
     documents: &[&IndexedFile],
@@ -438,8 +454,10 @@ fn inventory_key(
         context: input
             .context_sources()
             .iter()
+            .filter(|file| manifest_directory(file.path().as_str()).is_none())
             .map(|file| Some((file.path().clone(), file.identity()?.clone())))
             .collect::<Option<_>>()?,
+        manifests: input.cargo_manifests(),
         build_paths: input.build_paths().map(|paths| {
             paths
                 .iter()

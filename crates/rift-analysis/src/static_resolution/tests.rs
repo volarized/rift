@@ -3006,7 +3006,7 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
     let full_cache = full.replay.as_deref().expect("all fixture files fit");
     assert!(full_cache.shares_probe("b.ts", "c.ts"));
     let maximum = full_cache.limit_for_primary(&["b.ts", "c.ts"]);
-    let run = |previous| {
+    let run = |previous: Option<&super::StaticReplay>| {
         resolution_from_parsed(
             "typescript",
             &SOURCES,
@@ -3018,8 +3018,17 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
                     (documents, &[]),
                     namespace,
                     |index, work, resolution| {
-                        let mut replay =
-                            super::replay::Replay::new(index, namespace, true, previous, None);
+                        let succession = previous
+                            .map(|previous: &super::StaticReplay| previous.succession(index))
+                            .unwrap_or_default();
+                        let mut replay = super::replay::Replay::new(
+                            index,
+                            namespace,
+                            &[],
+                            previous,
+                            None,
+                            succession,
+                        );
                         replay.set_retained_bytes_max(maximum);
                         index.resolve_files_using(work, resolution, Some(replay));
                     },
@@ -3057,6 +3066,94 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
     assert_eq!(replay.reused, 0);
     assert!(replay.has_live_primary_rows("b.ts"));
     assert_eq!(format!("{recreated:?}"), format!("{cold:?}"));
+}
+
+/// The answers of the Rust tables count toward the budget, and the ones an evicted pass asked
+/// for go with it.
+#[test]
+fn a_full_budget_evicts_passes_with_their_answers() {
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'budget'\nversion = '0.1.0'\n",
+    );
+    let mut texts = vec![(
+        "src/lib.rs".to_owned(),
+        (0..24)
+            .map(|file| format!("pub mod f{file};\n"))
+            .collect::<Vec<_>>()
+            .concat(),
+    )];
+    texts.extend((0..24).map(|file| {
+        let calls = (1..6).map(|step| format!("crate::f{}::run(); ", (file + step) % 24));
+        let body = calls.collect::<String>();
+        (
+            format!("src/f{file}.rs"),
+            format!("pub fn run() {{ {body}}}\n"),
+        )
+    }));
+    let sources = texts
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect::<Vec<(&str, &str)>>();
+    let parsed = parse_sources(&sources);
+    let run = |previous: Option<&super::StaticReplay>, maximum: usize| {
+        let mut resolution = resolution_from_parsed(
+            "rust",
+            &sources,
+            &[MANIFEST],
+            &parsed,
+            &|graph, documents, namespace| {
+                super::resolve_by(
+                    graph,
+                    (documents, &[]),
+                    namespace,
+                    |index, work, resolution| {
+                        let succession = previous
+                            .map(|previous| previous.succession(index))
+                            .unwrap_or_default();
+                        let mut replay = super::replay::Replay::new(
+                            index,
+                            namespace,
+                            &[],
+                            previous,
+                            None,
+                            succession,
+                        );
+                        replay.set_retained_bytes_max(maximum);
+                        index.resolve_files_using(work, resolution, Some(replay));
+                    },
+                )
+            },
+        );
+        let replay = resolution.replay.take().expect("a retained replay");
+        (format!("{resolution:?}"), replay)
+    };
+    let (cold, full) = run(None, usize::MAX);
+    let (passes, answers, base) = full.charges();
+    assert!(passes > 0 && answers > 0);
+
+    // More than a tenth of the passes fit, because the answers shrink with the passes.
+    let maximum = base + answers + passes / 10;
+    let (tight, held) = run(Some(&full), maximum);
+    assert_eq!(tight, cold);
+    let (held_passes, held_answers, held_base) = held.charges();
+    assert!(held.holds_rust_answers());
+    assert!(held_passes + held_answers + held_base <= maximum);
+    assert!(held_passes > passes / 10, "{held_passes} of {passes} bytes");
+    assert!(held.held_passes() > 0);
+    let (warm, _) = run(Some(&held), maximum);
+    assert_eq!(warm, cold);
+
+    // The budget holds as well when the answers alone leave no room.
+    let maximum = base + answers - 1;
+    let mut held = full;
+    for _ in 0..2 {
+        let (without, next) = run(Some(&held), maximum);
+        assert_eq!(without, cold);
+        let charges = next.charges();
+        assert!(charges.0 + charges.1 + charges.2 <= maximum, "{charges:?}");
+        held = next;
+    }
 }
 
 #[test]
@@ -3486,6 +3583,105 @@ fn a_deferred_rust_pass_names_the_file_it_reads_as_a_dependency() {
     assert!(readers("src/lib.rs").contains("src/leaf.rs"));
 }
 
+/// An overlay names the Rust files it resolves again. A file it does not name keeps its
+/// base's rows only while every recorded pass of it replays: a file without a record, and
+/// one whose passes asked for something that changed, is resolved all the same.
+#[test]
+fn a_rust_file_is_left_to_its_base_only_while_its_record_replays() {
+    const RUST: [(&str, &str); 3] = [
+        (
+            "src/lib.rs",
+            "mod apart; mod leaf; pub fn root() { leaf::run(); }",
+        ),
+        ("src/leaf.rs", "pub fn run() {}"),
+        ("src/apart.rs", "pub fn other() {}"),
+    ];
+    const DECLARED: [(&str, &str); 3] = [
+        RUST[0],
+        ("src/leaf.rs", "pub fn run() {} pub fn more() {}"),
+        RUST[2],
+    ];
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'replay'\nversion = '0.1.0'\n",
+    );
+    let parsed = parse_sources(&RUST);
+    // The files no edit reaches keep their facts, as the index keeps them.
+    let mut declared = parsed.clone();
+    declared[1] = parse_sources(&[DECLARED[1]]).remove(0);
+    let named = std::collections::BTreeSet::new();
+    let recorded = || {
+        resolution_from_parsed(
+            "rust",
+            &RUST,
+            &[MANIFEST],
+            &parsed,
+            &|graph, documents, namespace| {
+                super::resolve_reusing(graph, documents, &[], namespace, None)
+            },
+        )
+        .replay
+        .expect("recorded Rust passes")
+    };
+    let complete = recorded();
+    let mut partial = recorded();
+    std::sync::Arc::get_mut(&mut partial)
+        .expect("unpublished replay")
+        .saturate_without("src/lib.rs");
+
+    for (case, sources, parsed, previous, expected) in [
+        (
+            "a complete record",
+            &RUST,
+            &parsed,
+            &complete,
+            &["src/apart.rs", "src/leaf.rs", "src/lib.rs"][..],
+        ),
+        (
+            "a missing entry",
+            &RUST,
+            &parsed,
+            &partial,
+            &["src/apart.rs", "src/leaf.rs"][..],
+        ),
+        (
+            "a new declaration",
+            &DECLARED,
+            &declared,
+            &complete,
+            &["src/apart.rs"][..],
+        ),
+    ] {
+        let resolved = resolution_from_parsed(
+            "rust",
+            sources,
+            &[MANIFEST],
+            parsed,
+            &|graph, documents, namespace| {
+                let narrowed = (*namespace).with_rust_resolution_paths(Some(&named));
+                super::resolve_reusing(graph, documents, &[], &narrowed, Some(previous.as_ref()))
+            },
+        );
+        let left = resolved
+            .rust_left_to_base
+            .iter()
+            .map(rift_core::ProjectPath::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(left, expected, "{case}");
+        for (path, _) in sources {
+            assert!(
+                !expected.contains(path) || calls(&resolved, path).count() == 0,
+                "{case}: {path} states no row of its own"
+            );
+        }
+        assert_eq!(
+            calls(&resolved, "src/lib.rs").count(),
+            usize::from(!expected.contains(&"src/lib.rs")),
+            "{case}: a file that is not left out states its call"
+        );
+    }
+}
+
 #[test]
 fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
     const BASE: [(&str, &str); 2] = [
@@ -3542,7 +3738,8 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
                 .is_some_and(|binding| binding.unit().key().as_str() == BASE[1].0)
         });
         assert_eq!(found, declared);
-        assert_eq!(retained.reused_rust_paths != 0, reuse != 0);
+        // The path pass of `src/lib.rs` names the module alone, and no feature decides that.
+        assert_eq!(retained.reused_rust_paths != 0, previous.is_some());
         assert_eq!(retained.reused_rust_imports, reuse != 0);
         warm.replay = Some(retained);
         previous = Some(warm);
@@ -6555,6 +6752,105 @@ fn export_member_writes_charge_work_in_proportion_to_their_file() {
     assert!(small > 400, "each member and binding is charged: {small}");
     assert!(large < small * 6, "{large} is not in proportion to {small}");
     assert_eq!(calls(&result, "main.cjs").count(), 1);
+}
+
+/// Runs `read` on the prepared file of one Rust source.
+fn with_rust_file(source: &str, read: &dyn Fn(&super::File<'_>, usize)) {
+    let sources = [("src/lib.rs", source)];
+    let manifest = ("Cargo.toml", "[package]\nname = 'app'\nversion = '0.1.0'\n");
+    let reached = std::cell::Cell::new(false);
+    resolution_by("rust", &sources, &[manifest], &|graph, documents, input| {
+        super::resolve_by(graph, (documents, &[]), input, |index, work, _| {
+            read(index.files.get("src/lib.rs").expect("the file"), work.used);
+            reached.set(true);
+        })
+    });
+    assert!(reached.get(), "the file is prepared");
+}
+
+/// Finding the implementation around a member costs the depth of the nesting, however many
+/// implementations the file has.
+#[test]
+fn the_implementation_of_a_member_is_found_without_the_others() {
+    use super::rust::{IMPLEMENTATIONS_READ, inherent_member};
+
+    let prepare = |blocks: usize| {
+        let mut source = "pub struct Item;\n".to_owned();
+        for block in 0..blocks {
+            writeln!(source, "impl Item {{ fn m{block}(&self) {{}} }}").expect("source");
+        }
+        let used = std::cell::Cell::new(0);
+        with_rust_file(&source, &|file, work| {
+            used.set(work);
+            let start = IMPLEMENTATIONS_READ.get();
+            let symbols = file.document.facts.symbols().iter();
+            let members = symbols.filter(|symbol| inherent_member(file, symbol).is_some());
+            assert_eq!(members.count(), blocks);
+            let read = IMPLEMENTATIONS_READ.get() - start;
+            assert!(read >= blocks, "{read} for {blocks} members");
+            assert!(
+                read <= file.document.facts.symbols().len(),
+                "{read} for {blocks} members"
+            );
+        });
+        used.get()
+    };
+    let (small, large) = (prepare(200), prepare(800));
+    assert!(large < small * 6, "{large} is not in proportion to {small}");
+}
+
+#[test]
+fn nested_implementations_are_found_as_by_a_scan_of_all() {
+    use super::rust::{enclosing_inherent_impl, inherent_member};
+
+    let source = concat!(
+        "pub struct Item;\n",
+        "pub trait Read { fn read(&self); }\n",
+        "impl Item {\n",
+        "    pub fn outer() {\n",
+        "        struct Inner;\n",
+        "        impl Inner {\n",
+        "            fn deep(&self) { impl Item { fn nested() {} } }\n",
+        "            fn shallow(&self) {}\n",
+        "        }\n",
+        "        impl Read for Inner { fn read(&self) {} }\n",
+        "    }\n",
+        "    pub fn after() {}\n",
+        "}\n",
+        "impl Read for &Item { fn read(&self) {} }\n",
+        "impl Read for (Item, Item) { fn read(&self) {} }\n",
+        "pub mod inner { pub struct Item; impl Item { fn own() {} } }\n",
+        "pub fn free() {}\n",
+    );
+    with_rust_file(source, &|file, _| {
+        let implementations = file.facts.inherent_impls();
+        assert_eq!(implementations.len(), 7);
+        for position in 0..=u64::try_from(source.len()).expect("length") {
+            let around = implementations
+                .iter()
+                .filter(|held| held.range.contains(position));
+            assert_eq!(
+                enclosing_inherent_impl(file, position),
+                around.min_by_key(|held| held.range.end - held.range.start),
+                "at {position}"
+            );
+        }
+        let mut members = 0;
+        for symbol in file.document.facts.symbols() {
+            let expected = symbol.container.as_deref().and_then(|container| {
+                implementations.iter().find(|held| {
+                    held.range.encloses(symbol.item_range)
+                        && file.target_at(held.type_path).is_some_and(|target| {
+                            rift_syntax::RustSymbolKind::Impl.matches(target.symbol.kind)
+                                && target.symbol.qualified_name == container
+                        })
+                })
+            });
+            members += usize::from(expected.is_some());
+            assert_eq!(inherent_member(file, symbol), expected, "{symbol:?}");
+        }
+        assert!(members >= 4, "{members} members");
+    });
 }
 
 #[test]

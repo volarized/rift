@@ -1,6 +1,8 @@
 //! Verified source-block proofs for complete, bound positive observations.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -11,6 +13,7 @@ use rift_provider::{
     NormalizedGraph, NormalizedSyntaxUnit, NormalizedTarget, SyntaxUnitKey, SyntaxUnitReceipt,
 };
 
+use super::shared_map::SharedMap;
 use super::{GraphRead, Index, StaticReplay};
 
 #[derive(Clone, Debug)]
@@ -38,42 +41,71 @@ impl UnitStamp {
     }
 }
 
-#[derive(Default)]
+/// A unit key found by its unit alone.
+#[derive(Clone, Debug)]
+struct ByUnit(Arc<SyntaxUnitKey>);
+
+impl Borrow<SourceUnitId> for ByUnit {
+    fn borrow(&self) -> &SourceUnitId {
+        self.0.unit()
+    }
+}
+
+impl Hash for ByUnit {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.unit().hash(state);
+    }
+}
+
+impl PartialEq for ByUnit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.unit() == other.0.unit()
+    }
+}
+
+impl Eq for ByUnit {}
+
+/// The claimed units with the number of their claims. One publication hands them to the
+/// next, so only the claims of the entries that come and go are counted.
+#[derive(Clone, Debug, Default)]
 pub(super) struct UnitLedger {
-    claims: HashMap<SourceUnitId, usize>,
+    claims: SharedMap<ByUnit, usize>,
     bytes: usize,
+    positive: usize,
 }
 
 impl UnitLedger {
-    pub(super) fn acquire(&mut self, claims: &[UnitClaim]) -> usize {
-        let mut added = 0_usize;
+    pub(super) fn acquire(&mut self, claims: &[UnitClaim]) {
         for claim in claims {
-            let count = self.claims.entry(claim.unit().clone()).or_default();
-            if *count == 0 {
-                added = added.saturating_add(claim.shared_bytes());
+            if let Some(count) = self.claims.get_mut(claim.unit()) {
+                *count += 1;
+            } else {
+                self.claims.insert(ByUnit(Arc::clone(&claim.key)), 1);
+                self.bytes = self.bytes.saturating_add(claim.shared_bytes());
             }
-            *count += 1;
+            self.positive = self.positive.saturating_add(claim.count());
         }
-        self.bytes += added;
-        added
     }
 
-    pub(super) fn release(&mut self, claims: &[UnitClaim]) -> usize {
-        let mut removed = 0_usize;
+    pub(super) fn release(&mut self, claims: &[UnitClaim]) {
         for claim in claims {
             let count = self.claims.get_mut(claim.unit()).expect("admitted unit");
             *count -= 1;
             if *count == 0 {
                 self.claims.remove(claim.unit());
-                removed = removed.saturating_add(claim.shared_bytes());
+                self.bytes = self.bytes.saturating_sub(claim.shared_bytes());
             }
+            self.positive = self.positive.saturating_sub(claim.count());
         }
-        self.bytes -= removed;
-        removed
     }
 
-    pub(super) fn bytes(&self) -> usize {
+    pub(super) const fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// How many positive reads the claims stand for.
+    pub(super) const fn positive_reads(&self) -> usize {
+        self.positive
     }
 }
 
@@ -144,9 +176,25 @@ impl<'index, 'source> Units<'index, 'source> {
         .as_ref()
     }
 
-    pub(super) fn stamp(&self, claim: &UnitClaim) -> Option<UnitStamp> {
-        let view = self.view(claim.unit())?;
-        (view.stamp.key == claim.key).then(|| view.stamp.clone())
+    fn stamp(&self, key: &SyntaxUnitKey) -> Option<UnitStamp> {
+        let view = self.view(key.unit())?;
+        (view.stamp.key.as_ref() == key).then(|| view.stamp.clone())
+    }
+
+    /// The stamps of every claimed unit in this publication, in unit order.
+    pub(super) fn stamps(&self, ledger: &UnitLedger) -> Box<[UnitStamp]> {
+        let mut stamps = ledger
+            .claims
+            .parts()
+            .iter()
+            .flat_map(|part| part.iter())
+            .map(|(_, ByUnit(key), _)| {
+                self.stamp(key)
+                    .expect("retained normalized unit was checked")
+            })
+            .collect::<Vec<_>>();
+        stamps.sort_unstable_by(|left, right| left.unit().cmp(right.unit()));
+        stamps.into_boxed_slice()
     }
 
     pub(super) fn invalid<'a>(&self, prior: &'a StaticReplay) -> BTreeSet<&'a SourceUnitId> {
@@ -165,6 +213,10 @@ impl<'index, 'source> Units<'index, 'source> {
         let (target @ NormalizedTarget::Symbol(_), binding) = read.expected.as_ref()? else {
             return None;
         };
+        // A claim fails as a whole when any declaration of the unit moves.
+        if read.follows {
+            return None;
+        }
         let view = self.view(binding.unit())?;
         let verified = view.view.verify(&view.stamp.key)?;
         let local = verified.local(&read.reference)?;
@@ -227,6 +279,7 @@ impl UnitClaim {
             reads.push(Arc::new(GraphRead {
                 reference: reference.clone(),
                 expected: Some((target, binding.clone())),
+                follows: false,
             }));
         }
         Some(())
@@ -309,11 +362,12 @@ mod tests {
         };
         let mut budget = UnitLedger::default();
         let charge = first.shared_bytes();
-        assert_eq!(budget.acquire(std::slice::from_ref(&first)), charge);
-        assert_eq!(budget.acquire(std::slice::from_ref(&second)), 0);
-        assert_eq!(budget.release(&[first]), 0);
-        assert_eq!(budget.bytes(), charge);
-        assert_eq!(budget.release(&[second]), charge);
-        assert_eq!(budget.bytes(), 0);
+        budget.acquire(std::slice::from_ref(&first));
+        budget.acquire(std::slice::from_ref(&second));
+        assert_eq!((budget.bytes(), budget.positive_reads()), (charge, 3));
+        budget.release(&[first]);
+        assert_eq!((budget.bytes(), budget.positive_reads()), (charge, 1));
+        budget.release(&[second]);
+        assert_eq!((budget.bytes(), budget.positive_reads()), (0, 0));
     }
 }

@@ -333,6 +333,7 @@ mod tests {
                     ProviderSymbolId::new(key).expect("provider id"),
                 ),
                 expected,
+                follows: false,
             })
         };
         let probes = [

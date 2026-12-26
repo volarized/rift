@@ -10,16 +10,33 @@ use rift_protocol::read::SymbolKind;
 use rift_protocol::{retained_arc_material, retained_map_material};
 use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBindingKind};
 
-use super::{Binding, File, Namespaces, Target, Work, insert, is_type_binding};
+use super::{
+    Binding, Cell, File, Namespaces, Row, Table, TableName, Target, Work, insert, is_type_binding,
+    path_cells,
+};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::static_resolution) struct Imports {
-    pub(super) named: BTreeMap<Vec<String>, Option<Export>>,
+    pub(super) named: Table<Vec<String>, Option<Export>>,
+    /// The globs of each file, which only a pass that reads the file looks up.
     pub(super) globs: BTreeMap<ProjectPath, Vec<Glob>>,
     aliases: Box<[Alias]>,
     used: usize,
     complete: bool,
     bytes: OnceLock<usize>,
+}
+
+impl Default for Imports {
+    fn default() -> Self {
+        Self {
+            named: Table::new(TableName::Imports),
+            globs: BTreeMap::new(),
+            aliases: Box::default(),
+            used: 0,
+            complete: false,
+            bytes: OnceLock::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -29,6 +46,21 @@ pub(super) struct Export {
     pub(super) visibility: Option<String>,
     pub(super) file: ProjectPath,
     pub(super) written: ByteRange,
+}
+
+/// The position in `written` is left out: a pass reads it only after it looked up `file`
+/// in the source files.
+impl Row for Export {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        path_cells(&self.module, cells);
+        path_cells(&self.target, cells);
+        cells.push(self.visibility.as_deref().map_or(Cell::Nothing, Cell::text));
+        cells.push(Cell::text(self.file.as_str()));
+    }
+
+    fn files(&self, state: &mut dyn FnMut(&str)) {
+        state(self.file.as_str());
+    }
 }
 
 #[derive(Debug)]
@@ -101,11 +133,14 @@ impl Imports {
         &self,
         tracker: T,
     ) -> (usize, T) {
-        let (named, tracker) =
-            retained_map_material(&self.named, tracker, |entry, tracker| match entry {
+        let (named, tracker) = retained_map_material(
+            self.named.prepared_rows(),
+            tracker,
+            |entry, tracker| match entry {
                 Some(entry) => entry.retained_size(tracker),
                 None => (0, tracker),
-            });
+            },
+        );
         let (globs, tracker) = retained_map_material(&self.globs, tracker, |entries, tracker| {
             (
                 entries
@@ -169,12 +204,12 @@ impl Imports {
                 else {
                     continue;
                 };
-                let namespace = namespaces.files.get(file.document.path.as_str())?;
+                let namespace = namespaces.own_modules(file.document.path.as_str())?;
                 let scope = namespace
                     .inline
                     .iter()
-                    .find(|(_, path)| path.as_slice() == module.as_slice())
-                    .and_then(|(symbol, _)| symbol.body_range)
+                    .find(|inline| inline.path == module)
+                    .map(|inline| inline.body)
                     .map_or(
                         rift_syntax::ScopeRange::File,
                         rift_syntax::ScopeRange::Inner,

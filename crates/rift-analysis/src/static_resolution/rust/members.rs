@@ -174,6 +174,7 @@ impl PreparedMembers {
     ) -> Option<Self> {
         let fields = namespaces
             .field_types
+            .prepared_rows()
             .iter()
             .map(|(path, &owner)| Some((path.clone(), FieldOwner::capture(owner)?)))
             .collect::<Option<_>>()?;
@@ -193,10 +194,13 @@ impl PreparedMembers {
     ) -> bool {
         let method_rows = namespaces
             .methods
+            .prepared_rows()
             .values()
             .map(Vec::len)
             .fold(0, usize::saturating_add);
-        if namespaces.members.len() != self.members.rows || method_rows != self.methods.rows {
+        if namespaces.members.prepared_rows().len() != self.members.rows
+            || method_rows != self.methods.rows
+        {
             return false;
         }
         // Check every retained endpoint before changing any namespace table.
@@ -210,10 +214,7 @@ impl PreparedMembers {
         };
 
         if !self.members.changes.is_empty() {
-            for (row, (path, target)) in std::mem::take(&mut namespaces.members)
-                .into_iter()
-                .enumerate()
-            {
+            for (row, (path, target)) in namespaces.members.take_rows().into_iter().enumerate() {
                 let path = self
                     .members
                     .apply(row, || path)
@@ -227,7 +228,7 @@ impl PreparedMembers {
         }
         if !self.methods.changes.is_empty() {
             let mut first = 0_usize;
-            for (path, methods) in std::mem::take(&mut namespaces.methods) {
+            for (path, methods) in namespaces.methods.take_rows() {
                 let end = first.saturating_add(methods.len());
                 if self.methods.changes_between(first, end) {
                     for (row, method) in (first..end).zip(methods) {
@@ -241,7 +242,7 @@ impl PreparedMembers {
                 first = end;
             }
         }
-        namespaces.field_types = fields;
+        namespaces.field_types.set_rows(fields);
         true
     }
 

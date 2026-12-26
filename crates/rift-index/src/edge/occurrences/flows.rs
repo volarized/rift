@@ -156,7 +156,7 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         let provider_revision = index
-            .normalized_graph()
+            .own_graph()
             .publications()
             .provider(&syntax)
             .ok_or(SymbolUnavailableReason::NoResultsFound)?

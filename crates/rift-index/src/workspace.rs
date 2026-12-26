@@ -3669,15 +3669,17 @@ impl WorkspaceIndex {
         )
     }
 
-    /// Rescans the workspace as an overlay of `base`, the publication that replaces the
-    /// base this index lies over, checking `cancelled` between discovered and parsed files.
+    /// Rescans the workspace as an overlay of `base`, checking `cancelled` between
+    /// discovered and parsed files. `base` is the publication that replaces the base this
+    /// index lies over, or the one an index that holds every file is laid over.
     ///
     /// The differing set is computed again against `base`: a file this index holds that
     /// `base` holds under the same bytes is taken from `base`, a file whose identity did not
     /// move is shared with this index and not parsed again, and the edges of the files that
     /// still differ are resolved against `base`. The result holds no reference to the base
-    /// this index lay over. Answers `None` when this index is not an overlay, or `base` was
-    /// derived under other inputs than this index: the caller then keeps this index.
+    /// this index lay over, and holds every file itself when more than half of the tree
+    /// would be resolved again. Answers `None` when `base` was derived under other inputs
+    /// than this index: the caller then keeps this index.
     ///
     /// # Errors
     ///
@@ -3689,7 +3691,7 @@ impl WorkspaceIndex {
         visibility: &SourceVisibility,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<Self>, RiftError> {
-        if self.under().is_none() || !self.accepts_base(base.index()) {
+        if !self.accepts_base(base.index()) {
             return Ok(None);
         }
         Self::scanned(
@@ -3868,9 +3870,13 @@ impl WorkspaceIndex {
         })
     }
 
-    /// Scans the tree as an overlay of the base `previous` lays its index over: the files
-    /// that differ from the base are derived and held, and every other fact is the base's.
-    /// The overlay widens or builds whole exactly as a build over the same base does.
+    /// Scans the tree as an overlay of `base`: the files that differ from it are derived and
+    /// held, and every other fact is the base's. The overlay widens or builds whole exactly
+    /// as a build over the same base does.
+    ///
+    /// A file is the base's when it shares the base's bytes. A `previous` index that holds
+    /// every file shares its own instead, so the tree is then read beside the base alone,
+    /// and the files that differ from it are parsed again.
     fn scanned_over(
         base: &WorkspaceBase,
         (root, owner): (PathBuf, SymbolNamespace),
@@ -3888,13 +3894,16 @@ impl WorkspaceIndex {
         ),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
+        let shared = previous
+            .filter(|previous| previous.under().is_some())
+            .unwrap_or(base.index());
         let mut contents =
             rift_tracing::traced!(component = "index", operation = "index.parse", {
                 IndexContents::held_scan(
                     &root,
                     classified,
                     (limits, read),
-                    (previous, content_cache),
+                    (Some(shared), content_cache),
                     cancelled,
                 )
             })?;
@@ -4196,32 +4205,6 @@ impl WorkspaceIndex {
             None,
         )?;
         Ok((Arc::new(documentation), notebooks))
-    }
-
-    /// The documentation of `files` and `text_files` alone, with the declarations
-    /// `semantics` accepts attached.
-    pub(super) fn documentation_of(
-        &self,
-        files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
-        text_files: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
-        semantics: &WorkspaceSemantics,
-    ) -> Result<DocumentationCollection, RiftError> {
-        let (declarations, _) = accepted_declarations(
-            files,
-            semantics,
-            &self.owner,
-            AttachmentSelection::Scan,
-            None,
-        );
-        let (documentation, _) = crate::documentation::build(
-            files,
-            text_files,
-            declarations.inputs(),
-            &documentation_selection(&self.text_inclusion)?,
-            checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
-            None,
-        )?;
-        Ok(documentation)
     }
 
     fn rebuild_documentation(
@@ -4683,12 +4666,11 @@ impl WorkspaceIndex {
                     operation = "documentation.layer",
                     corpus = "project",
                     {
-                        let mut layer = match self.documentation_under() {
-                            Some((base, hidden, replaced)) => DocumentationLayer::shared_below(
-                                std::iter::once(Arc::clone(&self.documentation))
-                                    .chain(replaced.map(Arc::clone)),
+                        let mut layer = match self.under() {
+                            Some((base, shadowed)) => DocumentationLayer::shared_below(
+                                [Arc::clone(&self.documentation)],
                                 Arc::clone(&base.index().documentation),
-                                Arc::clone(hidden),
+                                Arc::clone(shadowed),
                             )?,
                             None => DocumentationLayer::shared([Arc::clone(&self.documentation)])?,
                         };
@@ -4700,47 +4682,27 @@ impl WorkspaceIndex {
             .as_ref()
     }
 
-    /// The documentation blocks of both layers: this index's own, those it builds again
-    /// for moved files, then its base's whose source is not a hidden path.
+    /// The documentation blocks of both layers: this index's own, then its base's whose
+    /// source is not a shadowed path.
     pub(crate) fn visible_documentation_blocks(&self) -> impl Iterator<Item = &DocumentationBlock> {
-        let below = self
-            .documentation_under()
-            .into_iter()
-            .flat_map(|(base, hidden, replaced)| {
-                let kept = base
-                    .index()
-                    .documentation
-                    .index()
-                    .blocks
-                    .iter()
-                    .filter(move |block| !block_is_shadowed(block, hidden));
-                replaced
-                    .into_iter()
-                    .flat_map(|replaced| replaced.index().blocks.iter())
-                    .chain(kept)
-            });
+        let below = self.under().into_iter().flat_map(|(base, shadowed)| {
+            let blocks = &base.index().documentation.index().blocks;
+            blocks
+                .iter()
+                .filter(move |block| !block_is_shadowed(block, shadowed))
+        });
         self.documentation.index().blocks.iter().chain(below)
     }
 
     /// The warnings the documentation of this index carries, its base's for the sources
     /// it reads from the base included.
     pub fn documentation_warnings(&self) -> impl Iterator<Item = &DocumentationWarning> {
-        let below = self
-            .documentation_under()
-            .into_iter()
-            .flat_map(|(base, hidden, replaced)| {
-                let kept = base
-                    .index()
-                    .documentation
-                    .index()
-                    .warnings
-                    .iter()
-                    .filter(move |warning| !source_is_shadowed(&warning.source, hidden));
-                replaced
-                    .into_iter()
-                    .flat_map(|replaced| replaced.index().warnings.iter())
-                    .chain(kept)
-            });
+        let below = self.under().into_iter().flat_map(|(base, shadowed)| {
+            let warnings = &base.index().documentation.index().warnings;
+            warnings
+                .iter()
+                .filter(move |warning| !source_is_shadowed(&warning.source, shadowed))
+        });
         self.documentation.index().warnings.iter().chain(below)
     }
 
@@ -5884,9 +5846,10 @@ impl WorkspaceIndex {
         self.content_cache.has_repository_location()
     }
 
-    /// Returns normalized Contribution graph captured by this index.
+    /// The normalized Contribution graph of the files this index holds itself: for an overlay
+    /// the changed ones alone. [`Self::graph_layers`] reads the records of the whole tree.
     #[must_use]
-    pub fn normalized_graph(&self) -> &NormalizedGraph {
+    pub fn own_graph(&self) -> &NormalizedGraph {
         self.semantics.graph()
     }
 
@@ -10455,7 +10418,7 @@ mod tests {
         for target in [100, 300, SOURCE_BATCH_FILES + 1, total] {
             let index = preparation.advance_to(target, &|| false).expect("prepared");
             assert_eq!(progress.files(), target);
-            let symbols = u64::try_from(index.normalized_graph().record_count()).expect("count");
+            let symbols = u64::try_from(index.own_graph().record_count()).expect("count");
             let edges = u64::try_from(index.static_uses().count()).expect("count");
             assert!(symbols > 0);
             assert_eq!(progress.symbols(), Some(symbols), "true counts at {target}");
@@ -17888,7 +17851,7 @@ mod tests {
         let directory = cross_unit_fixture();
         let index = indexed(directory.path(), &TextFileInclusion::default());
         assert!(
-            index.normalized_graph().references().is_empty(),
+            index.own_graph().references().is_empty(),
             "the syntax publication carries declarations alone"
         );
         assert_eq!(index.static_uses().count(), 0);
@@ -17900,7 +17863,7 @@ mod tests {
         let index = indexed(directory.path(), &TextFileInclusion::default());
         let syntax =
             rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID).expect("provider identity");
-        let publications = index.normalized_graph().publications();
+        let publications = index.own_graph().publications();
         assert!(publications.provider(&syntax).is_some());
         assert_eq!(
             publications.provider_count(),
@@ -20755,6 +20718,53 @@ mod tests {
         assert_eq!(uses(&overlay), uses(&cold), "its edges are a cold build's");
         assert_eq!(overlay.held_bytes(), cold.held_bytes());
         assert_eq!(overlay.warnings(), cold.warnings());
+    }
+
+    /// A worktree whose index holds every file is laid over the main checkout's index: it
+    /// keeps the one file it changed and answers as before. Both indexes share one content
+    /// cache, as every index of a server does.
+    #[test]
+    fn test_a_whole_index_rebased_onto_the_main_checkout_holds_the_files_that_differ() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let cache = WorkspaceContentCache::default();
+        let built = |root: &Path| {
+            WorkspaceIndex::build_with_languages_cancellable_and_cache(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+                &cache,
+                &|| false,
+            )
+            .expect("the checkout must index")
+        };
+        let whole = built(&linked);
+        assert!(whole.base().is_none(), "the index holds every file");
+        let base = Arc::new(built(main.path()));
+
+        let rebased = whole
+            .rebased_cancellable(
+                &WorkspaceBase::new(None, Arc::clone(&base)),
+                &SourceVisibility::default(),
+                &|| false,
+            )
+            .expect("the rebase must land")
+            .expect("the base was derived under the same inputs");
+
+        let held = rebased.base().expect("the rebased index is an overlay");
+        assert!(Arc::ptr_eq(held.index(), &base));
+        assert_eq!(
+            rebased
+                .files
+                .own()
+                .keys()
+                .map(ProjectPath::as_str)
+                .collect::<Vec<_>>(),
+            ["b.rs"]
+        );
+        assert!(rebased.owned_bytes() < whole.owned_bytes());
+        assert_facts_as_cold(&rebased, &linked, "a rebased whole index");
     }
 
     /// A main checkout of committed files and a linked worktree of it, each file settled so

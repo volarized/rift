@@ -19,7 +19,6 @@ static EMPTY_STATIC_FACTS: OnceLock<StaticFacts> = OnceLock::new();
 #[derive(Default)]
 pub(super) struct PreparedFiles<'source> {
     pub(super) files: BTreeMap<&'source str, File<'source>>,
-    pub(super) rust_extern_files: Vec<&'source str>,
     pub(super) unavailable_sources: usize,
     pub(super) deferred: BTreeMap<&'source str, DeferredFile<'source>>,
 }
@@ -134,9 +133,6 @@ impl<'source> PreparedFiles<'source> {
         }
         if let Some(file) = prepared.file {
             let path = file.document.path.as_str();
-            if !file.rust_extern_aliases.is_empty() {
-                self.rust_extern_files.push(path);
-            }
             if self.deferred.contains_key(path) || self.files.insert(path, file).is_some() {
                 return None;
             }
@@ -230,7 +226,7 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq)]
     struct Prepared {
-        outcome: Option<(Vec<String>, usize, usize)>,
+        outcome: Option<(Vec<String>, usize)>,
         used: usize,
     }
 
@@ -238,7 +234,6 @@ mod tests {
         let outcome = files.map(|files| {
             (
                 files.files.keys().map(|path| (*path).to_owned()).collect(),
-                files.rust_extern_files.len(),
                 files.unavailable_sources,
             )
         });

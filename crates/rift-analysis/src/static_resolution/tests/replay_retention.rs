@@ -116,8 +116,6 @@ fn a_body_edit_recomputes_the_file_and_its_readers_only() {
         "Cargo.toml",
         "[package]\nname = 'shift'\nversion = '0.1.0'\n",
     );
-    // Each module file reads its `mod` declaration in the crate root, so the edited file is
-    // a leaf module rather than the root.
     const ROOT: &str = "mod edited;\nmod other;\nmod reader;\n";
     const EDITED: &str = "pub fn first() -> u8 {\n    1\n}\n\npub fn second() -> u8 {\n    2\n}\n";
     // Reads `second`, which lies below the edit, so its position moves.

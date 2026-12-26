@@ -42,7 +42,7 @@ impl Whole {
         (request, directions): (&SymbolCandidatesParams, &[TraversalDirection]),
         claims: &crate::ProviderClaims,
     ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
-        let provider = index.normalized_graph().publications().provider(&syntax());
+        let provider = index.own_graph().publications().provider(&syntax());
         let mut publication = Publication {
             selected: index
                 .selected_members(context, request)?
@@ -111,7 +111,7 @@ fn addresses(index: &crate::WorkspaceIndex) -> BTreeSet<SymbolAddress> {
     let mut addresses = BTreeSet::new();
     let mut layer = Some(index);
     while let Some(index) = layer {
-        let records = index.normalized_graph().records().iter();
+        let records = index.own_graph().records().iter();
         addresses.extend(records.filter_map(|record| record.identity().cloned()));
         layer = index.base().map(|base| base.index().as_ref());
     }

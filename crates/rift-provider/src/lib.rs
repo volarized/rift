@@ -30,7 +30,7 @@ pub use composition::{
     PerKeyCache, ProviderComposition, StageDescriptor, StagePath, join_keyed,
 };
 pub use normalization::{
-    AssociationCandidate, AssociationState, FileRuns, LayeredRun, NormalizedEdge, NormalizedGraph,
+    AssociationCandidate, AssociationState, FileRuns, NormalizedEdge, NormalizedGraph,
     NormalizedReference, NormalizedSyntaxUnit, NormalizedTarget, Normalizer, RowLayer, Scope,
     SyntaxUnitKey, SyntaxUnitReceipt, VerifiedSyntaxUnit,
 };

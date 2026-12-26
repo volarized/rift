@@ -1,0 +1,1495 @@
+//! The rows each Rust file states about the namespaces by itself.
+//!
+//! They follow from the syntax of the file, its placement, its configuration, the macros
+//! the graph admits in it and its crate keys, and from no other file. So one publication
+//! hands them to the next, and only the files that differ in one of these state theirs
+//! again. A row names a declaration by its file and its place there, and is bound to the
+//! sources of a publication when it is read.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
+
+use get_size2::GetSizeTracker;
+use rift_core::ProjectPath;
+use rift_protocol::read::SymbolKind;
+use rift_protocol::retained_arc_material;
+use rift_syntax::{
+    ByteRange, DocumentPlacement, RustKeyword, RustSymbolKind, SyntaxFacts, SyntaxSymbol,
+};
+
+use super::sorted_map::SortedMap;
+use super::{
+    File, Method, Namespaces, StaticSource, Target, inherent_member, path_cells, structural_owner,
+};
+use crate::static_resolution::replay::askers::{Form, Stage};
+use crate::static_resolution::replay::changed_rows::ChangedRows;
+use crate::static_resolution::replay::lookups::{
+    Asked, Cell, Key, TableName, declared_cell, module_key, record_below, record_presence,
+    record_row,
+};
+
+/// The stage that leaves a table with what the files state. Later stages add to it.
+pub(super) const STATED: Stage = Stage(2);
+
+/// Every table with stated rows.
+const TABLES: [TableName; 12] = [
+    TableName::Bases,
+    TableName::ConditionalModules,
+    TableName::ConstantsAndStatics,
+    TableName::ExportedMacros,
+    TableName::Fields,
+    TableName::InactiveModules,
+    TableName::Members,
+    TableName::Methods,
+    TableName::Modules,
+    TableName::StructuralTypes,
+    TableName::Types,
+    TableName::Values,
+];
+
+/// The form in which the files state the rows of a table.
+fn stated_form(table: TableName) -> Form {
+    match table {
+        TableName::Types | TableName::Values | TableName::Members | TableName::Methods => Form {
+            table,
+            stage: STATED,
+        },
+        _ => table.into(),
+    }
+}
+
+/// Separates the segments of a [`PathKey`]. No name and no path contains it.
+const SEPARATOR: char = '\0';
+
+/// The segments of a declaration path in one text. The separator sorts before every other
+/// character, so keys sort as the lists of their segments do.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PathKey(Arc<str>);
+
+impl PathKey {
+    fn new<S: AsRef<str>>(path: &[S]) -> Self {
+        let mut text = String::new();
+        for (at, part) in path.iter().enumerate() {
+            if at > 0 {
+                text.push(SEPARATOR);
+            }
+            text.push_str(part.as_ref());
+        }
+        Self(text.into())
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &str> {
+        self.0.split(SEPARATOR)
+    }
+
+    fn to_path(&self) -> Vec<String> {
+        self.parts().map(str::to_owned).collect()
+    }
+
+    fn order<S: AsRef<str>>(&self, path: &[S]) -> Ordering {
+        self.parts().cmp(path.iter().map(AsRef::as_ref))
+    }
+
+    fn starts_with(&self, prefix: &[String]) -> bool {
+        let mut parts = self.parts();
+        prefix
+            .iter()
+            .all(|part| parts.next() == Some(part.as_str()))
+    }
+}
+
+/// The module of a file in one of the crates that compile it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FileModulePaths {
+    pub(super) base: Vec<String>,
+    /// The modules the file declares with a body, in source order.
+    pub(super) inline: Vec<InlineModule>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct InlineModule {
+    pub(super) path: Vec<String>,
+    pub(super) body: ByteRange,
+}
+
+/// One declaration that states a key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Contributor {
+    path: ProjectPath,
+    /// The place of the declaration among the symbols of the file.
+    ordinal: u32,
+    /// For a method, the place of its implementation among those of the file; for a type
+    /// without a name of its own, the place of its row among those of the file; for a
+    /// module item, the placement that states it ([`other_placement`]); else zero.
+    place: u32,
+}
+
+/// The placement of the file, by its position among the other ones, that states the row
+/// of a module item; `None` for its own placement and for every other row.
+fn other_placement(table: TableName, place: u32) -> Option<usize> {
+    let of_items = matches!(
+        table,
+        TableName::Bases | TableName::ConstantsAndStatics | TableName::Types | TableName::Values
+    );
+    (place as usize).checked_sub(1).filter(|_| of_items)
+}
+
+/// Every declaration that states one key, by file and place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Contributors {
+    One(Contributor),
+    Many {
+        by: Arc<[Contributor]>,
+        /// Whether all are implementations of one type at one path, so that the first
+        /// stands for them.
+        one_path: bool,
+    },
+}
+
+impl Contributors {
+    fn of(mut contributors: Vec<Contributor>, one_path: bool) -> Option<Self> {
+        match contributors.len() {
+            0 => None,
+            1 => contributors.pop().map(Self::One),
+            _ => Some(Self::Many {
+                by: contributors.into(),
+                one_path,
+            }),
+        }
+    }
+
+    fn as_slice(&self) -> &[Contributor] {
+        match self {
+            Self::One(contributor) => std::slice::from_ref(contributor),
+            Self::Many { by, .. } => by,
+        }
+    }
+
+    /// The one declaration the row names; `None` when several claim its key.
+    fn named(&self) -> Option<&Contributor> {
+        match self {
+            Self::One(contributor) => Some(contributor),
+            Self::Many { by, one_path } => by.first().filter(|_| *one_path),
+        }
+    }
+}
+
+type Rows = SortedMap<PathKey, Contributors>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Statement {
+    table: TableName,
+    key: PathKey,
+    ordinal: u32,
+    place: u32,
+}
+
+/// An implementation of a type without a name of its own. Several of one type share a row
+/// as long as they lie at one path.
+#[derive(Debug, PartialEq, Eq)]
+struct Structural {
+    /// The path in the crate the row belongs to.
+    path: PathKey,
+    /// The path under the own crate key of the file.
+    keyed: PathKey,
+}
+
+/// What one file states.
+#[derive(Debug)]
+pub(super) struct FileRows {
+    own: FileModulePaths,
+    /// Its module paths in each other crate that declares it, in the order of its crate
+    /// keys after the first.
+    others: Vec<FileModulePaths>,
+    /// The items whose condition the configuration leaves open, by their ranges.
+    unavailable: Box<[ByteRange]>,
+    statements: Box<[Statement]>,
+    structural: Box<[Structural]>,
+    /// One step for each declaration, and one for each structural row, whose path is
+    /// compared when the contributors of its key change.
+    used: usize,
+    /// The facts and the placement the rows were read from, while the index holds them.
+    facts: Weak<SyntaxFacts>,
+    placement: Option<Arc<DocumentPlacement>>,
+}
+
+impl PartialEq for FileRows {
+    /// Equal rows, whichever allocation they were read from.
+    fn eq(&self, other: &Self) -> bool {
+        self.own == other.own
+            && self.others == other.others
+            && self.unavailable == other.unavailable
+            && self.statements == other.statements
+            && self.structural == other.structural
+            && self.used == other.used
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Item {
+    Member,
+    Value,
+    Constant,
+    Type,
+    Method(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    InactiveModule,
+    Structural,
+    Module,
+    Item(Item),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Emission {
+    action: Action,
+    conditional: bool,
+}
+
+/// What a file that several crates compile states about its module items at its other
+/// placements. It states these also when no crate selects it as a module file.
+#[derive(Debug)]
+struct PlacedRows {
+    statements: Box<[Statement]>,
+    used: usize,
+    /// The facts and the placements the rows were read from.
+    facts: Weak<SyntaxFacts>,
+    placements: Box<[Arc<DocumentPlacement>]>,
+}
+
+impl PartialEq for PlacedRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.statements == other.statements && self.used == other.used
+    }
+}
+
+impl PlacedRows {
+    /// The rows of the file `physical` at each placement of `placed`.
+    fn of<'source>(
+        physical: &File<'source>,
+        placed: &[&'source StaticSource<'source>],
+        own_key: Option<&String>,
+        admitted: &impl Fn(Target<'source>) -> bool,
+    ) -> Option<Self> {
+        let first = placed.first()?;
+        let mut statements = Vec::new();
+        let mut used = 0;
+        for (place, &file) in (1_u32..).zip(placed) {
+            let mut state = |table, path: &[String], ordinal| {
+                statements.push(Statement {
+                    table,
+                    key: PathKey::new(path),
+                    ordinal,
+                    place,
+                });
+            };
+            let base = file.placement.module_path();
+            if !base.is_empty() {
+                state(TableName::Bases, base, 0);
+            }
+            for (ordinal, symbol) in (0_u32..).zip(file.facts.symbols()) {
+                used += 1;
+                if symbol.container.is_some() || physical.conditional(symbol.item_range) {
+                    continue;
+                }
+                let table = if RustSymbolKind::Constant.matches(symbol.kind)
+                    || RustSymbolKind::Static.matches(symbol.kind)
+                {
+                    TableName::ConstantsAndStatics
+                } else if RustSymbolKind::Module.matches(symbol.kind) {
+                    continue;
+                } else if symbol.kinds.contains(&SymbolKind::Type) {
+                    TableName::Types
+                } else if RustSymbolKind::Function.matches(symbol.kind) {
+                    TableName::Values
+                } else {
+                    continue;
+                };
+                let target = Target { file, symbol };
+                if let Some(path) = target.admitted_path().filter(|_| admitted(target)) {
+                    let keyed = keyed(&path, own_key);
+                    state(table, keyed.as_deref().unwrap_or(&path), ordinal);
+                }
+            }
+        }
+        let shares_facts =
+            |facts: &&Arc<SyntaxFacts>| std::ptr::eq(Arc::as_ptr(facts), first.facts);
+        Some(Self {
+            statements: statements.into(),
+            used,
+            facts: physical
+                .document
+                .replay_facts
+                .filter(shares_facts)
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+            placements: placed
+                .iter()
+                .map(|file| Arc::new(file.placement.clone()))
+                .collect(),
+        })
+    }
+
+    fn bytes(&self, path: &ProjectPath) -> usize {
+        let placements = self.placements.iter().map(|placement| {
+            let (heap, _) = placement.retained_heap(get_size2::StandardTracker::new());
+            heap.saturating_add(size_of::<DocumentPlacement>())
+        });
+        placements
+            .fold(stated_bytes(&self.statements), usize::saturating_add)
+            .saturating_add(path.as_str().len())
+            .saturating_add(size_of::<Self>())
+    }
+}
+
+/// What one file states, for the tables: at its own placement and at the others.
+#[derive(Default)]
+pub(super) struct Restated {
+    own: Option<FileRows>,
+    placed: Option<PlacedRows>,
+}
+
+impl Restated {
+    /// What `file` states with the crate keys `keys`, unless no crate selects it as a
+    /// module file, and what it states at each placement of `placed`.
+    pub(super) fn of<'source>(
+        file: &File<'source>,
+        placed: &[&'source StaticSource<'source>],
+        (keys, selected): (Option<&[String]>, bool),
+        admitted: &impl Fn(Target<'source>) -> bool,
+    ) -> Self {
+        let own_key = keys.and_then(<[String]>::first);
+        Self {
+            own: selected.then(|| FileRows::of(file, keys, admitted)),
+            placed: PlacedRows::of(file, placed, own_key, admitted),
+        }
+    }
+}
+
+/// Each statement as an edit of the tables that adds it or takes it out.
+fn edits<'rows>(
+    statements: &'rows [Statement],
+    path: &'rows ProjectPath,
+    added: bool,
+) -> impl Iterator<Item = Edit<'rows>> {
+    statements.iter().map(move |row| Edit {
+        table: row.table,
+        key: &row.key,
+        by: Contributor {
+            path: path.clone(),
+            ordinal: row.ordinal,
+            place: row.place,
+        },
+        added,
+    })
+}
+
+/// The bytes the statements take, with their places in the tables.
+fn stated_bytes(statements: &[Statement]) -> usize {
+    let place = size_of::<Statement>()
+        .saturating_add(size_of::<(PathKey, Contributors)>())
+        .saturating_add(2 * size_of::<usize>());
+    let rows = statements.iter().map(|row| row.key.0.len() + place);
+    rows.fold(0, usize::saturating_add)
+}
+
+/// The path of a declaration under the own crate key of its file, where that differs from
+/// the crate name: as `keyed_path` gives it.
+fn keyed(path: &[String], own_key: Option<&String>) -> Option<Vec<String>> {
+    let name = path.first()?;
+    let key = own_key?;
+    key.strip_prefix(name.as_str())?
+        .starts_with('@')
+        .then(|| with_crate(path, key))
+}
+
+/// `path` in the crate with the key `key`.
+fn with_crate(path: &[String], key: &str) -> Vec<String> {
+    let mut path = path.to_vec();
+    if let Some(first) = path.first_mut() {
+        key.clone_into(first);
+    }
+    path
+}
+
+impl FileRows {
+    /// The rows of `file`, whose crate keys are `keys`.
+    pub(super) fn of<'source>(
+        file: &File<'source>,
+        keys: Option<&[String]>,
+        admitted: &impl Fn(Target<'source>) -> bool,
+    ) -> Self {
+        let document = file.document;
+        let (own_key, other_keys) = keys
+            .and_then(<[String]>::split_first)
+            .map_or((None, &[][..]), |(own, others)| (Some(own), others));
+        let written = document.placement.module_path();
+        let modules = |key: Option<&String>| FileModulePaths {
+            base: key.map_or_else(|| written.to_vec(), |key| with_crate(written, key)),
+            inline: Vec::new(),
+        };
+        let mut stating = Stating {
+            own_key,
+            own: modules(own_key),
+            others: other_keys.iter().map(|key| modules(Some(key))).collect(),
+            unavailable: Vec::new(),
+            statements: Vec::new(),
+            structural: Vec::new(),
+        };
+        let mut used = 0;
+        for (ordinal, symbol) in (0_u32..).zip(document.facts.symbols()) {
+            if symbol.is_rust_local_binding() || symbol.is_rust_library_root() {
+                continue;
+            }
+            used += 1;
+            let target = Target {
+                file: document,
+                symbol,
+            };
+            if symbol.is_rust_macro_method() && !admitted(target) {
+                continue;
+            }
+            let Some(path) = target.admitted_path() else {
+                continue;
+            };
+            if let Some(emission) = Self::select(file, target) {
+                stating.state(symbol, ordinal, &path, emission);
+            }
+        }
+        stating.state_bases();
+        used += stating.structural.len();
+        stating.unavailable.sort_unstable();
+        stating.unavailable.dedup();
+        Self {
+            own: stating.own,
+            others: stating.others,
+            unavailable: stating.unavailable.into(),
+            statements: stating.statements.into(),
+            structural: stating.structural.into(),
+            used,
+            facts: document
+                .replay_facts
+                .filter(|facts| std::ptr::eq(Arc::as_ptr(facts), document.facts))
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+            placement: document
+                .replay_placement
+                .filter(|placement| std::ptr::eq(Arc::as_ptr(placement), document.placement))
+                .cloned(),
+        }
+    }
+
+    fn select<'source>(file: &File<'source>, target: Target<'source>) -> Option<Emission> {
+        let symbol = target.symbol;
+        if file.inactive(symbol.item_range) {
+            return RustSymbolKind::Module
+                .matches(symbol.kind)
+                .then_some(Emission {
+                    action: Action::InactiveModule,
+                    conditional: false,
+                });
+        }
+        let conditional = file.conditional(symbol.item_range);
+        let action = match symbol.kind {
+            text if RustSymbolKind::Impl.matches(text) && structural_owner(target) => {
+                Action::Structural
+            }
+            text if RustSymbolKind::Impl.matches(text) && conditional => Action::Unavailable,
+            text if RustSymbolKind::Impl.matches(text) => return None,
+            text if RustSymbolKind::Module.matches(text) => Action::Module,
+            _ => {
+                let item = if (RustSymbolKind::Constant.matches(symbol.kind)
+                    || RustSymbolKind::Static.matches(symbol.kind))
+                    && file.is_module_item(symbol)
+                {
+                    Item::Constant
+                } else if RustSymbolKind::Variant.matches(symbol.kind) {
+                    Item::Value
+                } else if symbol.kinds.contains(&SymbolKind::Type) && file.is_module_item(symbol) {
+                    Item::Type
+                } else if symbol.kinds.contains(&SymbolKind::Callable) {
+                    if let Some(implementation) = inherent_member(file, symbol) {
+                        let place = file
+                            .facts
+                            .inherent_impls()
+                            .element_offset(implementation)
+                            .expect("member of source implementations");
+                        Item::Method(u32::try_from(place).expect("fewer items than source bytes"))
+                    } else if file.is_module_item(symbol) {
+                        Item::Value
+                    } else {
+                        Item::Member
+                    }
+                } else {
+                    Item::Member
+                };
+                if matches!(item, Item::Member)
+                    && !conditional
+                    && symbol.container.is_none()
+                    && !exported_macro(symbol)
+                {
+                    return None;
+                }
+                Action::Item(item)
+            }
+        };
+        Some(Emission {
+            action,
+            conditional,
+        })
+    }
+
+    /// The bytes the rows take, with their places in the tables.
+    fn bytes(&self, path: &ProjectPath) -> usize {
+        stated_bytes(&self.statements)
+            .saturating_add(self.heap_bytes())
+            .saturating_add(path.as_str().len())
+            .saturating_add(size_of::<Self>())
+    }
+
+    /// The bytes behind the rows, without the statements.
+    fn heap_bytes(&self) -> usize {
+        let segments = |path: &[String]| {
+            path.iter().fold(size_of_val(path), |bytes, part| {
+                bytes.saturating_add(part.len())
+            })
+        };
+        let modules = std::iter::once(&self.own)
+            .chain(&self.others)
+            .map(|paths| {
+                let inline = paths
+                    .inline
+                    .iter()
+                    .map(|inline| size_of::<InlineModule>().saturating_add(segments(&inline.path)));
+                inline
+                    .fold(segments(&paths.base), usize::saturating_add)
+                    .saturating_add(size_of::<FileModulePaths>())
+            })
+            .fold(0, usize::saturating_add);
+        let structural = self.structural.iter().map(|row| {
+            size_of::<Structural>()
+                .saturating_add(row.path.0.len())
+                .saturating_add(row.keyed.0.len())
+        });
+        structural
+            .fold(modules, usize::saturating_add)
+            .saturating_add(size_of_val(self.unavailable.as_ref()))
+    }
+}
+
+/// Whether other modules reach the macro by its name alone.
+fn exported_macro(symbol: &SyntaxSymbol) -> bool {
+    RustSymbolKind::Macro.matches(symbol.kind)
+        && symbol.visibility.as_deref() == Some(RustKeyword::Pub.as_str())
+}
+
+/// The rows of one file while they are read.
+struct Stating<'keys> {
+    own_key: Option<&'keys String>,
+    own: FileModulePaths,
+    others: Vec<FileModulePaths>,
+    unavailable: Vec<ByteRange>,
+    statements: Vec<Statement>,
+    structural: Vec<Structural>,
+}
+
+impl Stating<'_> {
+    /// States the declaration at `path` under each crate key of its file: in the module
+    /// paths of each other crate that declares the file, then under the own key.
+    fn state(&mut self, symbol: &SyntaxSymbol, ordinal: u32, path: &[String], emission: Emission) {
+        if emission.conditional {
+            self.unavailable.push(symbol.item_range);
+        }
+        let keyed = PathKey::new(keyed(path, self.own_key).as_deref().unwrap_or(path));
+        for other in 0..self.others.len() {
+            let Some(key) = self.others[other].base.first() else {
+                continue;
+            };
+            let path = with_crate(path, key);
+            if let Some(inline) = self.state_at(symbol, ordinal, path, &keyed, emission) {
+                self.others[other].inline.push(inline);
+            }
+        }
+        let path = match (self.own_key, self.own.base.is_empty()) {
+            (Some(key), false) => with_crate(path, key),
+            _ => path.to_vec(),
+        };
+        if let Some(inline) = self.state_at(symbol, ordinal, path, &keyed, emission) {
+            self.own.inline.push(inline);
+        }
+    }
+
+    /// States a declaration at `path`, and returns the module it opens there.
+    fn state_at(
+        &mut self,
+        symbol: &SyntaxSymbol,
+        ordinal: u32,
+        path: Vec<String>,
+        keyed: &PathKey,
+        emission: Emission,
+    ) -> Option<InlineModule> {
+        let mut state = |table, key: &PathKey, place| {
+            self.statements.push(Statement {
+                table,
+                key: key.clone(),
+                ordinal,
+                place,
+            });
+        };
+        let key = PathKey::new(&path);
+        let crate_name = path.first().map_or("", String::as_str);
+        let in_crate = || PathKey::new(&[crate_name, symbol.name.as_str()]);
+        match emission.action {
+            Action::InactiveModule => state(TableName::InactiveModules, &key, 0),
+            Action::Structural if !emission.conditional => {
+                let place = u32::try_from(self.structural.len()).expect("fewer rows than bytes");
+                state(TableName::StructuralTypes, &in_crate(), place);
+                self.structural.push(Structural {
+                    path: key,
+                    keyed: keyed.clone(),
+                });
+            }
+            Action::Structural | Action::Unavailable => {}
+            Action::Module => {
+                if emission.conditional {
+                    state(TableName::ConditionalModules, &key, 0);
+                }
+                state(TableName::Types, &key, 0);
+                state(TableName::Modules, &key, 0);
+                return symbol.body_range.map(|body| InlineModule { path, body });
+            }
+            Action::Item(item) => {
+                if symbol.container.is_some() {
+                    let table = if RustSymbolKind::Field.matches(symbol.kind) {
+                        TableName::Fields
+                    } else {
+                        TableName::Members
+                    };
+                    state(table, &key, 0);
+                }
+                if exported_macro(symbol) {
+                    state(TableName::ExportedMacros, &in_crate(), 0);
+                }
+                match item {
+                    Item::Member => {}
+                    Item::Value => state(TableName::Values, &key, 0),
+                    Item::Constant => state(TableName::ConstantsAndStatics, &key, 0),
+                    Item::Type => state(TableName::Types, &key, 0),
+                    Item::Method(place) => state(TableName::Methods, &key, place),
+                }
+            }
+        }
+        None
+    }
+
+    /// States the module of the file in each crate.
+    fn state_bases(&mut self) {
+        let bases = std::iter::once(&self.own)
+            .chain(&self.others)
+            .filter(|paths| !paths.base.is_empty())
+            .map(|paths| Statement {
+                table: TableName::Bases,
+                key: PathKey::new(&paths.base),
+                ordinal: 0,
+                place: 0,
+            });
+        self.statements.extend(bases);
+    }
+}
+
+/// The rows of every file, by file and by key.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::static_resolution) struct StatedRows {
+    files: SortedMap<ProjectPath, Arc<FileRows>>,
+    /// The rows of the files with other placements, at these.
+    placed: SortedMap<ProjectPath, Arc<PlacedRows>>,
+    /// Only tables with rows.
+    tables: BTreeMap<TableName, Rows>,
+    /// The files at the root of each crate name's module tree.
+    roots: BTreeMap<String, BTreeSet<ProjectPath>>,
+    file_count: usize,
+    used: usize,
+    bytes: usize,
+}
+
+/// One statement a file adds or takes out. Edits of one key follow each other when sorted,
+/// and a contributor is taken out before it is added again.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Edit<'rows> {
+    table: TableName,
+    key: &'rows PathKey,
+    by: Contributor,
+    added: bool,
+}
+
+/// `held` after the edits of its key, both sorted. One pass, however many there are.
+fn edited(held: &[Contributor], edits: &[Edit<'_>]) -> Vec<Contributor> {
+    let mut contributors = Vec::with_capacity(held.len().saturating_add(edits.len()));
+    let mut held = held.iter().peekable();
+    for edits in edits.chunk_by(|first, second| first.by == second.by) {
+        let Some(last) = edits.last() else {
+            continue;
+        };
+        let before = std::iter::from_fn(|| held.next_if(|held| **held < last.by));
+        contributors.extend(before.cloned());
+        held.next_if(|held| **held == last.by);
+        if last.added {
+            contributors.push(last.by.clone());
+        }
+    }
+    contributors.extend(held.cloned());
+    contributors
+}
+
+/// Sets or takes out what the file at `path` states; the rows before and after.
+fn replace<R>(
+    rows: &mut SortedMap<ProjectPath, Arc<R>>,
+    path: &ProjectPath,
+    current: Option<R>,
+) -> [Option<Arc<R>>; 2] {
+    let current = current.map(Arc::new);
+    let earlier = match &current {
+        Some(current) => rows.insert(path.clone(), Arc::clone(current)),
+        None => rows.remove(path),
+    };
+    [earlier, current]
+}
+
+/// The other placements of each file several crates compile, in input order.
+pub(super) type Placed<'source> = BTreeMap<&'source str, Vec<&'source StaticSource<'source>>>;
+
+/// The sources of a publication, to which rows are bound.
+#[derive(Clone, Copy)]
+pub(super) struct Sources<'files, 'source> {
+    pub(super) files: &'files BTreeMap<&'source str, File<'source>>,
+    pub(super) placed: &'files Placed<'source>,
+}
+
+impl<'source> Sources<'_, 'source> {
+    fn bind(self, table: TableName, by: &Contributor) -> Option<Target<'source>> {
+        let path = by.path.as_str();
+        let file = match other_placement(table, by.place) {
+            Some(other) => *self.placed.get(path)?.get(other)?,
+            None => self.files.get(path)?.document,
+        };
+        let symbol = file.facts.symbols().get(by.ordinal as usize)?;
+        Some(Target { file, symbol })
+    }
+
+    fn cell(self, table: TableName, by: &Contributor) -> Option<Cell> {
+        let Target { file, symbol } = self.bind(table, by)?;
+        Some(declared_cell(file.path.as_str(), file.placement, symbol))
+    }
+}
+
+impl StatedRows {
+    /// The rows after each file of `touched` stated its own again with `state`, which
+    /// gives none for a file that is gone or left out. Without `previous`, `touched` names
+    /// every file.
+    pub(super) fn updated(
+        previous: Option<&Self>,
+        touched: &BTreeSet<ProjectPath>,
+        state: impl Fn(&ProjectPath) -> Restated,
+    ) -> Self {
+        let mut rows = previous.cloned().unwrap_or_default();
+        let mut replaced = Vec::with_capacity(touched.len());
+        for path in touched {
+            let Restated { own, placed } = state(path);
+            let own = replace(&mut rows.files, path, own);
+            let placed = replace(&mut rows.placed, path, placed);
+            for (at, added) in [false, true].into_iter().enumerate() {
+                if let Some(held) = &own[at] {
+                    rows.charge_file(path, held, added);
+                }
+                if let Some(held) = &placed[at] {
+                    rows.charge(held.used, held.bytes(path), added);
+                }
+            }
+            replaced.push((path, own, placed));
+        }
+        let mut changes = Vec::new();
+        for (path, own, placed) in &replaced {
+            for (at, added) in [false, true].into_iter().enumerate() {
+                let own = own[at].iter().map(|held| &held.statements);
+                let placed = placed[at].iter().map(|held| &held.statements);
+                let statements = own.chain(placed);
+                changes.extend(statements.flat_map(|rows| edits(rows, path, added)));
+            }
+        }
+        changes.sort_unstable();
+        let groups = changes
+            .chunk_by(|first, second| (first.table, first.key) == (second.table, second.key));
+        if previous.is_none() {
+            rows.tables = rows.first_tables(groups);
+        } else {
+            for group in groups {
+                rows.edit(group);
+            }
+            rows.tables.retain(|_, table| !table.is_empty());
+        }
+        rows
+    }
+
+    /// The tables with the statements of every file. Sorted rows need no search.
+    fn first_tables<'edits, 'rows: 'edits>(
+        &self,
+        groups: impl Iterator<Item = &'edits [Edit<'rows>]>,
+    ) -> BTreeMap<TableName, Rows> {
+        let mut tables = BTreeMap::<_, Vec<_>>::new();
+        for group in groups {
+            let Some(first) = group.first() else {
+                continue;
+            };
+            if let Some(contributors) = self.contributors(first.table, edited(&[], group)) {
+                let table = tables.entry(first.table).or_default();
+                table.push((first.key.clone(), contributors));
+            }
+        }
+        tables
+            .into_iter()
+            .map(|(table, rows)| (table, SortedMap::from_sorted(rows)))
+            .collect()
+    }
+
+    /// Applies the edits of one key.
+    fn edit(&mut self, group: &[Edit<'_>]) {
+        let Some(first) = group.first() else {
+            return;
+        };
+        let table = self.tables.get(&first.table);
+        let held = table.and_then(|table| table.get(first.key));
+        let contributors = edited(held.map_or(&[][..], Contributors::as_slice), group);
+        // The path of a structural row may differ although the same declarations state it.
+        let contributors = self.contributors(first.table, contributors);
+        if contributors.as_ref() == held {
+            return;
+        }
+        let table = self.tables.entry(first.table).or_default();
+        match contributors {
+            Some(contributors) => {
+                table.insert(first.key.clone(), contributors);
+            }
+            None => {
+                table.remove(first.key);
+            }
+        }
+    }
+
+    /// The row of `contributors`, with what is decided once for all its lookups. The files
+    /// hold their current rows already.
+    fn contributors(
+        &self,
+        table: TableName,
+        contributors: Vec<Contributor>,
+    ) -> Option<Contributors> {
+        let one_path = table == TableName::StructuralTypes && self.at_one_path(&contributors);
+        Contributors::of(contributors, one_path)
+    }
+
+    /// Whether structural rows of one key all lie at one path. Reads each row once.
+    fn at_one_path(&self, contributors: &[Contributor]) -> bool {
+        let mut rows = contributors.iter().map(|by| self.structural(by));
+        let Some(Some(first)) = rows.next() else {
+            return false;
+        };
+        rows.all(|row| row.is_some_and(|row| row.path == first.keyed))
+    }
+
+    fn structural(&self, by: &Contributor) -> Option<&Structural> {
+        #[cfg(test)]
+        tests::STRUCTURAL_READS.set(tests::STRUCTURAL_READS.get() + 1);
+        let rows = self.files.get(by.path.as_str())?;
+        rows.structural.get(by.place as usize)
+    }
+
+    /// Counts work and bytes in or out.
+    fn charge(&mut self, used: usize, bytes: usize, added: bool) {
+        for (total, part) in [(&mut self.used, used), (&mut self.bytes, bytes)] {
+            *total = if added {
+                total.saturating_add(part)
+            } else {
+                total.saturating_sub(part)
+            };
+        }
+    }
+
+    /// Counts the rows a file states at its own placement in or out.
+    fn charge_file(&mut self, path: &ProjectPath, rows: &FileRows, added: bool) {
+        self.charge(rows.used, rows.bytes(path), added);
+        self.file_count = if added {
+            self.file_count.saturating_add(1)
+        } else {
+            self.file_count.saturating_sub(1)
+        };
+        let [name] = rows.own.base.as_slice() else {
+            return;
+        };
+        if added {
+            let roots = self.roots.entry(name.clone()).or_default();
+            roots.insert(path.clone());
+        } else if let Some(roots) = self.roots.get_mut(name) {
+            roots.remove(path);
+            if roots.is_empty() {
+                self.roots.remove(name);
+            }
+        }
+    }
+
+    /// The work of stating every row, the same for an update as for a build from every file.
+    pub(super) const fn used(&self) -> usize {
+        self.used
+    }
+
+    /// Whether the file at `path` has rows.
+    pub(super) fn has(&self, path: &ProjectPath) -> bool {
+        self.files.get(path).is_some()
+    }
+
+    /// The number of other crates that declare the file at `path`.
+    pub(super) fn contexts(&self, path: &str) -> usize {
+        self.files.get(path).map_or(0, |rows| rows.others.len())
+    }
+
+    /// The number of files with rows.
+    pub(in crate::static_resolution) const fn file_count(&self) -> usize {
+        self.file_count
+    }
+
+    pub(super) const fn roots(&self) -> &BTreeMap<String, BTreeSet<ProjectPath>> {
+        &self.roots
+    }
+
+    /// The bytes a publication is charged for the rows.
+    pub(in crate::static_resolution) const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(in crate::static_resolution) fn retained_size<T: GetSizeTracker>(
+        &self,
+        tracker: T,
+    ) -> (usize, T) {
+        let (mut bytes, mut tracker) = self.files.retained_size(tracker, |_, rows, tracker| {
+            retained_arc_material(rows, tracker, |rows, tracker| {
+                let statements = rows
+                    .statements
+                    .iter()
+                    .map(|row| row.key.0.len())
+                    .fold(size_of_val(rows.statements.as_ref()), usize::saturating_add);
+                (rows.heap_bytes().saturating_add(statements), tracker)
+            })
+        });
+        let (placed, next) = self.placed.retained_size(tracker, |_, rows, tracker| {
+            retained_arc_material(rows, tracker, |rows, tracker| {
+                let statements = rows
+                    .statements
+                    .iter()
+                    .map(|row| row.key.0.len())
+                    .fold(size_of_val(rows.statements.as_ref()), usize::saturating_add);
+                let list = size_of_val(rows.placements.as_ref());
+                rows.placements.iter().fold(
+                    (statements.saturating_add(list), tracker),
+                    |(bytes, tracker), placement| {
+                        let (held, tracker) = retained_arc_material(
+                            placement,
+                            tracker,
+                            DocumentPlacement::retained_heap,
+                        );
+                        (bytes.saturating_add(held), tracker)
+                    },
+                )
+            })
+        });
+        bytes = bytes.saturating_add(placed);
+        tracker = next;
+        for table in self.tables.values() {
+            let (held, next) = table.retained_size(tracker, |_, contributors, tracker| {
+                let many = match contributors {
+                    Contributors::One(_) => 0,
+                    Contributors::Many { by, .. } => size_of_val(by.as_ref()),
+                };
+                (many, tracker)
+            });
+            bytes = bytes.saturating_add(held);
+            tracker = next;
+        }
+        (bytes, tracker)
+    }
+
+    fn row<S: AsRef<str>>(&self, table: TableName, path: &[S]) -> Option<&(PathKey, Contributors)> {
+        self.tables.get(&table)?.find(|key| key.order(path))
+    }
+
+    /// The row at `key` written out with `declared`; without cells, which no row that names
+    /// a declaration is, where one is not known any more.
+    fn cells(
+        &self,
+        table: TableName,
+        key: &PathKey,
+        declared: impl Fn(&Contributor) -> Option<Cell>,
+    ) -> Option<Box<[Cell]>> {
+        let contributors = self.tables.get(&table)?.get(key)?;
+        let cells: Option<Vec<Cell>> = match table {
+            TableName::Bases | TableName::ConditionalModules | TableName::InactiveModules => None,
+            TableName::Methods => {
+                let methods = contributors.as_slice();
+                std::iter::once(Some(Cell::Count(methods.len())))
+                    .chain(methods.iter().map(declared))
+                    .collect()
+            }
+            _ => match contributors.named() {
+                Some(by) => declared(by).map(|cell| vec![cell]),
+                None => Some(vec![Cell::Nothing]),
+            },
+        };
+        Some(cells.unwrap_or_default().into_boxed_slice())
+    }
+
+    /// The rows that differ from those of `previous`, after the files at `touched` stated
+    /// theirs again. `sources` are those of this publication.
+    pub(super) fn changed_since(
+        &self,
+        previous: &Self,
+        touched: &BTreeSet<ProjectPath>,
+        sources: Sources<'_, '_>,
+    ) -> ChangedRows {
+        let mut changed = ChangedRows::default();
+        changed.cover(TableName::Files);
+        for table in TABLES {
+            changed.cover(stated_form(table));
+        }
+        changed.cover(TableName::CrateContexts);
+        let bases = |modules: &[FileModulePaths]| {
+            let mut cells = Vec::new();
+            for paths in modules {
+                path_cells(&paths.base, &mut cells);
+            }
+            cells.into_boxed_slice()
+        };
+        let base = |rows: &Self, path: &ProjectPath| {
+            let rows = rows.files.get(path)?;
+            Some(bases(std::slice::from_ref(&rows.own)))
+        };
+        let contexts = |rows: &Self, path: &ProjectPath| {
+            let rows = rows.files.get(path)?;
+            (!rows.others.is_empty()).then(|| bases(&rows.others))
+        };
+        changed.cover(TableName::ModuleAdmission);
+        let mut keys = BTreeSet::new();
+        for path in touched {
+            // A key stated twice keeps its first row before and its last row after.
+            let facts = previous.files.get(path).map(|rows| rows.facts.upgrade());
+            let before = facts
+                .flatten()
+                .map(|facts| previous.admissions(path, &facts));
+            for (key, before) in before.unwrap_or_default() {
+                changed.state_cells(TableName::ModuleAdmission, key, Some(before), None);
+            }
+            let file = sources.files.get(path.as_str());
+            let after = file.map(|file| self.admissions(path, file.document.facts));
+            for (key, after) in after.unwrap_or_default() {
+                changed.state_cells(TableName::ModuleAdmission, key, None, Some(after));
+            }
+            changed.state_cells(
+                TableName::Files,
+                path.as_str().key(),
+                base(previous, path),
+                base(self, path),
+            );
+            changed.state_cells(
+                TableName::CrateContexts,
+                path.as_str().key(),
+                contexts(previous, path),
+                contexts(self, path),
+            );
+            for rows in [previous, self] {
+                let own = rows.files.get(path).map(|rows| &rows.statements);
+                let placed = rows.placed.get(path).map(|rows| &rows.statements);
+                let statements = own.into_iter().chain(placed).flatten();
+                keys.extend(statements.map(|row| (row.table, &row.key)));
+            }
+        }
+        for (table, key) in keys {
+            self.state_change(previous, (table, key), (touched, sources), &mut changed);
+        }
+        changed
+    }
+
+    /// Whether the configuration leaves open that each module of the file at `path` exists,
+    /// whose rows were read from `facts`. Where the earlier facts are gone, every present
+    /// module counts as changed.
+    fn admissions(&self, path: &ProjectPath, facts: &SyntaxFacts) -> Vec<(Key, Box<[Cell]>)> {
+        let Some(rows) = self.files.get(path) else {
+            return Vec::new();
+        };
+        let symbols = facts.symbols().iter();
+        symbols
+            .filter(|symbol| RustSymbolKind::Module.matches(symbol.kind))
+            .map(|symbol| {
+                let open = rows.unavailable.binary_search(&symbol.item_range).is_ok();
+                let cells = Box::from([Cell::Count(usize::from(open))]);
+                (module_key(path.as_str(), symbol), cells)
+            })
+            .collect()
+    }
+
+    fn state_change(
+        &self,
+        previous: &Self,
+        (table, key): (TableName, &PathKey),
+        (touched, sources): (&BTreeSet<ProjectPath>, Sources<'_, '_>),
+        changed: &mut ChangedRows,
+    ) {
+        let before = previous.cells(table, key, |by| {
+            previous.earlier(table, by, (touched, sources))
+        });
+        let after = self.cells(table, key, |by| sources.cell(table, by));
+        changed.state_cells(stated_form(table), owned_key(table, key), before, after);
+    }
+
+    /// The declaration an earlier row names. A file that states its rows again may have
+    /// other facts now, so those the row was read from decide while the index holds them.
+    fn earlier(
+        &self,
+        table: TableName,
+        by: &Contributor,
+        (touched, sources): (&BTreeSet<ProjectPath>, Sources<'_, '_>),
+    ) -> Option<Cell> {
+        let path = by.path.as_str();
+        if !touched.contains(&by.path) {
+            return sources.cell(table, by);
+        }
+        let (facts, placement) = if let Some(other) = other_placement(table, by.place) {
+            let rows = self.placed.get(path)?;
+            (&rows.facts, rows.placements.get(other)?.as_ref())
+        } else {
+            let rows = self.files.get(path)?;
+            (&rows.facts, rows.placement.as_deref()?)
+        };
+        let facts = facts.upgrade()?;
+        let symbol = facts.symbols().get(by.ordinal as usize)?;
+        Some(declared_cell(by.path.as_str(), placement, symbol))
+    }
+
+    /// Fails unless this equals rows stated by every file, and `changed` lists exactly the
+    /// keys whose rows differ from `previous`.
+    #[cfg(test)]
+    pub(super) fn check_update(
+        &self,
+        fresh: &Self,
+        (previous, changed): (&Self, &ChangedRows),
+        touched: &BTreeSet<ProjectPath>,
+        sources: Sources<'_, '_>,
+    ) {
+        assert_eq!(self, fresh, "the stated rows after a change of {touched:?}");
+        for table in TABLES {
+            assert!(changed.covers(stated_form(table)), "{table:?}");
+        }
+        let mut expected = ChangedRows::default();
+        for table in TABLES {
+            let keys = [previous, self]
+                .into_iter()
+                .filter_map(|rows| rows.tables.get(&table))
+                .flat_map(Rows::iter)
+                .map(|(key, _)| key)
+                .collect::<BTreeSet<_>>();
+            for key in keys {
+                self.state_change(previous, (table, key), (touched, sources), &mut expected);
+            }
+        }
+        let rows = |changed: &ChangedRows| {
+            changed
+                .rows()
+                .filter(|(form, _, _)| TABLES.contains(&form.table))
+                .map(|(form, key, _)| (form, key.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(changed),
+            rows(&expected),
+            "the changed rows after a change of {touched:?}"
+        );
+    }
+}
+
+/// The key as a lookup in `table` spells it.
+fn owned_key(table: TableName, key: &PathKey) -> Key {
+    let mut path = key.to_path();
+    if table == TableName::StructuralTypes
+        && let [crate_name, name] = path.as_mut_slice()
+    {
+        return Key::Pair(std::mem::take(crate_name), std::mem::take(name));
+    }
+    Key::Path(path)
+}
+
+/// What a table states at a key.
+#[derive(Clone, Copy)]
+pub(super) enum Stated<'source> {
+    Missing,
+    /// Several declarations claim the key.
+    Ambiguous,
+    Declared(Target<'source>),
+}
+
+impl<'source> Stated<'source> {
+    pub(super) const fn target(self) -> Option<Target<'source>> {
+        match self {
+            Self::Declared(target) => Some(target),
+            Self::Missing | Self::Ambiguous => None,
+        }
+    }
+}
+
+fn address<K, V>(row: &(K, V)) -> usize {
+    std::ptr::from_ref(&row.0).addr()
+}
+
+/// The lookups in the tables no later stage adds to, recorded like those of a
+/// [`Table`](crate::static_resolution::replay::lookups::Table), and the rows the other
+/// tables start with.
+impl<'source> Namespaces<'source> {
+    fn bind(&self, table: TableName, by: &Contributor) -> Option<Target<'source>> {
+        let sources = Sources {
+            files: &self.source_files.0,
+            placed: &self.placed,
+        };
+        sources.bind(table, by)
+    }
+
+    /// The declaration `table` names at `path`.
+    pub(super) fn stated(&self, table: TableName, path: &[String]) -> Stated<'source> {
+        self.stated_at(table, path, path)
+    }
+
+    /// The type without a name of its own that implementations in the crate spell `name`.
+    pub(super) fn structural_type(&self, crate_name: &str, name: &str) -> Option<Target<'source>> {
+        let table = TableName::StructuralTypes;
+        self.stated_at(table, &[crate_name, name], &(crate_name, name))
+            .target()
+    }
+
+    fn stated_at<S: AsRef<str>, Q: Asked + ?Sized>(
+        &self,
+        table: TableName,
+        path: &[S],
+        asked: &Q,
+    ) -> Stated<'source> {
+        let found = self.stated.row(table, path);
+        let stated = match found {
+            None => Stated::Missing,
+            Some((_, by)) => by
+                .named()
+                .and_then(|by| self.bind(table, by))
+                .map_or(Stated::Ambiguous, Stated::Declared),
+        };
+        record_row(table.into(), asked, found.map(address), |state| {
+            if let Stated::Declared(target) = stated {
+                state(target.file.path.as_str());
+            }
+        });
+        stated
+    }
+
+    /// Whether `table` has a row at `path`.
+    pub(super) fn states(&self, table: TableName, path: &[String]) -> bool {
+        let found = self.stated.row(table, path);
+        record_presence(table.into(), path, found.map(address));
+        found.is_some()
+    }
+
+    /// Whether a file has its module at `prefix` or below, at any of its placements.
+    pub(super) fn base_below(&self, prefix: &[String]) -> bool {
+        record_below(TableName::Bases.into(), prefix);
+        let bases = self.stated.tables.get(&TableName::Bases);
+        bases
+            .and_then(|bases| bases.first_from(|key| key.order(prefix)))
+            .is_some_and(|(key, _)| key.starts_with(prefix))
+    }
+
+    /// The module paths of the file at `path` in its own crate.
+    pub(super) fn own_modules(&self, path: &str) -> Option<&FileModulePaths> {
+        let found = self.stated.files.find(|held| held.as_str().cmp(path));
+        record_row(TableName::Files.into(), path, found.map(address), |_| {});
+        found.map(|(_, rows)| &rows.own)
+    }
+
+    /// The module paths of the file at `path` in each other crate that declares it.
+    pub(super) fn context_modules(&self, path: &str) -> &[FileModulePaths] {
+        let contexts = self
+            .stated
+            .files
+            .get(path)
+            .map(|rows| &rows.others)
+            .filter(|others| !others.is_empty());
+        let held = contexts.map(|others| std::ptr::from_ref(others).addr());
+        record_row(TableName::CrateContexts.into(), path, held, |_| {});
+        contexts.map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the configuration leaves open that `target` exists.
+    pub(super) fn left_open(&self, target: Target<'source>) -> bool {
+        let rows = self.stated.files.get(target.file.path.as_str());
+        rows.is_some_and(|rows| {
+            let range = &target.symbol.item_range;
+            rows.unavailable.binary_search(range).is_ok()
+        })
+    }
+
+    /// Every row of `table`, for a stage that goes through all.
+    pub(super) fn bound_rows(
+        &self,
+        table: TableName,
+    ) -> impl Iterator<Item = (Vec<String>, Option<Target<'source>>)> {
+        let rows = self.stated.tables.get(&table);
+        rows.into_iter().flat_map(Rows::iter).map(move |(key, by)| {
+            (
+                key.to_path(),
+                by.named().and_then(|by| self.bind(table, by)),
+            )
+        })
+    }
+
+    /// The methods under the type each implementation is written for.
+    pub(super) fn bound_methods(
+        &self,
+    ) -> impl Iterator<Item = (Vec<String>, Vec<Method<'source>>)> {
+        let rows = self.stated.tables.get(&TableName::Methods);
+        rows.into_iter().flat_map(Rows::iter).map(move |(key, by)| {
+            let methods = by.as_slice().iter().filter_map(|by| {
+                let file = self.source_files.0.get(by.path.as_str())?;
+                let implementations = file.facts.inherent_impls();
+                Some(Method {
+                    target: self.bind(TableName::Methods, by)?,
+                    implementation: implementations.get(by.place as usize)?,
+                })
+            });
+            (key.to_path(), methods.collect())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell as Counter;
+
+    use super::*;
+
+    thread_local! {
+        /// How often this thread read a structural row.
+        pub(super) static STRUCTURAL_READS: Counter<usize> = const { Counter::new(0) };
+    }
+
+    const PAIR: [&str; 2] = ["app", "(A,B)"];
+
+    /// A file with one implementation of the type `(A, B)` at each of `paths`.
+    fn blocks<'path>(paths: impl Iterator<Item = &'path [&'path str]>) -> Restated {
+        let structural = paths
+            .map(|path| Structural {
+                path: PathKey::new(path),
+                keyed: PathKey::new(path),
+            })
+            .collect::<Vec<_>>();
+        let statements = (0..).zip(&structural).map(|(place, _)| Statement {
+            table: TableName::StructuralTypes,
+            key: PathKey::new(&PAIR),
+            ordinal: place,
+            place,
+        });
+        let own = FileRows {
+            own: FileModulePaths {
+                base: vec!["app".to_owned()],
+                inline: Vec::new(),
+            },
+            others: Vec::new(),
+            unavailable: Box::default(),
+            statements: statements.collect(),
+            used: structural.len(),
+            structural: structural.into(),
+            facts: Weak::new(),
+            placement: None,
+        };
+        Restated {
+            own: Some(own),
+            placed: None,
+        }
+    }
+
+    fn named(rows: &StatedRows) -> Option<(&str, u32)> {
+        let (_, by) = rows.row(TableName::StructuralTypes, &PAIR)?;
+        by.named().map(|by| (by.path.as_str(), by.ordinal))
+    }
+
+    #[test]
+    fn thousands_of_blocks_of_one_type_are_compared_once() {
+        const BLOCKS: usize = 4_000;
+        let path = ProjectPath::new("src/lib.rs").expect("path");
+        let touched = BTreeSet::from([path]);
+        let of = |count| blocks(std::iter::repeat_n(&PAIR[..], count));
+        let start = STRUCTURAL_READS.get();
+        let reads = || STRUCTURAL_READS.get() - start;
+
+        let rows = StatedRows::updated(None, &touched, |_| of(BLOCKS));
+        assert_eq!(reads(), BLOCKS);
+        assert_eq!(rows.used(), BLOCKS);
+
+        for _ in 0..BLOCKS {
+            assert_eq!(named(&rows), Some(("src/lib.rs", 0)));
+        }
+        let key = PathKey::new(&PAIR);
+        rows.cells(TableName::StructuralTypes, &key, |_| None);
+        assert_eq!(reads(), BLOCKS, "a lookup compares no blocks");
+
+        let more = StatedRows::updated(Some(&rows), &touched, |_| of(BLOCKS + 1));
+        assert_eq!(reads(), 2 * BLOCKS + 1);
+        let fresh = StatedRows::updated(None, &touched, |_| of(BLOCKS + 1));
+        assert_eq!(more, fresh);
+    }
+
+    #[test]
+    fn a_moved_block_of_a_shared_type_decides_its_row_again() {
+        const ELSEWHERE: [&str; 3] = ["app", "inner", "(A,B)"];
+        let paths = ["src/a.rs", "src/b.rs"].map(|path| ProjectPath::new(path).expect("path"));
+        let all = BTreeSet::from(paths.clone());
+        let second = BTreeSet::from([paths[1].clone()]);
+        let one = |path: &'static [&'static str]| blocks(std::iter::once(path));
+        let together = StatedRows::updated(None, &all, |_| one(&PAIR));
+        assert_eq!(named(&together), Some(("src/a.rs", 0)));
+
+        // The declarations that state the key stay the same; only the path of one differs.
+        let apart = StatedRows::updated(Some(&together), &second, |_| one(&ELSEWHERE));
+        assert_eq!(named(&apart), None);
+        let back = StatedRows::updated(Some(&apart), &second, |_| one(&PAIR));
+        assert_eq!(back, together);
+
+        let left = StatedRows::updated(Some(&apart), &second, |_| Restated::default());
+        assert_eq!(named(&left), Some(("src/a.rs", 0)));
+    }
+
+    #[test]
+    fn keys_sort_and_match_as_lists_of_segments() {
+        let paths = [
+            vec!["app"],
+            vec!["app", "a"],
+            vec!["app", "a", "b"],
+            vec!["app", "a b"],
+            vec!["app", "ab"],
+            vec!["app", "é"],
+            vec!["app@src/main.rs", "a"],
+            vec!["apps"],
+        ]
+        .map(|path| path.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        for first in &paths {
+            let key = PathKey::new(first);
+            assert_eq!(&key.to_path(), first);
+            for second in &paths {
+                assert_eq!(key.cmp(&PathKey::new(second)), first.cmp(second));
+                assert_eq!(key.order(second), first.cmp(second));
+                assert_eq!(key.starts_with(second), first.starts_with(second));
+            }
+        }
+    }
+}

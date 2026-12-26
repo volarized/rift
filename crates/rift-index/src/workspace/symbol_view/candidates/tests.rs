@@ -394,12 +394,7 @@ fn typescript_enum_sources_and_namespace_keep_one_candidate_after_source_selecti
                 .collect::<Vec<_>>();
             assert_eq!(members.len(), 1);
             assert_eq!(members[0].source().uri, source.uri);
-            assert!(
-                index
-                    .normalized_graph()
-                    .record_for(members[0].member())
-                    .is_some()
-            );
+            assert!(index.own_graph().record_for(members[0].member()).is_some());
         }
     }
 }
@@ -482,7 +477,7 @@ fn successive_edits_project_only_the_records_each_edit_added() {
     let projected = || super::directory::PROJECTED.with(std::cell::Cell::get);
     let mut index = build();
     assert!(found(read(&index, "rift://symbol/typescript/b#close")));
-    let root_segment = Arc::clone(&index.normalized_graph().record_segments()[0]);
+    let root_segment = Arc::clone(&index.own_graph().record_segments()[0]);
     for (step, file) in ["b", "c", "d"].into_iter().enumerate() {
         let content = "export function shut() {}\n";
         std::fs::write(root.path().join(format!("{file}.ts")), content).expect("edit");
@@ -502,7 +497,7 @@ fn successive_edits_project_only_the_records_each_edit_added() {
             &edited,
             &format!("rift://symbol/typescript/{file}#shut")
         )));
-        let segments = edited.normalized_graph().record_segments();
+        let segments = edited.own_graph().record_segments();
         assert_eq!(segments.len(), step + 2, "one layer per edit");
         assert!(Arc::ptr_eq(&segments[0], &root_segment));
         let added = segments.last().expect("own layer").len();
@@ -669,7 +664,7 @@ fn complete_rows(graph: &NormalizedGraph, address: &SymbolAddress) -> Vec<Candid
 
 /// The candidate contributions `index`'s catalog of `address` holds.
 fn index_rows(index: &WorkspaceIndex, address: &SymbolAddress) -> Vec<CandidateContribution> {
-    let graph = index.normalized_graph();
+    let graph = index.own_graph();
     let positions = index.candidate_reads.positions(graph, address);
     contributions(graph, &unselected(address), &positions, &index.files)
         .expect("contributions")

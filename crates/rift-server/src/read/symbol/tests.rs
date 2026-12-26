@@ -978,7 +978,7 @@ fn assert_original_static_call(
     let provider = rift_core::ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)?;
     let revision = service
         .index
-        .normalized_graph()
+        .own_graph()
         .publications()
         .provider(&provider)
         .ok_or("syntax publication")?

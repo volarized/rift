@@ -111,6 +111,14 @@ impl OccurrenceRows {
         self.append(&mut rows.open);
     }
 
+    /// Takes the rows of a local pass out.
+    pub(super) fn take_unsealed(&mut self) -> Vec<StaticOccurrence> {
+        assert!(self.chunks.is_empty(), "local pass has no sealed rows");
+        let mut rows = std::mem::take(&mut self.open);
+        shrink_spare(&mut rows);
+        rows
+    }
+
     #[cfg(test)]
     pub(super) fn truncate_tail_at(&mut self, position: usize) {
         assert!(position >= self.sealed_len);
@@ -134,6 +142,42 @@ impl OccurrenceRows {
         self.sealed_len += rows.len();
         self.chunks.push(Chunk { start, rows });
         &mut self.chunks.last_mut().expect("appended chunk").rows
+    }
+
+    /// Keeps the rows `keep` accepts, in order. Answers, for every earlier position and for
+    /// the end, how many rows are kept before it.
+    pub(super) fn retain(&mut self, keep: impl Fn(&StaticOccurrence) -> bool) -> Vec<usize> {
+        let mut before = Vec::with_capacity(self.len().saturating_add(1));
+        let mut kept = 0_usize;
+        let mut count = |rows: &[StaticOccurrence]| {
+            let start = kept;
+            for row in rows {
+                before.push(kept);
+                kept += usize::from(keep(row));
+            }
+            (start, kept - start)
+        };
+        let mut chunks = Vec::new();
+        for chunk in std::mem::take(&mut self.chunks) {
+            let (start, held) = count(&chunk.rows);
+            if held == 0 {
+                continue;
+            }
+            let rows = if held == chunk.rows.len() {
+                chunk.rows
+            } else {
+                let rows = chunk.rows.iter().filter(|row| keep(row));
+                Arc::new(rows.cloned().collect::<Vec<_>>())
+            };
+            chunks.push(Chunk { start, rows });
+        }
+        let (sealed_len, _) = count(&self.open);
+        before.push(kept);
+        self.chunks = chunks;
+        self.sealed_len = sealed_len;
+        self.open.retain(&keep);
+        shrink_spare(&mut self.open);
+        before
     }
 
     pub(crate) fn range(&self, range: Range<usize>) -> OccurrenceRange<'_> {
@@ -384,6 +428,34 @@ mod tests {
             hidden_usage_charge(&rows),
             (1, slots * inline + identity_header)
         );
+    }
+
+    #[test]
+    fn retained_rows_keep_their_order_and_answer_their_new_positions() {
+        let mut rows = OccurrenceRows::default();
+        let whole = Arc::new(vec![occurrence(0), occurrence(1)]);
+        rows.append_chunk(Arc::clone(&whole));
+        rows.append_chunk(Arc::new(vec![occurrence(2), occurrence(3)]));
+        rows.append_chunk(Arc::new(vec![occurrence(4)]));
+        rows.extend([occurrence(5), occurrence(6)]);
+        let start = |row: &StaticOccurrence| row.binding.range().start();
+
+        let before = rows.retain(|row| !matches!(start(row), 2 | 4 | 5));
+
+        assert_eq!(rows.iter().map(start).collect::<Vec<_>>(), [0, 1, 3, 6]);
+        assert_eq!(before, [0, 1, 2, 2, 3, 3, 3, 4]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.chunks.len(),
+            2,
+            "a chunk left without a row is dropped"
+        );
+        assert!(
+            Arc::ptr_eq(&rows.chunks[0].rows, &whole),
+            "a chunk kept in full stays shared"
+        );
+        assert_eq!(start(&rows[2]), 3);
+        assert_eq!(start(&rows[3]), 6);
     }
 
     #[test]

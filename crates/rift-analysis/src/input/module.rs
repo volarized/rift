@@ -1,5 +1,6 @@
 use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
@@ -11,6 +12,8 @@ use super::{
     ArchiveMemberKind, ExactPackageInput, ExactPackageLimits, PackageImportRoot, PackageSource,
     RustTarget,
 };
+
+use crate::analyzer::module::CargoManifests;
 
 /// Captured namespace, selected sources, and metadata used to place logical declarations.
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +36,7 @@ pub struct ModulePlacementInput<'input> {
         Option<&'input BTreeMap<rift_protocol::read::ProjectPath, Option<ArchiveMemberKind>>>,
     rust_resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
     module_preparation: Option<&'input crate::WorkspaceSemantics>,
+    cargo_manifests: Option<&'input Arc<CargoManifests>>,
 }
 
 impl<'input> ModulePlacementInput<'input> {
@@ -60,6 +64,7 @@ impl<'input> ModulePlacementInput<'input> {
             build_paths: input.build_paths,
             rust_resolution_paths: None,
             module_preparation: None,
+            cargo_manifests: None,
         }
     }
 
@@ -155,11 +160,16 @@ impl<'input> ModulePlacementInput<'input> {
             build_paths: None,
             rust_resolution_paths: None,
             module_preparation: None,
+            cargo_manifests: None,
         })
     }
 
-    /// Resolves Rust static uses only for `paths`, retaining every source as lookup context.
-    /// The caller includes every dependent file and reads all other rows from its base.
+    /// Resolves Rust static uses for `paths` and leaves the other Rust files to the
+    /// publication this input is built after, retaining every source as lookup context.
+    ///
+    /// A file outside `paths` is left out only when its recorded passes replay in full. When
+    /// that publication recorded none for it, or a declaration, import, macro or manifest of
+    /// the tree changed, which no pass records, it is resolved here too.
     #[must_use]
     pub const fn with_rust_resolution_paths(
         mut self,
@@ -184,6 +194,23 @@ impl<'input> ModulePlacementInput<'input> {
 
     pub(crate) const fn module_preparation(&self) -> Option<&'input crate::WorkspaceSemantics> {
         self.module_preparation
+    }
+
+    /// Takes the Cargo manifests of this input's sources from `manifests`.
+    #[must_use]
+    pub(crate) const fn with_cargo_manifests(
+        mut self,
+        manifests: &'input Arc<CargoManifests>,
+    ) -> Self {
+        self.cargo_manifests = Some(manifests);
+        self
+    }
+
+    /// The Cargo manifests of this input's sources: those a publication holds, or else
+    /// read from the sources.
+    pub(crate) fn cargo_manifests(&self) -> Arc<CargoManifests> {
+        self.cargo_manifests
+            .map_or_else(|| CargoManifests::updated(None, self), Arc::clone)
     }
 
     pub(crate) fn resolves_rust(&self, path: &ProjectPath) -> bool {
@@ -395,6 +422,7 @@ impl<'input> ModulePlacementInput<'input> {
             files: &files,
             context_sources: &context,
             library: None,
+            cargo_manifests: None,
             ..self
         };
         if crate::analyzer::module::library(&selected)

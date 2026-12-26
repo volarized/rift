@@ -2,7 +2,7 @@ mod admitted;
 mod file_rows;
 mod records;
 mod syntax_unit;
-pub use self::file_rows::{FileRuns, LayeredRun, RowLayer};
+pub use self::file_rows::{FileRuns, RowLayer};
 use self::records::Records;
 pub use syntax_unit::{NormalizedSyntaxUnit, SyntaxUnitKey, SyntaxUnitReceipt, VerifiedSyntaxUnit};
 
@@ -231,8 +231,6 @@ pub struct NormalizedGraph {
     reference_files: OnceLock<FileRuns>,
     /// Edges by the file that states them, made on the first read by file.
     edge_files: OnceLock<FileRuns>,
-    /// Candidates by the file that states their source, made on the first read by file.
-    candidate_files: OnceLock<FileRuns>,
     /// Record positions by each file a record is declared in, made on the first read by
     /// file.
     record_files: OnceLock<RecordFiles>,
@@ -243,7 +241,6 @@ pub struct NormalizedGraph {
 #[derive(Debug, Default)]
 struct RecordFiles {
     files: BTreeMap<SourceUnitId, Vec<usize>>,
-    unfiled: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -600,7 +597,6 @@ impl NormalizedGraph {
         self.references = Vec::new();
         self.reference_files = OnceLock::new();
         self.edge_files = OnceLock::new();
-        self.candidate_files = OnceLock::new();
         self.record_files = OnceLock::new();
     }
 
@@ -632,69 +628,12 @@ impl NormalizedGraph {
             .map(DeclarationBinding::unit)
     }
 
-    /// The references one file states, in graph order, borrowed from this graph.
-    pub fn file_references(
-        &self,
-        unit: &SourceUnitId,
-    ) -> impl Iterator<Item = &NormalizedReference> {
-        self.reference_files()
-            .file(unit)
-            .iter()
-            .flat_map(|rows| &self.references[rows.clone()])
-    }
-
     /// The edges one file states, in graph order, borrowed from this graph.
     pub fn file_edges(&self, unit: &SourceUnitId) -> impl Iterator<Item = &NormalizedEdge> {
         self.edge_files()
             .file(unit)
             .iter()
             .flat_map(|rows| &self.edges[rows.clone()])
-    }
-
-    /// References of this graph read as an overlay over `base`: this graph's by file,
-    /// then those of each base file this graph does not hold and `hidden` does not name.
-    /// Base rows are borrowed from `base`.
-    pub fn layered_references<'a>(
-        &'a self,
-        base: &'a Self,
-        hidden: impl Fn(&SourceUnitId) -> bool + 'a,
-    ) -> impl Iterator<Item = (RowLayer, &'a NormalizedReference)> {
-        self.reference_files()
-            .layered(base.reference_files(), hidden)
-            .flat_map(move |run| {
-                let rows = match run.layer {
-                    RowLayer::Overlay => &self.references[run.rows],
-                    RowLayer::Base => &base.references[run.rows],
-                };
-                rows.iter().map(move |row| (run.layer, row))
-            })
-    }
-
-    /// Edges of this graph read as an overlay over `base`, as
-    /// [`Self::layered_references`] reads references.
-    pub fn layered_edges<'a>(
-        &'a self,
-        base: &'a Self,
-        hidden: impl Fn(&SourceUnitId) -> bool + 'a,
-    ) -> impl Iterator<Item = (RowLayer, &'a NormalizedEdge)> {
-        self.edge_files()
-            .layered(base.edge_files(), hidden)
-            .flat_map(move |run| {
-                let rows = match run.layer {
-                    RowLayer::Overlay => &self.edges[run.rows],
-                    RowLayer::Base => &base.edges[run.rows],
-                };
-                rows.iter().map(move |row| (run.layer, row))
-            })
-    }
-
-    /// The file that states the declaration a provider-local reference names, absent for
-    /// a declaration with no source binding or one no current publication holds.
-    #[must_use]
-    pub fn reference_unit(&self, reference: &ContributionReference) -> Option<&SourceUnitId> {
-        let revision = self.publications.provider(reference.provider())?.revision();
-        self.binding_row(reference, revision)
-            .map(|(_, binding)| binding.unit())
     }
 
     /// The files one record is declared in, one per Contribution with a source binding.
@@ -708,60 +647,11 @@ impl NormalizedGraph {
             .filter_map(|key| Some(self.contribution(key)?.source()?.unit()))
     }
 
-    /// Positions in [`Self::candidates`] by the file that states each candidate's source.
-    #[must_use]
-    pub fn candidate_files(&self) -> &FileRuns {
-        self.candidate_files.get_or_init(|| {
-            FileRuns::of(
-                self.candidates
-                    .iter()
-                    .map(|candidate| self.reference_unit(&candidate.source)),
-            )
-        })
-    }
-
-    /// The candidates whose source one file states, in graph order, borrowed from this
-    /// graph.
-    pub fn file_candidates(
-        &self,
-        unit: &SourceUnitId,
-    ) -> impl Iterator<Item = &AssociationCandidate> {
-        self.candidate_files()
-            .file(unit)
-            .iter()
-            .flat_map(|rows| &self.candidates[rows.clone()])
-    }
-
-    /// Candidates of this graph read as an overlay over `base`: this graph's by file, then
-    /// those of each base file this graph does not hold and `hidden` does not name. A base
-    /// candidate whose target a hidden file states is left out with it. Base rows are
-    /// borrowed from `base`.
-    pub fn layered_candidates<'a>(
-        &'a self,
-        base: &'a Self,
-        hidden: &'a dyn Fn(&SourceUnitId) -> bool,
-    ) -> impl Iterator<Item = (RowLayer, &'a AssociationCandidate)> {
-        self.candidate_files()
-            .layered(base.candidate_files(), hidden)
-            .flat_map(move |run| {
-                let rows = match run.layer {
-                    RowLayer::Overlay => &self.candidates[run.rows],
-                    RowLayer::Base => &base.candidates[run.rows],
-                };
-                rows.iter().map(move |row| (run.layer, row))
-            })
-            .filter(move |(layer, row)| {
-                *layer == RowLayer::Overlay || !base.reference_unit(&row.target).is_some_and(hidden)
-            })
-    }
-
     fn record_files(&self) -> &RecordFiles {
         self.record_files.get_or_init(|| {
             let mut files = RecordFiles::default();
             for (position, record) in self.records().iter().enumerate() {
-                let mut declared = false;
                 for unit in self.record_units(record) {
-                    declared = true;
                     match files.files.get_mut(unit) {
                         Some(rows) if rows.last() == Some(&position) => {}
                         Some(rows) => rows.push(position),
@@ -769,9 +659,6 @@ impl NormalizedGraph {
                             files.files.insert(unit.clone(), vec![position]);
                         }
                     }
-                }
-                if !declared {
-                    files.unfiled.push(position);
                 }
             }
             files
@@ -786,75 +673,6 @@ impl NormalizedGraph {
             .files
             .get(unit)
             .map_or(&[], Vec::as_slice)
-    }
-
-    /// The records one file declares, in record order, borrowed from this graph.
-    pub fn file_records(&self, unit: &SourceUnitId) -> impl Iterator<Item = &SymbolRecord> {
-        let records = self.records();
-        self.file_record_positions(unit)
-            .iter()
-            .filter_map(|position| records.get(*position))
-    }
-
-    /// Whether a record of this graph stays visible under an overlay: no file that
-    /// declares it is named by `hidden`.
-    fn record_visible(
-        &self,
-        record: &SymbolRecord,
-        hidden: &dyn Fn(&SourceUnitId) -> bool,
-    ) -> bool {
-        !self.record_units(record).any(hidden)
-    }
-
-    /// Records of this graph read as an overlay over `base`: every record of this graph
-    /// in record order, then the base's by file, then the base's that no file declares.
-    /// `hidden` names every file the overlay holds or shadows and each base file its
-    /// changes invalidate; a base record a hidden file declares is left out, and one
-    /// declared in several files is read once, under the first. Base rows are borrowed
-    /// from `base`.
-    pub fn layered_records<'a>(
-        &'a self,
-        base: &'a Self,
-        hidden: &'a dyn Fn(&SourceUnitId) -> bool,
-    ) -> impl Iterator<Item = (RowLayer, &'a SymbolRecord)> {
-        let records = base.records();
-        let under = base.record_files();
-        let filed = under.files.iter().flat_map(move |(unit, rows)| {
-            rows.iter()
-                .filter_map(|position| records.get(*position))
-                .filter(move |record| base.record_units(record).min() == Some(unit))
-        });
-        let unfiled = under
-            .unfiled
-            .iter()
-            .filter_map(|position| records.get(*position));
-        let own = self
-            .records()
-            .iter()
-            .map(|record| (RowLayer::Overlay, record));
-        own.chain(
-            filed
-                .filter(move |record| base.record_visible(record, hidden))
-                .chain(unfiled)
-                .map(|record| (RowLayer::Base, record)),
-        )
-    }
-
-    /// The record a provider-local reference names, read as an overlay over `base`: this
-    /// graph's, else the base's unless a file `hidden` names declares it.
-    #[must_use]
-    pub fn layered_record_for<'a>(
-        &'a self,
-        base: &'a Self,
-        hidden: &dyn Fn(&SourceUnitId) -> bool,
-        reference: &ContributionReference,
-    ) -> Option<(RowLayer, &'a SymbolRecord)> {
-        if let Some(record) = self.record_for(reference) {
-            return Some((RowLayer::Overlay, record));
-        }
-        base.record_for(reference)
-            .filter(|record| base.record_visible(record, hidden))
-            .map(|record| (RowLayer::Base, record))
     }
 
     /// Builds availability at one source position.
@@ -990,7 +808,7 @@ fn group_contributions(contributions: &[&Contribution]) -> Associations {
     let references = reference_index(contributions);
     let mut groups = UnionFind::new(contributions.len());
     let mut anchors = initial_anchors(contributions, &mut groups);
-    let mut candidates = Vec::new();
+    let mut candidates = Candidates::default();
     let edges = association_edges(contributions, &references, &mut candidates);
     union_compatible_edges(&mut groups, &edges, &anchors);
     anchors = component_anchors(&mut groups, &anchors);
@@ -1006,7 +824,31 @@ fn group_contributions(contributions: &[&Contribution]) -> Associations {
         anchors,
         groups,
         conflicting,
-        candidates,
+        candidates: candidates.stated,
+    }
+}
+
+/// The candidates of one graph, in the order in which they were found.
+#[derive(Default)]
+struct Candidates<'a> {
+    stated: Vec<AssociationCandidate>,
+    /// The source and the target of every conflict in `stated`. A declaration with many
+    /// addresses conflicts at each of them, so a conflict is looked up and not searched for.
+    conflicts: BTreeSet<(&'a ContributionReference, &'a ContributionReference)>,
+}
+
+impl<'a> Candidates<'a> {
+    /// States the conflict of two contributions once.
+    fn retain_conflict(&mut self, left: usize, right: usize, contributions: &[&'a Contribution]) {
+        let source = contributions[left].key().reference();
+        let target = contributions[right].key().reference();
+        if self.conflicts.insert((source, target)) {
+            self.stated.push(AssociationCandidate::new(
+                source.clone(),
+                target.clone(),
+                AssociationState::Conflicting,
+            ));
+        }
     }
 }
 
@@ -1083,10 +925,10 @@ fn binding_key<'a>(
     }
 }
 
-fn association_edges(
-    contributions: &[&Contribution],
+fn association_edges<'a>(
+    contributions: &[&'a Contribution],
     references: &BTreeMap<ContributionReference, usize>,
-    candidates: &mut Vec<AssociationCandidate>,
+    candidates: &mut Candidates<'a>,
 ) -> Vec<(usize, usize)> {
     let mut edges = BTreeSet::new();
     let mut by_binding = BTreeMap::<BindingKey, Vec<usize>>::new();
@@ -1128,16 +970,16 @@ fn association_edges(
                         edges.insert(ordered_edge(index, target_index));
                     }
                     Some(&target_index) => {
-                        retain_conflict(index, target_index, contributions, candidates);
+                        candidates.retain_conflict(index, target_index, contributions);
                     }
-                    None => candidates.push(AssociationCandidate::new(
+                    None => candidates.stated.push(AssociationCandidate::new(
                         contribution.key().reference().clone(),
                         target.clone(),
                         AssociationState::TargetUnavailable,
                     )),
                 },
                 EquivalenceEvidence::Candidate(target) => {
-                    candidates.push(AssociationCandidate::new(
+                    candidates.stated.push(AssociationCandidate::new(
                         contribution.key().reference().clone(),
                         target.clone(),
                         AssociationState::Candidate,
@@ -1185,12 +1027,12 @@ fn component_anchors(
     combined
 }
 
-fn attach_unanchored_components(
+fn attach_unanchored_components<'a>(
     groups: &mut UnionFind,
     edges: &[(usize, usize)],
     anchors: &[BTreeSet<SymbolAddress>],
-    contributions: &[&Contribution],
-    candidates: &mut Vec<AssociationCandidate>,
+    contributions: &[&'a Contribution],
+    candidates: &mut Candidates<'a>,
 ) -> BTreeSet<usize> {
     let mut neighbors = BTreeMap::<usize, BTreeMap<SymbolAddress, usize>>::new();
     for &(left, right) in edges {
@@ -1217,7 +1059,7 @@ fn attach_unanchored_components(
                     .insert(identity, left_root);
             }
             _ => {
-                retain_conflict(left, right, contributions, candidates);
+                candidates.retain_conflict(left, right, contributions);
             }
         }
     }
@@ -1233,28 +1075,12 @@ fn attach_unanchored_components(
                 let left_root = groups.find(left);
                 let right_root = groups.find(right);
                 if left_root == root || right_root == root {
-                    retain_conflict(left, right, contributions, candidates);
+                    candidates.retain_conflict(left, right, contributions);
                 }
             }
         }
     }
     conflicting
-}
-
-fn retain_conflict(
-    left: usize,
-    right: usize,
-    contributions: &[&Contribution],
-    candidates: &mut Vec<AssociationCandidate>,
-) {
-    let candidate = AssociationCandidate::new(
-        contributions[left].key().reference().clone(),
-        contributions[right].key().reference().clone(),
-        AssociationState::Conflicting,
-    );
-    if !candidates.contains(&candidate) {
-        candidates.push(candidate);
-    }
 }
 
 struct GraphBuild<'a> {
@@ -1463,7 +1289,6 @@ fn build_graph(input: GraphBuild<'_>) -> Result<NormalizedGraph, RiftError> {
         edges,
         reference_files: OnceLock::new(),
         edge_files: OnceLock::new(),
-        candidate_files: OnceLock::new(),
         record_files: OnceLock::new(),
     })
 }
@@ -1668,11 +1493,7 @@ impl get_size2::GetSize for NormalizedGraph {
         let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.edges, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
-        for files in [
-            &self.reference_files,
-            &self.edge_files,
-            &self.candidate_files,
-        ] {
+        for files in [&self.reference_files, &self.edge_files] {
             bytes = bytes.saturating_add(files.get().map_or(0, FileRuns::retained_bytes));
         }
         if let Some(records) = self.record_files.get() {
@@ -1683,7 +1504,6 @@ impl get_size2::GetSize for NormalizedGraph {
             bytes = records
                 .files
                 .values()
-                .chain(std::iter::once(&records.unfiled))
                 .fold(bytes.saturating_add(files), |bytes, rows| {
                     bytes.saturating_add(rows.capacity().saturating_mul(position))
                 });
@@ -2345,105 +2165,6 @@ mod tests {
     }
 
     #[test]
-    fn layered_records_and_candidates_skip_exactly_the_shadowed_file() {
-        use super::RowLayer;
-
-        let syntax = |symbol: &str, path: &str| {
-            exact("syntax", 1, symbol, 1, binding(path, 0), None, vec![])
-        };
-        let native = |symbol: &str, path: &str, target: &str| {
-            let evidence = vec![EquivalenceEvidence::Candidate(reference("syntax", target))];
-            exact("native", 1, symbol, 1, binding(path, 16), None, evidence)
-        };
-        let base = normalize(
-            &publications(vec![
-                publication(
-                    "syntax",
-                    1,
-                    vec![
-                        syntax("Alpha", "src/a.rs"),
-                        syntax("Beta", "src/b.rs"),
-                        syntax("Gamma", "src/c.rs"),
-                    ],
-                ),
-                publication(
-                    "native",
-                    1,
-                    vec![
-                        native("One", "src/a.rs", "Gamma"),
-                        native("Two", "src/c.rs", "Beta"),
-                    ],
-                ),
-                publication("docs", 1, vec![independent("docs", 1, "guide", vec![])]),
-            ]),
-            1,
-            None,
-        );
-        let overlay = normalize(
-            &publications(vec![publication(
-                "syntax",
-                1,
-                vec![syntax("Delta", "src/b.rs")],
-            )]),
-            1,
-            None,
-        );
-        let (a, b, c) = (
-            source_unit("src/a.rs"),
-            source_unit("src/b.rs"),
-            source_unit("src/c.rs"),
-        );
-        let symbol = |record: &rift_core::SymbolRecord| {
-            record.contributions()[0]
-                .reference()
-                .symbol()
-                .as_str()
-                .to_owned()
-        };
-
-        assert_eq!(base.records().len(), 6);
-        let of = |unit| base.file_records(unit).map(symbol).collect::<Vec<_>>();
-        let (in_a, in_b, in_c) = (of(&a), of(&b), of(&c));
-        assert_eq!(in_a.len(), 2);
-        assert_eq!(in_b, ["Beta"]);
-        assert_eq!(in_c.len(), 2);
-        assert_eq!(base.candidates().len(), 2);
-        assert_eq!(base.file_candidates(&a).count(), 1);
-        assert_eq!(base.file_candidates(&c).count(), 1);
-        assert_eq!(base.file_candidates(&b).count(), 0);
-
-        let hidden = |unit: &SourceUnitId| *unit == b;
-        let records = overlay
-            .layered_records(&base, &hidden)
-            .map(|(layer, record)| (layer, symbol(record)))
-            .collect::<Vec<_>>();
-        let mut expected = vec![(RowLayer::Overlay, "Delta".to_owned())];
-        expected.extend(
-            in_a.into_iter()
-                .chain(in_c)
-                .map(|name| (RowLayer::Base, name)),
-        );
-        expected.push((RowLayer::Base, "guide".to_owned()));
-        assert_eq!(records, expected);
-
-        // The candidate stated in `a` stays; the one whose target `b` declared goes with it.
-        let candidates = overlay
-            .layered_candidates(&base, &hidden)
-            .map(|(layer, candidate)| (layer, candidate.source().symbol().as_str().to_owned()))
-            .collect::<Vec<_>>();
-        assert_eq!(candidates, [(RowLayer::Base, "One".to_owned())]);
-
-        let found = |name: &str| {
-            overlay
-                .layered_record_for(&base, &hidden, &reference("syntax", name))
-                .map(|(layer, _)| layer)
-        };
-        assert_eq!(found("Delta"), Some(RowLayer::Overlay));
-        assert_eq!(found("Alpha"), Some(RowLayer::Base));
-        assert_eq!(found("Beta"), None);
-    }
-
-    #[test]
     fn candidate_evidence_never_establishes_identity() {
         let target = reference("syntax", "Beacon");
         let set = publications(vec![
@@ -2473,6 +2194,42 @@ mod tests {
         );
         assert_eq!(graph.candidates().len(), 1);
         assert_eq!(graph.candidates()[0].state(), AssociationState::Candidate);
+    }
+
+    #[test]
+    fn a_declaration_at_many_addresses_states_every_conflict_once() {
+        const ADDRESSES: usize = 2_000;
+        let symbol = |index: usize| format!("Beacon{index:04}");
+        let contributions = (0..ADDRESSES)
+            .map(|index| {
+                let identity = format!("rift://symbol/rust/app/m{index}#Beacon");
+                exact(
+                    "syntax",
+                    1,
+                    &symbol(index),
+                    1,
+                    binding("src/lib.rs", 0),
+                    Some(&identity),
+                    vec![],
+                )
+            })
+            .collect();
+        let set = publications(vec![publication("syntax", 1, contributions)]);
+        let graph = normalize(&set, 1, None);
+        assert_eq!(graph.records().len(), ADDRESSES);
+        let conflicts = graph
+            .candidates()
+            .iter()
+            .map(|candidate| {
+                assert_eq!(candidate.state(), AssociationState::Conflicting);
+                (candidate.source().clone(), candidate.target().clone())
+            })
+            .collect::<Vec<_>>();
+        let first = reference("syntax", &symbol(0));
+        let expected = (1..ADDRESSES)
+            .map(|index| (first.clone(), reference("syntax", &symbol(index))))
+            .collect::<Vec<_>>();
+        assert_eq!(conflicts, expected);
     }
 
     #[test]

@@ -70,7 +70,7 @@ impl PreparedReturns {
         files: &BTreeMap<&str, File<'_>>,
         used: usize,
     ) -> Option<Self> {
-        if namespaces.return_owners.len()
+        if namespaces.return_owners.prepared_rows().len()
             > (RETAINED_BYTES_MAX - Self::header_size()) / size_of::<Row>()
         {
             return None;
@@ -84,6 +84,7 @@ impl PreparedReturns {
         };
         let rows = namespaces
             .return_owners
+            .prepared_rows()
             .iter()
             .map(|(&(path, name), returned)| {
                 let owner_symbol = returned
@@ -155,7 +156,7 @@ impl PreparedReturns {
         };
         // Every endpoint is rebound before replacing the namespace tables. The caller
         // proved the complete Rust sequence, placement, configuration and admissions.
-        namespaces.return_owners = returns;
+        namespaces.return_owners.set_rows(returns);
         namespaces.calls = files
             .into_iter()
             .filter(|file| !file.facts.calls().is_empty())

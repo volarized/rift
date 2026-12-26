@@ -426,7 +426,7 @@ impl<'source> Namespaces<'source> {
                 continue;
             }
             path.push(member.to_owned());
-            for method in self.methods.get(&path).into_iter().flatten() {
+            for method in self.methods_at(&path).into_iter().flatten() {
                 if !self.available(method.target) {
                     return None;
                 }

@@ -25,12 +25,16 @@ mod implementations;
 mod macro_methods;
 mod macro_types;
 mod macros;
+mod manifest_changes;
+mod manifests;
 mod module_scope;
 mod module_sources;
 mod reexports;
 mod shared;
 mod thread_locals;
 
+pub(crate) use manifest_changes::{CargoTargets, ManifestChanges};
+pub(crate) use manifests::{CargoManifest, CargoManifests, manifest_directory};
 pub(crate) use shared::SharedRustModule;
 
 pub(crate) use module_scope::file_scope;
@@ -1656,26 +1660,16 @@ fn package_directories(
     let mut packages = std::collections::BTreeSet::new();
     let mut crates = BTreeMap::new();
     let captured = std::cell::OnceCell::new();
-    for source in input.files().iter().chain(input.context_sources()) {
-        let manifest = source.path().as_str();
-        let parent = if manifest == "Cargo.toml" {
-            ""
-        } else if let Some(parent) = manifest.strip_suffix("/Cargo.toml") {
-            parent
-        } else {
+    for manifest in input.cargo_manifests().iter() {
+        let parent = manifest.directory();
+        let Some(metadata) = manifest
+            .metadata()
+            .filter(|metadata| metadata.package.is_some())
+        else {
             continue;
         };
-        if source.text().len() > input.syntax().source_bytes_max() {
-            continue;
-        }
-        let Ok(metadata) = toml::from_str::<RuntimeCargoMetadata>(source.text()) else {
-            continue;
-        };
-        if metadata.package.is_none() {
-            continue;
-        }
         packages.insert(parent.to_owned());
-        let Some((_, name, Some(root))) = library_target(parent, &metadata) else {
+        let Some((_, name, Some(root))) = library_target(parent, metadata) else {
             continue;
         };
         // A `[lib]` table declares a library whether or not its root was captured. Cargo
@@ -2010,17 +2004,21 @@ const TARGET_KINDS: [(&str, &str, &str); 4] = [
 pub(crate) fn cargo_targets<File>(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, File>,
-) -> BTreeMap<String, CargoTarget> {
-    let (manifests, workspaces) = cargo_manifests(input);
+) -> CargoTargets {
+    let manifests = input.cargo_manifests();
     let mut targets = BTreeMap::new();
-    for (parent, metadata) in &manifests {
+    for manifest in manifests.iter() {
+        let parent = manifest.directory();
+        let Some(metadata) = manifest.table() else {
+            continue;
+        };
         let Some(package) = metadata.get("package").and_then(toml::Value::as_table) else {
             continue;
         };
         let (_, edition) = configuration::Configurations::workspace_edition(
             parent,
             package,
-            &workspaces,
+            &manifests,
             &mut || {},
         );
         // Cargo reads a manifest that names no edition as edition 2015.
@@ -2098,39 +2096,6 @@ pub(crate) fn cargo_targets<File>(
     targets
 }
 
-/// The parsed Cargo manifests of the input, each with its folder, and those that declare a
-/// `[workspace]`, so a member can read the edition it inherits. A later manifest at the
-/// same path replaces an earlier one.
-fn cargo_manifests<'a>(
-    input: &'a ModulePlacementInput<'_>,
-) -> (Vec<(&'a str, toml::Table)>, BTreeMap<&'a str, toml::Table>) {
-    let mut manifests = Vec::new();
-    let mut workspaces = BTreeMap::new();
-    for source in input.files().iter().chain(input.context_sources()) {
-        let manifest = source.path().as_str();
-        let parent = if manifest == "Cargo.toml" {
-            ""
-        } else if let Some(parent) = manifest.strip_suffix("/Cargo.toml") {
-            parent
-        } else {
-            continue;
-        };
-        if source.text().len() > input.syntax().source_bytes_max() {
-            continue;
-        }
-        let Ok(metadata) = toml::from_str::<toml::Table>(source.text()) else {
-            continue;
-        };
-        if metadata.contains_key("workspace") {
-            workspaces.insert(parent, metadata.clone());
-        } else {
-            workspaces.remove(parent);
-        }
-        manifests.push((parent, metadata));
-    }
-    (manifests, workspaces)
-}
-
 /// The build scripts of `package`: `build.rs` unless `package.build` turns the build script
 /// off or names other paths.
 fn build_scripts(package: &toml::Table) -> Vec<&str> {
@@ -2143,7 +2108,7 @@ fn build_scripts(package: &toml::Table) -> Vec<&str> {
 }
 
 /// A crate root of a Cargo target other than a library.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CargoTarget {
     /// Folder of the manifest that first declares the target.
     pub(crate) package: String,
@@ -2152,6 +2117,17 @@ pub(crate) struct CargoTarget {
     /// Whether an example, a test or a benchmark has this root: Cargo links the
     /// `[dev-dependencies]` of the package into those.
     pub(crate) development: bool,
+}
+
+impl CargoTarget {
+    /// The bytes of its names.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.crates.iter().fold(self.package.len(), |bytes, name| {
+            bytes
+                .saturating_add(size_of::<String>())
+                .saturating_add(name.len())
+        })
+    }
 }
 
 /// Records that a target of the package in `package`, declared in the manifest section
@@ -2806,19 +2782,8 @@ fn library_roots(
     contains: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
     let mut libraries = BTreeMap::new();
-    for source in input.files().iter().chain(input.context_sources()) {
-        let manifest = source.path().as_str();
-        let parent = if manifest == "Cargo.toml" {
-            ""
-        } else if let Some(parent) = manifest.strip_suffix("/Cargo.toml") {
-            parent
-        } else {
-            continue;
-        };
-        if source.text().len() > input.syntax().source_bytes_max() {
-            continue;
-        }
-        let Some((_, name, root)) = cargo_library_target(parent, source.text()) else {
+    for manifest in input.cargo_manifests().iter() {
+        let Some((_, name, root)) = manifest.library() else {
             continue;
         };
         let root = root.filter(|root| contains(root));
@@ -2842,14 +2807,6 @@ fn library_roots(
             (roots.get(&root) == Some(&1)).then_some((root, name))
         })
         .collect()
-}
-
-pub(crate) fn cargo_library_target(
-    directory: &str,
-    manifest: &str,
-) -> Option<(String, String, Option<String>)> {
-    let metadata = toml::from_str::<RuntimeCargoMetadata>(manifest).ok()?;
-    library_target(directory, &metadata)
 }
 
 /// The package name, library crate name, and library root path a parsed manifest in
@@ -2972,13 +2929,13 @@ struct CargoMetadata {
     lib: Option<CargoLibrary>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct RuntimeCargoMetadata {
     package: Option<RuntimeCargoPackage>,
     lib: Option<CargoLibrary>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct RuntimeCargoPackage {
     name: String,
     autolib: Option<bool>,
@@ -2991,7 +2948,7 @@ struct CargoPackage {
     autolib: Option<bool>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct CargoLibrary {
     name: Option<String>,
     path: Option<String>,
