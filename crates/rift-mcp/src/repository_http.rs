@@ -430,7 +430,7 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// Forwards one MCP request to the service of the workspace it names.
-    async fn route(&self, mut request: Request) -> Response {
+    async fn route(self: &Arc<Self>, mut request: Request) -> Response {
         let (mut service, _activity) = match self
             .requested_workspace(&mut request, |workspace| workspace.service.clone())
             .await
@@ -463,7 +463,7 @@ impl RepositoryWorkspaceRegistry {
     /// Each request names its own workspace: the proxy sends the worktree the context of
     /// each call names, so two calls on one connection read two worktrees at once.
     async fn requested_workspace<Selected>(
-        &self,
+        self: &Arc<Self>,
         request: &mut Request,
         select: impl FnOnce(&RepositoryWorkspace) -> Selected,
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
@@ -477,7 +477,7 @@ impl RepositoryWorkspaceRegistry {
     /// and the activity that keeps the workspace retained until the route answers. A job
     /// asked while another worktree builds is taken at once: the job waits for its turn.
     async fn job<Slots: Clone>(
-        &self,
+        self: &Arc<Self>,
         mut request: Request,
         slots: impl FnOnce(&RepositoryWorkspace) -> &Slots,
     ) -> Result<(Slots, Request, RepositoryRequestActivity), (StatusCode, &'static str)> {
@@ -557,7 +557,7 @@ impl RepositoryWorkspaceRegistry {
     /// first request, with the activity that keeps it from idle release until the request
     /// ends.
     async fn workspace_for<Selected>(
-        &self,
+        self: &Arc<Self>,
         root: &Path,
         select: impl FnOnce(&RepositoryWorkspace) -> Selected,
     ) -> Result<(Selected, RepositoryRequestActivity), (StatusCode, &'static str)> {
@@ -571,6 +571,21 @@ impl RepositoryWorkspaceRegistry {
         if self.stop.is_cancelled() {
             return Err(Self::stopping());
         }
+        // The opening is a task of its own: it goes on when the client leaves, so the next
+        // request finds the workspace open. The stop of the server ends it.
+        let opening = Arc::clone(self).opened(root.clone());
+        let cell = tokio::spawn(rift_tracing::Span::current().instrument(opening))
+            .await
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "workspace build failed"))??;
+        self.active_workspace(&root, &cell, select).await
+    }
+
+    /// The cell of the workspace at `root`, admitted and built for a read. A refused build
+    /// is recorded and leaves no cell.
+    async fn opened(
+        self: Arc<Self>,
+        root: PathBuf,
+    ) -> Result<Arc<OnceCell<RepositoryWorkspace>>, (StatusCode, &'static str)> {
         let cell;
         let workspace;
         let elapsed = rift_tracing::measure_elapsed!("repository.workspace", {
@@ -603,7 +618,7 @@ impl RepositoryWorkspaceRegistry {
                     elapsed_ms,
                     "repository workspace ready for its first request"
                 );
-                self.active_workspace(&root, &cell, select).await
+                Ok(cell)
             }
             Err(error) => {
                 rift_tracing::warn!(
@@ -5028,6 +5043,7 @@ mod tests {
         let root = committed_workspace(directory.path())?;
         let mut registry = unserved_registry(&root)?;
         registry.common_directory = std::fs::canonicalize(root.join(".git"))?;
+        let registry = Arc::new(registry);
         let held = crate::election::claim(&root)?;
         let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
 
@@ -5068,6 +5084,60 @@ mod tests {
             "{fields}"
         );
         drop(held);
+        Ok(())
+    }
+
+    /// A workspace whose first request ends while the workspace opens is opened all the
+    /// same, and the next request finds it open.
+    #[tokio::test]
+    async fn an_opening_goes_on_after_the_request_that_asked_for_it_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = committed_workspace(directory.path())?;
+        let mut registry = unserved_registry(&root)?;
+        registry.common_directory = std::fs::canonicalize(root.join(".git"))?;
+        let registry = Arc::new(registry);
+        let gate = registry.build_gate.lock().await;
+        {
+            let mut request = std::pin::pin!(registry.workspace_for(&root, |_| ()));
+            let deadline = tokio::time::Instant::now() + STEP_MAX;
+            while !registry.workspaces.lock().await.contains_key(&root) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the request never registered its workspace"
+                );
+                tokio::select! {
+                    biased;
+                    _ = request.as_mut() => return Err("the opening waits at the gate".into()),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        }
+        drop(gate);
+
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&root)
+            .cloned()
+            .ok_or("the opening keeps its workspace registered")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while cell.get().is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the opening ended with its request"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ((), activity) = registry
+            .workspace_for(&root, |_| ())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        drop(activity);
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
         Ok(())
     }
 
