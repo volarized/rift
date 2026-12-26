@@ -62,6 +62,7 @@ fn flow_context_revision_failure_names_the_context_source() -> TestResult {
             &context,
             &rift_index::ProviderClaims::default(),
             |record| record,
+            None,
         )
         .expect_err("context belongs to another revision");
     assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
@@ -1700,6 +1701,17 @@ fn incoming_edges_keep_competing_claims_at_a_selected_use() -> TestResult {
         .index
         .occurrence_publication(&context, &request, &incoming, &empty)
         .map_err(|reason| format!("{reason:?}"))?;
+    let abandoned = service.index.occurrence_publication_cancellable(
+        &context,
+        &request,
+        &incoming,
+        &empty,
+        &|| true,
+    );
+    assert!(matches!(
+        abandoned,
+        Err(rift_index::PublicationEnd::Cancelled)
+    ));
     let selection = rift_provider::OccurrenceSelection {
         symbol: request.clone(),
         direction: TraversalDirection::In,
@@ -2141,8 +2153,10 @@ fn walk_between(
         direction,
         kinds: std::collections::BTreeSet::from([rift_protocol::read::EdgeKind::Calls]),
     };
-    Ok(traversal::walk(starts, &end, evidence, limits, &filter)
-        .map_err(|reason| format!("{reason:?}"))?)
+    Ok(
+        traversal::walk(starts, &end, evidence, limits, &filter, None)
+            .map_err(|reason| format!("{reason:?}"))?,
+    )
 }
 
 #[test]
@@ -2269,11 +2283,12 @@ fn flows_name_only_callers_whose_calls_have_several_targets() -> TestResult {
         "from": "rift://symbol/typescript/index#main",
         "to": "rift://symbol/typescript/index#unreached"
     }))?;
-    let FlowsToolResult::Unavailable {
+    let FlowsToolResult::Flows {
+        total: Some(0),
         several_targets,
         warnings,
         ..
-    } = service.flows_in_context(&request, &context, &claims, |record| record)?
+    } = service.flows_in_context(&request, &context, &claims, |record| record, None)?
     else {
         return Err("a flow to an unreached symbol".into());
     };
@@ -2291,6 +2306,122 @@ fn flows_name_only_callers_whose_calls_have_several_targets() -> TestResult {
         )),
         "both uses stop their branch: {warnings:?}"
     );
+    Ok(())
+}
+
+/// Callers whose calls have several possible targets are listed `max_results` at a time, in
+/// address order; a page past the last caller lists none.
+#[test]
+fn flows_page_the_callers_whose_calls_have_several_targets() -> TestResult {
+    use rift_index::OccurrenceFlowEvidence;
+    use rift_protocol::{
+        context::{LocalContext, ResolverInputs},
+        identity::SourceAddress,
+        mcp_flows::{FlowsToolParams, FlowsToolResult},
+        read::{EdgeKind, EdgeProvider, TraversalDirection},
+    };
+    use rift_provider::traversal::FlowEvidence as _;
+    const CALLERS: [&str; 3] = ["busy", "idle", "other"];
+
+    let directory = tempfile::tempdir()?;
+    let callers = CALLERS
+        .map(|name| format!("export function {name}() {{ first(); }}\n"))
+        .concat();
+    std::fs::write(
+        directory.path().join("index.ts"),
+        format!(
+            "export function first() {{}}\nexport function second() {{}}\n{callers}\
+             export function main() {{ busy(); idle(); other(); }}\n\
+             export function unreached() {{}}\n"
+        ),
+    )?;
+    let service = build(directory.path())?;
+    let context = LocalContext::capture(
+        SourceAddress::parse(
+            "rift://source?namespace=local&project=app&worktree=main&path=index.ts",
+        )?,
+        ResolverInputs::default(),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let address =
+        |name: &str| SymbolAddress::parse(&format!("rift://symbol/typescript/index#{name}"));
+    let mut rows = Vec::new();
+    for caller in CALLERS {
+        let mut evidence = OccurrenceFlowEvidence::new(&service.index, &context)
+            .map_err(|reason| format!("{reason:?}"))?;
+        let visit = evidence
+            .symbol_visits(&flow_request(caller)?)
+            .map_err(|reason| format!("{reason:?}"))?
+            .into_iter()
+            .next()
+            .ok_or("caller visit")?;
+        let first = address("first")?;
+        let call = evidence
+            .claims(&visit, TraversalDirection::Out)
+            .map_err(|reason| format!("{reason:?}"))?
+            .records
+            .into_iter()
+            .find(|row| row.kinds.contains(&EdgeKind::Calls) && row.target.symbol == first)
+            .ok_or("static call")?;
+        rows.push(engine_call(
+            &address(caller)?,
+            address("second")?,
+            &call.key,
+        )?);
+    }
+    let claims = rift_index::ProviderClaims {
+        rows,
+        coverage: std::collections::BTreeMap::from([(EdgeProvider::Engine, true)]),
+    };
+    let read = |page: u64| -> TestResult<FlowsToolResult> {
+        let request: FlowsToolParams = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/typescript/index#main",
+            "to": "rift://symbol/typescript/index#unreached",
+            "max_results": 2,
+            "page": page
+        }))?;
+        Ok(service.flows_in_context(&request, &context, &claims, |record| record, None)?)
+    };
+
+    for (page, names) in [(1, &CALLERS[..2]), (2, &CALLERS[2..]), (3, &CALLERS[3..])] {
+        let FlowsToolResult::Flows {
+            total: Some(0),
+            pages: Some(2),
+            several_targets,
+            ..
+        } = read(page)?
+        else {
+            return Err(format!("page {page} of three callers, two to a page").into());
+        };
+        let listed = several_targets
+            .into_iter()
+            .map(|caller| caller.symbol)
+            .collect::<Vec<_>>();
+        let expected = names
+            .iter()
+            .map(|name| address(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(listed, expected, "page {page}");
+    }
+    Ok(())
+}
+
+#[test]
+fn captured_edges_keep_an_import_of_an_empty_module() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("empty.py"), "")?;
+    std::fs::write(directory.path().join("app.py"), "import empty\n")?;
+    let service = build(directory.path())?;
+    let edges = service.edges()?;
+    let import = edges
+        .edges()
+        .find(|edge| edge.kind() == rift_protocol::read::EdgeKind::Imports)
+        .ok_or("import edge")?
+        .to_protocol();
+    assert_eq!(import.from.as_str(), "rift://symbol/python/app");
+    assert_eq!(import.to.as_str(), "rift://symbol/python/empty");
+    let target = import.target_source.ok_or("target source")?;
+    assert_eq!((target.range.start, target.range.end), (0, 0));
     Ok(())
 }
 

@@ -260,3 +260,11 @@ opt-level = 3
 [profile.dev.package.globset]
 opt-level = 3
 
+# Every graph query stores its facts in six ordered indexes, and the query suites read more
+# matches than the largest page holds.
+[profile.dev.package.oxrdf]
+opt-level = 3
+
+# Every blank node of a query's facts is labeled by its fields in hexadecimal.
+[profile.dev.package.data-encoding]
+opt-level = 3

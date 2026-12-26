@@ -52,8 +52,10 @@ def syntax(page: int) -> dict:
     ]
     return {
         "answer": {"result": "bindings", "bindings": rows},
-        "revision": REVISION,
-        "pagination": {"page": page, "pages": 2, "max_results": 2, "total": 3},
+        "context": {"value": "worktree=.", "worktree": "/work/example-project"},
+        "page": page,
+        "pages": 2,
+        "total": 3,
     }
 
 
@@ -65,7 +67,7 @@ def source() -> dict:
                 "name": MARKER,
                 "sources": [
                     {
-                        "source": f"rift://source?namespace=local&project=local&worktree=local&path={PATH}#{START}-{END}",
+                        "source": f"rift://source?namespace=local&path={PATH}#{START}-{END}",
                         "path": PATH,
                         "kind": "function",
                     }
@@ -337,7 +339,6 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(edit, "read_edit", new_callable=AsyncMock)
             )
             read.return_value = {
-                "revision": REVISION,
                 "syntax_pages": 1,
                 "syntax_elements": 6,
             }
@@ -370,7 +371,6 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "path": edit.PATHS["bun"],
                     "content": b"// original\n" + body,
-                    "previous_revision": BEFORE,
                 },
             )
 
@@ -379,7 +379,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         bad_pages = []
         for name in (
-            "revision",
+            "context",
             "document",
             "scope",
             "symbol",
@@ -394,8 +394,8 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
         ):
             page = syntax(2)
             row = page["answer"]["bindings"][0]
-            if name == "revision":
-                page["revision"] = "bbbbbbbbbbbbbbbb.1"
+            if name == "context":
+                page["context"] = {"value": "worktree=other", "worktree": "/work/other"}
             elif name == "document":
                 row["unit"] = term(project_source_unit("other.py"), "iri")
             elif name == "scope":
@@ -416,7 +416,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
             elif name == "missing":
                 page["answer"] = {"result": "boolean", "value": False}
             else:
-                page["pagination"][name] += 1
+                page[name] += 1
             bad_pages.append((name, page))
         for name, last in bad_pages:
             with self.subTest(name=name), ExitStack() as stack:
@@ -442,7 +442,7 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                 if name == "root":
                     first["answer"]["bindings"][0]["index"] = term(3)
                 else:
-                    first["pagination"].update(
+                    first.update(
                         pages=edit.CONTRIBUTION_PAGES_MAX + 1,
                         total=2 * (edit.CONTRIBUTION_PAGES_MAX + 1),
                     )
@@ -461,7 +461,6 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                         0,
                         path=PATH,
                         content=CONTENT,
-                        previous_revision=BEFORE,
                     )
 
     async def test_source_document_and_bytes_agree_before_syntax_read(self) -> None:
@@ -500,7 +499,6 @@ class EditSyntaxTests(unittest.IsolatedAsyncioTestCase):
                         0,
                         path=PATH,
                         content=CONTENT,
-                        previous_revision=BEFORE,
                     )
                 self.assertEqual(client.call.await_count, 1)
 
@@ -521,11 +519,9 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
                 0,
                 path=PATH,
                 content=CONTENT,
-                previous_revision=BEFORE,
             )
         self.assertEqual(result["retry_count"], 1)
         self.assertEqual(json.loads(result["attempts"][0]), missing())
-        self.assertEqual(result["revision"], REVISION)
         self.assertEqual(result["syntax_pages"], 2)
         self.assertEqual(result["syntax_elements"], 3)
         calls = client.call.await_args_list
@@ -552,7 +548,6 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
                     0,
                     path=PATH,
                     content=CONTENT,
-                    previous_revision=BEFORE,
                 )
         self.assertGreater(client.call.await_count, 1)
 
@@ -588,7 +583,6 @@ class EditPendingTests(unittest.IsolatedAsyncioTestCase):
                     0,
                     path=PATH,
                     content=CONTENT,
-                    previous_revision=BEFORE,
                 )
             self.assertEqual(client.call.await_count, 1)
 

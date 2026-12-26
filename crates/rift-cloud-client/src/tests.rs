@@ -1976,6 +1976,37 @@ async fn test_fixture_total_deadline_and_cancellation() {
 }
 
 #[tokio::test]
+async fn a_caller_deadline_marks_a_silent_endpoint_unavailable() {
+    for (connect_timeout, requests) in [
+        (Duration::from_millis(100), 1),
+        // The deadline left less than one connection attempt, which marks nothing.
+        (Duration::from_secs(5), 2),
+    ] {
+        let server = FixtureServer::start(FixtureMode::Delay(Duration::from_secs(30)))
+            .await
+            .expect("fixture server");
+        let client = GlobalClient::new(Config {
+            attempts: 1,
+            connect_timeout,
+            ..server.config()
+        })
+        .expect("fixture client");
+        for _ in 0..2 {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            let error = client
+                .answer_by(deadline, "getStats", client.capabilities())
+                .await
+                .expect_err("silent endpoint");
+            assert_eq!(
+                error_text_field(&error, "reason"),
+                "global request deadline elapsed"
+            );
+        }
+        assert_eq!(server.state.requests.load(Ordering::SeqCst), requests);
+    }
+}
+
+#[tokio::test]
 async fn test_fixture_capabilities_single_flight() {
     let server = FixtureServer::start(FixtureMode::CapabilitiesDelay(Duration::from_millis(50)))
         .await

@@ -274,6 +274,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             &[
                 "rift.index.workspace_invalid_source",
                 "rift.server.read_engine_answer",
+                "rift.server.read_source_not_text",
                 "rift.server.read_source_unavailable",
             ],
         ),
@@ -461,8 +462,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.server.context_worktree_unknown",
                 "rift.server.read_invalid",
                 "rift.server.read_selection",
-                "rift.server.search_view_expired",
-                "rift.server.search_view_context",
             ],
         ),
         (
@@ -470,6 +469,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::Never,
             &[
                 "rift.client.body_limit",
+                "rift.server.read_flows_bound",
                 "rift.server.read_result_bound",
                 "rift.analysis.documentation_limit_exceeded",
                 "rift.analysis.package_input_too_many_bytes",
@@ -778,16 +778,6 @@ mod tests {
                 "rift.server.search_coverage_unavailable",
                 Code::ContentUnavailable,
                 Retry::OperatorAction,
-            ),
-            (
-                "rift.server.search_view_expired",
-                Code::InvalidRequest,
-                Retry::Never,
-            ),
-            (
-                "rift.server.search_view_context",
-                Code::InvalidRequest,
-                Retry::Never,
             ),
         ] {
             assert_eq!(super::wire_guidance(slug), Some((code, retry)), "{slug}");

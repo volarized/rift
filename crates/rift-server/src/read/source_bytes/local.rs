@@ -59,6 +59,33 @@ pub(super) fn local_source_bytes(
     policy: &WorkspaceSourcePolicy,
     cache: &WorkspaceContentCache,
 ) -> Result<LocalSourceBytes, RiftError> {
+    LocalSourceBytes::new(resolved_file(address, policy, cache)?)
+}
+
+/// The resolved address of `address` and the original bytes of its whole file, whatever range
+/// it selects. The file is bounded by the per-file byte limit of `policy`.
+pub(super) fn local_file_bytes(
+    address: &SourceAddress,
+    policy: &WorkspaceSourcePolicy,
+    cache: &WorkspaceContentCache,
+) -> Result<(SourceAddress, Arc<Vec<u8>>), RiftError> {
+    let file = resolved_file(address, policy, cache)?;
+    Ok((file.address, file.bytes))
+}
+
+/// One selected file: its resolved address, accepted root, identity and original bytes.
+struct ResolvedFile {
+    address: SourceAddress,
+    root: PathBuf,
+    identity: FileIdentity,
+    bytes: Arc<Vec<u8>>,
+}
+
+fn resolved_file(
+    address: &SourceAddress,
+    policy: &WorkspaceSourcePolicy,
+    cache: &WorkspaceContentCache,
+) -> Result<ResolvedFile, RiftError> {
     if address.namespace() != SourceNamespace::Local {
         return Err(unavailable(address));
     }
@@ -118,21 +145,27 @@ pub(super) fn local_source_bytes(
             let file = repository
                 .select_source(GitSourceState::Commit(revision), submodule)?
                 .file(path)?
-                .ok_or_else(|| unavailable(address))?;
+                .ok_or_else(|| not_found(address))?;
             (git(&file)?, Some(id))
         }
         None if address.selector("cached").is_some() => {
             let file = Repository::open(root)?
                 .select_source(GitSourceState::Index, submodule)?
                 .file(path)?
-                .ok_or_else(|| unavailable(address))?;
+                .ok_or_else(|| not_found(address))?;
             (git(&file)?, None)
         }
         None => {
             if let Some(submodule) = submodule {
                 rift_history::validate_saved_submodule(root, submodule)?;
             }
-            let (bytes, stat) = policy.source_bytes(&relative)?;
+            let (bytes, stat) = policy.source_bytes(&relative).map_err(|error| {
+                if absent(&root.join(&relative)) {
+                    not_found(address)
+                } else {
+                    error
+                }
+            })?;
             ((Arc::new(bytes), FileIdentity::Stat(stat)), None)
         }
     };
@@ -147,16 +180,22 @@ pub(super) fn local_source_bytes(
         .map_or(Some(selected_root), |path| path.to_str())
         .ok_or_else(|| unavailable(address))?;
     let address = resolved_address(address, worktree, revision.as_deref())?;
-    LocalSourceBytes::new(address, identity, bytes, root.to_path_buf())
+    Ok(ResolvedFile {
+        address,
+        root: root.to_path_buf(),
+        identity,
+        bytes,
+    })
 }
 
 impl LocalSourceBytes {
-    fn new(
-        address: SourceAddress,
-        identity: FileIdentity,
-        bytes: Arc<Vec<u8>>,
-        root: PathBuf,
-    ) -> Result<Self, RiftError> {
+    fn new(file: ResolvedFile) -> Result<Self, RiftError> {
+        let ResolvedFile {
+            address,
+            root,
+            identity,
+            bytes,
+        } = file;
         let range = match address.range() {
             Some(range) => {
                 let start = usize::try_from(range.start).map_err(|_| unavailable(&address))?;
@@ -202,6 +241,22 @@ fn resolved_address(
         builder = builder.range(range.clone());
     }
     builder.build()
+}
+
+/// Whether nothing exists at `path`.
+fn absent(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    })
+}
+
+fn not_found(address: &SourceAddress) -> RiftError {
+    errors::server::read_not_found()
+        .path(address.to_string())
+        .error()
 }
 
 fn unavailable(address: &SourceAddress) -> RiftError {

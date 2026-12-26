@@ -82,18 +82,29 @@ pub(super) fn canonical(
     Ok(())
 }
 
-/// Writes the `edges:` part of one source; kinds and addresses line up across both directions.
+/// Writes the `edges:` part of one source, nothing for a source without edges; kinds and
+/// addresses line up across both directions.
 fn edge_rows(
     out: &mut crate::output::text::TextWriter,
     edges: &rift_protocol::mcp_symbol::SourceEdges,
 ) -> Result<(), TextError> {
+    let groups = [
+        ("in", Some(&edges.incoming)),
+        ("out", edges.outgoing.as_ref()),
+    ];
+    let shown = groups.map(|(_, group)| {
+        group
+            .map(|group| group.items.as_slice())
+            .unwrap_or_default()
+    });
+    if shown.iter().all(|items| items.is_empty()) {
+        return Ok(());
+    }
     indented(out, 2, "edges:")?;
-    let incoming = edges.incoming.items.len();
-    let cells = edges
-        .incoming
-        .items
+    let cells = shown
         .iter()
-        .chain(&edges.outgoing.items)
+        .copied()
+        .flatten()
         .map(|edge| {
             vec![
                 Some(edge.kind.clone()),
@@ -103,14 +114,11 @@ fn edge_rows(
         })
         .collect::<Vec<_>>();
     let lines = super::layout::aligned_rows(&cells);
-    let (incoming_lines, outgoing_lines) = lines.split_at(incoming);
-    for (direction, group, lines) in [
-        ("in", &edges.incoming, incoming_lines),
-        ("out", &edges.outgoing, outgoing_lines),
-    ] {
-        if group.items.is_empty() {
+    let (incoming_lines, outgoing_lines) = lines.split_at(shown[0].len());
+    for ((direction, group), lines) in groups.into_iter().zip([incoming_lines, outgoing_lines]) {
+        let Some(group) = group.filter(|group| !group.items.is_empty()) else {
             continue;
-        }
+        };
         indented(
             out,
             3,

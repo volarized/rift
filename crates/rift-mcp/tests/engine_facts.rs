@@ -15,6 +15,8 @@
 //! request the recording does not hold answers `null`. The `live_` cases drive the real
 //! servers under `RIFT_ENGINE_LIVE` and check the same rule without the recorded counts.
 
+#[cfg(unix)]
+use crate::fake_engine;
 use crate::live_engine_gate;
 #[cfg(unix)]
 use crate::typescript_install;
@@ -484,7 +486,7 @@ fn recorded_engine(
     languages: &[&str],
 ) -> TestResult<String> {
     let path = directory.join("recorded.sh");
-    std::fs::write(&path, script)?;
+    std::fs::write(&path, fake_engine::reading_messages(script))?;
     let command = serde_json::to_string(&path)?;
     let mut configuration = String::new();
     for language in languages {

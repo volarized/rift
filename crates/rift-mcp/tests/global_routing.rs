@@ -291,6 +291,119 @@ async fn request_deadline_bounds_the_remote_package_read() -> TestResult {
     Ok(())
 }
 
+/// A silent global API costs one read its deadline; the next read fails without asking it.
+#[tokio::test]
+async fn a_held_global_answer_is_waited_for_once() -> TestResult {
+    let hold = Duration::from_mins(1);
+    let symbol = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    let search = json!({"query": "beacon", "target": "symbol", "scope": "all"});
+    let edges = package_edges_request(std::slice::from_ref(&symbol))?;
+    let mut cases = Vec::new();
+    for (hold, tool, arguments) in [
+        (Hold::Capabilities(hold), "search_retrieval", &search),
+        (Hold::Read(hold), "search_retrieval", &search),
+        (Hold::Read(hold), "edges", &edges),
+    ] {
+        let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, Some(hold)).await?;
+        let configuration = format!(
+            "[server]\nreadiness_timeout = \"4s\"\n\n\
+             [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+             request_timeout = \"30s\"\nconnect_timeout = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
+             {DEMO_PACKAGE}",
+            fixture.endpoint
+        );
+        let workspace = served_dependent_workspace(Some(&configuration)).await?;
+        cases.push((fixture, workspace, tool, arguments));
+    }
+    // Each case has a server and a global API of its own, so all of them wait at the same time.
+    let waits = cases
+        .into_iter()
+        .map(|(fixture, workspace, tool, arguments)| {
+            Box::pin(async move {
+                // The directory of the path dependency stays until the case ends.
+                let DependentWorkspace { _helper, served } = workspace;
+                let (directory, client, server_task) = served;
+                failed_call(client.call_tool(tool_request(tool, arguments)).await)?;
+                let sent = fixture.requests().await.len();
+                assert!(sent >= 1, "{tool} asks the global API");
+                let later = failed_call(client.call_tool(tool_request(tool, arguments)).await)?;
+                assert_eq!(
+                    later.code,
+                    ErrorCode::TemporarilyUnavailable,
+                    "{}",
+                    later.text
+                );
+                assert!(later.text.contains("deadline"), "{}", later.text);
+                assert_eq!(fixture.requests().await.len(), sent, "{tool}");
+                drop(directory);
+                client.cancel().await?;
+                server_task.await?;
+                TestResult::<()>::Ok(())
+            })
+        });
+    futures_util::future::try_join_all(waits).await?;
+    Ok(())
+}
+
+/// A graph query whose global request stays unanswered costs one deadline: the next one fails
+/// without asking. The exact symbol, its syntax and a nested search each ask on their own.
+#[tokio::test]
+async fn a_graph_query_waits_for_a_held_global_answer_once() -> TestResult {
+    let hold = Duration::from_mins(1);
+    let owner = global_api::collected_identity(SymbolFixture::Valid, "beacon");
+    let public = workspace_client::symbol_request(&owner)?;
+    let symbol = public["symbol"].as_str().ok_or("public address")?;
+    let exact = json!({
+        "query": format!("SELECT ?kind {{ ?element a :SyntaxElement; :of <{symbol}>; :kind ?kind }}"),
+        "context": package_context(),
+    });
+    let search = json!({"query":
+        "SELECT ?symbol { SERVICE :search { ?hit :query 'beacon'; :scope 'global'; :target 'symbol'; :symbol ?symbol } }"
+    });
+    let mut cases = Vec::new();
+    for (hold, arguments, held) in [
+        (Hold::LaterSymbols(hold), &exact, "/symbols"),
+        (Hold::Sources(hold), &exact, "/sources"),
+        (Hold::Read(hold), &search, "/search"),
+    ] {
+        let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, Some(hold)).await?;
+        let configuration = format!(
+            "[server]\nreadiness_timeout = \"4s\"\n\n\
+             [global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+             request_timeout = \"30s\"\nconnect_timeout = \"100ms\"\nfailure_ttl = \"1h\"\n\n\
+             {DEMO_PACKAGE}",
+            fixture.endpoint
+        );
+        let served = served_probe_workspace(configuration).await?;
+        cases.push((fixture, served, arguments, held));
+    }
+    // Each case has a server and a global API of its own, so all of them wait at the same time.
+    let waits = cases.into_iter().map(|(fixture, served, arguments, held)| {
+        Box::pin(async move {
+            let (directory, client, server_task) = served;
+            failed_call(client.call_tool(tool_request("search", arguments)).await)?;
+            let sent = fixture.requests().await;
+            let last = sent.last().ok_or("the query asks the global API")?;
+            assert!(last.path().ends_with(held), "{held}: {sent:?}");
+            let later = failed_call(client.call_tool(tool_request("search", arguments)).await)?;
+            assert_eq!(
+                later.code,
+                ErrorCode::TemporarilyUnavailable,
+                "{}",
+                later.text
+            );
+            assert!(later.text.contains("deadline"), "{}", later.text);
+            assert_eq!(fixture.requests().await.len(), sent.len(), "{held}");
+            drop(directory);
+            client.cancel().await?;
+            server_task.await?;
+            TestResult::<()>::Ok(())
+        })
+    });
+    futures_util::future::try_join_all(waits).await?;
+    Ok(())
+}
+
 /// How long the fixture holds the global answer an outgoing walk waits for: past the
 /// request deadline [`CALLEE_WALK_BUDGET`] sets, however slow the machine running the test.
 const CALLEE_HOLD: Duration = Duration::from_secs(60);
@@ -2293,7 +2406,7 @@ async fn an_exact_global_query_refuses_conflicting_release_pins_before_http() ->
             "context":context,
         }))).await?;
         assert_eq!(answer["outcome"], "unavailable", "{answer:#}");
-        assert_eq!(answer["reason"], "view_context", "{answer:#}");
+        assert_eq!(answer["reason"], "selection", "{answer:#}");
     }
     assert!(!fixture.requests().await.iter().any(|request| {
         request.uri.ends_with("/v1/symbols") || request.uri.ends_with("/v1/sources")

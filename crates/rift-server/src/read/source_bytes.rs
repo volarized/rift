@@ -56,6 +56,21 @@ impl ReadService {
         }))
     }
 
+    /// Reads the whole file of `address` from saved files, stage 0 or a resolved commit, whatever
+    /// range it selects: the file's address as this reader resolves it, and its original bytes,
+    /// at most the per-file byte limit of `policy`.
+    ///
+    /// # Errors
+    /// Refuses what [`Self::read_source`] refuses, without its bound on the bytes of one read. A
+    /// file that does not exist is `read_not_found`.
+    pub fn read_source_file(
+        address: &SourceAddress,
+        policy: &rift_index::WorkspaceSourcePolicy,
+        cache: &rift_index::WorkspaceContentCache,
+    ) -> Result<(SourceAddress, std::sync::Arc<Vec<u8>>), RiftError> {
+        local::local_file_bytes(&address.without_range(), policy, cache)
+    }
+
     /// Reads publication ranges, parsing and placing each file once.
     ///
     /// # Errors

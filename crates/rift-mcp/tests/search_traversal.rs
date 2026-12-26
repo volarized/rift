@@ -1674,10 +1674,7 @@ async fn search_traversal_refused_at_the_request_deadline_keeps_the_engine() -> 
 const LOADING_ENGINE: &str = r#"echo start >> "$1"
 loading=1
 frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
-while IFS= read -r header; do
-  IFS= read -r blank
-  length=${header%?}; length=${length##*[!0-9]}
-  body=$(dd bs=1 count="$length" 2>/dev/null)
+messages | while IFS= read -r body; do
   case "$body" in *'"id":'*) id=${body#*\"id\":}; id=${id%%[!0-9]*} ;; *) id= ;; esac
   case "$body" in *'"uri":"'*) uri=${body#*\"uri\":\"}; uri=${uri%%\"*} ;; *) uri= ;; esac
   case "$body" in
@@ -1716,7 +1713,7 @@ async fn search_traversal_waiting_on_announced_work_keeps_the_engine() -> TestRe
     let script = engine.path().join("engine.sh");
     let log = engine.path().join("engine.log");
     let loaded = engine.path().join("loaded");
-    std::fs::write(&script, LOADING_ENGINE)?;
+    std::fs::write(&script, fake_engine::reading_messages(LOADING_ENGINE))?;
     let configuration = format!(
         "[server]\nreadiness_timeout = \"1500ms\"\n\n\
          [languages.rust.lsp]\ncommand = [\"sh\", \"{}\", \"{}\", \"{}\"]\n\

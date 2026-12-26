@@ -1425,7 +1425,7 @@ fn check_local_symbol_examples(symbol: &str, queries: &Map<String, Value>) -> Te
     let change = &queries["change"]["json"]["changes"];
     assert_eq!(change.as_array().map(Vec::len), Some(1), "{change}");
     assert_eq!(change[0]["kind"], "modified", "{change}");
-    assert_eq!(change[0]["after"]["fqdn"], address, "{change}");
+    assert_eq!(change[0]["symbol"], address, "{change}");
     let invalid = &queries["malformed-symbol"];
     let invalid_text = invalid["text"].as_str().ok_or("invalid request text")?;
     assert_eq!(

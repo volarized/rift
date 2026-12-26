@@ -1,6 +1,6 @@
 //! Candidate facts and selected source syntax for remote graph reads.
 use super::super::super::ResolvedWorkspace;
-use super::{RiftMcp, edges::coverage_failure, unavailable};
+use super::{RequestDeadline, RiftMcp, edges::coverage_failure, unavailable};
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolsRequest;
@@ -73,6 +73,7 @@ impl RiftMcp {
         query: &GraphQuery,
         requested_revision: Option<&Revision>,
         selected_owner: &SymbolNamespace,
+        deadline: RequestDeadline,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
         let Some(id) = selected_symbol(query) else {
             return Ok(Ok(None));
@@ -117,7 +118,8 @@ impl RiftMcp {
         let slot = self.global.client(&configuration).await?;
         let client = crate::global::served_client(&slot, context, &configuration.registries)?;
         let mut publication = rift_protocol::context::PublicationAgreement::default();
-        let answer = candidate_pages(&client, &request, &mut publication).await?;
+        let pages = candidate_pages(&client, &request, &mut publication);
+        let answer = client.answer_by(deadline.at(), "symbols", pages).await?;
         let mut facts = ExactFacts {
             revision: RevisionIri::of(&revision)?,
             symbol: None,
@@ -145,9 +147,9 @@ impl RiftMcp {
             let candidate = &candidates[0];
             facts.symbol = Some(candidate_symbol(candidate, registry)?);
             if query.syntax_element_selection().is_some() {
-                facts.sources =
-                    crate::global::candidate_syntax(&client, candidate, &mut facts.publication)
-                        .await?;
+                let syntax =
+                    crate::global::candidate_syntax(&client, candidate, &mut facts.publication);
+                facts.sources = client.answer_by(deadline.at(), "sources", syntax).await?;
             }
         }
         Ok(Ok(Some(facts)))

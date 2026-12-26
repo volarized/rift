@@ -110,6 +110,16 @@ error_namespace! {
         },
     }
 
+    read_flows_bound {
+        message = "the walk from {from} to {to} stopped before it filled page {page}",
+        action = "choose a `from` and a `to` that are closer together, or lower `max_results` or `page`",
+        fields = {
+            from: required(string),
+            page: required(unsigned),
+            to: required(string),
+        },
+    }
+
     read_incomplete_analysis {
         message = "{fqdn} has no candidate, but some declarations of its language could not be analyzed, so its absence is not established during {operation}",
         action = "fix the source files the language analysis could not read, then resend the request",
@@ -179,6 +189,14 @@ error_namespace! {
         fields = {
             detail: required(string),
             operation: required(string),
+        },
+    }
+
+    read_source_not_text {
+        message = "source is not UTF-8 text: {path}",
+        action = "read a file or a byte range that holds text",
+        fields = {
+            path: required(string),
         },
     }
 
@@ -257,24 +275,6 @@ error_namespace! {
         fields = {
             operation: required(string),
             release: required(string),
-        },
-    }
-
-    search_view_context {
-        message = "captured view {view} belongs to another workspace or scope mapping",
-        action = "use the matching workspace, scope mapping, and captured view",
-        fields = {
-            operation: required(string),
-            view: required(string),
-        },
-    }
-
-    search_view_expired {
-        message = "captured view {view} expired or was removed",
-        action = "capture a new view and resend the request with its key",
-        fields = {
-            operation: required(string),
-            view: required(string),
         },
     }
 }

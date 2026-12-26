@@ -353,7 +353,8 @@ pub async fn run_process() -> ExitCode {
     let export = tracing_runtime.export();
     let readings = tracing_runtime.readings();
     let held = style::HeldRecords::new(output);
-    let ran = run(cli, output, drain, retention_records, export, readings).await;
+    let running = run(cli, output, drain, retention_records, export, readings);
+    let ran = Box::pin(running).await;
     drop(held);
     let succeeded = match ran {
         Ok(outcome) => {
@@ -819,12 +820,16 @@ async fn run(
             .map(CliOutcome::Index)
             .map(Some)
             .map_err(CliError::Index),
-        Some(CliCommand::Server { command }) => {
-            server::run(command, drain, retention_records, export, &output)
-                .await
-                .map(|outcome| outcome.map(CliOutcome::Server))
-                .map_err(CliError::Server)
-        }
+        Some(CliCommand::Server { command }) => Box::pin(server::run(
+            command,
+            drain,
+            retention_records,
+            export,
+            &output,
+        ))
+        .await
+        .map(|outcome| outcome.map(CliOutcome::Server))
+        .map_err(CliError::Server),
         Some(CliCommand::Update) => update::update(&output)
             .await
             .map(CliOutcome::Update)
@@ -1038,14 +1043,14 @@ mod tests {
     #[tokio::test]
     async fn empty_invocation_prints_the_help_and_where_to_start() {
         let cli = Cli::try_parse_from(["rift"]).expect("empty invocation must parse");
-        let outcome = super::run(
+        let outcome = Box::pin(super::run(
             cli,
             super::Output::plain(),
             None,
             1_000,
             rift_tracing::OtlpExport::default(),
             None,
-        )
+        ))
         .await
         .expect("empty invocation must succeed");
         let Some(super::CliOutcome::Help(help)) = outcome else {

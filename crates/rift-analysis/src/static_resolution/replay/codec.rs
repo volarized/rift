@@ -342,7 +342,7 @@ impl StoredBinding {
         let Self(unit, start, end) = self;
         Some(DeclarationBinding::new(
             unit.parse::<SourceUnitId>().ok()?,
-            restore_range(start, end)?,
+            SourceRange::restore(start, end).ok()?,
         ))
     }
 }
@@ -352,14 +352,6 @@ pub(super) fn valid_range(source: &str, start: u64, end: u64) -> bool {
         .ok()
         .zip(usize::try_from(end).ok())
         .is_some_and(|(start, end)| source.get(start..end).is_some())
-}
-
-fn restore_range(start: u64, end: u64) -> Option<SourceRange> {
-    if start == 0 && end == 0 {
-        Some(SourceRange::empty())
-    } else {
-        SourceRange::new(start, end).ok()
-    }
 }
 
 fn invalid<E: serde::de::Error>() -> E {
@@ -410,9 +402,7 @@ pub(in crate::static_resolution) mod optional_binding {
 }
 
 pub(super) mod range {
-    use super::{
-        Deserialize, Deserializer, Serialize, Serializer, SourceRange, invalid, restore_range,
-    };
+    use super::{Deserialize, Deserializer, Serialize, Serializer, SourceRange, invalid};
 
     pub(in crate::static_resolution) fn serialize<S: Serializer>(
         value: &SourceRange,
@@ -425,7 +415,7 @@ pub(super) mod range {
         d: D,
     ) -> Result<SourceRange, D::Error> {
         let (start, end) = <(u64, u64)>::deserialize(d)?;
-        restore_range(start, end).ok_or_else(invalid)
+        SourceRange::restore(start, end).map_err(|_| invalid())
     }
 }
 

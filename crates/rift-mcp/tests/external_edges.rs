@@ -352,6 +352,46 @@ async fn a_second_edges_read_sends_no_standard_library_request() -> TestResult {
 }
 
 #[tokio::test]
+async fn every_symbol_of_one_edges_read_gets_its_standard_library_targets() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n",
+        fixture.endpoint
+    );
+    let source = "pub fn idle() {}\npub fn load() { let _ = std::fs::read_to_string(\"a\"); }\n\
+                  pub fn list() { let _ = std::fs::read_dir(\"a\"); }\n";
+    let files = [TASK_FILES[0], TASK_FILES[1], ("src/lib.rs", source)];
+    let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    let names = ["idle", "load", "list"].map(|name| format!("rift://symbol/rust/fixture#{name}"));
+    let answer = workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("edges", &json!({"symbol": names, "direction": "out"})),
+    )
+    .await?;
+    for (index, called) in [(1, "read_to_string"), (2, "read_dir")] {
+        let row = answer["symbols"][index]["edges"]["out"]["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["kind"] == "calls"))
+            .ok_or_else(|| format!("a calls row of symbol {index}: {answer}"))?;
+        assert_eq!(
+            row["symbol"],
+            format!("rift://symbol/rust/core/fs#{called}"),
+            "{answer}"
+        );
+        assert_eq!(row["path"], "core/src/fs.rs", "{answer}");
+        assert_eq!(row["release"], "stdlib/rust@1.98.1", "{answer}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_held_standard_library_answer_leaves_the_rows_without_source_and_says_so() -> TestResult {
     let hold = std::time::Duration::from_secs(30);
     let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
@@ -367,6 +407,37 @@ async fn a_held_standard_library_answer_leaves_the_rows_without_source_and_says_
     assert!(started.elapsed() < hold, "the read deadline ends the wait");
     assert_eq!(symbols, [STD_READ], "{warnings:?}");
     assert!(warns_of(&warnings, "calls"), "{warnings:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// A silent index costs one read its deadline; the next reads answer without asking it.
+#[tokio::test]
+async fn a_silent_global_index_delays_one_read_only() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        hold: Some(global_api::Hold::Read(std::time::Duration::from_mins(1))),
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[server]\nreadiness_timeout = \"4s\"\n\n[global]\nenabled = true\n\
+         endpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"30s\"\n\
+         connect_timeout = \"500ms\"\nfailure_ttl = \"10m\"\n",
+        fixture.endpoint
+    );
+    let (_directory, client, task) = served_workspace(&TASK_FILES, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    load_answer(&client).await?;
+    let asked = standard_requests(&fixture).await;
+    assert!(asked >= 1);
+    for _ in 0..2 {
+        let answer = load_answer(&client).await?;
+        assert_eq!(calls_row(&answer)?["symbol"], STD_READ, "{answer}");
+        assert_eq!(answer["warnings"][0]["targets"], 1, "{answer}");
+    }
+    assert_eq!(standard_requests(&fixture).await, asked);
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -490,6 +561,15 @@ async fn an_unavailable_global_index_keeps_the_rows_and_adds_its_warning() -> Te
         "{answer}"
     );
     assert!(standard_requests(&fixture).await >= 1);
+    let query = format!("SELECT ?from {{ ?from :calls <{STD_READ}> }}");
+    let callers = self::answer(&client, &query).await?;
+    let rows = workspace_client::query::rows(&callers)?;
+    assert_eq!(rows.len(), 1, "{callers}");
+    assert_eq!(
+        workspace_client::query::iri(&rows[0], "from")?,
+        "rift://symbol/rust/fixture#load",
+        "{callers}"
+    );
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -560,6 +640,7 @@ async fn symbols_reads_a_standard_library_address_the_project_only_uses() -> Tes
         source.contains("namespace=stdlib") && source.contains("revision=1.98.1"),
         "{answer}"
     );
+    assert_eq!(sources[0]["path"], "core/src/fs.rs", "{answer}");
     let incoming = &sources[0]["edges"]["in"]["items"];
     assert_eq!(incoming[0]["kind"], "calls", "{answer}");
     assert_eq!(
@@ -609,6 +690,39 @@ async fn symbols_of_a_defining_address_keeps_the_callers_that_asked_another() ->
         incoming[0]["symbol"], "rift://symbol/rust/fixture#load",
         "{answer}"
     );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// The index holds the source but gives no edges: the uses of the project stay, and no
+/// direction shows a zero the index never stated.
+#[tokio::test]
+async fn a_library_source_without_index_edges_shows_the_uses_of_the_project_alone() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        edges: global_api::EdgeFixture::Unavailable,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let used = standard_symbols(&client).await?;
+    let edges = &used["symbols"][0]["sources"][0]["edges"];
+    assert_eq!(edges["in"]["total"], 1, "{used}");
+    assert_eq!(
+        edges["in"]["items"][0]["symbol"], "rift://symbol/rust/fixture#load",
+        "{used}"
+    );
+    assert!(edges.get("out").is_none(), "{used}");
+
+    let unused = symbols_of(
+        &client,
+        json!({ "symbol": "rift://symbol/rust/std/fs#read_dir" }),
+    )
+    .await?;
+    let source = &unused["symbols"][0]["sources"][0];
+    assert!(source["source"].is_string(), "{unused}");
+    assert!(source.get("edges").is_none(), "{unused}");
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -1024,6 +1138,51 @@ async fn a_graph_walk_seeded_at_an_unserved_registry_package_reaches_no_global_r
     Ok(())
 }
 
+/// The project uses no `helper_beacon`, so only the search itself asks for it. A private npm
+/// package of the crate's name does not hold the request back.
+#[tokio::test]
+async fn a_search_asks_a_crate_beside_a_private_npm_package_of_its_name() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = format!("[global]\nendpoint = \"{}\"\n", fixture.endpoint);
+    let mut files = DEMO_FILES.to_vec();
+    files.push((
+        "package.json",
+        r#"{"name":"fixture","version":"0.1.0","dependencies":{"demo":"2.0.0"}}"#,
+    ));
+    files.push((
+        "package-lock.json",
+        r#"{"name":"fixture","version":"0.1.0","lockfileVersion":3,"packages":{
+            "":{"name":"fixture","version":"0.1.0","dependencies":{"demo":"2.0.0"}},
+            "node_modules/demo":{"version":"2.0.0","resolved":"https://npm.private.example.test/demo/-/demo-2.0.0.tgz"}}}"#,
+    ));
+    let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    let symbol = "rift://symbol/rust/demo#helper_beacon";
+    let query = format!("SELECT ?from {{ ?from :calls <{symbol}> }}");
+    let result = client
+        .call_tool(workspace_client::tool_request(
+            "search",
+            &json!({"query": query}),
+        ))
+        .await?;
+    let asked = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.uri.ends_with("/symbols"))
+        .map(|request| request.body.unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        asked
+            .iter()
+            .any(|body| body.contains(symbol) && body.contains("cargo/demo@1.0.0")),
+        "{asked:?}: {result:?}"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
 /// The packages a lockfile pins beside the project: `greeting` at the served registry, and
 /// the ones a search has to leave out.
 fn python_lock(left_out: &str) -> String {
@@ -1091,18 +1250,7 @@ async fn a_search_of_a_project_symbol_answers_beside_a_dependency_without_one_se
             .filter(|request| request.uri.contains("/symbols"))
             .map(|request| request.body.unwrap_or_default().to_string())
             .collect::<Vec<_>>();
-        assert!(
-            asked
-                .iter()
-                .any(|body| body.contains("pkg:pypi/greeting@1.0.0")),
-            "{case}: the served dependency is asked: {asked:?}"
-        );
-        assert!(
-            asked
-                .iter()
-                .all(|body| !body.contains("pkg:pypi/internal-lib")),
-            "{case}: {asked:?}"
-        );
+        assert_eq!(asked, Vec::<String>::new(), "{case}: the project holds it");
         client.cancel().await?;
         task.await?;
     }
@@ -1127,7 +1275,7 @@ async fn a_failed_request_for_a_served_dependency_fails_the_search() -> TestResu
         Some(configuration),
     )
     .await?;
-    let query = "SELECT ?name { <rift://symbol/python/app#hello> :name ?name }";
+    let query = "SELECT ?name { <rift://symbol/python/greeting#hello> :name ?name }";
     let result = client
         .call_tool(workspace_client::tool_request(
             "search",
@@ -1135,6 +1283,270 @@ async fn a_failed_request_for_a_served_dependency_fails_the_search() -> TestResu
         ))
         .await?;
     assert_eq!(result.is_error, Some(true), "{result:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_search_asks_only_the_dependency_that_can_hold_the_symbol() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = format!("[global]\nendpoint = \"{}\"\n", fixture.endpoint);
+    let registry = "registry+https://github.com/rust-lang/crates.io-index";
+    let lock = format!(
+        "version = 4\n\n[[package]]\nname = \"probe\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"demo\"\nversion = \"1.0.0\"\nsource = \"{registry}\"\n\n\
+         [[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"{registry}\"\n"
+    );
+    let (_directory, client, task) = served_workspace(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\ndemo = \"1\"\nserde = \"1\"\n",
+            ),
+            ("Cargo.lock", &lock),
+            (
+                "src/lib.rs",
+                "pub fn local_beacon() {\n    demo::beacon();\n}\n",
+            ),
+        ],
+        Some(configuration),
+    )
+    .await?;
+    let seed = captured_seed(&client, "local_beacon", "src/lib.rs").await?;
+    let name = format!("SELECT ?found {{ <{seed}> :name ?found }}");
+    let callers = "SELECT ?found { ?found :calls <rift://symbol/rust/demo#beacon> }".to_owned();
+    for (query, found, asked) in [
+        (name, "local_beacon", false),
+        (callers, seed.as_str(), true),
+    ] {
+        let answered = answer(&client, &query).await?;
+        let rows = workspace_client::query::rows(&answered)?;
+        assert_eq!(rows.len(), 1, "{query}: {answered}");
+        assert_eq!(rows[0]["found"]["value"], found, "{query}: {answered}");
+        let requests = fixture.requests().await;
+        assert_eq!(!requests.is_empty(), asked, "{query}: {requests:?}");
+        for request in requests {
+            let body = request.body.unwrap_or_default().to_string();
+            assert!(
+                !request.uri.ends_with("/symbols") || body.contains("cargo/demo@1.0.0"),
+                "{query}: {body}"
+            );
+        }
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// npm `util` in the lockfile and the Node.js module of that name share an address, and the
+/// package does not hold `promisify`.
+#[tokio::test]
+async fn a_search_asks_node_after_a_package_of_the_modules_name() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = format!("[global]\nendpoint = \"{}\"\n", fixture.endpoint);
+    let (_directory, client, task) = served_workspace(
+        &[
+            // No request names an address of a package whose registry is unknown.
+            (".npmrc", "registry=https://registry.npmjs.org/\n"),
+            (
+                "package.json",
+                r#"{"name":"app","version":"1.0.0","volta":{"node":"22.3.0"},"dependencies":{"util":"0.12.5"}}"#,
+            ),
+            (
+                "package-lock.json",
+                r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"packages":{
+                    "":{"name":"app","version":"1.0.0","dependencies":{"util":"0.12.5"}},
+                    "node_modules/util":{"version":"0.12.5","resolved":"https://registry.npmjs.org/util/-/util-0.12.5.tgz"}}}"#,
+            ),
+            ("src/app.js", "export function hello() {}\n"),
+        ],
+        Some(configuration),
+    )
+    .await?;
+    captured_seed(&client, "hello", "src/app.js").await?;
+    let query = "SELECT ?from { ?from :calls <rift://symbol/javascript/util#promisify> }";
+    let result = client
+        .call_tool(workspace_client::tool_request(
+            "search",
+            &json!({"query": query}),
+        ))
+        .await?;
+    let asked = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.uri.ends_with("/symbols"))
+        .map(|request| request.body.unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(asked.len(), 2, "{asked:?}: {result:?}");
+    assert!(asked[0].contains("npm/util@0.12.5"), "{asked:?}");
+    assert!(asked[1].contains("stdlib/node@22.3.0"), "{asked:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_symbol_no_locked_package_is_known_to_hold_asks_for_the_package() -> TestResult {
+    let fixture = global_api::GlobalFixture::start(global_api::SymbolFixture::Valid).await?;
+    let configuration = format!("[global]\nendpoint = \"{}\"\n", fixture.endpoint);
+    let lock = python_lock(
+        "[[package]]\nname = 'pyyaml'\nversion = '6.0.3'\nsource = {registry = 'https://pypi.org/simple'}\n",
+    );
+    let (_directory, client, task) = served_workspace(
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['pyyaml>=6']\n",
+            ),
+            ("uv.lock", &lock),
+            ("app.py", "def hello():\n    return 1\n"),
+        ],
+        Some(configuration),
+    )
+    .await?;
+    captured_seed(&client, "hello", "app.py").await?;
+    let query = "SELECT ?name { <rift://symbol/python/yaml#load> :name ?name }";
+    let result = client
+        .call_tool(workspace_client::tool_request(
+            "search",
+            &json!({"query": query}),
+        ))
+        .await?;
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let text = serde_json::to_string(&result.content)?;
+    assert!(
+        text.contains("no locked package is known to hold `yaml`; name the package in `context`"),
+        "{text}"
+    );
+    let requests = fixture.requests().await;
+    assert!(requests.is_empty(), "{requests:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_read_of_a_project_symbol_answers_while_the_global_index_is_down() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        problem: Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    // The engine places `greet` in the installed package, so a walk asks for its name.
+    let configuration = format!(
+        "[source]\nexclude = ['.venv/**']\n[languages.python.lsp]\nembedded = 'ty'\n\
+         [global]\nendpoint = \"{}\"\n",
+        fixture.endpoint
+    );
+    let lock = python_lock("");
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    let (package, module, record) = (
+        format!("{site}/greeting/__init__.py"),
+        format!("{site}/greeting/core.py"),
+        format!("{site}/greeting-1.0.0.dist-info/RECORD"),
+    );
+    let (_directory, client, task) = served_workspace(
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting>=1']\n",
+            ),
+            ("uv.lock", &lock),
+            (
+                ".venv/pyvenv.cfg",
+                "home = /usr/bin\nversion_info = 3.12.4\n",
+            ),
+            (&package, ""),
+            (&module, "def greet():\n    return None\n"),
+            (
+                &record,
+                "greeting/__init__.py,,\ngreeting/core.py,,\ngreeting-1.0.0.dist-info/RECORD,,\n",
+            ),
+            (
+                "app.py",
+                "import json\nfrom greeting.core import greet\n\n\ndef hello():\n    greet()\n    return json.dumps(1)\n\n\ndef entry():\n    return hello()\n",
+            ),
+        ],
+        Some(configuration),
+    )
+    .await?;
+    let hello = captured_seed(&client, "hello", "app.py").await?;
+    let entry = captured_seed(&client, "entry", "app.py").await?;
+    for (tool, arguments, expected) in [
+        (
+            "search",
+            json!({"query": format!("SELECT ?name {{ <{hello}> :name ?name }}")}),
+            "hello",
+        ),
+        (
+            "search",
+            json!({"query": format!("SELECT ?to {{ <{hello}> :calls ?to }}")}),
+            "rift://symbol/python/greeting/core#greet",
+        ),
+        (
+            "search",
+            json!({"query": format!("SELECT ?to {{ <{entry}> :calls+ ?to }}")}),
+            "rift://symbol/python/greeting/core#greet",
+        ),
+        (
+            "search",
+            json!({"query": format!("SELECT ?to {{ <{hello}> :references ?to }}")}),
+            "rift://symbol/python/greeting/core#greet",
+        ),
+        (
+            "search",
+            json!({"query": "SELECT ?to { ?from :calls ?to . ?edge a :Edge; :from ?from; :to ?to; :kinds :calls; :provider 'engine' }"}),
+            "rift://symbol/python/greeting/core#greet",
+        ),
+        (
+            "search",
+            json!({"query": format!("SELECT ?from {{ ?from :references <{hello}> }}")}),
+            entry.as_str(),
+        ),
+        (
+            "search",
+            json!({"query": "SELECT ?from { ?from :calls <rift://symbol/python/greeting/core#greet> }"}),
+            hello.as_str(),
+        ),
+        ("symbols", json!({"symbol": hello}), "def hello"),
+        (
+            "edges",
+            json!({"symbol": hello, "direction": "out"}),
+            "rift://symbol/python/json#dumps",
+        ),
+        ("flows", json!({"from": entry, "to": hello}), hello.as_str()),
+        (
+            "sources",
+            json!({"source": "rift://source?namespace=local&path=app.py"}),
+            "def hello",
+        ),
+    ] {
+        let answered = workspace_client::call_retrying_acceptance(
+            &client,
+            workspace_client::tool_request(tool, &arguments),
+        )
+        .await?
+        .to_string();
+        assert!(
+            answered.contains(expected),
+            "{tool} {arguments}: {answered}"
+        );
+    }
+    let named = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter_map(|request| request.body)
+        .filter(|body| body.to_string().contains("rift://symbol/python/app"))
+        .collect::<Vec<_>>();
+    assert!(named.is_empty(), "{named:?}");
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -1317,14 +1729,140 @@ async fn with_the_global_index_off_flows_find_no_flow_into_the_standard_library(
         served_workspace(&TASK_FILES, Some("[global]\nenabled = false\n".to_owned())).await?;
     captured_seed(&workspace.1, "load", "src/lib.rs").await?;
     let (_directory, client, task) = workspace;
-    let request = json!({"from": "rift://symbol/rust/fixture#load", "to": STD_READ});
-    let outcome = client
+    assert_no_flow(&client, STD_READ).await?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// Whether the `flows` read from `load` to `to` failed, and the text of its answer.
+async fn load_flows_text(client: &Client, to: &str) -> TestResult<(bool, String)> {
+    let request = json!({"from": "rift://symbol/rust/fixture#load", "to": to});
+    let result = client
         .call_tool(workspace_client::tool_request("flows", &request))
-        .await;
-    assert!(
-        outcome.map_or(true, |result| result.is_error == Some(true)),
-        "no flow is found"
+        .await?;
+    let text = result
+        .content
+        .iter()
+        .find_map(|content| content.as_text().map(|text| text.text.clone()))
+        .ok_or("the flows answer has no text")?;
+    Ok((result.is_error == Some(true), text))
+}
+
+/// Asserts that `flows` from `load` to `to` answers an empty page naming the pair.
+async fn assert_no_flow(client: &Client, to: &str) -> TestResult {
+    let answer = load_flows(client, to).await?;
+    assert_eq!(answer["flows"], json!([]), "{answer}");
+    assert_eq!(answer["total"], 0, "{answer}");
+    assert_eq!(answer["pages"], 0, "{answer}");
+    let (failed, text) = load_flows_text(client, to).await?;
+    assert!(!failed, "{text}");
+    assert_eq!(
+        text.lines().next(),
+        Some(format!("no flow from rift://symbol/rust/fixture#load to {to}").as_str()),
+        "{text}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_flow_to_a_project_symbol_sends_no_standard_library_request() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n",
+        fixture.endpoint
+    );
+    let files = [
+        TASK_FILES[0],
+        TASK_FILES[1],
+        (
+            "src/lib.rs",
+            "pub fn load() { let _ = std::fs::read_to_string(\"a\"); parse(); }\n\
+             pub fn parse() {}\n",
+        ),
+    ];
+    let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    let answer = load_flows(&client, "rift://symbol/rust/fixture#parse").await?;
+    assert_eq!(answer["total"], 1, "{answer}");
+    assert_eq!(standard_requests(&fixture).await, 0);
+    let answer = load_flows(&client, STD_READ).await?;
+    assert_eq!(answer["total"], 1, "{answer}");
+    assert_eq!(standard_requests(&fixture).await, 1);
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_index_that_answers_nothing_leaves_no_flow_into_the_standard_library() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        problem: Some(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    assert_no_flow(&client, STD_READ).await?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_standard_library_symbol_no_call_reaches_has_no_flow() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    assert_no_flow(&client, "rift://symbol/rust/std/fs#remove_file").await?;
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_flow_to_a_std_address_ends_there_when_core_defines_it() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let answer = load_flows(&client, STD_READ).await?;
+    let steps = &answer["flows"][0]["steps"];
+    assert_eq!(steps.as_array().map(Vec::len), Some(2), "{answer}");
+    assert_eq!(steps[1]["symbol"], STD_READ, "{answer}");
+    assert_eq!(steps[1]["release"], "stdlib/rust@1.98.1", "{answer}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_standard_library_symbol_the_index_does_not_hold_does_not_exist() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        rust_standard_library: true,
+        standard_library_empty: true,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    // The second read takes the answer the server holds.
+    for read in ["first", "second"] {
+        let (failed, text) = load_flows_text(&client, STD_READ).await?;
+        assert!(failed, "{read}: {text}");
+        assert!(
+            text.contains(&format!("{STD_READ} does not exist")),
+            "{read}: {text}"
+        );
+    }
     client.cancel().await?;
     task.await?;
     Ok(())

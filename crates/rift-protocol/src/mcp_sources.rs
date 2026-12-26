@@ -3,7 +3,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::context::ReadContext;
+use crate::context::{AnswerContext, ReadContext};
+use crate::error::ErrorCode;
 use crate::identity::SourceAddress;
 
 /// Most source addresses one `sources` call reads.
@@ -165,12 +166,76 @@ pub struct SourcesParams {
     pub max_results: u64,
 }
 
+/// One requested address: the page of its lines, or why it could not be read.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum SourceEntry {
+    /// The page of its lines.
+    Lines(SourceLines),
+    /// Why it could not be read.
+    Failed(SourceFailure),
+}
+
+impl SourceEntry {
+    /// The address of the entry.
+    #[must_use]
+    pub const fn source(&self) -> &SourceAddress {
+        match self {
+            Self::Lines(lines) => &lines.source,
+            Self::Failed(failure) => &failure.source,
+        }
+    }
+
+    /// Replaces the address of the entry.
+    pub fn set_source(&mut self, source: SourceAddress) {
+        match self {
+            Self::Lines(lines) => lines.source = source,
+            Self::Failed(failure) => failure.source = source,
+        }
+    }
+
+    /// The context of this entry alone, when the entries of the answer read different ones.
+    #[must_use]
+    pub const fn context(&self) -> Option<&AnswerContext> {
+        match self {
+            Self::Lines(lines) => lines.context.as_ref(),
+            Self::Failed(failure) => failure.context.as_ref(),
+        }
+    }
+
+    /// Names the context of this entry alone.
+    pub fn set_context(&mut self, context: Option<AnswerContext>) {
+        match self {
+            Self::Lines(lines) => lines.context = context,
+            Self::Failed(failure) => failure.context = context,
+        }
+    }
+}
+
+/// One address of a list that could not be read. The other addresses are answered.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceFailure {
+    /// The requested address.
+    pub source: SourceAddress,
+    /// What this entry read, when the sources of the answer belong to several projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<AnswerContext>,
+    /// Why the address could not be read.
+    pub code: ErrorCode,
+    /// The reason, and what to do next.
+    pub message: String,
+}
+
 /// One requested source and the page of its lines.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceLines {
     /// The address read.
     pub source: SourceAddress,
+    /// What this entry read, when the sources of the answer belong to several projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<AnswerContext>,
     /// The file path, key or URL of the source.
     pub path: String,
     /// One-based line where this page starts in the file.
@@ -189,19 +254,22 @@ pub struct SourceLines {
     pub pages: u64,
 }
 
-/// The code of each requested source, in request order.
+/// The code of each requested source, in request order. A source that ends before the requested
+/// page is left out.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
-    {"sources":[{"source":"rift://source?namespace=local&path=src/lib.rs","path":"src/lib.rs","first_line":1,"last_line":2,"text":"pub mod config;\npub mod error;","page":1,"pages":1}]}
+    {"sources":[{"source":"rift://source?namespace=local&path=src/lib.rs","path":"src/lib.rs","first_line":1,"last_line":2,"text":"pub mod config;\npub mod error;","page":1,"pages":1}]},
+    {"sources":[{"source":"rift://source?namespace=local&path=src/lib.rs","path":"src/lib.rs","first_line":1,"last_line":2,"text":"pub mod config;\npub mod error;","page":1,"pages":1},{"source":"rift://source?namespace=local&path=src/gone.rs","code":"resource_not_found","message":"requested source path does not exist: rift://source?namespace=local&path=src/gone.rs; search or list first, then retry with a path that answer returned"}]}
 ]))]
 pub struct SourcesToolResult {
-    /// What the answer read, as its context line names it.
+    /// What the answer read, as its context line names it. Absent when the sources belong to
+    /// several projects: then each entry names its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<crate::context::AnswerContext>,
-    /// One entry for each requested address.
+    pub context: Option<AnswerContext>,
+    /// One entry for each requested address that has the requested page.
     #[schemars(length(min = 1, max = SOURCES_MAX))]
-    pub sources: Vec<SourceLines>,
+    pub sources: Vec<SourceEntry>,
 }
 
 impl SourceLines {
@@ -237,6 +305,7 @@ impl SourceLines {
         let last = first + (shown.len() as u64).saturating_sub(1);
         Some(Self {
             source,
+            context: None,
             path,
             first_line: first,
             last_line: last,
@@ -301,6 +370,34 @@ mod tests {
         assert_eq!(second.text, "z");
         assert!(page(3, 2).is_none());
         assert!(page(0, 2).is_none());
+    }
+
+    #[test]
+    fn an_entry_is_told_apart_by_its_fields() {
+        let lines = SourceLines::page_of(address("a"), "a".into(), "x\n", 1, 1, 10).expect("page");
+        let answer = SourcesToolResult {
+            context: None,
+            sources: vec![
+                SourceEntry::Lines(lines),
+                SourceEntry::Failed(SourceFailure {
+                    source: address("b"),
+                    context: None,
+                    code: ErrorCode::ResourceNotFound,
+                    message: "no such file".to_owned(),
+                }),
+            ],
+        };
+        let value = serde_json::to_value(&answer).expect("serialize");
+        assert_eq!(
+            value["sources"][1],
+            serde_json::json!({
+                "source": "rift://source?namespace=local&path=b",
+                "code": "resource_not_found",
+                "message": "no such file",
+            })
+        );
+        let read: SourcesToolResult = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(read, answer);
     }
 
     #[test]

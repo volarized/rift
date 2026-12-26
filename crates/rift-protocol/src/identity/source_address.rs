@@ -415,6 +415,23 @@ impl SourceAddress {
         builder.build()
     }
 
+    /// Selects the same source with selector `key` left out, in canonical order.
+    ///
+    /// # Errors
+    /// Refuses an encoded address above the limit.
+    pub fn without_selector(&self, key: &str) -> Result<Self, RiftError> {
+        let mut builder = SourceAddress::builder(self.namespace, self.target.clone());
+        for (held, selected) in &self.selectors {
+            if held != key {
+                builder = builder.selector(held.clone(), selected.clone());
+            }
+        }
+        if let Some(range) = &self.range {
+            builder = builder.range(range.clone());
+        }
+        builder.build()
+    }
+
     fn validate(&self) -> Result<(), RiftError> {
         let invalid = || Err(source_unit_address_error());
         if self.selectors.len() > self.namespace.selectors().len() {

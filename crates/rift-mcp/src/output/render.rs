@@ -68,7 +68,10 @@ pub(crate) trait Render {
 
 impl Render for rift_protocol::feedback::FeedbackResult {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        out.raw_line(0, "Feedback submitted.")
+        out.raw_line(
+            0,
+            "Thanks a lot! We value the feedback from our users and will review it thoroughly to improve Rift.",
+        )
     }
 }
 
@@ -83,9 +86,15 @@ pub(crate) fn text_of<T: Render + ?Sized>(answer: &T) -> Result<String, TextErro
     Ok(out.finish())
 }
 
-impl Render for rift_protocol::change::ChangeResult {
+impl Render for rift_protocol::change::ChangeToolResult {
     fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
-        Some(serde::Deserialize::deserialize(structured))
+        let max_results = self.max_results;
+        Some(
+            <Self as serde::Deserialize>::deserialize(structured).map(|mut answer| {
+                answer.max_results = max_results;
+                answer
+            }),
+        )
     }
 
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
@@ -248,34 +257,30 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
     /// an empty line, then the steps. Without a flow, names the requested pair and each symbol
     /// whose calls have several possible targets.
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        use rift_protocol::mcp_flows::FlowsToolResult;
-        use rift_protocol::symbol_read::SymbolUnavailableReason;
+        use rift_protocol::mcp_flows::{FlowsToolResult, accept_flows_page};
 
         let (from, to) = self.endpoints();
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
         let context = layout::context_label(self.context());
         let no_flow = format!("no flow from {from} to {to}");
         match self {
-            FlowsToolResult::Unavailable {
-                reason: SymbolUnavailableReason::NoResultsFound,
-                several_targets,
-                ..
-            } => {
-                flow::no_flow(out, &no_flow, &context)?;
-                if !several_targets.is_empty() {
-                    out.blank_line()?;
-                    flow::several_targets(out, several_targets)?;
-                }
-            }
             FlowsToolResult::Unavailable { reason, .. } => {
                 layout::element(out, &format!("flows from {from} to {to}"), &context)?;
                 out.raw_line(0, &unavailable::line(*reason))?;
             }
             FlowsToolResult::Flows {
-                flows, page, more, ..
+                flows,
+                page,
+                pages,
+                several_targets,
+                ..
             } => {
                 if flows.is_empty() {
                     flow::no_flow(out, &no_flow, &context)?;
+                    if !several_targets.is_empty() {
+                        out.blank_line()?;
+                        flow::several_targets(out, several_targets)?;
+                    }
                 }
                 for (index, candidate) in flows.iter().enumerate() {
                     if index > 0 {
@@ -283,7 +288,15 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
                     }
                     flow::flow(out, index.saturating_add(1), self.context(), candidate)?;
                 }
-                if *more {
+                // An answer without `pages` lists a full page, so another one can follow it.
+                let follows = pages.map_or_else(
+                    || {
+                        let per_page = u64::try_from(flows.len()).unwrap_or(u64::MAX);
+                        accept_flows_page(page.saturating_add(1), per_page).is_ok()
+                    },
+                    |pages| *page < pages,
+                );
+                if follows {
                     out.raw_line(0, &format!("next page {}", page.saturating_add(1)))?;
                 }
             }

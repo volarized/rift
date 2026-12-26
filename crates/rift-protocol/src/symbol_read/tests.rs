@@ -396,18 +396,6 @@ fn unavailable_reasons_name_the_failure_and_next_step() {
             server::read_unavailable::SLUG,
             "resend the same request after a short delay",
         ),
-        (
-            Reason::ViewExpired,
-            VIEW,
-            server::search_view_expired::SLUG,
-            "capture a new view and resend the request with its key",
-        ),
-        (
-            Reason::ViewContext,
-            VIEW,
-            server::search_view_context::SLUG,
-            "use the matching workspace, scope mapping, and captured view",
-        ),
     ] {
         let request: SymbolCandidatesParams = serde_json::from_value(json!({
             "fqdn": "rift://symbol/rust/example_project#beacon",
@@ -416,7 +404,6 @@ fn unavailable_reasons_name_the_failure_and_next_step() {
         .expect("symbol request");
         let context = super::SymbolReadErrorContext {
             release: detail.to_owned(),
-            view: Some(detail),
             ..super::SymbolReadErrorContext::symbol(&request)
         };
         let context = super::SymbolReadErrorContext { detail, ..context };

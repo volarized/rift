@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 mod edge_answer;
 mod edges_of_source;
 mod library;
@@ -12,7 +14,7 @@ use rift_index::ProviderClaims;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::mcp_edges::{EdgesRequest, EdgesResult};
-use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowsToolParams, FlowsToolResult};
+use rift_protocol::mcp_flows::{FLOWS_MAX_RESULTS, FlowEndpoint, FlowsToolParams, FlowsToolResult};
 use rift_protocol::mcp_symbol::{SymbolCandidateReads, SymbolsRequest};
 use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason};
 
@@ -90,6 +92,25 @@ impl RiftMcp {
     async fn release_symbols(
         &self,
         owner: &rift_protocol::identity::SymbolAddressNamespace,
+        params: SymbolsRequest,
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
+        let deadline = self.request_deadline().await;
+        let resolved = self
+            .published_workspace(
+                super::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::HistoryRead::Skipped,
+            )
+            .await?;
+        let resolved = self.with_known_dependency_context(resolved, deadline).await;
+        self.release_symbols_in(&resolved, owner, params).await
+    }
+
+    /// [`Self::release_symbols`] under the workspace publication the caller resolved.
+    async fn release_symbols_in(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
+        owner: &rift_protocol::identity::SymbolAddressNamespace,
         mut params: SymbolsRequest,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         let (mut registry, mut revision) = params
@@ -101,15 +122,6 @@ impl RiftMcp {
             .unwrap_or_else(|| (None, params.revision.clone()));
         registry =
             release::select_registry(registry, params.context.registry()).map_err(read_failure)?;
-        let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_workspace(
-                super::wire::ErrorPhase::Read,
-                deadline,
-                crate::server::HistoryRead::Skipped,
-            )
-            .await?;
-        let resolved = self.with_known_dependency_context(resolved, deadline).await;
         resolved
             .published
             .configuration
@@ -139,21 +151,20 @@ impl RiftMcp {
                 ));
             }
         });
-        let Json(mut answer) = self
-            .symbols_in_publication(&resolved, params, false)
-            .await?;
+        let Json(mut answer) = self.symbols_in_publication(resolved, params, false).await?;
         answer.warnings.extend(resolved.context_pending.clone());
         Ok(Json(answer))
     }
 
-    /// Reads candidate owners through the same complete release pages as `symbols`.
+    /// Reads candidate owners through the same complete release pages as `symbols`, under the
+    /// one publication `resolved` the search reads.
     pub(in crate::server::candidates) async fn graph_release_candidates(
         &self,
+        resolved: &super::super::ResolvedWorkspace,
         owner: &rift_protocol::identity::SymbolAddressNamespace,
         source: &rift_protocol::identity::SourceAddress,
         address: &rift_protocol::identity::SymbolAddress,
         requested: Option<&rift_protocol::revision::Revision>,
-        deadline: crate::server::RequestDeadline,
     ) -> Result<Vec<SymbolAddress>, super::ToolFailure> {
         let (registry, revision) =
             release::source_release(owner, source, requested).map_err(read_failure)?;
@@ -171,8 +182,7 @@ impl RiftMcp {
                     .error(),
             )
         })?;
-        let Json(answer) = self.release_symbols(owner, params).await?;
-        let _ = deadline;
+        let Json(answer) = self.release_symbols_in(resolved, owner, params).await?;
         Ok(answer
             .symbols
             .into_iter()
@@ -209,8 +219,13 @@ impl RiftMcp {
             )
             .map_err(read_failure)?;
             let deadline = self.request_deadline().await;
-            let answer =
-                within_deadline(deadline, "symbols", client.symbols_with_evidence(&params)).await?;
+            let answer = within_deadline(
+                &client,
+                deadline,
+                "symbols",
+                client.symbols_with_evidence(&params),
+            )
+            .await?;
             return Ok(Json(answer.value));
         }
         let mut answer = self
@@ -227,14 +242,30 @@ impl RiftMcp {
         Ok(answer)
     }
 
-    /// Reads the edges of each selected candidate from its accepted publication.
-    pub(in crate::server) async fn read_edges(
+    /// Reads one page of edges as [`Self::read_edges_held`] does, without held evidence.
+    #[cfg(test)]
+    async fn read_edges(
+        &self,
+        params: EdgesRequest,
+    ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        self.read_edges_held(params, &mut None).await
+    }
+
+    /// Reads the edges of each selected candidate from its accepted publication. A read of the
+    /// current tree leaves its evidence in `held`, and a later page of the same request, for
+    /// any of its symbols, is cut from it: every page then answers from one publication, which
+    /// is built once.
+    async fn read_edges_held(
         &self,
         mut params: EdgesRequest,
+        held: &mut Option<EdgeEvidence>,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
         rift_protocol::symbol_read::check_page("edges", params.page, params.max_results)
             .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
+            if let Some(evidence) = held.as_ref() {
+                return self.evident_edges(evidence, params).await;
+            }
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
             }
@@ -252,26 +283,12 @@ impl RiftMcp {
                     .is_some_and(|revision| revision.release_version().is_some());
             if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
                 return self
-                    .read_in_source_state(selection, move |reads| {
-                        edge_read(
-                            reads,
-                            &params,
-                            &rift_index::ProviderClaims::default(),
-                            &StandardTargets::default(),
-                        )
-                    })
+                    .read_in_source_state(selection, move |reads| edge_read(reads, &params))
                     .await;
             }
             if git.is_some() && !remote {
                 return self
-                    .read_at(git, move |reads| {
-                        edge_read(
-                            reads,
-                            &params,
-                            &rift_index::ProviderClaims::default(),
-                            &StandardTargets::default(),
-                        )
-                    })
+                    .read_at(git, move |reads| edge_read(reads, &params))
                     .await;
             }
             let deadline = self.request_deadline().await;
@@ -288,28 +305,95 @@ impl RiftMcp {
                     .await
                     .map(Json);
             }
-            let requests = params
-                .fqdn
-                .iter()
-                .map(|fqdn| params.candidate(fqdn))
-                .collect::<Vec<_>>();
-            let claims = self
-                .provider_claims(&resolved, &requests, &params.directions(), deadline.at())
-                .await
-                .map_err(read_failure)?;
-            let standard = self
-                .standard_targets_of_edges(
-                    &resolved,
-                    &params,
+            let evidence = self.edge_evidence(resolved, &params, deadline).await?;
+            self.evident_edges(held.insert(evidence), params).await
+        }))
+        .await
+    }
+
+    /// Builds the evidence a read of the local edges `params` serves: the publication of each
+    /// symbol once, with its outside targets named from the same records.
+    async fn edge_evidence(
+        &self,
+        resolved: crate::server::ResolvedWorkspace,
+        params: &EdgesRequest,
+        deadline: crate::server::RequestDeadline,
+    ) -> Result<EdgeEvidence, super::ToolFailure> {
+        let requests = params
+            .fqdn
+            .iter()
+            .map(|fqdn| params.candidate(fqdn))
+            .collect::<Vec<_>>();
+        let claims = self
+            .provider_claims(&resolved, &requests, &params.directions(), deadline.at())
+            .await
+            .map_err(read_failure)?;
+        resolved
+            .published
+            .configuration
+            .accepted_for_tool(super::wire::ErrorPhase::Read)?;
+        let reads = Arc::clone(&resolved.published.reads);
+        let (directions, revision) = (params.directions(), params.revision.clone());
+        let (symbols, owners) = self
+            .lanes
+            .read
+            .run_while_awaited("edge publications", move |awaited| {
+                let cancelled = || awaited.is_cancelled();
+                let revision = revision.as_ref();
+                let symbols = edge_publications(
+                    &reads,
+                    requests,
+                    &directions,
+                    revision,
                     &claims,
-                    deadline.graph_walk_end(resolved.capture_elapsed),
-                )
-                .await;
-            self.current_tree_read(&resolved, move |reads| {
-                edge_read(reads, &params, &claims, &standard)
+                    &cancelled,
+                )?;
+                let owners = reads.external_target_owners_of(edge_records(&symbols));
+                Ok((symbols, owners))
             })
             .await
-        }))
+            .map_err(read_failure)?;
+        #[cfg(test)]
+        let _ = PUBLICATIONS
+            .try_with(|built| built.fetch_add(symbols.len(), std::sync::atomic::Ordering::Relaxed));
+        let records = edge_records(&symbols).collect::<Vec<_>>();
+        let standard = self
+            .standard_targets_of_uses(
+                &resolved,
+                &records,
+                &owners,
+                deadline.graph_walk_end(resolved.capture_elapsed),
+            )
+            .await;
+        drop(records);
+        let symbols = if standard.names_none() {
+            symbols
+        } else {
+            let named = standard.clone();
+            self.lanes
+                .read
+                .run("edge targets", move || name_targets(symbols, &named))
+                .await
+                .map_err(read_failure)?
+        };
+        Ok(EdgeEvidence {
+            resolved,
+            symbols: Arc::new(symbols),
+            standard,
+        })
+    }
+
+    /// Reads the page `params` names from `evidence`.
+    async fn evident_edges(
+        &self,
+        evidence: &EdgeEvidence,
+        params: EdgesRequest,
+    ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        let symbols = Arc::clone(&evidence.symbols);
+        let standard = evidence.standard.clone();
+        self.current_tree_read(&evidence.resolved, move |reads| {
+            edge_pages(reads, &params, &symbols, &standard)
+        })
         .await
     }
 
@@ -336,6 +420,10 @@ impl RiftMcp {
     }
 
     /// Reads paths between selected endpoints from local claims or their selected global owner.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one read gathers the claims of every flow"
+    )]
     pub(in crate::server) async fn read_flows(
         &self,
         mut params: FlowsToolParams,
@@ -385,20 +473,26 @@ impl RiftMcp {
                 let configuration = resolved.published.configuration.global_configuration();
                 let dependencies = resolved.published.reads.dependency_context();
                 release::served_flow(&params, dependencies, &configuration.registries)?;
-                let client =
-                    within_deadline(deadline, "flows", self.global.client(&configuration)).await?;
+                let client = self
+                    .global
+                    .client(&configuration)
+                    .await
+                    .map_err(read_failure)?;
                 let client = crate::global::served_client(
                     &client,
                     resolved.published.reads.dependency_context(),
                     &configuration.registries,
                 )
                 .map_err(read_failure)?;
-                let mut answer = within_deadline(deadline, "flows", client.flows(&params)).await?;
+                let mut answer =
+                    within_deadline(&client, deadline, "flows", client.flows(&params)).await?;
                 answer
                     .warnings_mut()
                     .extend(resolved.context_pending.clone());
                 answer.echo(&params);
-                return finish_flow(answer).map(Json).map_err(read_failure);
+                return finish_flow(answer, params.revision.as_ref())
+                    .map(Json)
+                    .map_err(read_failure);
             }
             if params.revision.is_none() {
                 let from = source_revision(params.from.source()).map_err(read_failure)?;
@@ -410,8 +504,15 @@ impl RiftMcp {
                 .as_ref()
                 .and_then(rift_protocol::revision::Revision::git_revision);
             if git.is_some() {
+                let ends_at = self
+                    .request_deadline()
+                    .await
+                    .walk_end(std::time::Duration::ZERO)
+                    .into_std();
                 return self
-                    .read_at(git, move |reads| flow_read_of_files(reads, &params))
+                    .read_at(git, move |reads| {
+                        flow_read_of_files(reads, &params, ends_at)
+                    })
                     .await;
             }
             let deadline = self.request_deadline().await;
@@ -424,8 +525,9 @@ impl RiftMcp {
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
             let (claims, standard) = self.flow_evidence(&resolved, &params, deadline).await?;
+            let ends_at = deadline.walk_end(resolved.capture_elapsed).into_std();
             self.current_tree_read(&resolved, move |reads| {
-                flow_read(reads, &params, &claims, &standard)
+                flow_read(reads, &params, &claims, &standard, ends_at)
             })
             .await
         }))
@@ -480,17 +582,24 @@ fn select_package_release(
     Ok(())
 }
 
-/// Awaits one global API read within the request's remaining time, refusing
+/// Awaits one read of `client` within the request's remaining time, refusing
 /// `read_unavailable` naming `operation` once that time is spent.
 async fn within_deadline<T>(
+    client: &rift_cloud_client::GlobalClient,
     deadline: crate::server::RequestDeadline,
     operation: &'static str,
     read: impl Future<Output = Result<T, RiftError>>,
 ) -> Result<T, super::ToolFailure> {
-    tokio::time::timeout_at(deadline.at(), read)
+    client
+        .answer_by(deadline.at(), operation, read)
         .await
-        .map_err(|_| crate::server::deadline_failure(operation))?
-        .map_err(read_failure)
+        .map_err(|error| {
+            if deadline.is_spent() {
+                crate::server::deadline_failure(operation)
+            } else {
+                read_failure(error)
+            }
+        })
 }
 
 impl super::ReadAnswer for FlowsToolResult {
@@ -640,33 +749,118 @@ fn candidate_read(
     })
 }
 
+/// One requested symbol with its selected source, and the publication its edges come from.
+type SymbolPublication = (
+    rift_protocol::symbol_read::SymbolCandidatesParams,
+    rift_provider::OccurrencePublication,
+);
+
+/// What the pages of one edges read are cut from: the accepted workspace, the publication of
+/// each symbol with its outside targets named, and what the naming has to say.
+struct EdgeEvidence {
+    resolved: crate::server::ResolvedWorkspace,
+    symbols: Arc<Vec<SymbolPublication>>,
+    standard: StandardTargets,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Counts the edge publications one request builds.
+    static PUBLICATIONS: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+fn edge_records(
+    symbols: &[SymbolPublication],
+) -> impl Iterator<Item = &rift_protocol::occurrence::StoredOccurrence> {
+    symbols
+        .iter()
+        .flat_map(|(_, publication)| publication.records())
+}
+
+/// Builds the publication of each request once, after its source selection.
+fn edge_publications(
+    reads: &rift_server::ReadService,
+    requests: Vec<rift_protocol::symbol_read::SymbolCandidatesParams>,
+    directions: &[rift_protocol::read::TraversalDirection],
+    revision: Option<&rift_protocol::revision::Revision>,
+    claims: &ProviderClaims,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<SymbolPublication>, RiftError> {
+    let (served, context) = (reads.served_revision()?, reads.local_context()?);
+    requests
+        .into_iter()
+        .map(|request| {
+            let request =
+                select_source(reads, &served, revision, request.clone())?.map_err(|reason| {
+                    reason.read_error("edges", &SymbolReadErrorContext::symbol(&request))
+                })?;
+            let publication =
+                reads.edge_publication(&request, directions, &context, claims, cancelled)?;
+            Ok((request, publication))
+        })
+        .collect()
+}
+
+/// `symbols` with the declarations `standard` accepted as the targets of their records.
+fn name_targets(
+    symbols: Vec<SymbolPublication>,
+    standard: &StandardTargets,
+) -> Result<Vec<SymbolPublication>, RiftError> {
+    symbols
+        .into_iter()
+        .map(|(request, publication)| {
+            let publication = publication
+                .map_records(|record| standard.apply_owned(record))
+                .map_err(|reason| {
+                    reason.read_error("edges", &SymbolReadErrorContext::symbol(&request))
+                })?;
+            Ok((request, publication))
+        })
+        .collect()
+}
+
+/// Edges of the published claims alone, with no engine claims and no outside targets.
 fn edge_read(
     reads: &rift_server::ReadService,
     params: &EdgesRequest,
-    claims: &rift_index::ProviderClaims,
+) -> Result<EdgesResult, RiftError> {
+    let requests = params.fqdn.iter().map(|fqdn| params.candidate(fqdn));
+    let symbols = edge_publications(
+        reads,
+        requests.collect(),
+        &params.directions(),
+        params.revision.as_ref(),
+        &ProviderClaims::default(),
+        &|| false,
+    )?;
+    edge_pages(reads, params, &symbols, &StandardTargets::default())
+}
+
+/// The page `params` names of the edges of each of its symbols, cut from `held`.
+fn edge_pages(
+    reads: &rift_server::ReadService,
+    params: &EdgesRequest,
+    held: &[SymbolPublication],
     standard: &StandardTargets,
 ) -> Result<EdgesResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let directions = params.directions();
     let mut symbols = Vec::with_capacity(params.fqdn.as_slice().len());
     for fqdn in &params.fqdn {
-        let request = params.candidate(fqdn);
-        let answer = match select_source(reads, &served, params.revision.as_ref(), request.clone())?
-        {
-            Ok(request) => reads.symbol_edges_retargeted(
-                &request,
-                &directions,
-                params.include.unwrap_or_default(),
-                params.edge_cursor.as_deref(),
-                &context,
-                claims,
-                |record| standard.apply_owned(record),
-            )?,
-            Err(reason) => {
-                return Err(reason.read_error("edges", &SymbolReadErrorContext::symbol(&request)));
-            }
+        let Some((request, publication)) = held.iter().find(|(held, _)| held.fqdn == *fqdn) else {
+            return Err(SymbolUnavailableReason::Selection.read_error(
+                "edges",
+                &SymbolReadErrorContext::symbol(&params.candidate(fqdn)),
+            ));
         };
-        symbols.push(answer);
+        symbols.push(reads.published_edges(
+            publication,
+            request,
+            &directions,
+            params.include.unwrap_or_default(),
+            params.edge_cursor.as_deref(),
+            &context,
+        )?);
     }
     Ok(EdgesResult {
         context: None,
@@ -681,12 +875,14 @@ fn edge_read(
 fn flow_read_of_files(
     reads: &rift_server::ReadService,
     params: &FlowsToolParams,
+    ends_at: std::time::Instant,
 ) -> Result<FlowsToolResult, RiftError> {
     flow_read(
         reads,
         params,
         &ProviderClaims::default(),
         &StandardTargets::default(),
+        ends_at,
     )
 }
 
@@ -695,6 +891,7 @@ fn flow_read(
     params: &FlowsToolParams,
     claims: &ProviderClaims,
     standard: &StandardTargets,
+    ends_at: std::time::Instant,
 ) -> Result<FlowsToolResult, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let mut request = params.clone();
@@ -709,12 +906,45 @@ fn flow_read(
             }
         }
     }
-    let mut answer = reads.flows_in_context(&request, &context, claims, |record| {
-        standard.apply_owned(record)
-    })?;
+    // The walk ends at the declaration the index names for `to`: a `std` address can be
+    // defined in `core` or `alloc`.
+    let defined = match &request.to {
+        FlowEndpoint::Symbol(to) => standard.definition_of(to).cloned(),
+        FlowEndpoint::Selection(_) | FlowEndpoint::Source(_) => None,
+    };
+    if let Some(defined) = &defined {
+        request.to = FlowEndpoint::Symbol(defined.clone());
+    }
+    let mut answer = reads.flows_in_context(
+        &request,
+        &context,
+        claims,
+        |record| standard.apply_owned(record),
+        Some(ends_at),
+    )?;
+    if let (FlowsToolResult::Flows { total: Some(0), .. }, FlowEndpoint::Symbol(to)) =
+        (&answer, &params.to)
+        && standard.is_absent(to)
+    {
+        return Err(reads.flow_endpoint_error(&params.to, SymbolUnavailableReason::NoResultsFound));
+    }
     answer.echo(params);
     place_outside_hops(&mut answer, standard);
-    finish_flow(answer)
+    if defined.is_some() {
+        end_at_requested(&mut answer, &params.to);
+    }
+    finish_flow(answer, params.revision.as_ref())
+}
+
+/// Gives the last step of each flow the address the request names, after the walk ended at
+/// the declaration that defines it.
+fn end_at_requested(answer: &mut FlowsToolResult, to: &FlowEndpoint) {
+    let (FlowsToolResult::Flows { flows, .. }, FlowEndpoint::Symbol(to)) = (answer, to) else {
+        return;
+    };
+    for step in flows.iter_mut().filter_map(|flow| flow.steps.last_mut()) {
+        step.symbol.clone_from(to);
+    }
 }
 
 /// Gives each step that stands on an accepted declaration outside the project its file, line
@@ -735,20 +965,16 @@ fn place_outside_hops(answer: &mut FlowsToolResult, standard: &StandardTargets) 
     }
 }
 
-fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
+fn finish_flow(
+    answer: FlowsToolResult,
+    revision: Option<&rift_protocol::revision::Revision>,
+) -> Result<FlowsToolResult, RiftError> {
     let FlowsToolResult::Unavailable {
-        from,
-        to,
-        reason,
-        revision,
-        ..
+        from, to, reason, ..
     } = &answer
     else {
         return Ok(answer);
     };
-    if *reason == SymbolUnavailableReason::NoResultsFound {
-        return Ok(answer);
-    }
     let detail = format!(
         "from {}, to {}",
         SymbolReadErrorContext::endpoint(from).detail,
@@ -757,12 +983,13 @@ fn finish_flow(answer: FlowsToolResult) -> Result<FlowsToolResult, RiftError> {
     Err(reason.read_error(
         "flows",
         &SymbolReadErrorContext {
-            release: if revision.release_version().is_some() {
-                revision.to_string()
-            } else {
-                SymbolReadErrorContext::endpoint(if from.source().is_some() { from } else { to })
-                    .release
-            },
+            release: revision.map_or_else(
+                || {
+                    let endpoint = if from.source().is_some() { from } else { to };
+                    SymbolReadErrorContext::endpoint(endpoint).release
+                },
+                ToString::to_string,
+            ),
             selection: SymbolReadErrorContext::endpoint(from)
                 .selection
                 .or_else(|| SymbolReadErrorContext::endpoint(to).selection),
@@ -898,11 +1125,13 @@ mod tests {
             "from": source,
             "to": "rift://symbol/typescript/index#known"
         }))?;
+        let ends_at = server.request_deadline().await.at().into_std();
         let error = flow_read(
             &resolved.published.reads,
             &params,
             &ProviderClaims::default(),
             &StandardTargets::default(),
+            ends_at,
         )
         .expect_err("source belongs to another revision");
         assert_eq!(error.slug(), errors::server::read_selection::SLUG);
@@ -1098,6 +1327,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_source_places_at_most_the_cap_of_edges_by_lookup() -> TestResult {
+        let (_directory, server) = edge_server("export function hub() {}\n").await?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+        }))?;
+        let request = params.request(None)?;
+        let near: rift_protocol::identity::SourceAddress =
+            serde_json::from_value(json!("rift://source?namespace=local&path=index.ts"))?;
+        let cap = edges_of_source::EDGES_EXAMINED_MAX;
+        let mut edges = std::collections::BTreeMap::new();
+        for index in 0..cap + 50 {
+            let symbol: rift_protocol::identity::SymbolAddress = serde_json::from_value(json!(
+                format!("rift://symbol/typescript/absent#missing{index:04}")
+            ))?;
+            edges.insert(("calls".to_owned(), symbol), None);
+        }
+        let deadline = server.request_deadline().await;
+        let (group, examined) = server
+            .edge_group(&request, &near, edges, false, deadline)
+            .await;
+        assert_eq!(examined, cap);
+        assert_eq!(group.total, u64::try_from(cap + 50)?);
+        assert_eq!(group.items.len(), 5);
+        assert!(group.items.iter().all(|item| item.path.is_none()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_spent_deadline_looks_up_no_place_of_reached_sources() -> TestResult {
+        let (_directory, server) = edge_server("export function hub() {}\n").await?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+        }))?;
+        let request = params.request(None)?;
+        let near: rift_protocol::identity::SourceAddress =
+            serde_json::from_value(json!("rift://source?namespace=local&path=index.ts"))?;
+        let reached: rift_protocol::identity::SourceAddress = serde_json::from_value(json!(
+            "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.3&path=builtins.pyi"
+        ))?;
+        let mut edges = std::collections::BTreeMap::new();
+        for index in 0..20 {
+            let symbol: rift_protocol::identity::SymbolAddress = serde_json::from_value(json!(
+                format!("rift://symbol/typescript/absent#missing{index:04}")
+            ))?;
+            edges.insert(("calls".to_owned(), symbol), Some(reached.clone()));
+        }
+        // The budget the symbol read spent is the one the edges share.
+        let spent = crate::server::RequestDeadline::starting(std::time::Duration::ZERO);
+        let (group, examined) = crate::server::LIST_DEADLINE
+            .scope(spent, async {
+                let deadline = server.request_deadline().await;
+                server
+                    .edge_group(&request, &near, edges, false, deadline)
+                    .await
+            })
+            .await;
+        assert_eq!(examined, 0);
+        assert_eq!(group.total, 20);
+        assert_eq!(group.items.len(), 5);
+        assert!(group.items.iter().all(|item| item.path.is_none()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_spent_deadline_leaves_the_edges_of_a_source_out() -> TestResult {
+        let (_directory, server) =
+            edge_server("export function hub() {}\nexport function caller() { hub(); }\n").await?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+        }))?;
+        let request = params.request(None)?;
+        let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+        let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        let spent = crate::server::RequestDeadline::starting(std::time::Duration::ZERO);
+        crate::server::LIST_DEADLINE
+            .scope(
+                spent,
+                server.attach_source_edges(&mut result, &params, &request),
+            )
+            .await;
+        let source = result
+            .symbols
+            .first()
+            .and_then(|entry| entry.sources.first())
+            .ok_or("one source")?;
+        assert!(source.edges.is_none(), "{source:#?}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_source_shows_5_edges_per_direction_with_their_totals() -> TestResult {
         use std::fmt::Write as _;
         let mut body = String::new();
@@ -1121,10 +1440,57 @@ mod tests {
             return Err(format!("one source: {entry:#?}").into());
         };
         let edges = source.edges.as_ref().ok_or("edges")?;
-        assert_eq!(edges.outgoing.items.len(), 5, "{edges:#?}");
-        assert!(edges.outgoing.total >= 7, "{edges:#?}");
+        let outgoing = edges.outgoing.as_ref().ok_or("outgoing edges")?;
+        assert_eq!(outgoing.items.len(), 5, "{edges:#?}");
+        assert!(outgoing.total >= 7, "{edges:#?}");
         assert_eq!(edges.incoming.items.len(), 5, "{edges:#?}");
         assert!(edges.incoming.total >= 6, "{edges:#?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_source_shows_its_edges_in_the_order_of_the_edges_tool() -> TestResult {
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for index in (0..7).rev() {
+            writeln!(body, "export function callee{index}() {{}}").expect("write");
+        }
+        body.push_str("export function hub() {\n");
+        for index in 0..7 {
+            writeln!(body, "  callee{index}();").expect("write");
+        }
+        body.push_str("}\n");
+        let (_directory, server) = edge_server(&body).await?;
+        let result = symbols_of(&server, "hub").await?;
+        let shown = result
+            .symbols
+            .first()
+            .and_then(|entry| entry.sources.first())
+            .and_then(|source| source.edges.as_ref())
+            .and_then(|edges| edges.outgoing.as_ref())
+            .ok_or("outgoing edges of the source")?
+            .items
+            .iter()
+            .map(|edge| edge.symbol.clone())
+            .collect::<Vec<_>>();
+        let params: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+            "direction": "out",
+            "max_results": 5,
+        }))?;
+        let request = params.request(None)?;
+        let answer = server.edges_answer(request, &params).await?;
+        let listed = answer
+            .symbols
+            .first()
+            .and_then(|entry| entry.edges.outgoing.as_ref())
+            .ok_or("outgoing edges")?
+            .items
+            .iter()
+            .map(|edge| edge.symbol.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(shown.len(), 5, "{shown:?}");
+        assert_eq!(shown, listed);
         Ok(())
     }
 
@@ -1154,7 +1520,13 @@ mod tests {
                 .count()
         };
         assert_eq!(
-            holding(|edges| &edges.outgoing.items, "#helper"),
+            holding(
+                |edges| edges
+                    .outgoing
+                    .as_ref()
+                    .map_or(&[], |group| group.items.as_slice()),
+                "#helper"
+            ),
             1,
             "{entry:#?}"
         );
@@ -1218,6 +1590,119 @@ mod tests {
             "{known:#?}"
         );
         Ok(())
+    }
+
+    /// The name of an overriding method is where its class contains it and where it overrides
+    /// the base method. `edges` and `symbols` list each of the two at its own ends alone.
+    #[tokio::test]
+    async fn an_overriding_method_and_its_base_list_their_own_edges() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export class Base { open() { return 1; } }\nexport class Child extends Base { open() { return 2; } }\n",
+        )
+        .await?;
+        let class = |name: &str| format!("rift://symbol/typescript/index#{name}");
+        let mut methods = Vec::new();
+        for name in ["Base", "Child"] {
+            let read = read_edges_of(&server, name).await?;
+            let method = only_candidate(&read, name)?
+                .edges
+                .iter()
+                .find(|edge| edge.kind.0 == "contains" && edge.to.as_str().ends_with("open"))
+                .ok_or("the method of the class")?;
+            methods.push(method.to.to_string());
+        }
+        let edge = |kind: &str, symbol: &str| (kind.to_owned(), symbol.to_owned());
+        let expected = [
+            (
+                &methods[0],
+                vec![
+                    edge("contains", &class("Base")),
+                    edge("overrides", &methods[1]),
+                ],
+                vec![],
+            ),
+            (
+                &methods[1],
+                vec![edge("contains", &class("Child"))],
+                vec![edge("overrides", &methods[0])],
+            ),
+        ];
+        for (method, incoming, outgoing) in expected {
+            assert_eq!(
+                listed_edges(&server, method).await?,
+                (incoming.clone(), outgoing.clone()),
+                "edges of {method}"
+            );
+            assert_eq!(
+                shown_edges(&server, method).await?,
+                (incoming, outgoing),
+                "symbols of {method}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_source_shows_a_recursive_call_in_both_directions() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function down(step: number): number { return step ? down(step - 1) : 0; }\n",
+        )
+        .await?;
+        let down = "rift://symbol/typescript/index#down";
+        let call = ("calls".to_owned(), down.to_owned());
+        for (incoming, outgoing) in [
+            listed_edges(&server, down).await?,
+            shown_edges(&server, down).await?,
+        ] {
+            assert!(incoming.contains(&call), "{incoming:?}");
+            assert!(outgoing.contains(&call), "{outgoing:?}");
+        }
+        Ok(())
+    }
+
+    /// The kind and the symbol at the other end of each edge into a symbol, and out of it.
+    type EdgeEnds = (Vec<(String, String)>, Vec<(String, String)>);
+
+    /// The edges the `edges` tool lists for `symbol`.
+    async fn listed_edges(server: &RiftMcp, symbol: &str) -> TestResult<EdgeEnds> {
+        let params: rift_protocol::mcp_edges::EdgesParams =
+            serde_json::from_value(json!({"symbol": symbol}))?;
+        let request = params.request(None)?;
+        let answer = Box::pin(server.edges_answer(request, &params)).await?;
+        let edges = &answer.symbols.first().ok_or("the symbol")?.edges;
+        let ends = |page: &rift_protocol::mcp_edges::EdgePage| {
+            page.items
+                .iter()
+                .map(|item| (item.kind.clone(), item.symbol.to_string()))
+                .collect()
+        };
+        Ok((
+            ends(edges.incoming.as_ref().ok_or("incoming edges")?),
+            ends(edges.outgoing.as_ref().ok_or("outgoing edges")?),
+        ))
+    }
+
+    /// The edges `symbols` shows at the first source of `symbol`.
+    async fn shown_edges(server: &RiftMcp, symbol: &str) -> TestResult<EdgeEnds> {
+        let name = symbol.rsplit_once('#').ok_or("a declaration")?.1;
+        let answer = symbols_of(server, name).await?;
+        let edges = answer
+            .symbols
+            .first()
+            .and_then(|entry| entry.sources.first())
+            .and_then(|source| source.edges.as_ref())
+            .ok_or("the edges of the source")?;
+        let ends = |group: &rift_protocol::mcp_symbol::EdgeGroup| {
+            group
+                .items
+                .iter()
+                .map(|item| (item.kind.clone(), item.symbol.to_string()))
+                .collect()
+        };
+        Ok((
+            ends(&edges.incoming),
+            ends(edges.outgoing.as_ref().ok_or("outgoing edges")?),
+        ))
     }
 
     #[tokio::test]
@@ -1486,6 +1971,103 @@ mod tests {
         Ok((steps, warnings.is_empty()))
     }
 
+    /// How many edge publications `read` builds.
+    async fn publications_of<T>(read: impl std::future::Future<Output = T>) -> (T, usize) {
+        let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = super::PUBLICATIONS.scope(Arc::clone(&built), read).await;
+        (answer, built.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    const FAN: &str = "export function a() {}\nexport function b() {}\nexport function c() {}\nexport function hub() { a(); b(); c(); }\nexport function user() { hub(); }\n";
+
+    #[tokio::test]
+    async fn a_request_builds_one_publication_for_each_symbol_and_direction() -> TestResult {
+        let (_directory, server) = edge_server(FAN).await?;
+        let (shown, built) = publications_of(Box::pin(symbols_of(&server, "hub"))).await;
+        let shown = shown?;
+        assert_eq!(shown.symbols[0].sources.len(), 1, "{shown:#?}");
+        assert!(shown.symbols[0].sources[0].edges.is_some(), "{shown:#?}");
+        assert_eq!(built, 1, "one source reads both directions together");
+
+        let params: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(json!({
+            "symbol": ["rift://symbol/typescript/index#hub", "rift://symbol/typescript/index#a"],
+        }))?;
+        let request = params.request(None)?;
+        let (answer, built) =
+            publications_of(Box::pin(server.edges_answer(request, &params))).await;
+        assert_eq!(answer?.symbols.len(), 2);
+        assert_eq!(built, 4, "two symbols in two directions");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_page_of_a_read_is_cut_from_one_publication() -> TestResult {
+        let (_directory, server) = edge_server(FAN).await?;
+        let page = |cursor: Option<String>| -> TestResult<EdgesRequest> {
+            Ok(serde_json::from_value(json!({
+                "fqdn": "rift://symbol/typescript/index#hub",
+                "direction": "out",
+                "max_results": 1,
+                "edge_cursor": cursor,
+            }))?)
+        };
+        let (pages, built) = publications_of(Box::pin(async {
+            let (mut held, mut cursor, mut pages) = (None, None, Vec::new());
+            loop {
+                let Json(read) = server
+                    .read_edges_held(page(cursor.take())?, &mut held)
+                    .await?;
+                cursor.clone_from(&read.symbols[0].next_cursor);
+                pages.push(read);
+                if cursor.is_none() {
+                    return TestResult::Ok(pages);
+                }
+            }
+        }))
+        .await;
+        let pages = pages?;
+        assert!(pages.len() >= 3, "{pages:#?}");
+        assert_eq!(built, 1);
+        let mut cursor = None;
+        for held in pages {
+            let Json(alone) = server.read_edges(page(cursor.take())?).await?;
+            assert_eq!(serde_json::to_value(&held)?, serde_json::to_value(&alone)?);
+            cursor.clone_from(&alone.symbols[0].next_cursor);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_symbol_of_a_list_counts_its_library_targets() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("rift.toml"),
+            format!(
+                "{}[global]\nenabled = false\n",
+                crate::server::HERMETIC_TABLES
+            ),
+        )?;
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "import { readFileSync } from 'node:fs';\nexport function plain() {}\nexport function reader() { return readFileSync('a'); }\n",
+        )?;
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let mut library = Vec::new();
+        for names in [vec!["reader"], vec!["plain", "reader"]] {
+            let fqdn = names
+                .iter()
+                .map(|name| format!("rift://symbol/typescript/index#{name}"))
+                .collect::<Vec<_>>();
+            let params: EdgesRequest =
+                serde_json::from_value(json!({ "fqdn": fqdn, "direction": "out" }))?;
+            library.push(server.read_edges(params).await?.0.library);
+        }
+        assert_eq!(library[0].len(), 1, "{library:#?}");
+        assert_eq!(library[0], library[1]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_list_with_a_missing_symbol_answers_the_others() -> TestResult {
         let (_directory, server) = edge_server(
@@ -1751,8 +2333,9 @@ mod tests {
         let Json(answer) = server.read_flows(reversed).await?;
         assert!(matches!(
             answer,
-            FlowsToolResult::Unavailable {
-                reason: SymbolUnavailableReason::NoResultsFound,
+            FlowsToolResult::Flows {
+                total: Some(0),
+                pages: Some(0),
                 ..
             }
         ));
@@ -1770,34 +2353,37 @@ mod tests {
         let Json(full) = server.read_flows(params.clone()).await?;
         let FlowsToolResult::Flows {
             flows: full,
-            revision,
-            more,
+            total: Some(total),
+            pages: Some(pages),
             ..
         } = full
         else {
             return Err("full flow set".into());
         };
-        assert!(!more);
-        assert!(u64::try_from(full.len())? < params.max_results);
+        assert_eq!((total, pages), (u64::try_from(full.len())?, 1));
+        assert!(total < params.max_results);
         assert!(!full.is_empty());
-        params.revision = Some(revision);
         for size in [1, 2] {
             params.max_results = size;
             let mut collected = Vec::new();
-            for page in 1..=u64::try_from(full.len())? {
+            for page in 1..=total.div_ceil(size) {
                 params.page = page;
                 let Json(answer) = server.read_flows(params.clone()).await?;
-                let FlowsToolResult::Flows { flows, more, .. } = answer else {
+                let FlowsToolResult::Flows {
+                    flows,
+                    total: Some(counted),
+                    pages: Some(pages),
+                    ..
+                } = answer
+                else {
                     return Err("flow page continues".into());
                 };
+                assert_eq!((counted, pages), (total, total.div_ceil(size)));
                 assert!(u64::try_from(flows.len())? <= size);
                 assert!(flows.iter().all(|flow| !collected.contains(flow)));
                 let end = collected.len() + flows.len();
                 assert_eq!(flows, full[collected.len()..end]);
                 collected.extend(flows);
-                if !more {
-                    break;
-                }
             }
             assert_eq!(collected, full);
         }
@@ -1834,10 +2420,27 @@ mod tests {
             "rift://source?namespace=local&path=index.ts#{call}-{}",
             call + "return leaf()".len()
         );
-        let statement: FlowsToolParams =
-            serde_json::from_value(json!({"from": scope, "to": leaf}))?;
+        let file = "rift://source?namespace=local&path=index.ts";
+        for part in [scope.as_str(), file] {
+            let inexact: FlowsToolParams =
+                serde_json::from_value(json!({"from": part, "to": leaf}))?;
+            let failure = server
+                .read_flows(inexact)
+                .await
+                .err()
+                .ok_or("flow selection fails")?;
+            assert!(
+                matches!(failure, ToolFailure::Registered(ref error, _) if error.wire_code() == "resource_not_found"
+                    && error.registered().message().contains("path=index.ts")
+                    && error.registered().message().contains(" is not the exact source of a declaration"))
+            );
+        }
+        let misspelled: FlowsToolParams = serde_json::from_value(json!({
+            "from": "rift://source?namespace=local&path=indx.ts",
+            "to": leaf
+        }))?;
         let failure = server
-            .read_flows(statement)
+            .read_flows(misspelled)
             .await
             .err()
             .ok_or("flow selection fails")?;

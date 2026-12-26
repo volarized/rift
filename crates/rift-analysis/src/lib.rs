@@ -52,7 +52,7 @@ pub use selection::{
 #[cfg(feature = "collector")]
 pub use semantic::{
     BuiltSemantics, FileModuleUse, PlacedDocument, PreparedProjectSemantics, PreparedSemantics,
-    StaticUsage, StaticUse, WorkspaceSemantics,
+    StaticUsage, StaticUse, UseUnits, WorkspaceSemantics, in_project,
 };
 #[cfg(feature = "collector")]
 pub use source::{

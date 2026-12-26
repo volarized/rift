@@ -18,11 +18,48 @@ use rift_provider::{
 };
 
 mod flows;
+mod reached;
 pub use flows::{AddressChoices, OccurrenceFlowEvidence};
 
 type Coordinate = (SourceUnitId, u64, u64);
 type Membership = (SymbolCandidateIdentity, ContributionReference);
 type Owners = BTreeMap<SourceUnitId, EnclosingDefinitions<(u64, u64)>>;
+
+/// Uses a publication binds between two looks at whether its caller still waits.
+const USES_PER_LOOK: usize = 1_024;
+
+/// Why a read of an occurrence publication ended without one.
+#[derive(Debug)]
+pub enum PublicationEnd {
+    /// The snapshot holds no publication for the selection.
+    Unavailable(SymbolUnavailableReason),
+    /// Nobody waits for the read any more.
+    Cancelled,
+}
+
+impl PublicationEnd {
+    /// The reason of a read nobody could cancel.
+    const fn reason(self) -> SymbolUnavailableReason {
+        match self {
+            Self::Unavailable(reason) => reason,
+            Self::Cancelled => SymbolUnavailableReason::ReadFailed,
+        }
+    }
+}
+
+impl From<SymbolUnavailableReason> for PublicationEnd {
+    fn from(reason: SymbolUnavailableReason) -> Self {
+        Self::Unavailable(reason)
+    }
+}
+
+/// Ends the read at every [`USES_PER_LOOK`]th use once `cancelled` holds.
+fn look(position: usize, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), PublicationEnd> {
+    if position.is_multiple_of(USES_PER_LOOK) && cancelled() {
+        return Err(PublicationEnd::Cancelled);
+    }
+    Ok(())
+}
 
 impl crate::WorkspaceIndex {
     /// Located contribution edges from the resolved overlay and its visible base files.
@@ -54,7 +91,7 @@ impl crate::WorkspaceIndex {
         &self,
         context: &LocalContext,
         request: &SymbolCandidatesParams,
-    ) -> Result<BTreeSet<Membership>, SymbolUnavailableReason> {
+    ) -> Result<Vec<CandidateContribution>, SymbolUnavailableReason> {
         Ok(self
             .symbol_candidates(request)
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
@@ -62,8 +99,71 @@ impl crate::WorkspaceIndex {
             .map_err(|_| SymbolUnavailableReason::Selection)?
             .selected_contributions(request)?
             .into_iter()
-            .map(membership)
+            .cloned()
             .collect())
+    }
+
+    /// The records of every captured use whose target has one of the `targets` addresses, as
+    /// [`Self::occurrence_records`] holds them, read from the files that name them alone.
+    ///
+    /// # Errors
+    /// Refuses unreadable metadata of a declaration these uses bind through and a context of
+    /// another owner.
+    pub fn target_records(
+        &self,
+        context: &LocalContext,
+        targets: &[SymbolAddress],
+    ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        accept_owner(self.namespace(), context)?;
+        let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
+            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        let Some(provider) = self.normalized_graph().publications().provider(&syntax) else {
+            return Ok(Vec::new());
+        };
+        let revision = provider.revision().get();
+        let mut records = Vec::new();
+        for language in self.captured_languages().into_values() {
+            let mut members = reached::ReachedMembers::new(self, &language, context, true)?;
+            let shipped = rift_syntax::ShippedLanguage::of(&language)
+                .ok_or(SymbolUnavailableReason::NoResultsFound)?;
+            let named = targets.iter().cloned().collect::<BTreeSet<_>>();
+            let declared = self
+                .declared_candidates(shipped, named.clone())
+                .map_err(|_| SymbolUnavailableReason::ReadFailed)?
+                .in_local_context(context)
+                .map_err(|_| SymbolUnavailableReason::Selection)?;
+            let reach =
+                reached::Reach::new(&mut members, declared.contributions(), named, (false, true))?;
+            let units = reach.units(self);
+            let mut rows = reached::ReachedUses::read(self, &units, syntax.clone());
+            for found in rows
+                .taken(&reach, &mut members)
+                .map_err(PublicationEnd::reason)?
+            {
+                if found.binds_member() {
+                    records.extend(
+                        members
+                            .members()
+                            .records(&found, revision)
+                            .into_iter()
+                            .filter(|record| targets.contains(&record.target.symbol)),
+                    );
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    /// The captured languages whose static analysis resolves uses, one per family.
+    fn captured_languages(&self) -> BTreeMap<String, rift_protocol::read::Language> {
+        let mut languages = BTreeMap::new();
+        for file in self.files() {
+            let language = Self::occurrence_language(file.syntax().language());
+            if produces_calls(&language) {
+                languages.insert(language.identity_segment(), language);
+            }
+        }
+        languages
     }
 
     /// Every captured static use and contribution edge of this snapshot as candidate-bound
@@ -85,15 +185,8 @@ impl crate::WorkspaceIndex {
             return Ok(Vec::new());
         };
         let revision = provider.revision().get();
-        let mut languages = BTreeMap::new();
-        for file in self.files() {
-            let language = Self::occurrence_language(file.syntax().language());
-            if produces_calls(&language) {
-                languages.insert(language.identity_segment(), language);
-            }
-        }
         let mut records = Vec::new();
-        for language in languages.into_values() {
+        for language in self.captured_languages().into_values() {
             let members = self.record_members(&language, context)?;
             let mut repeats = BTreeMap::new();
             for row in self.static_uses() {
@@ -203,8 +296,25 @@ impl crate::WorkspaceIndex {
         directions: &[TraversalDirection],
         claims: &super::ProviderClaims,
     ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
+        self.occurrence_publication_cancellable(context, request, directions, claims, &|| false)
+            .map_err(PublicationEnd::reason)
+    }
+
+    /// Reads [`Self::occurrence_publication`], and stops soon after `cancelled` holds. The
+    /// read keeps nothing for another one, so stopping it leaves no other read without facts.
+    ///
+    /// # Errors
+    /// Refuses what [`Self::occurrence_publication`] refuses, and a cancelled read.
+    pub fn occurrence_publication_cancellable(
+        &self,
+        context: &LocalContext,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+        claims: &super::ProviderClaims,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<OccurrencePublication, PublicationEnd> {
         accept_language(&request.fqdn)?;
-        let members = OccurrenceMembers::new(self, &request.fqdn.language(), context)?;
+        look(0, cancelled)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         let selected = self.selected_members(context, request)?;
@@ -214,54 +324,60 @@ impl crate::WorkspaceIndex {
             .provider(&syntax)
             .ok_or(SymbolUnavailableReason::NoResultsFound)?;
         accept_owner(self.namespace(), context)?;
-        let revision = provider.revision().get();
-        let mut uses = Vec::new();
-        let mut repeats = BTreeMap::new();
-        for row in self.static_uses() {
-            let mut found = members.static_use(&row, context)?;
-            number_use(&mut found, row.kind, &mut repeats);
-            uses.push(found);
-        }
-        for edge in self.occurrence_edges() {
-            uses.extend(members.edge_use(edge, &syntax, context)?);
-        }
-        for row in claims
-            .rows
-            .iter()
-            .filter(|row| row.provider != EdgeProvider::Static)
-        {
-            uses.extend(members.claim_use(row, context)?);
-        }
         let mut publication = Publication {
-            members: &members,
-            selected,
+            selected: selected.iter().map(membership).collect(),
             outgoing: directions.contains(&TraversalDirection::Out),
             incoming: directions.contains(&TraversalDirection::In),
-            revision,
+            revision: provider.revision().get(),
             records: Vec::new(),
             reached: BTreeMap::new(),
             contested: None,
             complete: calls_complete(self)?,
         };
-        for pass in 0..2 {
-            if pass == 1 {
-                if publication.reached.is_empty() {
-                    break;
-                }
-                publication.contested = Some(std::mem::take(&mut publication.reached));
-            }
-            for found in &uses {
-                publication.add(found)?;
+        let mut members =
+            reached::ReachedMembers::new(self, &request.fqdn.language(), context, false)?
+                .cancelled_by(cancelled);
+        let reach = reached::Reach::new(
+            &mut members,
+            selected.iter(),
+            [],
+            (publication.outgoing, publication.incoming),
+        )?;
+        let units = reach.units(self);
+        let mut rows = reached::ReachedUses::read(self, &units, syntax);
+        let mut uses = rows.taken(&reach, &mut members)?;
+        uses.extend(reached::claimed_uses(&claims.rows, &mut members)?);
+        for (position, found) in uses.iter().enumerate() {
+            look(position, cancelled)?;
+            publication.add(members.members(), found)?;
+        }
+        if !publication.reached.is_empty() {
+            let reached = std::mem::take(&mut publication.reached);
+            // An engine can name a place no captured row of the files above holds.
+            let others = reached
+                .keys()
+                .filter(|unit| !units.contains(*unit))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            uses.extend(rows.competing(&reached, &mut members)?);
+            uses.extend(
+                reached::ReachedUses::read(self, &others, rows.syntax().clone())
+                    .competing(&reached, &mut members)?,
+            );
+            publication.contested = Some(reached);
+            for (position, found) in uses.iter().enumerate() {
+                look(position, cancelled)?;
+                publication.add(members.members(), found)?;
             }
         }
         let mut coverage = claims.coverage.clone();
         coverage.insert(EdgeProvider::Static, publication.complete);
-        OccurrencePublication::new(
+        Ok(OccurrencePublication::new(
             publication.records,
             coverage,
             context.clone(),
             self.occurrence_evidence()?,
-        )
+        )?)
     }
 }
 
@@ -328,31 +444,64 @@ impl OccurrenceMembers {
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
-        let mut contributions = Vec::new();
-        let mut coordinates = Vec::new();
-        for contribution in catalog.contributions() {
-            if let Some(coordinate) = local_coordinate(&contribution.source().uri)? {
-                contributions.push(contribution.clone());
-                coordinates.push(coordinate);
-            }
+        let mut members = Self::empty();
+        members.admit(catalog.contributions(), true)?;
+        members.link();
+        members.with_modules(index, language, context)
+    }
+
+    /// Members of no declaration yet.
+    const fn empty() -> Self {
+        Self {
+            contributions: Vec::new(),
+            coordinates: Vec::new(),
+            members: BTreeMap::new(),
+            scopes: BTreeMap::new(),
+            by_owner: BTreeMap::new(),
+            by_reference: BTreeMap::new(),
+            locals: BTreeMap::new(),
         }
-        let mut members = BTreeMap::<Coordinate, Vec<usize>>::new();
-        let mut by_owner = BTreeMap::<SymbolAddress, Vec<usize>>::new();
-        let mut by_reference = BTreeMap::<ContributionReference, Vec<usize>>::new();
-        for (position, contribution) in contributions.iter().enumerate() {
-            members
-                .entry(coordinates[position].clone())
-                .or_default()
-                .push(position);
-            by_owner
+    }
+
+    /// Adds each of `contributions` that has a local file coordinate. One that is `placed`
+    /// owns the uses it encloses; a file module encloses nothing, so no coordinate reaches it.
+    fn admit<'a>(
+        &mut self,
+        contributions: impl Iterator<Item = &'a CandidateContribution>,
+        placed: bool,
+    ) -> Result<(), SymbolUnavailableReason> {
+        for contribution in contributions {
+            let Some(coordinate) = local_coordinate(&contribution.source().uri)? else {
+                continue;
+            };
+            let position = self.contributions.len();
+            if placed {
+                self.members
+                    .entry(coordinate.clone())
+                    .or_default()
+                    .push(position);
+            }
+            self.by_owner
                 .entry(contribution.identity().owner().clone())
                 .or_default()
                 .push(position);
-            by_reference
+            self.by_reference
                 .entry(contribution.member().clone())
                 .or_default()
                 .push(position);
+            self.contributions.push(contribution.clone());
+            self.coordinates.push(coordinate);
         }
+        Ok(())
+    }
+
+    /// Orders the placed members by enclosing scope and by the callable that holds each.
+    fn link(&mut self) {
+        let Self {
+            contributions,
+            members,
+            ..
+        } = &*self;
         let scopes = owner_scopes(members.keys());
         let mut spans = members.keys().collect::<Vec<_>>();
         spans.sort_by_key(|(unit, start, end)| (unit, start, std::cmp::Reverse(end)));
@@ -386,16 +535,8 @@ impl OccurrenceMembers {
             }
             open.push(span);
         }
-        Self {
-            contributions,
-            coordinates,
-            members,
-            scopes,
-            by_owner,
-            by_reference,
-            locals,
-        }
-        .with_modules(index, language, context)
+        self.scopes = scopes;
+        self.locals = locals;
     }
 
     /// Adds the file modules of `language` as members a use names as owner or target. A
@@ -411,22 +552,7 @@ impl OccurrenceMembers {
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
             .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
-        for contribution in modules.contributions() {
-            let Some(coordinate) = local_coordinate(&contribution.source().uri)? else {
-                continue;
-            };
-            let position = self.contributions.len();
-            self.by_owner
-                .entry(contribution.identity().owner().clone())
-                .or_default()
-                .push(position);
-            self.by_reference
-                .entry(contribution.member().clone())
-                .or_default()
-                .push(position);
-            self.contributions.push(contribution.clone());
-            self.coordinates.push(coordinate);
-        }
+        self.admit(modules.contributions(), false)?;
         Ok(self)
     }
 
@@ -793,8 +919,7 @@ impl OccurrenceMembers {
 }
 
 /// Claims of the selected memberships and every competing claim at an incoming use.
-struct Publication<'a> {
-    members: &'a OccurrenceMembers,
+struct Publication {
     selected: BTreeSet<Membership>,
     outgoing: bool,
     incoming: bool,
@@ -805,8 +930,13 @@ struct Publication<'a> {
     complete: bool,
 }
 
-impl Publication<'_> {
-    fn add(&mut self, found: &Use) -> Result<(), SymbolUnavailableReason> {
+impl Publication {
+    /// Adds the claims of `found`, bound through `members`.
+    fn add(
+        &mut self,
+        members: &OccurrenceMembers,
+        found: &Use,
+    ) -> Result<(), SymbolUnavailableReason> {
         if self.contested.as_ref().is_some_and(|keys| {
             !keys
                 .get(&found.unit.0)
@@ -816,7 +946,7 @@ impl Publication<'_> {
         }
         let selected = |position: &usize| {
             self.selected
-                .contains(&membership(&self.members.contributions[*position]))
+                .contains(&membership(&members.contributions[*position]))
         };
         let leaves = self.outgoing && found.owners.iter().any(selected);
         let reaches = self.incoming && found.targets.iter().any(|(position, _)| selected(position));
@@ -833,14 +963,13 @@ impl Publication<'_> {
         if found.provider == EdgeProvider::Static && !competing {
             self.complete &= !found.targets.is_empty() || found.unresolved.is_some();
         }
-        for record in self.members.records(found, self.revision) {
+        for record in members.records(found, self.revision) {
             if !reaches
                 && !competing
                 && record.owner.as_ref().is_some_and(|owner| {
                     !found.owners.iter().any(|position| {
                         selected(position)
-                            && OccurrenceOwner::from(&self.members.contributions[*position])
-                                == *owner
+                            && OccurrenceOwner::from(&members.contributions[*position]) == *owner
                     })
                 })
             {
@@ -1073,6 +1202,9 @@ fn ranges(
 }
 
 #[cfg(test)]
+mod whole_pass_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1186,6 +1318,7 @@ mod tests {
                 skip: 0,
             },
             &FlowFilter::outgoing(),
+            None,
         )
         .expect("flow");
         assert!(!walked.flows.is_empty());
@@ -1200,6 +1333,224 @@ mod tests {
                     "rift://symbol/javascript/flow#finish",
                 ]
             );
+        }
+    }
+
+    fn build(files: &[(&str, String)]) -> (crate::WorkspaceIndex, tempfile::TempDir) {
+        let root = tempfile::tempdir().expect("workspace");
+        for (path, body) in files {
+            std::fs::write(root.path().join(path), body).expect("source");
+        }
+        let index = crate::WorkspaceIndex::build(
+            root.path(),
+            crate::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("index");
+        (index, root)
+    }
+
+    /// Declarations and uses of each shape a read binds, and `others` files that never name
+    /// them.
+    fn used_beside(others: usize) -> (crate::WorkspaceIndex, tempfile::TempDir) {
+        let mut files = vec![
+            (
+                "lib.mjs".to_owned(),
+                "import { readFileSync } from 'node:fs';\nexport function target(x) { function inner() { return target(1); } readFileSync('a'); return inner(); }\nexport class Held { run() { return target(2); } }\nexport class Kept extends Held {}\ntarget(3);\n"
+                    .to_owned(),
+            ),
+            (
+                "user.mjs".to_owned(),
+                "import { target, Held } from './lib.mjs';\nexport function user() { target(target(4)); return new Held().run(); }\nuser();\n"
+                    .to_owned(),
+            ),
+        ];
+        for i in 0..others {
+            files.push((
+                format!("other{i}.mjs"),
+                format!("export function leaf{i}() {{}}\nexport function root{i}() {{ leaf{i}(); leaf{i}(); }}\nroot{i}();\n"),
+            ));
+        }
+        let files = files
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.clone()))
+            .collect::<Vec<_>>();
+        build(&files)
+    }
+
+    fn context_of(path: &str) -> LocalContext {
+        LocalContext::capture(
+            SourceAddress::parse(&format!(
+                "rift://source?namespace=local&project=local&worktree=local&path={path}"
+            ))
+            .expect("source"),
+            rift_protocol::context::ResolverInputs::new(Vec::new()).expect("inputs"),
+        )
+        .expect("context")
+    }
+
+    fn asked(symbol: &str) -> SymbolCandidatesParams {
+        serde_json::from_value(serde_json::json!({
+            "fqdn": format!("rift://symbol/javascript/{symbol}")
+        }))
+        .expect("request")
+    }
+
+    fn encoded(records: &[StoredOccurrence]) -> BTreeSet<String> {
+        records
+            .iter()
+            .map(|record| serde_json::to_string(record).expect("record"))
+            .collect()
+    }
+
+    /// The records of a publication that binds every use of the workspace through every
+    /// declaration of it: what the read through the directories must equal.
+    fn whole_records(
+        index: &crate::WorkspaceIndex,
+        context: &LocalContext,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+    ) -> BTreeSet<String> {
+        let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID).expect("provider");
+        let members =
+            OccurrenceMembers::new(index, &request.fqdn.language(), context).expect("members");
+        let mut uses = Vec::new();
+        let mut repeats = BTreeMap::new();
+        for row in index.static_uses() {
+            let mut found = members.static_use(&row, context).expect("static use");
+            number_use(&mut found, row.kind, &mut repeats);
+            uses.push(found);
+        }
+        for edge in index.occurrence_edges() {
+            uses.extend(members.edge_use(edge, &syntax, context).expect("edge use"));
+        }
+        let mut publication = Publication {
+            selected: index
+                .selected_members(context, request)
+                .expect("selection")
+                .iter()
+                .map(membership)
+                .collect(),
+            outgoing: directions.contains(&TraversalDirection::Out),
+            incoming: directions.contains(&TraversalDirection::In),
+            revision: index
+                .normalized_graph()
+                .publications()
+                .provider(&syntax)
+                .expect("syntax publication")
+                .revision()
+                .get(),
+            records: Vec::new(),
+            reached: BTreeMap::new(),
+            contested: None,
+            complete: true,
+        };
+        for found in &uses {
+            publication.add(&members, found).expect("claims");
+        }
+        if !publication.reached.is_empty() {
+            publication.contested = Some(std::mem::take(&mut publication.reached));
+            for found in &uses {
+                publication.add(&members, found).expect("competing claims");
+            }
+        }
+        encoded(&publication.records)
+    }
+
+    const DIRECTIONS: [&[TraversalDirection]; 3] = [
+        &[TraversalDirection::In],
+        &[TraversalDirection::Out],
+        &[TraversalDirection::In, TraversalDirection::Out],
+    ];
+
+    fn assert_whole(index: &crate::WorkspaceIndex, context: &LocalContext, symbols: &[&str]) {
+        for symbol in symbols {
+            for directions in DIRECTIONS {
+                let request = asked(symbol);
+                let read = index
+                    .occurrence_publication(
+                        context,
+                        &request,
+                        directions,
+                        &crate::ProviderClaims::default(),
+                    )
+                    .expect("publication");
+                assert_eq!(
+                    encoded(read.records()),
+                    whole_records(index, context, &request, directions),
+                    "{symbol} {directions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_publication_holds_the_records_of_the_whole_workspace_pass() {
+        let (index, _root) = used_beside(3);
+        assert_whole(
+            &index,
+            &context_of("lib.mjs"),
+            &[
+                "lib#target",
+                "lib#Held",
+                "lib#Held.run",
+                "lib#Kept",
+                "lib",
+                "user#user",
+                "user",
+                "other0#leaf0",
+            ],
+        );
+        let (overlay, _roots) = shared_flow_overlay();
+        assert_whole(
+            &overlay,
+            &context_of("flow.mjs"),
+            &["flow#entry", "flow#middle", "flow#finish"],
+        );
+    }
+
+    #[test]
+    fn a_publication_binds_the_uses_of_its_symbol_and_no_other() {
+        let bound = |others| {
+            let (index, _root) = used_beside(others);
+            reached::BOUND.with(|bound| bound.set((0, 0)));
+            let read = index
+                .occurrence_publication(
+                    &context_of("lib.mjs"),
+                    &asked("lib#target"),
+                    &[TraversalDirection::In, TraversalDirection::Out],
+                    &crate::ProviderClaims::default(),
+                )
+                .expect("publication");
+            assert!(!read.records().is_empty());
+            reached::BOUND.with(std::cell::Cell::get)
+        };
+        let few = bound(2);
+        assert!(few.0 > 0 && few.1 > 0, "{few:?}");
+        assert_eq!(bound(40), few);
+    }
+
+    #[test]
+    fn target_records_are_the_records_that_name_the_target() {
+        let (index, _root) = used_beside(3);
+        let context = context_of("lib.mjs");
+        let whole = index.occurrence_records(&context).expect("records");
+        let targets = whole
+            .iter()
+            .map(|record| record.target.symbol.clone())
+            .collect::<BTreeSet<_>>();
+        assert!(targets.iter().any(|target| target.as_str().contains("fs")));
+        for target in targets {
+            let named = whole
+                .iter()
+                .filter(|record| record.target.symbol == target)
+                .cloned()
+                .collect::<Vec<_>>();
+            let read = index
+                .target_records(&context, std::slice::from_ref(&target))
+                .expect("target records");
+            assert_eq!(encoded(&read), encoded(&named), "{target}");
         }
     }
 

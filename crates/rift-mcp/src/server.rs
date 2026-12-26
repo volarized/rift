@@ -757,7 +757,7 @@ impl RiftMcp {
         storage: WorkspaceStorage,
         checkout: BuildCheckout,
     ) -> Result<Self, RiftError> {
-        Ok(Self::assemble_settled(
+        Ok(Box::pin(Self::assemble_settled(
             absolute_root(root)?,
             limits,
             Some(storage),
@@ -765,7 +765,7 @@ impl RiftMcp {
             workspace_watcher,
             LexicalLane::spawn,
             None,
-        )
+        ))
         .await?
         .supervised()
         .await
@@ -1094,7 +1094,8 @@ impl FreshnessWait {
 }
 
 tokio::task_local! {
-    /// The deadline a list read set for every entry it reads.
+    /// The deadline a list read set for every entry it reads, or a graph query for its
+    /// searches.
     static LIST_DEADLINE: RequestDeadline;
     /// The last snapshot of committed source the answer in progress built, set by
     /// [`one_source_state`].
@@ -2079,11 +2080,7 @@ impl RiftMcp {
             .server_configuration()
     }
 
-    /// Sends a feedback report over HTTPS to the Rift intake, which collects and aggregates
-    /// reports. The server sends the caller's text and any diagnostic fields named in `include`.
-    /// The caller MUST omit secrets, personal data, and private source material. Before including
-    /// an exact excerpt from the conversation, the caller MUST show the user that excerpt and get
-    /// approval to send it in this report.
+    #[doc = "Sends a report about Rift to its developers over HTTPS.\n\nLeave out secrets, personal data and private source. Show the user any exact excerpt from the conversation, and ask before you send it."]
     #[tool(
         title = "Send feedback",
         annotations(
@@ -2102,15 +2099,12 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Submit))
     }
 
-    /// Lists the symbols that differ between two states of the repository.
-    ///
-    /// `from` and `to` are contexts, written as in the other tools. Each names its worktree as
-    /// in the other tools; with one checkout, each defaults to its live files.
+    #[doc = "Lists the symbols that differ between two states of the repository.\n\n`from` and `to` are contexts, written as in the other tools. Each names its worktree as in the other tools; with one checkout, each defaults to its live files."]
     #[tool(title = "Compare two states", annotations(read_only_hint = true))]
     async fn change(
         &self,
         Parameters(params): Parameters<rift_protocol::change::ChangeParams>,
-    ) -> Result<Json<rift_protocol::change::ChangeResult>, ToolFailure> {
+    ) -> Result<Json<rift_protocol::change::ChangeToolResult>, ToolFailure> {
         let root = self.root.clone();
         let (params, from, to) = self
             .lanes
@@ -2150,7 +2144,7 @@ impl RiftMcp {
             .map(|mut answer| {
                 answer.from = Some(from);
                 answer.to = Some(to);
-                Json(answer)
+                Json(answer.into())
             })
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
@@ -2167,10 +2161,13 @@ impl RiftMcp {
             Ok(_) => self.call_context(params.context.as_ref()).await,
             Err(error) => Err(error),
         };
-        let result =
-            match resolved.and_then(|(commit, context)| Ok((params.request(commit)?, context))) {
-                Ok((request, context)) => {
-                    let selected = request.clone();
+        let result = match resolved
+            .and_then(|(commit, context)| Ok((params.request(commit)?, context)))
+        {
+            Ok((request, context)) => {
+                let selected = request.clone();
+                // The symbol read and the placing of its edges share one readiness budget.
+                self.under_one_deadline(Box::pin(async {
                     match Box::pin(self.read_symbols_with_libraries(request)).await {
                         Ok(Json(mut answer)) => {
                             answer.context = Some(context);
@@ -2188,9 +2185,11 @@ impl RiftMcp {
                             &context,
                         )),
                     }
-                }
-                Err(error) => Err(candidates::read_failure(error)),
-            };
+                }))
+                .await
+            }
+            Err(error) => Err(candidates::read_failure(error)),
+        };
         if let Err(ToolFailure::Registered(failure, _)) = &result
             && let Some(operation) = extensions.get::<rift_tracing::Span>()
         {
@@ -2259,10 +2258,7 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
-    /// Finds the paths from one symbol to another along their edges, shortest first.
-    ///
-    /// Each step names the kind of the edge that reaches it. `page` and `max_results` page the
-    /// flows.
+    #[doc = "Finds the paths from one symbol to another along their edges, shortest first.\n\nEach step names the kind of the edge that reaches it."]
     #[tool(title = "Find flows", annotations(read_only_hint = true))]
     async fn flows(
         &self,
@@ -2279,19 +2275,7 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
-    /// The search tool allows you to query the codebase and find relevant symbols, source addresses, edges
-    /// and flows between them. Search supports queries in SPARQL language, and follows the
-    /// [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) specification.
-    /// In `SERVICE :search`, `:paths "src/**"` selects one include glob, equivalent to
-    /// `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts `include` and
-    /// `exclude` lists for several globs.
-    /// The `context` argument supplies the default for every service. A service's
-    /// `:context "worktree=agent-a&revision=HEAD~1"` selects its own worktree and commit.
-    ///
-    /// A query answers from the facts the selected analyses established, and `page` and
-    /// `max_results` page every row of the answer. A read that finds no answer reports
-    /// `no_results_found`. A query that outlasts its deadline fails and returns no rows. The
-    /// server records missing source evidence in its operator logs.
+    #[doc = "Runs a SPARQL query over symbols, sources, edges and commits.\n\n`SERVICE :search` finds text and names. Pass an address from the answer to `symbols`."]
     #[tool(name = "search", title = "Search", annotations(read_only_hint = true))]
     async fn search_query(
         &self,
@@ -2727,16 +2711,23 @@ impl RiftMcp {
         ) -> Answer,
         Answer: std::future::Future<Output = Result<T, RiftError>>,
     {
-        let mut route = tokio::time::timeout_at(
-            deadline.at(),
-            Box::pin(self.global.route(configuration, read_context)),
+        let mut route = Box::pin(
+            self.global
+                .route(configuration, read_context, deadline.at()),
         )
-        .await
-        .map_err(|_| deadline_failure("global read"))?;
-        if matches!(route.state, crate::global::RouteState::Unavailable { .. }) {
+        .await;
+        if let crate::global::RouteState::Unavailable { class, .. } = route.state {
+            if deadline.is_spent() {
+                return Err(deadline_failure("global read"));
+            }
+            let detail = if class == rift_protocol::read::GlobalFailureClass::Timeout {
+                "a request to the global API passed its deadline without an answer"
+            } else {
+                "the global API did not answer the selected package read"
+            };
             return Err(errors::server::read_unavailable()
                 .operation("global read")
-                .detail("the global API did not answer the selected package read")
+                .detail(detail)
                 .mcp()
                 .tool_failure(wire::ErrorPhase::Read));
         }
@@ -2744,16 +2735,17 @@ impl RiftMcp {
             return Ok((route, T::default()));
         };
         let packages = route.remote_packages.clone();
-        let answer =
-            match tokio::time::timeout_at(deadline.at(), Box::pin(read(client, packages))).await {
-                Ok(Ok(answer)) => answer,
-                Ok(Err(error)) => {
-                    route.discard_remote(&error);
-                    return Err(error.mcp().tool_failure(wire::ErrorPhase::Read));
+        let read = Box::pin(read(client.clone(), packages));
+        match client.answer_by(deadline.at(), "global read", read).await {
+            Ok(answer) => Ok((route, answer)),
+            Err(error) => {
+                route.discard_remote(&error);
+                if deadline.is_spent() {
+                    return Err(deadline_failure("global read"));
                 }
-                Err(_) => return Err(deadline_failure("global read")),
-            };
-        Ok((route, answer))
+                Err(error.mcp().tool_failure(wire::ErrorPhase::Read))
+            }
+        }
     }
 
     /// Executes one search against the published snapshot `resolved` captured.
@@ -2900,42 +2892,29 @@ impl RiftMcp {
         }
         let read_context = ReadContext::snapshot(&resolved.published.reads);
         let configuration = resolved.published.configuration.global_configuration();
-        let mut route = match tokio::time::timeout_at(
+        let mut route = Box::pin(self.global.callee_route(
+            &configuration,
+            &read_context,
+            references.package_callees(),
             deadline.at(),
-            Box::pin(self.global.callee_route(
-                &configuration,
-                &read_context,
-                references.package_callees(),
-            )),
-        )
-        .await
-        {
-            Ok(route) => route,
-            Err(source) => self.global.deadline_exceeded(&read_context, source),
-        };
+        ))
+        .await;
         let Some(client) = route.client.clone() else {
             references.drop_package_callees();
             return route.service_warnings();
         };
-        let asked = callee_declarations(
+        let asked = Box::pin(callee_declarations(
             &client,
             &configuration.registries,
             references.package_callees(),
-        );
-        match tokio::time::timeout_at(deadline.at(), Box::pin(asked)).await {
-            Ok(Ok(named)) => references.name_package_callees(|callee| named.declaration(callee)),
-            Ok(Err(error)) => {
+        ));
+        let named = client
+            .answer_by(deadline.at(), "callee declarations", asked)
+            .await;
+        match named {
+            Ok(named) => references.name_package_callees(|callee| named.declaration(callee)),
+            Err(error) => {
                 route.discard_remote(&error);
-                references.drop_package_callees();
-            }
-            Err(source) => {
-                route.discard_remote(
-                    &errors::client::request_failed()
-                        .operation("callee declarations")
-                        .reason("global request deadline elapsed")
-                        .source(source)
-                        .error(),
-                );
                 references.drop_package_callees();
             }
         }
@@ -3530,7 +3509,7 @@ impl RiftMcp {
         let mut answer = self
             .lanes
             .read
-            .run("current workspace read", move || operation(&reads))
+            .run_while_awaited("current workspace read", move |_| operation(&reads))
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         if let Some(stale) = resolved.stale.clone() {
@@ -3876,8 +3855,8 @@ impl RiftMcp {
         )
     }
 
-    /// The deadline every wait in one request shares: the one a list read set for all its
-    /// entries, else one starting now.
+    /// The deadline every wait in one request shares: the one a list read or a graph query
+    /// set for its parts, else one starting now.
     async fn request_deadline(&self) -> RequestDeadline {
         if let Ok(deadline) = LIST_DEADLINE.try_with(|deadline| *deadline) {
             return deadline;
@@ -4775,8 +4754,10 @@ impl ServerHandler for RiftMcp {
         let _ = context.extensions.insert(operation.clone());
         let answered;
         let elapsed = rift_tracing::measure_elapsed!("tools/call", {
-            answered = span
-                .instrument(crate::output::naming_worktrees(worktrees, async {
+            // Boxed: every request of the connection holds this future.
+            answered = Box::pin(span.instrument(crate::output::naming_worktrees(
+                worktrees,
+                async {
                     rift_tracing::debug!("tool request started");
                     if let Some(error) = context_missing(&request, worktrees_listed) {
                         operation.record("error.type", error.slug().as_str());
@@ -4787,8 +4768,7 @@ impl ServerHandler for RiftMcp {
                     }
                     if request.name == "symbols" {
                         let (published, _) = read_published(&self.published).await.snapshot();
-                        let limit = 2;
-                        let examples = match published.reads.canonical_examples(limit) {
+                        let examples = match published.reads.canonical_examples(2) {
                             Ok(examples) => examples,
                             Err(error) => {
                                 operation.record("error.type", error.slug().as_str());
@@ -4808,8 +4788,10 @@ impl ServerHandler for RiftMcp {
                     } else if request.name == "search_retrieval" {
                         Box::pin(one_source_state(self.search_retrieval_call(request))).await
                     } else {
+                        let ended = context.ct.clone();
                         let routed = ToolCallContext::new(self, request, context);
-                        match one_source_state(self.tool_router.call(routed)).await {
+                        let answer = one_source_state(self.tool_router.call(routed));
+                        match crate::blocking::answering(ended, answer).await {
                             Err(error) => {
                                 let failure = parameter_failure.take().map_or_else(
                                     || ToolFailure::from(error),
@@ -4831,8 +4813,9 @@ impl ServerHandler for RiftMcp {
                         "tool request completed"
                     );
                     result
-                }))
-                .await;
+                },
+            )))
+            .await;
         })
         .ok()
         .map(|((), measurement)| measurement.elapsed());
@@ -7522,8 +7505,8 @@ done
                 end: "pub fn beacon() {}".len() as u64
             })
         );
-        assert_eq!(source_uri.selector("project"), Some("local"));
-        assert_eq!(source_uri.selector("worktree"), Some("local"));
+        assert_eq!(source_uri.selector("project"), None);
+        assert_eq!(source_uri.selector("worktree"), None);
         assert!(structured.get("view").is_none());
 
         Ok(source_uri)
@@ -12587,20 +12570,19 @@ done
             let mut page = 1;
             let mut revision = None;
             loop {
-                let answer =
-                    serde_json::to_value(query(terms, selector, page, revision.clone()).await?.0)?;
+                let output = query(terms, selector, page, revision.clone()).await?.0;
+                if let rift_protocol::query::QueryReadResult::Results(result) = &output.result {
+                    revision.clone_from(&result.revision);
+                }
+                let answer = serde_json::to_value(output)?;
                 assert_ne!(answer["outcome"], "unavailable", "{answer}");
                 let bindings = answer["answer"]["bindings"]
                     .as_array()
                     .ok_or_else(|| format!("bindings expected: {answer}"))?;
                 assert!(bindings.len() <= 2, "{answer}");
                 rows.extend(bindings.iter().cloned());
-                revision = serde_json::from_value(answer["revision"].clone())?;
-                if page == answer["pagination"]["pages"].as_u64().ok_or("page count")? {
-                    assert_eq!(
-                        rows.len() as u64,
-                        answer["pagination"]["total"].as_u64().ok_or("total")?
-                    );
+                if page == answer["pages"].as_u64().ok_or("page count")? {
+                    assert_eq!(rows.len() as u64, answer["total"].as_u64().ok_or("total")?);
                     break;
                 }
                 page += 1;

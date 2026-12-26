@@ -11,7 +11,7 @@ use rift_protocol::read::Pagination;
 use rift_protocol::symbol_read::{SymbolFqdns, SymbolSourceInclude};
 
 use super::super::RiftMcp;
-use super::super::graph_query::edges::targets::accepted_targets;
+use super::super::graph_query::edges::targets::{absent_targets, accepted_targets};
 use crate::global::answers::Known;
 use crate::server::ResolvedWorkspace;
 
@@ -93,21 +93,25 @@ impl RiftMcp {
                     page: 1,
                     max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
                 };
-                let read =
-                    tokio::time::timeout_at(deadline, client.symbols_with_evidence(&request)).await;
+                let read = client
+                    .answer_by(deadline, "symbols", client.symbols_with_evidence(&request))
+                    .await;
                 let held = match read {
-                    Ok(Ok(held)) => {
+                    Ok(held) => {
                         self.global.observe(crate::global::RouteState::Available);
                         held
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         self.global.observe(crate::global::failure_state(&error));
                         rift_tracing::debug!(component = "symbols", %error, "standard library request failed");
+                        if tokio::time::Instant::now() >= deadline {
+                            return;
+                        }
                         continue;
                     }
-                    Err(_) => return,
                 };
                 let asked_release = (release.clone(), None);
+                let absent = absent_targets(&held.value, &asked, &asked_release);
                 let accepted = accepted_targets(held.value.clone(), &asked, &asked_release);
                 rift_tracing::debug!(
                     component = "symbols",
@@ -115,7 +119,14 @@ impl RiftMcp {
                     accepted = accepted.len(),
                     "standard library symbols"
                 );
-                self.remember_standard_answers(generation, &asked_release, &asked, &accepted, ttl);
+                self.remember_standard_answers(
+                    generation,
+                    &asked_release,
+                    &asked,
+                    &accepted,
+                    &absent,
+                    ttl,
+                );
                 for target in accepted {
                     let Some(found) = held
                         .value
@@ -224,7 +235,7 @@ impl RiftMcp {
         });
         let target = match known {
             Known::Accepted(target) => target,
-            Known::Missing => return None,
+            Known::Missing(_) => return None,
             Known::Unknown => {
                 let asked = BTreeSet::from([symbol.clone()]);
                 let request = SymbolsRequest {
@@ -239,24 +250,35 @@ impl RiftMcp {
                 };
                 let client =
                     crate::global::served_client(&slot, context, &configuration.registries).ok()?;
-                let read =
-                    tokio::time::timeout_at(deadline.at(), client.symbols_with_evidence(&request))
-                        .await;
+                let read = client
+                    .answer_by(
+                        deadline.at(),
+                        "symbols",
+                        client.symbols_with_evidence(&request),
+                    )
+                    .await;
                 let held = match read {
-                    Ok(Ok(held)) => {
+                    Ok(held) => {
                         self.global.observe(crate::global::RouteState::Available);
                         held
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         self.global.observe(crate::global::failure_state(&error));
                         return None;
                     }
-                    Err(_) => return None,
                 };
+                let absent = absent_targets(&held.value, &asked, &asked_release);
                 let accepted = accepted_targets(held.value, &asked, &asked_release);
                 let ttl =
                     std::time::Duration::from_millis(configuration.failure_ttl.milliseconds());
-                self.remember_standard_answers(generation, &asked_release, &asked, &accepted, ttl);
+                self.remember_standard_answers(
+                    generation,
+                    &asked_release,
+                    &asked,
+                    &accepted,
+                    &absent,
+                    ttl,
+                );
                 accepted.into_iter().next()?
             }
         };

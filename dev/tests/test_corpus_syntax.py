@@ -33,8 +33,9 @@ def answer(page: int, index: int, start: int, end: int, source: str) -> dict:
                 }
             ],
         },
-        "pagination": {"page": page, "pages": 2},
-        "revision": "aaaaaaaaaaaaaaaa.1",
+        "context": {"value": "worktree=.", "worktree": "/work/example-project"},
+        "page": page,
+        "pages": 2,
     }
 
 
@@ -74,7 +75,7 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
                     "name": "lamp",
                     "sources": [
                         {
-                            "source": "rift://source?namespace=local&project=local&worktree=local&path=probe.py#0-4",
+                            "source": "rift://source?namespace=local&path=probe.py#0-4",
                             "kind": "function",
                         }
                     ],
@@ -126,6 +127,6 @@ class CorpusSyntaxTests(unittest.IsolatedAsyncioTestCase):
             for page in range(1, CONTRIBUTION_PAGES_MAX + 1)
         ]
         for page in pages:
-            page["pagination"]["pages"] = CONTRIBUTION_PAGES_MAX + 1
+            page["pages"] = CONTRIBUTION_PAGES_MAX + 1
         with self.assertRaisesRegex(AssertionError, "page bound"):
             await self.read_pages(pages)

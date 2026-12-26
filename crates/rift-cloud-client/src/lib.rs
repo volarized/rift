@@ -1015,6 +1015,33 @@ impl GlobalClient {
         })
     }
 
+    /// Runs `request` until `deadline`, for a caller whose own deadline ends before
+    /// `request_timeout`. A deadline that ends the request is recorded like a request timeout,
+    /// so the next requests fail at once for `failure_ttl`. One that left the request less
+    /// than `connect_timeout` states nothing about the endpoint and is not recorded.
+    ///
+    /// # Errors
+    /// Returns the failure of `request`, or a request failure once `deadline` passes.
+    pub async fn answer_by<T>(
+        &self,
+        deadline: Instant,
+        operation: &str,
+        request: impl Future<Output = Result<T, RiftError>>,
+    ) -> Result<T, RiftError> {
+        let started = Instant::now();
+        match timeout_at(deadline, request).await {
+            Ok(answer) => answer,
+            Err(elapsed) => {
+                let error =
+                    failure::request_source(operation, "global request deadline elapsed", elapsed);
+                if started.elapsed() < self.inner.config.connect_timeout {
+                    return Err(error);
+                }
+                self.observed(Err(error)).await
+            }
+        }
+    }
+
     /// Hands `result` back, first recording its failure as the one every request answers
     /// for `failure_ttl`. A refusal of the request itself states nothing about the endpoint,
     /// so it answers that request alone.

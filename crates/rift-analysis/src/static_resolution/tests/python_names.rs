@@ -174,7 +174,7 @@ fn test_python_direct_local_read_work_keeps_older_edges() {
 }
 
 #[test]
-fn test_python_name_budget_keeps_other_facts_in_every_file() {
+fn test_python_many_reads_of_one_name_keep_the_calls_of_every_file() {
     let mut source = "N = 0\n".repeat(1_800);
     source.push_str(&"N\n".repeat(4_000));
     source.push_str("class Tail:\n    def member(self): pass\n");

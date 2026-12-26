@@ -58,14 +58,19 @@ pub(super) async fn read(
         page: params.page,
         max_results: params.max_results,
     };
-    let selected =
-        within_deadline(deadline, "edges", client.symbols_with_evidence(&request)).await?;
+    let selected = within_deadline(
+        &client,
+        deadline,
+        "edges",
+        client.symbols_with_evidence(&request),
+    )
+    .await?;
     let mut agreement = PublicationAgreement::default();
     agreement
         .observe(&selected.evidence)
         .map_err(|_| read_failure(invalid()))?;
     let mut selection = SelectedEdges::new(selected.value).map_err(read_failure)?;
-    let capabilities = within_deadline(deadline, "edges", client.capabilities()).await?;
+    let capabilities = within_deadline(&client, deadline, "edges", client.capabilities()).await?;
     for group in std::mem::take(&mut selection.groups).into_values() {
         let pages = acquire(
             &client,
@@ -360,8 +365,13 @@ async fn acquire(
                 ))
             })?;
         request.revision = Some(group.revision.clone());
-        let answer =
-            within_deadline(deadline, "edges", client.edges_with_evidence(&request)).await?;
+        let answer = within_deadline(
+            client,
+            deadline,
+            "edges",
+            client.edges_with_evidence(&request),
+        )
+        .await?;
         agreement.observe(&answer.evidence).map_err(|_| {
             read_failure(SymbolUnavailableReason::ReadFailed.read_error(
                 "edges",

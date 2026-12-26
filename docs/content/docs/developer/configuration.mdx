@@ -7,7 +7,7 @@ title: Configuration
 Rift reads `rift.toml` from the workspace root. The generated
 [`rift.schema.json`](https://volar.sh/rift/rift.schema.json)
 defines the file and rejects any key it doesn't know, so a typo fails at load rather than being
-silently ignored. Changes take effect for later requests once validation passes. While the file is
+silently ignored. The server validates configuration before applying it. While the file is
 invalid, requests fail with `configuration_invalid` until you fix it.
 
 An editor that supports TOML schema directives can load the generated schema:
@@ -24,6 +24,26 @@ Byte sizes take `b`, `kb`, `mb`, `gb`, or `tb` - binary units, so `1kb` is 1024 
 The collection settings keep the existing defaults and collection algorithms. Their examples
 show those defaults. The stated ranges are the supported bounds, so a limit can be lowered or
 raised within its range. A value outside that range fails configuration validation.
+
+## Applying changes
+
+The configuration allows you to describe settings read at different points:
+
+| Tables | When changes apply |
+| --- | --- |
+| `[server]`, `[logs]` | On server start; `rift config set` restarts a running server |
+| `[search]` keys `pool_slots`, `busy_timeout`, `journal_size_limit`, `pattern_compiled_size`; `[search.lexical]`, `[search.ranking]` | On server start; the index database and search tier keep these settings while running |
+| `[projects]`, `[profiles]` | When `rift mcp` starts; reconnect each agent's MCP client |
+| `[telemetry]` and user-scope settings | Before each request |
+| Other workspace tables | On later requests after validation; indexing changes rebuild the index |
+
+Only `rift.toml` at the main worktree's root controls repository server restarts, including
+uncommitted edits. A change to a startup setting there restarts the server.
+A linked worktree's file does not control restarts.
+
+[`rift config set --no-restart`](/docs/cli#rift-config-set) writes the value while the running
+server keeps its startup settings. An equal value leaves the file untouched, and a write with
+no running server applies on its next start. A restart stops active reads and index builds.
 
 ## Environment variables
 
@@ -98,9 +118,8 @@ readiness_timeout = "10s"
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
   The two keys exclude each other.
 
-The worker pool exists before the first request, so the server sizes it once at startup: a
-change to this table applies on the next start, while every other table applies to later
-requests as soon as the file is accepted.
+The worker pool exists before the first request, so the server sizes it once at startup.
+A change to this table applies through the restart described under [Applying changes](#applying-changes).
 
 <VersionBadge version="v0.0.47" />
 
@@ -124,8 +143,9 @@ workspaces = 16
 - `version_control_timeout` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
   A lock retained past the bound is passed and named in the log. The server leaves the lock in place.
 - `workspaces` caps the worktrees one repository's server retains, 1 to 64, with a default of 16.
-  A new workspace is refused once that limit is reached. Concurrent admission waits within
-  `worker_queue_timeout` for an available worker.
+  The main worktree counts toward the limit and stays indexed. The server indexes the newest
+  linked worktrees in the background, one at a time. A new workspace is refused once that limit
+  is reached. Concurrent admission waits within `worker_queue_timeout` for an available worker.
 
 The server holds main's base index once per repository, and one database pool serves main and
 its worktrees. For worktrees with 10 to 50 changed files, the measured case used 20 changed Rust
@@ -133,10 +153,9 @@ files per worktree in a 1,826-file repository: each additional worktree retained
 live heap after settling. The first worktree added 254 to 256 MB, including the shared base's
 read structures prepared once at the first worktree sync.
 
-In the latest measured run, each additional worktree synced in 3.8 to 4.5 seconds of server CPU
-time, or 4.4 to 4.8 seconds including the check after sync; the first took 5.1 and 5.4 seconds,
-respectively. These are CPU measurements from one run under machine load, not wall-clock
-deadlines; earlier runs took 4.0 to 9.1 seconds per worktree.
+In that case each additional worktree synced in 3.8 to 4.5 seconds of server CPU time, or 4.4 to
+4.8 seconds including the check after sync; the first took 5.1 and 5.4 seconds, since it also
+prepares the shared base. These are CPU measurements under machine load, not wall-clock deadlines.
 
 The server of a Git repository accepts its `[server]` table from the main worktree, including
 environment overrides, and serves every worktree under it. A `[server]` table in a linked
@@ -144,6 +163,18 @@ worktree does not apply, and the server logs a warning when it differs. A reposi
 main worktree takes the table from the worktree that starts the server. While the main worktree's
 `rift.toml` is invalid, the server runs under the default table. A running server keeps its
 startup settings until restart.
+
+A worktree becomes newer when it is created, its `HEAD` moves, or a read or sync names it.
+When the limit is reached, the oldest indexed linked worktree leaves the index; its stored
+index stays on disk for later reads. A worktree with a read in progress stays indexed.
+
+An explicit read or sync takes priority over background indexing. Syncs wait for collection
+workers in a queue. Reads use separate workers and wait for their selected index only within
+`readiness_timeout`. Worktrees with no request for `idle_timeout` are released.
+
+[`rift index info --worktrees`](/docs/cli#rift-index-info), `rift://map` and
+`rift server status` show each worktree's indexing state. On Windows, background worktree
+indexing stays off; stop the server before removing a worktree it serves.
 
 ## Logs
 
@@ -638,7 +669,7 @@ include = ["src/components/**/*.html"]
 
 A language no shipped syntax provider knows must carry a nonempty `include` list. It can still
 select an LSP process. One visible path may match one exact language. A current path two entries
-claim refuses the workspace candidate, naming the path and both identities. The previously
+claim refuses the index build, naming the path and both identities. The previously
 published revision keeps serving.
 A visible file no language claims remains available to generic reads, and joins lexical search as
 plain text when `[search.text].include` selects it. So does a file whose entry is disabled, or
@@ -828,7 +859,7 @@ each source once.
 
 Search selects the profile with `scope: "local:docs"`. Its symbols keep their logical
 addresses, for example `rift://symbol/typescript/page#beacon`. An exact symbol read selects
-that profile with `context: { "kind": "profile_local", "name": "docs" }`. A ranked search with `:scope "all"` in `SERVICE :search`
+that profile with `context: "worktree=.&profile=docs"`. A ranked search with `:scope "all"` in `SERVICE :search`
 includes the primary project, profiles, registered [projects](#projects) with their
 profiles, and global facts.
 
@@ -852,10 +883,9 @@ configuration. Each entry maps a registration name to a path. A relative path st
 primary project root. [`rift mcp --project name=path`](/docs/cli#rift-mcp) adds a registration for
 one connection and replaces a saved one with the same name.
 
-To read a linked Git worktree through the same connection, register its checkout directory under
-its own name. For example, `rift mcp --project review=../web-review` serves the linked checkout under
-`local@review`. A syntax query takes a symbol whose identity names `local@review`.
-`revision` selects a commit in its repository when the read needs committed source.
+Read another checkout of the same repository with `context: "worktree=agent-a"`.
+The `project` context key selects a registered project; `worktree` and `revision` then select
+a checkout and commit in that project's repository.
 
 <VersionBadge version="v0.0.72" />
 
@@ -894,7 +924,7 @@ The connection then accepts these scopes:
 
 Symbols keep the same logical address across these scopes. For example, an exact read of
 `rift://symbol/typescript/page#beacon` in the registered `web` project's `docs` profile carries
-`context: { "kind": "named_profile_local", "project": "web", "name": "docs" }`.
+`context: "project=web&worktree=.&profile=docs"`.
 A scope naming a project or profile the
 connection did not register, such as `local@web:api`, fails with `parameter_invalid` listing the
 accepted scopes.
@@ -1069,7 +1099,7 @@ cpu_share = 0.25
 ```
 
 `enabled = false` turns the history provider off: the server refuses a revision-addressed read -
-a git `revision` on [`symbols`](/docs/mcp#tool-symbols) or a syntax query, or a git revision selected by `SERVICE :search` - a
+a Git `revision` in the `context` of [`symbols`](/docs/mcp#tool-symbols) or a syntax query, or a Git revision selected by `SERVICE :search` - a
 [change comparison](/docs/mcp#search-change), and a [commit search](/docs/mcp#search-commits)
 with `capability_unavailable`. A workspace without version control cannot serve those reads
 whatever this table says.
@@ -1140,7 +1170,7 @@ angular = true
 
 The list defaults empty and holds at most 256 entries. Each `include` list holds at most 256
 patterns. An empty list selects no source. `angular` defaults `false`. More than one entry
-matching a source leaves context unresolved and records warnings.
+matching a source leaves its framework context unknown and records warnings.
 
 Explicit Angular selection applies to matched HTML and templates owned by matched TypeScript
 components. It does not change the TypeScript class's parser identity. Paths outside selected
@@ -1173,10 +1203,9 @@ returns a typed error. The caller can reduce `max_results`.
 
 <VersionBadge version="v0.0.84" />
 
-The server retains each answer in a view for 15 minutes, so a later `page` with the same
-`revision` reads it without evaluating the query again. Two `[search.query]` keys bound the
-retained views. The same bounds apply separately to proxy candidate and combined query
-answer stores. The 16 MiB candidate response bound still applies:
+The server retains query results internally for up to 15 minutes. Two `[search.query]` keys
+bound the retained views. The same bounds apply separately to proxy symbol read and combined
+query answer stores. The 16 MiB symbol response bound still applies:
 
 ```toml
 [search.query]
@@ -1195,7 +1224,7 @@ An answer and each later page from its view count as a use. A later page of a re
 evaluates the query again. A new view whose own charge exceeds `retained_size` is refused with
 `read_unavailable`.
 
-A symbol with several candidates makes a graph query evaluate once per combination of them.
+A symbol with several independent definitions makes a graph query evaluate once per combination of them.
 `resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`. A query
 over more is refused with `result_bound`.
 

@@ -151,6 +151,19 @@ impl SourceRange {
         Ok(Self { start, end })
     }
 
+    /// Restores a range from its stored bounds: 0-0 is the range of an empty source unit, and
+    /// any other range is non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for an empty range past the first byte and for a reversed one.
+    pub fn restore(start: u64, end: u64) -> Result<Self, RiftError> {
+        if start == 0 && end == 0 {
+            return Ok(Self::empty());
+        }
+        Self::new(start, end)
+    }
+
     /// Returns first byte.
     #[must_use]
     pub const fn start(self) -> u64 {
@@ -1443,6 +1456,25 @@ mod tests {
             .expect("external origin");
         assert_eq!(other.location(), Some(&external));
         assert!(get_size2::GetSize::get_heap_size(&other) >= std::mem::size_of::<SourceLocation>());
+    }
+
+    #[test]
+    fn a_stored_range_is_empty_only_at_the_start_of_its_unit() {
+        assert_eq!(
+            SourceRange::restore(0, 0).expect("empty unit"),
+            SourceRange::empty()
+        );
+        assert_eq!(
+            SourceRange::restore(1, 4).expect("range"),
+            SourceRange::new(1, 4).expect("range")
+        );
+        for (start, end) in [(4, 4), (4, 1)] {
+            let error = SourceRange::restore(start, end).expect_err("empty or reversed range");
+            assert_eq!(
+                error.slug().as_str(),
+                "rift.core.contribution_invalid_source_range"
+            );
+        }
     }
 
     #[test]

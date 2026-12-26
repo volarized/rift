@@ -116,6 +116,18 @@ impl ShippedLanguage {
         matches!(self, Self::TypeScript | Self::TypeScriptTsx)
     }
 
+    /// The package manager that publishes packages written in this language, when one does.
+    #[must_use]
+    pub const fn package_manager(self) -> Option<&'static str> {
+        match self {
+            Self::Rust => Some("cargo"),
+            Self::JavaScript | Self::TypeScript | Self::TypeScriptTsx => Some("npm"),
+            Self::Python => Some("pypi"),
+            Self::Java | Self::Kotlin | Self::KotlinScript => Some("maven"),
+            _ => None,
+        }
+    }
+
     /// The language name this variant spells on the wire, without its dialect.
     #[must_use]
     pub const fn name(self) -> &'static str {

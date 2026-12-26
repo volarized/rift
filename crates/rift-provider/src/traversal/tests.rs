@@ -190,7 +190,8 @@ fn walk_with(
     limits: FlowWalkLimits,
     filter: &FlowFilter,
 ) -> Result<FlowWalk, String> {
-    walk(vec![from.clone()], to, claims, limits, filter).map_err(|reason| format!("{reason:?}"))
+    walk(vec![from.clone()], to, claims, limits, filter, None)
+        .map_err(|reason| format!("{reason:?}"))
 }
 
 fn incoming() -> FlowFilter {
@@ -799,7 +800,7 @@ fn pages_continue_without_losing_or_repeating_flows() -> TestResult {
         vec![vec!["main".to_owned(), "end0".to_owned()]]
     );
 
-    assert!(first.more);
+    assert_eq!(first.total, Some(4));
     let second = run(
         &mut claims,
         &caller,
@@ -809,12 +810,58 @@ fn pages_continue_without_losing_or_repeating_flows() -> TestResult {
     assert_ne!(first.flows[0], second.flows[0]);
     let full = run(&mut claims, &caller, &every, LIMITS)?;
     assert_eq!([first.flows, second.flows].concat(), full.flows);
-    assert!(!second.more);
+    assert_eq!(second.total, Some(4));
+    let past = run(
+        &mut claims,
+        &caller,
+        &every,
+        FlowWalkLimits { skip: 4, ..LIMITS },
+    )?;
+    assert_eq!((past.flows.len(), past.total), (0, Some(4)));
     Ok(())
 }
 
 #[test]
-fn a_dense_graph_ends_the_walk_at_its_step_budget() -> TestResult {
+fn every_simple_flow_of_a_cyclic_graph_is_counted_once() -> TestResult {
+    // Five symbols that all call each other and the end: 5 + 20 + 60 + 120 + 120 flows.
+    let start = visit("start", "src/start.ts", 0, 1000)?;
+    let finish = visit("finish", "src/finish.ts", 0, 1000)?;
+    let ring = (0..5_u64)
+        .map(|index| visit(&format!("n{index}"), &format!("src/n{index}.ts"), 0, 1000))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut records = Vec::new();
+    for caller in std::iter::once(&start).chain(&ring) {
+        let targets = ring
+            .iter()
+            .filter(|target| target.symbol != caller.symbol)
+            .chain((caller.symbol != start.symbol).then_some(&finish));
+        for (index, target) in targets.enumerate() {
+            let at = u64::try_from(index)? * 10;
+            records.push(call(caller, (at, at + 5), target)?);
+        }
+    }
+    let mut claims = Claims {
+        records,
+        ..Claims::default()
+    };
+    let full = run(&mut claims, &start, &end(&[&finish]), LIMITS)?;
+    assert_eq!((full.flows.len(), full.total), (8, Some(325)));
+    assert!(
+        full.flows
+            .windows(2)
+            .all(|pair| pair[0].len() <= pair[1].len())
+    );
+    let past = FlowWalkLimits {
+        skip: 325,
+        ..LIMITS
+    };
+    let past = run(&mut claims, &start, &end(&[&finish]), past)?;
+    assert_eq!((past.flows.len(), past.total), (0, Some(325)));
+    Ok(())
+}
+
+#[test]
+fn a_dense_graph_ends_the_walk_at_its_step_budget_or_its_end_time() -> TestResult {
     // Seven layers of eight symbols, each calling every symbol of the next layer.
     let width = 8_u64;
     let start = visit("start", "src/start.ts", 0, 1000)?;
@@ -853,15 +900,27 @@ fn a_dense_graph_ends_the_walk_at_its_step_budget() -> TestResult {
         records,
         ..Claims::default()
     };
-    let every = FlowWalkLimits {
-        flows_max: 1,
-        skip: usize::MAX,
-    };
-    let walked = run(&mut claims, &start, &end(&[&finish]), every);
-    assert_eq!(
-        walked.err(),
-        Some(format!("{:?}", SymbolUnavailableReason::ResultBound))
-    );
+    // A filled page answers its flows without a total; a page the walk did not fill fails.
+    for ends_at in [None, Some(std::time::Instant::now())] {
+        let mut page = |skip| {
+            walk(
+                vec![start.clone()],
+                &end(&[&finish]),
+                &mut claims,
+                FlowWalkLimits { flows_max: 1, skip },
+                &FlowFilter::outgoing(),
+                ends_at,
+            )
+        };
+        let first = page(0).map_err(|reason| format!("{reason:?}"))?;
+        assert_eq!((first.flows.len(), first.total), (1, None), "{ends_at:?}");
+        assert_eq!(first.flows[0].len(), 9);
+        assert_eq!(
+            page(usize::MAX),
+            Err(SymbolUnavailableReason::ResultBound),
+            "{ends_at:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1129,7 +1188,7 @@ fn a_page_walks_a_long_branching_graph_without_listing_every_path() -> TestResul
     )?;
     assert_eq!(page.flows.len(), 1);
     assert_eq!(page.flows[0].len(), 22);
-    assert!(page.more);
+    assert_eq!(page.total, None, "more flows than the walk may count");
     let empty = walk(
         vec![caller.clone()],
         &end(&[&leaf]),
@@ -1139,6 +1198,7 @@ fn a_page_walks_a_long_branching_graph_without_listing_every_path() -> TestResul
             skip: 0,
         },
         &FlowFilter::outgoing(),
+        None,
     );
     assert_eq!(empty, Err(SymbolUnavailableReason::Selection));
     Ok(())

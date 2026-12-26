@@ -97,32 +97,40 @@ fn element_context(
 }
 
 /// Checks a `sources` answer: each source opens with its address, its lines and its page, then
-/// the context line, an empty line and the text of the page.
+/// the context line, an empty line and the text of the page. An address that could not be read
+/// says so in its first line and gives the reason in place of the text.
 fn sources_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let sources = structured["sources"].as_array().ok_or("$.sources")?;
-    let context = context_line(structured)?;
+    let shared = context_line(structured)?;
     let mut lines = text.lines();
     for (index, source) in sources.iter().enumerate() {
         if index > 0 && lines.next() != Some("") {
             return Err("an empty line must separate two sources".to_owned());
         }
-        let title = format!(
-            "{} | lines {}-{} | page {}/{}",
-            source["source"].as_str().ok_or("$.sources[].source")?,
-            source["first_line"],
-            source["last_line"],
-            source["page"],
-            source["pages"],
-        );
+        let context = context_line(source)?.or_else(|| shared.clone());
+        let address = source["source"].as_str().ok_or("$.sources[].source")?;
+        let (title, body) = match source["code"].as_str() {
+            Some(code) => {
+                let verdict = if code == "resource_not_found" {
+                    "does not exist."
+                } else {
+                    "could not be read."
+                };
+                (format!("{address} {verdict}"), &source["message"])
+            }
+            None => (
+                format!(
+                    "{address} | lines {}-{} | page {}/{}",
+                    source["first_line"], source["last_line"], source["page"], source["pages"],
+                ),
+                &source["text"],
+            ),
+        };
         if lines.next() != Some(title.as_str()) {
             return Err(format!("missing the title `{title}`"));
         }
         element_context(&mut lines, context.as_deref(), &title)?;
-        for expected in source["text"]
-            .as_str()
-            .ok_or("$.sources[].text")?
-            .split('\n')
-        {
+        for expected in body.as_str().ok_or("$.sources[].text")?.split('\n') {
             if lines.next() != Some(expected) {
                 return Err(format!("missing the line `{expected}` of `{title}`"));
             }
@@ -136,9 +144,17 @@ fn sources_text_states(text: &str, structured: &serde_json::Value) -> Result<(),
 /// address and lists a `before` and an `after` side line with the source that reads it.
 fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let changes = structured["changes"].as_array().ok_or("$.changes")?;
-    let pagination: rift_protocol::read::Pagination =
-        serde_json::from_value(structured["pagination"].clone())
-            .map_err(|error| format!("$.pagination: {error}"))?;
+    let (page, pages, total) = (
+        structured["page"].as_u64().ok_or("$.page")?,
+        structured["pages"].as_u64().ok_or("$.pages")?,
+        structured["total"].as_u64().ok_or("$.total")?,
+    );
+    let pagination = rift_protocol::read::Pagination {
+        page,
+        pages,
+        max_results: page_size(page, pages, total, changes.len() as u64),
+        total,
+    };
     let mut lines = text.lines();
     let shown = changes.len();
     let noun = if shown == 1 { "change" } else { "changes" };
@@ -191,11 +207,11 @@ fn change_text_states(text: &str, structured: &serde_json::Value) -> Result<(), 
             .as_object()
             .or_else(|| change["before"].as_object())
             .ok_or("$.changes[] names no side")?;
-        let address = side
-            .get("fqdn")
+        let address = change
+            .get("symbol")
             .or_else(|| side.get("source"))
             .and_then(serde_json::Value::as_str)
-            .ok_or("$.changes[].after.source")?;
+            .ok_or("$.changes[].symbol")?;
         if head.starts_with('\t') || !head.starts_with(kind) || !head.contains(address) {
             return Err(format!(
                 "change head `{head}` differs from structured output"
@@ -501,6 +517,16 @@ fn query_rdf_row<'a>(
     Ok(())
 }
 
+/// Rows on each page but the last, from the counts an answer states: every page before the
+/// last is full, so the size is the rows shown, or what the earlier pages share.
+fn page_size(page: u64, pages: u64, total: u64, shown: u64) -> u64 {
+    if page < pages || pages <= 1 {
+        shown.max(1)
+    } else {
+        (total.saturating_sub(shown) / (pages - 1)).max(1)
+    }
+}
+
 fn query_heading(
     lines: &mut std::str::Lines<'_>,
     structured: &serde_json::Value,
@@ -512,15 +538,15 @@ fn query_heading(
         Some("graph") => answer["triples"].as_array().ok_or("query triples")?.len() as u64,
         _ => return Err("unknown query result".into()),
     };
-    let (total, page, pages, offset) = if let Some(pagination) = structured.get("pagination") {
-        let page = pagination["page"].as_u64().ok_or("query page")?;
-        let size = pagination["max_results"]
-            .as_u64()
-            .ok_or("query results per page")?;
+    let (total, page, pages, offset) = if structured.get("total").is_some() {
+        let page = structured["page"].as_u64().ok_or("query page")?;
+        let total = structured["total"].as_u64().ok_or("query total")?;
+        let pages = structured["pages"].as_u64().ok_or("query total pages")?;
+        let size = page_size(page, pages, total, rows);
         (
-            pagination["total"].as_u64().ok_or("query total")?,
+            total,
             page,
-            pagination["pages"].as_u64().ok_or("query total pages")?,
+            pages,
             page.saturating_sub(1).saturating_mul(size),
         )
     } else {
@@ -688,7 +714,9 @@ mod tests {
             "answer": {"result": "bindings", "variables": ["edge"], "bindings": [{
                 "edge": {"type": "blank_node", "value": "edge", "providers": ["engine", "lsp", "static"]}
             }]},
-            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+            "total": 1,
+            "page": 1,
+            "pages": 1
         });
         let text = concat!(
             "row 1 | page 1/1\n\n",
