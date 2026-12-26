@@ -427,6 +427,52 @@ async fn search_change_refuses_a_workspace_with_history_disabled() -> TestResult
     Ok(())
 }
 
+/// The `change` tool reads the same comparison as a search with a `change` block, so it
+/// refuses with the same error, whichever states its two sides name.
+#[tokio::test]
+async fn change_refuses_a_workspace_with_history_disabled() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    fs::write(
+        directory.path().join("rift.toml"),
+        format!(
+            "{}\n[providers.history]\nenabled = false\n",
+            hermetic_search::HERMETIC_TABLES
+        ),
+    )?;
+    write_all(directory.path(), BASELINE)?;
+    init(directory.path());
+    commit_baseline(directory.path())?;
+    let (client, _server_task) = served_root(directory.path()).await?;
+
+    let search = json!({"change": {"from": {"revision": "baseline"}, "to": {}}});
+    let searched = failed_call(
+        client
+            .call_tool(tool_request("search_retrieval", &search))
+            .await,
+    )?;
+    assert!(
+        searched.message.contains("providers.history disabled"),
+        "the refusal names the setting: {searched:?}"
+    );
+    for arguments in [
+        json!({"from": "revision=baseline"}),
+        json!({"to": "revision=HEAD"}),
+        json!({"from": "revision=baseline", "to": "revision=HEAD"}),
+        json!({}),
+    ] {
+        let failure = failed_call(client.call_tool(tool_request("change", &arguments)).await)?;
+        assert_eq!(
+            failure.code,
+            ErrorCode::CapabilityUnavailable,
+            "arguments={arguments}, failure={failure:?}"
+        );
+        assert_eq!(failure.message, searched.message, "arguments={arguments}");
+    }
+
+    client.cancel().await?;
+    Ok(())
+}
+
 /// A workspace no repository versions has no committed revision to compare, so a
 /// comparison refuses the way a revision read does.
 #[tokio::test]

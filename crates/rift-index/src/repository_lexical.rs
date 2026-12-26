@@ -88,6 +88,12 @@ fn invalid_payload(error: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
 }
 
+/// The lexical units an encoded projection holds. A payload that does not parse counts none
+/// here; the write that stores it refuses it.
+pub(crate) fn unit_count(payload: &[u8]) -> usize {
+    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(payload).map_or(0, |units| units.len())
+}
+
 /// Writes one changed path's lexical projection within a publication transaction.
 /// A projection belongs to the path that published it; later generations inherit its row id.
 pub(crate) struct ProjectionWriter<'db> {
@@ -302,6 +308,36 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
             (SELECT 1 FROM repo_history_versions v
              WHERE v.id=repo_history_documents.version);",
     )
+}
+
+/// Deletes at most `projections_max` projections no generation path references, with their
+/// documents and postings, and answers how many it deleted.
+pub(crate) fn release_projections(
+    tx: &Transaction<'_>,
+    projections_max: usize,
+) -> rusqlite::Result<usize> {
+    let limit = i64::try_from(projections_max).unwrap_or(i64::MAX);
+    let projections = tx
+        .prepare(
+            "SELECT id FROM repo_lexical_projections WHERE id NOT IN
+                (SELECT lexical FROM repo_paths WHERE lexical IS NOT NULL) LIMIT ?1",
+        )?
+        .query_map([limit], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for statement in [
+        "DELETE FROM repo_lexical_trigram WHERE rowid IN
+            (SELECT id FROM repo_lexical_documents WHERE projection=?1)",
+        "DELETE FROM repo_lexical_fts WHERE rowid IN
+            (SELECT id FROM repo_lexical_documents WHERE projection=?1)",
+        "DELETE FROM repo_lexical_documents WHERE projection=?1",
+        "DELETE FROM repo_lexical_projections WHERE id=?1",
+    ] {
+        let mut delete = tx.prepare(statement)?;
+        for id in &projections {
+            delete.execute([id])?;
+        }
+    }
+    Ok(projections.len())
 }
 
 /// Merges the segments of the full-text indexes.

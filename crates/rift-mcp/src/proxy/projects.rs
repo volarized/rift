@@ -216,7 +216,9 @@ impl Registrations {
             .map(|(name, registered)| {
                 (
                     format!("context: project={name}"),
-                    registered.root.display().to_string(),
+                    rift_core::without_verbatim_prefix(&registered.root)
+                        .display()
+                        .to_string(),
                 )
             })
             .collect();

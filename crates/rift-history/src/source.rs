@@ -417,6 +417,28 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// A wrong trailing checksum changes no read, since none hashes the index file.
+    #[test]
+    fn an_index_is_read_without_its_checksum() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        fs::write(root.path().join("file"), "committed")?;
+        commit_all(root.path(), "initial");
+        let index = root.path().join(".git/index");
+        let mut bytes = fs::read(&index)?;
+        let last = bytes.last_mut().expect("an index file has bytes");
+        *last ^= 0xff;
+        fs::write(&index, bytes)?;
+        let repository = Repository::open(root.path())?;
+        assert!(repository.working_tree_changes()?.is_empty());
+        let file = repository
+            .select_source(GitSourceState::Index, None)?
+            .file("file")?
+            .expect("staged file");
+        assert_eq!(file.read_bytes(100)?, b"committed");
+        Ok(())
+    }
+
     #[test]
     fn selected_index_retains_its_entry_after_staging_moves() -> TestResult {
         let root = tempfile::tempdir()?;

@@ -985,7 +985,7 @@ fn test_config_cli_other_folders_restart_nothing_and_name_the_main_file() -> Tes
         matches_the_schema(&answer)?;
         assert_eq!(answer["server"]["action"], "skipped", "{answer}");
         assert_eq!(
-            answer["server"]["main"],
+            answer["server"]["root"],
             harness::printed_path(&main)?,
             "{answer}"
         );
@@ -1036,11 +1036,91 @@ fn test_config_cli_other_folders_restart_nothing_and_name_the_main_file() -> Tes
     )?)?;
     assert_eq!(answer["server"]["action"], "skipped", "{answer}");
     assert_eq!(
-        answer["server"]["main"],
+        answer["server"]["root"],
         harness::printed_path(&main)?,
         "{answer}"
     );
     assert!(!main.join("rift.toml").exists());
+    Ok(())
+}
+
+/// The server reads `[providers.history]` of each worktree from that worktree's own file when
+/// it starts: a write in a linked worktree keeps the server and asks for a restart, one in a
+/// folder below it names the worktree's root, and one in the main worktree restarts.
+#[test]
+fn test_config_cli_history_restarts_from_main_and_asks_in_a_linked_worktree() -> TestResult {
+    const PROPERTY: &str = "providers.history.max_revisions";
+    let directory = harness::workspace()?;
+    let main = fs::canonicalize(directory.path())?;
+    rift_history::fixture::init(&main);
+    rift_history::fixture::commit_all(&main, "add the workspace");
+    let linked_parent = tempfile::tempdir()?;
+    let linked = linked_parent.path().join("agent-a");
+    rift_history::fixture::git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().ok_or("the fixture path is UTF-8")?,
+        ],
+    );
+    let linked = fs::canonicalize(linked)?;
+    let nested = linked.join("nested");
+    fs::create_dir(&nested)?;
+    let _cleanup = harness::StopOnDrop::new(&main);
+    let failure_window = harness::FailureWindow::begin(&main);
+    let started = rift_in(&main, &["server", "start"])?;
+    assert!(started.status.success(), "{started:?}");
+    let first = serving_pid(&main)?;
+
+    let output = rift_in(&linked, &["config", "set", PROPERTY, "7"])?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        said(&output),
+        harness::status_text(&format!(
+            "✨ configuration written: {}\n💡 The running server may keep its value of {PROPERTY} until it restarts:\n\n    rift server restart",
+            harness::printed_path(&linked.join("rift.toml"))?,
+        ))
+    );
+    let answer = document(&rift_in(
+        &linked,
+        &["--json", "config", "set", PROPERTY, "8"],
+    )?)?;
+    matches_the_schema(&answer)?;
+    assert_eq!(
+        answer["server"],
+        serde_json::json!({ "action": "skipped" }),
+        "{answer}"
+    );
+    let output = rift_in(&nested, &["config", "set", PROPERTY, "7"])?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        said(&output),
+        harness::status_text(&format!(
+            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml at the worktree's root only:\n\n    rift config set {PROPERTY} 7 --path {}",
+            harness::printed_path(&nested.join("rift.toml"))?,
+            harness::command_path(&linked)?
+        ))
+    );
+    assert_eq!(
+        serving_pid(&main)?,
+        first,
+        "the linked writes keep the server"
+    );
+
+    let restarted = rift_in(&main, &["config", "set", PROPERTY, "7"])?;
+    assert!(restarted.status.success(), "{restarted:?}");
+    assert!(
+        said(&restarted).contains(&harness::status_text(&format!(
+            "⏳ Restarting the rift server, so that it uses {PROPERTY} = 7"
+        ))),
+        "{}",
+        said(&restarted)
+    );
+    assert_ne!(serving_pid(&main)?, first, "the main write restarts");
+    failure_window.passed();
     Ok(())
 }
 

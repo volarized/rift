@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rift_error::{RiftError, errors};
-use rift_history::Repository;
+use rift_history::{Repository, WorkingTreeRows};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -24,8 +24,8 @@ static SERVED: Mutex<()> = Mutex::new(());
 pub(crate) struct Wanted {
     entry: WorktreeEntry,
     head: Option<String>,
-    /// The working tree identity read when the build was planned; see [`Self::measured`].
-    tree: Option<String>,
+    /// The files that differed from `HEAD` when the build was planned; see [`Self::measured`].
+    tree: Option<WorkingTreeRows>,
 }
 
 impl Wanted {
@@ -41,28 +41,34 @@ impl Wanted {
         &self.entry.state
     }
 
-    /// Reads the identity of the working tree now, to store with the build planned next:
-    /// a file edited while the build runs makes the stored identity differ.
+    /// Reads the files that differ from `HEAD` now, to store with the build planned next:
+    /// a file edited while the build runs no longer matches its stored stat record.
     ///
     /// # Errors
     /// Reports a working tree whose status cannot be read.
     pub(crate) fn measured(mut self) -> Result<Self, RiftError> {
-        self.tree = Some(Repository::open(&self.entry.root)?.working_tree_identity()?);
+        self.tree = Repository::open(&self.entry.root)?.working_tree_rows()?;
         Ok(self)
     }
 
     /// Whether the stored state already matches the worktree: indexed at the commit `HEAD`
     /// names now, with the working tree the index read. Such a worktree, for example one
     /// released after the idle timeout or one left as it was at a restart, is not built
-    /// again; a tree reset after an indexed edit is not current either.
+    /// again; a tree reset after an indexed edit is not current either, nor is one where too
+    /// many files differed to store.
     pub(crate) fn is_current(&self) -> Result<bool, RiftError> {
-        let WorktreeState::Indexed { head, tree, .. } = &self.entry.state else {
+        let WorktreeState::Indexed {
+            head,
+            tree: Some(tree),
+            ..
+        } = &self.entry.state
+        else {
             return Ok(false);
         };
         if self.head.as_deref() != Some(head.as_str()) {
             return Ok(false);
         }
-        Ok(Repository::open(&self.entry.root)?.working_tree_identity()? == *tree)
+        Repository::open(&self.entry.root)?.working_tree_matches(tree)
     }
 
     /// Stores `state` as this worktree's state, keeping the activity stored now.
@@ -86,7 +92,7 @@ impl Wanted {
             WorktreeState::Indexed {
                 head: self.head.clone().unwrap_or_default(),
                 indexed_at: unix_millis(std::time::SystemTime::now()),
-                tree: self.tree.clone().unwrap_or_default(),
+                tree: self.tree.clone(),
                 symbols,
                 edges,
             },
@@ -250,7 +256,8 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// The worktrees of the repository that holds `repository` the server keeps indexed: the
-/// main worktree, which always counts, then the newest others, `limit` in all.
+/// main worktree, which always counts, then the newest others, `limit` in all. A worktree
+/// whose `HEAD` cannot be read is left out until a change of it is noticed.
 ///
 /// # Errors
 /// Reports unreadable worktrees or stored state.
@@ -258,6 +265,7 @@ pub(crate) fn wanted(repository: &Path, limit: usize) -> Result<Vec<Wanted>, Rif
     let heads = Repository::open(repository)?
         .worktrees()?
         .into_iter()
+        .filter(|worktree| worktree.unreadable().is_none())
         .map(|worktree| {
             (
                 worktree.root().to_path_buf(),
@@ -269,15 +277,15 @@ pub(crate) fn wanted(repository: &Path, limit: usize) -> Result<Vec<Wanted>, Rif
         .collect::<Vec<(PathBuf, Option<String>)>>();
     Ok(worktree_states(repository)?
         .into_iter()
-        .take(limit.max(1))
-        .map(|entry| Wanted {
-            head: heads
-                .iter()
-                .find(|(root, _)| *root == entry.root)
-                .and_then(|(_, head)| head.clone()),
-            entry,
-            tree: None,
+        .filter_map(|entry| {
+            let (_, head) = heads.iter().find(|(root, _)| *root == entry.root)?;
+            Some(Wanted {
+                head: head.clone(),
+                entry,
+                tree: None,
+            })
         })
+        .take(limit.max(1))
         .collect())
 }
 
@@ -458,6 +466,28 @@ mod tests {
             .ok_or("the linked worktree is listed")?;
         assert_eq!(stored.activity(), planned.activity() + 5_000);
         assert!(matches!(stored.state(), WorktreeState::Indexed { .. }));
+        Ok(())
+    }
+
+    /// A worktree with a null `HEAD`, as `git worktree add` writes it first, is not wanted
+    /// and takes no place; once its `HEAD` names a commit it is wanted.
+    #[test]
+    fn a_worktree_with_a_null_head_is_wanted_once_it_can_be_read() -> TestResult {
+        let (_directory, main) = repository()?;
+        let parent = tempfile::tempdir()?;
+        let path = parent.path().join("agent-a");
+        let agent = path.to_str().ok_or("temporary path is UTF-8")?;
+        rift_history::fixture::git(&main, &["worktree", "add", "-q", "--detach", agent, "HEAD"]);
+        let head = main.join(".git/worktrees/agent-a/HEAD");
+        let written = std::fs::read_to_string(&head)?;
+
+        std::fs::write(&head, format!("{}\n", "0".repeat(40)))?;
+        let readable = wanted(&main, 16)?;
+        assert_eq!(readable.len(), 1);
+        assert_eq!(readable[0].root(), main);
+
+        std::fs::write(&head, written)?;
+        assert_eq!(wanted(&main, 16)?.len(), 2);
         Ok(())
     }
 

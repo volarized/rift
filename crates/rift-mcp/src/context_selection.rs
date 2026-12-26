@@ -187,7 +187,7 @@ async fn two_calls_on_one_connection_read_two_worktrees_at_once() -> TestResult 
         assert_eq!(structured(answer)?["context"]["value"], value);
         assert_eq!(
             structured(answer)?["context"]["worktree"],
-            root.display().to_string()
+            rift_history::fixture::printed_folder(root)
         );
     }
     workspace.stop().await

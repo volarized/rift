@@ -18,7 +18,8 @@ lines; their outcome output keeps its existing format.
 
 <CliCommand path="config set" />
 
-Changes to `[server]` and `[logs]` restart the running server so that it reads the new value.
+Changes to `[server]`, `[logs]` and `[providers.history]` restart the running server so that it
+reads the new value.
 The search database, ranking and compiled pattern settings also require a restart; the
 [configuration reference](/docs/developer/configuration#applying-changes) lists these keys.
 The restart stops reads in progress. Add `--no-restart` to write the file and restart later
@@ -39,7 +40,8 @@ the new value stays in the file and no server runs. Fix the value, then run `rif
 server. `--path <dir>` selects the folder whose configuration changes and whose server
 restarts. In a Git repository, only the `rift.toml` at the main worktree's root controls
 restarts; the command names that file when run in a linked worktree or in a folder below the
-root.
+root. Each linked worktree has its own `[providers.history]`: the command writes it there and asks
+you to run `rift server restart`.
 
 Changes to `[projects]` or `[profiles]` ask each agent to reconnect its MCP client.
 Indexing settings, including `[source]`, `[languages]` and `[search.text]`, apply to later requests.

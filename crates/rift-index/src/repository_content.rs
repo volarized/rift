@@ -396,7 +396,7 @@ impl RepositoryContent {
         prepared.map_err(|source| storage_error(path, "compact schema", source))?;
         crate::repository_generation::compact(
             &mut connection,
-            common_directory,
+            (path, common_directory),
             |tx| retire(tx, &AnalyzerRevision::current()),
             progress,
         )

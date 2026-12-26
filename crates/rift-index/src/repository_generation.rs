@@ -3,12 +3,14 @@
 mod pinned;
 mod read;
 mod schema;
+mod stage;
 mod write;
 
 use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use rift_core::{FileKey, ProjectPath};
 use rift_error::RiftError;
@@ -19,6 +21,13 @@ use crate::repository_content::{RepositoryContent, storage_error};
 pub use crate::repository_lexical::{HistoryDeclaration, HistoryMatch};
 pub use pinned::RepositoryRead;
 pub(crate) use schema::{compact, initialize, release_unreferenced, retire};
+pub(crate) use stage::BusyWait;
+
+/// The longest wait on another process that seeds commits or writes between two
+/// transactions of a staged generation.
+const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
+/// The pause between two attempts of such a wait.
+const POLL: Duration = Duration::from_millis(20);
 
 fn stored_key(key: &FileKey) -> rusqlite::Result<String> {
     serde_json::to_string(key)
@@ -69,6 +78,81 @@ pub struct GenerationEntry {
 pub struct RepositoryLexicalBounds {
     /// Content bytes one lexical unit may carry before it is left out.
     pub unit_bytes_max: usize,
+}
+
+/// The worker capacity a publication computes under, held only while it computes.
+///
+/// A publication waits for the database's write turn as long as another one writes. It
+/// gives the capacity back before that wait and takes it again before it derives more, so
+/// waiting publications leave the workers to the work that can run.
+pub trait WorkCapacity: std::fmt::Debug + Send + Sync {
+    /// Gives the capacity back. Without it held, nothing changes.
+    fn give_back(&self);
+
+    /// Waits for the capacity on the calling blocking thread. With it held, answers at once.
+    ///
+    /// # Errors
+    /// Returns an error when the wait is cancelled or no capacity comes back.
+    fn take(&self) -> Result<(), RiftError>;
+}
+
+/// What a publication derives its lexical projections with.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PublicationWork<'a> {
+    /// The pool projections are derived on; the caller's own Rayon context without one.
+    pub pool: Option<&'a rayon::ThreadPool>,
+    /// The capacity the publication holds when it starts, when the caller bounds one.
+    pub capacity: Option<&'a Arc<dyn WorkCapacity>>,
+    /// Bounds one transaction of the write.
+    pub transaction: TransactionBounds,
+}
+
+/// Bounds one transaction of a generation's write. One file's rows always share a
+/// transaction, so a file past either bound takes one of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionBounds {
+    /// Lexical units one transaction writes, at most. A path without units counts as one.
+    pub units_max: usize,
+    /// Source bytes one transaction writes, at most.
+    pub bytes_max: usize,
+}
+
+impl Default for TransactionBounds {
+    /// Bounds that never split a write.
+    fn default() -> Self {
+        Self {
+            units_max: usize::MAX,
+            bytes_max: usize::MAX,
+        }
+    }
+}
+
+impl TransactionBounds {
+    /// Splits `items` in order into runs whose summed `(units, bytes)` keep both bounds.
+    /// Answers at least one run, so a write without a change stays one transaction.
+    pub(crate) fn runs<Item>(
+        self,
+        items: Vec<Item>,
+        cost: impl Fn(&Item) -> (usize, usize),
+    ) -> Vec<Vec<Item>> {
+        let mut runs = Vec::new();
+        let mut run = Vec::new();
+        let (mut units, mut bytes) = (0usize, 0usize);
+        for item in items {
+            let (more_units, more_bytes) = cost(&item);
+            let past = units.saturating_add(more_units) > self.units_max
+                || bytes.saturating_add(more_bytes) > self.bytes_max;
+            if past && !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+                (units, bytes) = (0, 0);
+            }
+            units = units.saturating_add(more_units);
+            bytes = bytes.saturating_add(more_bytes);
+            run.push(item);
+        }
+        runs.push(run);
+        runs
+    }
 }
 
 /// Captured source and derived projections for one added or replaced path.
@@ -188,6 +272,8 @@ pub struct RepositoryView {
     store: Arc<RepositoryContent>,
     /// Counts each path a publication writes rows for under one step, when set.
     files: Option<(Arc<crate::FileProgress>, crate::WriteStep)>,
+    /// Given back before a wait for the database's write turn, when set.
+    capacity: Option<Arc<dyn WorkCapacity>>,
     common: Arc<Path>,
     scope: Arc<[u8]>,
     registration: [u8; 16],
@@ -228,6 +314,7 @@ impl RepositoryView {
         Ok(Self {
             store,
             files: None,
+            capacity: None,
             common: Arc::clone(&location.common),
             scope: scope.into(),
             registration,
@@ -245,6 +332,23 @@ impl RepositoryView {
         }
     }
 
+    /// This view with `capacity` given back before every wait for the write turn.
+    #[must_use]
+    pub fn with_capacity(&self, capacity: Arc<dyn WorkCapacity>) -> Self {
+        Self {
+            capacity: Some(capacity),
+            ..self.clone()
+        }
+    }
+
+    /// Waits for the database's write turn, with no worker capacity held.
+    fn write_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        if let Some(capacity) = &self.capacity {
+            capacity.give_back();
+        }
+        self.store.writer.blocking_lock()
+    }
+
     /// The count each path a publication writes rows for is added to, and its step.
     pub(crate) fn files(&self) -> Option<(&crate::FileProgress, crate::WriteStep)> {
         self.files.as_ref().map(|(files, step)| (&**files, *step))
@@ -257,10 +361,8 @@ impl RepositoryView {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<std::fs::File, RiftError> {
         use std::fs::{File, TryLockError};
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
-        const LOCK_WAIT_MAX: Duration = Duration::from_secs(60);
-        const POLL: Duration = Duration::from_millis(20);
         let scope = self.seed_scope()?;
         let path = self
             .store
@@ -297,7 +399,8 @@ impl RepositoryView {
     }
 
     fn seed_scope(&self) -> Result<i64, RiftError> {
-        let _turn = self.store.writer.blocking_lock();
+        // The seed lock is waited for after this turn, so that wait holds no capacity either.
+        let _turn = self.write_turn();
         let mut connection = crate::repository_content::open_connection(&self.store.path, false)
             .map_err(|error| storage_error(&self.store.path, "open commit seed scope", error))?;
         let mut allocate = || -> rusqlite::Result<i64> {

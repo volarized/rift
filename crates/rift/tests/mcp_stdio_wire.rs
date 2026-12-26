@@ -71,15 +71,12 @@ async fn search(
 /// Asserts that `result` carries the instructions `rift mcp` builds for the project at
 /// `root`: they name the folder and point to `rift://map` first.
 fn assert_instructions(method: &str, result: &Value, root: &std::path::Path) -> TestResult {
-    let root = root.canonicalize()?;
+    let root = crate::harness::printed_path(root)?;
     let Some(instructions) = result["instructions"].as_str() else {
         return Err(format!("{method} answered no instructions: {result}").into());
     };
     assert!(
-        instructions.starts_with(&format!(
-            "Rift provides codebase information for {}. ",
-            root.display()
-        )),
+        instructions.starts_with(&format!("Rift provides codebase information for {root}. ")),
         "{method} instructions name the project folder: {instructions}"
     );
     assert!(

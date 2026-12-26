@@ -724,9 +724,22 @@ Each transaction starts with `BEGIN IMMEDIATE`. Log batches run on the metrics w
 
 A write commits in transactions of at most
 [`[search.lexical]`](/docs/developer/configuration#search) `transaction_units` units and
-`transaction_size` content bytes, one file's rows always in one transaction. Every transaction
-but the last stamps no tree, so a reader meets no publication rather than a mix of two, and only
-the last names the tree the write answers for. A server that stops during a write aborts one
+`transaction_size` bytes, one file's rows always in one transaction. Only the last
+transaction names the tree the write answers for.
+
+In a Git repository a write within both bounds is one transaction. A larger one, such as a first
+index or `rift index sync --full`, is staged: its transactions fill a generation no checkout
+names, and the last one makes that generation the checkout's head. The other worktrees' commits
+take the write turn between two of those transactions. Until the last one commits, a tree
+published before answers from its own generation. An edit in the worktree being written publishes
+at once, and its own commit follows that write, so a search of the edited tree waits for it under
+`[server] readiness_timeout`. A transaction that meets another process's write waits for it and
+begins again, at most 60 seconds for one transaction. Compaction keeps a staged
+generation while its writer runs. A stopped write leaves a generation that the next staged write
+or compaction deletes, and the next start writes the tree again.
+
+In a workspace without Git, every transaction but the last stamps no tree, so a reader meets no
+publication rather than a mix of two. A server that stops during a write aborts one
 transaction: the ones already committed recorded their files' identity keys with their rows, so the next
 start's comparison writes only the files the stopped write did not reach.
 

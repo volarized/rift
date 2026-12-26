@@ -67,11 +67,67 @@ impl GitIndexSource {
         };
         Some(GitIndexSnapshot {
             index,
-            options: self.options,
+            comparison: StatComparison::new(self.options, &stat),
             prefix: self.prefix.clone(),
-            #[cfg(unix)]
-            device: stat.status.device,
         })
+    }
+}
+
+/// How stat records of working-tree files compare with the entries of one Git index file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StatComparison {
+    options: gix::index::entry::stat::Options,
+    /// The device that holds the index file; zero where the platform names none.
+    device: u64,
+}
+
+impl StatComparison {
+    /// The comparison under the repository's stat `options`, for the index file whose stat
+    /// record is `index`.
+    pub(crate) fn new(options: gix::index::entry::stat::Options, index: &FileStat) -> Self {
+        #[cfg(unix)]
+        let device = index.status.device;
+        #[cfg(not(unix))]
+        let device = {
+            let _ = index;
+            0
+        };
+        Self { options, device }
+    }
+
+    /// Whether the file `metadata` describes has the stat record `entry` holds.
+    pub(crate) fn matches(
+        self,
+        entry: &gix::index::Entry,
+        metadata: &gix::index::fs::Metadata,
+    ) -> bool {
+        gix::index::entry::Stat::from_fs(metadata)
+            .is_ok_and(|stat| entry.stat.matches(&stat, self.options_for(metadata)))
+    }
+
+    /// Whether the file `metadata` describes holds the blob `entry` names: its stat record
+    /// matches and is not racy, since its modification time precedes that of `index`.
+    pub(crate) fn proves(
+        self,
+        index: &gix::index::State,
+        entry: &gix::index::Entry,
+        metadata: &gix::index::fs::Metadata,
+    ) -> bool {
+        self.matches(entry, metadata)
+            && !entry
+                .stat
+                .is_racy(index.timestamp(), self.options_for(metadata))
+    }
+
+    /// The repository's options, with nanoseconds for a file on the index file's device: the
+    /// two share a clock, so the racy test need not stop at the second. Git's `checkStat`
+    /// and `trustctime` settings still govern the match.
+    fn options_for(self, metadata: &gix::index::fs::Metadata) -> gix::index::entry::stat::Options {
+        let one_clock = cfg!(unix) && self.options.check_stat && metadata.dev() == self.device;
+        gix::index::entry::stat::Options {
+            use_nsec: self.options.use_nsec || one_clock,
+            ..self.options
+        }
     }
 }
 
@@ -79,10 +135,8 @@ impl GitIndexSource {
 /// entry names.
 #[derive(Clone)]
 pub struct GitIndexSnapshot {
-    #[cfg(unix)]
-    device: u64,
     index: Arc<gix::index::File>,
-    options: gix::index::entry::stat::Options,
+    comparison: StatComparison,
     prefix: String,
 }
 
@@ -106,29 +160,12 @@ impl GitIndexSnapshot {
     /// modification time precedes the index file's.
     #[must_use]
     pub fn blob(&self, path: &str, file: &std::fs::File) -> Option<FileIdentity> {
-        use gix::index::entry::Stat;
-
         let (entry, executable) = self.checked_entry(path)?;
         let metadata = gix::index::fs::Metadata::from_file(file).ok()?;
         if !metadata.is_file() || (cfg!(unix) && metadata.is_executable() != executable) {
             return None;
         }
-        let stat = Stat::from_fs(&metadata).ok()?;
-        let options = self.options;
-        #[cfg(unix)]
-        let options = if options.check_stat && metadata.dev() == self.device {
-            // File and index share a clock: retain nanoseconds for the racy test.
-            // Git's checkStat and trustctime policy still governs stat matching.
-            gix::index::entry::stat::Options {
-                use_nsec: true,
-                ..options
-            }
-        } else {
-            options
-        };
-        if !entry.stat.matches(&stat, options)
-            || entry.stat.is_racy(self.index.timestamp(), options)
-        {
+        if !self.comparison.proves(&self.index, entry, &metadata) {
             return None;
         }
         blob_identity(entry, metadata.len())

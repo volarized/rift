@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use state::write_counts;
 pub use state::{IndexInfo, SharedIndex, WorkspaceIndexInfo, current_info, info, served_info};
 pub use worktree_state::{
-    SyncStart, WorktreeEntry, WorktreeRecord, WorktreeState, leaving_worktrees,
+    MeasuredWorktree, SyncStart, WorktreeEntry, WorktreeRecord, WorktreeState, leaving_worktrees,
     prune_removed_worktrees, record_worktree_synced, set_worktree_activity, set_worktree_state,
     sync_start, unix_millis, worktree_current, worktree_states, write_worktree_record,
 };

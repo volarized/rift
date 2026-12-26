@@ -105,17 +105,17 @@ pub(crate) enum ServerAction {
     /// No server serves the folder; its next start reads the new value.
     NotRunning,
     /// Nothing restarted: `--no-restart` kept the running server, which keeps the value it
-    /// started with until it restarts, or the folder is not the root of the main worktree.
+    /// started with until it restarts, or the server does not restart for the written file.
     Skipped {
         /// The value the running server started with, as TOML; none when its lock document
         /// does not record the property or the server has not published it yet.
         #[serde(skip)]
         running: Option<String>,
-        /// The root of the main worktree when the written folder is another folder of its
-        /// repository, a linked worktree or a folder below a worktree's root: the server
-        /// reads `rift.toml` of the main worktree only.
+        /// The folder whose `rift.toml` the server reads for the property when it does not
+        /// read the written file: the root of the main worktree, or of the written folder's
+        /// own worktree for `[providers.history]`.
         #[serde(skip_serializing_if = "Option::is_none")]
-        main: Option<PathBuf>,
+        root: Option<PathBuf>,
     },
     /// The running server applies the new value without a restart, or reads it before every
     /// request.
@@ -194,26 +194,31 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
     match server {
         ServerAction::Restarted { .. } | ServerAction::Unchanged => {}
         ServerAction::Skipped {
-            main: Some(main), ..
+            root: Some(root), ..
         } => {
-            let main = command_folder(main);
-            let plain = [property, value, main.as_str()]
+            let root = command_folder(root);
+            let plain = [property, value, root.as_str()]
                 .into_iter()
                 .all(is_command_word);
-            let hint = StatusLine::new(Glyph::Hint);
+            let read = if rift_mcp::repository::set_per_worktree(&written.keys) {
+                "at the worktree's root"
+            } else {
+                "of the main worktree"
+            };
+            let hint = StatusLine::new(Glyph::Hint)
+                .text("Nothing restarted. The server reads rift.toml ")
+                .text(read);
             if plain {
                 lines.extend([
-                    hint.text(
-                        "Nothing restarted. The server reads rift.toml of the main worktree only:",
-                    ),
+                    hint.text(" only:"),
                     StatusLine::bare(),
                     StatusLine::bare()
                         .plain("    ")
-                        .command(format!("rift config set {property} {value} --path {main}")),
+                        .command(format!("rift config set {property} {value} --path {root}")),
                 ]);
             } else {
                 lines.push(
-                    hint.text("Nothing restarted. The server reads rift.toml of the main worktree only; set ")
+                    hint.text(" only; set ")
                         .value(format!("{property} = {value}"))
                         .text(" there."),
                 );
@@ -229,12 +234,12 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
         ),
         ServerAction::Skipped {
             running,
-            main: None,
+            root: None,
         } => {
             let kept = running.as_ref().map_or_else(
                 || {
                     StatusLine::new(Glyph::Hint)
-                        .text("The running server keeps its value of ")
+                        .text("The running server may keep its value of ")
                         .value(property.clone())
                 },
                 |running| {
@@ -762,13 +767,20 @@ async fn server_action(
         Application::Live | Application::ServerStart => {}
     }
     // Only the rift.toml at the main worktree's root restarts the server, `--no-restart` or
-    // not: the server reads no other folder's file.
-    if written.application == Application::ServerStart
-        && let Some(main) = rift_mcp::repository::other_than_main_worktree(&written.folder)
-    {
+    // not. A linked worktree's own file sets its history provider from the next start on; the
+    // server reads no other folder's file.
+    let main = (written.application == Application::ServerStart)
+        .then(|| rift_mcp::repository::other_than_main_worktree(&written.folder))
+        .flatten();
+    let root = if rift_mcp::repository::set_per_worktree(&written.keys) {
+        rift_mcp::repository::other_than_worktree_root(&written.folder)
+    } else {
+        main.clone()
+    };
+    if let Some(root) = root {
         return Ok(ServerAction::Skipped {
             running: None,
-            main: Some(rift_core::without_verbatim_prefix(&main).to_path_buf()),
+            root: Some(rift_core::without_verbatim_prefix(&root).to_path_buf()),
         });
     }
     let lock = match rift_mcp::probe(&written.folder) {
@@ -777,13 +789,13 @@ async fn server_action(
         ServerPresence::Stale(_) | ServerPresence::Absent => return Ok(ServerAction::NotRunning),
     };
     let action = match written.application {
-        Application::ServerStart if no_restart => {
+        Application::ServerStart if no_restart || main.is_some() => {
             // The hold the write published keeps the server of a repository from restarting.
             ServerAction::Skipped {
                 running: lock
                     .as_deref()
                     .and_then(|lock| running_value(lock, &written.keys)),
-                main: None,
+                root: None,
             }
         }
         Application::ServerStart => return restart(written, lock.as_deref(), output).await,
@@ -1160,6 +1172,11 @@ fn read(path: &Path) -> std::io::Result<String> {
     Ok(raw)
 }
 
+/// Replaces the file at `path` by `rendered` in one step.
+///
+/// The rename is `std::fs::rename`, not `NamedTempFile::persist`: on Windows `persist` is
+/// refused with `Access is denied` while another process, such as the running server, reads
+/// the file. `std::fs::rename` then renames with POSIX semantics, which replaces it.
 fn persist(path: &Path, rendered: &str) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
@@ -1169,8 +1186,14 @@ fn persist(path: &Path, rendered: &str) -> std::io::Result<()> {
     }
     staged.write_all(rendered.as_bytes())?;
     staged.as_file().sync_all()?;
-    staged.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    let staged = staged
+        .into_temp_path()
+        .keep()
+        .map_err(|error| error.error)?;
+    fs::rename(&staged, path).inspect_err(|_| {
+        // The refused rename leaves the staged file; the error names the target.
+        let _ = fs::remove_file(&staged);
+    })
 }
 
 /// `raw` with the property at `keys` set to `value`, accepted as a whole configuration: as the
@@ -1288,7 +1311,7 @@ mod tests {
             };
             let server = ServerAction::Skipped {
                 running: None,
-                main: Some(PathBuf::from(main)),
+                root: Some(PathBuf::from(main)),
             };
             rendered(
                 &written_lines(&written, &server, OutputStyle::plain()),
@@ -1421,6 +1444,28 @@ mod tests {
         for home in [None, Some(Path::new(""))] {
             assert!(change(&disable(true), root.path(), home, || {}).is_err());
         }
+        Ok(())
+    }
+
+    /// The running server may read the file at any moment; the write goes through and leaves
+    /// that reader the old text.
+    #[test]
+    fn test_config_write_replaces_a_file_another_reader_holds_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rift.toml");
+        fs::write(&path, "[telemetry]\ndisabled = false\n")?;
+        let mut reader = fs::File::open(&path)?;
+        set_disabled(&path, true)?;
+        assert_eq!(fs::read_to_string(&path)?, "[telemetry]\ndisabled = true\n");
+        let mut held = String::new();
+        reader.read_to_string(&mut held)?;
+        assert_eq!(held, "[telemetry]\ndisabled = false\n");
+        assert_eq!(
+            fs::read_dir(root.path())?.count(),
+            1,
+            "no staged file stays"
+        );
         Ok(())
     }
 

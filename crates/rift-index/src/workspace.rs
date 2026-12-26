@@ -69,8 +69,9 @@ use crate::capture::StatusChangeTime;
 use crate::capture::recheck_denied_capture;
 use crate::capture::{
     CaptureBoundary, CaptureProof, CaptureSelection, CapturedPath, DiscoveryInputs, HeldRecord,
-    LastCapture, RootIdentity, SelectionInputs, Verdict, after_catalog_read, capture_io_error,
-    capture_path, path_was_removed, rewritten_path, root_identity,
+    LastCapture, RootIdentity, SelectionInputs, Verdict, WalkedFolders, after_catalog_read,
+    capture_io_error, capture_path, open_capture_file, path_was_removed, rewritten_path,
+    root_identity,
 };
 
 use crate::change_set::{FileKey, FileRecord, PathChange, PathChanges, WorkspaceFileKeys};
@@ -860,13 +861,28 @@ impl WorkspaceSourcePolicy {
         }
     }
 
+    /// The paths among `paths` below a folder that is a link, which a whole scan never
+    /// reaches. Work is one metadata read per folder, however many paths share it.
+    #[must_use]
+    pub fn paths_below_links<'paths>(
+        &self,
+        paths: impl IntoIterator<Item = &'paths ProjectPath>,
+    ) -> BTreeSet<&'paths ProjectPath> {
+        let mut folders = WalkedFolders::below(&self.root);
+        paths
+            .into_iter()
+            .filter(|path| folders.link_above(&self.root.join(path.as_str())))
+            .collect()
+    }
+
     /// The stat of one visible regular file within the file bound, or nothing for a path
-    /// the policy hides, one gone from the disk, or one that is not a regular file.
+    /// the policy hides, one gone from the disk, or a link, which a whole scan leaves out.
     pub(crate) fn visible_stat(&self, path: &Path) -> Result<Option<FileStat>, RiftError> {
         if !self.visible(path) {
             return Ok(None);
         }
-        let metadata = match fs::metadata(path) {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(None),
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -1180,7 +1196,7 @@ impl Eq for WorkspaceIndexWarning {}
 /// Outcome of reading one file into the index: parsed, or skipped with the warning
 /// that names it - left out, or held as text the provider did not parse
 /// ([`WorkspaceIndexWarning::holds_text`]).
-pub enum IndexRead<File> {
+enum IndexRead<File> {
     /// File content passed read and syntax checks.
     Included(File),
     /// Catalog or syntax bound left the file out of this read.
@@ -1255,18 +1271,6 @@ fn is_syntax_bound(slug: ErrorSlug) -> bool {
             | errors::syntax::too_many_markdown_inline_ranges::SLUG
             | errors::syntax::markdown_progress_exceeded::SLUG
     )
-}
-
-/// Indexed file and its parse, read for one unpublished source path.
-#[derive(Debug)]
-pub struct IndexedFileSyntax {
-    /// Parsed file used to validate source identity and position.
-    pub file: IndexedFile,
-    /// The parse with its complete syntax element table. The file is not published, so no declaration
-    /// of it has an established identity and its unit holds every syntax element.
-    pub document: SyntaxDocument,
-    /// Framework context unresolved for these captured source bytes.
-    pub warnings: Vec<rift_protocol::read::ReadWarning>,
 }
 
 impl<File> IndexRead<File> {
@@ -3478,6 +3482,18 @@ impl SymbolDeclarations {
     }
 }
 
+/// The bounds and the work of the search rows a checkout writes.
+type CheckoutProjections<'work> = (
+    crate::repository_generation::RepositoryLexicalBounds,
+    crate::repository_generation::PublicationWork<'work>,
+);
+
+/// Where a checkout reports the files it wrote, and what stops it.
+type CheckoutProgress<'work> = (
+    &'work Arc<crate::FileProgress>,
+    &'work (dyn Fn() -> bool + 'work),
+);
+
 impl WorkspaceIndex {
     /// Scans visible regular files below workspace root.
     ///
@@ -3965,6 +3981,7 @@ impl WorkspaceIndex {
     /// Returns [`RiftError`] for I/O, syntax, or an exceeded bound, exactly as a
     /// whole scan does. A named path the filesystem no longer holds is dropped rather than
     /// refused: the observation that named it has already been superseded by the deletion.
+    /// So is a named path that is a link or lies below one, which a whole scan leaves out.
     /// A named path whose bytes are not UTF-8 is dropped the same way a whole scan drops
     /// one, and a warning naming it replaces any warning the previous index carried for
     /// that path.
@@ -4266,7 +4283,11 @@ impl WorkspaceIndex {
     ) -> Result<(), RiftError> {
         let mut workspace_bytes =
             Self::indexed_bytes(&contents.files, &contents.text_files, &contents.left_out);
-        let paths: Vec<_> = changes.indexed().collect();
+        let mut folders = WalkedFolders::below(&self.root);
+        let paths: Vec<_> = changes
+            .indexed()
+            .filter(|path| !folders.link_above(&self.root.join(path.as_str())))
+            .collect();
         for batch in paths.chunks(SOURCE_BATCH_FILES) {
             let read = batch
                 .par_iter()
@@ -4308,7 +4329,7 @@ impl WorkspaceIndex {
         read: &BuildRead,
     ) -> Result<Option<IndexRead<ChangedFile>>, RiftError> {
         let absolute = self.root.join(path.as_str());
-        if !absolute.is_file() {
+        if !fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_file()) {
             return Ok(None);
         }
         let Some(class) = self.language.classifies(&absolute)? else {
@@ -4910,7 +4931,10 @@ impl WorkspaceIndex {
     ) -> Result<bool, RiftError> {
         self.publish_repository_generation_on(
             policy,
-            (bounds, None),
+            (
+                bounds,
+                crate::repository_generation::PublicationWork::default(),
+            ),
             refresh,
             changed,
             (visibility, commits_max),
@@ -4918,8 +4942,8 @@ impl WorkspaceIndex {
         )
     }
 
-    /// Publishes on the caller's blocking thread and uses the supplied pool for parallel
-    /// lexical projection. With no pool it uses the caller's existing Rayon context.
+    /// Publishes on the caller's blocking thread and derives lexical projections with the
+    /// supplied [`PublicationWork`](crate::repository_generation::PublicationWork).
     /// `files` grows by the files the publication writes rows for, and advances as each
     /// one's rows are written.
     ///
@@ -4930,7 +4954,7 @@ impl WorkspaceIndex {
         policy: &str,
         projections: (
             crate::repository_generation::RepositoryLexicalBounds,
-            Option<&rayon::ThreadPool>,
+            crate::repository_generation::PublicationWork<'_>,
         ),
         refresh: bool,
         changed: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
@@ -4942,6 +4966,10 @@ impl WorkspaceIndex {
         self.content_cache.attach_repository(&self.root)?;
         let Some(view) = self.content_cache.repository_view(&self.owner, policy)? else {
             return Ok(false);
+        };
+        let view = match projections.1.capacity {
+            Some(capacity) => view.with_capacity(Arc::clone(capacity)),
+            None => view,
         };
         let repository = rift_history::Repository::open(&self.root)?;
         let commit = repository.resolve("HEAD").ok().map(|head| head.commit_id());
@@ -4980,7 +5008,7 @@ impl WorkspaceIndex {
                 policy,
                 identity,
                 default.as_ref().and_then(|head| head.commit.as_deref()),
-                (projections, files),
+                (projections, (files, cancelled)),
             )?
         {
             written_already(files);
@@ -5014,7 +5042,7 @@ impl WorkspaceIndex {
             identity,
             delta,
             projections,
-            files,
+            (files, cancelled),
         )? {
             PublishResult::Published(_) => Ok(true),
             PublishResult::Conflict => errors::index::database_failed()
@@ -5033,13 +5061,7 @@ impl WorkspaceIndex {
         policy: &str,
         (revision, commit): (&str, Option<&str>),
         default_commit: Option<&str>,
-        (projections, files): (
-            (
-                crate::repository_generation::RepositoryLexicalBounds,
-                Option<&rayon::ThreadPool>,
-            ),
-            &Arc<crate::FileProgress>,
-        ),
+        (projections, progress): (CheckoutProjections<'_>, CheckoutProgress<'_>),
     ) -> Result<bool, RiftError> {
         use crate::repository_generation::PublishResult;
 
@@ -5079,45 +5101,126 @@ impl WorkspaceIndex {
             (revision, commit),
             self.repository_delta(&mut known, false),
             projections,
-            files,
+            progress,
         )
         .map(|result| matches!(result, PublishResult::Published(_)))
     }
 
+    /// Derives the rows of `changes` and publishes them as this checkout's generation.
+    ///
+    /// Changes within the transaction bounds commit as one transaction. Larger ones are
+    /// staged: each group is derived, written in bounded transactions and dropped before
+    /// the next one, and the last transaction publishes the generation. Other writers of
+    /// the shared database take their turns in between.
     fn write_repository_generation(
         &self,
         view: &crate::repository_generation::RepositoryView,
         (expected, parent): (Option<i64>, Option<i64>),
         (revision, commit): (&str, Option<&str>),
         changes: Vec<crate::repository_generation::GenerationChange<'_>>,
-        (bounds, pool): (
+        (bounds, work): (
             crate::repository_generation::RepositoryLexicalBounds,
-            Option<&rayon::ThreadPool>,
+            crate::repository_generation::PublicationWork<'_>,
         ),
-        files: &Arc<crate::FileProgress>,
+        (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<crate::repository_generation::PublishResult, RiftError> {
-        files.grow(
-            crate::WriteStep::Artifacts,
+        use crate::repository_generation::{GenerationChange, PublishResult};
+
+        fn source_bytes(change: &GenerationChange<'_>) -> usize {
+            change.file.as_ref().map_or(0, |file| file.source.len())
+        }
+
+        let written = changes
+            .iter()
+            .filter(|change| change.file.is_some())
+            .count();
+        files.grow(crate::WriteStep::Artifacts, written);
+        let view = view.with_files(Arc::clone(files), crate::WriteStep::Rows);
+        let groups = work
+            .transaction
+            .runs(changes, |change| (0, source_bytes(change)));
+        let whole = groups.len() == 1;
+        let wait = crate::repository_generation::BusyWait::new(cancelled);
+        let mut staged = None;
+        for group in groups {
+            let derived = self.derived_rows(&group, bounds, work, files)?;
+            let batches = work.transaction.runs(derived.attached_to(group), |change| {
+                let units = change
+                    .file
+                    .as_ref()
+                    .and_then(|file| file.lexical)
+                    .map_or(0, crate::repository_lexical::unit_count);
+                (units.max(1), source_bytes(change))
+            });
+            if whole && let [changes] = batches.as_slice() {
+                return committed(changes.len(), || {
+                    view.publish_with(
+                        expected,
+                        parent,
+                        revision,
+                        commit,
+                        changes,
+                        crate::repository_lexical::mark_ready,
+                    )
+                });
+            }
+            let stage = if let Some(stage) = &mut staged {
+                stage
+            } else {
+                let stage = view.stage((expected, parent), (revision, commit), written, &wait)?;
+                match stage {
+                    Some(stage) => staged.insert(stage),
+                    None => return Ok(PublishResult::Conflict),
+                }
+            };
+            for batch in batches {
+                // A stopped write leaves a generation no checkout names; the next one
+                // deletes it.
+                if cancelled() {
+                    return errors::index::workspace_cancelled().fail();
+                }
+                if !committed(batch.len(), || stage.write(&batch, &wait))? {
+                    return Ok(PublishResult::Conflict);
+                }
+            }
+        }
+        match staged {
+            Some(stage) => committed(0, || {
+                stage.publish(&wait, crate::repository_lexical::mark_ready)
+            }),
+            None => Ok(PublishResult::Conflict),
+        }
+    }
+
+    /// Derives the lexical projections and collects the replay artifacts of one group of
+    /// changes, under the worker capacity.
+    fn derived_rows(
+        &self,
+        changes: &[crate::repository_generation::GenerationChange<'_>],
+        bounds: crate::repository_generation::RepositoryLexicalBounds,
+        work: crate::repository_generation::PublicationWork<'_>,
+        files: &crate::FileProgress,
+    ) -> Result<DerivedRows, RiftError> {
+        let paths = || {
             changes
                 .iter()
                 .filter(|change| change.file.is_some())
-                .count(),
-        );
+                .map(|change| change.path)
+        };
+        // Seeding or an earlier group's write gave the capacity back; no lock is held here
+        // while it is taken.
+        if let Some(capacity) = work.capacity
+            && paths().next().is_some()
+        {
+            capacity.take()?;
+        }
         let projections = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_projections",
             paths = changes.len(),
             {
-                let derive = || {
-                    self.repository_lexical_rows(
-                        changes
-                            .iter()
-                            .filter(|change| change.file.is_some())
-                            .map(|change| change.path),
-                        bounds.unit_bytes_max,
-                    )
-                };
-                match pool {
+                let derive = || self.repository_lexical_rows(paths(), bounds.unit_bytes_max);
+                match work.pool {
                     Some(pool) => {
                         let parent = rift_tracing::Span::current();
                         pool.install(|| parent.in_scope(derive))
@@ -5126,46 +5229,17 @@ impl WorkspaceIndex {
                 }
             }
         )?;
-        let semantic = changes
-            .iter()
-            .filter(|change| change.file.is_some())
-            .filter_map(|change| {
-                let artifact = self.semantics.static_replay_artifact(change.path);
+        let artifacts = paths()
+            .filter_map(|path| {
+                let artifact = self.semantics.static_replay_artifact(path);
                 files.advance(crate::WriteStep::Artifacts, 1);
-                Some((change.path, artifact?))
+                Some((path.clone(), artifact?))
             })
-            .collect::<BTreeMap<_, _>>();
-        let changes = changes
-            .into_iter()
-            .map(|change| crate::repository_generation::GenerationChange {
-                path: change.path,
-                file: change.file.clone().map(|file| {
-                    crate::repository_generation::GenerationFile {
-                        lexical: Some(projections.get(change.path).map_or(b"[]", Vec::as_slice)),
-                        semantic: semantic
-                            .get(change.path)
-                            .map(|artifact| (artifact.context.as_ref(), artifact.bytes.as_ref())),
-                        ..file
-                    }
-                }),
-            })
-            .collect::<Vec<_>>();
-        rift_tracing::traced!(
-            component = "index",
-            operation = "index.repository_commit",
-            paths = changes.len(),
-            {
-                view.with_files(Arc::clone(files), crate::WriteStep::Rows)
-                    .publish_with(
-                        expected,
-                        parent,
-                        revision,
-                        commit,
-                        &changes,
-                        crate::repository_lexical::mark_ready,
-                    )
-            }
-        )
+            .collect();
+        Ok(DerivedRows {
+            projections,
+            artifacts,
+        })
     }
 
     /// Every path the shared repository index holds a file row for: source, text, and
@@ -6545,74 +6619,6 @@ impl WorkspaceIndex {
         self.files.iter()
     }
 
-    /// Parses one selected source path for a read, keeping its complete syntax element table.
-    ///
-    /// Returns `None` when no provider selects `path`, `Skipped` when a catalog or syntax
-    /// bound leaves it out, and `Included` when parsing succeeds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when reading, path validation, or syntax analysis
-    /// fails for a reason that does not leave the file out of the index.
-    pub fn parse_source_file_with_syntax_elements(
-        &self,
-        path: &ProjectPath,
-    ) -> Result<Option<IndexRead<IndexedFileSyntax>>, RiftError> {
-        let absolute = self.root.join(path.as_str());
-        let Some(ClassifiedPath::Source(provider)) = self.language.classifies(&absolute)? else {
-            return Ok(None);
-        };
-        let mut workspace_bytes = 0;
-        let text_file =
-            match read_catalog_file(&self.root, &absolute, self.limits, &mut workspace_bytes)? {
-                IndexRead::Included(file) => file,
-                IndexRead::Skipped(warning) => return Ok(Some(IndexRead::Skipped(warning))),
-            };
-        let source = SyntaxSource {
-            path,
-            text: text_file.content(),
-            identity: Some(text_file.file_key()),
-        };
-        let (syntax, warnings) =
-            match analyze_source(source, &absolute, provider, self.limits.syntax()).and_then(
-                |document| {
-                    self.frameworks
-                        .apply(source, self.limits.syntax(), document)
-                        .map(|(document, warnings, _)| (document, warnings))
-                        .map_err(|error| {
-                            errors::index::workspace_syntax()
-                                .path(&absolute)
-                                .cause(error)
-                                .error()
-                        })
-                },
-            ) {
-                Ok(syntax) => syntax,
-                Err(error) => match left_out_file(error, path.clone()) {
-                    Ok(Some(warning)) if warning.holds_text() => {
-                        return Ok(Some(IndexRead::held_unparsed(warning)));
-                    }
-                    Ok(Some(warning)) => return Ok(Some(IndexRead::left_out(warning))),
-                    Ok(None) => unreachable!("recognized file refusal always names a warning"),
-                    Err(error) => return error.fail(),
-                },
-            };
-        let document = syntax.clone();
-        let file = IndexedFile::new(
-            text_file.path().clone(),
-            Arc::clone(&text_file.content),
-            text_file.file_key().clone(),
-            text_file.executable(),
-            syntax,
-        )
-        .with_capture_identity(text_file.capture_identity);
-        Ok(Some(IndexRead::Included(IndexedFileSyntax {
-            file,
-            document,
-            warnings,
-        })))
-    }
-
     /// Returns one baseline text file by canonical project path.
     #[must_use]
     pub fn text_file(&self, path: &ProjectPath) -> Option<&TextSourceFile> {
@@ -7055,6 +7061,54 @@ fn positive_bound(bound: usize) -> Result<(), RiftError> {
 fn written_already(files: &crate::FileProgress) {
     files.skip(crate::WriteStep::Artifacts);
     files.skip(crate::WriteStep::Rows);
+}
+
+/// Runs one write transaction of a checkout generation that holds `paths` changed paths.
+fn committed<Output>(
+    paths: usize,
+    write: impl FnOnce() -> Result<Output, RiftError>,
+) -> Result<Output, RiftError> {
+    rift_tracing::traced!(
+        component = "index",
+        operation = "index.repository_commit",
+        paths = paths,
+        { write() }
+    )
+}
+
+/// The derived rows of one group of changed files.
+struct DerivedRows {
+    projections: BTreeMap<ProjectPath, Vec<u8>>,
+    artifacts: BTreeMap<ProjectPath, rift_analysis::StaticReplayArtifact>,
+}
+
+impl DerivedRows {
+    /// `changes` with the rows derived for each written file.
+    fn attached_to<'a>(
+        &'a self,
+        changes: Vec<crate::repository_generation::GenerationChange<'a>>,
+    ) -> Vec<crate::repository_generation::GenerationChange<'a>> {
+        use crate::repository_generation::{GenerationChange, GenerationFile};
+
+        changes
+            .into_iter()
+            .map(|change| GenerationChange {
+                path: change.path,
+                file: change.file.map(|file| GenerationFile {
+                    lexical: Some(
+                        self.projections
+                            .get(change.path)
+                            .map_or(b"[]", Vec::as_slice),
+                    ),
+                    semantic: self
+                        .artifacts
+                        .get(change.path)
+                        .map(|artifact| (artifact.context.as_ref(), artifact.bytes.as_ref())),
+                    ..file
+                }),
+            })
+            .collect()
+    }
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, RiftError> {
@@ -9556,10 +9610,16 @@ fn catalog_file(
     read: &BuildRead,
     previous: Option<&WorkspaceIndex>,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let mut handle = fs::File::open(path).map_err(|error| capture_io_error(path, error))?;
+    let mut handle = open_capture_file(path)?;
     let metadata = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
+    if !metadata.is_file() {
+        return errors::index::workspace_filesystem()
+            .path(path)
+            .source(std::io::Error::other("not a regular file"))
+            .fail();
+    }
     let project_path = project_path_below(root, path)?;
     let held_record = previous
         .filter(|index| index.root() == root)
@@ -12450,6 +12510,120 @@ mod tests {
         .expect("workspace index");
         assert!(index.symbols("escaped").expect("symbol read").is_empty());
         assert!(index.symbols("hidden").expect("symbol read").is_empty());
+    }
+
+    /// A file replaced by a link, and one below a folder replaced by a link, leave the
+    /// index: as the observation resolves them, and as a change that still names them.
+    #[cfg(unix)]
+    #[test]
+    fn rebuilt_leaves_out_what_links_replaced_as_a_whole_build_does() {
+        let directory = fixture();
+        let root = directory.path();
+        fs::create_dir_all(root.join("nested/deep")).expect("nested folder");
+        fs::write(root.join("nested/deep/held.rs"), "pub fn held() {}\n").expect("nested source");
+        fs::write(root.join("kept.rs"), "pub fn kept() {}\n").expect("kept source");
+        let outside = tempfile::tempdir().expect("outside directory");
+        fs::create_dir(outside.path().join("deep")).expect("outside folder");
+        for name in ["lib.rs", "deep/held.rs"] {
+            fs::write(outside.path().join(name), "pub fn elsewhere() {}\n")
+                .expect("outside source");
+        }
+        let index = indexed(root, &TextFileInclusion::default());
+
+        fs::remove_file(root.join("src/lib.rs")).expect("remove source");
+        unix_fs::symlink(outside.path().join("lib.rs"), root.join("src/lib.rs"))
+            .expect("file link");
+        fs::remove_dir_all(root.join("nested")).expect("remove folder");
+        unix_fs::symlink(outside.path(), root.join("nested")).expect("folder link");
+
+        let names = ["kept.rs", "nested/deep/held.rs", "src/lib.rs"];
+        let linked = PathChanges::resolve(
+            names.iter().map(|name| {
+                let path = root.join(name);
+                let stat = FileStat::of(&fs::metadata(&path).expect("link target"));
+                let moved = FileStat {
+                    length: stat.length + 1,
+                    ..stat
+                };
+                (
+                    project(name),
+                    Some(FileRecord::Identity(stat_key(&path, moved))),
+                )
+            }),
+            |path| index.record(path),
+        );
+        assert_eq!(linked.indexed().count(), names.len());
+        let whole = indexed(root, &TextFileInclusion::default());
+        for changes in [resolved(&index, root, &names), linked] {
+            let next = index.rebuilt(&changes).expect("the rebuild must land");
+            assert_eq!(next.held_bytes(), whole.held_bytes());
+            assert!(has_symbol(&next, "kept"));
+            for gone in ["Rift", "held", "elsewhere"] {
+                assert!(!has_symbol(&next, gone), "{gone}");
+            }
+            assert!(
+                next.held_bytes()
+                    .values()
+                    .all(|(content, _)| !content.contains("elsewhere"))
+            );
+        }
+    }
+
+    /// Every path below one linked folder is named, and a workspace opened through a link
+    /// names none for it.
+    #[cfg(unix)]
+    #[test]
+    fn paths_below_links_checks_the_folders_under_the_root() {
+        let directory = fixture();
+        let outside = tempfile::tempdir().expect("outside directory");
+        unix_fs::symlink(outside.path(), directory.path().join("linked")).expect("folder link");
+        let elsewhere = tempfile::tempdir().expect("alias directory");
+        let alias = elsewhere.path().join("workspace");
+        unix_fs::symlink(directory.path(), &alias).expect("root link");
+        let paths = ["linked", "linked/a.rs", "linked/deep/b.rs", "src/lib.rs"].map(project);
+        for root in [directory.path(), alias.as_path()] {
+            let policy = WorkspaceSourcePolicy::build(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+            )
+            .expect("source policy");
+            assert_eq!(
+                policy
+                    .paths_below_links(&paths)
+                    .into_iter()
+                    .map(ProjectPath::as_str)
+                    .collect::<Vec<_>>(),
+                ["linked/a.rs", "linked/deep/b.rs"]
+            );
+        }
+    }
+
+    /// The read that takes a file's bytes opens neither a link nor a pipe that took the
+    /// file's place after the walk listed it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_catalog_read_refuses_a_link_and_a_pipe() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let target = root.join("target.rs");
+        fs::write(&target, "pub fn elsewhere() {}\n").expect("link target");
+        let path = root.join("lib.rs");
+        let read = || {
+            read_catalog_file(&root, &path, WorkspaceIndexLimits::default(), &mut 0)
+                .map(|_| ())
+                .expect_err("only a regular file is read")
+                .slug()
+        };
+        unix_fs::symlink(&target, &path).expect("file link");
+        assert_eq!(
+            read(),
+            errors::index::workspace_changed_during_capture::SLUG
+        );
+        fs::remove_file(&path).expect("remove link");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).expect("named pipe");
+        assert_eq!(read(), errors::index::workspace_filesystem::SLUG);
     }
 
     #[cfg(unix)]

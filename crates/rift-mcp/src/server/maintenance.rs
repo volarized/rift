@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{AssembleOptions, RiftMcp, absolute_root};
 use crate::blocking::WorkerLanes;
-use crate::collection_gate::{CollectionBuild, CollectionPriority, CollectionTurn};
+use crate::collection_gate::{CollectionBuild, CollectionTurn};
 use crate::index_management::{
     IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, SyncWarningKind, sync_warnings,
     unavailable,
@@ -445,9 +445,10 @@ impl RiftMcp {
 
     /// Registers a sync of this worktree in the line for the collection lane at asked
     /// priority. The sync keeps the ticket until it ends: its place counts from the
-    /// request, through the workspace preparation, until its first turn.
+    /// request, through the workspace preparation, until its first turn. The ticket keeps
+    /// no lane between the sync's turns.
     pub(crate) fn sync_ticket(&self) -> CollectionBuild {
-        self.lanes.gate.build(&self.root, CollectionPriority::Asked)
+        self.lanes.gate.sync(&self.root)
     }
 
     /// The publication once the server's workspace preparation finished, waiting at most
@@ -456,6 +457,7 @@ impl RiftMcp {
         &self,
         operation: &'static str,
     ) -> Result<Arc<PublishedWorkspace>, RiftError> {
+        let _waiting = self.lanes.gate.request_waiting(&self.root);
         self.supervise().await;
         let cancellation = self.validation.cancellation.clone();
         tokio::time::timeout(SYNC_WRITE_TIMEOUT, async {

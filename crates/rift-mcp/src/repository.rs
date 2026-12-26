@@ -21,7 +21,7 @@ use crate::validation::ConfigurationState;
 ///
 /// `[server]` and `[logs]` configure the process; the search tier opens once with the
 /// workspace, with its index database pool, and the ranking shares and pattern bounds every
-/// request reads from it.
+/// request reads from it; the history provider opens once with the workspace.
 pub const SERVER_START_PROPERTIES: &[&[&str]] = &[
     &["server"],
     &["logs"],
@@ -31,7 +31,19 @@ pub const SERVER_START_PROPERTIES: &[&[&str]] = &[
     &["search", "lexical"],
     &["search", "ranking"],
     &["search", "pattern_compiled_size"],
+    &["providers", "history"],
 ];
+
+/// Whether the server reads the server-start property at `keys` from the `rift.toml` of each
+/// worktree, when it opens that worktree: the history provider of a worktree takes that
+/// worktree's `[providers.history]` table.
+#[must_use]
+pub fn set_per_worktree(keys: &[String]) -> bool {
+    ["providers", "history"]
+        .iter()
+        .zip(keys)
+        .all(|(name, key)| name == key)
+}
 
 /// The process that serves every worktree of one Git repository.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +90,16 @@ pub fn other_than_main_worktree(folder: &Path) -> Option<PathBuf> {
     let main = repository.main_worktree_root()?;
     let folder = std::fs::canonicalize(folder).ok()?;
     (folder != main).then_some(main)
+}
+
+/// The canonical root of the worktree holding `folder` when `folder` lies below it. `None` at
+/// a worktree's root or outside Git.
+#[must_use]
+pub fn other_than_worktree_root(folder: &Path) -> Option<PathBuf> {
+    let repository = Repository::open(folder).ok()?;
+    let root = std::fs::canonicalize(repository.worktree_root()).ok()?;
+    let folder = std::fs::canonicalize(folder).ok()?;
+    (folder != root).then_some(root)
 }
 
 /// The file in the repository's serving state directory that names the server-start values
@@ -329,7 +351,8 @@ mod tests {
 
     use super::{
         CONFIGURATION_HOLD_FILE_NAME, held_configuration, hold_configuration, in_linked_worktree,
-        other_than_main_worktree, repository_serving, serving_state_directory,
+        other_than_main_worktree, other_than_worktree_root, repository_serving,
+        serving_state_directory, set_per_worktree,
     };
 
     fn repository_fixture() -> (tempfile::TempDir, PathBuf) {
@@ -443,6 +466,41 @@ mod tests {
             other_than_main_worktree(&main_root.join("web").join("..")),
             None
         );
+    }
+
+    #[test]
+    fn a_folder_below_a_worktree_names_the_root_of_that_worktree() {
+        let (_main, main_root) = repository_fixture();
+        let linked_parent = tempfile::tempdir().expect("linked parent");
+        let linked = add_linked_worktree(&main_root, linked_parent.path());
+        fs::create_dir(linked.join("nested")).expect("nested folder");
+        fs::create_dir(main_root.join("web")).expect("project folder");
+
+        assert_eq!(other_than_worktree_root(&main_root), None);
+        assert_eq!(other_than_worktree_root(&linked), None);
+        assert_eq!(
+            other_than_worktree_root(&main_root.join("web")),
+            Some(main_root)
+        );
+        assert_eq!(
+            other_than_worktree_root(&linked.join("nested")),
+            fs::canonicalize(&linked).ok()
+        );
+    }
+
+    #[test]
+    fn only_the_history_table_is_set_per_worktree() {
+        for (property, own) in [
+            ("providers.history.max_revisions", true),
+            ("providers.history", true),
+            ("providers", true),
+            ("providers.syntax", false),
+            ("server.workspaces", false),
+            ("logs", false),
+        ] {
+            let keys: Vec<String> = property.split('.').map(str::to_owned).collect();
+            assert_eq!(set_per_worktree(&keys), own, "{property}");
+        }
     }
 
     /// A hold records the values of the document it is given, the main worktree's next

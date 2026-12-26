@@ -712,9 +712,7 @@ fn decisions(
 /// The registered project folder as `--path` takes it: relative to the primary root `root`
 /// when the folder sits below it, else absolute.
 fn written_folder(root: &Path, directory: &Path) -> String {
-    directory
-        .strip_prefix(root)
-        .map_or_else(|_| directory.to_string_lossy().into_owned(), slash)
+    project_name(root, directory)
 }
 
 /// Builds each pending row's commands and appends the rows. A profile the configuration does
@@ -841,10 +839,15 @@ fn written_project(
         .unwrap_or_else(|| project_name(root, project))
 }
 
+/// `project` as outputs print it: relative to `root` when it sits below it, else absolute and
+/// without the `\\?\` prefix Windows gives a canonical path.
 fn project_name(root: &Path, project: &Path) -> String {
-    project
-        .strip_prefix(root)
-        .map_or_else(|_| project.to_string_lossy().into_owned(), slash)
+    let absolute = |_| {
+        rift_core::without_verbatim_prefix(project)
+            .to_string_lossy()
+            .into_owned()
+    };
+    project.strip_prefix(root).map_or_else(absolute, slash)
 }
 
 /// Where a recommendation writes its language server.
@@ -1621,6 +1624,10 @@ mod tests {
         assert_eq!(
             written_folder(root, Path::new("/elsewhere/api")),
             "/elsewhere/api"
+        );
+        assert_eq!(
+            written_folder(root, Path::new(r"\\?\C:\elsewhere\api")),
+            r"C:\elsewhere\api"
         );
     }
 

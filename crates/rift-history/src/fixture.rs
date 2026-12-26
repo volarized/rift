@@ -50,6 +50,20 @@ fn git_argument(argument: &str) -> &OsStr {
     rift_core::without_verbatim_prefix(Path::new(argument)).as_os_str()
 }
 
+/// `folder` as Rift prints it in an answer, a list or an error: canonical, without the
+/// `\\?\` prefix Windows gives a canonical path.
+///
+/// # Panics
+///
+/// Panics when `folder` cannot be resolved.
+#[must_use]
+pub fn printed_folder(folder: &Path) -> String {
+    let canonical = std::fs::canonicalize(folder).expect("a fixture folder must resolve");
+    rift_core::without_verbatim_prefix(&canonical)
+        .display()
+        .to_string()
+}
+
 /// Runs one git command in `root`, panicking on failure.
 ///
 /// # Panics

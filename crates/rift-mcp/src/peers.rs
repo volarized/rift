@@ -7,11 +7,11 @@
 //! checkout published derives its whole index, and no worktree is the base of another.
 //!
 //! A linked worktree holds its base as the publication of one moment. When the main
-//! checkout publishes after its `HEAD` moved, each linked worktree that lies over a base
-//! rebases onto that publication, and drops the old base once its own index replaced it. A
-//! worktree whose index was derived under other inputs, such as another language selection in
-//! its own `rift.toml`, keeps the base it holds.
-//! The main checkout's uncommitted edits publish its own index and rebase no worktree.
+//! checkout publishes a whole capture that started after its `HEAD` moved, each linked
+//! worktree that lies over a base rebases onto that publication, and drops the old base once
+//! its own index replaced it. A worktree whose index was derived under other inputs, such as
+//! another language selection in its own `rift.toml`, keeps the base it holds. The main
+//! checkout's uncommitted edits publish its own index and rebase no worktree.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,12 +30,23 @@ pub(crate) struct PeerIndexes {
     /// The checkout asked first, when it serves: the main worktree.
     authority_root: Arc<Path>,
     published: Arc<Mutex<BTreeMap<PathBuf, ServedCheckout>>>,
-    /// The commit the main checkout's `HEAD` named when the worktrees last took its
-    /// publication as their base, or when one first did.
-    head: Arc<Mutex<Option<String>>>,
+    heads: Arc<Mutex<MainHeads>>,
     /// Held by the one preparation that derives its whole index. A checkout admitted
     /// beside it waits here and then takes that index, instead of deriving a second one.
     whole: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The commits the main checkout's `HEAD` named as two of its captures started.
+///
+/// Git moves `HEAD` once it wrote the files, so a whole capture that started at a commit
+/// holds all of its files. One that started before the move can hold a part of them,
+/// whatever `HEAD` names by the time it publishes.
+#[derive(Debug, Default)]
+struct MainHeads {
+    /// The last whole capture the main checkout published.
+    published: Option<String>,
+    /// The capture behind the publication the worktrees last took as their base.
+    based: Option<String>,
 }
 
 /// One served checkout: the state it publishes and the validation that observes its tree.
@@ -60,7 +71,7 @@ impl PeerIndexes {
         Self {
             authority_root: Arc::from(authority_root),
             published: Arc::default(),
-            head: Arc::default(),
+            heads: Arc::default(),
             whole: Arc::default(),
         }
     }
@@ -133,8 +144,10 @@ impl PeerIndexes {
         if root == &*self.authority_root {
             return None;
         }
+        // Before the base is read: a publication that lands in between then finds another
+        // commit recorded, and is offered to this worktree too.
+        self.record_base_taken();
         let base = self.main_base().await?;
-        self.record_head_once().await;
         Some((base, self.authority_root.to_path_buf()))
     }
 
@@ -155,46 +168,65 @@ impl PeerIndexes {
         Some(rift_index::WorkspaceBase::new(generation, index))
     }
 
-    /// Records the commit the main checkout's `HEAD` names, unless one is recorded.
-    async fn record_head_once(&self) {
-        if self.recorded_head().is_some() {
-            return;
-        }
-        let head = main_head(&self.authority_root).await;
-        let mut recorded = self.head.lock().unwrap_or_else(PoisonError::into_inner);
-        if recorded.is_none() {
-            *recorded = head;
+    fn locked_heads(&self) -> std::sync::MutexGuard<'_, MainHeads> {
+        self.heads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that a worktree takes the main checkout's publication as its base, unless
+    /// the worktrees already hold one: the next one offered to them then replaces both.
+    fn record_base_taken(&self) {
+        let mut held = self.locked_heads();
+        let heads = &mut *held;
+        if heads.based.is_none() {
+            heads.based.clone_from(&heads.published);
         }
     }
 
-    fn recorded_head(&self) -> Option<String> {
-        self.head
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    /// The commit `HEAD` names as a capture of the checkout at `root` starts, when that is
+    /// the main checkout; its publication hands it to [`Self::main_published`].
+    pub(crate) async fn head_at_capture(&self, root: &Path) -> Option<String> {
+        if root != &*self.authority_root {
+            return None;
+        }
+        main_head(root).await
     }
 
-    /// Called after the checkout at `root` published. When it is the main checkout and its
-    /// `HEAD` names another commit than the one the worktrees took a base at, every linked
-    /// worktree that lies over a base takes this publication as its base: it rebases when
-    /// its supervisor runs, and lets go of the base it held.
+    /// Called as the initial preparation of the checkout at `root` starts, before it reads
+    /// a file. The index the main checkout then publishes is the first one a worktree can
+    /// take as its base.
+    pub(crate) async fn preparation_started(&self, root: &Path) {
+        if let Some(head) = self.head_at_capture(root).await {
+            self.locked_heads().published = Some(head);
+        }
+    }
+
+    /// Whether the worktrees hold a base captured at another commit than `head`.
+    pub(crate) fn bases_differ_from(&self, head: &str) -> bool {
+        self.locked_heads()
+            .based
+            .as_deref()
+            .is_some_and(|based| based != head)
+    }
+
+    /// Called after the checkout at `root` published a whole capture that started at the
+    /// commit `head`. When it is the main checkout and the worktrees hold a base captured at
+    /// another commit, every linked worktree that lies over a base takes this publication as
+    /// its base: it rebases when its supervisor runs, and lets go of the base it held.
     ///
-    /// A publication under the same `HEAD`, such as one that holds the main checkout's
-    /// uncommitted edits, rebases no worktree.
-    pub(crate) async fn main_published(&self, root: &Path) {
-        if root != &*self.authority_root || self.recorded_head().is_none() {
+    /// A publication captured at the same commit, such as one that holds the main
+    /// checkout's uncommitted edits, rebases no worktree.
+    pub(crate) async fn main_published(&self, root: &Path, head: String) {
+        if root != &*self.authority_root {
             return;
         }
-        let Some(head) = main_head(&self.authority_root).await else {
-            return;
-        };
-        if self.recorded_head().as_deref() == Some(head.as_str()) {
+        self.locked_heads().published = Some(head.clone());
+        if !self.bases_differ_from(&head) {
             return;
         }
         let Some(base) = self.main_base().await else {
             return;
         };
-        *self.head.lock().unwrap_or_else(PoisonError::into_inner) = Some(head);
+        self.locked_heads().based = Some(head);
         for (root, served) in self.served() {
             if root == *self.authority_root {
                 continue;
@@ -501,6 +533,142 @@ mod tests {
             before.file_count() - 1,
             "one file is parsed"
         );
+        Ok(())
+    }
+
+    /// Git moves the main checkout's `HEAD` while a capture that holds a part of the
+    /// commit's files runs. Its publication is no base for the worktree; the one captured
+    /// at the new `HEAD` is.
+    #[tokio::test]
+    async fn a_publication_captured_before_the_head_move_is_replaced_by_the_complete_one()
+    -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+        let asked = linked.validation.observed_epoch();
+
+        std::fs::write(main.root.join("wide.rs"), "pub fn maple() {}\n")?;
+        main.validation.observe_whole_workspace()?;
+        let capture = |root: &Path, limits, request: &RebuildRequest| {
+            let candidate = build_workspace_candidate(root, limits, request)?;
+            std::fs::write(root.join("fresh.rs"), "pub fn fresh() {}\n")
+                .expect("the commit's last file is written after the capture");
+            commit_all(root, "main moves");
+            Ok(candidate)
+        };
+        assert_eq!(rebuilt(&main, capture).await?, RebuildOutcome::Published);
+        let partial = held(&main).await;
+        assert!(!partial.symbols("maple")?.is_empty());
+        assert!(partial.symbols("fresh")?.is_empty());
+        assert_eq!(
+            linked.validation.observed_epoch(),
+            asked,
+            "a capture that started before the HEAD move is no new base"
+        );
+
+        main.validation.observe_whole_workspace()?;
+        assert_rebases_onto_the_complete_publication(&main, &linked).await
+    }
+
+    /// The events of a commit arrive one by one, so a capture that starts at the new `HEAD`
+    /// can name a part of its files. Its publication is no base for the worktree; the whole
+    /// capture it asks for is.
+    #[tokio::test]
+    async fn a_publication_of_named_paths_at_a_new_head_is_replaced_by_the_complete_one()
+    -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let asked = linked.validation.observed_epoch();
+
+        std::fs::write(main.root.join("wide.rs"), "pub fn maple() {}\n")?;
+        std::fs::write(main.root.join("fresh.rs"), "pub fn fresh() {}\n")?;
+        commit_all(&main.root, "main moves");
+        main.validation
+            .observe_paths([ProjectPath::new("wide.rs")?])?;
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        assert!(held(&main).await.symbols("fresh")?.is_empty());
+        assert_eq!(
+            linked.validation.observed_epoch(),
+            asked,
+            "a capture of named paths is no new base"
+        );
+        assert_rebases_onto_the_complete_publication(&main, &linked).await
+    }
+
+    /// Runs the whole capture the main checkout owes at its new `HEAD`, then the rebuild the
+    /// linked worktree owes after it: the worktree lies over the publication that holds
+    /// `fresh.rs`.
+    async fn assert_rebases_onto_the_complete_publication(
+        main: &IndexSupervisorContext,
+        linked: &IndexSupervisorContext,
+    ) -> TestResult {
+        let asked = linked.validation.observed_epoch();
+        assert_eq!(
+            rebuilt(main, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        let complete = held(main).await;
+        assert!(!complete.symbols("fresh")?.is_empty());
+        assert!(
+            linked.validation.observed_epoch() > asked,
+            "the whole capture at the new HEAD asks the worktree to rebase"
+        );
+        assert_eq!(
+            rebuilt(linked, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        assert!(lies_over(held(linked).await.as_ref(), &complete));
+        Ok(())
+    }
+
+    /// A worktree admitted after the main checkout's `HEAD` moved and before its new
+    /// publication takes the old one as its base, and rebases once the new one is there.
+    #[tokio::test]
+    async fn a_worktree_admitted_between_the_head_move_and_its_publication_rebases() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let first = held(&main).await;
+        std::fs::write(main.root.join("wide.rs"), "pub fn maple() {}\n")?;
+        commit_all(&main.root, "main moves");
+        prepare_initial_workspace(&linked).await?;
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+        let asked = linked.validation.observed_epoch();
+
+        main.validation.observe_whole_workspace()?;
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        assert!(
+            linked.validation.observed_epoch() > asked,
+            "the publication of the new HEAD asks the worktree to rebase"
+        );
+        assert_eq!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        assert!(lies_over(held(&linked).await.as_ref(), &held(&main).await));
         Ok(())
     }
 

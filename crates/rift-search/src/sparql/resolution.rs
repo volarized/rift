@@ -6,7 +6,7 @@
 //! IRI names one candidate: joins, paths, projection, `DISTINCT` and forwarded variables
 //! agree on it through the evaluator's own term equality.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::dataset::candidate_iri;
 use oxrdf::dataset::CanonicalizationAlgorithm;
@@ -142,7 +142,7 @@ impl<'a> Resolutions<'a> {
         run: impl Fn(&Query, &[GraphName]) -> Result<GraphAnswer, E>,
     ) -> Result<Result<GraphAnswer, SymbolUnavailableReason>, E> {
         let (unsliced, offset, limit) = query.unsliced();
-        let mut observed = HashMap::<Row, (usize, BTreeSet<usize>)>::new();
+        let mut observed = BTreeMap::<Row, (usize, BTreeSet<usize>)>::new();
         let mut rows = Vec::new();
         let mut variables = Vec::new();
         let worlds = std::iter::once(&self.every).chain(self.viable.iter().map(|(_, held)| held));
@@ -255,8 +255,8 @@ fn holds(set: &BTreeSet<OccurrenceCandidate>, picks: &Picks<'_>) -> bool {
     })
 }
 
-fn tally(rows: &[Row]) -> HashMap<&Row, usize> {
-    let mut counts = HashMap::new();
+fn tally(rows: &[Row]) -> BTreeMap<&Row, usize> {
+    let mut counts = BTreeMap::new();
     for row in rows {
         *counts.entry(row).or_default() += 1;
     }
@@ -273,7 +273,9 @@ fn agree(left: &GraphAnswer, right: &GraphAnswer) -> bool {
     };
     match (left, right) {
         (GraphAnswer::Solutions(left), GraphAnswer::Solutions(right)) => {
-            left.variables == right.variables && tally(&left.rows) == tally(&right.rows)
+            left.variables == right.variables
+                && left.rows.len() == right.rows.len()
+                && (left.rows == right.rows || tally(&left.rows) == tally(&right.rows))
         }
         (GraphAnswer::Graph(left), GraphAnswer::Graph(right)) => {
             canonical(left) == canonical(right)

@@ -21,6 +21,8 @@ pub(crate) struct ContextWorktree {
     branch: Option<String>,
     head: Option<String>,
     created: Option<std::time::SystemTime>,
+    /// Why Git cannot read the checkout's `HEAD`.
+    unreadable: Option<String>,
 }
 
 impl ContextWorktree {
@@ -35,6 +37,7 @@ impl ContextWorktree {
                 .head()
                 .map(rift_history::ResolvedRevision::commit_id),
             created: worktree.created(),
+            unreadable: worktree.unreadable().map(str::to_owned),
         }
     }
 
@@ -46,6 +49,7 @@ impl ContextWorktree {
             branch: None,
             head: None,
             created: None,
+            unreadable: None,
         }
     }
 
@@ -67,6 +71,13 @@ impl ContextWorktree {
     /// The full commit id `HEAD` names; `None` on an unborn branch or unversioned.
     pub(crate) fn head(&self) -> Option<&str> {
         self.head.as_deref()
+    }
+
+    /// The root folder as an answer or an error prints it.
+    fn printed_root(&self) -> String {
+        rift_core::without_verbatim_prefix(&self.root)
+            .display()
+            .to_string()
     }
 
     fn context_value(&self) -> String {
@@ -152,22 +163,13 @@ impl ResolvedContext {
         };
         AnswerContext {
             value: self.context.clone(),
-            worktree: self.worktree.root.display().to_string(),
+            worktree: self.worktree.printed_root(),
             branch,
             head,
             reference,
             commit,
         }
     }
-}
-
-/// The number of checkouts of the repository that holds `root`: its main worktree and each
-/// linked worktree Git lists. A folder outside Git, or a repository Git cannot list, has one.
-pub(crate) fn checkout_count(root: &Path) -> usize {
-    Repository::open(root)
-        .ok()
-        .and_then(|repository| repository.worktrees().ok())
-        .map_or(1, |worktrees| worktrees.len().max(1))
 }
 
 /// The worktrees of a repository with several, as live addresses of its answers name them.
@@ -402,8 +404,8 @@ pub(crate) fn address_folders(start: &Path, value: &mut serde_json::Value) {
 /// `context_worktree_unknown` with one row per worktree for a worktree the
 /// repository does not have, `context_profile_unknown` for a profile `rift.toml` does not
 /// define, a history refusal for a revision that names no commit or for `revision` or
-/// `staged` outside Git, and a storage or configuration refusal when the repository or
-/// `rift.toml` cannot be read.
+/// `staged` outside Git, and a storage or configuration refusal when the repository, the
+/// `HEAD` of the worktree the context names, or `rift.toml` cannot be read.
 pub(crate) fn resolve_context(
     start: &Path,
     context: &ReadContext,
@@ -424,6 +426,12 @@ pub(crate) fn resolve_context(
         Err(_) => vec![ContextWorktree::unversioned(canonical(start)?)],
     };
     let worktree = select_worktree(&worktrees, context.worktree())?.clone();
+    if let Some(cause) = &worktree.unreadable {
+        return errors::history::storage()
+            .operation(format!("read HEAD of {}", worktree.context_value()))
+            .detail(cause)
+            .fail();
+    }
     let reads = match (context.revision(), context.staged()) {
         (None, false) => ContextReads::Live,
         (None, true) => ContextReads::Staged {
@@ -518,7 +526,7 @@ pub(crate) fn worktree_rows(worktrees: &[ContextWorktree]) -> String {
         .map(|worktree| {
             (
                 format!("context: {}", worktree.context_value()),
-                worktree.root.display().to_string(),
+                worktree.printed_root(),
                 worktree.branch().unwrap_or(DETACHED),
             )
         })

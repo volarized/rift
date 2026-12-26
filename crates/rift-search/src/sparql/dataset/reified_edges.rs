@@ -1,8 +1,6 @@
 //! Reifiers for the target coordinates of physical symbol uses.
 
-use std::mem::{Discriminant, discriminant};
-
-use oxrdf::{BlankNode, GraphNameRef, Literal, Triple, vocab::rdf};
+use oxrdf::{BlankNode, GraphNameRef, Literal, NamedNode, Triple, vocab::rdf};
 use rift_error::RiftError;
 use rift_protocol::producer::FactProducer;
 use rift_protocol::read::{Edge, EdgeDerivation, EdgeProvider, SourceUnitSpan};
@@ -11,15 +9,16 @@ use rift_protocol::revision::Revision;
 use super::{GraphDatasetBuilder, GraphFact, RevisionIri, SymbolRelation, TripleWriter};
 use crate::sparql::{EdgeReification, VocabularyProperty as Property};
 
-#[derive(Debug, Eq, Hash, PartialEq)]
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct EdgeEvidence {
-    relation: Triple,
+    /// The source, the property and the target of the relation.
+    relation: (NamedNode, NamedNode, NamedNode),
     occurrence: Option<(String, u64, u64)>,
     target_source: Option<(String, u64, u64)>,
     target_revision: Option<Revision>,
     derivation: &'static str,
     confidence: Option<u64>,
-    providers: Vec<Discriminant<EdgeProvider>>,
+    providers: std::collections::BTreeSet<EdgeProvider>,
     producer: Option<FactProducer>,
 }
 
@@ -52,17 +51,18 @@ impl GraphDatasetBuilder {
         let mut out = TripleWriter::default();
         let source = out.symbol(&edge.from)?;
         let target = out.symbol(&edge.to)?;
-        let relation = Triple::new(source, relation.property().iri(), target);
+        let property = relation.property().iri();
+        let relation = Triple::new(source.clone(), property.clone(), target.clone());
         out.0.push(relation.clone());
 
         let evidence = EdgeEvidence {
-            relation,
+            relation: (source, property, target),
             occurrence: edge.occurrence.as_ref().map(span_key),
             target_source: target_source.map(span_key),
             target_revision: target_revision.cloned(),
             derivation: derivation_name(edge.derivation),
             confidence: edge.confidence.map(f64::to_bits),
-            providers: edge.providers.iter().map(discriminant).collect(),
+            providers: edge.providers.clone(),
             producer: edge.producer.clone(),
         };
         let known = self.edge_reifiers.get(&evidence).copied();
@@ -72,8 +72,7 @@ impl GraphDatasetBuilder {
         out.edge_annotations(&node, edge, selection, target_source, target_revision)?;
         let annotated = out.0.len() > before;
         if annotated {
-            out.0
-                .push(Triple::new(node, rdf::REIFIES, evidence.relation.clone()));
+            out.0.push(Triple::new(node, rdf::REIFIES, relation));
         }
         self.insert_triples(out.0, GraphNameRef::DefaultGraph);
         if annotated && known.is_none() {

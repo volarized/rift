@@ -47,6 +47,7 @@ use rmcp::{
 };
 use semver::Version;
 
+use crate::checkout_watch::{CheckoutWatch, ListenStreams};
 #[cfg(test)]
 use crate::election::probe;
 use crate::election::{ElectionObservation, ServerPresence, StaleReason, observe, presence_field};
@@ -291,23 +292,29 @@ where
     Transport: rmcp::transport::IntoTransport<RoleServer, TransportError, Adapter>,
     TransportError: std::error::Error + Send + Sync + 'static,
 {
-    let root = Arc::clone(&proxy.root);
-    let service = crate::output::ServedResults(proxy)
-        .serve(transport)
-        .await
-        .map_err(|error| {
-            errors::mcp::proxy_initialization_failed()
-                .source(error)
-                .error()
-        })?;
+    let checkouts = CheckoutWatch::of(&proxy.root).await;
+    // Taken before the client can list the tools, so no crossing after its listing is lost.
+    let several = checkouts.several();
+    let served = crate::output::ServedResults {
+        service: proxy,
+        streams: ListenStreams::new(Arc::clone(&checkouts)),
+    };
+    let service = served.serve(transport).await.map_err(|error| {
+        errors::mcp::proxy_initialization_failed()
+            .source(error)
+            .error()
+    })?;
     // A client that opened with `initialize` gets the notification on its connection. One
     // on the 2026-07-28 protocol gets it on the `subscriptions/listen` stream it opens.
     let peer = service.peer().clone();
     let watcher = peer.peer_info().is_some().then(|| {
-        tokio::spawn(watch_checkouts(root, CHECKOUT_POLL_INTERVAL, move || {
-            let peer = peer.clone();
-            async move { peer.notify_tool_list_changed().await.is_ok() }
-        }))
+        tokio::spawn(async move {
+            let changed = move || {
+                let peer = peer.clone();
+                async move { peer.notify_tool_list_changed().await.is_ok() }
+            };
+            checkouts.report(several, changed).await;
+        })
     });
     rift_tracing::info!(
         component = "mcp",
@@ -329,69 +336,6 @@ where
         "MCP proxy stopped"
     );
     outcome
-}
-
-/// How often a connection looks at the number of checkouts of its repository.
-const CHECKOUT_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Calls `changed` each time the repository that holds `root` crosses between one checkout
-/// and several, looked at every `interval`: `tools/list` then lists `context` as required,
-/// or optional again, so the client reads the tools again. Ends when `changed` answers
-/// `false`, the connection being closed.
-async fn watch_checkouts<Changed, Sent>(root: Arc<Path>, interval: Duration, mut changed: Changed)
-where
-    Changed: FnMut() -> Sent,
-    Sent: std::future::Future<Output = bool>,
-{
-    let count = |root: Arc<Path>| async move {
-        tokio::task::spawn_blocking(move || crate::context::checkout_count(&root))
-            .await
-            .ok()
-    };
-    let Some(mut several) = count(Arc::clone(&root)).await.map(|count| count > 1) else {
-        return;
-    };
-    let mut ticks = tokio::time::interval(interval);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticks.tick().await;
-    loop {
-        ticks.tick().await;
-        let Some(now) = count(Arc::clone(&root)).await.map(|count| count > 1) else {
-            continue;
-        };
-        if now != several {
-            several = now;
-            if !changed().await {
-                return;
-            }
-        }
-    }
-}
-
-/// What a `subscriptions/listen` request gets of what it asks for: changes of the tool
-/// list, the one list that changes while a server runs.
-pub(crate) fn served_subscription() -> SubscriptionFilter {
-    SubscriptionFilter::builder().tools_list_changed().build()
-}
-
-/// Serves one acknowledged `subscriptions/listen` stream of the repository that holds
-/// `root`: it carries `notifications/tools/list_changed` each time [`watch_checkouts`]
-/// reports a crossing, when the client asked for it. Ends when the client leaves the
-/// stream or the server stops.
-pub(crate) async fn listen_to_checkouts(root: Arc<Path>, subscription: SubscriptionContext) {
-    if subscription.accepted().tools_list_changed != Some(true) {
-        subscription.cancelled().await;
-        return;
-    }
-    let sink = subscription.sink().clone();
-    let watched = watch_checkouts(root, CHECKOUT_POLL_INTERVAL, move || {
-        let sink = sink.clone();
-        async move { sink.notify_tool_list_changed().await.is_ok() }
-    });
-    tokio::select! {
-        () = subscription.cancelled() => {}
-        () = watched => {}
-    }
 }
 
 /// Maps a service quit reason to its outcome.
@@ -1980,14 +1924,24 @@ impl ServerHandler for RiftProxy {
         &self,
         _requested: &SubscriptionFilter,
     ) -> Option<SubscriptionFilter> {
-        Some(served_subscription())
+        Some(crate::checkout_watch::served_subscription())
     }
 
     /// Serves the stream here: the proxy looks at the checkouts itself, so the stream
     /// outlives a workspace server that stops while idle.
     async fn listen(&self, subscription: SubscriptionContext) -> Result<(), ErrorData> {
-        listen_to_checkouts(Arc::clone(&self.root), subscription).await;
-        Ok(())
+        let Some(streams) = subscription
+            .request_context()
+            .extensions
+            .get::<ListenStreams>()
+            .cloned()
+        else {
+            return Err(ErrorData::internal_error(
+                "the stream was opened outside the connection that serves it",
+                None,
+            ));
+        };
+        streams.serve(subscription).await
     }
 
     /// Answers with this proxy's advertisement, whose instructions it built at start, so
@@ -3126,8 +3080,8 @@ mod tests {
             .err()
             .ok_or("a call without context is refused")?;
         assert_eq!(refused.slug().as_str(), "rift.server.context_required");
-        let main_folder = main.display().to_string();
-        let agent_folder = agent.display().to_string();
+        let main_folder = rift_history::fixture::printed_folder(&main);
+        let agent_folder = rift_history::fixture::printed_folder(&agent);
         let width = main_folder.len().max(agent_folder.len());
         assert_eq!(
             refused.message(),
@@ -3239,7 +3193,7 @@ mod tests {
             unknown.message(),
             format!(
                 "There is no project other registered in rift.toml. Registered projects are:\n\ncontext: project=sample  | {}",
-                sample.display()
+                rift_history::fixture::printed_folder(&sample)
             )
         );
         let profile = proxy
@@ -3358,8 +3312,8 @@ mod tests {
             .iter()
             .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
             .collect::<String>();
-        let main_folder = main.display().to_string();
-        let agent_folder = agent.display().to_string();
+        let main_folder = rift_history::fixture::printed_folder(&main);
+        let agent_folder = rift_history::fixture::printed_folder(&agent);
         let width = main_folder.len().max(agent_folder.len());
         assert_eq!(
             text,
@@ -3376,44 +3330,58 @@ mod tests {
         Ok(())
     }
 
-    /// The watcher of a connection reports the crossing from one checkout to several when a
-    /// worktree is added, and back when it is removed; a look that finds no change sends
-    /// nothing.
-    ///
-    /// The clock is paused: it moves only while no look runs, so the watcher has counted the
-    /// checkouts once before the first wait ends, however slow the machine is.
-    #[tokio::test(start_paused = true)]
-    async fn the_checkout_watcher_reports_a_worktree_added_and_removed() -> TestResult {
+    /// A connection keeps a bounded number of `subscriptions/listen` streams: one more ends
+    /// with an error, and streams the client leaves make room.
+    #[tokio::test]
+    async fn a_connection_keeps_a_bounded_number_of_listen_streams() -> TestResult {
+        use crate::checkout_watch::LISTEN_STREAMS_MAX;
+        use rmcp::ClientServiceExt as _;
+
         let directory = tempfile::tempdir()?;
-        let main = directory.path().canonicalize()?;
-        rift_history::fixture::init(&main);
-        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
-        rift_history::fixture::commit_all(&main, "add library");
-        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let watcher = tokio::spawn(super::watch_checkouts(
-            Arc::from(main.as_path()),
-            Duration::from_millis(20),
-            move || {
-                let sent = sent.clone();
-                async move { sent.send(()).is_ok() }
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+        let (proxy_half, client_half) = tokio::io::duplex(64 * 1024);
+        let connection = tokio::spawn(serve_connection(proxy, proxy_half));
+        let client = Box::pin(().serve_with_lifecycle(
+            client_half,
+            rmcp::ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             },
-        ));
-        let quiet = tokio::time::timeout(Duration::from_millis(200), received.recv()).await;
-        assert!(quiet.is_err(), "one checkout and no change send nothing");
+        ))
+        .await?;
+        let tools = rmcp::model::SubscriptionFilter::builder()
+            .tools_list_changed()
+            .build();
+        let mut streams = Vec::with_capacity(LISTEN_STREAMS_MAX + 1);
+        for _ in 0..=LISTEN_STREAMS_MAX {
+            streams.push(client.peer().listen(tools.clone()).await?);
+        }
+        let ends = streams.iter_mut().map(|stream| Box::pin(stream.next()));
+        let (ended, _, open) = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures_util::future::select_all(ends),
+        )
+        .await?;
+        assert!(
+            matches!(&ended, Err(ServiceError::McpError(error))
+                if error.message.contains(&LISTEN_STREAMS_MAX.to_string())),
+            "{ended:?}"
+        );
+        assert_eq!(open.len(), LISTEN_STREAMS_MAX);
+        drop(open);
+        drop(streams);
 
-        let linked_parent = tempfile::tempdir()?;
-        let agent = linked_parent.path().join("agent-a");
-        let agent_path = agent.to_str().ok_or("temporary path is UTF-8")?;
-        rift_history::fixture::git(&main, &["worktree", "add", "-q", "--detach", agent_path]);
-        tokio::time::timeout(Duration::from_secs(10), received.recv())
-            .await?
-            .ok_or("list_changed after the worktree was added")?;
-
-        rift_history::fixture::git(&main, &["worktree", "remove", "--force", agent_path]);
-        tokio::time::timeout(Duration::from_secs(10), received.recv())
-            .await?
-            .ok_or("list_changed after the worktree was removed")?;
-        watcher.abort();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut stream = client.peer().listen(tools.clone()).await?;
+                let wait = Duration::from_millis(200);
+                if tokio::time::timeout(wait, stream.next()).await.is_err() {
+                    return Ok::<_, ServiceError>(());
+                }
+            }
+        })
+        .await??;
+        client.cancel().await?;
+        connection.abort();
         Ok(())
     }
 

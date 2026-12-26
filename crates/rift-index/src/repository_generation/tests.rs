@@ -1526,7 +1526,7 @@ fn a_workspace_publication_finishes_its_artifact_and_row_steps() -> TestResult {
             super::RepositoryLexicalBounds {
                 unit_bytes_max: 65_536,
             },
-            None,
+            super::PublicationWork::default(),
         ),
         false,
         None,
@@ -1609,5 +1609,503 @@ fn structural_scopes_share_seed_locks_and_keep_distinct_policies_independent() -
     assert_ne!(first.seed_scope()?, other.seed_scope()?);
     let _first = first.claim_commit_seed(&|| false)?;
     let _other = other.claim_commit_seed(&|| false)?;
+    Ok(())
+}
+
+/// Bounds that write every file in a transaction of its own.
+const ONE_FILE_PER_TRANSACTION: super::TransactionBounds = super::TransactionBounds {
+    units_max: 1,
+    bytes_max: usize::MAX,
+};
+
+/// What a reader finds in the published generation of `policy`: its stored files, its
+/// document count and its ranking.
+type Served = (
+    std::collections::BTreeMap<ProjectPath, super::GenerationEntry>,
+    Vec<Option<super::StoredFile>>,
+    i64,
+    Vec<crate::LexicalMatch>,
+);
+
+fn served(root: &Path, policy: &str) -> Result<Served, Box<dyn std::error::Error>> {
+    let store = view(root, policy)?;
+    let head = store.head()?.ok_or("published generation")?;
+    let inventory = store.inventory(head.id, 64)?;
+    let files = inventory
+        .keys()
+        .map(|path| store.file(head.id, path))
+        .collect::<Result<_, _>>()?;
+    let ranked = store.search_lexical(
+        head.id,
+        &ParsedQuery::parse("open close notes")?,
+        QueryPhase::Broad,
+        None,
+    )?;
+    Ok((
+        inventory,
+        files,
+        documents(&store, head.id)?,
+        ranked.into_matches(),
+    ))
+}
+
+fn documents(store: &RepositoryView, generation: i64) -> Result<i64, rift_error::RiftError> {
+    store.read("read document count", |db| {
+        db.query_row(
+            "SELECT documents FROM repo_generations WHERE id=?1",
+            [generation],
+            |row| row.get(0),
+        )
+    })
+}
+
+/// Counts the write turns a publication waits for: it gives its capacity back before each.
+#[derive(Debug, Default)]
+struct CountedTurns(std::sync::atomic::AtomicUsize);
+
+impl super::WorkCapacity for CountedTurns {
+    fn give_back(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take(&self) -> Result<(), rift_error::RiftError> {
+        Ok(())
+    }
+}
+
+/// A first index, an edit with a removal, and a full rewrite answer the same whether each
+/// is written in one transaction or staged file by file.
+#[test]
+fn a_staged_publication_answers_as_one_transaction_does() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(root.join("open.rs"), "pub fn open() {}\n")?;
+    std::fs::write(root.join("close.rs"), "pub fn close() {}\n")?;
+    std::fs::write(root.join("notes.md"), "# Notes\n\nopen and close\n")?;
+    commit_all(root, "base");
+    let visibility = SourceVisibility::default();
+    let publish = |refresh: bool| -> Result<(), Box<dyn std::error::Error>> {
+        let index = crate::WorkspaceIndex::build(
+            root,
+            crate::WorkspaceIndexLimits::default(),
+            &visibility,
+            &TextFileInclusion::default(),
+        )?;
+        let mut turns = Vec::new();
+        for (policy, transaction) in [
+            ("whole", super::TransactionBounds::default()),
+            ("staged", ONE_FILE_PER_TRANSACTION),
+        ] {
+            let taken = std::sync::Arc::new(CountedTurns::default());
+            let capacity: std::sync::Arc<dyn super::WorkCapacity> =
+                std::sync::Arc::<CountedTurns>::clone(&taken);
+            assert!(index.publish_repository_generation_on(
+                policy,
+                (
+                    super::RepositoryLexicalBounds {
+                        unit_bytes_max: 65_536,
+                    },
+                    super::PublicationWork {
+                        capacity: Some(&capacity),
+                        transaction,
+                        ..super::PublicationWork::default()
+                    },
+                ),
+                refresh,
+                None,
+                (&visibility, 1),
+                (&std::sync::Arc::default(), &|| false),
+            )?);
+            turns.push(taken.0.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        // Three files change each time: one transaction starts the stage, three fill it and
+        // one publishes it, where the other policy takes one.
+        assert_eq!(turns[1], turns[0] + 4, "the second policy is staged");
+        Ok(())
+    };
+    publish(false)?;
+    let first = served(root, "staged")?;
+    assert_eq!(first, served(root, "whole")?);
+    assert!(!first.3.is_empty());
+
+    std::fs::write(root.join("open.rs"), "pub fn open() -> u8 { 1 }\n")?;
+    std::fs::write(root.join("added.rs"), "pub fn open_again() {}\n")?;
+    std::fs::remove_file(root.join("close.rs"))?;
+    publish(false)?;
+    let edited = served(root, "staged")?;
+    assert_eq!(edited, served(root, "whole")?);
+    assert_ne!(edited, first);
+
+    publish(true)?;
+    assert_eq!(served(root, "staged")?, edited);
+    assert_eq!(served(root, "whole")?, edited);
+    let db = Connection::open(&view(root, "staged")?.store.path)?;
+    assert_eq!(rows(&db, "repo_stages")?, 0);
+    Ok(())
+}
+
+/// Compaction between two transactions of a staged generation keeps its rows and its base;
+/// a generation its writer left is deleted.
+#[test]
+fn compaction_keeps_a_staged_generation_and_deletes_an_abandoned_one() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let (a, b, c) = (
+        ProjectPath::new("a")?,
+        ProjectPath::new("b")?,
+        ProjectPath::new("c")?,
+    );
+    let wait = super::BusyWait::new(&|| false);
+    let base = view.publish_commit("base", None, &[put(&c, "c0")])?;
+    let stage = view
+        .stage((None, Some(base.id)), ("first", None), 2, &wait)?
+        .ok_or("the checkout has no head yet")?;
+    assert!(stage.write(&[put(&a, "a0")], &wait)?);
+    // The commit is released, so the stage alone keeps its base.
+    view.retain_commits(&BTreeSet::new())?;
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    assert_eq!(view.head()?, None, "a staged generation is no head");
+    assert!(stage.write(&[put(&b, "b0")], &wait)?);
+    let head = published(stage.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_eq!(view.head()?, Some(head.clone()));
+    let inventory = view.inventory(head.id, 8)?;
+    assert_eq!(inventory.keys().collect::<Vec<_>>(), [&a, &b, &c]);
+    let stored = view.file(head.id, &a)?.ok_or("the first staged file")?;
+    assert_eq!(stored.source, "a0");
+    assert_eq!(
+        stored.semantic.as_deref(),
+        Some(b"shared semantic facts".as_slice())
+    );
+    let db = Connection::open(&view.store.path)?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM repo_paths WHERE lexical NOT IN
+                (SELECT id FROM repo_lexical_projections)",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        0
+    );
+
+    let left = view
+        .stage((Some(head.id), Some(head.id)), ("second", None), 1, &wait)?
+        .ok_or("the head is current")?;
+    assert!(left.write(&[put(&a, "a1")], &wait)?);
+    drop(left);
+    assert_eq!(rows(&db, "repo_stages")?, 1);
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    assert_eq!(rows(&db, "repo_stages")?, 0);
+    assert_eq!(rows(&db, "repo_generations")?, 1);
+    assert_eq!(view.inventory(head.id, 8)?, inventory);
+    Ok(())
+}
+
+fn lexical_payload(path: &ProjectPath, documents: usize) -> Result<Vec<u8>, serde_json::Error> {
+    let records = (0..documents)
+        .map(|index| crate::lexical::LexicalDocumentRecord {
+            identity: format!("file/{path}/{index}"),
+            path: path.as_str().to_owned(),
+            kind: "text_file".to_owned(),
+            byte_length: 1,
+            byte_offset: Some(0),
+            name: Some(format!("name{index}")),
+            qualified_name: None,
+            identifier_terms: None,
+            signature: None,
+            documentation: None,
+            file_content: Some("x".to_owned()),
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&records)
+}
+
+fn change<'a>(path: &'a ProjectPath, text: &'a str, lexical: &'a [u8]) -> GenerationChange<'a> {
+    GenerationChange {
+        path,
+        file: Some(GenerationFile {
+            lexical: Some(lexical),
+            ..GenerationFile::source(text, crate::test_capture(text), false)
+        }),
+    }
+}
+
+/// A commit lands while a full rewrite of the same checkout is staged. The rewrite goes
+/// over it, without the path it replaced and the path it removed.
+#[test]
+fn a_full_rewrite_leaves_out_the_paths_a_later_commit_wrote() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let paths = ["a", "b", "c"]
+        .into_iter()
+        .map(ProjectPath::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let payloads = |documents: usize| {
+        paths
+            .iter()
+            .map(|path| lexical_payload(path, documents))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let wait = super::BusyWait::new(&|| false);
+    let (one, two, three) = (payloads(1)?, payloads(2)?, payloads(3)?);
+    let first = published(
+        view.publish(
+            None,
+            None,
+            "first",
+            Some("commit-1"),
+            &paths
+                .iter()
+                .zip(&one)
+                .map(|(path, lexical)| change(path, "same", lexical))
+                .collect::<Vec<_>>(),
+        )?,
+    );
+    assert_eq!(documents(&view, first.id)?, 3);
+
+    let rewrite = view
+        .stage(
+            (Some(first.id), Some(first.id)),
+            ("first", Some("commit-1")),
+            3,
+            &wait,
+        )?
+        .ok_or("the first generation is current")?;
+    assert!(rewrite.write(&[change(&paths[0], "same", &two[0])], &wait)?);
+    let later = published(view.publish(
+        Some(first.id),
+        Some(first.id),
+        "second",
+        Some("commit-2"),
+        &[
+            change(&paths[0], "edited", &three[0]),
+            GenerationChange {
+                path: &paths[2],
+                file: None,
+            },
+        ],
+    )?);
+    assert!(rewrite.write(
+        &[
+            change(&paths[1], "same", &two[1]),
+            change(&paths[2], "same", &two[2]),
+        ],
+        &wait
+    )?);
+    let head = published(rewrite.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_ne!(head.id, later.id);
+    assert_eq!(
+        (head.revision.as_str(), head.commit.as_deref()),
+        ("second", Some("commit-2"))
+    );
+    assert_eq!(view.head()?, Some(head.clone()));
+    assert_eq!(
+        view.inventory(head.id, 8)?.keys().collect::<Vec<_>>(),
+        [&paths[0], &paths[1]]
+    );
+    assert_eq!(
+        view.file(head.id, &paths[0])?.map(|file| file.source),
+        Some("edited".to_owned())
+    );
+    // Three documents of the later commit's file and two of the rewritten one.
+    assert_eq!(documents(&view, head.id)?, 5);
+
+    // A staged tree that differs from the head it started from mixes with no other.
+    let stale = view
+        .stage((Some(head.id), Some(head.id)), ("third", None), 1, &wait)?
+        .ok_or("the rewrite is current")?;
+    assert!(stale.write(&[change(&paths[1], "third", &one[1])], &wait)?);
+    let newest = published(view.publish(
+        Some(head.id),
+        Some(head.id),
+        "fourth",
+        None,
+        &[change(&paths[0], "fourth", &one[0])],
+    )?);
+    assert_eq!(
+        stale.publish(&wait, crate::repository_lexical::mark_ready)?,
+        PublishResult::Conflict
+    );
+    assert_eq!(view.head()?, Some(newest));
+    let db = Connection::open(&view.store.path)?;
+    assert_eq!(rows(&db, "repo_stages")?, 0);
+    Ok(())
+}
+
+/// Two staged generations fill at once, over the rows a third writer left behind. The next
+/// stage deletes the abandoned rows, full-text rows included, and both others publish.
+#[test]
+fn a_stage_deletes_abandoned_rows_and_leaves_a_running_stage() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let (left, running, next) = (
+        view(tmp.path(), "left")?,
+        view(tmp.path(), "running")?,
+        view(tmp.path(), "next")?,
+    );
+    let (a, b) = (ProjectPath::new("a")?, ProjectPath::new("b")?);
+    let (first, second) = (lexical_payload(&a, 2)?, lexical_payload(&b, 3)?);
+    let wait = super::BusyWait::new(&|| false);
+    let start = |view: &RepositoryView| {
+        view.stage((None, None), ("tree", None), 2, &wait)
+            .map(|stage| stage.expect("the checkout has no head yet"))
+    };
+    let abandoned = start(&left)?;
+    assert!(abandoned.write(&[change(&a, "a0", &first)], &wait)?);
+    drop(abandoned);
+    let waiting = start(&running)?;
+    assert!(waiting.write(&[change(&a, "a0", &first)], &wait)?);
+
+    let stage = start(&next)?;
+    let db = Connection::open(&next.store.path)?;
+    assert_eq!(rows(&db, "repo_stages")?, 2);
+    assert_eq!(rows(&db, "repo_lexical_projections")?, 1);
+    assert_eq!(rows(&db, "repo_lexical_documents")?, 2);
+    assert_eq!(rows(&db, "repo_lexical_fts_docsize")?, 2);
+    assert_eq!(rows(&db, "repo_lexical_trigram_docsize")?, 2);
+
+    assert!(stage.write(&[change(&a, "a0", &first)], &wait)?);
+    assert!(waiting.write(&[change(&b, "b0", &second)], &wait)?);
+    assert!(stage.write(&[change(&b, "b0", &second)], &wait)?);
+    for (view, stage) in [(&running, waiting), (&next, stage)] {
+        let head = published(stage.publish(&wait, crate::repository_lexical::mark_ready)?);
+        assert_eq!(view.head()?, Some(head.clone()));
+        assert_eq!(documents(view, head.id)?, 5);
+        assert_eq!(view.inventory(head.id, 8)?.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_write_splits_at_either_bound_and_keeps_a_large_file_alone() {
+    let bounds = super::TransactionBounds {
+        units_max: 4,
+        bytes_max: 10,
+    };
+    let runs = |costs: &[(usize, usize)]| bounds.runs(costs.to_vec(), |cost| *cost);
+    assert_eq!(runs(&[]), [Vec::new()]);
+    assert_eq!(
+        runs(&[(2, 1), (2, 1), (1, 1)]),
+        [vec![(2, 1), (2, 1)], vec![(1, 1)]]
+    );
+    assert_eq!(runs(&[(1, 6), (1, 6)]), [vec![(1, 6)], vec![(1, 6)]]);
+    assert_eq!(
+        runs(&[(1, 1), (9, 99), (1, 1)]),
+        [vec![(1, 1)], vec![(9, 99)], vec![(1, 1)]]
+    );
+}
+
+/// Records whether a publication holds its worker capacity.
+#[derive(Debug)]
+struct HeldCapacity(std::sync::atomic::AtomicBool);
+
+impl super::WorkCapacity for HeldCapacity {
+    fn give_back(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take(&self) -> Result<(), rift_error::RiftError> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A second connection holds the database's write lock when a batch begins and releases it
+/// only once that batch waits. The batch then goes through, and the generation answers as
+/// one written without the other connection does.
+#[test]
+fn a_staged_batch_waits_for_another_writer_and_answers_the_same() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let (a, b) = (ProjectPath::new("a")?, ProjectPath::new("b")?);
+    let quiet = super::BusyWait::new(&|| false);
+    // Both stores take the same captures: a second one of equal text has a stat of its own.
+    let batches = [[put(&a, "a0")], [put(&b, "b0")]];
+    let undisturbed = view(tmp.path(), "undisturbed")?;
+    let stage = undisturbed
+        .stage((None, None), ("tree", None), 2, &quiet)?
+        .ok_or("the checkout has no head yet")?;
+    assert!(stage.write(&batches[0], &quiet)?);
+    assert!(stage.write(&batches[1], &quiet)?);
+    published(stage.publish(&quiet, crate::repository_lexical::mark_ready)?);
+
+    let capacity = std::sync::Arc::new(HeldCapacity(true.into()));
+    let lent: std::sync::Arc<dyn super::WorkCapacity> =
+        std::sync::Arc::<HeldCapacity>::clone(&capacity);
+    let disturbed = view(tmp.path(), "disturbed")?.with_capacity(lent);
+    let turn = rift_core::write_turn(&disturbed.store.path);
+    let other = std::cell::RefCell::new(None::<Connection>);
+    let waited = std::cell::Cell::new(0);
+    // Called at the start of each pause, so the release follows a refused attempt.
+    let release = || {
+        waited.set(waited.get() + 1);
+        assert!(turn.try_lock().is_ok(), "a pause holds no write turn");
+        assert!(
+            !capacity.0.load(Ordering::SeqCst),
+            "a pause holds no worker capacity"
+        );
+        if let Some(other) = other.borrow_mut().take() {
+            other
+                .execute_batch("COMMIT")
+                .expect("release the write lock");
+        }
+        false
+    };
+    let wait = super::BusyWait::new(&release);
+    let stage = disturbed
+        .stage((None, None), ("tree", None), 2, &wait)?
+        .ok_or("the checkout has no head yet")?;
+    assert!(stage.write(&batches[0], &wait)?);
+    assert_eq!(waited.get(), 0);
+    super::WorkCapacity::take(capacity.as_ref())?;
+    let writer = Connection::open(&disturbed.store.path)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    *other.borrow_mut() = Some(writer);
+    assert!(stage.write(&batches[1], &wait)?);
+    assert_eq!(waited.get(), 1);
+    published(stage.publish(&wait, crate::repository_lexical::mark_ready)?);
+    assert_eq!(
+        served(tmp.path(), "disturbed")?,
+        served(tmp.path(), "undisturbed")?
+    );
+    Ok(())
+}
+
+/// A staged batch that meets another writer ends when it is cancelled, and answers the
+/// database's refusal once its waiting time is used up.
+#[test]
+fn a_staged_batch_stops_waiting_when_cancelled_or_out_of_time() -> TestResult {
+    use rift_error::errors::index::{database_failed, workspace_cancelled};
+
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = view(tmp.path(), "p")?;
+    let path = ProjectPath::new("a")?;
+    let stage = view
+        .stage(
+            (None, None),
+            ("tree", None),
+            1,
+            &super::BusyWait::new(&|| false),
+        )?
+        .ok_or("the checkout has no head yet")?;
+    let writer = Connection::open(&view.store.path)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let cancelled = stage
+        .write(&[put(&path, "a0")], &super::BusyWait::new(&|| true))
+        .expect_err("a cancelled wait ends the write");
+    assert_eq!(cancelled.slug(), workspace_cancelled::SLUG);
+    let spent = super::BusyWait::new(&|| false);
+    spent.left.set(std::time::Duration::ZERO);
+    let refused = stage
+        .write(&[put(&path, "a0")], &spent)
+        .expect_err("a wait out of time answers the refusal");
+    assert_eq!(refused.slug(), database_failed::SLUG);
+    writer.execute_batch("COMMIT")?;
+    assert!(stage.write(&[put(&path, "a0")], &super::BusyWait::new(&|| false))?);
     Ok(())
 }

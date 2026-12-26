@@ -26,6 +26,12 @@ const LAYOUT: &[&str] = &[
         PRIMARY KEY(scope,oid)
     ) WITHOUT ROWID",
     "CREATE INDEX repo_commits_generation ON repo_commits(generation)",
+    // Generations their writer has not published yet, with the change in lexical documents
+    // counted so far. No view names them, so compaction keeps them by this table.
+    "CREATE TABLE repo_stages(
+        generation INTEGER PRIMARY KEY REFERENCES repo_generations ON DELETE CASCADE,
+        documents INTEGER NOT NULL DEFAULT 0
+    )",
     "CREATE TABLE repo_payloads(
         source_key TEXT PRIMARY KEY, bytes BLOB NOT NULL
     ) WITHOUT ROWID",
@@ -129,7 +135,7 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
 
 pub(crate) fn compact(
     db: &mut Connection,
-    common_directory: &std::path::Path,
+    (database, common_directory): (&std::path::Path, &std::path::Path),
     retire: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>,
     progress: &dyn Fn(rift_protocol::lock::IndexCompactStep),
 ) -> rusqlite::Result<()> {
@@ -137,18 +143,23 @@ pub(crate) fn compact(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     retire(&tx)?;
     release_removed_checkouts(&tx, common_directory)?;
+    super::stage::release_abandoned(&tx, database)?;
     // Keep all checkout and retained commit parents visible while removing abandoned generations.
     tx.execute_batch("WITH RECURSIVE live(id) AS (
         SELECT generation FROM repo_views UNION SELECT generation FROM repo_commits
+        UNION SELECT generation FROM repo_stages
         UNION SELECT g.parent FROM repo_generations g JOIN live ON g.id=live.id WHERE g.parent IS NOT NULL
     ) DELETE FROM repo_generations WHERE id NOT IN (SELECT id FROM live);")?;
     // Fold an unpinned parent into its only child. Preserve shared ancestry across branches.
+    // A staged child still takes paths, and its count is relative to the parent it started
+    // from, so its parent stays as it is.
     let candidates = {
         let mut query = tx.prepare(
             "SELECT p.id,c.id FROM repo_generations p
             JOIN repo_generations c ON c.parent=p.id
             WHERE NOT EXISTS(SELECT 1 FROM repo_views WHERE generation=p.id)
             AND NOT EXISTS(SELECT 1 FROM repo_commits WHERE generation=p.id)
+            AND NOT EXISTS(SELECT 1 FROM repo_stages WHERE generation=c.id)
             AND NOT EXISTS(SELECT 1 FROM repo_generations s WHERE s.parent=p.id AND s.id!=c.id)
             ORDER BY p.id DESC",
         )?;

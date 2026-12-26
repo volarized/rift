@@ -729,7 +729,7 @@ pub(crate) fn rewritten_path(error: &RiftError) -> Option<&Path> {
 
 /// Opens a capture path without following a symbolic link or waiting on a pipe that
 /// replaced a regular file. The caller checks the opened handle's file type.
-fn open_capture_file(path: &Path) -> Result<fs::File, RiftError> {
+pub(crate) fn open_capture_file(path: &Path) -> Result<fs::File, RiftError> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -749,6 +749,49 @@ fn open_capture_file(path: &Path) -> Result<fs::File, RiftError> {
         }
         capture_io_error(path, error)
     })
+}
+
+/// The folders between a root and the paths of one batch, each read from the disk once.
+///
+/// A whole walk descends no folder that is a link, so a path below one lies outside the
+/// workspace, whatever the link's target holds. The root itself is never checked: a
+/// workspace may be opened through a link.
+pub(crate) struct WalkedFolders<'root> {
+    root: &'root Path,
+    linked: HashMap<PathBuf, bool>,
+}
+
+impl<'root> WalkedFolders<'root> {
+    pub(crate) fn below(root: &'root Path) -> Self {
+        Self {
+            root,
+            linked: HashMap::new(),
+        }
+    }
+
+    /// Whether a folder between the root and `path` is a link. Work is one metadata read
+    /// per folder no earlier path of the batch lies below.
+    pub(crate) fn link_above(&mut self, path: &Path) -> bool {
+        let mut unread = Vec::new();
+        let mut linked = false;
+        for folder in path.ancestors().skip(1) {
+            if folder == self.root || !folder.starts_with(self.root) {
+                break;
+            }
+            if let Some(known) = self.linked.get(folder) {
+                linked = *known;
+                break;
+            }
+            unread.push(folder);
+        }
+        for folder in unread.into_iter().rev() {
+            linked = linked
+                || fs::symlink_metadata(folder)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink());
+            self.linked.insert(folder.to_path_buf(), linked);
+        }
+        linked
+    }
 }
 
 /// Rechecks failed entries without following a symlink whose target may be absent.

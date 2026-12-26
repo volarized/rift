@@ -19,7 +19,7 @@ upstream.
 The server answers a registered tool execution failure with a completed tool result that has
 `isError` set to `true` and one `content` text block. The result carries no `structuredContent`
 under either output selection. The MCP specification
-[reports tool execution errors](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling)
+[reports tool execution errors](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#error-handling)
 in the result, where the model can read the failure and adjust its request.
 
 The text starts with `error - <category>` and gives the failure message on the next line. Limit
@@ -27,7 +27,7 @@ evidence, provider diagnostics, and causes follow on their own lines when presen
 error metadata from `_meta["rift/error"]`. While indexing is in progress, the message gives the
 shortest available wait estimate in seconds, or says to try again in several seconds.
 
-This request passes a name where the tool needs a symbol FQDN:
+This request passes a name where the tool needs a symbol address:
 
 <ReadExample name="malformed-symbol" error="invalid_request" />
 

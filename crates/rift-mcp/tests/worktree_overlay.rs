@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileInclusion};
-use rift_history::fixture::{commit_settled, git, init, settle_worktree};
+use rift_history::fixture::{commit_settled, git, init, printed_folder, settle_worktree};
 use rift_index::{WorkspaceBase, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation};
 use rift_mcp::{BuildCheckout, ElectedServer, TokenCheck, serve_repository_elected};
 use rift_protocol::identity::{SourceAddress, SourceTarget};
@@ -157,7 +157,7 @@ impl Fixture {
         assert_eq!(body["context"]["value"], CONTEXT, "{tool}: {body}");
         assert_eq!(
             body["context"]["worktree"],
-            self.agent.to_str().ok_or("worktree path is UTF-8")?,
+            printed_folder(&self.agent),
             "{tool}: {body}"
         );
         assert!(

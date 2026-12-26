@@ -952,7 +952,7 @@ fn authenticated_router(
     let status_server = server.clone();
     let status_syncs = syncs.clone();
     let mcp_service = StreamableHttpService::new(
-        move || Ok(server.clone()),
+        move || Ok(server.for_request()),
         Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)

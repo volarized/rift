@@ -38,8 +38,8 @@ installer resolves the latest release.
 
 ## MCP
 
-Run `rift mcp` from a codebase. Rift exposes structured reads through `search`, `symbols`, `edges`, and `flows` over stdio MCP.
-`resources/read` reads source addresses. Later reads include filesystem changes made by a formatter or another
+Run `rift mcp` from a codebase. Rift exposes structured reads through `search`, `symbols`, `sources`, `edges`, `flows`, and `change` over stdio MCP.
+`resources/read` also reads a source address. Later reads include filesystem changes made by a formatter or another
 process.
 
 This repository's `.mcp.json` runs the local build through Cargo. An installed client configuration

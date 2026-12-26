@@ -297,8 +297,7 @@ jobs:
       - name: Test development tooling
         timeout-minutes: 2
         run: uv run --locked --project dev python -m unittest discover -s dev/tests -p 'test_*.py'
-      - name: Check docs examples
-        run: cargo xtask docs-examples check
+      # Compares the recorded docs examples with a fresh capture as well.
       - name: Generated files
         run: just generate-check
       - name: Upload generated docs data

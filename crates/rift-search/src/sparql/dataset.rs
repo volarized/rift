@@ -302,7 +302,7 @@ impl GraphDataset {
         GraphDatasetBuilder {
             dataset: Dataset::new(),
             limits,
-            edge_reifiers: std::collections::HashMap::new(),
+            edge_reifiers: std::collections::BTreeMap::new(),
             choices: ChoiceGraphs::new(),
             under: None,
         }
@@ -354,7 +354,7 @@ impl GraphDataset {
 pub struct GraphDatasetBuilder {
     dataset: Dataset,
     limits: GraphLimits,
-    edge_reifiers: std::collections::HashMap<reified_edges::EdgeEvidence, usize>,
+    edge_reifiers: std::collections::BTreeMap<reified_edges::EdgeEvidence, usize>,
     choices: ChoiceGraphs,
     /// The graph facts are written to while [`Self::insert_under`] runs.
     under: Option<NamedNode>,
