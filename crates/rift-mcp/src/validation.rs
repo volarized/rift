@@ -3673,6 +3673,7 @@ fn named_changes(
         .paths()
         .chain(PathChanges::between(&previous.visible_keys, &visible).paths())
         .chain(previous.visible_refused.keys())
+        .chain(indexed.left_out())
         .cloned()
         .collect();
     if observed.len().saturating_mul(2) > index.file_count() {
@@ -9394,11 +9395,12 @@ pub(crate) mod tests {
             super::watch_event_impact(&roots, &validation, &directory_change),
             super::WatchImpact::None
         );
+        // The build asks whether the hook is there, not what it holds.
         let hook_change =
             Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("pdm_build.py"));
         assert_eq!(
             super::watch_event_impact(&roots, &validation, &hook_change),
-            super::WatchImpact::WholeWorkspace
+            super::WatchImpact::Paths(vec![rift_core::ProjectPath::new("pdm_build.py")?])
         );
         Ok(())
     }

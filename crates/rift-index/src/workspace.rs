@@ -4219,6 +4219,8 @@ impl WorkspaceIndex {
         (changes, read): (&PathChanges, &BuildRead),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
+        // Asked before the files the base holds alike are taken from there.
+        let same_tree = contents.holds_as(self, changes);
         let touched = changes.paths().collect::<BTreeSet<_>>();
         // What this index holds over its own base tells nothing of another one: a file edited
         // back since a fold differs from the fold alone.
@@ -4258,6 +4260,11 @@ impl WorkspaceIndex {
             &rebuilt.raw_syntax.flattened(),
             &rebuilt.frameworks,
         );
+        // A rebuild that names no file, or read again what this index holds, holds the tree
+        // this index does. No row moves, so it answers for the revision the store already holds.
+        if same_tree {
+            rebuilt.revision = self.revision;
+        }
         Ok(rebuilt)
     }
 
@@ -8163,6 +8170,7 @@ pub struct TreeCapture {
     revision: Option<WorkspaceRevision>,
     changes: PathChanges,
     moved: BTreeMap<ProjectPath, Option<FileStat>>,
+    left_out: BTreeSet<ProjectPath>,
 }
 
 impl TreeCapture {
@@ -8170,6 +8178,13 @@ impl TreeCapture {
     #[must_use]
     pub const fn changes(&self) -> &PathChanges {
         &self.changes
+    }
+
+    /// The visible files the capture could not key and the publication holds no record of,
+    /// such as one past the file bound. Only a capture of the visible files names them. They
+    /// are no changes: the publication may have left the same files out.
+    pub fn left_out(&self) -> impl Iterator<Item = &ProjectPath> {
+        self.left_out.iter()
     }
 
     /// Whether the tree still holds what the publication answers for.
@@ -8841,7 +8856,7 @@ fn recorded_capture_visible_attempt(
     )?;
     let next = recorded.last;
     let answer = (|| {
-        let indexed = recorded.answer?;
+        let mut indexed = recorded.answer?;
         let policy =
             rift_tracing::traced!(component = "index", operation = "capture.source_policy", {
                 WorkspaceSourcePolicy::build_with_languages_cancellable(
@@ -8898,6 +8913,8 @@ fn recorded_capture_visible_attempt(
                     for (path, key) in batch.iter().zip(keyed) {
                         if let Some(key) = key? {
                             visible.push((path.clone(), key));
+                        } else if published.held_record(path).is_none() {
+                            indexed.left_out.insert(path.clone());
                         }
                     }
                 }

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use rift_core::{ProjectPath, SourceVisibility, TextFileInclusion};
-use rift_history::fixture::{commit_all, git, init};
+use rift_history::fixture::{commit_all, commit_settled, git, init};
 use rift_protocol::identity::SymbolNamespace;
 use rift_ranking::{ParsedQuery, QueryPhase};
 use rusqlite::{Connection, params};
@@ -264,7 +264,10 @@ fn a_switch_writes_the_files_that_differ_between_the_branches() -> TestResult {
             format!("pub fn {name}() {{}}\n"),
         )?;
     }
-    commit_all(root, "base");
+    // Settled, the file no switch writes names its blob in every build below. Where the racy
+    // rule counts whole seconds, it would else be keyed by its stat until Git wrote a later
+    // index.
+    commit_settled(root, "base", ["kept.rs"]);
     git(root, &["switch", "-q", "-c", "feature"]);
     std::fs::write(root.join("edited.rs"), "pub fn edited_on_feature() {}\n")?;
     std::fs::write(root.join("added.rs"), "pub fn added() {}\n")?;

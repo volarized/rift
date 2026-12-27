@@ -367,9 +367,12 @@ impl PeerIndexes {
         gate: CollectionGate,
         folding: Option<OwnedMutexGuard<()>>,
     ) {
-        let _folding = match folding {
-            Some(folding) => folding,
-            None => Arc::clone(&self.folding).lock_owned().await,
+        let folding = match folding {
+            Some(folding) => Some(folding),
+            None => self.folding_turn(&root).await,
+        };
+        let Some(_folding) = folding else {
+            return;
         };
         while let Some((validation, cancellation)) = self.serving(&root) {
             if !gate.idle(&cancellation).await
@@ -442,6 +445,18 @@ impl PeerIndexes {
         }
     }
 
+    /// The turn of the checkout at `root` among the folds and comparisons, which run one at a
+    /// time; none once that checkout stops. The one before it can wait for as long as another
+    /// checkout is busy.
+    async fn folding_turn(&self, root: &Path) -> Option<OwnedMutexGuard<()>> {
+        let (_, cancellation) = self.serving(root)?;
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => None,
+            folding = Arc::clone(&self.folding).lock_owned() => Some(folding),
+        }
+    }
+
     /// The main checkout's base, when the linked worktree at `root` lies over another whole
     /// index, `found`. The main checkout has none beside its own.
     async fn main_base_beside(
@@ -480,7 +495,9 @@ impl PeerIndexes {
     /// Asks the worktree at `root` to lie over the base last offered to it when it is near
     /// that base, and drops the offer otherwise.
     async fn compared(self, root: PathBuf, gate: CollectionGate) {
-        let _folding = Arc::clone(&self.folding).lock_owned().await;
+        let Some(_folding) = self.folding_turn(&root).await else {
+            return;
+        };
         while let Some((validation, cancellation)) = self.serving(&root) {
             if !gate.idle(&cancellation).await {
                 return;
@@ -578,7 +595,9 @@ impl PeerIndexes {
         drop(tokio::spawn(async move {
             {
                 // A fold of the main checkout under way offers a newer base first.
-                let _folding = Arc::clone(&peers.folding).lock_owned().await;
+                let Some(_folding) = peers.folding_turn(&root).await else {
+                    return;
+                };
                 peers.record_base_taken();
                 let Some(base) = peers.main_base().await else {
                     return;
@@ -1845,6 +1864,46 @@ mod tests {
             main.validation.observed_epoch(),
             asked,
             "nothing was folded"
+        );
+        drop(turn);
+        Ok(())
+    }
+
+    /// A fold that waits behind the comparison of another checkout, which waits for the gate,
+    /// ends with its own checkout: the other one goes on.
+    #[tokio::test]
+    async fn a_fold_behind_another_checkout_ends_with_its_own() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let peers = main.peers.clone().ok_or("served beside a peer")?;
+        let turn = main.collection_turn().await.ok_or("the gate is free")?;
+        peers.compare_with_offered(&linked.root, &main.lanes.gate);
+        // The comparison takes its turn before the fold asks for one, and keeps it: the gate is
+        // held.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while peers.folding.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let folding = fold(&main);
+        tokio::pin!(folding);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut folding)
+                .await
+                .is_err(),
+            "the fold waits"
+        );
+        main.validation.cancellation.cancel();
+        folding.await?;
+        assert!(
+            peers.folding.try_lock().is_err(),
+            "the comparison still waits"
         );
         drop(turn);
         Ok(())
