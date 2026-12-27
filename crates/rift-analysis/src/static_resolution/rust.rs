@@ -5,6 +5,7 @@ mod deref;
 mod edited_bodies;
 mod extern_crates;
 mod field_sites;
+mod file_headers;
 mod file_steps;
 mod imports;
 mod late;
@@ -53,6 +54,7 @@ use crate::analyzer::module::{CargoTargets, ManifestChanges, RustConfigurations}
 pub(super) use alias_rows::AliasRows;
 use alias_rows::Items;
 pub(super) use edited_bodies::EditedBodies;
+pub(super) use file_headers::FileHeaders;
 pub(super) use imports::Imports;
 pub(super) use late::{RustLate, RustLateInputs, RustLibraryRoot};
 pub(super) use local_crates::CrateRows;
@@ -253,6 +255,17 @@ pub(super) struct PreparedRust<'previous> {
     /// Whether a file pass asked for the tables first. The build then stays on its worker:
     /// one that waited for others could take up a pass that waits for these tables.
     pub(super) is_in_pass: bool,
+}
+
+impl PreparedRust<'_> {
+    /// Whether the files that did not change keep the rows they state, their imports and the
+    /// types they name.
+    pub(super) fn keeps_files(&self) -> bool {
+        let tables = self.tables.as_ref();
+        self.modules.is_some()
+            && tables
+                .is_some_and(|tables| tables.imports.is_some() && tables.member_types.is_some())
+    }
 }
 
 /// What follows from the stated rows of every Rust file and from what the files write in
@@ -1144,51 +1157,21 @@ impl<'source> Namespaces<'source> {
             .iter()
             .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
         {
-            let deref_traits = deref::trait_headers(file, work)?;
-            for implementation in file.facts.inherent_impls() {
-                work.charge();
-                if !deref_traits.is_empty() {
-                    self.index_local_deref(file, implementation, &deref_traits, work);
+            let headers = file.headers()?;
+            if headers.has_deref {
+                // The headers count this work.
+                let traits = deref::trait_headers(file, &mut Work::new())?;
+                for implementation in file.facts.inherent_impls() {
+                    self.index_local_deref(file, implementation, &traits, work);
                 }
-                let Some(owner) = file
-                    .target_at(implementation.type_path)
-                    .filter(|owner| structural_owner(*owner) && owner.symbol.name.starts_with('&'))
-                else {
-                    continue;
+            }
+            for reference in &headers.reference_owners {
+                let owner = Target {
+                    file: file.document,
+                    symbol: &file.document.facts.symbols()[reference.ordinal],
                 };
-                let Some(reference) = file.facts.references().iter().find(|reference| {
-                    reference.role == rift_core::ReferenceRole::Type
-                        && implementation.type_path.encloses(reference.target)
-                }) else {
-                    continue;
-                };
-                // Only `&`, a lifetime and `mut` may precede the referent's path.
-                let Some(prefix) = file
-                    .text(ByteRange {
-                        start: implementation.type_path.start,
-                        end: reference.target.start,
-                    })
-                    .and_then(|prefix| prefix.strip_prefix('&'))
-                else {
-                    continue;
-                };
-                let prefix = prefix.trim_start();
-                let prefix = prefix
-                    .strip_prefix('\'')
-                    .map_or(prefix, |lifetime| {
-                        lifetime.trim_start_matches(|character: char| {
-                            character.is_alphanumeric() || character == '_'
-                        })
-                    })
-                    .trim_start();
-                let prefix = prefix
-                    .strip_prefix(RustKeyword::Mut.as_str())
-                    .unwrap_or(prefix);
-                if !prefix.trim().is_empty() {
-                    continue;
-                }
                 if let Some(referent) =
-                    self.type_target(file, reference.target, work)
+                    self.type_target(file, reference.referent, work)
                         .filter(|referent| {
                             RustSymbolKind::Struct.matches(referent.symbol.kind)
                                 || RustSymbolKind::Enum.matches(referent.symbol.kind)
@@ -1215,6 +1198,7 @@ impl<'source> Namespaces<'source> {
         self.referent(owner).unwrap_or(owner)
     }
 
+    /// Takes in the bounds of every Rust file, and the work of reading the headers.
     fn index_bounds(
         &mut self,
         files: &BTreeMap<&'source str, File<'source>>,
@@ -1224,28 +1208,13 @@ impl<'source> Namespaces<'source> {
             .iter()
             .filter(|(_, file)| file.language == Some(ShippedLanguage::Rust))
         {
-            for &(name, bound) in file.facts.declared_types() {
-                if file
-                    .target_at(name)
-                    .is_some_and(|target| target.symbol.kinds.contains(&SymbolKind::Callable))
-                {
-                    continue;
-                }
-                if file.conditional(name) {
-                    continue;
-                }
-                work.charge();
-                let Binding::Found(parameter) =
-                    file.binding(file.text(name)?, name.start, is_type_binding, work)
-                else {
-                    continue;
-                };
-                if parameter.kind == StaticBindingKind::RustTypeParameter {
-                    self.bounds
-                        .entry((path, parameter.name))
-                        .or_default()
-                        .push(bound);
-                }
+            let headers = file.headers()?;
+            work.used = work.used.saturating_add(headers.used);
+            for &(parameter, bound) in &headers.bounds {
+                self.bounds
+                    .entry((path, parameter))
+                    .or_default()
+                    .push(bound);
             }
         }
         Some(())
@@ -1261,6 +1230,8 @@ impl<'source> Namespaces<'source> {
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
     ) {
         let files = &self.source_files.0;
+        let rust = |file: &&File<'source>| file.language == Some(ShippedLanguage::Rust);
+        files.values().filter(rust).for_each(File::check_headers);
         let none = PreparedRust {
             is_in_pass: true,
             ..PreparedRust::default()

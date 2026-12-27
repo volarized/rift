@@ -493,7 +493,10 @@ fn successive_edits_project_only_the_records_each_edit_added() {
     let found = |answer: SymbolCandidatesResult| matches!(answer, SymbolCandidatesResult { candidates, .. } if candidates.len() == 1);
     let projected = || super::directory::PROJECTED.with(std::cell::Cell::get);
     let mut index = build();
+    index.prepare_edits();
+    let before = projected();
     assert!(found(read(&index, "rift://symbol/typescript/b#close")));
+    assert_eq!(projected(), before, "the prepared index projects nothing");
     let root_segment = Arc::clone(&index.own_graph().record_segments()[0]);
     for (step, file) in ["b", "c", "d"].into_iter().enumerate() {
         let content = "export function shut() {}\n";

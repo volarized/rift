@@ -6,8 +6,10 @@
 //! held here, which takes time with the number of asked keys. A table whose update names
 //! its changed rows (`ChangedRows::covers`) is left out.
 //!
-//! The answers stand beside the parts of the index of askers, each at the position of its
-//! question there, so nothing is hashed to find them.
+//! The answers stand beside the parts of the index of askers, each with the position of its
+//! question there, so nothing is hashed to find them. A question without an answer takes no
+//! room: how the questions fall into parts differs from one index to the next, and what the
+//! answers cost must not.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,8 +23,6 @@ use crate::static_resolution::rust::always_listed;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Answer {
-    /// The step did not read a Rust table, or no table was there to ask again.
-    Unknown,
     /// No row at the key, or no path below the prefix.
     Nothing,
     /// The row, every row, or no cells where only the presence was asked.
@@ -40,18 +40,13 @@ impl Answer {
 
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::Unknown | Self::Nothing => 0,
+            Self::Nothing => 0,
             Self::Found(cells) => cells
                 .iter()
                 .fold(std::mem::size_of_val(cells.as_ref()), |bytes, cell| {
                     bytes.saturating_add(cell.heap_bytes())
                 }),
         }
-    }
-
-    fn bytes(&self) -> usize {
-        self.heap_bytes()
-            .saturating_add(std::mem::size_of::<Self>())
     }
 }
 
@@ -92,20 +87,29 @@ fn answer<'table>(
 /// part was put to a Rust table.
 #[derive(Debug, Default)]
 struct Part {
-    answers: Vec<Answer>,
+    /// By ascending position of the question in the part of the index. A question is missing
+    /// when it is not about a Rust table, or when no table was there to ask again.
+    answers: Box<[(usize, Answer)]>,
     bytes: usize,
 }
 
 impl Part {
     /// `unasked` stands for every part without an answer.
-    fn new(answers: Vec<Answer>, unasked: &Arc<Self>) -> Arc<Self> {
-        if answers.iter().all(|answer| *answer == Answer::Unknown) {
+    fn new(answers: Box<[(usize, Answer)]>, unasked: &Arc<Self>) -> Arc<Self> {
+        if answers.is_empty() {
             return Arc::clone(unasked);
         }
-        let bytes = answers.iter().fold(0_usize, |bytes, answer| {
-            bytes.saturating_add(answer.bytes())
-        });
+        let bytes = answers.iter().fold(
+            std::mem::size_of_val(answers.as_ref()),
+            |bytes, (_, answer)| bytes.saturating_add(answer.heap_bytes()),
+        );
         Arc::new(Self { answers, bytes })
+    }
+
+    /// The answer to the question at `position` in the part of the index.
+    fn get(&self, position: usize) -> Option<&Answer> {
+        let found = self.answers.binary_search_by_key(&position, |(at, _)| *at);
+        found.ok().map(|found| &self.answers[found].1)
     }
 }
 
@@ -189,7 +193,7 @@ impl Answers {
                     continue;
                 };
                 let held = held.filter(|_| !self.unheld.contains(&form));
-                if held.and_then(|held| held.answers.get(position)) != Some(&now) {
+                if held.and_then(|held| held.get(position)) != Some(&now) {
                     differing.push((at, address(question), numbers.as_slice()));
                 }
             }
@@ -237,21 +241,20 @@ impl Answers {
                 if differing.questions.contains(&address(earlier)) {
                     return None;
                 }
-                let answer = held?.answers.get(position)?;
-                (*answer != Answer::Unknown).then(|| answer.clone())
+                held?.get(position).cloned()
             };
             let answers = now[at]
                 .iter()
-                .map(|(hash, question, _)| {
-                    let form = question.form();
-                    if form.is_none_or(|form| unheld.contains(&form) || self.gave_up(form)) {
-                        return Answer::Unknown;
+                .enumerate()
+                .filter_map(|(position, (hash, question, _))| {
+                    let form = question.form()?;
+                    if unheld.contains(&form) || self.gave_up(form) {
+                        return None;
                     }
-                    kept(*hash, question)
-                        .or_else(|| answer(question, &tables))
-                        .unwrap_or(Answer::Unknown)
+                    let found = kept(*hash, question).or_else(|| answer(question, &tables))?;
+                    Some((position, found))
                 })
-                .collect::<Vec<_>>();
+                .collect();
             Part::new(answers, &unasked)
         };
         let mut following = Self {
@@ -284,10 +287,8 @@ impl Answers {
         let asked = askers.asked().parts();
         let mut held = BTreeMap::<Form, usize>::new();
         for (part, asked) in self.parts.iter().zip(asked) {
-            for (answer, (_, question, _)) in part.answers.iter().zip(asked.iter()) {
-                if *answer == Answer::Unknown {
-                    continue;
-                }
+            for (position, answer) in &part.answers {
+                let (_, question, _) = &asked[*position];
                 if let Some(form) = question.form() {
                     let bytes = held.entry(form).or_default();
                     *bytes = bytes.saturating_add(answer.heap_bytes());
@@ -313,12 +314,11 @@ impl Answers {
         });
         let unasked = Arc::new(Part::default());
         let without = |at: usize| {
-            let answers = self.parts[at].answers.iter().zip(asked[at].iter());
-            let answers = answers.map(|(answer, (_, question, _))| match question.form() {
-                Some(form) if !self.gave_up(form) => answer.clone(),
-                _ => Answer::Unknown,
+            let answers = self.parts[at].answers.iter().filter(|(position, _)| {
+                let (_, question, _) = &asked[at][*position];
+                question.form().is_some_and(|form| !self.gave_up(form))
             });
-            Part::new(answers.collect(), &unasked)
+            Part::new(answers.cloned().collect(), &unasked)
         };
         let parts = each_part(self.parts.len(), without);
         self.set_parts(parts);
@@ -359,15 +359,16 @@ impl Answers {
         }
     }
 
-    /// Whether each part with answers has one for every question of its part of `askers`.
+    /// Whether each answer is at the position of a question about a table in its part of
+    /// `askers`.
     #[cfg(test)]
     pub(super) fn stand_beside(&self, askers: &Askers) -> bool {
         let asked = askers.asked().parts();
         self.parts.iter().enumerate().all(|(at, part)| {
-            part.answers.is_empty()
-                || asked
-                    .get(at)
-                    .is_some_and(|asked| asked.len() == part.answers.len())
+            part.answers.iter().all(|(position, _)| {
+                let asked = asked.get(at).and_then(|asked| asked.get(*position));
+                asked.is_some_and(|(_, question, _)| question.form().is_some())
+            })
         })
     }
 
@@ -492,6 +493,39 @@ mod tests {
         let answers = answers.following(&askers, &askers, &differing, only(&first));
         let same = answers.compare(&askers, &ChangedRows::default(), only(&first));
         assert_eq!(differing_files(&same, &askers), Vec::<String>::new());
+    }
+
+    /// Each index spreads its questions over the parts in its own way. Those without an answer
+    /// must not cost anything where they share a part with one that has an answer.
+    #[test]
+    fn the_same_answers_cost_the_same_in_every_index() {
+        let names = (0..512)
+            .map(|name| format!("name{name}"))
+            .collect::<Vec<_>>();
+        let rows = names.iter().map(|name| (name.as_str(), "one"));
+        let table = values(&rows.collect::<Vec<_>>());
+        let charge = || {
+            let mut askers = Askers::default();
+            for name in &names {
+                let ask = |table: TableName| Question::Row(table.into(), Key::Path(path(name)));
+                // No table is there to answer the second question.
+                let questions = [TableName::Values, TableName::Types].map(ask).map(Arc::new);
+                askers.register(&asker(&format!("src/{name}.rs")), questions.to_vec());
+            }
+            let answers = Answers::default().following(
+                &Askers::default(),
+                &askers,
+                &Differing::default(),
+                only(&table),
+            );
+            assert!(answers.stand_beside(&askers));
+            answers.bytes()
+        };
+        let first = charge();
+        assert!(first > 0);
+        for _ in 0..4 {
+            assert_eq!(charge(), first);
+        }
     }
 
     /// Only the steps that asked a form without answers count as answered differently, and

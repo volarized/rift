@@ -657,6 +657,75 @@ fn change_against_the_working_tree_removes_no_file_of_a_closed_folder() -> TestR
     Ok(())
 }
 
+/// A closed folder of another worktree that Cargo looks for targets in leaves the comparison an
+/// answer: its files are not reported removed, and a warning names each such folder.
+#[cfg(unix)]
+#[test]
+fn another_worktree_with_closed_target_folders_is_compared_without_them() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const CLOSED: [&str; 2] = ["src/bin", "tests"];
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("src/bin/tool.rs", "fn main() {}\n"),
+        ("tests/it.rs", "mod common;\n"),
+        ("tests/common/mod.rs", "pub fn shared() {}\n"),
+    ])?;
+    let folder = tempfile::tempdir()?;
+    let checkout = folder.path().canonicalize()?.join("checkout");
+    let checkout_name = checkout.to_str().ok_or("checkout")?;
+    git(
+        fixture.directory.path(),
+        &["worktree", "add", "-b", "other", checkout_name],
+    );
+    fs::write(
+        checkout.join("src/lib.rs"),
+        "pub fn kept() {}\npub fn fresh() {}\n",
+    )?;
+    for closed in CLOSED {
+        fs::set_permissions(checkout.join(closed), fs::Permissions::from_mode(0o000))?;
+    }
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {"worktree": checkout_name}}
+    }));
+    for closed in CLOSED {
+        fs::set_permissions(checkout.join(closed), fs::Permissions::from_mode(0o755))?;
+    }
+
+    let answer = answer?;
+    assert_eq!(
+        sorted_changes(&answer),
+        [row("fresh", "added", None, Some("src/lib.rs"))]
+    );
+    let warnings = answer
+        .warnings
+        .iter()
+        .map(|warning| match warning {
+            ReadWarning::SourceUnavailable {
+                unit: Some(unit),
+                detail,
+            } => Ok((unit.as_str().to_owned(), detail.clone())),
+            other => Err(format!("a warning names no folder: {other:?}")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected = CLOSED.map(|closed| {
+        (
+            format!("rift://source?namespace=local&path={closed}"),
+            format!(
+                "{closed} cannot be read: permission denied, so its files are absent from the \
+                 index; give the server permission to read the folder, and they are read without \
+                 a restart"
+            ),
+        )
+    });
+    assert_eq!(warnings, expected);
+    Ok(())
+}
+
 /// Bounds warnings for oversized saved sources and counts the remaining files.
 #[test]
 fn change_against_the_working_tree_names_at_most_the_source_warning_bound() -> TestResult {
@@ -2467,8 +2536,13 @@ type TreeFiles<'text> = &'text [(&'text str, &'text str)];
 /// The changes from the last commit to the saved files of `root` that name the source at
 /// `path`.
 fn uncommitted(root: &Path, path: &str) -> TestResult<Vec<NamedChange>> {
+    named_changes(root, json!({"from": {"revision": "HEAD"}, "to": {}}), path)
+}
+
+/// The changes between the two states of `selection` that name the source at `path`.
+fn named_changes(root: &Path, selection: Value, path: &str) -> TestResult<Vec<NamedChange>> {
     let current = published(root)?;
-    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let selection = serde_json::from_value(selection)?;
     let answer = local_change(root, &selection, &current, current.workspace_limits())?;
     let names = |side: Option<&ChangeIdentity>| {
         let side = side?;
@@ -2566,6 +2640,373 @@ fn a_python_edit_taken_back_leaves_no_change_wherever_the_project_lies() -> Test
         assert!(left.is_empty(), "{path}: {left:?}");
     }
     Ok(())
+}
+
+/// A package with one Angular component and the template it names.
+const COMPONENT_TREE: TreeFiles<'static> = &[
+    (
+        "package.json",
+        "{\"name\": \"beacon\", \"version\": \"1.0.0\"}\n",
+    ),
+    (
+        "src/page.ts",
+        "import { Component } from '@angular/core';\n\
+         @Component({ selector: 'app-page', templateUrl: './page.html' })\n\
+         export class Page {\n  title = 'page';\n}\n",
+    ),
+    ("src/page.html", "<h1 (click)=\"size()\">{{ title }}</h1>\n"),
+];
+
+/// Both sides read a template under the component that names it, which the edit left alone. An
+/// Angular template declares nothing, so neither its edit nor its removal changes a
+/// declaration.
+#[test]
+fn an_edited_template_is_compared_under_its_unchanged_component() -> TestResult {
+    let fixture = Fixture::baseline(COMPONENT_TREE)?;
+    let root = fixture.directory.path();
+    let template = root.join("src/page.html");
+    let changes = |from: &str, to: Value| -> TestResult<_> {
+        let current = published(root)?;
+        let selection = serde_json::from_value(json!({"from": {"revision": from}, "to": to}))?;
+        Ok(local_change(root, &selection, &current, current.workspace_limits())?.changes)
+    };
+    fs::write(&template, "<h2>{{ title }}</h2>\n")?;
+    let edited = changes("HEAD", json!({}))?;
+    assert!(edited.is_empty(), "saved: {edited:?}");
+    commit_all(root, "head");
+    let committed = changes("baseline", json!({"revision": "HEAD"}))?;
+    assert!(committed.is_empty(), "committed: {committed:?}");
+    fs::remove_file(&template)?;
+    let removed = changes("HEAD", json!({}))?;
+    assert!(removed.is_empty(), "removed: {removed:?}");
+    Ok(())
+}
+
+/// The component no edit touched is read for its template alone. The entry file that names it
+/// for the package is not read with it, and still no declaration of it is listed.
+#[test]
+fn an_unchanged_component_is_not_compared_with_its_edited_template() -> TestResult {
+    let [_, component, template] = COMPONENT_TREE else {
+        return Err("a package file, a component and its template".into());
+    };
+    let fixture = Fixture::baseline(&[
+        (
+            "package.json",
+            "{\"name\": \"beacon\", \"version\": \"1.0.0\", \"exports\": \"./src/index.ts\"}\n",
+        ),
+        ("src/index.ts", "export { Page } from './page';\n"),
+        *component,
+        *template,
+    ])?;
+    let root = fixture.directory.path();
+    fs::write(root.join("src/page.html"), "<h2>{{ title }}</h2>\n")?;
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let answer = local_change(root, &selection, &current, current.workspace_limits())?;
+    assert!(answer.changes.is_empty(), "{answer:?}");
+    Ok(())
+}
+
+/// The committed side holds the template an edited component names, so what the edit adds to
+/// the component is known to be new.
+#[test]
+fn an_edited_component_names_the_declarations_it_gained() -> TestResult {
+    let fixture = Fixture::baseline(COMPONENT_TREE)?;
+    let root = fixture.directory.path();
+    let component = root.join("src/page.ts");
+    let written = fs::read_to_string(&component)?;
+    fs::write(
+        &component,
+        format!("{written}export function fresh(): number {{\n  return 3;\n}}\n"),
+    )?;
+    let edited = uncommitted(root, "src/page.ts")?;
+    let [(ChangeKind::Added, None, Some(name))] = edited.as_slice() else {
+        return Err(format!("one added function: {edited:?}").into());
+    };
+    assert!(name.ends_with("#fresh"), "{name}");
+    Ok(())
+}
+
+/// A component can name a file that `[source]` excludes. Nothing of that file is compared,
+/// though the component is.
+#[test]
+fn a_template_the_source_policy_excludes_is_not_compared_with_its_component() -> TestResult {
+    let component = |title: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';\n\
+             @Component({{ selector: 'app-page', templateUrl: '../markup/page.html' }})\n\
+             export class Page {{\n  title = '{title}';\n}}\n"
+        )
+    };
+    let (before, after) = (component("page"), component("sheet"));
+    let fixture = Fixture::revisions(
+        &[
+            ("rift.toml", "[source]\nexclude = ['markup/**']\n"),
+            ("pages/package.json", "{\"name\": \"pages\"}\n"),
+            ("pages/page.ts", before.as_str()),
+            ("markup/package.json", "{\"name\": \"markup\"}\n"),
+            ("markup/page.html", "<h1 id=\"top\">one</h1>\n"),
+        ],
+        &[
+            ("pages/page.ts", after.as_str()),
+            ("markup/page.html", "<h1 id=\"top\">two</h1>\n"),
+        ],
+        &[],
+    )?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    let selection = serde_json::from_value(
+        json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+    )?;
+    let answer = local_change(root, &selection, &current, current.workspace_limits())?;
+    let wire = serde_json::to_value(&answer)?.to_string();
+    assert!(wire.contains("pages/page.ts"), "{wire}");
+    assert!(!wire.contains("markup/"), "{wire}");
+    Ok(())
+}
+
+/// A template only known at run time leaves no declaration of its component out, so the
+/// comparison still tells which ones are new and which are gone.
+#[test]
+fn a_component_with_an_unknown_template_names_its_changed_declarations() -> TestResult {
+    const COMPONENT: &str = "import { Component } from '@angular/core';\n\
+         @Component({ selector: 'app-page', template: selected })\n\
+         export class Page {\n  title = 'page';\n}\n";
+    let old = format!("{COMPONENT}export function old(): number {{\n  return 1;\n}}\n");
+    let fixture = Fixture::baseline(&[("package.json", "{}\n"), ("src/page.ts", old.as_str())])?;
+    let root = fixture.directory.path();
+    fs::write(
+        root.join("src/page.ts"),
+        format!("{COMPONENT}export function fresh(): string {{\n  return 'new';\n}}\n"),
+    )?;
+    let mut kinds = uncommitted(root, "src/page.ts")?
+        .into_iter()
+        .map(|(kind, ..)| kind)
+        .collect::<Vec<_>>();
+    kinds.sort_by_key(|kind| *kind != ChangeKind::Removed);
+    assert_eq!(kinds, [ChangeKind::Removed, ChangeKind::Added]);
+    Ok(())
+}
+
+/// A template no component names is ordinary markup, whose elements and attributes are
+/// declarations: they come with the edit of the component that named it.
+#[test]
+fn a_template_its_component_lets_go_declares_its_markup() -> TestResult {
+    let fixture = Fixture::baseline(COMPONENT_TREE)?;
+    let root = fixture.directory.path();
+    fs::write(root.join("src/page.ts"), "export class Page {}\n")?;
+    let kinds = uncommitted(root, "src/page.html")?
+        .into_iter()
+        .map(|(kind, ..)| kind)
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, [ChangeKind::Added, ChangeKind::Added]);
+    Ok(())
+}
+
+/// The committed side names an implementation by its type, whose file no edit touched, as the
+/// index of the saved files does.
+#[test]
+fn an_edited_implementation_is_named_by_its_type_in_an_unchanged_file() -> TestResult {
+    const HELD: &str = "rift://symbol/rust/beacon/shape#Held";
+    const METHOD: &str = "    pub fn held(&self) -> u32 {\n        self.side\n    }\n";
+    const FRESH: &str = "    pub fn fresh(&self) -> u32 {\n        3\n    }\n";
+    for (library, written) in [
+        ("pub mod held;\npub mod shape;\n", "impl crate::shape::Held"),
+        (
+            "pub mod held;\npub mod shape;\n",
+            "use crate::shape::Held;\nimpl Held",
+        ),
+        (
+            "pub mod held;\npub mod shape;\npub use shape::Held;\n",
+            "impl crate::Held",
+        ),
+    ] {
+        let source = format!("{written} {{\n{METHOD}}}\n");
+        let fixture = Fixture::baseline(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", library),
+            ("src/shape.rs", "pub struct Held {\n    pub side: u32,\n}\n"),
+            ("src/held.rs", source.as_str()),
+        ])?;
+        let root = fixture.directory.path();
+        let named = |member: &str| Some(format!("{HELD}{member}"));
+        fs::write(
+            root.join("src/held.rs"),
+            format!("{written} {{\n{METHOD}{FRESH}}}\n"),
+        )?;
+        let mut edited = uncommitted(root, "src/held.rs")?;
+        edited.sort_by(|left, right| left.2.cmp(&right.2));
+        assert_eq!(
+            edited,
+            [
+                (ChangeKind::Modified, named(""), named("")),
+                (ChangeKind::Added, None, named("/fresh")),
+            ],
+            "{written}"
+        );
+        fs::write(root.join("src/held.rs"), "")?;
+        let mut removed = uncommitted(root, "src/held.rs")?;
+        removed.sort_by(|left, right| left.1.cmp(&right.1));
+        assert_eq!(
+            removed,
+            [
+                (ChangeKind::Removed, named(""), None),
+                (ChangeKind::Removed, named("/held"), None),
+            ],
+            "{written}"
+        );
+    }
+    Ok(())
+}
+
+/// The module files below an edited one are compared with it. The committed side names their
+/// implementations by a type that no edit touched either, so none of them is a change.
+#[test]
+fn an_implementation_below_an_edited_module_is_no_change() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod outer;\npub mod shape;\n"),
+        ("src/shape.rs", "pub struct Held {\n    pub side: u32,\n}\n"),
+        ("src/outer.rs", "pub mod held;\n"),
+        (
+            "src/outer/held.rs",
+            "impl crate::shape::Held {\n    pub fn held(&self) -> u32 {\n        self.side\n    }\n}\n",
+        ),
+    ])?;
+    let root = fixture.directory.path();
+    fs::write(
+        root.join("src/outer.rs"),
+        "pub mod held;\npub fn fresh() {}\n",
+    )?;
+    let below = uncommitted(root, "src/outer/held.rs")?;
+    assert!(below.is_empty(), "{below:?}");
+    let edited = uncommitted(root, "src/outer.rs")?;
+    let [(ChangeKind::Added, None, Some(name))] = edited.as_slice() else {
+        return Err(format!("one added function: {edited:?}").into());
+    };
+    assert_eq!(name, "rift://symbol/rust/beacon/outer#fresh");
+    Ok(())
+}
+
+/// The layouts of a package whose edited module lies below a crate root that is no library:
+/// the manifest beside the package, the files no edit touches, the edited module, and the
+/// module path an index of the whole tree gives it.
+const TARGET_MODULES: [(&str, TreeFiles<'static>, &str, Option<&str>); 8] = [
+    (
+        "",
+        &[("src/main.rs", "mod step;\nfn main() {}\n")],
+        "src/step.rs",
+        Some("beacon/step"),
+    ),
+    (
+        "",
+        &[
+            ("src/lib.rs", "pub fn library() {}\n"),
+            ("src/main.rs", "mod step;\nfn main() {}\n"),
+        ],
+        "src/step.rs",
+        Some("beacon/step"),
+    ),
+    (
+        "",
+        &[("src/bin/other.rs", "mod step;\nfn main() {}\n")],
+        "src/bin/step/mod.rs",
+        Some("other/step"),
+    ),
+    (
+        "",
+        &[("src/bin/other/main.rs", "mod step;\nfn main() {}\n")],
+        "src/bin/other/step.rs",
+        Some("other/step"),
+    ),
+    (
+        "[[bin]]\nname = \"tool\"\npath = \"tools/run.rs\"\n",
+        &[("tools/run.rs", "mod step;\nfn main() {}\n")],
+        "tools/step.rs",
+        Some("tool/step"),
+    ),
+    (
+        "",
+        &[("tests/it.rs", "mod common;\n")],
+        "tests/common/mod.rs",
+        Some("it/common"),
+    ),
+    // Each of the two tests has an address of its own for the module, so a change names none.
+    (
+        "",
+        &[
+            ("tests/it.rs", "mod common;\n"),
+            ("tests/other.rs", "mod common;\n"),
+        ],
+        "tests/common/mod.rs",
+        None,
+    ),
+    // Cargo builds the module as a test of its own as well.
+    (
+        "",
+        &[("tests/it.rs", "mod helper;\n")],
+        "tests/helper.rs",
+        None,
+    ),
+];
+
+/// Both sides of a comparison, and the history, name a module by the crate roots that hold
+/// it, as an index of the whole tree does, though no edit touched those roots.
+#[test]
+fn an_edited_module_is_named_by_the_unchanged_roots_of_its_targets() -> TestResult {
+    const PACKAGE: &str = "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n";
+    const BEFORE: &str = "pub fn one() -> u8 {\n    1\n}\n\npub fn two() -> u8 {\n    2\n}\n\n\
+        pub struct Held;\n\nimpl Held {\n    pub fn size(&self) -> u8 {\n        4\n    }\n}\n";
+    let after = BEFORE.replace("    2\n", "    22\n");
+    for (targets, roots, path, module) in TARGET_MODULES {
+        let manifest = format!("{PACKAGE}{targets}");
+        let mut files = vec![("Cargo.toml", manifest.as_str()), (path, BEFORE)];
+        files.extend(roots);
+        let fixture = Fixture::baseline(&files)?;
+        let root = fixture.directory.path();
+        let name = module.map(|module| format!("rift://symbol/rust/{module}#two"));
+        let expected = [(ChangeKind::Modified, name.clone(), name.clone())];
+        fs::write(root.join(path), &after)?;
+        assert_eq!(uncommitted(root, path)?, expected, "{roots:?}: saved");
+        commit_all(root, "head");
+        let revisions = json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}});
+        let committed = named_changes(root, revisions, path)?;
+        assert_eq!(committed, expected, "{roots:?}: committed");
+        let recorded = recorded_names(&fixture)?;
+        assert_eq!(recorded, [(name.clone(), name)], "{roots:?}: recorded");
+    }
+    Ok(())
+}
+
+/// The addresses before and after each change the history records from `baseline` to `HEAD`.
+fn recorded_names(fixture: &Fixture) -> TestResult<Vec<(Option<String>, Option<String>)>> {
+    let root = fixture.directory.path();
+    let repository = Repository::open(root)?;
+    let before = repository.resolve("baseline")?;
+    let after = repository.resolve("HEAD")?;
+    let blobs = repository.changed_blobs(Some(&before), &after, &|_| true)?;
+    let (records, ..) = committed_changes(
+        root,
+        (Some(&before), &after, blobs.blobs()),
+        fixture.limits,
+        (
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        ),
+        &rift_index::WorkspaceContentCache::default(),
+    )?;
+    let name = |side: &Option<SymbolAddress>| side.as_ref().map(ToString::to_string);
+    Ok(records
+        .iter()
+        .map(|record| (name(&record.before), name(&record.after)))
+        .collect())
 }
 
 /// Each side names a module by the project files it holds itself: an edited manifest, and a

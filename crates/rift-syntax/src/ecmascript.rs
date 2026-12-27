@@ -1580,6 +1580,7 @@ pub(crate) struct EcmaScriptRules<'text> {
     text: &'text str,
     declaration_file: bool,
     exports: ModuleExports<'text>,
+    limits: SyntaxLimits,
 }
 
 /// One unescaped written property name, excluding its quote delimiters.
@@ -2437,14 +2438,17 @@ impl GrammarRules for EcmaScriptRules<'_> {
         }))
     }
 
-    fn child_qualification(&self, syntax_element: Node<'_>, text: &str, parent: &str) -> String {
+    fn child_qualification(
+        &self,
+        syntax_element: Node<'_>,
+        text: &str,
+        parent: &str,
+    ) -> Option<String> {
         if self.kinds.is_global_augmentation(syntax_element) {
-            return GLOBAL_AUGMENTATION_NAME.to_owned();
+            return Some(GLOBAL_AUGMENTATION_NAME.to_owned());
         }
-        self.container_name(syntax_element, text).map_or_else(
-            || parent.to_owned(),
-            |name| extract::qualify(self.qualification_separator(), parent, &name),
-        )
+        self.container_name(syntax_element, text)
+            .map(|name| extract::qualify(self.qualification_separator(), parent, &name))
     }
 
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
@@ -2701,6 +2705,7 @@ fn analyze_ranges(
             DECLARATION_TS | DECLARATION_MTS_CTS
         ),
         exports: ModuleExports::read(tree.root_node(), source.text, kinds)?,
+        limits,
     };
     let commonjs = commonjs::record(
         tree.root_node(),
@@ -2746,15 +2751,7 @@ fn analyze_ranges(
         )?;
         facts.set_member_aliases(aliases);
         if !recovered {
-            append_package_declarations(
-                language,
-                tree.root_node(),
-                source,
-                &mut symbols,
-                parameters,
-                facts,
-                &visits,
-            )?;
+            append_package_declarations(walk, &mut symbols, parameters, facts, &visits)?;
         }
     }
     let variance_errors_only = finish_package_type_recovery(
@@ -3007,21 +3004,20 @@ fn is_javascript(language: &Language) -> bool {
 }
 
 fn append_package_declarations(
-    language: &Language,
-    root: Node<'_>,
-    source: SyntaxSource<'_>,
+    walk: extract::Walk<'_, '_>,
     symbols: &mut Vec<crate::SyntaxSymbol>,
     candidates: ParameterDeclarations,
     facts: &crate::StaticFacts,
     visits: &extract::Visits<'_>,
 ) -> Result<(), RiftError> {
+    let (root, language) = (walk.root, walk.language);
     if root.has_error() {
-        if syntax_cache_path_mode(language, source.path) == DECLARATION_TS {
+        if syntax_cache_path_mode(language, walk.source.path) == DECLARATION_TS {
             append_parameters(symbols, candidates.values, facts, Some(root));
         }
         return Ok(());
     }
-    let source = source.text;
+    let source = walk.source.text;
     let ParameterDeclarations {
         values: mut parameters,
         types: type_parameters,
@@ -3111,10 +3107,7 @@ fn append_package_declarations(
     checked_parameters::append_under_checked_owner(symbols, arrow_wrapped, facts, |owner, name| {
         wrapped_parameters::arrow_binding_scope(root, owner, name)
     });
-    if is_javascript(language) {
-        returned_functions::append(source, language, facts, visits, symbols)?;
-    }
-    Ok(())
+    returned_functions::append(walk, facts, visits, symbols)
 }
 
 #[derive(Default)]

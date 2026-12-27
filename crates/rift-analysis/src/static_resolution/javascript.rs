@@ -97,6 +97,12 @@ pub(super) struct Folder {
     pub(super) types: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the manifests and the compiler configurations of a selection were read.
+    pub(crate) static MANIFEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Captured manifest decisions used by the static resolver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ModuleContext {
@@ -115,6 +121,8 @@ impl ModuleContext {
     /// one unit for each file. What the paths of other files decide is left to
     /// [`Self::observe_entries`].
     fn read(namespace: &ModulePlacementInput<'_>) -> (Self, usize) {
+        #[cfg(test)]
+        MANIFEST_READS.set(MANIFEST_READS.get() + 1);
         let mut work = Work::new();
         let mut modes = BTreeMap::new();
         let mut folders = BTreeMap::new();

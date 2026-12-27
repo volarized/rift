@@ -208,6 +208,81 @@ fn an_edit_reads_again_only_the_files_it_touches() {
     }
 }
 
+/// The number of unchanged files the Rust preparation recorded in `records` built the lookup
+/// tables of.
+fn built_tables(records: &[rift_tracing::LogRecord]) -> String {
+    let built = records
+        .iter()
+        .filter(|record| record.message() == "Built the tables of unchanged Rust files")
+        .collect::<Vec<_>>();
+    let [built] = built.as_slice() else {
+        panic!("one preparation, not {}", built.len());
+    };
+    let fields: serde_json::Value = serde_json::from_str(built.fields()).expect("fields");
+    fields["files"].as_str().expect("a count").to_owned()
+}
+
+/// The headers of an unchanged file come from the publication before, so its tables are built
+/// only where a header names a type to look up.
+#[test]
+fn an_edit_builds_the_tables_of_the_files_whose_headers_name_a_type() {
+    const MEMBERS: &[Text] = &[
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod bound;\npub mod edited;\npub mod reference;\npub mod wrapper;\n",
+        ),
+        (
+            "src/a.rs",
+            "pub trait Go { fn go(&self) -> u8; }\npub struct Item { pub size: u8 }\n\
+             impl Item { pub fn size(&self) -> u8 { self.size } }\n",
+        ),
+        (
+            "src/bound.rs",
+            "use crate::a::Go;\npub fn run<T: Go>(item: T) -> u8 { item.go() }\n",
+        ),
+        (
+            "src/edited.rs",
+            "pub struct Other;\nimpl Other { pub fn one(&self) -> u8 { 1 } }\n",
+        ),
+        (
+            "src/reference.rs",
+            "use crate::a::{Go, Item};\nimpl Go for &Item { fn go(&self) -> u8 { 1 } }\n",
+        ),
+        (
+            "src/wrapper.rs",
+            "use crate::a::Item;\npub struct Held<T>(T);\n\
+             impl<T> std::ops::Deref for Held<T> {\n    type Target = T;\n    \
+             fn deref(&self) -> &T { &self.0 }\n}\n\
+             pub fn size(held: Held<Item>) -> u8 { held.size() }\n",
+        ),
+    ];
+    let before = tree(MEMBERS);
+    let edit = Edit {
+        name: "a function body changes",
+        files: &[(
+            "src/edited.rs",
+            Some("pub struct Other;\nimpl Other { pub fn one(&self) -> u8 { 2 } }\n"),
+        )],
+        read_again: &[],
+    };
+    let after = edited(&before, &edit);
+    let first = build(&before, &[APP], 1, None);
+    let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .install()
+        .expect("recorder");
+    let warm = build(&after, &[APP], 2, Some(&first));
+    drop(recorder);
+    // Those of `reference.rs` and `wrapper.rs`; `a.rs` and `bound.rs` have members too.
+    assert_eq!(built_tables(&drain.queued_records()), "2");
+    let cold = build(&after, &[APP], 2, None);
+    assert_equals_cold(&warm, &cold, edit.name);
+    let used = |view: &WorkspaceSemantics| {
+        let replay = view.static_replay().expect("a record");
+        replay.rust_namespace_used.expect("the work")
+    };
+    assert_eq!(used(&warm), used(&cold));
+}
+
 #[test]
 fn an_edit_in_another_language_prepares_no_rust_file() {
     const OTHERS: [[Text; 3]; 2] = [

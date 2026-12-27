@@ -17,12 +17,24 @@ use rift_syntax::{
     TypeScriptSyntaxProvider,
 };
 
+use super::external::ExternalTypeUse;
 use super::javascript::{AssignedMemberSite, ImportKind, MemberMode, ModuleMode, js_binding};
 use super::javascript_exports::{self, is_declaration_file, matches_export_form};
 use super::javascript_parameters::ParameterReads;
 use super::replay::module_name;
-use super::{Binding, File, Index, StaticOccurrence, StaticResolution, Target, Work};
+use super::{Binding, File, Index, StaticOccurrence, StaticResolution, Target, Work, each_site};
 use crate::analyzer::module::typescript::Loader;
+
+/// What one use of a name leads to, before the result of its file takes it over.
+struct ReferenceSite {
+    occurrence: Option<StaticOccurrence>,
+    /// Whether the name has a declaration in the selected sources.
+    declared: bool,
+    /// Whether that is a lexical binding, whose rows join at a later stage.
+    lexical: bool,
+    /// What a type without such a declaration names outside them.
+    external: Option<ExternalTypeUse>,
+}
 
 impl<'source> Index<'source> {
     /// References local export names at their written declaration namespace sites.
@@ -505,49 +517,30 @@ impl<'source> Index<'source> {
         result: &mut StaticResolution,
         parameter_reads: &mut ParameterReads,
     ) {
-        for reference in file.facts.references() {
-            work.charge();
-            let local = self.javascript_target(file, reference.target, reference.role, work);
-            let target = local
-                .filter(|target| {
-                    reference.role != ReferenceRole::Type
-                        || target.symbol.kinds.contains(&SymbolKind::Type)
-                        || target.symbol.kinds.contains(&SymbolKind::Variant)
-                })
-                .or_else(|| self.javascript_merged_alias_type(file, reference, work));
-            let mut occurrence = target
-                .and_then(|target| {
-                    self.occurrence(
-                        file,
-                        reference.target,
-                        reference.target,
-                        reference.role,
-                        target,
-                    )
-                })
-                .or_else(|| {
-                    self.javascript_module_reference(file, reference.target, reference.role, work)
-                });
-            if let Some(occurrence) = &mut occurrence {
-                occurrence.edge_from = self
-                    .javascript_assignment_reference_from(
-                        file,
-                        reference.target,
-                        reference.role,
-                        work,
-                    )
-                    .or_else(|| self.javascript_module_from(file, reference.target, work));
-            } else if local.is_none()
-                && reference.role == ReferenceRole::Type
-                && self
-                    .record_external_javascript_type_use(file, reference.target, work, result)
-                    .is_some()
-            {
-                continue;
+        let references = file.facts.references();
+        let found = each_site(file, references.len(), work, |at, work| {
+            self.javascript_reference_site(file, &references[at], work)
+        });
+        for (reference, site) in references.iter().zip(found) {
+            let ReferenceSite {
+                occurrence,
+                declared,
+                lexical,
+                external,
+            } = site;
+            match external {
+                Some(ExternalTypeUse::Declared) => continue,
+                Some(ExternalTypeUse::Found(occurrence)) => {
+                    result.external.push(*occurrence);
+                    continue;
+                }
+                Some(ExternalTypeUse::Missing) => {
+                    result.record_kind(None, EdgeKind::HasType);
+                    continue;
+                }
+                None => {}
             }
-            if target.is_some_and(Target::is_scoped_javascript_lexical_binding)
-                && let Some(occurrence) = occurrence
-            {
+            if lexical && let Some(occurrence) = occurrence {
                 result.deferred_scoped_javascript_lexical.push(occurrence);
                 continue;
             }
@@ -575,7 +568,51 @@ impl<'source> Index<'source> {
                     .typescript_namespace_type_sites
                     .push(reference.target);
             }
-            Self::record_reference(file, reference, (occurrence, local.is_some()), result);
+            Self::record_reference(file, reference, (occurrence, declared), result);
+        }
+    }
+
+    fn javascript_reference_site(
+        &self,
+        file: &File<'source>,
+        reference: &StaticReference,
+        work: &mut Work,
+    ) -> ReferenceSite {
+        work.charge();
+        let local = self.javascript_target(file, reference.target, reference.role, work);
+        let target = local
+            .filter(|target| {
+                reference.role != ReferenceRole::Type
+                    || target.symbol.kinds.contains(&SymbolKind::Type)
+                    || target.symbol.kinds.contains(&SymbolKind::Variant)
+            })
+            .or_else(|| self.javascript_merged_alias_type(file, reference, work));
+        let mut occurrence = target
+            .and_then(|target| {
+                self.occurrence(
+                    file,
+                    reference.target,
+                    reference.target,
+                    reference.role,
+                    target,
+                )
+            })
+            .or_else(|| {
+                self.javascript_module_reference(file, reference.target, reference.role, work)
+            });
+        let mut external = None;
+        if let Some(occurrence) = &mut occurrence {
+            occurrence.edge_from = self
+                .javascript_assignment_reference_from(file, reference.target, reference.role, work)
+                .or_else(|| self.javascript_module_from(file, reference.target, work));
+        } else if local.is_none() && reference.role == ReferenceRole::Type {
+            external = self.external_javascript_type_use(file, reference.target, work);
+        }
+        ReferenceSite {
+            occurrence,
+            declared: local.is_some(),
+            lexical: target.is_some_and(Target::is_scoped_javascript_lexical_binding),
+            external,
         }
     }
 
@@ -839,54 +876,78 @@ impl<'source> Index<'source> {
     ) {
         let module = self.javascript_module_identity(file, work);
         self.javascript_alias_edges(file, module.as_ref(), work, result);
-        for symbol in file.document.facts.symbols() {
-            if symbol.is_ecmascript_package_binding() {
-                continue;
-            }
-            work.charge();
+        let symbols = file.document.facts.symbols();
+        let found = each_site(file, symbols.len(), work, |at, work| {
+            self.javascript_declaration_edges(file, &symbols[at], module.as_ref(), work)
+        });
+        for (symbol, edges) in symbols.iter().zip(found) {
             let target = Target {
                 file: file.document,
                 symbol,
             };
-            let from = symbol
-                .container
-                .as_deref()
-                .and_then(|container| {
-                    file.javascript_container(container, work)
-                        .or_else(|| file.qualified_target(container))
-                })
-                .and_then(|target| self.javascript_identity(target));
-            let from = from
-                .or_else(|| self.javascript_merged_alias_property_parent(file, target, work))
-                .or_else(|| module.clone());
-            if let Some(from) = from {
-                let occurrence =
-                    self.javascript_declaration_edge(file, target, from, EdgeKind::Contains);
-                if let Some(occurrence) = occurrence {
-                    if target.is_scoped_javascript_lexical_binding() {
-                        result.deferred_scoped_javascript_lexical.push(occurrence);
-                    } else if target.is_physical_only_javascript_package_symbol() {
-                        result.deferred_literal_containment.push(occurrence);
-                    } else if target.is_scoped_typescript_union_property() {
-                        result.deferred_typescript_union_properties.push(occurrence);
-                    } else {
-                        result.record(Some(occurrence));
+            for edge in edges {
+                match edge {
+                    Some(edge) if edge.edge_kind == Some(EdgeKind::Contains) => {
+                        if target.is_scoped_javascript_lexical_binding() {
+                            result.deferred_scoped_javascript_lexical.push(edge);
+                        } else if target.is_physical_only_javascript_package_symbol() {
+                            result.deferred_literal_containment.push(edge);
+                        } else if target.is_scoped_typescript_union_property() {
+                            result.deferred_typescript_union_properties.push(edge);
+                        } else {
+                            result.record(Some(edge));
+                        }
                     }
-                } else {
-                    result.record(None);
+                    edge => result.record(edge),
                 }
             }
-            if matches!(
-                EcmaScriptSymbolKind::parse(symbol.kind),
-                Some(
-                    EcmaScriptSymbolKind::Method
-                        | EcmaScriptSymbolKind::Property
-                        | EcmaScriptSymbolKind::Field
-                )
-            ) {
-                self.javascript_overrides(file, symbol, work, result);
-            }
         }
+    }
+
+    /// The edge from the container of one declaration, and those to the members it overrides.
+    /// One without a target is a site left without an answer.
+    fn javascript_declaration_edges(
+        &self,
+        file: &File<'source>,
+        symbol: &'source SyntaxSymbol,
+        module: Option<&SymbolAddress>,
+        work: &mut Work,
+    ) -> Vec<Option<StaticOccurrence>> {
+        let mut edges = Vec::new();
+        if symbol.is_ecmascript_package_binding() {
+            return edges;
+        }
+        work.charge();
+        let target = Target {
+            file: file.document,
+            symbol,
+        };
+        let from = symbol
+            .container
+            .as_deref()
+            .and_then(|container| {
+                file.javascript_container(container, work)
+                    .or_else(|| file.qualified_target(container))
+            })
+            .and_then(|target| self.javascript_identity(target));
+        let from = from
+            .or_else(|| self.javascript_merged_alias_property_parent(file, target, work))
+            .or_else(|| module.cloned());
+        if let Some(from) = from {
+            let edge = self.javascript_declaration_edge(file, target, from, EdgeKind::Contains);
+            edges.push(edge);
+        }
+        if matches!(
+            EcmaScriptSymbolKind::parse(symbol.kind),
+            Some(
+                EcmaScriptSymbolKind::Method
+                    | EcmaScriptSymbolKind::Property
+                    | EcmaScriptSymbolKind::Field
+            )
+        ) {
+            self.javascript_overrides(file, symbol, work, &mut edges);
+        }
+        edges
     }
 
     /// A property written inside the alias contribution of one local namespace and type alias.
@@ -1277,7 +1338,7 @@ impl<'source> Index<'source> {
         file: &File<'source>,
         symbol: &'source SyntaxSymbol,
         work: &mut Work,
-        result: &mut StaticResolution,
+        edges: &mut Vec<Option<StaticOccurrence>>,
     ) {
         let Some(class) = symbol.container.as_deref().and_then(|container| {
             file.javascript_container(container, work)
@@ -1329,7 +1390,7 @@ impl<'source> Index<'source> {
                     occurrence.edge_kind = Some(EdgeKind::Overrides);
                     occurrence.edge_from = Some(from.clone());
                 }
-                result.record(occurrence);
+                edges.push(occurrence);
             }
         }
     }

@@ -41,8 +41,8 @@ pub use input::{
 };
 #[cfg(feature = "collector")]
 pub use input::{
-    ModuleObservation, ModulePlacementInput, ModuleTree, OverlaidResolution, PackageDependency,
-    RustTarget,
+    FolderNames, ModuleObservation, ModulePlacementInput, ModuleTree, OverlaidResolution,
+    PackageDependency, RequestedSources, RustTarget,
 };
 pub use revision::{
     ManifestError, analyzer_manifest_path, analyzer_revision, render_analyzer_manifest,

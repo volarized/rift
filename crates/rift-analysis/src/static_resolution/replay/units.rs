@@ -162,6 +162,13 @@ impl<'index, 'source> Units<'index, 'source> {
         }
     }
 
+    /// The publication that proves the claims held so far. A build of an overlay states no
+    /// units of its own: whichever build a claim comes from, it stands under the key of the
+    /// base, and the unit was as it is there.
+    pub(super) const fn stamped(&self) -> Option<&'index StaticReplay> {
+        self.stamped
+    }
+
     fn view(&self, unit: &SourceUnitId) -> Option<&UnitView<'source>> {
         if unit.resolver().as_str() != "project" {
             return None;
@@ -322,16 +329,16 @@ impl UnitClaim {
         Some(())
     }
 
-    /// The claimed declarations of an edited unit with the place each had in `previous`, and
-    /// what the graph of `index` states of them now. That graph has to continue the one of
-    /// `previous`: then a declaration that is established still has the same target. `None`
-    /// when one is not, or when the earlier publication is no longer held.
+    /// The claimed declarations of an edited unit with the place each had in `stamped`
+    /// ([`Units::stamped`]), and what the graph of `index` states of them now. That graph has
+    /// to continue the one of `stamped`: then a declaration that is established still has the
+    /// same target. `None` when one is not, or when the earlier publication is no longer held.
     pub(super) fn opened(
         &self,
-        previous: &StaticReplay,
+        stamped: &StaticReplay,
         index: &Index<'_>,
     ) -> Option<Vec<OpenedRead>> {
-        let stamp = previous.unit_stamp(self.unit())?;
+        let stamp = stamped.unit_stamp(self.unit())?;
         if stamp.key != self.key {
             return None;
         }

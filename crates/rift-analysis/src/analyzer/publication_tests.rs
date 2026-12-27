@@ -23,6 +23,7 @@ mod initializers;
 mod inline_import_types;
 mod internal_modules;
 mod jsdoc_types;
+mod large_files;
 mod mixed_shorthand;
 mod module_imports;
 mod namespace_var_scope;

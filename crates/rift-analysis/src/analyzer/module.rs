@@ -15,7 +15,10 @@ use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::index::python_identifier_is_valid;
 use rift_syntax::{PythonExtension, ScopedIdentityAnchors, SyntaxFacts};
 
-use crate::{ExactPackageInput, ModulePlacementInput, PackageImportRoot, PackageImportRootOrigin};
+use crate::{
+    ExactPackageInput, FolderNames, ModulePlacementInput, PackageImportRoot,
+    PackageImportRootOrigin, RequestedSources,
+};
 
 mod errors;
 pub(crate) mod python;
@@ -201,6 +204,7 @@ impl PreparedModule {
     }
 }
 
+#[rift_tracing::timed("analysis.placed_aliases", component = "analysis")]
 pub(crate) fn placed_aliases(
     input: &ModulePlacementInput<'_>,
     prepared: &mut PreparedModule,
@@ -392,6 +396,7 @@ struct CapturedWorkspace<'a> {
 ///
 /// Without a `workspace` the preparation is one package's, whose projection also reads the
 /// names a public Python class inherits; a workspace build reads none.
+#[rift_tracing::timed("analysis.joined_namespace", component = "analysis")]
 fn finish_context(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
@@ -435,6 +440,7 @@ fn finish_context(
 
 /// Places the Python files at their modules, with their re-exports. A captured file whose
 /// facts and module are those `workspace` holds keeps what was prepared from them.
+#[rift_tracing::timed("analysis.python_namespace", component = "analysis")]
 fn prepare_python(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
@@ -1081,11 +1087,17 @@ pub fn module_context_paths(path: &str) -> Vec<String> {
 pub(crate) fn module_source_paths(
     input: &ModulePlacementInput<'_>,
     documents: &[&crate::IndexedFile],
-    contains: &dyn Fn(&str) -> bool,
-    selected: &BTreeSet<rift_core::ProjectPath>,
+    (contains, names): (&dyn Fn(&str) -> bool, &FolderNames<'_>),
+    (selected, sources): (&BTreeSet<rift_core::ProjectPath>, RequestedSources),
     files_max: usize,
 ) -> Result<BTreeSet<rift_core::ProjectPath>, rift_error::RiftError> {
-    let mut requested = rust::module_source_paths(input, documents, contains, selected, files_max)?;
+    let mut requested = rust::module_source_paths(
+        input,
+        documents,
+        (contains, names),
+        (selected, sources),
+        files_max,
+    )?;
     requested.extend(
         typescript::changed_metadata_paths(input, selected)
             .into_iter()

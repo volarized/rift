@@ -491,6 +491,11 @@ Each entry names its `kind`, `modified`, `added`, or `removed`, with the `before
 sources that exist. `page` and `max_results` select a page of entries. Use the
 [`:change` service](#search-change) to filter or join the comparison in SPARQL.
 
+An edit to a manifest such as `pyproject.toml` can give symbols in unedited files a new address.
+`change` then lists the edit to the manifest and can leave those symbols out, while `symbols` and
+`edges` use the new addresses. For `Cargo.toml`, and for the files that the root `package.json`
+names as entries, `change` lists the symbols with a new address too.
+
 <McpTool name="change" />
 
 ## Feedback [#tool-feedback]

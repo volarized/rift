@@ -210,6 +210,16 @@ impl TypeScriptModuleCache {
         (file.facts.as_ptr() == Arc::as_ptr(facts)).then_some(&file.module.reexport_work)
     }
 
+    /// The one scope of every name of the file at `path`, while `anchors` are the names that
+    /// were prepared from the file alone.
+    pub(crate) fn scope_of(
+        &self,
+        path: &str,
+        anchors: &Arc<BTreeMap<String, SymbolAddress>>,
+    ) -> Option<&str> {
+        self.files.get(path)?.module.common_scope(anchors)
+    }
+
     pub(crate) fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (owner, tracker) = self.owner.get_heap_size_with_tracker(tracker);
         let (files, tracker) =
@@ -225,6 +235,7 @@ impl TypeScriptModuleCache {
     }
 }
 
+#[rift_tracing::timed("analysis.typescript_namespace", component = "analysis")]
 pub(in crate::analyzer::module) fn prepare_captured(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],

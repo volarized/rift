@@ -56,6 +56,7 @@ terms! {
     Trait(TRAIT) => "trait",
     Move => "move",
     Unsafe(UNSAFE) => "unsafe",
+    Safe(SAFE) => "safe",
     Where(WHERE) => "where",
     Type(TYPE) => "type",
     PubCrate => "pub(crate)",

@@ -9,6 +9,7 @@
 
 use std::sync::OnceLock;
 
+use super::blanking::authored_start;
 use super::{RustAttribute, RustGrammarSyntaxKind as K, RustToolNamespace};
 
 use crate::ByteRange;
@@ -88,11 +89,10 @@ fn attachment_kinds() -> &'static AttachmentKinds {
 /// starts: the front of its attached run, or its own start when nothing
 /// attaches.
 pub(super) fn declaration_start(visited: Visited<'_, '_>, text: &str) -> usize {
-    attached_run(visited, text)
-        .last()
-        .map_or(visited.syntax_element().start_byte(), |(front, _)| {
-            front.start_byte()
-        })
+    attached_run(visited, text).last().map_or_else(
+        || authored_start(text, visited.syntax_element().start_byte()),
+        |(front, _)| front.start_byte(),
+    )
 }
 
 /// Whether a macro carries a direct `macro_export` outer attribute.
@@ -474,7 +474,8 @@ fn attached_run<'tree, 'text>(
         let Some(sibling_text) = text.get(sibling.byte_range()) else {
             break;
         };
-        let Some(gap) = text.get(sibling.end_byte()..front.syntax_element().start_byte()) else {
+        let start = authored_start(text, front.syntax_element().start_byte());
+        let Some(gap) = text.get(sibling.end_byte()..start) else {
             break;
         };
         if !gap_permits_attachment(sibling_text, gap) {

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+use rift_protocol::query::{QUERY_MAX_RESULTS, QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
 use rift_protocol::read::ReadWarning;
 
 use super::RiftMcp;
@@ -134,13 +134,14 @@ async fn named_fixture() -> TestResult<(tempfile::TempDir, RiftMcp)> {
     Ok((directory, server))
 }
 
-/// The rows of `query`, sorted unless it orders them, and the warnings of its answer. A true
+/// All rows of `query`, sorted unless it orders them, and the warnings of its answer. A true
 /// `ASK` is one row.
 async fn answered(server: &RiftMcp, query: &str) -> TestResult<(Vec<String>, Vec<ReadWarning>)> {
     let result = server
         .graph_query(QueryParams {
             context: rift_protocol::identity::SymbolNamespace::Local,
             query: query.to_owned(),
+            max_results: QUERY_MAX_RESULTS,
             ..Default::default()
         })
         .await
@@ -150,6 +151,10 @@ async fn answered(server: &RiftMcp, query: &str) -> TestResult<(Vec<String>, Vec
     let QueryReadResult::Results(result) = result else {
         return Err(format!("{query}: {result:?}").into());
     };
+    // A page shows any part of the rows, so it can't be compared.
+    if let Some(cut) = result.pagination.filter(|pagination| pagination.pages > 1) {
+        return Err(format!("{query}: {cut:?}").into());
+    }
     let mut rows = match &result.answer {
         QueryAnswer::Bindings { bindings, .. } => bindings
             .iter()
@@ -263,6 +268,65 @@ async fn queries_by_constant_names_answer_as_the_whole_inventory_does() -> TestR
             answers.push(answer);
         }
         assert_eq!(answers[0], answers[1], "{text}");
+    }
+    Ok(())
+}
+
+/// A module that another file declares by `declare module` is one candidate of its uses: their
+/// count is answered, and many such modules leave a query for all calls within its bounds.
+#[tokio::test]
+async fn uses_of_modules_another_file_declares_are_answered() -> TestResult {
+    use std::fmt::Write as _;
+
+    for modules in [1, 7] {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        let source = directory.path().join("src");
+        std::fs::create_dir_all(&source)?;
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"name":"room","version":"1.0.0","type":"module"}"#,
+        )?;
+        let (mut functions, mut imports) = (String::new(), String::new());
+        let (mut added, mut calls) = (String::from("export {};\n"), String::new());
+        for module in 0..modules {
+            writeln!(functions, "export function make{module}() {{}}")?;
+            writeln!(imports, "import {{ make{module} }} from './index{module}';")?;
+            writeln!(
+                added,
+                "declare module './index{module}' {{ export interface Claimed {{ fifth: number; }} }}"
+            )?;
+            write!(calls, "make{module}(); ")?;
+            std::fs::write(
+                source.join(format!("index{module}.ts")),
+                format!("export {{ make{module} }} from './a';\n"),
+            )?;
+        }
+        std::fs::write(source.join("a.ts"), functions)?;
+        std::fs::write(source.join("adds.ts"), added)?;
+        std::fs::write(
+            source.join("use.ts"),
+            format!("{imports}export function read() {{ {calls}}}\n"),
+        )?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let (rows, _) = answered(&server, "SELECT ?a ?b { ?a :calls ?b }").await?;
+        assert_eq!(rows.len(), modules, "{rows:?}");
+        // Each module re-exports a name from `a.ts`, and `use.ts` imports it and calls it.
+        let (listed, _) = answered(&server, "SELECT ?o { ?o a :Occurrence }").await?;
+        assert!(listed.len() > modules * 4, "{listed:?}");
+        for query in [
+            "SELECT (COUNT(*) AS ?n) { ?o a :Occurrence }",
+            "SELECT (COUNT(*) AS ?n) { ?t :usages ?o }",
+        ] {
+            let (rows, _) = answered(&server, query).await?;
+            let count = format!("\"value\":\"{}\"", listed.len());
+            assert!(
+                rows.len() == 1 && rows[0].contains(&count),
+                "{query}: {rows:?}"
+            );
+        }
     }
     Ok(())
 }

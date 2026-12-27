@@ -173,17 +173,14 @@ impl WorkspaceIndex {
         language: ShippedLanguage,
     ) -> Result<SymbolCandidateCatalog, RiftError> {
         let mut addresses = BTreeSet::new();
-        let mut layer = Some(self);
-        while let Some(index) = layer {
-            let graph = index.own_graph();
-            for position in 0..graph.record_count() {
-                if let Some((_, Some(owner))) = graph.record_state(position)
+        for layer in self.graph_layers() {
+            for position in layer.records() {
+                if let Some((_, Some(owner))) = layer.graph().record_state(position)
                     && binds_language(owner, language)
                 {
                     addresses.insert(owner.clone());
                 }
             }
-            layer = index.base().map(|base| base.index().as_ref());
         }
         self.address_candidates(addresses)
     }
@@ -235,18 +232,8 @@ impl WorkspaceIndex {
         self.address_candidates(
             addresses
                 .into_iter()
-                .filter(|address| binds_language(address, language) && self.holds_record(address)),
+                .filter(|address| binds_language(address, language) && self.declares(address)),
         )
-    }
-
-    fn holds_record(&self, address: &SymbolAddress) -> bool {
-        !self
-            .candidate_reads
-            .positions(self.own_graph(), address)
-            .is_empty()
-            || self
-                .base()
-                .is_some_and(|base| base.index().holds_record(address))
     }
 
     /// The candidates the records of `addresses` declare. A module that another file declares

@@ -12,12 +12,14 @@ use crate::extract::{self, Declaration, Visited, Visits};
 use crate::{ByteRange, StaticFacts, SyntaxSymbol, failure::RiftError};
 
 pub(super) fn append(
-    source: &str,
-    language: &Language,
+    walk: extract::Walk<'_, '_>,
     facts: &StaticFacts,
     visits: &Visits<'_>,
     symbols: &mut Vec<SyntaxSymbol>,
 ) -> Result<(), RiftError> {
+    if !super::is_javascript(walk.language) {
+        return Ok(());
+    }
     let returned = facts
         .function_values()
         .iter()
@@ -62,6 +64,7 @@ pub(super) fn append(
         }
     }
     let mut additions = BTreeMap::new();
+    let mut names = extract::RepeatedNames::within(walk.limits);
     for (function, name, owner, range) in returned {
         let Some(owner) = placed_owner(&owners, owner, range) else {
             continue;
@@ -69,7 +72,17 @@ pub(super) fn append(
         if repeated.contains(owner.qualified_name.as_str()) {
             continue;
         }
-        let Some(symbol) = returned_symbol(function, name, range, owner, source, language)? else {
+        // The function spells its owner in two names and in its key here.
+        names.count(owner.qualified_name.len(), 3)?;
+        let Some(symbol) = returned_symbol(
+            function,
+            name,
+            range,
+            owner,
+            walk.source.text,
+            walk.language,
+        )?
+        else {
             continue;
         };
         if !declared.contains(symbol.qualified_name.as_str()) {

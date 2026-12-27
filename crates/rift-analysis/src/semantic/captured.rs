@@ -917,37 +917,32 @@ fn placed_facts<'a>(
         .collect()
 }
 
-/// Places `documents` with what `namespace` prepared over the `tree` they are a part of.
-///
-/// `previous` is what the tree was placed in before, the base for an overlay. `own` is the
-/// last build of these documents: a file neither changed keeps the facts made for it.
-fn project_placements(
-    input: &ModulePlacementInput<'_>,
-    (documents, tree): (&[&IndexedFile], &[&IndexedFile]),
-    selected: &[SelectedFile<'_>],
-    namespace: &mut crate::analyzer::module::PreparedModule,
-    capture: crate::static_resolution::ReexportCapture<'_>,
-    (previous, own): (Option<&AdmittedSources>, Option<&AdmittedSources>),
-) -> Result<ProjectPlacements, RiftError> {
-    let invalid = || errors::analysis::package_input_identity_invalid().error();
-    let physical = tree
-        .iter()
+/// The files of `tree` at their paths alone, from their placement before where there is one.
+#[rift_tracing::timed("analysis.physical_placements", component = "analysis")]
+fn physical_placements(
+    tree: &[&IndexedFile],
+    previous: Option<&AdmittedSources>,
+) -> Result<Vec<DocumentPlacement>, RiftError> {
+    tree.iter()
         .map(
             |document| match previous.and_then(|prior| prior.files.get(document.path())) {
                 Some(prior) => Ok(prior.placement.physical_source()),
                 None => DocumentPlacement::project_path(document.path()),
             },
         )
-        .collect::<Result<Vec<_>, RiftError>>()?;
-    let mut aliases = placed_aliases(
-        input,
-        namespace,
-        selected,
-        &physical.iter().collect::<Vec<_>>(),
-        Some(capture),
-        invalid,
-    )?;
-    let mut placements = physical
+        .collect()
+}
+
+/// The `physical` placements of `tree` with the names, the modules and the `aliases` that
+/// `namespace` prepared, which they take out of it.
+#[rift_tracing::timed("analysis.placed_names", component = "analysis")]
+fn placed_names(
+    tree: &[&IndexedFile],
+    physical: Vec<DocumentPlacement>,
+    namespace: &mut crate::analyzer::module::PreparedModule,
+    mut aliases: BTreeMap<String, Vec<rift_syntax::PlacedAlias>>,
+) -> Vec<DocumentPlacement> {
+    physical
         .into_iter()
         .zip(tree)
         .map(|(placement, document)| {
@@ -961,7 +956,32 @@ fn project_placements(
                 .with_logical_declarations(namespace.mappings.remove(path).unwrap_or_default())
                 .with_aliases(aliases.remove(path).unwrap_or_default())
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// Places `documents` with what `namespace` prepared over the `tree` they are a part of.
+///
+/// `previous` is what the tree was placed in before, the base for an overlay. `own` is the
+/// last build of these documents: a file neither changed keeps the facts made for it.
+fn project_placements(
+    input: &ModulePlacementInput<'_>,
+    (documents, tree): (&[&IndexedFile], &[&IndexedFile]),
+    selected: &[SelectedFile<'_>],
+    namespace: &mut crate::analyzer::module::PreparedModule,
+    capture: crate::static_resolution::ReexportCapture<'_>,
+    (previous, own): (Option<&AdmittedSources>, Option<&AdmittedSources>),
+) -> Result<ProjectPlacements, RiftError> {
+    let invalid = || errors::analysis::package_input_identity_invalid().error();
+    let physical = physical_placements(tree, previous)?;
+    let aliases = placed_aliases(
+        input,
+        namespace,
+        selected,
+        &physical.iter().collect::<Vec<_>>(),
+        Some(capture),
+        invalid,
+    )?;
+    let mut placements = placed_names(tree, physical, namespace, aliases);
     let apart = input.tree().map_or_else(RowsApart::default, |held| {
         RowsApart::of((tree, &placements), namespace, (held.base, previous))
     });
@@ -1038,6 +1058,7 @@ impl RowsApart {
     /// allocation and equal without a look at them. A file whose declarations stay where
     /// they are is apart too when another crate, or none, answers for its coverage: a target
     /// in a manifest takes it out of the library's files.
+    #[rift_tracing::timed("analysis.rows_apart", component = "analysis")]
     fn of(
         (tree, placements): (&[&IndexedFile], &[DocumentPlacement]),
         namespace: &crate::analyzer::module::PreparedModule,

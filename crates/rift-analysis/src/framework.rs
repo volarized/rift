@@ -429,6 +429,20 @@ impl FrameworkContext {
         self.files.keys()
     }
 
+    /// Every source that holds an Angular component with each template file it names, whether
+    /// the tree holds that file or not.
+    pub fn component_templates(&self) -> impl Iterator<Item = (&ProjectPath, ProjectPath)> {
+        self.stated.iter().flat_map(|(component, stated)| {
+            stated.templates.iter().filter_map(move |template| {
+                let AngularTemplate::External { path } = template else {
+                    return None;
+                };
+                let target = relative_source(component, path)?;
+                is_template(&target).then_some((component, target))
+            })
+        })
+    }
+
     /// Context for one captured path, absent when ordinary syntax alone applies.
     #[must_use]
     pub fn for_path(&self, path: &ProjectPath) -> Option<&ResolvedFramework> {

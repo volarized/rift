@@ -16,7 +16,7 @@ use super::{
     ByteRange, MacroInvocation, RustModulePath, Scope, ScopeRange, SyntaxExportBinding,
     SyntaxFacts, SyntaxSymbol,
 };
-use crate::rust::RustSymbolKind;
+use crate::rust::{RustSymbolKind, is_same_outside_body};
 use crate::static_analysis::{BodyShift, text_at};
 use crate::{EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptWellKnownName, StaticBindingKind};
 use rift_protocol::language::ShippedLanguage;
@@ -565,10 +565,16 @@ fn calls_outside(
 }
 
 impl SyntaxFacts {
-    /// The shift from `old_source` to `new_source` when the change is a body edit: both Rust
-    /// parses are free of errors, one function body encloses the whole change in both, and
-    /// every row the Rust namespace pass reads moves through the shift onto the row at the same
-    /// index of `new`. `None` is a miss: the caller treats the file as changed.
+    /// The shift from `old_source` to `new_source` when the change is a body edit: one function
+    /// body encloses the whole change in both Rust sources, and every row the Rust namespace
+    /// pass reads moves through the shift onto the row at the same index of `new`. `None` is a
+    /// miss: the caller treats the file as changed.
+    ///
+    /// Either both parses are free of errors, or both have one and hold the same elements
+    /// outside the edited body, each in the same relation to the errors: a declaration that
+    /// was broken still is, and no other one became so. The edited body holds no error, since
+    /// an implementation in it can state a method for other files. For this a file with one is
+    /// parsed again in both versions, after all rows were found to agree.
     ///
     /// The paths and the visibility of the `use` items, the crate names of the `extern crate`
     /// items, the paths of the implementation headers, the configuration attributes and the
@@ -610,8 +616,7 @@ impl SyntaxFacts {
         let limits = self.syntax_limits?;
         if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
             || new.language != self.language
-            || self.has_errors
-            || new.has_errors
+            || self.has_errors != new.has_errors
             || new.syntax_limits != Some(limits)
             || self.left_out_declarations != new.left_out_declarations
         {
@@ -764,7 +769,14 @@ impl SyntaxFacts {
                     |old, new| shift.invocation(old, new),
                 )
                 && static_rows()
-                && invocation_ranges(),
+                && invocation_ranges()
+                && (!self.has_errors
+                    || is_same_outside_body(
+                        (old_source, old_body),
+                        (new_source, new_body),
+                        shift,
+                        limits,
+                    )),
         )
     }
 }
@@ -1260,6 +1272,21 @@ mod tests {
         }
     }
 
+    /// Every `safe fn` was a parse error, and an edit of a file with one is known only by what
+    /// both parses make of it.
+    #[test]
+    fn an_edit_in_a_file_with_safe_foreign_functions_is_known() {
+        let before = format!("unsafe extern \"C\" {{\n    safe fn outside();\n}}\n\n{BEFORE}");
+        let after = before.replacen("    1\n", "    let x = 1;\n    x\n", 1);
+        let shift = facts(&before).body_edit(&before, &facts(&after), &after);
+        let shift = shift.expect("a body edit");
+        let (old, new) = (facts(&before), facts(&after));
+        let (old, new) = (declaration(&old, "Third"), declaration(&new, "Third"));
+        assert_eq!(shift.map(old.range), Mapped::Moved(new.range));
+        let after = before.replacen("pub fn second()", "pub fn second(value: u8)", 1);
+        assert_eq!(touched(&before, &after, &["first", "second"]), ["second"]);
+    }
+
     #[test]
     fn a_local_named_std_is_not() {
         assert_eq!(body_edit(&edited("    let std = 1;\n")), None);
@@ -1604,6 +1631,60 @@ mod tests {
     #[test]
     fn a_parse_error_is_not() {
         assert_eq!(body_edit(&edited("    let = ;\n")), None);
+    }
+
+    /// Items the grammar does not know. The second has the error in its body.
+    const UNKNOWN: [&str; 2] = [
+        "pub macro Unknown($item:item) { /* built in */ }\n",
+        "pub fn last(list: &mut Vec<u8>) -> &mut u8 {\n    'found: {\n        \
+         break 'found &mut list[0];\n    }\n}\n",
+    ];
+
+    #[test]
+    fn an_edit_in_a_body_beside_a_parse_error_is_a_body_edit() {
+        for unknown in UNKNOWN {
+            for before in [format!("{unknown}{BEFORE}"), format!("{BEFORE}{unknown}")] {
+                let after = before.replacen("    1\n", "    let x = 1;\n    x\n", 1);
+                let (old, new) = (facts(&before), facts(&after));
+                assert!(old.has_errors() && new.has_errors(), "{before}");
+                for (old, before, new, after) in
+                    [(&old, &before, &new, &after), (&new, &after, &old, &before)]
+                {
+                    let shift = old.body_edit(before, new, after);
+                    let shift = shift.unwrap_or_else(|| panic!("a body edit to {after}"));
+                    let (old, new) = (declaration(old, "Third"), declaration(new, "Third"));
+                    assert_eq!(shift.map(old.range), Mapped::Moved(new.range));
+                }
+            }
+        }
+    }
+
+    /// An implementation in a body gives its type a method in every file, unless an error
+    /// around the method takes it out.
+    #[test]
+    fn an_edit_in_a_body_with_a_parse_error_is_not() {
+        let before = "pub struct Held;\npub fn run() {\n    impl Held {\n        \
+                      pub fn act(&self) {}\n        ?\n    }\n    let one = 1;\n}\n";
+        let after = before.replacen("let one = 1;", "let one = 2;", 1);
+        let (old, new) = (facts(before), facts(&after));
+        assert!(old.has_errors() && new.has_errors());
+        assert_eq!(old.body_edit(before, &new, &after), None);
+    }
+
+    /// A body that breaks or is repaired beside a parse error, and an item that breaks.
+    #[test]
+    fn an_edit_that_moves_a_parse_error_is_not() {
+        let before = format!("{BEFORE}{}", UNKNOWN[1]);
+        for (written, broken) in [
+            ("    1\n", "    let = ;\n    1\n"),
+            ("pub fn second() {}", "pub fn second( {}"),
+        ] {
+            let after = before.replacen(written, broken, 1);
+            let (old, new) = (facts(&before), facts(&after));
+            assert!(old.has_errors() && new.has_errors(), "{broken}");
+            assert_eq!(old.body_edit(&before, &new, &after), None, "{broken}");
+            assert_eq!(new.body_edit(&after, &old, &before), None, "{broken}");
+        }
     }
 
     const SHARED: &str = "export function first(value: Kind) {\n  const kept = run(value);\n  \

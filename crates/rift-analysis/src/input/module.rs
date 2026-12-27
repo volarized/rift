@@ -15,6 +15,20 @@ use super::{
 
 use crate::analyzer::module::CargoManifests;
 
+/// Names of the files and folders directly in one folder of the tree a request reads: none
+/// when the tree holds no such folder.
+pub type FolderNames<'read> = dyn Fn(&str) -> Result<Vec<String>, RiftError> + 'read;
+
+/// The files a request for the module sources of selected files names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedSources {
+    /// The files that place the modules of the selected ones.
+    Modules,
+    /// These, and the files that declare or import the types which Rust implementations in
+    /// the selected files write.
+    ModulesAndTypes,
+}
+
 /// The tree the documents of one build are a part of. Their modules are placed in the
 /// whole of it: a file's module can come from a file the build takes unchanged.
 #[derive(Debug, Clone, Copy)]
@@ -565,23 +579,26 @@ impl<'input> ModulePlacementInput<'input> {
 
     /// Returns module sources and package entries needed by selected declarations.
     ///
-    /// The supplied inventory contains paths from the same committed tree. Returned paths
+    /// The supplied inventory contains paths from the same committed tree, and `names` lists
+    /// its folders, where Cargo discovers the crate roots of a project. Returned paths
     /// request source witnesses; they do not establish object identities.
     ///
     /// # Errors
-    /// Returns the existing input refusal when requested source paths exceed the input bound.
+    /// Returns the existing input refusal when requested source paths exceed the input bound,
+    /// and the error of a folder that cannot be listed.
     pub fn module_source_paths(
         self,
         documents: &[&crate::IndexedFile],
-        contains: &dyn Fn(&str) -> bool,
+        (contains, names): (&dyn Fn(&str) -> bool, &FolderNames<'_>),
         selected: &std::collections::BTreeSet<rift_core::ProjectPath>,
+        requested: RequestedSources,
     ) -> Result<std::collections::BTreeSet<rift_core::ProjectPath>, RiftError> {
         self.validate_count(documents.len())?;
         crate::analyzer::module::module_source_paths(
             &self,
             documents,
-            contains,
-            selected,
+            (contains, names),
+            (selected, requested),
             self.files_max,
         )
     }

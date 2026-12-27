@@ -93,6 +93,7 @@ pub(crate) struct Places(BTreeMap<SourceUnitId, BTreeMap<(u64, u64), Moves>>);
 
 impl Places {
     /// Where the declarations that `before` has in `units` stand in `now`.
+    #[rift_tracing::timed("analysis.moved_places", component = "analysis")]
     pub(super) fn between<'unit>(
         before: &NormalizedGraph,
         now: &NormalizedGraph,

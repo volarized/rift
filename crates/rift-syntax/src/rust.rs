@@ -19,9 +19,11 @@ use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, Sy
 mod generics;
 mod keywords;
 pub(crate) mod local_bindings;
+mod outside_body;
 pub use keywords::{
     RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName, RustToolNamespace,
 };
+pub(crate) use outside_body::is_same_outside_body;
 
 /// Rust declaration kind emitted by the Tree-sitter provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray)]
@@ -1275,6 +1277,10 @@ impl GrammarRules for RustGrammarRules {
         local_bindings::pattern(item).unwrap_or(item)
     }
 
+    fn signature_start(&self, visited: Visited<'_, '_>, text: &str) -> usize {
+        blanking::authored_start(text, self.declaration_syntax_element(visited).start_byte())
+    }
+
     fn qualification_separator(&self) -> &'static str {
         "::"
     }
@@ -1333,7 +1339,7 @@ pub(crate) fn parse_tree(
     limits: SyntaxLimits,
     mut held: Option<&mut crate::HeldTree>,
 ) -> Option<tree_sitter::Tree> {
-    let prepared = blanking::blank_const_trait_keywords(text);
+    let prepared = blanking::blank_unknown_keywords(text);
     let tree = crate::held_tree::parse(parser, prepared.as_ref(), held.as_deref_mut())?;
     let repaired = blanking::blank_empty_trait_bounds(
         prepared.as_ref(),
@@ -2458,6 +2464,43 @@ mod tests {
         assert_eq!(
             call.signatures[0].display,
             "pub fn call<F: [const] FnOnce() -> u8>(f: F) -> u8"
+        );
+    }
+
+    /// Each item of a foreign block may be `safe`, which the pinned grammar lacks. What a
+    /// reader is shown of it has the keyword, and its documentation stays attached.
+    #[test]
+    fn safe_items_of_a_foreign_block_parse() {
+        let text = "unsafe extern \"C\" {\n    pub safe fn outside(value: u8) -> u8;\n    \
+                    /// Shown.\n    safe fn inner();\n    pub safe static LIMIT: u8;\n    \
+                    safe static LOW: u8;\n    unsafe fn raw();\n}\n\
+                    pub fn after() {\n    let safe = 1;\n}\n";
+        let document = analyze(text);
+        assert!(!document.has_errors());
+        let declared = |name: &str| {
+            let mut symbols = document.symbols().iter();
+            symbols
+                .find(|symbol| symbol.qualified_name == name)
+                .unwrap_or_else(|| panic!("{name} is declared"))
+        };
+        for name in ["raw", "after", "after::safe#0"] {
+            declared(name);
+        }
+        for (name, authored) in [
+            ("outside", "pub safe fn outside(value: u8) -> u8;"),
+            ("inner", "/// Shown.\n    safe fn inner();"),
+            ("LIMIT", "pub safe static LIMIT: u8;"),
+            ("LOW", "safe static LOW: u8;"),
+        ] {
+            assert_eq!(text_at(text, declared(name).range), authored);
+        }
+        assert_eq!(declared("inner").signatures[0].display, "safe fn inner()");
+        assert_eq!(declared("inner").documentation.len(), 1);
+        let outside = declared("outside");
+        assert_eq!(outside.visibility.as_deref(), Some("pub"));
+        assert_eq!(
+            outside.signatures[0].display,
+            "pub safe fn outside(value: u8) -> u8"
         );
     }
 

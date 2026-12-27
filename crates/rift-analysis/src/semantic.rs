@@ -61,12 +61,10 @@ pub struct WorkspaceSemantics {
     /// Static-use rows by the file that states them, made on the first read by file.
     static_use_files:
         std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>>,
-    /// How many static uses this publication retains, counted on the first read.
-    static_use_total: std::sync::OnceLock<usize>,
     /// How many files of each caller language state a call without a target, counted on the
     /// first read.
     static_call_gaps: std::sync::OnceLock<std::collections::BTreeMap<ShippedLanguage, usize>>,
-    /// How many static uses each file retains, counted on the first read by file.
+    /// How many static uses each file retains, counted on the first read of any count.
     static_use_file_counts:
         std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, usize>>,
     /// The files that state the uses of each declaration file, address and owner, made on
@@ -437,7 +435,6 @@ impl PreparedSemantics {
             static_occurrence_files: std::sync::OnceLock::new(),
             external_occurrence_files: std::sync::OnceLock::new(),
             static_use_files: std::sync::OnceLock::new(),
-            static_use_total: std::sync::OnceLock::new(),
             static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
             use_units: std::sync::OnceLock::new(),
@@ -610,6 +607,20 @@ impl WorkspaceSemantics {
         }
         let users = self.file_users();
         paths.iter().flat_map(|path| users.of_file(path)).collect()
+    }
+
+    /// Builds what the first edit over this publication asks for: the users of every file and
+    /// the counts of the uses each file states. Each reads every row once and is held, so the
+    /// edit reads those of the files it answers for alone.
+    pub fn prepare_edits(&self) {
+        let _ = self.file_users();
+        let _ = self.static_use_file_counts();
+    }
+
+    /// Whether everything [`Self::prepare_edits`] builds is held.
+    #[must_use]
+    pub fn edits_prepared(&self) -> bool {
+        self.file_users.get().is_some() && self.static_use_file_counts.get().is_some()
     }
 
     /// The users of every project file. It reads every row of this publication once and is
@@ -1147,7 +1158,6 @@ impl WorkspaceSemantics {
         self.static_occurrence_files = std::sync::OnceLock::new();
         self.external_occurrence_files = std::sync::OnceLock::new();
         self.static_use_files = std::sync::OnceLock::new();
-        self.static_use_total = std::sync::OnceLock::new();
         self.static_call_gaps = std::sync::OnceLock::new();
         self.static_use_file_counts = std::sync::OnceLock::new();
         self.use_units = std::sync::OnceLock::new();
@@ -1588,12 +1598,11 @@ impl WorkspaceSemantics {
         )
     }
 
-    /// How many static uses this publication retains: the length of [`Self::static_uses`],
-    /// counted once and held.
+    /// How many static uses this publication retains: the length of [`Self::static_uses`].
+    /// It adds up the held counts of the files, so the first edit over this publication,
+    /// which asks for the counts of the files it answers for, finds them made.
     pub fn static_use_count(&self) -> usize {
-        *self
-            .static_use_total
-            .get_or_init(|| self.static_uses().count())
+        self.static_use_file_counts().values().sum()
     }
 
     /// How many static uses the files `within` accepts state, as [`Self::file_static_uses`]
@@ -1607,15 +1616,22 @@ impl WorkspaceSemantics {
             .sum()
     }
 
-    /// How many static uses each file that states one retains, counted on the first read.
+    /// How many static uses each file that states one retains. It reads every row of this
+    /// publication once, on the first read, and is held with it.
     fn static_use_file_counts(
         &self,
     ) -> &std::collections::BTreeMap<rift_core::SourceUnitId, usize> {
         self.static_use_file_counts.get_or_init(|| {
-            self.static_use_files()
-                .keys()
-                .map(|unit| (unit.clone(), self.file_static_uses(unit).count()))
-                .collect()
+            rift_tracing::traced!(
+                component = "analysis",
+                operation = "analysis.static_use_counts",
+                {
+                    self.static_use_files()
+                        .keys()
+                        .map(|unit| (unit.clone(), self.file_static_uses(unit).count()))
+                        .collect()
+                }
+            )
         })
     }
 
@@ -1797,7 +1813,6 @@ impl WorkspaceSemantics {
             static_occurrence_files: std::sync::OnceLock::new(),
             external_occurrence_files: std::sync::OnceLock::new(),
             static_use_files: std::sync::OnceLock::new(),
-            static_use_total: std::sync::OnceLock::new(),
             static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
             use_units: std::sync::OnceLock::new(),

@@ -390,7 +390,7 @@ impl RiftMcp {
             .map(|fqdn| params.candidate(fqdn))
             .collect::<Vec<_>>();
         let claims = self
-            .provider_claims(&resolved, &requests, &params.directions(), deadline.at())
+            .provider_claims_by(&resolved, &requests, &params.directions(), deadline.at())
             .await
             .map_err(read_failure)?;
         resolved
@@ -2547,6 +2547,38 @@ mod tests {
             failure.registered().slug(),
             errors::server::read_unavailable::SLUG
         );
+        Ok(())
+    }
+
+    /// In a project without a language engine nothing is compared after the deadline, and the
+    /// flows the publication holds are the answer they are in time.
+    #[tokio::test]
+    async fn a_spent_deadline_keeps_a_flow_that_asks_no_engine() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+        )
+        .await?;
+        let symbols: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#main",
+        }))?;
+        let request = symbols.request(None)?;
+        let params: FlowsToolParams = serde_json::from_value(json!({
+            "from": "rift://symbol/typescript/index#main",
+            "to": "rift://symbol/typescript/index#leaf"
+        }))?;
+        let Json(in_time) = server.read_flows(params.clone()).await?;
+        assert!(!flow_steps(&in_time)?.0.is_empty(), "{in_time:#?}");
+        let reads = crate::server::AnswerReads::default();
+        let Json(late) = crate::server::ANSWER_READS
+            .scope(reads, async {
+                // The publication arrived before the deadline ended.
+                Box::pin(server.read_symbols(request)).await?;
+                let spent = crate::server::RequestDeadline::starting(Duration::ZERO);
+                let flows = Box::pin(server.flows_over_one_publication(params));
+                crate::server::LIST_DEADLINE.scope(spent, flows).await
+            })
+            .await?;
+        assert_eq!(late, in_time);
         Ok(())
     }
 

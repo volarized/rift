@@ -970,4 +970,81 @@ mod tests {
             assert_eq!(identities(&index), identities(&whole), "{tree}");
         }
     }
+
+    /// `src/unit.ts` declares members of the module `src/shape.ts`, and with them the module.
+    const AUGMENTED: &[(&str, &str)] = &[
+        (
+            "package.json",
+            "{\"name\": \"beacon\", \"version\": \"1.0.0\", \"main\": \"src/index.ts\"}\n",
+        ),
+        (
+            "src/index.ts",
+            "export * from \"./shape\";\nexport { unit } from \"./unit\";\n",
+        ),
+        (
+            "src/shape.ts",
+            "export interface Rect {\n  side: number;\n}\nexport function made(): Rect {\n  return { side: 1 };\n}\nmade();\n",
+        ),
+        (
+            "src/unit.ts",
+            "import { type Rect } from \"./shape\";\nexport function unit(rect: Rect): number {\n  return rect.side;\n}\ndeclare module \"./shape\" {\n  interface Rect {\n    top: number;\n  }\n}\n",
+        ),
+        ("src/first.ts", "export function first(): void {}\n"),
+        ("src/second.ts", "export function second(): void {}\n"),
+        ("src/third.ts", "export function third(): void {}\n"),
+    ];
+
+    /// The only declaration of the module lies in the file the overlay answers for, so the
+    /// module is a member once, as in a build of the tree that no longer declares it.
+    #[test]
+    fn a_module_only_a_replaced_file_declared_owns_its_uses_once() {
+        let context = rift_protocol::context::LocalContext::capture(
+            rift_protocol::identity::SourceAddress::parse(
+                "rift://source?namespace=local&project=fixture&worktree=main&path=src/shape.ts",
+            )
+            .expect("source context"),
+            rift_protocol::context::ResolverInputs::default(),
+        )
+        .expect("local context");
+        // The count of the publications an index made is not a part of its tree.
+        let encoded = |records: Vec<rift_protocol::occurrence::StoredOccurrence>| {
+            let mut rows = records
+                .into_iter()
+                .map(|mut record| {
+                    record.provider_revision = 0;
+                    serde_json::to_string(&record).expect("record")
+                })
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        let (index, whole, _roots) = layered_and_whole_of(
+            AUGMENTED,
+            &[(
+                "src/unit.ts",
+                Some(
+                    "import { type Rect } from \"./shape\";\nexport function unit(rect: Rect): number {\n  return rect.side;\n}\n",
+                ),
+            )],
+        );
+        let base = index.base().expect("an overlay has a base").index();
+        let records = whole.occurrence_records(&context).expect("records");
+        let module = records
+            .iter()
+            .filter_map(|record| Some(&record.owner.as_ref()?.candidate.owner))
+            .find(|owner| base.declares(owner) && !whole.declares(owner))
+            .expect("a module that owns uses and that the replaced file alone declared")
+            .clone();
+        let owned = |index: &WorkspaceIndex| {
+            let direction = rift_protocol::read::TraversalDirection::Out;
+            let records =
+                index.adjacent_records(&context, std::slice::from_ref(&module), direction);
+            encoded(records.expect("records of the module"))
+        };
+        assert_eq!(owned(&index), owned(&whole));
+        assert_eq!(
+            encoded(index.occurrence_records(&context).expect("records")),
+            encoded(records)
+        );
+    }
 }

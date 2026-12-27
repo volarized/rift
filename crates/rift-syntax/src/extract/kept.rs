@@ -21,7 +21,9 @@ use rift_protocol::read::Language;
 use tree_sitter::Node;
 
 use super::moved::{Bounds, Part, SPINE_MAX};
-use super::{Extraction, GrammarRules, Join, Moved, Place, Queued, Visits, Walk, byte_range};
+use super::{
+    Extraction, GrammarRules, Join, Moved, Place, Queued, RepeatedNames, Visits, Walk, byte_range,
+};
 use crate::document::{ByteRange, SyntaxElement, SyntaxExportBinding, SyntaxSymbol};
 use crate::failure::RiftError;
 use crate::provider::SyntaxLimits;
@@ -146,6 +148,7 @@ pub(crate) struct KeptWalk {
     symbols: Vec<SyntaxSymbol>,
     export_bindings: Vec<SyntaxExportBinding>,
     captured: CapturedRows,
+    repeated_name_bytes: usize,
 }
 
 impl KeptWalk {
@@ -570,6 +573,9 @@ struct Walked<'source, 'tree> {
     /// Elements, blocks and divided bodies to keep; `None` for a source with positions too
     /// large for them.
     kept: Option<(Vec<KeptElement>, Blocks, Vec<Body>)>,
+    /// Bytes of container names repeated by the rows. A walk that follows an earlier one adds
+    /// to the count of that one, so names an edit removed count until the next whole walk.
+    repeated_name_bytes: usize,
 }
 
 /// Collects the rows of the tree `held` keeps for the source, from its last walk where the edit
@@ -617,6 +623,7 @@ pub(crate) fn extract_held<'source, 'tree>(
                 symbols: symbols.clone(),
                 export_bindings: export_bindings.clone(),
                 captured: walked.capture.rows(),
+                repeated_name_bytes: walked.repeated_name_bytes,
             })
         });
     }
@@ -632,6 +639,7 @@ impl<'tree> Walk<'_, 'tree> {
             let (extraction, visits) = self.run(Some(&mut capture), None)?;
             return Ok(Walked {
                 extraction,
+                repeated_name_bytes: visits.repeated_name_bytes,
                 visits: Some(visits),
                 capture,
                 kept: None,
@@ -653,6 +661,7 @@ impl<'tree> Walk<'_, 'tree> {
         });
         Ok(Walked {
             extraction,
+            repeated_name_bytes: visits.repeated_name_bytes,
             visits: Some(visits),
             capture,
             kept,
@@ -682,6 +691,10 @@ impl<'tree> Walk<'_, 'tree> {
             std::mem::take(&mut kept.large),
         );
         let (extraction, visits) = self.run(Some(&mut capture), Some(&mut marks)).ok()?;
+        // Past the bound the whole walk decides: it counts only the names that are left.
+        let mut repeated = RepeatedNames::within(self.limits);
+        repeated.count(old.repeated_name_bytes, 1).ok()?;
+        repeated.count(visits.repeated_name_bytes, 1).ok()?;
         let walked = kept_elements(&extraction.0, &visits)?;
         let (_, mut symbols, mut export_bindings) = extraction;
 
@@ -716,6 +729,7 @@ impl<'tree> Walk<'_, 'tree> {
             visits: None,
             capture,
             kept: Some((elements, blocks, bodies)),
+            repeated_name_bytes: repeated.bytes,
         })
     }
 
