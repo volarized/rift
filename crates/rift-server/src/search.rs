@@ -703,8 +703,8 @@ impl ReadService {
     /// what lets the same change set be written twice: two rebuilds captured from one
     /// publication both write what they read, and the second leaves what the first left.
     ///
-    /// Each named path this snapshot holds is recorded with its file identity, so a later
-    /// process can compare its own build with what the store derived its rows from.
+    /// Each named path this snapshot holds is recorded with what its rows derive from, so a
+    /// later process can compare its own build with what the store holds.
     #[must_use]
     pub fn lexical_change(&self, changes: &PathChanges) -> LexicalChange {
         let contextual = self.index().lexical_projection_changes();
@@ -719,7 +719,7 @@ impl ReadService {
     }
 
     /// Derives the lexical write for `paths`, whatever moved them: the stored units under
-    /// every path go, and the units and file identities this snapshot holds for them land.
+    /// every path go, and the units and sources this snapshot holds for them land.
     ///
     /// A path this snapshot no longer holds contributes nothing but its deletion.
     #[must_use]
@@ -730,7 +730,7 @@ impl ReadService {
         let replaced: Vec<ProjectPath> = paths.into_iter().cloned().collect();
         let recorded = replaced
             .iter()
-            .filter_map(|path| Some((path.clone(), self.file_key(path)?.clone())))
+            .filter_map(|path| Some((path.clone(), self.index().lexical_source(path)?)))
             .collect();
         let inserted = self.index().index_documents_for(&replaced);
         LexicalChange::new(replaced, inserted).with_recorded(recorded)

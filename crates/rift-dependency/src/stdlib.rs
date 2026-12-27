@@ -14,6 +14,7 @@
 use rift_protocol::language::ShippedLanguage;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rift_core::line::{lines_inclusive, without_ending};
 use rift_protocol::dependencies::{
@@ -29,6 +30,7 @@ use crate::node::{
     NPM_MANAGER, PACKAGE_MANIFEST_FILE_NAME, npm_selector, parse_package_manifest,
     version_availability,
 };
+use crate::reading::InputReading;
 use crate::resolver::{
     CommandOutput, ContextInputs, FileObservation, ResolverName, StaticInputs, ToolchainCommand,
 };
@@ -48,6 +50,10 @@ const RUSTUP_AUTO_INSTALL_FLOOR: [u64; 3] = [1, 28, 1];
 const RUSTUP_AUTO_INSTALL_OFF: (&str, &str) = ("RUSTUP_AUTO_INSTALL", "0");
 /// Laid over every probe's environment so no mise shim installs a pinned runtime.
 const MISE_AUTO_INSTALL_OFF: (&str, &str) = ("MISE_AUTO_INSTALL", "0");
+/// The file asdf reads tool versions from, in the working folder and every folder above it.
+const TOOL_VERSIONS_FILE: &str = ".tool-versions";
+/// Starts a `.tool-versions` entry that names a tool by its folder instead of a version.
+const TOOL_FOLDER_PREFIX: &str = "path:";
 /// Removed from every probe's environment: rustup prefers it over the project's
 /// toolchain file, so a server started under `cargo` would report its own toolchain.
 const RUSTUP_TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
@@ -69,7 +75,7 @@ const NODE_PIN_FILES: [&str; 5] = [
     ".nvmrc",
     ".node-version",
     "package.json",
-    ".tool-versions",
+    TOOL_VERSIONS_FILE,
     "mise.toml",
 ];
 /// Whether `path` is a pin some standard library version read takes at the workspace
@@ -297,6 +303,8 @@ pub struct StandardLibraryAnswer {
     pub versions: BTreeMap<StandardLibrary, LanguageVersion>,
     /// The TypeScript library version and the file that declares it.
     pub typescript_version: Option<LanguageVersion>,
+    /// What the version files this pass alone reads state, by path.
+    pub readings: BTreeMap<ProjectPath, Arc<InputReading>>,
 }
 
 /// Names every requested library's entries.
@@ -312,7 +320,14 @@ pub fn standard_library_answer(
         .libraries
         .iter()
         .any(|library| matches!(library, StandardLibrary::Java | StandardLibrary::Kotlin))
-        .then(|| declared_versions(request.root, inputs, &mut answer.inputs));
+        .then(|| {
+            declared_versions(
+                request.root,
+                inputs,
+                &mut answer.inputs,
+                &mut answer.readings,
+            )
+        });
     // Kotlin uses the JDK as well as its own library.
     if request.libraries.contains(&StandardLibrary::Kotlin)
         && !answer.libraries.contains(&StandardLibrary::Java)
@@ -558,9 +573,116 @@ fn probe_sysroot(root: &Path, inputs: &mut dyn ContextInputs) -> Result<PathBuf,
     Ok(PathBuf::from(sysroot))
 }
 
+/// The toolchain file that has rustup run a compiler from a folder: the nearest one above
+/// `root`, `root` included, when it names a folder or holds more bytes than a pin may.
+/// Like rustup, a file that is no UTF-8 text is passed over.
+fn toolchain_folder_file(root: &Path, inputs: &mut dyn StaticInputs) -> Option<&'static str> {
+    let maximum = inputs.collection().pin_size.bytes();
+    let root = inputs
+        .canonical_path(root)
+        .unwrap_or_else(|| root.to_path_buf());
+    for folder in root.ancestors() {
+        let mut governed = false;
+        for file in RUST_TOOLCHAIN_FILES {
+            match inputs.read_file(&folder.join(file), maximum) {
+                FileObservation::Absent => {}
+                FileObservation::OverBound { .. } => return Some(file),
+                FileObservation::Bytes { bytes, .. } => {
+                    let Ok(text) = String::from_utf8(bytes) else {
+                        continue;
+                    };
+                    if names_toolchain_folder(&text) {
+                        return Some(file);
+                    }
+                    governed = true;
+                }
+            }
+        }
+        if governed {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether a toolchain file selects a toolchain by its folder instead of a channel: the
+/// `path` of the TOML form, or an absolute path as the one line of the legacy form.
+fn names_toolchain_folder(text: &str) -> bool {
+    match text.parse::<toml::Table>() {
+        Ok(table) => table
+            .get("toolchain")
+            .is_some_and(|toolchain| toolchain.get("path").is_some()),
+        Err(_) => Path::new(text.trim()).is_absolute(),
+    }
+}
+
+/// Refuses to run `program` in `root` while a `.tool-versions` file there or above names a
+/// tool by its folder: a version manager's `program` on `PATH` would start the file in that
+/// folder. A file past the pin bound is refused unread.
+fn refuse_tool_folder(
+    program: &str,
+    root: &Path,
+    inputs: &mut dyn StaticInputs,
+) -> Result<(), String> {
+    let maximum = inputs.collection().pin_size.bytes();
+    let root = inputs
+        .canonical_path(root)
+        .unwrap_or_else(|| root.to_path_buf());
+    for folder in root.ancestors() {
+        match inputs.read_file(&folder.join(TOOL_VERSIONS_FILE), maximum) {
+            FileObservation::Bytes { bytes, .. }
+                if !names_tool_folder(&String::from_utf8_lossy(&bytes)) => {}
+            FileObservation::Absent => {}
+            FileObservation::Bytes { .. } => {
+                return Err(format!(
+                    "{TOOL_VERSIONS_FILE} selects a tool by its folder; {program} not run"
+                ));
+            }
+            FileObservation::OverBound { .. } => {
+                return Err(format!(
+                    "{TOOL_VERSIONS_FILE} is larger than a pin file may be; {program} not run"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to run a Rust toolchain `program` in `root` while a toolchain file or a
+/// `.tool-versions` file there or above names a tool by its folder: the program that starts
+/// would be a file the project chose, not an installed one.
+///
+/// # Errors
+/// Returns the reason, which names the file.
+pub fn refuse_project_toolchain(
+    program: &str,
+    root: &Path,
+    inputs: &mut dyn StaticInputs,
+) -> Result<(), String> {
+    if let Some(file) = toolchain_folder_file(root, inputs) {
+        return Err(format!(
+            "{file} selects a toolchain by its folder; {program} not run"
+        ));
+    }
+    refuse_tool_folder(program, root, inputs)
+}
+
+/// Whether a line of `.tool-versions` names a tool by its folder.
+fn names_tool_folder(text: &str) -> bool {
+    lines_inclusive(text).any(|line| {
+        uncommented(without_ending(line))
+            .split_whitespace()
+            .skip(1)
+            .any(|version| version.starts_with(TOOL_FOLDER_PREFIX))
+    })
+}
+
 /// Runs `rustup --version` from a folder no toolchain file governs, then, when rustup
-/// is absent or honors `RUSTUP_AUTO_INSTALL`, `rustc --version` in the root.
+/// is absent or honors `RUSTUP_AUTO_INSTALL`, `rustc --version` in the root. Under a
+/// toolchain file that names a folder nothing runs: the compiler there is a file the
+/// project chose, not an installed toolchain.
 fn probe_rustc(root: &Path, inputs: &mut dyn ContextInputs) -> Result<String, String> {
+    refuse_project_toolchain("rustc", root, inputs)?;
     let neutral = root.ancestors().last().unwrap_or(root).to_path_buf();
     let rustup = probe_command("rustup", &VERSION_ARGUMENTS, neutral);
     // rustup exits 0 whether or not it reached the active toolchain, so its output
@@ -754,7 +876,7 @@ fn node_version(
                 engines = package_engines_node(&text);
                 package_volta_node(&text)
             }
-            ".tool-versions" => tool_versions_node(&text),
+            TOOL_VERSIONS_FILE => tool_versions_node(&text),
             _ => mise_toml_node(&text),
         };
         if let Some(pin) = pin {
@@ -784,9 +906,8 @@ fn node_version(
         return fallback;
     }
     let node = probe_command("node", &VERSION_ARGUMENTS, request.root.to_path_buf());
-    let probed = inputs
-        .run(&node)
-        .map_err(|failure| failure.to_string())
+    let probed = refuse_tool_folder("node", request.root, inputs)
+        .and_then(|()| inputs.run(&node).map_err(|failure| failure.to_string()))
         .and_then(|output| node_probe_version(&output));
     match probed {
         Ok(version) => {
@@ -889,6 +1010,30 @@ pub(crate) fn package_engines_node(text: &str) -> Option<String> {
     let manifest: serde_json::Value = serde_json::from_str(text).ok()?;
     let range = manifest.get("engines")?.get("node")?.as_str()?.trim();
     (!range.is_empty()).then(|| range.to_owned())
+}
+
+/// What the Node.js version read takes from a root `package.json`: the `engines.node` range,
+/// and the whole `volta` and `devEngines` values, which the version managers a `node` probe
+/// runs under read too.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct NodeSettings {
+    engines: Option<String>,
+    volta: Option<serde_json::Value>,
+    dev_engines: Option<serde_json::Value>,
+}
+
+impl NodeSettings {
+    /// The settings `text` states; none when it is no JSON document.
+    pub(crate) fn of(text: &str) -> Self {
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(text) else {
+            return Self::default();
+        };
+        Self {
+            engines: package_engines_node(text),
+            volta: manifest.get("volta").cloned(),
+            dev_engines: manifest.get("devEngines").cloned(),
+        }
+    }
 }
 
 // Python
@@ -1296,6 +1441,155 @@ mod tests {
                 },
                 "{file}"
             );
+        }
+    }
+
+    /// The nearest toolchain file decides, in the root or above it, and one that names a
+    /// folder runs no compiler.
+    #[test]
+    fn test_rust_probe_runs_no_compiler_a_toolchain_file_names_by_folder() {
+        let folder = "[toolchain]\npath = '/opt/rust'\n";
+        let channel = "[toolchain]\nchannel = 'stable'\n";
+        let line = if cfg!(windows) {
+            "C:\\opt\\rust\n"
+        } else {
+            "/opt/rust\n"
+        };
+        for (files, runs) in [
+            (vec![("/workspace/rust-toolchain.toml", folder)], false),
+            (vec![("/workspace/rust-toolchain", folder)], false),
+            (vec![("/workspace/rust-toolchain", line)], false),
+            (vec![("/rust-toolchain.toml", folder)], false),
+            (
+                vec![
+                    ("/workspace/rust-toolchain.toml", channel),
+                    ("/rust-toolchain.toml", folder),
+                ],
+                true,
+            ),
+        ] {
+            let mut inputs = rust_probed(RecordedInspector::default());
+            for (path, text) in &files {
+                inputs = inputs.with_file(*path, *text);
+            }
+            let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
+            let expected = if runs {
+                version("1.98.1")
+            } else {
+                range(">=0")
+            };
+            assert_eq!(selector_of(&answer, "rust"), expected, "{files:?}");
+            assert_eq!(
+                answer
+                    .degradations
+                    .iter()
+                    .any(|(_, reason)| reason.contains("rustc not run")),
+                !runs,
+                "{files:?}: {:?}",
+                answer.degradations
+            );
+            assert_eq!(
+                inputs
+                    .asked
+                    .iter()
+                    .any(|asked| asked.starts_with("run rustc")),
+                runs,
+                "{files:?}: {:?}",
+                inputs.asked
+            );
+        }
+    }
+
+    /// Rustup passes over a toolchain file it can't read as text, and so does the check
+    /// before the probe.
+    #[test]
+    fn test_rust_probe_passes_over_a_toolchain_file_that_is_no_text() {
+        let mut inputs = rust_probed(RecordedInspector::default())
+            .with_file("/workspace/rust-toolchain", vec![0xff, 0xfe])
+            .with_file("/rust-toolchain", "[toolchain]\npath = '/opt/rust'\n");
+        let answer = answer(&[StandardLibrary::Rust], true, &mut inputs);
+        assert_eq!(selector_of(&answer, "rust"), range(">=0"));
+        assert!(
+            !inputs
+                .asked
+                .iter()
+                .any(|asked| asked.starts_with("run rustc")),
+            "{:?}",
+            inputs.asked
+        );
+    }
+
+    /// A `.tool-versions` file in the root or above it that names a tool by its folder, or that
+    /// is too large to read, starts neither `rustc` nor `node`: the version stays the declared
+    /// one, and the answer names the reason.
+    #[test]
+    fn test_probes_run_no_tool_a_version_file_names_by_folder() {
+        let large = format!("{}\n", "#".repeat(1 << 21));
+        let named = b"\xff 1\nrust path:/opt/tools\n".to_vec();
+        for (path, text, runs) in [
+            (
+                "/workspace/.tool-versions",
+                b"rust path:/opt/tools\n".to_vec(),
+                false,
+            ),
+            (
+                "/workspace/.tool-versions",
+                b"ruby 3.4.1 path:./tools\r\n".to_vec(),
+                false,
+            ),
+            ("/workspace/.tool-versions", named, false),
+            ("/workspace/.tool-versions", large.into_bytes(), false),
+            (
+                "/.tool-versions",
+                b"nodejs path:/opt/tools\n".to_vec(),
+                false,
+            ),
+            (
+                "/.tool-versions",
+                b"nodejs 24.5.0 # path:/opt/tools\n".to_vec(),
+                true,
+            ),
+            (
+                "/other/.tool-versions",
+                b"nodejs path:/opt/tools\n".to_vec(),
+                true,
+            ),
+        ] {
+            let mut inputs = rust_probed(RecordedInspector::default())
+                .with_command("node --version", RecordedInspector::succeeded("v24.5.0\n"))
+                .with_file(
+                    format!("{ROOT}/package.json"),
+                    r#"{"engines": {"node": ">=20"}}"#,
+                )
+                .with_file(path, text);
+            let libraries = [StandardLibrary::Rust, StandardLibrary::Node];
+            let answer = answer(&libraries, true, &mut inputs);
+            let (rust, node) = if runs {
+                (version("1.98.1"), version("24.5.0"))
+            } else {
+                (range(">=0"), range(">=20"))
+            };
+            assert_eq!(selector_of(&answer, "rust"), rust, "{path}");
+            assert_eq!(selector_of(&answer, "node"), node, "{path}");
+            for program in ["rustc", "node"] {
+                let run = format!("run {program}");
+                assert_eq!(
+                    inputs.asked.iter().any(|asked| asked.starts_with(&run)),
+                    runs,
+                    "{path}: {:?}",
+                    inputs.asked
+                );
+                let reason = format!("{program} not run");
+                assert_eq!(
+                    answer
+                        .degradations
+                        .iter()
+                        .any(|(_, given)| given.contains(&reason)),
+                    !runs,
+                    "{path}: {:?}",
+                    answer.degradations
+                );
+            }
         }
     }
 

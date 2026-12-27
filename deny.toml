@@ -122,5 +122,6 @@ allow-git = [
   "https://github.com/volarized/tree-sitter-rust",
   "https://github.com/volarized/tree-sitter-kotlin",
   "https://github.com/volarized/tree-sitter-typescript",
+  "https://github.com/volarized/tree-sitter-yaml",
   "https://github.com/volarized/ruff",
 ]

@@ -200,7 +200,7 @@ impl Kept {
         let replaced: Vec<ProjectPath> = changes.paths().cloned().collect();
         let recorded = replaced
             .iter()
-            .filter_map(|path| Some((path.clone(), next.file_key(path)?.clone())))
+            .filter_map(|path| Some((path.clone(), next.lexical_source(path)?)))
             .collect();
         let change = LexicalChange::new(replaced.clone(), next.index_documents_for(&replaced))
             .with_recorded(recorded);

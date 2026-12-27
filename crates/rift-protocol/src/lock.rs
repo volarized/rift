@@ -317,7 +317,8 @@ impl SyncWarningKind {
                  them"
             }
             Self::HeldUnparsed => {
-                "the files answer text search alone; raise [providers.syntax] max_file to parse them"
+                "the files answer text search alone; raise the [providers.syntax] bound that \
+                 `rift server logs` names for them to parse them"
             }
             Self::HistoryUnfilled => "history search answers them after the next sync",
             Self::Chunked => CHUNKED_FILE_HINT,

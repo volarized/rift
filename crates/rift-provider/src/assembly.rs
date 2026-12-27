@@ -395,14 +395,7 @@ impl SymbolAssembler {
         mut members: Vec<RankedMember<'_>>,
         precedence: &[ProviderId],
     ) -> Option<AssembledSymbol> {
-        members.sort_by_cached_key(|member| {
-            let key = member.contribution.key();
-            (provider_rank(key, precedence), member.rank, key.clone())
-        });
-        let ranked = members
-            .iter()
-            .map(|member| (member.rank, member.contribution))
-            .collect::<Vec<_>>();
+        let ranked = presentation_order(&mut members, precedence);
         let (mut references, mut edges) = (Vec::new(), Vec::new());
         for member in &members {
             let (stated, related) = member.relationships();
@@ -431,6 +424,25 @@ impl SymbolAssembler {
                 SymbolResolution::Established,
             ),
         )
+    }
+
+    /// Assembles the facts of declarations several graphs hold, as
+    /// [`Self::assemble_declaration_facts`] does those of the one record a graph over the
+    /// whole tree makes of them. `None` when none of `members` has facts.
+    #[must_use]
+    pub fn assemble_member_facts(
+        mut members: Vec<RankedMember<'_>>,
+        precedence: &[ProviderId],
+    ) -> Option<PortableSymbolFacts> {
+        let index_revision = members.first()?.graph.index_revision();
+        let ranked = presentation_order(&mut members, precedence);
+        presented(
+            &ranked,
+            |_| None,
+            (Vec::new(), Vec::new()),
+            (index_revision, None, SymbolResolution::Established),
+        )
+        .and_then(|assembled| assembled.facts)
     }
 
     fn assemble_with(
@@ -490,6 +502,21 @@ impl SymbolAssembler {
         }
         facts
     }
+}
+
+/// Sorts `members` by provider, definition rank and key, and answers each with its rank.
+fn presentation_order<'graph>(
+    members: &mut [RankedMember<'graph>],
+    precedence: &[ProviderId],
+) -> Vec<(u8, &'graph Contribution)> {
+    members.sort_by_cached_key(|member| {
+        let key = member.contribution.key();
+        (provider_rank(key, precedence), member.rank, key.clone())
+    });
+    members
+        .iter()
+        .map(|member| (member.rank, member.contribution))
+        .collect()
 }
 
 /// The symbol `ranked` presents: its declarations in presentation order, each with its rank.

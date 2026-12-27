@@ -118,11 +118,11 @@ Python developer tooling lives in the locked `rift-dev` package under `dev/`:
 | `just load-test-ci` | Dispatch the `load-test` workflow for this branch |
 
 On pull requests and pushes to `main`, unit tests run on x86-64 Linux, Apple Silicon macOS, and
-x86-64 Windows in four package groups each, Windows without the nine server and proxy tests issue
+x86-64 Windows in seven test groups each, Windows without the nine server and proxy tests issue
 #388 tracks; the live language-engine suites run on Linux and macOS, and the artifact and agent
 checks on Linux. The corpus suites, and the unit suite
-on the other three release targets, run when `just load-test-ci` dispatches the `load-test`
-workflow. Each test job builds once and runs every check that can share that build, and CI
+on the other three release targets in the same groups, run when `just load-test-ci` dispatches the
+`load-test` workflow. Each test job builds once and runs every check that can share that build, and CI
 keeps compiled crates in an R2 build cache.
 See [Testing](docs/content/docs/developer/testing.mdx) for prerequisites and commands.
 

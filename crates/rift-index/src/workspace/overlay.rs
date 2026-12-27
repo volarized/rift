@@ -20,7 +20,7 @@ use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 
 use rift_analysis::WorkspaceSemantics;
 
-use super::widen::{Structure, rerooted};
+use super::widen::Structure;
 use super::{
     IndexContents, IndexedFile, ReadRecord, ReadableSymbol, Resolution, SharedFiles,
     SymbolDeclarations, TextSourceFile, WorkspaceIndex, WorkspaceIndexWarning,
@@ -329,6 +329,9 @@ impl WorkspaceIndex {
     /// can name a file the base holds unchanged. Root, owner, revision, lineage and
     /// warnings stay this index's own. An index that already is an overlay moves to the
     /// new base and keeps the paths it shadowed.
+    ///
+    /// The overlay holds no file beside these. Those another one places elsewhere, as an
+    /// edit of a manifest can, are found by a build over the tree.
     #[must_use]
     pub fn over(self, base: WorkspaceBase, removed: BTreeSet<ProjectPath>) -> Self {
         self.laid_over(base, removed, &BTreeSet::new())
@@ -1350,16 +1353,15 @@ impl IndexContents {
         (delta, removed, reads)
     }
 
-    /// The files these contents share with `base` whose module placement the other files
-    /// change: a `mod` line, a `#[path]`, a manifest or a build path that puts an unchanged
-    /// file at another address.
+    /// The files these contents share with `base` whose module placement the source files of
+    /// `changed` can move: a `mod` line or a `#[path]` that puts an unchanged file at another
+    /// address. What a manifest or a build path moves is found once the tree is placed.
     fn moved_over(
         &self,
         base: &WorkspaceIndex,
         changed: &BTreeSet<ProjectPath>,
     ) -> BTreeSet<ProjectPath> {
         let mut moved = Structure::new(self, base).placed(changed).moved;
-        moved.extend(rerooted(self, base));
         moved.retain(|path| self.files.contains_key(path) && !changed.contains(path));
         moved
     }
@@ -2281,6 +2283,73 @@ mod tests {
         );
     }
 
+    /// A worktree adds a component over a template and removes it again.
+    #[test]
+    fn a_template_of_a_worktree_is_ordinary_markup_without_its_component() {
+        const COMPONENT: &str = "import { Component } from '@angular/core';\n@Component({ selector: 'app-view', templateUrl: './view.html' })\nexport class View {\n  note = 'view';\n}\n";
+        const OTHERS: [(&str, &str); 7] = [
+            ("package.json", "{}\n"),
+            ("a.ts", "export const a = 1;\n"),
+            ("b.ts", "export const b = 1;\n"),
+            ("c.ts", "export const c = 1;\n"),
+            ("d.ts", "export const d = 1;\n"),
+            ("e.ts", "export const e = 1;\n"),
+            ("f.ts", "export const f = 1;\n"),
+        ];
+        let template = ("view.html", "<p>{{ note }}</p>\n");
+        let markup = |index: &WorkspaceIndex| {
+            let file = index.file(&path("view.html")).expect("the template");
+            let names = file.syntax().symbols().iter();
+            (
+                file.syntax().language().identity_segment(),
+                names.map(|symbol| symbol.name.clone()).collect::<Vec<_>>(),
+            )
+        };
+        for (case, main, layered) in [
+            ("a template of the worktree", OTHERS.to_vec(), true),
+            (
+                "a worktree that outgrows main",
+                vec![OTHERS[0], template],
+                false,
+            ),
+        ] {
+            let roots = [(); 2].map(|()| tempfile::tempdir().expect("root"));
+            let base = indexed(roots[0].path(), &main);
+            let root = roots[1].path();
+            let ordinary = markup(&indexed(root, &[&main[..], &[template]].concat()));
+            let component = root.join("view.ts");
+            fs::write(&component, COMPONENT).expect("the component");
+
+            let mut preparation = crate::WorkspaceIndexPreparation::new(
+                root,
+                WorkspaceIndexLimits::default(),
+                &TextFileInclusion::default(),
+                &rift_core::LanguageFileSelections::default(),
+            )
+            .expect("preparation");
+            assert!(preparation.overlay_on(WorkspaceBase::new(Some(7), Arc::new(base))));
+            let total = preparation
+                .discover(&SourceVisibility::default(), &|| false)
+                .expect("discovery");
+            let owned = preparation
+                .advance_to(total, &|| false)
+                .expect("overlay build");
+            assert_eq!(owned.base().is_some(), layered, "{case}");
+            assert_eq!(markup(&owned).0, "html:angular", "{case}");
+
+            fs::remove_file(&component).expect("delete the component");
+            let capture = crate::capture_changes(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &owned,
+            )
+            .expect("capture");
+            let alone = owned.rebuilt(capture.changes()).expect("rebuild");
+            assert_eq!(markup(&alone), ordinary, "{case}");
+        }
+    }
+
     #[test]
     fn a_package_is_as_complete_as_the_files_left_in_it() {
         const EDITED: &str = "pub mod broken;\npub fn other() -> u8 {\n    1\n}\n";
@@ -2321,6 +2390,172 @@ mod tests {
         }
     }
 
+    /// `files` as an index, then `edit` as an edit over it, next to a whole build.
+    fn edited_beside_whole(
+        files: &[(&str, &str)],
+        edit: (&str, &str),
+    ) -> (WorkspaceIndex, WorkspaceIndex, [tempfile::TempDir; 2]) {
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(root.path(), files));
+        let file = root.path().join(edit.0);
+        fs::create_dir_all(file.parent().expect("parent")).expect("folder");
+        fs::write(file, edit.1).expect("edit");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &base,
+        )
+        .expect("capture")
+        .into_changes();
+        let edited = base
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit");
+        let other = tempfile::tempdir().expect("other root");
+        indexed(other.path(), files);
+        let whole = indexed(other.path(), &[edit]);
+        (edited, whole, [root, other])
+    }
+
+    #[test]
+    fn an_edited_file_leaves_the_rest_of_its_package_as_complete_as_it_was() {
+        let files = [
+            ("beta/Cargo.toml", MANIFEST_B),
+            ("beta/src/lib.rs", LIB_B),
+            ("beta/src/broken.rs", BROKEN),
+        ];
+        let library = "pub mod broken;\npub fn other() -> u8 {\n    1\n}\n";
+        for (edit, expected) in [
+            (("beta/src/lib.rs", library), false),
+            (("beta/src/broken.rs", "pub fn stray() {}\n"), true),
+        ] {
+            let (edited, whole, _roots) = edited_beside_whole(&files, edit);
+            assert!(edited.base().is_some());
+            let other = symbol_of(&edited, "beta/src/lib.rs", "other").expect("beta's symbol");
+            for index in [&edited, &whole] {
+                assert_eq!(
+                    index.exact_coverage_complete(&other).expect("coverage"),
+                    expected,
+                    "{}",
+                    edit.0
+                );
+            }
+        }
+    }
+
+    /// Whichever file leaves a package or a language incomplete, an edit that repairs,
+    /// deletes, moves or adds one names the files a whole build does.
+    #[test]
+    fn the_incomplete_files_of_an_edit_are_those_of_a_whole_build() {
+        type Edit<'a> = &'a [(&'a str, Option<&'a str>)];
+        type Tree<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, &'a str);
+        const PYTHON: &str = "def stray():\n    pass\n\n\ndef broken(:\n    pass\n";
+        const SCRIPT: &str = "export function stray() {}\nexport const broken = { value: (globalThis as any)?.value ?? }\n";
+        let trees: [Tree<'_>; 3] = [
+            (
+                &[
+                    ("beta/Cargo.toml", MANIFEST_B),
+                    ("beta/src/lib.rs", LIB_B),
+                    ("beta/src/broken.rs", BROKEN),
+                ],
+                "beta/src/broken.rs",
+                "beta/src/second.rs",
+                "pub fn stray() {}\n",
+            ),
+            (
+                &[
+                    (
+                        "pyproject.toml",
+                        "[project]\nname = \"held\"\nversion = \"1\"\n",
+                    ),
+                    ("held/__init__.py", ""),
+                    ("held/sound.py", "def sound():\n    pass\n"),
+                    ("held/broken.py", PYTHON),
+                ],
+                "held/broken.py",
+                "held/second.py",
+                "def stray():\n    pass\n",
+            ),
+            (
+                &[
+                    (
+                        "package.json",
+                        "{\"name\": \"held\", \"version\": \"1.0.0\"}\n",
+                    ),
+                    ("src/sound.ts", "export function sound() {}\n"),
+                    ("src/broken.ts", SCRIPT),
+                ],
+                "src/broken.ts",
+                "src/second.ts",
+                "export function stray() {}\n",
+            ),
+        ];
+        for (files, broken, second, repaired) in trees {
+            let text = files
+                .iter()
+                .find(|(path, _)| *path == broken)
+                .map(|(_, text)| *text)
+                .expect("the broken file");
+            let edits: [Edit<'_>; 4] = [
+                &[(broken, Some(repaired))],
+                &[(broken, None)],
+                &[(broken, None), (second, Some(text))],
+                &[(second, Some(text))],
+            ];
+            for edit in edits {
+                let root = tempfile::tempdir().expect("root");
+                let base = Arc::new(indexed(root.path(), files));
+                let held = &base.declarations().expect("directory").incomplete;
+                assert!(!held.is_empty(), "{broken} leaves its language incomplete");
+                for (path, text) in edit {
+                    let file = root.path().join(path);
+                    match text {
+                        Some(text) => fs::write(file, text).expect("edit"),
+                        None => fs::remove_file(file).expect("removal"),
+                    }
+                }
+                let changes = crate::capture_changes(
+                    root.path(),
+                    WorkspaceIndexLimits::default(),
+                    &SourceVisibility::default(),
+                    &base,
+                )
+                .expect("capture")
+                .into_changes();
+                let edited = base
+                    .edited_cancellable(&changes, &|| false)
+                    .expect("the edit");
+                assert!(edited.base().is_some(), "{edit:?}");
+                let whole = indexed(root.path(), &[]);
+                assert_eq!(
+                    edited.declarations().expect("directory").incomplete,
+                    whole.declarations().expect("directory").incomplete,
+                    "{edit:?}"
+                );
+            }
+        }
+    }
+
+    /// The only file that leaves a package incomplete moves to a package of its own.
+    #[test]
+    fn a_package_is_complete_once_its_incomplete_file_has_left() {
+        let library = format!("{}pub mod absent;\n", RUST_MAIN[1].1);
+        let mut files = RUST_MAIN.to_vec();
+        files[1].1 = &library;
+        files.push(("tools/extra.rs", "pub fn helper() {}\n"));
+        let before = tempfile::tempdir().expect("root");
+        let base = indexed(before.path(), &files);
+        let manifest = "[package]\nname = \"tools\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let (edited, whole, _roots) = edited_beside_whole(&files, ("tools/Cargo.toml", manifest));
+
+        let callee = symbol_of(&base, "src/a.rs", "callee").expect("a declaration");
+        let complete =
+            |index: &WorkspaceIndex| index.exact_coverage_complete(&callee).expect("coverage");
+        assert!(!complete(&base));
+        assert!(complete(&whole));
+        assert!(complete(&edited));
+    }
+
     /// Lays a delta of `changed` files over a base of `main` files with `removed` paths
     /// gone, next to a whole build of `tree`, the worktree's every file.
     fn layers(
@@ -2336,6 +2571,72 @@ mod tests {
         let removed = removed.iter().map(|name| path(name)).collect();
         let index = delta.over(WorkspaceBase::new(Some(7), Arc::new(base)), removed);
         (index, whole, roots)
+    }
+
+    /// Files no edit touches, so that a worktree of a few edits stays an overlay.
+    const FILLERS: [(&str, &str); 8] = [
+        ("other/fill_a.py", "def fill_a():\n    return 1\n"),
+        ("other/fill_b.py", "def fill_b():\n    return 1\n"),
+        ("other/fill_c.py", "def fill_c():\n    return 1\n"),
+        ("other/fill_d.py", "def fill_d():\n    return 1\n"),
+        ("other/fill_e.py", "def fill_e():\n    return 1\n"),
+        ("other/fill_f.py", "def fill_f():\n    return 1\n"),
+        ("other/fill_g.py", "def fill_g():\n    return 1\n"),
+        ("other/fill_h.py", "def fill_h():\n    return 1\n"),
+    ];
+
+    /// The worktree `tree` built over the index of `main` as a server builds it, next to a
+    /// whole build of it. Unlike the delta of [`layers`], which knows its own files alone,
+    /// this one places the modules of the whole tree.
+    fn worktree_layers(
+        main: &[(&'static str, &'static str)],
+        tree: &[(&'static str, &'static str)],
+    ) -> (WorkspaceIndex, WorkspaceIndex, [tempfile::TempDir; 2]) {
+        let roots = [(); 2].map(|()| tempfile::tempdir().expect("root"));
+        let filled = |files: &[(&'static str, &'static str)]| [files, &FILLERS[..]].concat();
+        let base = indexed(roots[0].path(), &filled(main));
+        let whole = indexed(roots[1].path(), &filled(tree));
+        let mut preparation = crate::WorkspaceIndexPreparation::new(
+            roots[1].path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+        )
+        .expect("preparation");
+        assert!(preparation.overlay_on(WorkspaceBase::new(Some(7), Arc::new(base))));
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("discovery");
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("overlay build");
+        assert!(index.base().is_some(), "the build lies over main");
+        (index, whole, roots)
+    }
+
+    /// The page of candidates a caller is answered for `identity`, in its order.
+    fn candidate_page(
+        index: &WorkspaceIndex,
+        identity: &SymbolAddress,
+    ) -> rift_protocol::symbol_read::SymbolCandidatesResult {
+        let request = serde_json::from_value(serde_json::json!({
+            "fqdn": identity,
+            "include": ["signatures", "documentation"],
+        }))
+        .expect("candidate request");
+        let catalog = index.symbol_candidates(&request).expect("catalog");
+        catalog.read(&request).expect("candidate page")
+    }
+
+    /// The sources of the candidates `index` reads for `identity`, in the order it answers.
+    fn sources(index: &WorkspaceIndex, identity: &SymbolAddress) -> Vec<String> {
+        let request = serde_json::from_value(serde_json::json!({ "fqdn": identity }))
+            .expect("candidate request");
+        let catalog = index.symbol_candidates(&request).expect("catalog");
+        catalog
+            .contributions()
+            .map(|row| format!("{:?}", row.source().uri))
+            .collect()
     }
 
     /// The candidate rows and completeness `index` reads for `identity`, in row order of
@@ -2408,32 +2709,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_declaration_in_the_overlay_joins_the_candidate_of_the_base() {
-        const LIB: &str = "#[cfg(unix)]\n#[path = \"one.rs\"]\npub mod system;\n#[cfg(not(unix))]\n#[path = \"two.rs\"]\npub mod system;\n";
-        const OPEN: &str = "pub fn open() {}\n";
-        let fixed = [("alpha/Cargo.toml", MANIFEST_A), ("alpha/src/lib.rs", LIB)];
-        let one = ("alpha/src/one.rs", OPEN);
-        let before = ("alpha/src/two.rs", "pub fn other() {}\n");
-        let after = ("alpha/src/two.rs", OPEN);
-        let (index, whole, _roots) = layers(
-            &[fixed[0], fixed[1], one, before],
-            &[fixed[0], fixed[1], after],
-            &[],
-            &[fixed[0], fixed[1], one, after],
-        );
-        let open = symbol_of(&whole, "alpha/src/one.rs", "open").expect("the function");
-        assert_eq!(
-            symbol_of(&index, "alpha/src/two.rs", "open").as_ref(),
-            Some(&open),
-            "both files declare one symbol"
-        );
-
-        let read = candidates(&index, &open);
-        assert_eq!(read.0.len(), 2, "one row for each file: {read:?}");
-        assert_eq!(read, candidates(&whole, &open));
-    }
-
-    #[test]
     fn a_symbol_spanning_both_layers_reads_candidates_as_a_whole_build() {
         const LIB: &str = "pub mod changed;\npub mod kept;\n";
         const TYPE_BASE: &str = "pub struct Thing;\npub fn removed() {}\n";
@@ -2466,40 +2741,169 @@ mod tests {
         assert_eq!(declared_in(&index, &thing), declared_in(&whole, &thing));
     }
 
-    /// The file that declares the name is main's and still declares it at its own address.
     #[test]
-    fn a_name_the_worktree_no_longer_publishes_has_no_object() {
-        let manifest = (
-            "Cargo.toml",
-            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+    fn a_symbol_declared_in_both_layers_reads_as_the_one_of_a_whole_build() {
+        const TYPE: &str = "/// The type.\npub struct Thing {\n    pub size: u8,\n}\n";
+        const EDITED: &str = "/// The edited type.\npub struct Thing;\n";
+        const IMPLEMENTATION: &str =
+            "use crate::kept::Thing;\n/// Runs.\nimpl Thing {\n    pub fn go(&self) {}\n}\n";
+        const SECOND: &str =
+            "use crate::kept::Thing;\n/// Stops.\nimpl Thing {\n    pub fn stop(&self) {}\n}\n";
+        const EMPTY: &str = "pub fn empty() {}\n";
+        const LIB: &str = "pub mod added;\npub mod kept;\npub mod other;\n";
+        let crate_files = [("alpha/Cargo.toml", MANIFEST_A), ("alpha/src/lib.rs", LIB)];
+        let held_files = [
+            "alpha/src/added.rs",
+            "alpha/src/kept.rs",
+            "alpha/src/other.rs",
+        ];
+        for (edit, main, tree) in [
+            (
+                "an implementation of a type of main",
+                [EMPTY, TYPE, EMPTY],
+                [IMPLEMENTATION, TYPE, EMPTY],
+            ),
+            (
+                "a second implementation of a type of main",
+                [EMPTY, TYPE, SECOND],
+                [IMPLEMENTATION, TYPE, SECOND],
+            ),
+            (
+                "a changed type with an implementation of main",
+                [IMPLEMENTATION, TYPE, EMPTY],
+                [IMPLEMENTATION, EDITED, EMPTY],
+            ),
+            (
+                "a type of main that loses an implementation",
+                [IMPLEMENTATION, TYPE, SECOND],
+                [EMPTY, TYPE, SECOND],
+            ),
+        ] {
+            let files = |texts: [&'static str; 3]| {
+                let held = held_files.into_iter().zip(texts);
+                crate_files.into_iter().chain(held).collect::<Vec<_>>()
+            };
+            let (index, whole, _roots) = worktree_layers(&files(main), &files(tree));
+            let thing = symbol_of(&whole, "alpha/src/kept.rs", "Thing").expect("the type");
+
+            let read = object(&index, &thing);
+            assert_eq!(index.symbol_count(), whole.symbol_count(), "{edit}");
+            assert!(matches!(read, Ok(Some(_))), "{edit}: {read:?}");
+            assert_eq!(read, object(&whole, &thing), "{edit}");
+            assert_eq!(
+                declared_in(&index, &thing),
+                declared_in(&whole, &thing),
+                "{edit}"
+            );
+            assert_eq!(
+                candidates(&index, &thing),
+                candidates(&whole, &thing),
+                "{edit}"
+            );
+            assert_eq!(sources(&index, &thing), sources(&whole, &thing), "{edit}");
+            // The lookup also finds the members of the type, by their qualified names.
+            let named = index.symbols("Thing").expect("declarations");
+            let named = named
+                .into_iter()
+                .filter(|matched| matched.symbol.qualified_name == "Thing")
+                .collect::<Vec<_>>();
+            assert!(!named.is_empty(), "{edit}");
+            for matched in named {
+                let assembled = index.assembled_symbol(matched).expect("readable");
+                assert_eq!(
+                    Ok(Some(format!("{:?}", assembled.facts()))),
+                    read,
+                    "{edit}: {} reads the object of the symbol",
+                    matched.file.path().as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declarations_of_both_layers_make_the_candidates_of_a_whole_build() {
+        const LIB: &str = "#[cfg(unix)]\n#[path = \"one.rs\"]\npub mod system;\n#[cfg(not(unix))]\n#[path = \"two.rs\"]\npub mod system;\n";
+        const OPEN: &str = "/// Opens.\npub fn open() {}\n";
+        const OTHER: &str = "pub fn other() {}\n";
+        const PACKAGE: (&str, &str) = (
+            "package.json",
+            "{\"name\":\"beacon\",\"version\":\"1.0.0\",\"main\":\"index.js\",\"types\":\"index.d.ts\"}",
         );
-        let area = ("src/area.rs", "pub fn scale() -> u32 {\n    1\n}\n");
-        let published = ("src/lib.rs", "pub mod area;\npub use area::scale;\n");
-        let edited = ("src/lib.rs", "pub mod area;\n");
-        let (index, whole, _roots) = layers(
-            &[manifest, area, published],
-            &[manifest, edited],
-            &[],
-            &[manifest, area, edited],
+        const SCRIPT: &str = "/** Implementation. */\nexport function open(path) {}\n";
+        const TYPES: &str = "export declare function open(path: string): void;\n";
+        const OVERLOADS: &str = "export declare function open(path: string): void;\nexport declare function open(path: number): void;\n";
+        let system = |one, two| {
+            vec![
+                ("alpha/Cargo.toml", MANIFEST_A),
+                ("alpha/src/lib.rs", LIB),
+                ("alpha/src/one.rs", one),
+                ("alpha/src/two.rs", two),
+            ]
+        };
+        let script = |source, types| vec![PACKAGE, ("index.js", source), ("index.d.ts", types)];
+        for (edit, main, tree, declared, count) in [
+            (
+                "the later file of two under conditions",
+                system(OPEN, OTHER),
+                system(OPEN, OPEN),
+                "alpha/src/one.rs",
+                2,
+            ),
+            (
+                "the earlier file of two under conditions",
+                system(OTHER, OPEN),
+                system(OPEN, OPEN),
+                "alpha/src/two.rs",
+                2,
+            ),
+            (
+                "the declarations of a script",
+                script(SCRIPT, TYPES),
+                script(SCRIPT, OVERLOADS),
+                "index.js",
+                3,
+            ),
+            (
+                "the script below its declarations",
+                script("export function open() {}\n", OVERLOADS),
+                script(SCRIPT, OVERLOADS),
+                "index.js",
+                3,
+            ),
+        ] {
+            let (index, whole, _roots) = worktree_layers(&main, &tree);
+            let open = symbol_of(&whole, declared, "open").expect("the function");
+            let page = candidate_page(&index, &open);
+
+            assert_eq!(page, candidate_page(&whole, &open), "{edit}");
+            assert_eq!(page.candidates.len(), 1, "{edit}: one symbol");
+            assert_eq!(page.candidates[0].sources.len(), count, "{edit}");
+            assert_eq!(
+                candidates(&index, &open),
+                candidates(&whole, &open),
+                "{edit}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kind_added_in_the_overlay_parts_the_declarations_of_a_type() {
+        const PACKAGE: (&str, &str) = (
+            "package.json",
+            "{\"name\":\"beacon\",\"version\":\"1.0.0\",\"main\":\"index.js\",\"types\":\"index.d.ts\"}",
         );
-        let base = index.base().expect("an overlay has a base").index();
-        let names = |index: &WorkspaceIndex| {
-            let view = index.symbol_view().expect("view");
-            view.objects()
-                .map(|(identity, _)| identity.clone())
-                .collect::<BTreeSet<_>>()
-        };
-        let gone = names(base)
-            .difference(&names(&whole))
-            .cloned()
-            .collect::<Vec<_>>();
-        let [gone] = gone.as_slice() else {
-            panic!("the published name alone goes: {gone:?}");
-        };
-        assert!(!names(&index).contains(gone));
-        assert!(index.object_by_identity(gone).expect("read").is_none());
-        let declared = symbol_of(&whole, "src/area.rs", "scale").expect("the function");
-        assert!(names(&index).contains(&declared));
+        let files = |source, types| [PACKAGE, ("index.js", source), ("index.d.ts", types)];
+        let types = "export declare class Shape {}\nexport declare namespace Shape {}\n";
+        let main = files("export class Other {}\n", types);
+        for script in ["export class Shape {}\n", "export function Shape() {}\n"] {
+            let (index, whole, _roots) = worktree_layers(&main, &files(script, types));
+            let shape = symbol_of(&whole, "index.js", "Shape").expect("the declaration");
+            assert_eq!(
+                candidate_page(&index, &shape),
+                candidate_page(&whole, &shape),
+                "{script}"
+            );
+        }
     }
 
     #[test]
@@ -2645,6 +3049,79 @@ mod tests {
             })
             .expect("the base holds the removed page");
         assert!(projection.source(&removed.identity).is_none());
+    }
+
+    /// The block that documents each symbol of `index`, by the symbol.
+    fn documenting_sources(index: &WorkspaceIndex) -> BTreeMap<String, String> {
+        let layer = index.documentation_layer().expect("documentation layer");
+        let projection = rift_index_projection(layer);
+        index
+            .visible_documentation_blocks()
+            .filter_map(|block| block.symbol.as_ref())
+            .map(|symbol| {
+                let identity =
+                    rift_ranking::DocumentIdentity::new(symbol.as_str()).expect("symbol identity");
+                let source = projection.document_source(&identity);
+                (symbol.as_str().to_owned(), format!("{source:?}"))
+            })
+            .collect()
+    }
+
+    /// One symbol is documented in three files. After an edit or the removal of one of them,
+    /// the file that documents the symbol is the one a cold build of the tree names, although
+    /// the base ranked its blocks in another tree.
+    #[test]
+    fn a_symbol_documented_in_two_layers_is_ranked_as_in_a_cold_build() {
+        const TYPE: &str = "/// The type.\npub struct Task;\n";
+        const FIRST: &str =
+            "use crate::task::Task;\n/// The first block.\nimpl Task { pub fn first() {} }\n";
+        const LAST: &str =
+            "use crate::task::Task;\n/// The last block.\nimpl Task { pub fn last() {} }\n";
+        let main = [
+            ("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n"),
+            (
+                "src/lib.rs",
+                "pub mod first; pub mod last; pub mod task; pub mod a; pub mod b; pub mod c;\n",
+            ),
+            ("src/first.rs", FIRST),
+            ("src/last.rs", LAST),
+            ("src/task.rs", TYPE),
+            ("src/a.rs", "pub fn a() {}\n"),
+            ("src/b.rs", "pub fn b() {}\n"),
+            ("src/c.rs", "pub fn c() {}\n"),
+        ];
+        let cases = [
+            ("src/first.rs", Some("//! Moved down.\n\n"), FIRST),
+            ("src/last.rs", Some("//! Moved down.\n\n"), LAST),
+            ("src/task.rs", Some("//! Moved down.\n\n"), TYPE),
+            ("src/task.rs", Some(""), "pub struct Task;\n"),
+            ("src/first.rs", None, ""),
+        ];
+        for (edited, above, text) in cases {
+            let root = tempfile::tempdir().expect("root");
+            let whole = Arc::new(indexed(root.path(), &main));
+            let file = root.path().join(edited);
+            match above {
+                Some(above) => fs::write(file, format!("{above}{text}")).expect("edit"),
+                None => fs::remove_file(file).expect("removal"),
+            }
+            let changes = crate::capture_changes(
+                root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &whole,
+            )
+            .expect("capture")
+            .into_changes();
+            let index = whole
+                .edited_cancellable(&changes, &|| false)
+                .expect("the edit must land");
+            assert!(index.base().is_some(), "{edited} lies over the whole index");
+
+            let expected = documenting_sources(&indexed(root.path(), &[]));
+            assert!(!expected.is_empty(), "{edited}");
+            assert_eq!(documenting_sources(&index), expected, "{edited}");
+        }
     }
 
     #[test]
@@ -2958,6 +3435,85 @@ mod tests {
         assert!(!back.shadows(&library), "the base's rows answer again");
     }
 
+    /// The file that declares the name is main's and still declares it at its own address.
+    #[test]
+    fn a_name_the_worktree_no_longer_publishes_has_no_object() {
+        let manifest = (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        );
+        let area = ("src/area.rs", "pub fn scale() -> u32 {\n    1\n}\n");
+        let published = ("src/lib.rs", "pub mod area;\npub use area::scale;\n");
+        let edited = ("src/lib.rs", "pub mod area;\n");
+        let (index, whole, _roots) = layers(
+            &[manifest, area, published],
+            &[manifest, edited],
+            &[],
+            &[manifest, area, edited],
+        );
+        let base = index.base().expect("an overlay has a base").index();
+        let names = |index: &WorkspaceIndex| {
+            let view = index.symbol_view().expect("view");
+            view.objects()
+                .map(|(identity, _)| identity.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let gone = names(base)
+            .difference(&names(&whole))
+            .cloned()
+            .collect::<Vec<_>>();
+        let [gone] = gone.as_slice() else {
+            panic!("the published name alone goes: {gone:?}");
+        };
+        assert!(!names(&index).contains(gone));
+        assert!(index.object_by_identity(gone).expect("read").is_none());
+        let declared = symbol_of(&whole, "src/area.rs", "scale").expect("the function");
+        assert!(names(&index).contains(&declared));
+    }
+
+    /// A file that publishes the names of an edited one keeps its text and loses a name.
+    #[test]
+    fn a_name_a_file_no_longer_publishes_has_no_object() {
+        let root = tempfile::tempdir().expect("root");
+        let library = format!("{}pub use a::*;\n", RUST_MAIN[1].1);
+        let mut files = RUST_MAIN.to_vec();
+        files[1].1 = &library;
+        let base = Arc::new(indexed(root.path(), &files));
+        fs::write(root.path().join("src/a.rs"), "pub fn renamed() {}\n").expect("edit");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &base,
+        )
+        .expect("capture")
+        .into_changes();
+        let index = base
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit");
+        let whole = indexed(root.path(), &[]);
+
+        let names = |index: &WorkspaceIndex| {
+            let view = index.symbol_view().expect("view");
+            view.objects()
+                .map(|(identity, _)| identity.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&index), names(&whole));
+        let gone = names(&base)
+            .into_iter()
+            .filter(|identity| !names(&whole).contains(identity))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            gone.len(),
+            2,
+            "the function and its published name: {gone:?}"
+        );
+        for identity in gone {
+            assert_eq!(object(&index, &identity), object(&whole, &identity));
+        }
+    }
+
     /// A file edited back to the text of the base is read from the base again, and one edited
     /// back since a fold differs from the fold.
     #[test]
@@ -3000,6 +3556,54 @@ mod tests {
         assert!(laid.shadows(&own));
         assert_eq!(laid.tree_revision(), back.tree_revision());
         assert_eq!(recorded(&laid), recorded(&base));
+    }
+
+    /// A fold takes the place of its overlay, so a template a component stops owning after it
+    /// has the ordinary syntax it had before.
+    #[test]
+    fn a_template_reads_as_ordinary_markup_once_its_component_goes_after_a_fold() {
+        const COMPONENT: &str = "import { Component } from '@angular/core';\n@Component({ selector: 'app-loose', templateUrl: './loose.html' })\nexport class Loose {\n  note = 'loose';\n}\n";
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(
+            root.path(),
+            &[
+                ("package.json", "{}\n"),
+                ("loose.html", "<p>{{ note }}</p>\n"),
+                ("plain.ts", "export const plain = 1;\n"),
+            ],
+        ));
+        let rebuilt = |index: &Arc<WorkspaceIndex>| {
+            let changes = crate::capture_changes(
+                root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                index,
+            )
+            .expect("capture")
+            .into_changes();
+            Arc::new(
+                index
+                    .edited_cancellable(&changes, &|| false)
+                    .expect("the edit"),
+            )
+        };
+        let language = |index: &WorkspaceIndex| {
+            let template = index.file(&path("loose.html")).expect("the template");
+            template.syntax().language().identity_segment()
+        };
+        assert_eq!(language(&base), "html");
+
+        let component = root.path().join("loose.ts");
+        fs::write(&component, COMPONENT).expect("the component");
+        let owned = rebuilt(&base);
+        assert_eq!(language(&owned), "html:angular");
+        let folded = Arc::new(owned.folded(&|| false).expect("the fold"));
+        assert_eq!(language(&folded), "html:angular");
+
+        fs::remove_file(&component).expect("delete");
+        let back = rebuilt(&folded);
+        assert_eq!(language(&back), "html");
+        assert_eq!(back.symbol_count(), base.symbol_count());
     }
 
     /// Work on an overlay in the background ends in the resolution of its edges too, the
@@ -3497,8 +4101,9 @@ mod tests {
     }
 
     #[test]
-    fn a_dependency_change_widens_to_the_files_that_name_it() {
+    fn a_dependency_change_resolves_the_files_that_name_it() {
         let mut main = RUST_MAIN.to_vec();
+        main[1] = ("src/lib.rs", LIB_WITH_USER);
         main.push((
             "src/user.rs",
             "pub fn user() {\n    dependency::call();\n}\n",
@@ -3526,19 +4131,6 @@ mod tests {
     );
 
     #[test]
-    fn a_change_over_half_the_files_resolves_over_the_base() {
-        let (name, source) = RENAMED_LIBRARY;
-        let (index, whole, _roots) = built(RUST_MAIN, &[(name, Some(source))]);
-        assert!(index.outgrows_base(), "the change moves most of the tree");
-        assert!(index.resolved_edges().is_some());
-        assert_eq!(
-            use_rows(index.static_uses()),
-            use_rows(whole.static_uses()),
-            "a whole build of the tree"
-        );
-    }
-
-    #[test]
     fn an_edit_over_half_the_files_keeps_its_base_and_a_first_overlay_builds_whole() {
         let root = tempfile::tempdir().expect("root");
         let base = Arc::new(indexed(root.path(), RUST_MAIN));
@@ -3557,6 +4149,8 @@ mod tests {
             .expect("the edit");
         let held = edited.base().expect("an edit keeps its base").index();
         assert!(Arc::ptr_eq(held, &base));
+        assert!(edited.outgrows_base(), "the edit moves most of the tree");
+        assert!(edited.resolved_edges().is_some());
 
         // Another checkout with that manifest has no publication over this base yet.
         let other = tempfile::tempdir().expect("other root");
@@ -3583,6 +4177,51 @@ mod tests {
         let address = symbol_of(&edited, "src/a.rs", "callee");
         assert!(address.is_some());
         assert_eq!(address, symbol_of(&rebased, "src/a.rs", "callee"));
+    }
+
+    /// A manifest decides which package answers for a file no module reaches: the file states
+    /// the same declarations under the same names, and the package is no longer complete.
+    #[test]
+    fn a_file_that_is_no_build_script_any_more_counts_for_its_package() {
+        let manifest = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let scripted = format!("{manifest}build = \"tools/extra.rs\"\n");
+        let mut main = RUST_MAIN.to_vec();
+        // The module without a file leaves open which files the library holds.
+        let library = format!("{}pub mod absent;\n", main[1].1);
+        main[1].1 = &library;
+        main.push(("tools/extra.rs", "pub fn helper() {}\n"));
+        let mut tree = main.clone();
+        main[0].1 = &scripted;
+        tree[0].1 = manifest;
+
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(root.path(), &main));
+        fs::write(root.path().join("Cargo.toml"), manifest).expect("manifest");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &base,
+        )
+        .expect("capture")
+        .into_changes();
+        let edited = base
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit");
+        let other = tempfile::tempdir().expect("other root");
+        let whole = indexed(other.path(), &tree);
+
+        let invalidated = edited.invalidated().expect("an overlay invalidates");
+        assert!(invalidated.contains(&path("tools/extra.rs")));
+        assert!(!invalidated.contains(&path("src/f1.rs")));
+        let rust = symbol_of(&base, "src/a.rs", "callee")
+            .expect("a declaration")
+            .language();
+        let complete =
+            |index: &WorkspaceIndex| index.identity_coverage_complete(&rust).expect("coverage");
+        assert!(complete(&base));
+        assert!(!complete(&whole));
+        assert!(!complete(&edited));
     }
 
     /// The edit an overlay of `main` holds, next to a whole build, with the files that
@@ -3994,27 +4633,18 @@ mod tests {
     }
 
     #[test]
-    fn a_build_script_added_or_deleted_widens_its_package() {
+    fn a_build_script_added_or_deleted_resolves_itself_alone() {
         let script = ("build.rs", "fn main() {}\n");
         let with_script = RUST_MAIN
             .iter()
             .copied()
             .chain([script])
             .collect::<Vec<_>>();
-        for (main, edit, tree) in [
-            (RUST_MAIN.to_vec(), Some(script.1), with_script.clone()),
-            (with_script, None, RUST_MAIN.to_vec()),
-        ] {
-            let changed = edit.map(|source| ("build.rs", source));
-            let (index, _whole, _roots) = layers(
-                &main,
-                changed.as_slice(),
-                if edit.is_none() { &["build.rs"] } else { &[] },
-                &tree,
-            );
+        for (main, edit) in [(RUST_MAIN.to_vec(), Some(script.1)), (with_script, None)] {
+            let (index, whole, _roots) = built(&main, &[("build.rs", edit)]);
+            assert_edges_equal_a_whole_build(&index, &whole, &["build.rs"]);
             let invalidated = index.invalidated().expect("an overlay invalidates");
-            assert!(invalidated.contains(&path("src/a.rs")));
-            assert!(invalidated.contains(&path("src/f1.rs")));
+            assert_eq!(invalidated, &BTreeSet::from([path("build.rs")]));
         }
     }
 
@@ -4041,21 +4671,8 @@ mod tests {
             ),
         ];
         let updated = format!("{alpha}[dependencies]\ndependency = \"1\"\n");
-        let tree = main
-            .iter()
-            .map(|(name, source)| {
-                (
-                    *name,
-                    if *name == "alpha/Cargo.toml" {
-                        updated.as_str()
-                    } else {
-                        *source
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        let (index, _whole, _roots) =
-            layers(&main, &[("alpha/Cargo.toml", updated.as_str())], &[], &tree);
+        let (index, whole, _roots) = built(&main, &[("alpha/Cargo.toml", Some(updated.as_str()))]);
+        assert_edges_equal_a_whole_build(&index, &whole, &["alpha/Cargo.toml"]);
         let invalidated = index.invalidated().expect("an overlay invalidates");
         assert!(
             invalidated.contains(&path("alpha/src/user.rs")),

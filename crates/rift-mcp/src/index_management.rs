@@ -4,7 +4,7 @@ mod history;
 mod state;
 mod worktree_state;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -270,9 +270,45 @@ pub struct SyncResult {
     pub warnings: Vec<SyncWarning>,
 }
 
-/// Builds the workspace index and analyzes the selected Git revisions in one pass.
-/// `max_revisions` bounds those revisions in total; absent, the sync selects what
-/// `[providers.history]` configures.
+/// The syncs one command runs, one index after another.
+///
+/// A linked worktree's index is laid over the main worktree's, as a serving process lays it:
+/// only the files that differ are analyzed, and only what they touch is resolved. The run
+/// takes the index the main worktree's own sync left, or builds it once when at least two
+/// linked worktrees of the repository are still to sync. One linked worktree alone builds
+/// its whole index.
+#[derive(Debug, Default)]
+pub struct SyncRun {
+    pub(crate) state: tokio::sync::Mutex<crate::server::maintenance::RunState>,
+}
+
+impl SyncRun {
+    /// A run that will sync the indexes at `roots`, each named as its sync names it.
+    #[must_use]
+    pub fn over(roots: Vec<PathBuf>) -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(crate::server::maintenance::RunState::over(roots)),
+        }
+    }
+}
+
+/// Syncs one index in a run of its own; see [`sync_in`].
+///
+/// # Errors
+/// As [`sync_in`].
+pub async fn sync(
+    root: &Path,
+    checkout: BuildCheckout,
+    selection: (SyncMode, Option<u64>),
+    progress: &(impl Fn(IndexProgress) + Sync),
+) -> Result<SyncResult, RiftError> {
+    let run = SyncRun::default();
+    Box::pin(sync_in(&run, root, checkout, selection, progress)).await
+}
+
+/// Builds the workspace index and analyzes the selected Git revisions in one pass, as the
+/// next sync of `run`. `max_revisions` bounds those revisions in total; absent, the sync
+/// selects what `[providers.history]` configures.
 ///
 /// # Errors
 /// Reports an invalid revision limit, refused configuration, concurrent writers, or a failed
@@ -281,12 +317,15 @@ pub struct SyncResult {
 /// # Cancel safety
 /// Dropping the future cancels the history analysis between paths. The task keeps the sync
 /// lock until it exits, and a later sync resumes from committed transactions.
-pub async fn sync(
+pub async fn sync_in(
+    run: &SyncRun,
     root: &Path,
     checkout: BuildCheckout,
     (mode, max_revisions): (SyncMode, Option<u64>),
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<SyncResult, RiftError> {
+    let mut state = run.state.lock().await;
+    state.starts(root);
     accept_revisions(max_revisions)?;
     let launch_root = root.to_path_buf();
     let (sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
@@ -321,6 +360,7 @@ pub async fn sync(
             storage.clone(),
             checkout,
             (mode, max_revisions),
+            &mut state,
             progress
         ),
         history

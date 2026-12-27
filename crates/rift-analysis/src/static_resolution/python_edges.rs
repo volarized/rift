@@ -5,6 +5,7 @@ mod annotations;
 mod classes;
 mod elements;
 mod initializers;
+pub(super) mod lookups;
 mod names;
 mod overloads;
 mod rebinding;
@@ -323,7 +324,8 @@ impl<'source> Index<'source> {
             ) {
                 return None;
             }
-            let value = work.python_lookup(|work| {
+            let asked = lookups::Asked::binding(binding);
+            let value = self.python_once(file, asked, work, |work| {
                 let value = self.binding_value(file, binding, work)?;
                 self.python_receiver(value, work)
             })?;

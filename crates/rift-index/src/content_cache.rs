@@ -426,10 +426,12 @@ impl WorkspaceContentCache {
             return provider.analyze(source, limits);
         }
         let mut held = self.held_trees().take(source.path, provider);
-        let document = provider.analyze_held(source, limits, &mut held)?;
+        // A file refused under a bound of its facts has a tree too, and the next edit of it
+        // parses only what it changes.
+        let document = provider.analyze_held(source, limits, &mut held);
         self.held_trees()
             .hold(source.path, provider, source.text.len(), held);
-        Ok(document)
+        document
     }
 
     fn held_trees(&self) -> MutexGuard<'_, HeldTrees> {

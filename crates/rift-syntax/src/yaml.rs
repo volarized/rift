@@ -809,6 +809,39 @@ mod tests {
         assert!(!document.has_errors());
     }
 
+    /// Collections nested deeper than the grammar's scanner can note down are parsed or
+    /// refused as too deep; the process goes on either way.
+    #[test]
+    fn test_nesting_past_the_scanner_state_answers() {
+        let fixture_file_key_1 = rift_core::FileKey::released(
+            concat!(
+                module_path!(),
+                "::test_nesting_past_the_scanner_state_answers"
+            )
+            .to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        for levels in [253, 254, 1_000] {
+            for text in [
+                format!("{}a\n", "- ".repeat(levels)),
+                format!("'a' {}b\n", "- ".repeat(levels)),
+            ] {
+                let analyzed = YamlSyntaxProvider::default().analyze(
+                    SyntaxSource {
+                        path: &path(),
+                        text: &text,
+                        identity: Some(&fixture_file_key_1),
+                    },
+                    SyntaxLimits::default(),
+                );
+                if let Err(error) = analyzed {
+                    assert_eq!(error.slug(), rift_error::errors::syntax::too_deep::SLUG);
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_empty_source_parses_with_no_symbols() {
         let document = analyze("");

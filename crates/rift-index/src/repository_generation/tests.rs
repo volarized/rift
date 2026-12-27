@@ -485,6 +485,257 @@ fn a_path_the_build_projected_again_keeps_the_rows_its_parent_holds() -> TestRes
     Ok(())
 }
 
+/// A source policy decides which files a checkout holds, never what a row of one holds. The
+/// publication under another policy writes the files that change hands, over the head the
+/// earlier one left, and serves what a store written under that policy alone serves.
+#[test]
+fn a_moved_source_policy_writes_the_files_that_change_hands() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    for name in ["kept", "moved", "other"] {
+        let source = format!("pub fn shared_{name}() {{}}\n");
+        std::fs::write(root.join(format!("{name}.rs")), source)?;
+    }
+    commit_all(root, "base");
+    let bounds = super::RepositoryLexicalBounds {
+        unit_bytes_max: 65_536,
+    };
+    let everything = SourceVisibility::default();
+    let narrowed = SourceVisibility::new(Vec::new(), vec!["moved.rs".to_owned()], true);
+    let publish = |index: &crate::WorkspaceIndex,
+                   policy: &str,
+                   changed: Option<(&crate::WorkspaceRevision, &BTreeSet<ProjectPath>)>,
+                   visibility: &SourceVisibility| {
+        index.publish_repository_generation(
+            policy,
+            bounds,
+            false,
+            changed,
+            (visibility, 1),
+            &|| false,
+        )
+    };
+    let store = view(root, "p")?;
+    let db = Connection::open(&store.store.path)?;
+    let written = |generation: i64| -> Result<Vec<String>, rusqlite::Error> {
+        db.prepare("SELECT path FROM repo_paths WHERE generation=?1 ORDER BY path")?
+            .query_map([generation], |row| row.get(0))?
+            .collect()
+    };
+    let serves = |view: &RepositoryView,
+                  generation: i64|
+     -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+        let query = ParsedQuery::parse("shared kept moved other")?;
+        Ok(view
+            .search_lexical(generation, &query, QueryPhase::Broad, None)?
+            .matches()
+            .iter()
+            .map(|matched| matched.identity().as_str().to_owned())
+            .collect())
+    };
+
+    let first = crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default(),
+        &everything,
+        &TextFileInclusion::default(),
+    )?;
+    assert!(publish(&first, "p", None, &everything)?);
+    let moved = BTreeSet::from([ProjectPath::new("moved.rs")?]);
+    let without = first.rescanned(&narrowed)?;
+    let again = without.rescanned(&everything)?;
+    for (step, (before, after, visibility)) in [
+        (&first, &without, &narrowed),
+        (&without, &again, &everything),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(publish(
+            after,
+            "p",
+            Some((before.revision(), &moved)),
+            visibility
+        )?);
+        let head = store.head()?.expect("edited checkout");
+        assert_eq!(written(head.id)?, ["moved.rs"], "step {step}");
+
+        let policy = format!("alone-{step}");
+        assert!(publish(after, &policy, None, visibility)?);
+        let alone = view(root, &policy)?;
+        let alone_head = alone.head()?.expect("new checkout");
+        let mut inventory = store.whole_inventory(head.id)?;
+        let mut expected = alone.whole_inventory(alone_head.id)?;
+        // Replay facts are kept where a file was resolved, and serve no answer.
+        for entry in inventory.values_mut().chain(expected.values_mut()) {
+            entry.semantic = false;
+        }
+        assert_eq!(inventory, expected, "step {step}");
+        let answered = serves(&store, head.id)?;
+        assert_eq!(answered, serves(&alone, alone_head.id)?, "step {step}");
+        assert!(answered.iter().any(|identity| identity.contains("kept.rs")));
+        assert_eq!(
+            answered
+                .iter()
+                .any(|identity| identity.contains("moved.rs")),
+            step == 1
+        );
+    }
+
+    // A start compares the whole tree with the head. The head holds more files than the
+    // new policy's own bound admits, and still only the file that leaves is written.
+    let narrow = crate::WorkspaceIndex::build(
+        root,
+        crate::WorkspaceIndexLimits::default().with_workspace_bounds(2, 1 << 20)?,
+        &narrowed,
+        &TextFileInclusion::default(),
+    )?;
+    assert!(publish(&narrow, "p", None, &narrowed)?);
+    let head = store.head()?.expect("restarted checkout");
+    assert_eq!(written(head.id)?, ["moved.rs"]);
+    assert_eq!(store.whole_inventory(head.id)?.len(), 2);
+    Ok(())
+}
+
+/// Two worktrees whose `[source]` tables differ share one store: each serves the files its own
+/// table shows, also after the other one publishes again.
+#[test]
+fn worktrees_under_two_source_policies_serve_their_own_files() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("main");
+    let linked = tmp.path().join("linked");
+    std::fs::create_dir(&root)?;
+    init(&root);
+    for name in ["kept", "moved"] {
+        let source = format!("pub fn shared_{name}() {{}}\n");
+        std::fs::write(root.join(format!("{name}.rs")), source)?;
+    }
+    commit_all(&root, "base");
+    add_detached_worktree(&root, &linked)?;
+    let everything = SourceVisibility::default();
+    let narrowed = SourceVisibility::new(Vec::new(), vec!["moved.rs".to_owned()], true);
+    let publish = |root: &Path, visibility: &SourceVisibility| -> TestResult {
+        let index = crate::WorkspaceIndex::build(
+            root,
+            crate::WorkspaceIndexLimits::default(),
+            visibility,
+            &TextFileInclusion::default(),
+        )?;
+        let bounds = super::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+        };
+        let published = index.publish_repository_generation(
+            "p",
+            bounds,
+            false,
+            None,
+            (visibility, 1),
+            &|| false,
+        )?;
+        assert!(published);
+        Ok(())
+    };
+    let serves = |root: &Path| -> Result<(BTreeSet<String>, usize), Box<dyn std::error::Error>> {
+        let store = view(root, "p")?;
+        let head = store.head()?.ok_or("a published checkout")?;
+        let paths = store.whole_inventory(head.id)?;
+        let query = ParsedQuery::parse("shared shared_moved shared_again")?;
+        let found = store.search_lexical(head.id, &query, QueryPhase::Broad, None)?;
+        let moved = found
+            .matches()
+            .iter()
+            .filter(|matched| matched.identity().as_str().contains("moved.rs"))
+            .count();
+        let paths = paths.into_keys().map(|path| path.as_str().to_owned());
+        Ok((paths.collect(), moved))
+    };
+    let both = BTreeSet::from(["kept.rs".to_owned(), "moved.rs".to_owned()]);
+    let one = BTreeSet::from(["kept.rs".to_owned()]);
+
+    publish(&root, &everything)?;
+    publish(&linked, &narrowed)?;
+    for step in 0..2 {
+        let (paths, moved) = serves(&root)?;
+        assert_eq!(paths, both, "main at step {step}");
+        assert!(moved > 0, "main at step {step}");
+        assert_eq!(
+            serves(&linked)?,
+            (one.clone(), 0),
+            "worktree at step {step}"
+        );
+        std::fs::write(root.join("moved.rs"), "pub fn shared_again() {}\n")?;
+        publish(&root, &everything)?;
+        publish(&linked, &narrowed)?;
+    }
+    Ok(())
+}
+
+/// A commit is written once, with the files one source policy admits. A checkout whose
+/// policy moved leaves the window of the new one to the next sync instead of writing it as
+/// part of an edit.
+#[test]
+fn a_moved_source_policy_leaves_its_commit_window_to_the_next_sync() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    std::fs::write(root.join("kept.rs"), "pub fn kept() {}\n")?;
+    std::fs::write(root.join("moved.rs"), "pub fn moved() {}\n")?;
+    commit_all(root, "base");
+    let head_commit = || -> Result<String, Box<dyn std::error::Error>> {
+        Ok(rift_history::Repository::open(root)?
+            .resolve("HEAD")?
+            .commit_id())
+    };
+    let everything = SourceVisibility::default();
+    let narrowed = SourceVisibility::new(Vec::new(), vec!["moved.rs".to_owned()], true);
+    let publish = |visibility: &SourceVisibility| -> Result<_, Box<dyn std::error::Error>> {
+        let index = crate::WorkspaceIndex::build(
+            root,
+            crate::WorkspaceIndexLimits::default(),
+            visibility,
+            &TextFileInclusion::default(),
+        )?;
+        index.publish_repository_generation(
+            "p",
+            super::RepositoryLexicalBounds {
+                unit_bytes_max: 65_536,
+            },
+            false,
+            None,
+            (visibility, 1),
+            &|| false,
+        )?;
+        Ok(index)
+    };
+    let store = view(root, "p")?;
+    let selected = store.selecting(&narrowed);
+    publish(&everything)?;
+    let base = head_commit()?;
+    let whole = store.commit(&base)?.expect("the first window");
+
+    std::fs::write(root.join("kept.rs"), "pub fn kept() -> u8 { 1 }\n")?;
+    commit_all(root, "edit");
+    let index = publish(&narrowed)?;
+    let newest = head_commit()?;
+    assert_eq!(selected.commit(&newest)?, None);
+
+    index.seed_repository_generations(&narrowed, 1, &store, &|| false)?;
+    let commit = selected.commit(&newest)?.expect("the synced window");
+    let paths = |generation| -> Result<Vec<String>, rift_error::RiftError> {
+        Ok(store
+            .whole_inventory(generation)?
+            .into_keys()
+            .map(|path| path.as_str().to_owned())
+            .collect())
+    };
+    assert_eq!(paths(commit.id)?, ["kept.rs"]);
+    // Each policy retains its own window.
+    assert_eq!(store.commit(&base)?, Some(whole.clone()));
+    assert_eq!(paths(whole.id)?, ["kept.rs", "moved.rs"]);
+    Ok(())
+}
+
 #[test]
 fn a_seeded_commit_names_each_file_by_its_blob_id() -> TestResult {
     let tmp = tempfile::tempdir()?;

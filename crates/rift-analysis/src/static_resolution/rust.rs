@@ -10,6 +10,7 @@ mod macro_calls;
 pub(super) use macro_calls::admit_macro_imports;
 mod members;
 mod module_selection;
+mod receiver_depth;
 mod receivers;
 mod references;
 mod returns;
@@ -33,6 +34,7 @@ use rift_syntax::{
     StaticCallMatch, StaticCallee, SyntaxSymbol,
 };
 
+use self::receiver_depth::{ReceiverDepth, ReceiverLookup};
 use self::receivers::ArgumentSite;
 use super::replay::askers::Stage;
 use super::replay::changed_rows::ChangedRows;
@@ -1396,7 +1398,7 @@ impl<'source> Namespaces<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        self.call_at_depth(file, call, work, RECEIVER_DEPTH_MAX)
+        self.call_at_depth(file, call, work, ReceiverLookup::default().start())
     }
 
     fn call_at_depth(
@@ -1404,7 +1406,7 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-        depth: usize,
+        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<Target<'source>> {
         self.call_in_crate(file, call, work, depth)
             .map(|(target, _)| target)
@@ -1418,9 +1420,9 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-        depth: usize,
+        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
-        if depth == 0 {
+        if depth.is_spent() {
             return None;
         }
         if file.conditional(call.range) || replaced_item_use(file, call.callee_range) {
@@ -1429,7 +1431,7 @@ impl<'source> Namespaces<'source> {
         self.module(file, call.range.start, work)?;
         let own = match call.callee {
             StaticCallee::Direct => self.direct_call(file, call, work),
-            StaticCallee::Qualified => self.qualified_call(file, call, work),
+            StaticCallee::Qualified => self.qualified_call(file, call, work, depth),
             StaticCallee::Member { receiver, member } => {
                 self.receiver_method_at_depth(file, receiver, file.text(member)?, work, depth)
             }
@@ -1754,6 +1756,7 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
+        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let reader = ReadCrate::reader(file);
         let read = |target| (target, reader);
@@ -1820,19 +1823,22 @@ impl<'source> Namespaces<'source> {
                 .inherent_method(file, position, (owner, member), site, work)
                 .map(|method| (method, declared));
         }
-        self.trait_path_call(file, call, &parts, work).map(read)
+        self.trait_path_call(file, call, &parts, work, depth)
+            .map(read)
     }
 
     /// `Trait::method(value, ..)` where `Trait` is not a package-local declaration: the
     /// first argument's known owner selects the one implementation of a trait spelled
     /// `Trait` that declares `method` with a `self` receiver. Any other candidate count,
-    /// or an unknown argument, leaves the call unresolved.
+    /// or an unknown argument, leaves the call unresolved. The argument can be the result of
+    /// another such call, so it is read with the `depth` left to this one.
     fn trait_path_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,
         parts: &[&str],
         work: &mut Work,
+        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<Target<'source>> {
         let [.., written_trait, member] = parts else {
             return None;
@@ -1844,7 +1850,7 @@ impl<'source> Namespaces<'source> {
             .find(|(range, _)| *range == call.range)?;
         let argument = reference_operand(file, *argument)?;
         let references::ReceiverOwner::Target(owner, _) =
-            self.receiver_owner_at_depth(file, argument, work, RECEIVER_DEPTH_MAX)?
+            self.receiver_owner_at_depth(file, argument, work, depth)?
         else {
             return None;
         };
@@ -1867,11 +1873,8 @@ impl<'source> Namespaces<'source> {
             path.push((*member).to_owned());
             for method in self.methods_at(&path).into_iter().flatten() {
                 work.charge();
-                let facts = method.target.file.facts.static_facts()?;
-                let implemented = facts
-                    .heritage_edges()
-                    .iter()
-                    .filter(|edge| edge.from == method.implementation.type_path)
+                let implemented = self
+                    .implemented_traits(method)?
                     .filter_map(|edge| {
                         method.target.file.source.get(
                             usize::try_from(edge.target.start).ok()?
@@ -1941,17 +1944,14 @@ impl<'source> Namespaces<'source> {
             for method in self.methods_at(&path).into_iter().flatten() {
                 work.charge();
                 let declared = self.source_files.get(method.target.file.path.as_str())?;
-                let facts = method.target.file.facts.static_facts()?;
                 let mut admitted = false;
-                for edge in facts.heritage_edges() {
-                    if edge.from != method.implementation.type_path
-                        || !self.implements_written_trait(
-                            (file, cast.written_trait),
-                            (declared, edge.target),
-                            written_trait,
-                            work,
-                        )?
-                    {
+                for edge in declared.heritage_from(method.implementation.type_path) {
+                    if !self.implements_written_trait(
+                        (file, cast.written_trait),
+                        (declared, edge.target),
+                        written_trait,
+                        work,
+                    )? {
                         continue;
                     }
                     implemented = true;
@@ -2042,19 +2042,10 @@ impl<'source> Namespaces<'source> {
             if !self.available(method.target) {
                 return None;
             }
-            let range = method.implementation.type_path;
-            let trait_impl = method
-                .target
-                .file
-                .facts
-                .static_facts()?
-                .heritage_edges()
-                .iter()
-                .any(|edge| edge.from == range);
-            if trait_impl {
-                implemented.push(*method);
-            } else {
+            if self.implemented_traits(method)?.next().is_none() {
                 inherent.push(*method);
+            } else {
+                implemented.push(*method);
             }
         }
         // Inherent methods take precedence.
@@ -2191,6 +2182,16 @@ impl<'source> Namespaces<'source> {
             record_declarations(method.target.file.path.as_str());
         }
         Some(methods)
+    }
+
+    /// The traits written on the header of the implementation `method` belongs to; none for
+    /// an inherent one.
+    fn implemented_traits(
+        &self,
+        method: &Method<'source>,
+    ) -> Option<impl Iterator<Item = &'source rift_syntax::HeritageEdge>> {
+        let declaring = self.source_files.get(method.target.file.path.as_str())?;
+        Some(declaring.heritage_from(method.implementation.type_path))
     }
 
     fn available(&self, target: Target<'source>) -> bool {
@@ -2736,6 +2737,26 @@ impl<'source> File<'source> {
         })
     }
 
+    /// The heritage edges of the declaration whose name or type path is at `from`, in the
+    /// order of the file.
+    pub(super) fn heritage_from(
+        &self,
+        from: ByteRange,
+    ) -> impl Iterator<Item = &'source rift_syntax::HeritageEdge> {
+        let edges = self.facts.heritage_edges();
+        let places = self.heritage.get_or_init(|| {
+            let mut places: Vec<_> = (0..edges.len()).collect();
+            places.sort_by_key(|&place| edges.get(place).map(|edge| edge.from));
+            places
+        });
+        let before = |&place: &usize| edges.get(place).is_some_and(|edge| edge.from < from);
+        places
+            .iter()
+            .skip(places.partition_point(before))
+            .filter_map(move |&place| edges.get(place))
+            .take_while(move |edge| edge.from == from)
+    }
+
     /// The first implementation of the file that encloses `range` and that `accepts`
     /// takes. Implementations nest or stay apart, so this looks only at those around the
     /// range, as many as they nest deep.
@@ -2834,21 +2855,6 @@ fn reference_operand(file: &File<'_>, mut range: ByteRange) -> Option<ByteRange>
             end: range.start.checked_add(u64::try_from(end).ok()?)?,
         };
     }
-}
-
-/// Whether a method belongs to a trait implementation rather than an inherent one.
-fn trait_method(method: &Method<'_>) -> Option<bool> {
-    record_declarations(method.target.file.path.as_str());
-    Some(
-        method
-            .target
-            .file
-            .facts
-            .static_facts()?
-            .heritage_edges()
-            .iter()
-            .any(|edge| edge.from == method.implementation.type_path),
-    )
 }
 
 /// How a method takes its receiver.

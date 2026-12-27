@@ -56,7 +56,7 @@ impl DependencyResolver for NpmResolver {
 
 /// The `package-lock.json` document, the field this resolver reads. A `lockfileVersion`
 /// 1 document carries no `packages` map, so it pins nothing.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 pub(crate) struct Lockfile {
     #[serde(default)]
     packages: BTreeMap<String, LockedPackage>,
@@ -79,7 +79,7 @@ impl Lockfile {
 /// The root package sits at the empty key and its three dependency maps name the
 /// packages the workspace declares directly. A `link` entry is a symlink to one of the
 /// workspace's own packages and pins no version of its own.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 struct LockedPackage {
     name: Option<String>,
     version: Option<String>,

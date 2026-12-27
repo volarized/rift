@@ -28,9 +28,9 @@ fn committed_digest(file: &TreeFile, text: &str) -> FileKey {
 
 impl WorkspaceIndex {
     /// Imports the newest `commits_max` first-parent commits of the default branch, oldest
-    /// first, and retains no other commit. The first generation holds a complete inventory.
-    /// Later generations replace only changed paths, named by the object ids of the two
-    /// commits' trees.
+    /// first, each with the files `visibility` admits, and retains no other commit for that
+    /// policy. The first generation holds a complete inventory. Later generations replace
+    /// only changed paths, named by the object ids of the two commits' trees.
     /// Returns the newest generation selected while holding the seed lock.
     ///
     /// # Errors
@@ -42,6 +42,7 @@ impl WorkspaceIndex {
         view: &RepositoryView,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<GenerationHead>, RiftError> {
+        let view = &view.selecting(visibility);
         let _seed = view.claim_commit_seed(cancelled)?;
         let repository = Repository::open(self.root())?;
         let Some(head) = repository.default_branch_head()? else {
@@ -138,14 +139,15 @@ impl WorkspaceIndex {
         Ok(prior.map(|(_, generation)| generation))
     }
 
-    /// Derives lexical rows for retained commit file versions that hold none and that
-    /// the served generation does not serve. Each pass reads the unfilled versions of every
-    /// retained commit again, so a version the served tree held at an earlier pass is
-    /// filled once it leaves that tree. The versions are compared by path and the source
-    /// key the commit stored; no text is read for them. Runs after the checkout
-    /// publication, so a branch switch never pays for it. Each batch of at most 4 MiB of
-    /// source commits on its own, so the writer lock is held for one batch at a time. Rows
-    /// are derived on `pool` when given. Answers the commits and the paths that took rows.
+    /// Derives lexical rows for file versions that hold none, of the commits retained with
+    /// the files `visibility` admits, and that the served generation does not serve. Each
+    /// pass reads the unfilled versions of every retained commit again, so a version the
+    /// served tree held at an earlier pass is filled once it leaves that tree. The versions
+    /// are compared by path and the source key the commit stored; no text is read for them.
+    /// Runs after the checkout publication, so a branch switch never pays for it. Each batch
+    /// of at most 4 MiB of source commits on its own, so the writer lock is held for one
+    /// batch at a time. Rows are derived on `pool` when given. Answers the commits and the
+    /// paths that took rows.
     ///
     /// A batch whose rows cannot be derived or written is logged, its paths are named in
     /// [`HistoryFill::unfilled`], and the pass goes on; the next pass reads them again.
@@ -154,10 +156,12 @@ impl WorkspaceIndex {
     /// Returns a storage or cancellation error. Batches written before it stay written.
     pub fn fill_commit_history(
         &self,
+        visibility: &SourceVisibility,
         view: &RepositoryView,
         (unit_bytes_max, pool): (usize, Option<&rayon::ThreadPool>),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<HistoryFill, RiftError> {
+        let view = &view.selecting(visibility);
         let mut fill = HistoryFill::default();
         let Some(served) = view.head()? else {
             return Ok(fill);
@@ -421,7 +425,7 @@ mod tests {
         let query = ParsedQuery::parse("vanished_beacon")?;
         // Settled files are clean under Git's racy rule, so the checkout names their blobs
         // and only the removed version of lib.rs is filled.
-        let fill = index.fill_commit_history(&view, (65_536, None), &|| false)?;
+        let fill = index.fill_commit_history(&visibility, &view, (65_536, None), &|| false)?;
         assert_eq!(
             fill,
             HistoryFill {
@@ -457,9 +461,77 @@ mod tests {
             Some("pub fn vanished_beacon() {}")
         );
         assert_eq!(
-            index.fill_commit_history(&view, (65_536, None), &|| false)?,
+            index.fill_commit_history(&visibility, &view, (65_536, None), &|| false)?,
             HistoryFill::default()
         );
+        Ok(())
+    }
+
+    /// History answers from the commits retained with the files the asking source policy
+    /// admits, so a file a policy excludes never answers under it.
+    #[test]
+    fn history_answers_from_the_files_its_source_policy_admits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use rift_ranking::{ParsedQuery, QueryPhase};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root);
+        let files = ["shown.rs", "hidden.rs"];
+        for file in files {
+            let name = file.trim_end_matches(".rs");
+            let source = format!("pub fn departed_{name}() {{}}\npub fn steady_{name}() {{}}\n");
+            std::fs::write(root.join(file), source)?;
+        }
+        settle(root, &files)?;
+        commit_all(root, "base");
+        for file in files {
+            let name = file.trim_end_matches(".rs");
+            std::fs::write(root.join(file), format!("pub fn steady_{name}() {{}}\n"))?;
+        }
+        settle(root, &files)?;
+        commit_all(root, "remove one declaration of each");
+        let everything = SourceVisibility::default();
+        let narrowed = SourceVisibility::new(Vec::new(), vec!["hidden.rs".to_owned()], true);
+        let index = WorkspaceIndex::build(
+            root,
+            WorkspaceIndexLimits::default(),
+            &everything,
+            &rift_core::TextFileInclusion::default(),
+        )?;
+        let bounds = crate::repository_generation::RepositoryLexicalBounds {
+            unit_bytes_max: 65_536,
+        };
+        assert!(index.publish_repository_generation(
+            "policy",
+            bounds,
+            false,
+            None,
+            (&everything, 2),
+            &|| false
+        )?);
+        let view = WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "policy")?
+            .expect("versioned root");
+        index.seed_repository_generations(&narrowed, 2, &view, &|| false)?;
+        for (visibility, names) in [
+            (&everything, vec!["departed_hidden", "departed_shown"]),
+            (&narrowed, vec!["departed_shown"]),
+        ] {
+            index.fill_commit_history(visibility, &view, (65_536, None), &|| false)?;
+            let read = view
+                .pin_revision(&index.tree_revision())?
+                .expect("served generation")
+                .selecting(visibility);
+            let query = ParsedQuery::parse("departed")?;
+            let found = read
+                .search_history(&query, QueryPhase::Broad, None)?
+                .iter()
+                .map(|hit| hit.declaration().name().to_owned())
+                .collect::<BTreeSet<_>>();
+            assert!(found.iter().eq(&names), "{found:?} is not {names:?}");
+        }
         Ok(())
     }
 
@@ -508,7 +580,7 @@ mod tests {
         let index = sync()?;
         // The served tree holds every version of the only commit, so nothing is filled.
         assert_eq!(
-            index.fill_commit_history(&view()?, (65_536, None), &|| false)?,
+            index.fill_commit_history(&visibility, &view()?, (65_536, None), &|| false)?,
             HistoryFill::default()
         );
 
@@ -518,7 +590,7 @@ mod tests {
         let index = sync()?;
         let view = view()?;
         assert_eq!(
-            index.fill_commit_history(&view, (65_536, None), &|| false)?,
+            index.fill_commit_history(&visibility, &view, (65_536, None), &|| false)?,
             HistoryFill {
                 commits: 1,
                 paths: 1,
@@ -634,7 +706,7 @@ mod tests {
             (&visibility, 3),
             &|| false
         )?);
-        index.fill_commit_history(&view, (65_536, None), &|| false)?;
+        index.fill_commit_history(&visibility, &view, (65_536, None), &|| false)?;
         let read = view
             .pin_revision(&index.tree_revision())?
             .expect("served generation");
@@ -709,7 +781,7 @@ mod tests {
             .for_workspace(root)?
             .repository_view(&SymbolNamespace::Local, "policy")?
             .expect("versioned root");
-        index.fill_commit_history(&view, (65_536, None), &|| false)?;
+        index.fill_commit_history(&visibility, &view, (65_536, None), &|| false)?;
         let read = view
             .pin_revision(&index.tree_revision())?
             .expect("served generation");

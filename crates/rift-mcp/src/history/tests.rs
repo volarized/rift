@@ -212,14 +212,17 @@ fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult 
     let selective = committed_workspace(
         "[providers.history]\nstrategy = \"selective\"\nreleases = [\"v*\"]\n",
     )?;
+    let narrowed = committed_workspace("[source]\nexclude = [\"other.rs\"]\n")?;
     let everything = ConfigurationState::accept(everything.path());
     let selective = ConfigurationState::accept(selective.path());
+    let narrowed = ConfigurationState::accept(narrowed.path());
 
     let analyzer_a = store_revision(ANALYZER_A, &everything);
 
     assert_eq!(analyzer_a, store_revision(ANALYZER_A, &everything));
     assert_ne!(analyzer_a, store_revision(ANALYZER_B, &everything));
     assert_ne!(analyzer_a, store_revision(ANALYZER_A, &selective));
+    assert_ne!(analyzer_a, store_revision(ANALYZER_A, &narrowed));
     Ok(())
 }
 

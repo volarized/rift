@@ -202,6 +202,49 @@ fn links_and_linked_parents_are_refused_in_saved_index_and_commit() -> TestResul
     Ok(())
 }
 
+/// A folder that is a link to a folder outside the root serves no file of it, through the
+/// policy of one source that a request compiles as through the policy of the whole root.
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_outside_the_root_serves_no_file() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    fs::create_dir(outside.path().join("deep"))?;
+    fs::write(outside.path().join("file"), "outside")?;
+    fs::write(outside.path().join("deep/file"), "outside")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    fs::create_dir(root.join("real"))?;
+    fs::write(root.join("real/file"), "visible")?;
+    std::os::unix::fs::symlink(outside.path(), root.join("linked"))?;
+    std::os::unix::fs::symlink(outside.path(), root.join("real/linked"))?;
+    commit_all(root, "links that leave the root");
+    let (whole, cache) = reader(root);
+    for state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
+        let read = |path: &str| {
+            let alone = WorkspaceSourcePolicy::for_source(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                path,
+            )
+            .and_then(|policy| super::local_file_bytes(&address(&state, path), &policy, &cache));
+            let beside = super::local_file_bytes(&address(&state, path), &whole, &cache);
+            [alone, beside].map(|read| read.map(|(_, bytes)| bytes))
+        };
+        for path in ["linked/file", "linked/deep/file", "real/linked/deep/file"] {
+            for answer in read(path) {
+                assert!(answer.is_err(), "{state:?}: {path}: {answer:?}");
+            }
+        }
+        for answer in read("real/file") {
+            assert_eq!(&**answer?, b"visible");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn nested_submodules_follow_parent_gitlinks_or_saved_child_checkouts() -> TestResult {
     let directory = tempfile::tempdir()?;

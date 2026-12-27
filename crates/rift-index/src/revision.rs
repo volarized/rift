@@ -9,7 +9,6 @@
 
 use std::path::{Path, PathBuf};
 
-use rift_core::constants::WORKSPACE_IGNORED_DIRECTORIES;
 use rift_core::{CompositionId, FileKey, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
 use rift_history::{Repository, ResolvedRevision, TreeFile};
@@ -63,11 +62,13 @@ impl WorkspaceIndex {
             files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         };
-        // The seed depends on the default branch tip, its window and the derivation policy
-        // alone, never on the checkout: one that finished for them leaves nothing to write
-        // for another checkout, a linked worktree among them.
+        // The seed depends on the default branch tip, its window, the derivation policy and
+        // the files the source policy admits, never on the checkout: one that finished for
+        // them leaves nothing to write for another checkout, a linked worktree among them.
         let head_commit = head.commit_id();
-        if cache.syntax_seeded(&head_commit, commits_max, policy) {
+        let selection = crate::repository_generation::commit_selection(visibility);
+        let seeded = serde_json::json!([policy, &*selection]).to_string();
+        if cache.syntax_seeded(&head_commit, commits_max, &seeded) {
             files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         }
@@ -133,7 +134,7 @@ impl WorkspaceIndex {
             seed(older)?;
         }
         cache.flush_repository()?;
-        cache.mark_syntax_seeded(&head_commit, commits_max, policy)
+        cache.mark_syntax_seeded(&head_commit, commits_max, &seeded)
     }
 
     /// Builds read index over one committed tree.
@@ -546,7 +547,7 @@ impl RevisionPaths {
 /// Whether any component of a workspace-relative path is a hard-floor directory.
 fn floored(path: &str) -> bool {
     path.split('/')
-        .any(|component| WORKSPACE_IGNORED_DIRECTORIES.contains(&component))
+        .any(|component| rift_core::is_ignored_workspace_name(component.as_ref()))
 }
 
 /// The number of directories above a workspace-relative file path - the
@@ -871,7 +872,8 @@ mod tests {
         };
         assert!(visible().includes("vendor/lib/src/lib.rs"));
         assert!(!visible().includes("src/target/lib.rs"));
-        for child in ["target/lib", "vendor/.git/lib"] {
+        assert!(!visible().includes("src/.Rift/lib.rs"));
+        for child in ["target/lib", "vendor/.git/lib", "vendor/.GIT/lib"] {
             assert!(visible().below(child).is_err(), "{child}");
         }
         let child = visible().below("vendor/lib").expect("visible child");

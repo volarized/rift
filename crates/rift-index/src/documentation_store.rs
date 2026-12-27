@@ -706,7 +706,8 @@ mod tests {
                 DocumentKind::TextFile,
                 fields,
             ));
-            recorded.push((project.clone(), fixture_file_key_1.clone()));
+            let source = crate::LexicalSource::new(fixture_file_key_1.clone(), "");
+            recorded.push((project.clone(), source));
             paths.push(project);
         }
         Ok(crate::LexicalChange::new(paths, documents).with_recorded(recorded))

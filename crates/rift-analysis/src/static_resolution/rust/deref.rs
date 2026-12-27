@@ -8,6 +8,7 @@ use rift_syntax::{
     StaticBindingKind, StaticCall, StaticCallee, StaticInherentImpl, SyntaxSymbol,
 };
 
+use super::receiver_depth::ReceiverDepth;
 use super::receivers::ArgumentSite;
 use super::references::{ReceiverOwner, callee_parameters, source_text};
 use super::{
@@ -168,9 +169,9 @@ impl<'source> Namespaces<'source> {
         wrapper: Target<'source>,
         member: &str,
         work: &mut Work,
-        depth: usize,
+        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<Target<'source>> {
-        let depth = depth.checked_sub(1)?;
+        let depth = depth.deeper();
         let key = (wrapper.file.path.as_str(), wrapper.symbol.item_range);
         let selected = self.local_deref.get(&(key.0, key.1, false))?.as_ref()?;
         let mut path = self.key_path(wrapper)?;

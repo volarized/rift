@@ -39,7 +39,7 @@ pub use file_progress::{FileProgress, WriteStep};
 pub use language::{EffectiveLanguage, WorkspaceLanguagePolicy};
 pub use lexical::{
     LexicalChange, LexicalIndexLimits, LexicalMatch, LexicalRanking, LexicalSearchIndex,
-    LexicalStamp, PublishedIndex, RevisionScoped, is_connection_unavailable,
+    LexicalSource, LexicalStamp, PublishedIndex, RevisionScoped, is_connection_unavailable,
 };
 pub use located_syntax_element::{LocatedSyntax, SyntaxAddress, whole_range};
 pub use producer::{

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rift_error::{RiftError, errors};
-use rift_mcp::index_management::{self, IndexProgress, SyncMode, SyncWarning, SyncWarningKind};
+use rift_mcp::index_management::{
+    self, IndexProgress, SyncMode, SyncRun, SyncWarning, SyncWarningKind,
+};
 use rift_protocol::configuration::HISTORY_REVISIONS_MAX;
 use rift_protocol::lock::{
     IndexCompactStep, IndexSyncMode, IndexSyncRequest, IndexSyncStatus, IndexSyncStep, ServerLock,
@@ -560,9 +562,15 @@ pub(super) async fn run(
                 .await;
             }
             if !selection.projects {
-                return sync_index(root, sync, background, output, readings)
-                    .await
-                    .map(IndexOutcome::from);
+                return sync_index(
+                    (&SyncRun::default(), root),
+                    sync,
+                    background,
+                    output,
+                    readings,
+                )
+                .await
+                .map(IndexOutcome::from);
             }
             if background {
                 return launch_projects(sync).await;
@@ -615,9 +623,10 @@ pub(super) async fn run(
     }
 }
 
-/// Syncs the index at `root`: in the server that serves it, else in this process.
+/// Syncs the index at `root`: in the server that serves it, else in this process, as the
+/// next sync of `run`.
 async fn sync_index(
-    root: &Path,
+    (run, root): (&SyncRun, &Path),
     (mode, max_revisions): (SyncMode, Option<u64>),
     background: bool,
     output: &Output,
@@ -646,7 +655,8 @@ async fn sync_index(
     let progress = Arc::new(SyncProgress::new(*output, readings));
     let ticker = progress.tick_every(READING_INTERVAL);
     let report = |stage| progress.report(stage);
-    let result = Box::pin(index_management::sync(
+    let result = Box::pin(index_management::sync_in(
+        run,
         root,
         super::BUILD_CHECKOUT,
         (mode, max_revisions),
@@ -679,8 +689,16 @@ async fn sync_projects(
     readings: Option<Readings>,
 ) -> Result<IndexOutcome, RiftError> {
     let started = Instant::now();
+    let run = SyncRun::default();
     let entries = each::for_each_index(output, async |root: &Path| {
-        Box::pin(sync_index(root, sync, false, output, readings.clone())).await
+        Box::pin(sync_index(
+            (&run, root),
+            sync,
+            false,
+            output,
+            readings.clone(),
+        ))
+        .await
     })
     .await?;
     let failure = each::incomplete(IndexOperation::Sync, &entries);
@@ -730,11 +748,12 @@ async fn sync_worktrees(
         return sync_listed_worktrees(selected, worktrees, sync, (output, readings)).await;
     }
     let targets: Vec<each::Target> = selected.into_iter().map(|(target, _)| target).collect();
+    let run = SyncRun::over(targets.iter().map(|target| target.root.clone()).collect());
     if let [target] = targets.as_slice()
         && !projects
         && worktrees.project.is_none()
     {
-        return sync_index(&target.root, sync, background, output, readings)
+        return sync_index((&run, &target.root), sync, background, output, readings)
             .await
             .map(IndexOutcome::from);
     }
@@ -754,7 +773,14 @@ async fn sync_worktrees(
         .map(|pid| IndexOutcome::Launched { pid, served: false });
     }
     let entries = each::for_each_target(output, targets, async |root: &Path| {
-        Box::pin(sync_index(root, sync, background, output, readings.clone())).await
+        Box::pin(sync_index(
+            (&run, root),
+            sync,
+            background,
+            output,
+            readings.clone(),
+        ))
+        .await
     })
     .await;
     let failure = each::incomplete(IndexOperation::Sync, &entries);
@@ -998,6 +1024,9 @@ async fn build_and_record(
 /// and how many of the repository's worktrees are indexed now. A worktree only the newest
 /// selection reached is skipped while its index matches its files; a full sync or a revision
 /// window skips none.
+///
+/// The worktrees of one repository build together, the main one first, so that the linked
+/// ones can be laid over its index; see [`SyncRun`].
 async fn sync_listed_worktrees(
     selected: Vec<(each::Target, bool)>,
     worktrees: &WorktreeSelection,
@@ -1013,7 +1042,11 @@ async fn sync_listed_worktrees(
     let stages = without_stages(output);
     let mut synced: Vec<(PathBuf, Duration)> = Vec::new();
     let mut failures = Vec::new();
-    for (target, index, skipped) in &plan {
+    let built = plan.iter().filter(|(_, _, skipped)| !skipped);
+    let run = SyncRun::over(built.map(|(target, ..)| target.root.clone()).collect());
+    let mut order: Vec<_> = plan.iter().collect();
+    order.sort_by_key(|(target, index, _)| (*index, target.root != repositories[*index].main));
+    for (target, index, skipped) in order {
         let entry = repositories[*index]
             .states
             .iter()
@@ -1039,7 +1072,7 @@ async fn sync_listed_worktrees(
         }
         let limit = usize::try_from(repositories[*index].limit).unwrap_or(usize::MAX);
         let syncing = Box::pin(sync_index(
-            &target.root,
+            (&run, &target.root),
             sync,
             false,
             &stages,

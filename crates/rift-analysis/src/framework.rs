@@ -359,6 +359,10 @@ impl FrameworkContext {
                     errors::syntax::source_too_large::SLUG
                         | errors::syntax::too_many_syntax_elements::SLUG
                         | errors::syntax::too_deep::SLUG
+                        | errors::syntax::facts_count_exceeded::SLUG
+                        | errors::syntax::facts_depth_exceeded::SLUG
+                        | errors::syntax::facts_source_too_large::SLUG
+                        | errors::syntax::facts_text_exceeded::SLUG
                 ) =>
             {
                 stated.oversized = true;

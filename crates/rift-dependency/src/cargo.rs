@@ -3,7 +3,8 @@
 mod context;
 mod lockfile;
 
-pub(crate) use context::vendored_folders;
+pub(crate) use context::{Manifest, parse_manifest, vendored_folders};
+pub(crate) use lockfile::{Lockfile, parse_lockfile};
 
 use crate::context::ContextAnswer;
 use crate::resolver::{ContextRequest, DependencyResolver, ResolverName, StaticInputs};
@@ -13,7 +14,7 @@ const CARGO_MANAGER: &str = "cargo";
 /// The manifest file name this resolver claims.
 pub(crate) const CARGO_MANIFEST_FILE_NAME: &str = "Cargo.toml";
 /// The lockfile Cargo keeps beside a workspace root manifest.
-const CARGO_LOCK_FILE_NAME: &str = "Cargo.lock";
+pub(crate) const CARGO_LOCK_FILE_NAME: &str = "Cargo.lock";
 
 /// The minimum Rust version declared by a package, or by a workspace for its members,
 /// read only from the root `Cargo.toml`.

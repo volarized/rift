@@ -369,8 +369,9 @@ impl RepositoryView {
             }
             let new = self.add(tx, parent, oid, Some(oid), &delta)?;
             tx.execute(
-                "INSERT INTO repo_commits(scope,oid,generation,position) VALUES(?1,?2,?3,?4)",
-                params![self.scope.as_ref(), oid, new.id, position],
+                "INSERT INTO repo_commits(scope,selection,oid,generation,position)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![self.scope.as_ref(), self.selection, oid, new.id, position],
             )?;
             Ok(new)
         });
@@ -404,8 +405,9 @@ impl RepositoryView {
         })
     }
 
-    /// Versions the retained commits of this scope publish with no history rows, oldest
-    /// commit first: generation, path, source key and byte length, with no source read.
+    /// Versions the retained commits of this scope and source selection publish with no
+    /// history rows, oldest commit first: generation, path, source key and byte length,
+    /// with no source read.
     /// A pass reads them all again, so a version that leaves the served tree after an
     /// earlier pass skipped it is found by the next one.
     ///
@@ -417,12 +419,13 @@ impl RepositoryView {
                 "SELECT c.generation,p.path,p.source,length(s.bytes) FROM repo_commits c
                  JOIN repo_paths p ON p.generation=c.generation
                  JOIN repo_payloads s ON s.source_key=p.source
-                 WHERE c.scope=?1 AND NOT EXISTS(SELECT 1 FROM repo_history_versions v
+                 WHERE c.scope=?1 AND c.selection=?2
+                 AND NOT EXISTS(SELECT 1 FROM repo_history_versions v
                      WHERE v.generation=p.generation AND v.path=p.path)
                  ORDER BY c.position,p.path",
             )?;
             query
-                .query_map([&self.scope], |row| {
+                .query_map(params![self.scope, self.selection], |row| {
                     Ok(UnfilledVersion {
                         generation: row.get(0)?,
                         path: row.get(1)?,
@@ -505,17 +508,20 @@ impl RepositoryView {
         })
     }
 
-    /// Releases commits outside the retained set for this project and policy. Checkouts
-    /// can continue to inherit their rows, including after compaction.
+    /// Releases commits outside the retained set for this project, policy and source
+    /// selection. Checkouts can continue to inherit their rows, including after compaction.
     ///
     /// # Errors
     /// Returns a database error if retention cannot be updated atomically.
     pub fn retain_commits(&self, keep: &BTreeSet<String>) -> Result<usize, RiftError> {
         self.transaction("retain commit generations", |tx| {
             let removed = {
-                let mut stmt = tx.prepare("SELECT oid FROM repo_commits WHERE scope=?1")?;
+                let mut stmt =
+                    tx.prepare("SELECT oid FROM repo_commits WHERE scope=?1 AND selection=?2")?;
                 let mut removed = Vec::new();
-                for oid in stmt.query_map([&self.scope], |r| r.get::<_, String>(0))? {
+                for oid in stmt.query_map(params![self.scope, self.selection], |r| {
+                    r.get::<_, String>(0)
+                })? {
                     let oid = oid?;
                     if !keep.contains(&oid) {
                         removed.push(oid);
@@ -523,9 +529,10 @@ impl RepositoryView {
                 }
                 removed
             };
-            let mut delete = tx.prepare("DELETE FROM repo_commits WHERE scope=?1 AND oid=?2")?;
+            let mut delete =
+                tx.prepare("DELETE FROM repo_commits WHERE scope=?1 AND selection=?2 AND oid=?3")?;
             for oid in &removed {
-                delete.execute(params![self.scope.as_ref(), oid])?;
+                delete.execute(params![self.scope.as_ref(), self.selection, oid])?;
             }
             Ok(removed.len())
         })

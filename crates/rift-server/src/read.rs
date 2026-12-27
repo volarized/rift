@@ -431,6 +431,13 @@ impl ReadService {
         self.index.file_keys()
     }
 
+    /// What every file's lexical rows are derived from in this snapshot, the files it left
+    /// out included, in project-path order.
+    #[must_use]
+    pub fn lexical_sources(&self) -> WorkspaceFileKeys<rift_index::LexicalSource> {
+        self.index.lexical_sources()
+    }
+
     /// Number of normalized symbol records captured across the workspace.
     #[must_use]
     pub fn symbol_count(&self) -> usize {
@@ -662,6 +669,20 @@ impl ReadService {
         self.index.holds_files_below(directory)
     }
 
+    /// Whether this snapshot left out `path` itself, or anything below it, because the
+    /// process had no permission to read it.
+    #[must_use]
+    pub fn denied_at_or_below(&self, path: &CoreProjectPath) -> bool {
+        self.index.denied_at_or_below(path)
+    }
+
+    /// Whether something this snapshot left out at `path` or below it, for want of
+    /// permission, can be read now or is gone.
+    #[must_use]
+    pub fn opened_at_or_below(&self, path: &CoreProjectPath) -> bool {
+        self.index.opened_at_or_below(path)
+    }
+
     /// Builds the next snapshot from a whole scan of the tree, sharing every file whose bytes
     /// this snapshot already parsed.
     ///
@@ -832,7 +853,7 @@ impl ReadService {
         changes: &PathChanges,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        self.rebuilt_by(changes, None, &|| {
+        self.rebuilt_by(changes, &|| {
             self.index.rebuilt_cancellable(changes, cancelled)
         })
     }
@@ -848,30 +869,48 @@ impl ReadService {
         changes: &PathChanges,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        self.rebuilt_by(changes, None, &|| {
+        self.rebuilt_by(changes, &|| {
             self.index.edited_cancellable(changes, cancelled)
         })
     }
 
-    /// Rebuilds the paths `changes` names as [`Self::edited_cancellable`] does, under
-    /// `source_policy`, whose ignore files read otherwise than this snapshot's. `changes`
-    /// names every path that `source_policy` hides or shows and this snapshot does not.
+    /// This snapshot under the `[dependencies]` table `dependencies`, before it is published:
+    /// a rescan carries the table of the snapshot it was made from, and awaits a read of the
+    /// dependency context in any case. The `[providers.history]` table stays the one the
+    /// attached history store was opened under: another one holds from the next server start.
+    #[must_use]
+    pub fn under_dependencies(self, dependencies: DependenciesConfiguration) -> Self {
+        Self {
+            dependency_configuration: dependencies,
+            ..self
+        }
+    }
+
+    /// This snapshot under `source_policy` and the `[dependencies]` table `dependencies`, in
+    /// place of its own: the same index, before a rebuild takes in or drops the files whose
+    /// inclusion the policy moves.
     ///
-    /// The rebuilt snapshot awaits a new read of the dependency context, because the hidden
-    /// and shown files may be the first or the last of a language.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] as [`Self::rebuilt_cancellable`] does.
-    pub fn edited_under_cancellable(
+    /// The snapshot awaits a new read of the dependency context: the table is an input of it,
+    /// and the hidden and shown files may be the first or the last of a language.
+    #[must_use]
+    pub fn under_rules(
         &self,
-        changes: &PathChanges,
         source_policy: Arc<WorkspaceSourcePolicy>,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Self, RiftError> {
-        self.rebuilt_by(changes, Some(source_policy), &|| {
-            self.index.edited_cancellable(changes, cancelled)
-        })
+        dependencies: DependenciesConfiguration,
+    ) -> Self {
+        Self {
+            index: Arc::clone(&self.index),
+            revisions: captured_revisions(&self.index),
+            revision: self.revision.clone(),
+            source_state: self.source_state.clone(),
+            history: self.history.clone(),
+            source_policy: Some(source_policy),
+            context: Arc::clone(&self.context),
+            awaited_context: Some(AwaitedContextRead::fresh()),
+            dependency_configuration: dependencies,
+            stored_history: self.carried_history(),
+            captured_edges: OnceLock::new(),
+        }
     }
 
     /// Rebuilds as [`Self::edited_cancellable`] does over the base of `laid`, an index an
@@ -888,7 +927,7 @@ impl ReadService {
         changes: &PathChanges,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        self.rebuilt_by(changes, None, &|| {
+        self.rebuilt_by(changes, &|| {
             if self.holds_tree_of(laid) {
                 return laid.edited_cancellable(changes, cancelled);
             }
@@ -945,7 +984,6 @@ impl ReadService {
     fn rebuilt_by(
         &self,
         changes: &PathChanges,
-        moved_policy: Option<Arc<WorkspaceSourcePolicy>>,
         build: &dyn Fn() -> Result<WorkspaceIndex, RiftError>,
     ) -> Result<Self, RiftError> {
         let source_policy = self.filesystem_policy("incremental rebuild")?;
@@ -962,12 +1000,7 @@ impl ReadService {
                 span.record("outcome", "error");
             })?;
             let revisions = captured_revisions(&index);
-            let awaited_context = if moved_policy.is_some() {
-                Some(AwaitedContextRead::fresh())
-            } else {
-                self.awaited_context_after(source_policy, changes, &index)
-            };
-            let context = Arc::clone(&self.context);
+            let (context, awaited_context) = self.context_after(source_policy, changes, &index);
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
@@ -977,7 +1010,7 @@ impl ReadService {
                 revision: self.revision.clone(),
                 source_state: self.source_state.clone(),
                 history: self.history.clone(),
-                source_policy: moved_policy.or_else(|| self.source_policy.clone()),
+                source_policy: self.source_policy.clone(),
                 context,
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
@@ -987,61 +1020,89 @@ impl ReadService {
         })
     }
 
-    /// The context read an incremental rebuild over `changes` awaits, or `None` when the
-    /// context this snapshot holds answers for the rebuilt one too.
+    /// The dependency context an incremental rebuild over `changes` serves, and the read it
+    /// awaits, or `None` when that context answers for the rebuilt snapshot.
     ///
     /// No rebuild reads the context: the read costs one pass over the workspace's
     /// manifests and lockfiles and may run version probes, and one that hangs must hold
     /// no rebuild. A known context stays known while it outlives the change (see
-    /// [`Self::dependency_context_outlives`]); otherwise the rebuilt snapshot awaits a
+    /// [`Self::dependency_context_after`]); otherwise the rebuilt snapshot awaits a
     /// new read and serves the context it holds meanwhile. A snapshot that awaits a read
     /// keeps that read while the change leaves the context as it was, and awaits a new
     /// one otherwise.
     ///
     /// `index` is the rebuilt index: a removed path's language counts as gone only when
     /// no file it still holds is of that language.
-    fn awaited_context_after(
+    fn context_after(
         &self,
         source_policy: &WorkspaceSourcePolicy,
         changes: &PathChanges,
         index: &WorkspaceIndex,
-    ) -> Option<AwaitedContextRead> {
-        match &self.awaited_context {
+    ) -> (Arc<DependencyContext>, Option<AwaitedContextRead>) {
+        let awaited = match &self.awaited_context {
             Some(awaited) if self.awaits_unchanged_context(source_policy, changes, index) => {
-                Some(awaited.clone())
+                awaited.clone()
             }
-            None if self.dependency_context_outlives(changes, index) => None,
-            Some(_) | None => Some(AwaitedContextRead::fresh()),
-        }
+            Some(_) => AwaitedContextRead::fresh(),
+            None => match self.dependency_context_after(changes, index) {
+                Some(context) => return (context, None),
+                None => AwaitedContextRead::fresh(),
+            },
+        };
+        (Arc::clone(&self.context), Some(awaited))
     }
 
-    /// Whether this snapshot's dependency context still answers for the snapshot
-    /// `changes` leads to, whose index is `rebuilt`: no changed path is one of its inputs
-    /// or a manifest a resolver claims, no change adds a language's first visible path or
-    /// removes its last, and no project environment it listed lists differently now.
+    /// This snapshot's dependency context where it still answers for the snapshot
+    /// `changes` leads to, whose index is `rebuilt`: every changed path that is one of its
+    /// inputs, or a manifest a resolver claims, states what the context was read from, no
+    /// change adds a language's first visible path or removes its last, and no project
+    /// environment it listed lists differently now.
+    ///
+    /// An edited input is read again and the values its readers take are compared; see
+    /// [`DependencyContext::after_edits_to`]. An edit to a comment or to a key no reader
+    /// takes therefore starts no read of the context, and the context answered carries the
+    /// identity the edited file has now.
     ///
     /// A revision snapshot has no source policy to place a path's language with and
-    /// answers `false`. An incomplete resolver observation capture also answers `false`:
+    /// answers `None`. An incomplete resolver observation capture also answers `None`:
     /// an omitted input cannot establish that the dependency context is unchanged.
     #[must_use]
-    pub fn dependency_context_outlives(
+    pub fn dependency_context_after(
         &self,
         changes: &PathChanges,
         rebuilt: &WorkspaceIndex,
-    ) -> bool {
-        let Some(source_policy) = self.source_policy.as_deref() else {
-            return false;
-        };
-        if self.context.resolver_inputs().is_none() {
-            return false;
+    ) -> Option<Arc<DependencyContext>> {
+        let source_policy = self.source_policy.as_deref()?;
+        self.context.resolver_inputs()?;
+        let inputs: Vec<ProjectPath> = changes
+            .paths()
+            .map(project_path)
+            .filter(|path| {
+                self.context.depends_on(path) || rift_dependency::is_claimed_manifest(path)
+            })
+            .collect();
+        if self.changes_standard_libraries(source_policy, changes, rebuilt)
+            || self.project_environment_moved()
+        {
+            return None;
         }
-        let touches_input = changes.paths().any(|path| {
-            let path = project_path(path);
-            self.context.depends_on(&path) || rift_dependency::is_claimed_manifest(&path)
-        });
-        !touches_input
-            && !self.changes_standard_libraries(source_policy, changes, rebuilt)
-            && !self.project_environment_moved()
+        if inputs.is_empty() {
+            return Some(Arc::clone(&self.context));
+        }
+        rift_tracing::traced!(
+            component = "dependency",
+            operation = "dependency.compare",
+            {
+                self.context.after_edits_to(
+                    rebuilt.root(),
+                    &inputs,
+                    &mut crate::dependency::FilesystemInputs::new(
+                        crate::dependency::ResolutionPolicy::from(&self.dependency_configuration),
+                    ),
+                )
+            }
+        )
+        .map(Arc::new)
     }
 
     /// Whether the dependency context listed a project environment, so
@@ -1385,7 +1446,8 @@ impl ReadService {
 
     /// Saves source facts for the default branch's newest `commits_max` commits under
     /// the derivation `policy`, counting the files it writes in `files`. A seed that
-    /// finished for the same branch tip, window and policy writes nothing again.
+    /// finished for the same branch tip, window, policy and selected files writes nothing
+    /// again.
     ///
     /// # Errors
     /// Returns a repository, syntax, or database error if the seed cannot finish.
@@ -1407,13 +1469,15 @@ impl ReadService {
     /// Returns a storage, syntax or cancellation error.
     pub fn fill_commit_history(
         &self,
-        policy: &str,
+        (visibility, policy): (&SourceVisibility, &str),
         derive: (usize, Option<&rayon::ThreadPool>),
         cache: &WorkspaceContentCache,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<rift_index::HistoryFill, RiftError> {
         match cache.repository_view(self.index.namespace(), policy)? {
-            Some(view) => self.index.fill_commit_history(&view, derive, cancelled),
+            Some(view) => self
+                .index
+                .fill_commit_history(visibility, &view, derive, cancelled),
             None => Ok(rift_index::HistoryFill::default()),
         }
     }
@@ -2063,10 +2127,21 @@ pub(crate) fn wire_index_warning(warning: &WorkspaceIndexWarning) -> ReadWarning
             detail: detail.clone(),
         };
     }
+    let absent = match warning {
+        WorkspaceIndexWarning::UnreadableSource(_) => {
+            "the file is absent from the index; give the server permission to read it, and it \
+             is read without a restart"
+        }
+        WorkspaceIndexWarning::UnreadableFolder(_) => {
+            "its files are absent from the index; give the server permission to read the \
+             folder, and they are read without a restart"
+        }
+        _ => "the file is absent from the index",
+    };
     ReadWarning::SourceUnavailable {
         unit: Some(file_id(path)),
         detail: format!(
-            "{path} {reason}, so the file is absent from the index",
+            "{path} {reason}, so {absent}",
             path = path.as_str(),
             reason = warning.reason(),
         ),
@@ -2139,9 +2214,9 @@ fn unparsed_warning(unparsed: &[&WorkspaceIndexWarning]) -> Option<ReadWarning> 
         .map(|warning| file_id(warning.path()))
         .collect();
     let detail = format!(
-        "{count} files are past [providers.syntax] max_file, so the index holds their text \
-         alone: search reads it, and none of their declarations were extracted; raising \
-         max_file parses them",
+        "{count} files are past [providers.syntax] max_file, max_syntax_elements or max_depth, \
+         so the index holds their text alone: search reads it, and none of their declarations \
+         were extracted; raising that bound parses them",
         count = unparsed.len(),
     );
     Some(ReadWarning::LargeFileUnparsed { files, detail })
@@ -2220,8 +2295,10 @@ fn resolved_context(
     configuration: &DependenciesConfiguration,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DependencyContext, RiftError> {
-    let visible: Vec<ProjectPath> = source_policy
-        .visible_paths()?
+    let visible: Vec<ProjectPath> =
+        rift_tracing::traced!(component = "dependency", operation = "dependency.walk", {
+            source_policy.visible_paths()
+        })?
         .iter()
         .map(project_path)
         .collect();
@@ -2584,18 +2661,25 @@ pub(crate) mod tests {
                 fixture_file_key_1.clone(),
             )]),
         );
+        let lockfile = directory.path().join(&omitted.0);
+        fs::create_dir_all(lockfile.parent().ok_or("a member folder")?)?;
+        fs::write(lockfile, r#"{"packages": {"zod": ["zod@4.0.0", ""]}}"#)?;
+        let after = |service: &ReadService, changes: &rift_index::PathChanges| {
+            service.dependency_context_after(changes, service.workspace_index())
+        };
         let complete = service.with_dependency_context(Arc::new(complete));
-        assert!(complete.dependency_context_outlives(&changes, complete.workspace_index()));
+        assert!(after(&complete, &changes).is_some());
         let incomplete = service.with_dependency_context(Arc::new(overflow));
-        assert!(!incomplete.dependency_context_outlives(&changes, incomplete.workspace_index()));
+        assert!(after(&incomplete, &changes).is_none());
         assert!(
-            incomplete.dependency_context_outlives(
+            after(
+                &incomplete,
                 &rift_index::PathChanges::between(
                     &rift_index::WorkspaceFileKeys::new([]),
                     &rift_index::WorkspaceFileKeys::<rift_core::FileState>::new([])
                 ),
-                incomplete.workspace_index()
-            ),
+            )
+            .is_some(),
             "an unchanged capture keeps its resolver observations"
         );
         Ok(())
@@ -2639,16 +2723,132 @@ pub(crate) mod tests {
         };
 
         let policy = service.filesystem_policy("read the dependency context")?;
-        let kept = service.awaited_context_after(policy, &changed("src/lib.rs"), &service.index);
-        let reread = service.awaited_context_after(policy, &changed("Cargo.toml"), &service.index);
-
+        let awaited = |path: &str| {
+            let (context, awaited) = service.context_after(policy, &changed(path), &service.index);
+            (context, awaited.is_some())
+        };
+        let (kept, reread) = awaited("src/lib.rs");
         assert!(
-            kept.is_none(),
+            !reread && Arc::ptr_eq(&kept, &service.context),
             "a change outside the context's inputs keeps the standing context"
         );
+        fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nserde = \"1\"\n",
+        )?;
+        let (held, reread) = awaited("Cargo.toml");
         assert!(
-            reread.is_some(),
-            "a manifest change awaits a new read of the context"
+            reread && Arc::ptr_eq(&held, &service.context),
+            "a dependency change awaits a new read of the context"
+        );
+        Ok(())
+    }
+
+    /// An edit to an input of the context starts a new read when it moves a value the
+    /// context was read from, and none otherwise: the kept context equals one read again,
+    /// with the edited file's new identity.
+    #[test]
+    fn the_context_follows_the_values_it_was_read_from() -> TestResult {
+        const MANIFEST: &str = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n\
+                                edition = \"2021\"\n[dependencies]\nserde = \"1\"\n";
+        const LOCKFILE: &str = "version = 4\n[[package]]\nname = \"serde\"\n\
+                                version = \"1.0.228\"\n\
+                                source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        let directory = TempDir::new()?;
+        let write = |path: &str, text: &str| fs::write(directory.path().join(path), text);
+        fs::create_dir_all(directory.path().join("src"))?;
+        write("src/lib.rs", "pub fn beacon() {}\n")?;
+        write("Cargo.toml", MANIFEST)?;
+        write("Cargo.lock", LOCKFILE)?;
+        write(
+            "package.json",
+            r#"{"name": "web", "dependencies": {"zod": "^4.0.0"}}"#,
+        )?;
+        write(
+            "pyproject.toml",
+            "[project]\nname = \"tool\"\ndependencies = [\"httpx>=0.27\"]\n",
+        )?;
+        let service = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let key = |path: &str, generation: &str| {
+            rift_index::WorkspaceFileKeys::new([(
+                rift_core::ProjectPath::new(path).expect("fixture path"),
+                rift_core::FileKey::released(
+                    "server-fixture".into(),
+                    generation.to_owned(),
+                    path.into(),
+                ),
+            )])
+        };
+        let after = |service: &ReadService, path: &str| {
+            let changes = rift_index::PathChanges::between(&key(path, "1"), &key(path, "2"));
+            service.dependency_context_after(&changes, service.workspace_index())
+        };
+
+        for (path, text) in [
+            (
+                "Cargo.toml",
+                format!("# A comment.\n{MANIFEST}[features]\ndefault = []\n"),
+            ),
+            (
+                "Cargo.lock",
+                format!("{LOCKFILE}dependencies = [\"serde_core\"]\n"),
+            ),
+            (
+                "package.json",
+                r#"{"name": "web", "scripts": {}, "dependencies": {"zod": "^4.0.0"}}"#.to_owned(),
+            ),
+            (
+                "pyproject.toml",
+                "[tool.ruff]\nline-length = 100\n[project]\nname = \"tool\"\n\
+                 dependencies = [\"httpx>=0.27\"]\n"
+                    .to_owned(),
+            ),
+        ] {
+            // Writing a file back gives it another stat record, so each edit starts from a
+            // context read of the files as they stand.
+            let service = with_read_context(&service)?;
+            let before = fs::read_to_string(directory.path().join(path))?;
+            write(path, &text)?;
+            let kept = after(&service, path).ok_or("the context is kept")?;
+            let read = with_read_context(&service)?;
+            assert_eq!(kept.as_ref(), read.context.as_ref(), "{path}");
+            write(path, &before)?;
+        }
+
+        for (path, from, to) in [
+            ("Cargo.toml", "serde = \"1\"", "serde = \"1.0.200\""),
+            ("Cargo.lock", "1.0.228", "1.0.229"),
+            ("package.json", "^4.0.0", "^4.1.0"),
+            ("pyproject.toml", ">=0.27", ">=0.28"),
+            ("Cargo.toml", "[package]", "[package"),
+        ] {
+            let before = fs::read_to_string(directory.path().join(path))?;
+            write(path, &before.replace(from, to))?;
+            assert!(after(&service, path).is_none(), "{path}: {to}");
+            write(path, &before)?;
+        }
+
+        // The context was read while an edit stood that the index never saw; the edit back
+        // is an edit against what the context was read from.
+        write(
+            "Cargo.toml",
+            &MANIFEST.replace("serde = \"1\"", "log = \"0.4\""),
+        )?;
+        let between = with_read_context(&service)?;
+        write("Cargo.toml", MANIFEST)?;
+        assert!(after(&between, "Cargo.toml").is_none());
+
+        fs::remove_file(directory.path().join("Cargo.lock"))?;
+        assert!(
+            after(&service, "Cargo.lock").is_none(),
+            "a removed lockfile"
         );
         Ok(())
     }

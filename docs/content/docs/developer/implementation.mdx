@@ -497,6 +497,9 @@ the index waits up to `[server] readiness_timeout` and then answers with the bui
 Each admitted workspace holds an exclusive lease on its `.rift/server.lock` and keeps its own
 metrics database, `local` scope, and tree revision. A command that works on the workspace's
 databases in its own process, such as `rift index sync` with no server, takes the same lease.
+Such a sync lays a linked worktree over the main worktree's index as the server does, when the
+same command synced the main worktree before it. For two or more linked worktrees of a repository
+it otherwise builds that index once, in memory. One linked worktree alone builds its whole index.
 A competing process is refused before opening that workspace's databases until the lease is
 released. Once a pass every second finds a workspace idle past `[server] idle_timeout`, or its
 root folder gone, the process stops that workspace and releases its lease.
@@ -577,16 +580,23 @@ publication owns its map, source catalog, configuration, and preparation counts.
 The complete index publishes before the dependency context is read, so a version probe that
 does not return keeps no prepared file from a read. The context is read after that publication
 and arrives as a second publication over the same index: no file is read and no row is built
-again. One background reader owns every read of the context and its version probes. No rebuild
+again. One background reader owns every read of the context and its version probes. The probes
+of each standard library run beside the read of the manifests and lockfiles, not after it. No rebuild
 reads the context or runs a probe. A rebuild that changes what the context is read from, such
-as a manifest or lockfile edit, the first file of a language, or a full rescan, publishes its
-files with the context pending again and keeps serving the context it holds until the reader
+as a dependency in a manifest, a pinned version in a lockfile, the first file of a language, or
+a full rescan, publishes its files with the context pending again and keeps serving the context it holds until the reader
 publishes the new one onto the rebuilt index. A rebuild that changes none of that keeps a known
-context known, and keeps a read under way when the context is pending.
+context known, and keeps a read under way when the context is pending. An edited manifest,
+lockfile, registry setting or Gradle or Maven file is parsed once, and the values its readers
+take are compared with the ones the context holds: a comment, or a key no reader takes, starts
+no read. An edit to a toolchain or version pin file always starts one, because the version
+managers a probe runs under read the whole file. While the context is pending, an edit to any of
+its inputs starts a new read.
 
 Every read that answers from the context waits for that second publication at most 1 second,
 and at most half of what is left of its request budget: a `search` outside the `local` scope or
-with an outgoing walk, `symbols`, `edges` and `flows`, a graph query, and the
+with an outgoing walk, `symbols` for a symbol the project does not hold, `edges` that are
+outgoing or that reach a symbol outside the project, `flows`, a graph query, and the
 workspace map. A search that captures again waits again. A read whose wait ends first answers
 from the project files with a `dependency_context_pending` warning; package and runtime facts
 are missing from that answer, and a client that needs them reads again. A read that does not
@@ -818,8 +828,11 @@ The index database's tables:
   beside the searchable fields, and a chunk row its `byte_offset` in the file, so a position in
   the chunk maps back to the file without chunking it again.
 - `lexical_files` - one row per file the published index holds, the files it left out
-  included, carrying the identity key of the bytes that file's rows were derived from. A change
-  writes a path's rows and its key in one transaction.
+  included, carrying the identity key of the bytes that file's rows were derived from and how
+  the index read them: as source, as text, as a notebook, or as a framework's template. Another
+  file decides the last, so a start compares both and derives the rows of a page again when a
+  component that names it came or went. A change writes a path's rows and its row here in one
+  transaction.
 - `lexical_index_state` - stamps the set with the tree revision that published it, the corpus
   revision it was built under, and the analyzer revision and configuration that derived the rows,
   which a later write compares before it keeps any row. One read transaction reads that stamp and runs the query, so a commit landing

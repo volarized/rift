@@ -269,6 +269,7 @@ impl AdjacencyWalk<'_> {
             .map_err(|_| coverage_failure())?;
         let callees = callees.to_vec();
         let end = self.deadline.at();
+        let refusals = Arc::clone(&self.resolved.published.engine_inventory.refusals);
         let mut analyses = std::mem::take(&mut self.installed_analyses);
         let (targets, analyses) = self
             .server
@@ -285,7 +286,9 @@ impl AdjacencyWalk<'_> {
                             )
                             .error());
                     }
-                    let target = analyses.target(callee, &roots, &tree, &configuration).ok();
+                    let target = analyses
+                        .target(callee, &roots, &tree, &configuration, &refusals)
+                        .ok();
                     let target = target.filter(|target| {
                         !type_target(kind) || target.symbol.kinds.contains(&SymbolKind::Type)
                     });

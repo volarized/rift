@@ -568,6 +568,51 @@ fn change_against_the_working_tree_names_a_changed_file_the_current_index_left_o
     Ok(())
 }
 
+/// A folder the process cannot read tells nothing of its files, so none is reported removed
+/// and a warning names the folder.
+#[cfg(unix)]
+#[test]
+fn change_against_the_working_tree_removes_no_file_of_a_closed_folder() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = [
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("src/gone.rs", "pub fn gone() {}\n"),
+        ("src/pkg/inner.rs", "pub fn inner() {}\n"),
+    ];
+    let fixture = Fixture::baseline(&base)?;
+    let root = fixture.directory.path();
+    let folder = root.join("src/pkg");
+    fs::remove_file(root.join("src/gone.rs"))?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000))?;
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}}
+    }));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+
+    let answer = answer?;
+    assert_eq!(
+        sorted_changes(&answer),
+        [row("gone", "removed", Some("src/gone.rs"), None)]
+    );
+    let [
+        ReadWarning::SourceUnavailable {
+            unit: Some(unit),
+            detail,
+        },
+    ] = answer.warnings.as_slice()
+    else {
+        return Err(format!("one warning names the folder: {answer:?}").into());
+    };
+    assert_eq!(unit.as_str(), "rift://source?namespace=local&path=src/pkg");
+    assert_eq!(
+        detail,
+        "src/pkg cannot be read: permission denied, so its files are absent from the index; \
+         give the server permission to read the folder, and they are read without a restart"
+    );
+    Ok(())
+}
+
 /// Bounds warnings for oversized saved sources and counts the remaining files.
 #[test]
 fn change_against_the_working_tree_names_at_most_the_source_warning_bound() -> TestResult {

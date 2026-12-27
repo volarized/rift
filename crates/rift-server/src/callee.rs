@@ -19,9 +19,10 @@ use std::sync::Arc;
 use lsp_types::{Position, Uri};
 use rift_core::{PackageIdentity, ProjectPath};
 use rift_dependency::{
-    DependencyContext, InstallFolder, InstallLocation, STANDARD_LIBRARY_MANAGER, StandardLibrary,
+    DependencyContext, InstallFolder, InstallLocation, LOCKFILE_BYTES_MAX,
+    STANDARD_LIBRARY_MANAGER, StandardLibrary,
 };
-use rift_error::{RiftError, errors};
+use rift_error::{ErrorContext, ErrorValue, RiftError, errors};
 use rift_lsp::capabilities::PositionEncoding;
 use rift_lsp::uri::{EngineAddress, EngineRoots, PackageRoot, TreeRoot};
 use rift_protocol::read::{
@@ -236,16 +237,32 @@ fn installed_source_unavailable() -> RiftError {
         .error()
 }
 
+/// The text of `relative` below `root`. Every refusal names the file, and one over the byte
+/// bound names its size and the bound.
 fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<String, RiftError> {
-    let unavailable = installed_source_unavailable;
+    let unavailable = || installed_source_unavailable().with(ErrorContext::new("path", relative));
+    let too_large = |bytes: u64| {
+        unavailable()
+            .with(ErrorContext::new(
+                "source_bytes",
+                ErrorValue::unsigned(bytes),
+            ))
+            .with(ErrorContext::new(
+                "source_bytes_max",
+                ErrorValue::unsigned(bytes_max),
+            ))
+    };
     let original = root.join(relative);
     let path = original.canonicalize().map_err(|_| unavailable())?;
     if path == root || !path.starts_with(root) {
         return Err(unavailable());
     }
     let observed = fs::metadata(&path).map_err(|_| unavailable())?;
-    if !observed.is_file() || observed.len() > bytes_max {
+    if !observed.is_file() {
         return Err(unavailable());
+    }
+    if observed.len() > bytes_max {
+        return Err(too_large(observed.len()));
     }
     let mut bytes = Vec::new();
     let source = fs::File::open(&path).map_err(|_| unavailable())?;
@@ -256,9 +273,11 @@ fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<
         .take(bytes_max.checked_add(1).ok_or_else(unavailable)?)
         .read_to_end(&mut bytes)
         .map_err(|_| unavailable())?;
-    if u64::try_from(bytes.len()).map_or(true, |length| length > bytes_max)
-        || original.canonicalize().map_err(|_| unavailable())? != path
-    {
+    let length = u64::try_from(bytes.len()).map_err(|_| unavailable())?;
+    if length > bytes_max {
+        return Err(too_large(length));
+    }
+    if original.canonicalize().map_err(|_| unavailable())? != path {
         return Err(unavailable());
     }
     String::from_utf8(bytes).map_err(|_| unavailable())
@@ -445,24 +464,48 @@ fn engine_typescript_roots(engines: &EnginePool, known: &[PackageRoot]) -> Vec<P
 }
 
 /// The package `name` Node.js resolves for a module at `module`: the first
-/// `node_modules/<name>` holding a `package.json` with a version, over the module's
-/// ancestors. The walk is bounded by the module path's own depth.
+/// `node_modules/<name>` among `known` whose `package.json` names the known version, over
+/// the module's ancestors. The walk is bounded by the module path's own depth, and only the
+/// manifest of a known package is read.
 fn node_package_root(module: &Path, name: &str, known: &[PackageRoot]) -> Option<PackageRoot> {
     module.ancestors().skip(1).find_map(|folder| {
         let package = folder.join(NODE_MODULES_DIRECTORY_NAME).join(name);
-        let version = package_version(&package.join(PACKAGE_MANIFEST_FILE_NAME))?;
         let root = TreeRoot::new(&package).ok()?;
-        known.iter().find(|candidate| {
-            candidate.root() == &root && matches!(candidate.origin(),
+        let mut installed = known
+            .iter()
+            .filter_map(|candidate| match candidate.origin() {
                 rift_core::SourceLocation::Dependency { package }
-                if package.manager == NPM_MANAGER && package.name == name && package.version == version)
-        }).cloned()
+                    if candidate.root() == &root
+                        && package.manager == NPM_MANAGER
+                        && package.name == name =>
+                {
+                    Some((candidate, &package.version))
+                }
+                _ => None,
+            })
+            .peekable();
+        installed.peek()?;
+        let version = package_version(&package.join(PACKAGE_MANIFEST_FILE_NAME))?;
+        installed
+            .find(|(_, known_version)| **known_version == version)
+            .map(|(candidate, _)| candidate.clone())
     })
 }
 
-/// The `version` one `package.json` names, when it is a file naming one.
+/// The `version` one `package.json` names, when it is a regular file of at most
+/// [`LOCKFILE_BYTES_MAX`] bytes naming one.
 fn package_version(manifest: &Path) -> Option<String> {
-    let bytes = fs::read(manifest).ok()?;
+    // Asked before the file is opened: opening a named pipe waits for its writer.
+    let observed = fs::metadata(manifest).ok()?;
+    if !observed.is_file() || observed.len() > LOCKFILE_BYTES_MAX {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(manifest)
+        .ok()?
+        .take(LOCKFILE_BYTES_MAX)
+        .read_to_end(&mut bytes)
+        .ok()?;
     let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let version = manifest.get("version")?.as_str()?;
     (!version.is_empty()).then(|| version.to_owned())
@@ -1121,6 +1164,40 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_package_manifest_past_the_byte_bound_names_no_version() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let manifest = directory.path().join("package.json");
+        let version = r#"{"version": "1.0.0"}"#;
+        let bound = usize::try_from(super::LOCKFILE_BYTES_MAX)?;
+        let mut text = version.to_owned() + &" ".repeat(bound - version.len());
+        std::fs::write(&manifest, &text)?;
+        assert_eq!(package_version(&manifest), Some("1.0.0".to_owned()));
+        text.push(' ');
+        std::fs::write(&manifest, &text)?;
+        assert_eq!(package_version(&manifest), None);
+        Ok(())
+    }
+
+    /// A named pipe without a writer answers at once: it is no regular file.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_manifest_that_is_no_regular_file_names_no_version() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let manifest = directory.path().join("package.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&manifest)
+            .status()?;
+        assert!(made.success(), "mkfifo must create the manifest");
+        let (sender, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(package_version(&manifest)));
+        assert_eq!(
+            answered.recv_timeout(std::time::Duration::from_secs(10))?,
+            None
+        );
+        Ok(())
+    }
+
     /// A TypeScript engine's program resolves to the `typescript` package its own install
     /// holds, while an engine for another language adds no root.
     #[cfg(unix)]
@@ -1222,7 +1299,15 @@ mod tests {
         assert_eq!(file.path().as_str(), "index.ts");
         assert_eq!(held, source);
         assert_eq!(context.as_deref(), Some(metadata));
-        assert!(roots.capture_package_call(&target, &[&tree], 4).is_err());
+        let refused = roots
+            .capture_package_call(&target, &[&tree], 4)
+            .expect_err("a source over the byte bound");
+        let named = refused
+            .context()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(named["path"], "index.ts");
+        assert_eq!(named["source_bytes"], source.len().to_string());
+        assert_eq!(named["source_bytes_max"], "4");
 
         fs::remove_file(&manifest)?;
         let outside = tree.join("other.json");

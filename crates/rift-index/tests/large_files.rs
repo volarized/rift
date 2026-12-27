@@ -1,14 +1,15 @@
 //! A file past `[search.text] max_chunk` or past `[providers.syntax] max_file` is never
 //! dropped under the default `split`: its text answers in chunks, and a file the syntax
-//! provider cannot parse for its size is held as text alone. Under `skip`, the text index
-//! leaves such a file out, and a file past `max_file` leaves the index.
+//! provider cannot parse for its size or for its facts is held as text alone. Under `skip`,
+//! the text index leaves such a file out, and a file past `max_file` leaves the index.
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_index::{
-    LastCapture, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexWarning,
+    LastCapture, TextSourceFile, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexWarning,
     capture_changes_with_languages,
 };
 use rift_protocol::configuration::LargeFileStrategy;
@@ -163,5 +164,141 @@ fn skip_leaves_files_past_the_chunk_bound_out_of_text_search() -> TestResult {
         index.chunked_text_files().is_empty(),
         "nothing is split under skip"
     );
+    Ok(())
+}
+
+/// Small files whose facts take more work than `max_syntax_elements` allows: imports nested
+/// so deep that each level repeats the path above it, and one long group of imports.
+#[test]
+fn files_past_the_bound_of_their_facts_are_held_as_text_beside_the_others() -> TestResult {
+    const ELEMENTS_MAX: usize = 2_000;
+    let tree = TempDir::new()?;
+    std::fs::write(tree.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+    let nested = format!("use {}b{};\n", "a::{".repeat(80), "}".repeat(80));
+    std::fs::write(tree.path().join("nested.rs"), nested)?;
+    let names = (0..700).fold(String::new(), |mut names, name| {
+        let _ = write!(names, "n{name}, ");
+        names
+    });
+    std::fs::write(
+        tree.path().join("flat.rs"),
+        format!("use a::{{{names}}};\n"),
+    )?;
+    let limits = WorkspaceIndexLimits::default()
+        .with_syntax(SyntaxLimits::new(1 << 20, ELEMENTS_MAX, 512)?)
+        .with_large_files(LargeFileStrategy::Split);
+    let index = WorkspaceIndex::build_with_languages(
+        tree.path(),
+        limits,
+        &SourceVisibility::default(),
+        &inclusion(LargeFileStrategy::Split),
+        &LanguageFileSelections::default(),
+    )?;
+    assert!(
+        index
+            .file(&rift_core::ProjectPath::new("lib.rs")?)
+            .is_some()
+    );
+    assert_eq!(index.warnings().len(), 2, "{:?}", index.warnings());
+    for name in ["flat.rs", "nested.rs"] {
+        let path = rift_core::ProjectPath::new(name)?;
+        assert!(index.file(&path).is_none(), "{name} has no declarations");
+        assert!(index.text_file(&path).is_some(), "{name} is held as text");
+        assert!(text_rows(&index).iter().any(|row| row == name), "{name}");
+        let warning = index
+            .warnings()
+            .iter()
+            .find(|warning| warning.path() == &path)
+            .ok_or("the warning names the file")?;
+        assert!(warning.holds_text(), "{warning:?}");
+        assert!(
+            warning.reason().contains("syntax element bound"),
+            "{warning:?}"
+        );
+    }
+    let (captured, _) = capture_changes_with_languages(
+        tree.path(),
+        limits,
+        &SourceVisibility::default(),
+        (
+            &inclusion(LargeFileStrategy::Split),
+            &LanguageFileSelections::default(),
+        ),
+        &index,
+        &LastCapture::default(),
+    )?;
+    assert!(captured.is_current(), "{captured:?}");
+    Ok(())
+}
+
+/// An edit that takes a file past the bound of its facts leaves none of its declarations or
+/// edges, and the edit that takes it back brings them again, each as a whole build answers.
+#[test]
+fn an_edit_past_the_bound_of_the_facts_and_back_answers_as_a_whole_build() -> TestResult {
+    const TARGET: &str = "pub fn target() {}\n";
+    let tree = TempDir::new()?;
+    let source = tree.path().join("src");
+    std::fs::create_dir(&source)?;
+    std::fs::write(
+        tree.path().join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    let mut modules = "pub mod flat;\npub mod user;\n".to_owned();
+    for filler in 0..6 {
+        let _ = writeln!(modules, "pub mod f{filler};");
+        std::fs::write(source.join(format!("f{filler}.rs")), "pub fn kept() {}\n")?;
+    }
+    std::fs::write(source.join("lib.rs"), modules)?;
+    std::fs::write(source.join("flat.rs"), TARGET)?;
+    std::fs::write(
+        source.join("user.rs"),
+        "pub fn caller() {\n    crate::flat::target();\n}\n",
+    )?;
+    let limits = WorkspaceIndexLimits::default()
+        .with_syntax(SyntaxLimits::new(1 << 20, 2_000, 512)?)
+        .with_large_files(LargeFileStrategy::Split);
+    let build = || {
+        WorkspaceIndex::build_with_languages(
+            tree.path(),
+            limits,
+            &SourceVisibility::default(),
+            &inclusion(LargeFileStrategy::Split),
+            &LanguageFileSelections::default(),
+        )
+    };
+    let names = (0..700).map(|name| format!("n{name}")).collect::<Vec<_>>();
+    let past = format!("{TARGET}use a::{{{}}};\n", names.join(", "));
+    let flat = rift_core::ProjectPath::new("src/flat.rs")?;
+    let mut held = Arc::new(build()?);
+    let uses = held.static_use_count();
+    for (text, declares) in [(past.as_str(), false), (TARGET, true)] {
+        std::fs::write(source.join("flat.rs"), text)?;
+        let (captured, _) = capture_changes_with_languages(
+            tree.path(),
+            limits,
+            &SourceVisibility::default(),
+            (
+                &inclusion(LargeFileStrategy::Split),
+                &LanguageFileSelections::default(),
+            ),
+            &held,
+            &LastCapture::default(),
+        )?;
+        let edited = held.edited_cancellable(&captured.into_changes(), &|| false)?;
+        let whole = build()?;
+        for index in [&edited, &whole] {
+            assert_eq!(index.file(&flat).is_some(), declares);
+            assert_eq!(
+                index.text_file(&flat).map(TextSourceFile::content),
+                Some(text)
+            );
+            assert_eq!(index.symbols("target")?.len(), usize::from(declares));
+            assert_eq!(index.warnings().len(), usize::from(!declares));
+            assert_eq!(index.static_use_count() == uses, declares);
+        }
+        assert_eq!(edited.static_use_count(), whole.static_use_count());
+        assert_eq!(edited.warnings(), whole.warnings());
+        held = Arc::new(edited);
+    }
     Ok(())
 }

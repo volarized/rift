@@ -10,7 +10,7 @@ use rift_analysis::{
     PackageImportRoot, PackageSource, PackageSyntax, PackageSyntaxIdentity, RustTarget,
 };
 use rift_core::{ContributionOrigin, ProjectPath, SourceLocation};
-use rift_error::RiftError;
+use rift_error::{ErrorContext, ErrorValue, RiftError, errors};
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{Language, SourceKind};
 use rift_server::{CalleePackage, CalleeRoots, PackageCallee};
@@ -44,7 +44,16 @@ impl Sources {
         let (owner, origin) = target_owner(callee)?;
         let (source, import_root, root, metadata) = if let Some(source) = callee.captured_source() {
             if u64::try_from(source.len()).map_or(true, |bytes| bytes > bytes_max) {
-                return Err(coverage_failure());
+                return Err(coverage_failure()
+                    .with(ErrorContext::new("path", callee.path().as_str()))
+                    .with(ErrorContext::new(
+                        "source_bytes",
+                        ErrorValue::unsigned(source.len()),
+                    ))
+                    .with(ErrorContext::new(
+                        "source_bytes_max",
+                        ErrorValue::unsigned(bytes_max),
+                    )));
             }
             (source.to_owned(), None, None, None)
         } else {
@@ -198,26 +207,36 @@ impl Sources {
                 return Ok(());
             }
             for path in missing {
-                if self.files.len().saturating_add(self.context.len())
-                    >= self.limits.files_max() as usize
-                {
-                    return Err(coverage_failure());
+                let held = self.files.len().saturating_add(self.context.len());
+                if held >= self.limits.files_max() as usize {
+                    return Err(errors::analysis::package_input_too_many_files()
+                        .field("package_files_max")
+                        .bound(self.limits.files_max())
+                        .observed(held.saturating_add(1))
+                        .error()
+                        .with(ErrorContext::new("path", path.as_str())));
                 }
-                let text = roots.capture_package_source(
-                    callee,
-                    &[tree],
-                    &path,
-                    self.limits
-                        .bytes_max()
-                        .checked_sub(
-                            u64::try_from(self.retained_bytes()).map_err(|_| coverage_failure())?,
-                        )
-                        .ok_or_else(coverage_failure)?
-                        .min(
-                            u64::try_from(self.limits.syntax().source_bytes_max())
-                                .map_err(|_| coverage_failure())?,
-                        ),
-                )?;
+                let remaining = self
+                    .limits
+                    .bytes_max()
+                    .checked_sub(
+                        u64::try_from(self.retained_bytes()).map_err(|_| coverage_failure())?,
+                    )
+                    .ok_or_else(coverage_failure)?;
+                let file_max = u64::try_from(self.limits.syntax().source_bytes_max())
+                    .map_err(|_| coverage_failure())?;
+                let text = roots
+                    .capture_package_source(callee, &[tree], &path, remaining.min(file_max))
+                    .map_err(|error| {
+                        if remaining >= file_max {
+                            return error;
+                        }
+                        // The file was admitted under what the package's other files left.
+                        error.with(ErrorContext::new(
+                            "package_bytes_max",
+                            ErrorValue::unsigned(self.limits.bytes_max()),
+                        ))
+                    })?;
                 self.files.insert(path, Arc::new(text));
             }
         }

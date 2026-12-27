@@ -1,7 +1,7 @@
 //! One-shot workspace preparation through the server's publication and lexical lane.
 
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -12,16 +12,18 @@ use rift_protocol::identity::SymbolNamespace;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use super::{AssembleOptions, RiftMcp, absolute_root};
+use super::{AssembleOptions, AssembledServer, RiftMcp, absolute_root};
 use crate::blocking::WorkerLanes;
 use crate::collection_gate::{CollectionBuild, CollectionTurn};
 use crate::index_management::{
     IndexCounts, IndexProgress, SyncMode, SyncResult, SyncWarning, SyncWarningKind, sync_warnings,
     unavailable,
 };
+use crate::peers::PeerIndexes;
 use crate::validation::{
-    IndexState, LexicalCommitState, LexicalLane, LexicalWrite, PublishedWorkspace,
-    prepare_initial_workspace, unwatched,
+    IndexState, IndexSupervisorContext, IndexValidation, LexicalCommitState, LexicalLane,
+    LexicalWrite, PublishedWorkspace, prepare_initial_workspace, unwatched,
+    workspace_context_reader,
 };
 use crate::{BuildCheckout, WorkspaceStorage};
 
@@ -177,29 +179,259 @@ impl Drop for AbortOnDrop {
     }
 }
 
-pub(crate) async fn sync_workspace(
+/// The index of a main worktree, held while the linked worktrees of its repository sync one
+/// after another: each of them is laid over it, as a serving process lays them.
+#[derive(Debug)]
+pub(crate) struct MainIndex {
+    /// The canonical root of the main worktree.
+    root: PathBuf,
+    /// Names the publication below to the preparation of each linked worktree.
+    peers: PeerIndexes,
+    /// Shared with each linked worktree, as is the content cache in them.
+    lanes: WorkerLanes,
+    /// `peers` holds the publication and its validation weakly.
+    _published: Arc<RwLock<IndexState>>,
+    _validation: Arc<IndexValidation>,
+}
+
+impl MainIndex {
+    /// Builds the index of the main worktree at `root` in memory. Files the repository's
+    /// store holds are not parsed again. Nothing is recorded for the main worktree: a sync of
+    /// its own writes its index.
+    ///
+    /// # Errors
+    /// Reports a refused configuration, another process that builds this worktree's index, or
+    /// a failed preparation.
+    async fn prepared(
+        root: PathBuf,
+        progress: &(impl Fn(IndexProgress) + Sync),
+    ) -> Result<Self, RiftError> {
+        let claimed = root.clone();
+        // The build takes its revisions from the state directory, one process at a time.
+        // Without that directory it takes none from there.
+        let _claim = tokio::task::spawn_blocking(move || {
+            claimed
+                .join(rift_core::constants::RIFT_STATE_DIRECTORY)
+                .is_dir()
+                .then(|| crate::claim(&claimed))
+                .transpose()
+        })
+        .await
+        .map_err(|error| unavailable("prepare main index", error))??;
+        let configuration = RiftMcp::startup_configuration(&root).await?;
+        if let Err(error) = &configuration.accepted {
+            return Err((**error).clone());
+        }
+        let limits = WorkspaceIndexLimits::default();
+        let mut lanes =
+            WorkerLanes::for_configuration(&configuration.server_configuration(), None)?;
+        let content_cache = lanes.content_cache();
+        let repository_root = root.clone();
+        lanes.content_cache = lanes
+            .read
+            .run("repository index open", move || {
+                content_cache.for_workspace(&repository_root)
+            })
+            .await?;
+        let files_max = configuration.index_limits(limits)?.files_max();
+        let (validation, _invalidations) = IndexValidation::new_for_sync(files_max);
+        let _cancel = validation.cancellation.clone().drop_guard();
+        let current = RiftMcp::empty_publication(
+            &root,
+            &SymbolNamespace::Local,
+            limits,
+            &configuration,
+            &validation,
+            &lanes,
+        )
+        .await?;
+        let published = Arc::new(RwLock::new(IndexState {
+            current,
+            failure: None,
+        }));
+        let peers = PeerIndexes::new(&root);
+        peers.serve(&root, &published, &validation);
+        let context = IndexSupervisorContext {
+            root: root.clone(),
+            limits,
+            published: Arc::clone(&published),
+            validation: Arc::clone(&validation),
+            lanes: lanes.clone(),
+            population: None,
+            lexical: None,
+            context_reader: workspace_context_reader(),
+            peers: Some(peers.clone()),
+        };
+        let writing = OnceLock::new();
+        counting_files(
+            Box::pin(prepare_initial_workspace(&context)),
+            report_files(&published, &writing, progress),
+        )
+        .await?;
+        if published.read().await.current.preparation.is_some() {
+            return Err(unavailable(
+                "prepare main index",
+                "workspace preparation did not finish",
+            ));
+        }
+        Ok(Self {
+            root,
+            peers,
+            lanes,
+            _published: published,
+            _validation: validation,
+        })
+    }
+
+    /// The index `server`, a finished one-shot build of the main worktree at `root`, holds.
+    fn published_by(server: &RiftMcp, root: PathBuf) -> Option<Self> {
+        Some(Self {
+            root,
+            peers: server.peers.clone()?,
+            lanes: server.lanes.clone(),
+            _published: Arc::clone(&server.published),
+            _validation: Arc::clone(&server.validation),
+        })
+    }
+}
+
+/// The canonical root of the main worktree when `root` is the root of a worktree, and whether
+/// `root` is a linked one. `None` for a folder below a worktree's root, outside Git, and in a
+/// repository without a main worktree.
+fn main_worktree_of(root: &Path) -> Option<(PathBuf, bool)> {
+    let repository = rift_history::Repository::open(root).ok()?;
+    let main = repository.main_worktree_root()?;
+    let worktree = std::fs::canonicalize(repository.worktree_root()).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    let linked = root != main;
+    (root == worktree).then_some((main, linked))
+}
+
+/// What one run keeps between its syncs.
+#[derive(Debug, Default)]
+pub(crate) struct RunState {
+    main: Option<MainIndex>,
+    /// The folders whose sync did not start yet.
+    waiting: Vec<PathBuf>,
+}
+
+impl RunState {
+    pub(crate) const fn over(waiting: Vec<PathBuf>) -> Self {
+        Self {
+            main: None,
+            waiting,
+        }
+    }
+
+    /// Records that the sync of `root` starts.
+    pub(crate) fn starts(&mut self, root: &Path) {
+        if let Some(position) = self.waiting.iter().position(|waiting| waiting == root) {
+            self.waiting.remove(position);
+        }
+    }
+
+    /// Readies the main worktree's index for the sync of `root`, and answers the canonical
+    /// root of the main worktree when `root` is that worktree.
+    ///
+    /// A linked worktree finds the index the run holds of its main worktree. When the run
+    /// holds none, that index is built if another linked worktree of the repository waits:
+    /// for one worktree alone, two builds cost more than its own. For every other folder the
+    /// run lets go of what it holds, so a whole build has the memory for itself.
+    ///
+    /// A main worktree whose index cannot be built leaves none: the linked worktree then
+    /// derives every file itself.
+    ///
+    /// # Errors
+    /// Reports a stopped blocking task.
+    async fn ready_for(
+        &mut self,
+        root: &Path,
+        progress: &(impl Fn(IndexProgress) + Sync),
+    ) -> Result<Option<PathBuf>, RiftError> {
+        let folder = root.to_path_buf();
+        let waiting = self.waiting.clone();
+        let (place, shared) = tokio::task::spawn_blocking(move || {
+            let place = main_worktree_of(&folder);
+            let shared = place.as_ref().is_some_and(|place| {
+                place.1
+                    && waiting
+                        .iter()
+                        .any(|other| main_worktree_of(other).as_ref() == Some(place))
+            });
+            (place, shared)
+        })
+        .await
+        .map_err(|error| unavailable("sync index", error))?;
+        let (own, base) = match place {
+            Some((main, true)) => (None, Some(main)),
+            Some((main, false)) => (Some(main), None),
+            None => (None, None),
+        };
+        if self.main.as_ref().map(|held| &held.root) == base.as_ref() {
+            return Ok(own);
+        }
+        // Dropped before the next whole index is built.
+        self.main = None;
+        let Some(main) = base.filter(|_| shared) else {
+            return Ok(own);
+        };
+        match Box::pin(MainIndex::prepared(main.clone(), progress)).await {
+            Ok(prepared) => self.main = Some(prepared),
+            Err(error) => rift_tracing::warn!(
+                component = "index",
+                operation = "index.build",
+                root = %root.display(),
+                base = %main.display(),
+                %error,
+                "the main worktree's index could not be built; the linked worktree derives \
+                 every file"
+            ),
+        }
+        Ok(own)
+    }
+}
+
+/// The one-shot build of the checkout at `root`, laid over `main`, the index of its main
+/// worktree, when there is one.
+async fn assembled_once(
     root: &Path,
-    storage: WorkspaceStorage,
+    storage: Option<WorkspaceStorage>,
     checkout: BuildCheckout,
-    (mode, max_revisions): (SyncMode, Option<u64>),
-    progress: &(impl Fn(IndexProgress) + Sync),
-) -> Result<(IndexCounts, u64, Vec<SyncWarning>), RiftError> {
-    let mut assembled = RiftMcp::assemble_with_executor(
-        absolute_root(root)?,
+    main: Option<&MainIndex>,
+) -> Result<AssembledServer, RiftError> {
+    let root = absolute_root(root)?;
+    let peers = main.map_or_else(|| PeerIndexes::new(&root), |main| main.peers.clone());
+    RiftMcp::assemble_with_executor(
+        root,
         WorkspaceIndexLimits::default(),
         unwatched,
         LexicalLane::spawn,
         AssembleOptions {
             owner: SymbolNamespace::Local,
-            storage: Some(storage),
+            storage,
             checkout,
             history_gate: None,
-            lanes: None,
+            lanes: main.map(|main| main.lanes.clone()),
             one_shot: true,
-            peers: None,
+            peers: Some(peers),
         },
     )
-    .await?;
+    .await
+}
+
+/// Builds and stores the index of the checkout at `root`. A linked worktree is laid over the
+/// main worktree's index when `run` holds it; a main worktree leaves its own there for the
+/// linked ones that follow.
+pub(crate) async fn sync_workspace(
+    root: &Path,
+    storage: WorkspaceStorage,
+    checkout: BuildCheckout,
+    (mode, max_revisions): (SyncMode, Option<u64>),
+    run: &mut RunState,
+    progress: &(impl Fn(IndexProgress) + Sync),
+) -> Result<(IndexCounts, u64, Vec<SyncWarning>), RiftError> {
+    let own = run.ready_for(root, progress).await?;
+    let mut assembled = assembled_once(root, Some(storage), checkout, run.main.as_ref()).await?;
     let lane = assembled.server.lexical.clone();
     assembled.context.lexical = None;
     let state = Arc::clone(&assembled.server.published);
@@ -253,6 +485,9 @@ pub(crate) async fn sync_workspace(
         }
     };
     let (counts, warnings) = counting_files(Box::pin(work), watching).await?;
+    if let Some(main) = own {
+        run.main = MainIndex::published_by(&assembled.server, main);
+    }
     Ok((counts, pages.pages().unwrap_or_default(), warnings))
 }
 
@@ -405,8 +640,7 @@ impl RiftMcp {
             let asked = self
                 .request_rebuild(
                     &published,
-                    tree.changes(),
-                    configuration_matches,
+                    (&tree, &configuration),
                     rift_protocol::error::ErrorPhase::Read,
                     1,
                 )
@@ -553,6 +787,7 @@ async fn write_publication(
     let seed_cache = content_cache.clone();
     let seed_reads = Arc::clone(&published.reads);
     let seed_visibility = visibility.clone();
+    let fill_visibility = visibility.clone();
     let fill_policy = derivation.clone();
     let syntax_policy = derivation.clone();
     let seed_files = Arc::clone(files);
@@ -630,7 +865,7 @@ async fn write_publication(
     let warnings = fill_history(
         &published.reads,
         lanes,
-        (fill_policy, unit_bytes_max, fill_cache),
+        ((fill_visibility, fill_policy), unit_bytes_max, fill_cache),
         fill_cancellation,
     )
     .await;
@@ -668,7 +903,11 @@ impl Admission<'_> {
 async fn fill_history(
     reads: &Arc<rift_server::ReadService>,
     lanes: &WorkerLanes,
-    (policy, unit_bytes_max, cache): (String, usize, rift_index::WorkspaceContentCache),
+    ((visibility, policy), unit_bytes_max, cache): (
+        (rift_core::SourceVisibility, String),
+        usize,
+        rift_index::WorkspaceContentCache,
+    ),
     cancellation: CancellationToken,
 ) -> Vec<SyncWarning> {
     let reads = Arc::clone(reads);
@@ -678,9 +917,12 @@ async fn fill_history(
             "fill repository history rows",
             cancellation,
             move |token, workers| {
-                reads.fill_commit_history(&policy, (unit_bytes_max, Some(workers)), &cache, &|| {
-                    token.is_cancelled()
-                })
+                reads.fill_commit_history(
+                    (&visibility, &policy),
+                    (unit_bytes_max, Some(workers)),
+                    &cache,
+                    &|| token.is_cancelled(),
+                )
             },
         )
         .await;
@@ -801,4 +1043,240 @@ async fn finish_trigrams(index: &rift_search::SearchIndex) -> Result<(), RiftErr
                 "source text indexing did not finish in one hour",
             )
         })?
+}
+
+#[cfg(test)]
+mod tests {
+    use rift_history::fixture::{commit_settled, git, init};
+
+    use super::*;
+    use crate::index_management::{SyncRun, sync, sync_in};
+
+    /// `src/cedar.rs` as a linked worktree changes it.
+    const CHANGED: &str =
+        "pub fn cedar() -> u8 {\n    maple()\n}\n\npub fn maple() -> u8 {\n    3\n}\n";
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// A main worktree of thirteen source files, one of which uses another, and two linked
+    /// worktrees beside it that hold the same files.
+    fn repository() -> TestResult<(tempfile::TempDir, PathBuf, [PathBuf; 2])> {
+        let folder = tempfile::tempdir()?;
+        let parent = std::fs::canonicalize(folder.path())?;
+        let main = parent.join("main");
+        std::fs::create_dir_all(main.join("src"))?;
+        crate::server::hermetic_workspace(&main, "")?;
+        let alone: Vec<String> = (0..10).map(|number| format!("alone{number}")).collect();
+        let mut modules = String::from("pub mod cedar;\npub mod birch;\n");
+        for name in &alone {
+            modules.push_str("pub mod ");
+            modules.push_str(name);
+            modules.push_str(";\n");
+        }
+        let mut files = vec![
+            (".gitignore".to_owned(), ".rift/\n".to_owned()),
+            (
+                "Cargo.toml".to_owned(),
+                "[package]\nname = \"grove\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned(),
+            ),
+            ("src/lib.rs".to_owned(), modules),
+            (
+                "src/cedar.rs".to_owned(),
+                "pub fn cedar() -> u8 {\n    1\n}\n".to_owned(),
+            ),
+            (
+                "src/birch.rs".to_owned(),
+                "use crate::cedar::cedar;\n\npub fn birch() -> u8 {\n    cedar()\n}\n".to_owned(),
+            ),
+        ];
+        files.extend(alone.iter().map(|name| {
+            (
+                format!("src/{name}.rs"),
+                format!(
+                    "fn leaf() -> u8 {{\n    2\n}}\n\npub fn {name}() -> u8 {{\n    leaf()\n}}\n"
+                ),
+            )
+        }));
+        for (path, text) in &files {
+            std::fs::write(main.join(path), text)?;
+        }
+        let mut paths: Vec<String> = files.into_iter().map(|(path, _)| path).collect();
+        paths.push("rift.toml".to_owned());
+        init(&main);
+        commit_settled(&main, "plant the grove", &paths);
+        let linked = ["agent-a", "agent-b"].map(|name| parent.join(name));
+        for worktree in &linked {
+            let path = worktree.to_str().ok_or("temporary path is UTF-8")?;
+            git(&main, &["worktree", "add", "-q", "--detach", path, "HEAD"]);
+            // Settled as in the main worktree, so each clean file names its blob.
+            let settled = std::time::SystemTime::now() - Duration::from_secs(60);
+            for path in &paths {
+                std::fs::File::options()
+                    .write(true)
+                    .open(worktree.join(path))?
+                    .set_modified(settled)?;
+            }
+            git(worktree, &["update-index", "--refresh"]);
+        }
+        Ok((folder, main, linked))
+    }
+
+    /// A one-shot build of `root` over `main`, or over nothing, and what it published.
+    async fn built(
+        root: &Path,
+        main: Option<&MainIndex>,
+    ) -> TestResult<(AssembledServer, Arc<PublishedWorkspace>)> {
+        let mut assembled = assembled_once(root, None, BuildCheckout::Unversioned, main).await?;
+        assembled.context.lexical = None;
+        prepare_initial_workspace(&assembled.context).await?;
+        let published = Arc::clone(&assembled.server.published.read().await.current);
+        assert!(published.preparation.is_none(), "the build finished");
+        Ok((assembled, published))
+    }
+
+    /// Every use `published` states, each with its file and its target.
+    fn uses(published: &PublishedWorkspace) -> Vec<String> {
+        let index = published.reads.workspace_index();
+        let mut rows: Vec<String> = index
+            .static_uses()
+            .map(|used| format!("{used:?}"))
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// What a sync of the files of `root`, committed as a repository of their own, counts.
+    async fn counts_alone(root: &Path) -> TestResult<(u64, u64, u64)> {
+        let folder = tempfile::tempdir()?;
+        let alone = std::fs::canonicalize(folder.path())?;
+        std::fs::create_dir(alone.join("src"))?;
+        let mut paths = Vec::new();
+        for directory in ["", "src"] {
+            for entry in std::fs::read_dir(root.join(directory))? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() && entry.file_name() != ".git" {
+                    let path = Path::new(directory).join(entry.file_name());
+                    std::fs::copy(entry.path(), alone.join(&path))?;
+                    paths.push(path);
+                }
+            }
+        }
+        init(&alone);
+        commit_settled(&alone, "plant the grove", &paths);
+        let selection = (SyncMode::Initial, None);
+        let synced = sync(&alone, BuildCheckout::Unversioned, selection, &|_| {}).await?;
+        Ok((synced.counts.symbols, synced.counts.edges, synced.pages))
+    }
+
+    /// A linked worktree with one changed file is laid over the main worktree's index: it
+    /// resolves the changed file and none of those that have nothing to do with it, and it
+    /// answers what a build of all its files answers.
+    #[tokio::test]
+    async fn a_worktree_with_one_changed_file_resolves_only_what_it_touches() -> TestResult {
+        let (_folder, main, [linked, other]) = repository()?;
+        std::fs::write(linked.join("src/cedar.rs"), CHANGED)?;
+        let mut run = RunState::over(vec![other]);
+        assert_eq!(run.ready_for(&linked, &|_| {}).await?, None);
+        let base = run.main.as_ref().ok_or("the main index is held")?;
+        assert_eq!(base.root, main);
+        let (_, layered) = built(&linked, Some(base)).await?;
+        let (_, whole) = built(&linked, None).await?;
+
+        let resolved = layered
+            .reads
+            .workspace_index()
+            .invalidated()
+            .ok_or("the worktree lies over the main worktree's index")?;
+        assert!(resolved.contains("src/cedar.rs"), "{resolved:?}");
+        assert!(
+            !resolved
+                .iter()
+                .any(|path| path.as_str().starts_with("src/alone")),
+            "{resolved:?}"
+        );
+        assert!(whole.reads.workspace_index().base().is_none());
+
+        let expected = uses(&whole);
+        assert!(
+            expected.iter().any(|used| used.contains("maple")),
+            "the changed file states a use of its own: {expected:#?}"
+        );
+        assert_eq!(uses(&layered), expected);
+        let [layered, whole] = [&layered, &whole].map(|built| IndexCounts::capture(&built.reads));
+        assert_eq!(
+            (layered.symbols, layered.edges),
+            (whole.symbols, whole.edges)
+        );
+        Ok(())
+    }
+
+    /// The main worktree's own sync leaves its index to the run, and a linked worktree synced
+    /// after it, the last one of the run, lies over that index and counts as a repository of
+    /// the same files. A folder outside the repository lets go of the index.
+    #[tokio::test]
+    async fn the_main_worktrees_own_sync_serves_the_worktree_after_it() -> TestResult {
+        let (folder, main, [linked, _]) = repository()?;
+        std::fs::write(linked.join("src/cedar.rs"), CHANGED)?;
+        let run = SyncRun::over(vec![main.clone(), linked.clone()]);
+        let (checkout, selection) = (BuildCheckout::Unversioned, (SyncMode::Initial, None));
+        sync_in(&run, &main, checkout, selection, &|_| {}).await?;
+        let (main_base, _) = {
+            let state = run.state.lock().await;
+            let held = state.main.as_ref().ok_or("the main index is held")?;
+            let base = held.peers.published_beside(&linked).await;
+            base.ok_or("the main worktree publishes its index")?
+        };
+        let synced = sync_in(&run, &linked, checkout, selection, &|_| {}).await?;
+        assert_eq!(
+            (synced.counts.symbols, synced.counts.edges, synced.pages),
+            counts_alone(&linked).await?
+        );
+
+        let mut state = run.state.lock().await;
+        assert_eq!(state.ready_for(&linked, &|_| {}).await?, None);
+        let (_, layered) = built(&linked, state.main.as_ref()).await?;
+        let base = layered.reads.workspace_index().base();
+        assert!(
+            Arc::ptr_eq(
+                base.ok_or("the worktree lies over a base")?.index(),
+                main_base.index()
+            ),
+            "the main worktree is not built again"
+        );
+        state.ready_for(folder.path(), &|_| {}).await?;
+        assert!(state.main.is_none());
+        Ok(())
+    }
+
+    /// One linked worktree alone builds its own index and no index of the main worktree, and
+    /// counts as a repository of the same files.
+    #[tokio::test]
+    async fn a_worktree_synced_alone_builds_no_main_index() -> TestResult {
+        let (_folder, main, [linked, _]) = repository()?;
+        std::fs::write(linked.join("src/cedar.rs"), CHANGED)?;
+        let run = SyncRun::over(vec![linked.clone()]);
+        let (checkout, selection) = (BuildCheckout::Unversioned, (SyncMode::Initial, None));
+        let synced = sync_in(&run, &linked, checkout, selection, &|_| {}).await?;
+        assert!(run.state.lock().await.main.is_none());
+        assert!(!main.join(".rift").exists());
+        assert_eq!(
+            (synced.counts.symbols, synced.counts.edges, synced.pages),
+            counts_alone(&linked).await?
+        );
+        Ok(())
+    }
+
+    /// A main worktree whose configuration is refused fails no sync of a linked worktree.
+    #[tokio::test]
+    async fn a_worktree_of_a_refused_main_worktree_derives_every_file() -> TestResult {
+        let (_folder, main, [linked, other]) = repository()?;
+        std::fs::write(main.join("rift.toml"), "[server\n")?;
+        let mut run = RunState::over(vec![other]);
+        run.ready_for(&linked, &|_| {}).await?;
+        assert!(run.main.is_none());
+        let (_, whole) = built(&linked, run.main.as_ref()).await?;
+        assert!(whole.reads.workspace_index().base().is_none());
+        assert!(!uses(&whole).is_empty());
+        Ok(())
+    }
 }

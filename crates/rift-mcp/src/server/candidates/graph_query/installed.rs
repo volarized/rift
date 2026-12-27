@@ -1,8 +1,9 @@
 //! Engine targets named by admitted installed dependency sources.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
@@ -56,6 +57,61 @@ enum SourcePackage {
     Runtime(rift_protocol::read::RuntimeIdentity),
 }
 
+impl fmt::Display for SourcePackage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Installed(package) => write!(
+                formatter,
+                "{}/{}@{}",
+                package.manager, package.name, package.version
+            ),
+            Self::Runtime(runtime) => write!(formatter, "{}@{}", runtime.runtime, runtime.version),
+        }
+    }
+}
+
+/// The packages whose installed sources one publication could not analyze.
+///
+/// Every request of a publication captures installed sources again and meets the same
+/// refusal, so the first one of a package is logged and the later ones are not. The set
+/// holds at most one entry per installed package or runtime release.
+#[derive(Debug, Default)]
+pub(super) struct InstalledRefusals {
+    logged: Mutex<BTreeSet<SourcePackage>>,
+}
+
+impl InstalledRefusals {
+    /// Logs why no target in `file` is named, for the first refusal of `package`.
+    fn log(&self, package: &SourcePackage, file: &rift_core::ProjectPath, error: &RiftError) {
+        let first = self
+            .logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(package.clone());
+        if first {
+            rift_tracing::warn!(
+                component = "edges",
+                package = %package,
+                file = %file,
+                error.slug = error.slug().as_str(),
+                error = %error,
+                "installed package sources were refused, so engine targets in them stay unnamed"
+            );
+        }
+    }
+
+    /// The packages logged so far, as the log spells them.
+    #[cfg(test)]
+    pub(super) fn packages(&self) -> Vec<String> {
+        self.logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+}
+
 impl SourceSet {
     /// `None` for a target outside every exact release, which no capture places.
     fn of(callee: &PackageCallee) -> Option<Self> {
@@ -100,27 +156,31 @@ impl CapturedAnalysis {
 impl InstalledAnalyses {
     /// Places `callee` in its source set's analysis, capturing and analyzing that set only
     /// the first time a target of this walk lands in it. A set whose capture or analysis
-    /// failed names none of its targets.
+    /// failed names none of its targets, and `refusals` logs why once per package.
     pub(super) fn target(
         &mut self,
         callee: PackageCallee,
         roots: &CalleeRoots,
         tree: &Path,
         accepted: &rift_protocol::configuration::WorkspaceConfiguration,
+        refusals: &InstalledRefusals,
     ) -> Result<InstalledTarget, RiftError> {
         let Some(set) = SourceSet::of(&callee) else {
             return InstalledTarget::capture(callee, roots, tree, accepted);
         };
-        let captured = self
-            .analyses
-            .entry(set)
-            .or_insert_with(|| {
-                CapturedAnalysis::capture(&callee, roots, tree, accepted)
+        let captured = match self.analyses.entry(set) {
+            Entry::Occupied(held) => held.get().clone(),
+            Entry::Vacant(vacant) => {
+                let captured = CapturedAnalysis::capture(&callee, roots, tree, accepted)
+                    .inspect_err(|error| {
+                        refusals.log(&vacant.key().package, callee.path(), error);
+                    })
                     .ok()
-                    .map(Arc::new)
-            })
-            .clone()
-            .ok_or_else(coverage_failure)?;
+                    .map(Arc::new);
+                vacant.insert(captured).clone()
+            }
+        }
+        .ok_or_else(coverage_failure)?;
         InstalledTarget::select(callee, &captured)
     }
 }

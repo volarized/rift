@@ -10,7 +10,7 @@ use std::time::Duration;
 use rift_dependency::TOOLCHAIN_OUTPUT_BYTES_MAX;
 use rift_dependency::{
     CommandFailure, CommandOutput, ContextInputs, DependencyContext, FileObservation,
-    StandardLibrary, StandardLibraryRequest, StaticInputs, ToolchainCommand,
+    StandardLibrary, StandardLibraryAnswer, StandardLibraryRequest, StaticInputs, ToolchainCommand,
 };
 use rift_protocol::dependencies::{
     ConfiguredPackage, DependenciesConfiguration, DependencyResolution,
@@ -113,6 +113,10 @@ impl StaticInputs for FilesystemInputs<'_> {
     fn read_file(&mut self, path: &Path, bytes_max: u64) -> FileObservation {
         use std::io::Read as _;
 
+        // Asked before the file is opened: opening a named pipe waits for its writer.
+        if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+            return FileObservation::Absent;
+        }
         let Ok(mut file) = fs::File::open(path) else {
             return FileObservation::Absent;
         };
@@ -324,8 +328,45 @@ fn failure(program: &str, reason: impl Into<String>) -> CommandFailure {
     }
 }
 
-/// Reads the dependency context of one workspace through the shipped resolvers, then
-/// adds the standard library entries `libraries` names.
+/// `libraries` in the sets whose versions are read apart: the JDK and Kotlin are read from the
+/// same files and Kotlin names the JDK, and every other library stands alone.
+fn separate_libraries(libraries: &[StandardLibrary]) -> Vec<Vec<StandardLibrary>> {
+    let (jvm, others): (Vec<_>, Vec<_>) = libraries
+        .iter()
+        .copied()
+        .partition(|library| matches!(library, StandardLibrary::Java | StandardLibrary::Kotlin));
+    others
+        .into_iter()
+        .map(|library| vec![library])
+        .chain((!jvm.is_empty()).then_some(jvm))
+        .collect()
+}
+
+/// The entries of `libraries`, whose version probes run one after another.
+fn read_standard_libraries(
+    root: &Path,
+    libraries: &[StandardLibrary],
+    policy: ResolutionPolicy,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> StandardLibraryAnswer {
+    let request = StandardLibraryRequest {
+        root,
+        libraries,
+        execution: policy.execution,
+    };
+    let mut inputs = FilesystemInputs::cancellable(policy, cancelled);
+    rift_tracing::traced!(component = "dependency", operation = "dependency.stdlib", {
+        rift_dependency::standard_library_answer(&request, &mut inputs)
+    })
+}
+
+/// Reads the dependency context of one workspace through the shipped resolvers, and the
+/// standard library entries `libraries` names beside it.
+///
+/// A version probe starts a program and takes longer than the files do, and neither reads
+/// what the other found. The probes of one library run on a thread of their own while the
+/// resolvers read, so the read lasts as long as the slowest of them. The answers are added
+/// in one order, whichever ends first.
 ///
 /// The resolvers read manifests and lockfiles alone: they reach the inputs as a
 /// [`StaticInputs`], which offers a file read and a directory listing and nothing else.
@@ -359,23 +400,40 @@ pub(crate) fn read_workspace_context(
         if cancelled() {
             return errors::server::read_cancelled().fail();
         }
-        let mut inputs = FilesystemInputs::cancellable(policy, cancelled);
-        let mut context = rift_dependency::resolve_context(
-            root,
-            visible,
-            rift_dependency::resolvers(),
-            &mut inputs,
-            configured,
-        );
-        let request = StandardLibraryRequest {
-            root,
-            libraries,
-            execution: policy.execution,
-        };
-        context.add_standard_libraries(rift_dependency::standard_library_answer(
-            &request,
-            &mut inputs,
-        ));
+        let context = std::thread::scope(|scope| {
+            let probed = separate_libraries(libraries)
+                .into_iter()
+                .map(|libraries| {
+                    let span = span.clone();
+                    scope.spawn(move || {
+                        span.in_scope(|| {
+                            read_standard_libraries(root, &libraries, policy, cancelled)
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut inputs = FilesystemInputs::cancellable(policy, cancelled);
+            let mut context = rift_tracing::traced!(
+                component = "dependency",
+                operation = "dependency.resolve",
+                {
+                    rift_dependency::resolve_context(
+                        root,
+                        visible,
+                        rift_dependency::resolvers(),
+                        &mut inputs,
+                        configured,
+                    )
+                }
+            );
+            for standard in probed {
+                match standard.join() {
+                    Ok(standard) => context.add_standard_libraries(standard),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            context
+        });
         if cancelled() {
             return errors::server::read_cancelled().fail();
         }
@@ -439,6 +497,62 @@ mod tests {
             ProjectPath("Cargo.toml".to_owned()),
             ProjectPath("src/lib.rs".to_owned()),
         ]
+    }
+
+    /// Libraries read beside the resolvers and beside each other make the context that one
+    /// read after another makes, Kotlin's JDK included.
+    #[test]
+    fn a_context_read_at_once_is_the_one_read_in_turn() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        let mut visible = write_locked_project(root);
+        for (file, text) in [
+            (".nvmrc", "22.3.0\n"),
+            (".python-version", "3.12\n"),
+            (
+                "package.json",
+                "{\"name\": \"page\", \"dependencies\": {\"typescript\": \"^5.4.0\"}}\n",
+            ),
+            (
+                "build.gradle.kts",
+                "plugins { kotlin(\"jvm\") version \"2.2.0\" }\nkotlin { jvmToolchain(17) }\n",
+            ),
+        ] {
+            std::fs::write(root.join(file), text).expect("write input");
+            visible.push(ProjectPath(file.to_owned()));
+        }
+        for libraries in [
+            &[
+                StandardLibrary::Rust,
+                StandardLibrary::Node,
+                StandardLibrary::Python,
+                StandardLibrary::Java,
+                StandardLibrary::Kotlin,
+            ][..],
+            &[StandardLibrary::Kotlin],
+            &[],
+        ] {
+            let mut inputs = FilesystemInputs::new(static_policy());
+            let mut expected = rift_dependency::resolve_context(
+                root,
+                &visible,
+                rift_dependency::resolvers(),
+                &mut inputs,
+                &[],
+            );
+            expected.add_standard_libraries(rift_dependency::standard_library_answer(
+                &StandardLibraryRequest {
+                    root,
+                    libraries,
+                    execution: false,
+                },
+                &mut inputs,
+            ));
+            let read =
+                read_workspace_context(root, &visible, &[], static_policy(), libraries, &|| false)
+                    .expect("nothing cancels the read");
+            assert_eq!(read, expected, "{libraries:?}");
+        }
     }
 
     #[test]
@@ -574,6 +688,24 @@ mod tests {
         assert_eq!(exact, read);
         let over = inputs.read_file(&manifest, 9);
         assert_eq!(over, FileObservation::OverBound { bytes: 10 });
+    }
+
+    /// A named pipe without a writer answers at once: it is no regular file.
+    #[test]
+    fn test_a_named_pipe_reads_as_absent_without_waiting() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("Cargo.toml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "mkfifo must create the pipe");
+        let (sender, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(inputs().read_file(&path, 1024)));
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(10)),
+            Ok(FileObservation::Absent)
+        );
     }
 
     #[test]
@@ -859,6 +991,13 @@ mod tests {
             &[],
             ResolutionPolicy::default(),
             &[StandardLibrary::Rust],
+            &cancelled,
+        );
+        // The recorder holds for this thread alone, and the read above probes on another one.
+        let _answer = read_standard_libraries(
+            directory.path(),
+            &[StandardLibrary::Rust],
+            ResolutionPolicy::default(),
             &cancelled,
         );
         drop(recorder);

@@ -234,21 +234,16 @@ impl BackgroundValidation {
                         .chain(visible_changes.paths())
                         .cloned()
                         .collect();
-                    let added_or_removed: std::collections::BTreeSet<rift_core::ProjectPath> =
-                        changes
-                            .iter()
-                            .chain(visible_changes.iter())
-                            .filter(|(_, change)| !matches!(change, PathChange::Modified))
-                            .map(|(path, _)| path.clone())
-                            .collect();
                     let full = (current.preparation.is_some() && !changes.is_empty())
                         || !super::captured_build_paths_match(&root, &current.reads, &|| {
                             cancellation.is_cancelled()
                         })?
                         || known_path_removed
                         || configuration_fingerprint(&root) != current.configuration.fingerprint
-                        || (!added_or_removed.is_empty()
-                            && !current.rebuild_moves_every(&root, &added_or_removed));
+                        // Naming a file does not reach one an ignore file decides, nor one
+                        // rewritten under the stat it was read with: where no status change
+                        // time tells the two apart, the capture compared its bytes.
+                        || (!paths.is_empty() && !current.rebuild_moves_every(&root, &paths));
                     let input = ValidatedInput {
                         revision: current.revision,
                         indexed,
@@ -1012,6 +1007,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["added.rs", "lib.rs"]
         );
+        Ok(())
+    }
+
+    /// A committed file rewritten to the same length under its old modification time is found
+    /// by its bytes where the platform keeps no status change time. The rebuild a validation
+    /// asks for then reads it on every platform.
+    #[tokio::test]
+    async fn background_capture_takes_a_rewrite_that_keeps_length_and_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        let names = ["alpha", "maple", "cedar", "birch"].map(|name| format!("{name}.rs"));
+        for name in &names {
+            std::fs::write(root.join(name), "pub fn alpha() {}\n")?;
+        }
+        rift_history::fixture::init(root);
+        rift_history::fixture::commit_settled(root, "add the sources", &names);
+        let (context, _invalidations) = stable_context(root)?;
+        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+
+        let rewritten = root.join("alpha.rs");
+        let modified = std::fs::metadata(&rewritten)?.modified()?;
+        std::fs::write(&rewritten, "pub fn gamma() {}\n")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&rewritten)?
+            .set_modified(modified)?;
+        background.validate(&context).await?;
+
+        let mut request = context.validation.take_pending();
+        request.previous = Some(context.published.read().await.snapshot().0);
+        let super::super::WorkspaceCandidate::Stable { published, .. } =
+            super::super::build_workspace_candidate(root, context.limits, &request)?
+        else {
+            return Err("a rewritten file must publish".into());
+        };
+        let index = published.reads.workspace_index();
+        assert!(!index.symbols("gamma")?.is_empty());
         Ok(())
     }
 

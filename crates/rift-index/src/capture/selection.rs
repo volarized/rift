@@ -111,6 +111,10 @@ impl DiscoveryInputs {
             {
                 false
             }
+            // The walk reads nothing in a closed folder. Opening it moves the status change
+            // time of the folder, which is observed too.
+            #[cfg(unix)]
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
             Err(_) => {
                 self.valid.store(false, Ordering::Relaxed);
                 false
@@ -127,6 +131,11 @@ impl DiscoveryInputs {
             return;
         }
         let Some(stat) = kind.read(path) else {
+            // As in `present_policy`: the folder that closes this entry is observed itself.
+            #[cfg(unix)]
+            if super::in_closed_folder(path) {
+                return;
+            }
             self.valid.store(false, Ordering::Relaxed);
             return;
         };

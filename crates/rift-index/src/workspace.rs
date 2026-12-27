@@ -31,7 +31,7 @@ pub use rift_analysis::IndexedFile;
 use rift_analysis::documentation::{DocumentationCollection, DocumentationLayer};
 use rift_core::constants::{
     VCS_IGNORE_FILE, WORKSPACE_BYTES_MAX_DEFAULT, WORKSPACE_CONFIGURATION_FILE,
-    WORKSPACE_FILES_MAX_DEFAULT, WORKSPACE_IGNORED_DIRECTORIES,
+    WORKSPACE_FILES_MAX_DEFAULT,
 };
 use rift_core::{
     CompositionId, FileIdentity, FileStat, LanguageFileSelections, PortableSymbolFacts,
@@ -70,8 +70,8 @@ use crate::capture::recheck_denied_capture;
 use crate::capture::{
     CaptureBoundary, CaptureProof, CaptureSelection, CapturedPath, DiscoveryInputs, HeldRecord,
     LastCapture, RootIdentity, SelectionInputs, Verdict, WalkedFolders, after_catalog_read,
-    capture_io_error, capture_path, open_capture_file, path_was_removed, rewritten_path,
-    root_identity,
+    capture_io_error, capture_path, closed_folder, closed_on_disk, in_closed_folder,
+    open_capture_file, path_was_removed, read_denied, rewritten_path, root_identity,
 };
 
 use crate::change_set::{FileKey, FileRecord, PathChange, PathChanges, WorkspaceFileKeys};
@@ -81,6 +81,7 @@ use crate::documentation::{
     AcceptedDeclarations, AttachmentSelection, DeclarationFiles, HeldNotebook, NotebookFiles,
 };
 use crate::language::{ClassifiedPath, WorkspaceLanguagePolicy};
+use crate::lexical::LexicalSource;
 use crate::semantic::{BuiltSemantics, WorkspaceSemantics};
 use rift_analysis::{DocumentationSelection, ForceIncludeReach, PathMatcher, PathVerdict};
 
@@ -306,6 +307,16 @@ fn source_is_shadowed(
 ) -> bool {
     matches!(&source.source,
         DocumentationSourceIdentity::Project { path } if shadowed.contains(path.0.as_str()))
+}
+
+/// The ranking identity a symbol owns its attached documentation blocks under.
+fn documentation_owner(symbol: &SymbolAddress) -> Result<DocumentIdentity, RiftError> {
+    DocumentIdentity::new(symbol.as_str()).map_err(|error| {
+        errors::analysis::documentation_identity_invalid()
+            .field("block.symbol")
+            .source(error)
+            .error()
+    })
 }
 
 /// The documentation selection the `[documentation]` table `inclusion` carries compiles
@@ -875,6 +886,17 @@ impl WorkspaceSourcePolicy {
             .collect()
     }
 
+    /// Whether an index built under this policy reads a visible file at `path`: a language or
+    /// the text selection takes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when two language entries match `path`.
+    pub fn selects(&self, path: &ProjectPath) -> Result<bool, RiftError> {
+        let class = self.language.classifies(&self.root.join(path.as_str()))?;
+        Ok(class.is_some())
+    }
+
     /// The stat of one visible regular file within the file bound, or nothing for a path
     /// the policy hides, one gone from the disk, or a link, which a whole scan leaves out.
     pub(crate) fn visible_stat(&self, path: &Path) -> Result<Option<FileStat>, RiftError> {
@@ -1100,6 +1122,10 @@ pub enum WorkspaceIndexWarning {
     },
     /// File bytes contain a NUL byte.
     BinarySource(ProjectPath),
+    /// This process has no permission to read the file.
+    UnreadableSource(ProjectPath),
+    /// This process has no permission to list the folder, so no file below it is read.
+    UnreadableFolder(ProjectPath),
     /// File exceeds the configured per-file byte bound.
     FileTooLarge {
         /// Workspace-relative path.
@@ -1108,8 +1134,8 @@ pub enum WorkspaceIndexWarning {
         error: Arc<RiftError>,
     },
     /// The syntax provider refused the file under one of its bounds. A file refused for its
-    /// source size stays in the index as text the provider does not parse; see
-    /// [`Self::holds_text`].
+    /// source size, or for what its facts hold, stays in the index as text without
+    /// declarations; see [`Self::holds_text`].
     SyntaxTooLarge {
         /// The file left out.
         path: ProjectPath,
@@ -1185,7 +1211,9 @@ impl PartialEq for WorkspaceIndexWarning {
                     error: right_error,
                 },
             ) => left_path == right_path && same_error(left_error, right_error),
-            (Self::BinarySource(left), Self::BinarySource(right)) => left == right,
+            (Self::BinarySource(left), Self::BinarySource(right))
+            | (Self::UnreadableSource(left), Self::UnreadableSource(right))
+            | (Self::UnreadableFolder(left), Self::UnreadableFolder(right)) => left == right,
             _ => false,
         }
     }
@@ -1209,6 +1237,9 @@ fn left_out_file(
 ) -> Result<Option<WorkspaceIndexWarning>, RiftError> {
     let slug = error.slug();
     match slug {
+        errors::index::workspace_filesystem::SLUG if read_denied(&error) => {
+            Ok(Some(WorkspaceIndexWarning::UnreadableSource(path)))
+        }
         errors::index::workspace_file_too_large::SLUG => {
             Ok(Some(WorkspaceIndexWarning::FileTooLarge {
                 path,
@@ -1262,14 +1293,27 @@ fn source_rift_error(error: &RiftError) -> Option<&RiftError> {
 }
 
 fn is_syntax_bound(slug: ErrorSlug) -> bool {
+    leaves_text(slug)
+        || matches!(
+            slug,
+            errors::syntax::too_many_syntax_elements::SLUG
+                | errors::syntax::too_deep::SLUG
+                | errors::syntax::too_many_captures::SLUG
+                | errors::syntax::too_many_markdown_inline_ranges::SLUG
+                | errors::syntax::markdown_progress_exceeded::SLUG
+        )
+}
+
+/// Whether a file refused under this bound keeps its text in the index: the bound is on the
+/// size of the source, or on the facts read from it and the work of reading them.
+fn leaves_text(slug: ErrorSlug) -> bool {
     matches!(
         slug,
         errors::syntax::source_too_large::SLUG
-            | errors::syntax::too_many_syntax_elements::SLUG
-            | errors::syntax::too_deep::SLUG
-            | errors::syntax::too_many_captures::SLUG
-            | errors::syntax::too_many_markdown_inline_ranges::SLUG
-            | errors::syntax::markdown_progress_exceeded::SLUG
+            | errors::syntax::facts_count_exceeded::SLUG
+            | errors::syntax::facts_depth_exceeded::SLUG
+            | errors::syntax::facts_source_too_large::SLUG
+            | errors::syntax::facts_text_exceeded::SLUG
     )
 }
 
@@ -1429,6 +1473,7 @@ impl IndexContents {
     ) -> Result<Self, RiftError> {
         let mut workspace_bytes = 0_usize;
         let mut contents = Self::default();
+        contents.leave_out_denied(root, &classified.denied)?;
         contents.hold_parsed_sources(
             root,
             &classified.source,
@@ -2112,14 +2157,17 @@ impl WorkspaceIndexPreparation {
             .lineage
             .read(&self.root)
             .beside(self.base.as_ref().map(|base| Arc::clone(base.index())));
-        self.discovered = Some(discover_counted(
+        let discovered = discover_counted(
             &self.root,
             self.limits,
             visibility,
             &self.language,
             &self.progress,
             cancelled,
-        )?);
+        )?;
+        self.contents
+            .leave_out_denied(&self.root, &discovered.denied)?;
+        self.discovered = Some(discovered);
         self.progress.set_files(self.prepared());
         Ok(self.total().expect("discovery has completed"))
     }
@@ -2958,8 +3006,8 @@ impl IndexContents {
     }
 
     /// Holds one cataloged file with the syntax outcome already read for it. A file the
-    /// provider refused for its source size alone is held as text, since its text still
-    /// answers search; any other refusal keeps only its digests.
+    /// provider refused for its source size or its facts is held as text, since its text
+    /// still answers search; any other refusal keeps only its digests.
     fn hold_parsed_source(
         &mut self,
         text_file: TextSourceFile,
@@ -3128,7 +3176,7 @@ impl IndexContents {
                 check_cancelled(cancelled)?;
                 let file = catalog_file_beside(root, path, (limits, read), previous, content_cache);
                 progress.found_file();
-                file
+                file.map(|file| file.map(|file| read.share_with_base(file)))
             })
             .collect();
         let mut completed = 0;
@@ -3235,6 +3283,19 @@ impl IndexContents {
         self.warnings.push(warning);
     }
 
+    /// Names each folder a walk of `root` had no permission to list.
+    fn leave_out_denied(
+        &mut self,
+        root: &Path,
+        denied: &BTreeSet<PathBuf>,
+    ) -> Result<(), RiftError> {
+        for folder in denied {
+            let folder = project_path_below(root, folder)?;
+            self.leave_out(WorkspaceIndexWarning::UnreadableFolder(folder));
+        }
+        Ok(())
+    }
+
     /// Leaves one held source file out after its declarations were refused: the file
     /// leaves both maps and keeps only its digests, and `warnings` names it. Answers
     /// whether `path` named a held file.
@@ -3295,16 +3356,17 @@ impl WorkspaceIndexWarning {
     }
 
     /// Whether the file keeps its text in the index: the provider refused its source for
-    /// its size alone, so the file is held as text no declaration was extracted from.
+    /// its size, or what its facts hold, so the file is held as text no declaration was
+    /// extracted from.
     #[must_use]
     pub fn holds_text(&self) -> bool {
         matches!(
             self,
             Self::SyntaxTooLarge { error, .. }
                 if std::error::Error::source(error.as_ref()).is_some_and(|source| {
-                    source.downcast_ref::<RiftError>().is_some_and(|source| {
-                        source.slug() == errors::syntax::source_too_large::SLUG
-                    })
+                    source
+                        .downcast_ref::<RiftError>()
+                        .is_some_and(|source| leaves_text(source.slug()))
                 })
         )
     }
@@ -3316,6 +3378,8 @@ impl WorkspaceIndexWarning {
             Self::FrameworkContextUnresolved { path, .. }
             | Self::InvalidUtf8Source { path, .. }
             | Self::BinarySource(path)
+            | Self::UnreadableSource(path)
+            | Self::UnreadableFolder(path)
             | Self::FileTooLarge { path, .. }
             | Self::SyntaxTooLarge { path, .. }
             | Self::Contribution { path, .. } => path,
@@ -3330,6 +3394,9 @@ impl WorkspaceIndexWarning {
             Self::FrameworkContextUnresolved { detail, .. } => detail.clone(),
             Self::InvalidUtf8Source { .. } => "holds bytes that are not valid UTF-8".to_owned(),
             Self::BinarySource(_) => "contains a NUL byte".to_owned(),
+            Self::UnreadableSource(_) | Self::UnreadableFolder(_) => {
+                "cannot be read: permission denied".to_owned()
+            }
             Self::FileTooLarge { error, .. }
             | Self::SyntaxTooLarge { error, .. }
             | Self::Contribution { error, .. } => error.detail(),
@@ -3377,7 +3444,7 @@ pub struct WorkspaceIndex {
     documentation_declarations: DeclarationFiles,
     /// The documentation layer over `documentation`, built by the first read that projects
     /// onto it; the next publication is a new index and builds its own.
-    documentation_layer: OnceLock<Result<DocumentationLayer<'static>, RiftError>>,
+    documentation_layer: OnceLock<Result<Arc<DocumentationLayer<'static>>, RiftError>>,
     symbol_declarations: OnceLock<Result<Arc<SymbolDeclarations>, RiftError>>,
     symbol_view: OnceLock<Result<Arc<WorkspaceSymbolView>, RiftError>>,
     candidate_reads: Arc<symbol_view::CandidateReads>,
@@ -4433,12 +4500,24 @@ impl WorkspaceIndex {
         read: &BuildRead,
     ) -> Result<Option<IndexRead<ChangedFile>>, RiftError> {
         let absolute = self.root.join(path.as_str());
-        if !fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_file()) {
-            return Ok(None);
-        }
+        let closed = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) if metadata.is_file() => false,
+            Ok(_) if closed_folder(&absolute) => {
+                return Ok(Some(IndexRead::left_out(
+                    WorkspaceIndexWarning::UnreadableFolder(path.clone()),
+                )));
+            }
+            Err(_) if in_closed_folder(&absolute) => true,
+            _ => return Ok(None),
+        };
         let Some(class) = self.language.classifies(&absolute)? else {
             return Ok(None);
         };
+        if closed {
+            return Ok(Some(IndexRead::left_out(
+                WorkspaceIndexWarning::UnreadableSource(path.clone()),
+            )));
+        }
         let file = match (self.language.excludes_lockfile(&absolute), class) {
             (true, _) => self
                 .catalog_reread(&absolute, read)?
@@ -4809,13 +4888,18 @@ impl WorkspaceIndex {
     /// The documentation layer over this snapshot's collection.
     ///
     /// The first call builds the layer and every later call answers it, so the reads one
-    /// publication serves share its mappings.
+    /// publication serves share its mappings. An overlay's layer lies over its base's, which
+    /// every overlay of that base shares, and is built from the overlay's own files.
     ///
     /// # Errors
     ///
     /// Returns the refusal the build met, kept for every later call: a layer bound
     /// crossed.
     pub fn documentation_layer(&self) -> Result<&DocumentationLayer<'static>, &RiftError> {
+        self.held_documentation_layer().map(Arc::as_ref)
+    }
+
+    fn held_documentation_layer(&self) -> Result<&Arc<DocumentationLayer<'static>>, &RiftError> {
         self.documentation_layer
             .get_or_init(|| {
                 rift_tracing::traced!(
@@ -4824,15 +4908,18 @@ impl WorkspaceIndex {
                     corpus = "project",
                     {
                         let mut layer = match self.under() {
-                            Some((base, shadowed)) => DocumentationLayer::shared_below(
+                            Some((base, shadowed)) => DocumentationLayer::shared_over(
                                 [Arc::clone(&self.documentation)],
-                                Arc::clone(&base.index().documentation),
+                                base.index()
+                                    .held_documentation_layer()
+                                    .map(Arc::clone)
+                                    .map_err(Clone::clone)?,
                                 Arc::clone(shadowed),
                             )?,
                             None => DocumentationLayer::shared([Arc::clone(&self.documentation)])?,
                         };
                         self.associate_documentation_owners(&mut layer)?;
-                        Ok(layer)
+                        Ok(Arc::new(layer))
                     }
                 )
             })
@@ -4841,6 +4928,7 @@ impl WorkspaceIndex {
 
     /// The documentation blocks of both layers: this index's own, then its base's whose
     /// source is not a shadowed path.
+    #[cfg(test)]
     pub(crate) fn visible_documentation_blocks(&self) -> impl Iterator<Item = &DocumentationBlock> {
         let below = self.under().into_iter().flat_map(|(base, shadowed)| {
             let blocks = &base.index().documentation.index().blocks;
@@ -4863,15 +4951,39 @@ impl WorkspaceIndex {
         self.documentation.index().warnings.iter().chain(below)
     }
 
+    /// Associates the declarations of this index with the blocks attached to them, and ranks
+    /// the blocks of one symbol by the order of its declarations.
+    ///
+    /// The layer below associated and ranked its own blocks. Their order among each other
+    /// stays, so they are ranked again only for a symbol a block of this index is attached
+    /// to as well.
     fn associate_documentation_owners(
         &self,
         layer: &mut DocumentationLayer<'static>,
     ) -> Result<(), RiftError> {
-        if !self
-            .visible_documentation_blocks()
-            .any(|block| block.symbol.is_some())
-        {
+        let own = &self.documentation.index().blocks;
+        let owners = own
+            .iter()
+            .filter_map(|block| block.symbol.as_ref())
+            .collect::<BTreeSet<_>>();
+        if owners.is_empty() {
             return Ok(());
+        }
+        let mut below = Vec::new();
+        if let Some((base, shadowed)) = self.under() {
+            let held = base
+                .index()
+                .held_documentation_layer()
+                .map_err(Clone::clone)?;
+            for owner in owners {
+                below.extend(
+                    held.owned_blocks(&documentation_owner(owner)?)
+                        .filter(|block| {
+                            block.symbol.as_ref() == Some(owner)
+                                && !block_is_shadowed(block, shadowed)
+                        }),
+                );
+            }
         }
         let declarations = self
             .symbol_declarations
@@ -4880,7 +4992,8 @@ impl WorkspaceIndex {
             .map_err(Clone::clone)?;
         let mut owners = Vec::new();
         let mut owner_order = Vec::new();
-        for block in self.visible_documentation_blocks() {
+        let blocks = own.iter().map(|block| (block, true));
+        for (block, is_own) in blocks.chain(below.into_iter().map(|block| (block, false))) {
             let Some(owner) = &block.symbol else {
                 continue;
             };
@@ -4897,17 +5010,10 @@ impl WorkspaceIndex {
                 {
                     continue;
                 }
-                owners.push((declaration_identity(matched), &block.identity));
-                owner_order.push((
-                    DocumentIdentity::new(owner.as_str()).map_err(|error| {
-                        errors::analysis::documentation_identity_invalid()
-                            .field("block.symbol")
-                            .source(error)
-                            .error()
-                    })?,
-                    &block.identity,
-                    order,
-                ));
+                if is_own {
+                    owners.push((declaration_identity(matched), &block.identity));
+                }
+                owner_order.push((documentation_owner(owner)?, &block.identity, order));
             }
         }
         layer.associate_documents(owners)?;
@@ -5009,8 +5115,7 @@ impl WorkspaceIndex {
     /// Every file's identity this build holds, the files it left out included, in project-path
     /// order.
     ///
-    /// The identity includes the captured executable bit. The lexical store records it beside a
-    /// file's rows and uses it to recognize unchanged files.
+    /// The identity includes the captured executable bit.
     #[must_use]
     pub fn file_keys(&self) -> WorkspaceFileKeys {
         WorkspaceFileKeys::new(
@@ -5028,6 +5133,27 @@ impl WorkspaceIndex {
                         .map(|(path, file)| (path.clone(), file.file_key().clone())),
                 ),
         )
+    }
+
+    /// What the lexical rows of every file this build holds are derived from, the files it
+    /// left out included, in project-path order.
+    ///
+    /// The lexical store records it beside a file's rows and keeps the rows of a file whose
+    /// source is the same.
+    #[must_use]
+    pub fn lexical_sources(&self) -> WorkspaceFileKeys<LexicalSource> {
+        WorkspaceFileKeys::new(self.file_keys().iter().map(|(path, file_key)| {
+            let context = self.lexical_context(path);
+            (path.clone(), LexicalSource::new(file_key, context))
+        }))
+    }
+
+    /// What the lexical rows of `path` are derived from, or nothing when this build holds no
+    /// file there.
+    #[must_use]
+    pub fn lexical_source(&self, path: &ProjectPath) -> Option<LexicalSource> {
+        let file_key = self.file_key(path)?.clone();
+        Some(LexicalSource::new(file_key, self.lexical_context(path)))
     }
 
     /// Publishes this complete source inventory in the Git repository's shared store.
@@ -5087,6 +5213,7 @@ impl WorkspaceIndex {
         let Some(view) = self.content_cache.repository_view(&self.owner, policy)? else {
             return Ok(false);
         };
+        let view = view.selecting(visibility);
         let view = match projections.1.capacity {
             Some(capacity) => view.with_capacity(Arc::clone(capacity)),
             None => view,
@@ -5112,6 +5239,10 @@ impl WorkspaceIndex {
         let default = if let Some(default) = default {
             match view.commit(&default.commit_id())? {
                 Some(cached) => Some(cached),
+                // The source policy moved since the commits were retained, and this
+                // checkout has a head to write over. A whole window is no part of an edit:
+                // the next sync, which also fills the history rows, retains it.
+                None if head.is_some() && view.retains_other_selections_alone()? => None,
                 None => {
                     self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
                 }
@@ -5150,7 +5281,7 @@ impl WorkspaceIndex {
                 .collect()
         } else {
             old = parent
-                .map(|parent| view.inventory(parent, self.limits.files_max()))
+                .map(|parent| view.whole_inventory(parent))
                 .transpose()?
                 .unwrap_or_default();
             self.repository_delta(&mut old, refresh)
@@ -5209,7 +5340,7 @@ impl WorkspaceIndex {
                 None => return Ok(false),
             },
         };
-        let mut known = match view.inventory(parent, self.limits.files_max()) {
+        let mut known = match view.whole_inventory(parent) {
             Ok(known) => known,
             Err(error) if view.has_generation(parent)? => return Err(error),
             Err(_) => return Ok(false),
@@ -5445,6 +5576,11 @@ impl WorkspaceIndex {
         ))
     }
 
+    /// How this index reads `path`: as source, as text, as a notebook, and under which
+    /// framework.
+    ///
+    /// A page is a template or not, however many components name it. The ranges are those of
+    /// the templates `path` itself holds, so the file's own text bounds the answer.
     fn lexical_context(&self, path: &ProjectPath) -> String {
         let framework = self
             .frameworks
@@ -5823,6 +5959,63 @@ impl WorkspaceIndex {
     pub fn holds_files_below(&self, directory: &ProjectPath) -> bool {
         let prefix = format!("{}/", directory.as_str());
         self.text_files.holds_below(&prefix) || self.left_out.holds_below(&prefix)
+    }
+
+    /// The files and folders this index left out because the process had no permission to
+    /// read them.
+    pub fn denied_paths(&self) -> impl Iterator<Item = &ProjectPath> {
+        self.warnings.iter().filter_map(|warning| match warning {
+            WorkspaceIndexWarning::UnreadableSource(path)
+            | WorkspaceIndexWarning::UnreadableFolder(path) => Some(path),
+            _ => None,
+        })
+    }
+
+    /// Whether this index left out `path` itself, or anything below it, because the process
+    /// had no permission to read it.
+    ///
+    /// The files of a folder that opens again report no event of their own, so an event on
+    /// the folder is all that tells they can be read now.
+    #[must_use]
+    pub fn denied_at_or_below(&self, path: &ProjectPath) -> bool {
+        self.any_denied_from(path, |_| true)
+    }
+
+    /// Whether this index left out `path` itself, or anything below it, for want of
+    /// permission, and the process has that permission now or the entry is gone.
+    ///
+    /// Work is one probe of the disk per entry left out there, up to the first that opened.
+    #[must_use]
+    pub fn opened_at_or_below(&self, path: &ProjectPath) -> bool {
+        self.any_denied_from(path, |denied| {
+            !closed_on_disk(&self.root.join(denied.as_str()))
+        })
+    }
+
+    /// Whether `accepts` holds for an entry at or below `path` left out for want of
+    /// permission.
+    fn any_denied_from(&self, path: &ProjectPath, accepts: impl Fn(&ProjectPath) -> bool) -> bool {
+        let denied = |warning: &WorkspaceIndexWarning| match warning {
+            WorkspaceIndexWarning::UnreadableSource(path)
+            | WorkspaceIndexWarning::UnreadableFolder(path) => accepts(path),
+            _ => false,
+        };
+        let at = self
+            .warnings
+            .partition_point(|warning| warning.path() < path);
+        let prefix = format!("{}/", path.as_str());
+        let below = self
+            .warnings
+            .partition_point(|warning| warning.path().as_str() < prefix.as_str());
+        self.warnings[at..]
+            .iter()
+            .take_while(|warning| warning.path() == path)
+            .chain(
+                self.warnings[below..]
+                    .iter()
+                    .take_while(|warning| warning.path().as_str().starts_with(&prefix)),
+            )
+            .any(denied)
     }
 
     /// Derives index documents from this index: one document per indexed symbol, carrying
@@ -6268,7 +6461,7 @@ impl WorkspaceIndex {
     ///
     /// Build and rebuild continue after invalid UTF-8, NUL bytes, a file beyond
     /// the configured per-file byte bound, or a syntax tree the provider refuses
-    /// under one of its bounds. A file refused for its source size alone keeps its text
+    /// under one of its bounds. A file refused for its source size or its facts keeps its text
     /// ([`WorkspaceIndexWarning::holds_text`]).
     #[must_use]
     pub fn warnings(&self) -> &[WorkspaceIndexWarning] {
@@ -7668,6 +7861,9 @@ struct DiscoveredPaths {
     /// The lockfiles `[search.text].excluded_lockfiles` leaves out of search: read for
     /// their digests alone, so the workspace still moves when one is edited.
     lockfiles: Vec<PathBuf>,
+    /// The folders this process has no permission to list. The files below them are in no
+    /// list here.
+    denied: BTreeSet<PathBuf>,
 }
 
 impl DiscoveredPaths {
@@ -7790,7 +7986,7 @@ fn discover_counted(
         gitignore,
         Some(Arc::clone(&matcher)),
     );
-    let selected = selected_walk(root, builder, limits.files_max, 0, cancelled, |entry| {
+    let select = |entry: &DirEntry| {
         if ignore_chain.is_none() && entry.file_type().is_some_and(|kind| kind.is_dir()) {
             directory_inputs.directory(entry.path());
         }
@@ -7809,11 +8005,24 @@ fn discover_counted(
             found.found_file();
         }
         class
-    })?;
+    };
+    let selected = selected_walk(
+        root,
+        builder,
+        limits.files_max,
+        0,
+        &mut discovered.denied,
+        cancelled,
+        select,
+    )?;
     for (path, class) in selected {
         discovered.admit_classified(limits.files_max, &path, class, language)?;
     }
     discover_forced(root, limits, &matcher, language, &mut discovered, cancelled)?;
+    // A closed folder that can hold no selected file costs none.
+    discovered
+        .denied
+        .retain(|folder| matcher.may_include_descendant(folder));
     discovered.inputs = match &ignore_chain {
         Some(chain) => chain.observations.as_ref().map(Arc::clone),
         None => directory_inputs.finish(),
@@ -7857,6 +8066,7 @@ fn discover_forced(
         forced_walk(root, limits.directory_depth_max, reach, Arc::clone(matcher)),
         limits.files_max,
         held,
+        &mut discovered.denied,
         cancelled,
         |entry| {
             let Some(path) = walked_file(entry, limits.directory_depth_max)? else {
@@ -8034,13 +8244,20 @@ impl GitignoreChain {
             },
             |path, ()| {
                 observations.policy(path);
-                let compiled = compiled_gitignore(path, path.parent().unwrap_or(path), limits)?;
+                let compiled = compiled_gitignore(path, path.parent().unwrap_or(path), limits);
                 observations.policy(path);
-                Ok(compiled)
+                match compiled {
+                    // No file beside this one is read either, so its rules decide nothing.
+                    Err(_) if in_closed_folder(path) => Ok(None),
+                    compiled => compiled.map(Some),
+                }
             },
         )?;
-        for (path, (layer, file_key)) in ignore_files {
+        for (path, compiled) in ignore_files {
             check_cancelled(cancelled)?;
+            let Some((layer, file_key)) = compiled else {
+                continue;
+            };
             inputs.insert(path, file_key);
             layers
                 .entry(layer.path().to_path_buf())
@@ -8292,6 +8509,27 @@ impl WorkspaceIndex {
         })
     }
 
+    /// The warning naming the entry at `path`, which this process has no permission to read.
+    ///
+    /// Below a closed folder nothing tells a folder from a file, so an entry this index
+    /// holds as a folder stays one there.
+    fn denied_warning(&self, path: &ProjectPath) -> WorkspaceIndexWarning {
+        let absolute = self.root.join(path.as_str());
+        let held_as_folder = || {
+            matches!(
+                self.record(path),
+                Some(FileRecord::LeftOut(
+                    WorkspaceIndexWarning::UnreadableFolder(_)
+                ))
+            )
+        };
+        if closed_folder(&absolute) || (in_closed_folder(&absolute) && held_as_folder()) {
+            WorkspaceIndexWarning::UnreadableFolder(path.clone())
+        } else {
+            WorkspaceIndexWarning::UnreadableSource(path.clone())
+        }
+    }
+
     /// The record one observation of `path` compares against this publication, read
     /// under `policy`.
     ///
@@ -8299,7 +8537,9 @@ impl WorkspaceIndex {
     /// changes the key even when the file's bytes agree. A stat that proves no bytes, as of
     /// a file written within the clock resolution of its last read, has the file read and
     /// its bytes compared: other bytes answer the next key of that stat. A file past the
-    /// per-file bound reads as that warning. A hidden or removed path reads as nothing.
+    /// per-file bound reads as that warning, and so does a file this process has no
+    /// permission to look at or a folder it has none to list. A hidden or removed path reads
+    /// as nothing.
     ///
     /// # Errors
     ///
@@ -8310,9 +8550,13 @@ impl WorkspaceIndex {
         path: &ProjectPath,
     ) -> Result<Option<FileRecord>, RiftError> {
         let absolute = self.root.join(path.as_str());
+        let denied = || FileRecord::LeftOut(self.denied_warning(path));
+        // The rules read a folder otherwise than a file of its name: `src/**/*.rs` includes no
+        // file `src/gen`, and `gen/` hides none.
+        let denied_folder = || closed_folder(&absolute) && policy.may_include_descendant(&absolute);
         let stat = match policy.visible_stat(&absolute) {
             Ok(Some(stat)) => stat,
-            Ok(None) => return Ok(None),
+            Ok(None) => return Ok(denied_folder().then(denied)),
             Err(error) if error.slug() == errors::index::workspace_file_too_large::SLUG => {
                 return Ok(Some(FileRecord::LeftOut(
                     WorkspaceIndexWarning::FileTooLarge {
@@ -8320,6 +8564,9 @@ impl WorkspaceIndex {
                         error: Arc::new(error),
                     },
                 )));
+            }
+            Err(error) if read_denied(&error) || denied_folder() => {
+                return Ok(Some(denied()));
             }
             Err(error) => return Err(error),
         };
@@ -8337,6 +8584,7 @@ impl WorkspaceIndex {
         let bytes = match crate::capture::open_capture_file(&absolute) {
             Ok(file) => read_file_bytes(file, &absolute, self.limits)?,
             Err(_) if crate::capture::path_was_removed(&absolute) => return Ok(None),
+            Err(error) if read_denied(&error) => return Ok(Some(denied())),
             Err(error) => return Err(error),
         };
         Ok(Some(FileRecord::Identity(if bytes == held.bytes {
@@ -8902,7 +9150,8 @@ fn recorded_capture_visible_attempt(
                                 Ok(key) => Ok(key),
                                 Err(error)
                                     if error.slug()
-                                        == errors::index::workspace_file_too_large::SLUG =>
+                                        == errors::index::workspace_file_too_large::SLUG
+                                        || read_denied(&error) =>
                                 {
                                     Ok(None)
                                 }
@@ -9149,7 +9398,12 @@ impl PathCapture<'_> {
             check_cancelled(cancelled)?;
             #[cfg(windows)]
             let capture = capture.map_err(|error| recheck_denied_capture(path, error));
-            let (capture, _, project) = capture?;
+            let (capture, _, project) = match capture {
+                // A file whose folder is closed is captured as the files of a folder that
+                // can't be listed are: not at all.
+                Err(error) if read_denied(&error) => continue,
+                capture => capture?,
+            };
             if let Some(length) = capture.indexed_length() {
                 count_workspace_bytes(self.workspace_bytes, length, path, limits)?;
             }
@@ -9284,7 +9538,7 @@ fn hard_floor_includes(entry: &DirEntry) -> bool {
     if entry.path_is_symlink() {
         return false;
     }
-    let allowed_name = !is_hard_floor_name(entry.file_name());
+    let allowed_name = !rift_core::is_ignored_workspace_name(entry.file_name());
     let linked_worktree = allowed_name
         && entry.file_type().is_some_and(|kind| kind.is_dir())
         && rift_history::Repository::is_linked_worktree(entry.path());
@@ -9296,25 +9550,15 @@ fn hard_floor_includes_path(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let allowed_names = !relative.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|name| WORKSPACE_IGNORED_DIRECTORIES.contains(&name))
-    });
+    let allowed_names = !relative
+        .components()
+        .any(|component| rift_core::is_ignored_workspace_name(component.as_os_str()));
     let linked_worktree = allowed_names
         && path
             .ancestors()
             .take_while(|ancestor| *ancestor != root)
             .any(rift_history::Repository::is_linked_worktree);
     allowed_names && !linked_worktree
-}
-
-/// Whether `name` is one of the hard floor's names (`.git`, `.rift`, `target`), whatever the
-/// entry it names turns out to be - a directory or, unusually, a file.
-fn is_hard_floor_name(name: &OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|name| WORKSPACE_IGNORED_DIRECTORIES.contains(&name))
 }
 
 /// The path one `ignore` walk failure names, when its cause names one.
@@ -9333,14 +9577,18 @@ fn walk_source_path(error: &ignore::Error) -> Option<PathBuf> {
 ///
 /// A directory its parent listed and that is gone before the walk opens it is absent from
 /// the tree, as a walk started after the removal finds it, so the walk goes on without it.
-/// A missing root, and every other walk failure, still refuses.
+/// A folder this process has no permission to list is passed over too: a walk that names
+/// such folders asks [`denied_below`] first. A missing or closed root, and every other walk
+/// failure, still refuses.
 fn walked_entry(
     root: &Path,
     entry: Result<DirEntry, ignore::Error>,
 ) -> Result<Option<DirEntry>, RiftError> {
     match entry {
         Ok(entry) => Ok(Some(entry)),
-        Err(error) if removed_below(root, &error) => Ok(None),
+        Err(error) if removed_below(root, &error) || denied_below(root, &error).is_some() => {
+            Ok(None)
+        }
         Err(error) => Err(walk_error(root, error)),
     }
 }
@@ -9350,6 +9598,17 @@ fn removed_below(root: &Path, error: &ignore::Error) -> bool {
     error.io_error().is_some()
         && walk_source_path(error)
             .is_some_and(|path| path != root && path.starts_with(root) && path_was_removed(&path))
+}
+
+/// The path strictly below `root` that is there and that `error` reports as closed to this
+/// process.
+fn denied_below(root: &Path, error: &ignore::Error) -> Option<PathBuf> {
+    let denied = error
+        .io_error()
+        .is_some_and(|source| source.kind() == std::io::ErrorKind::PermissionDenied);
+    walk_source_path(error).filter(|path| {
+        denied && path.as_path() != root && path.starts_with(root) && !path_was_removed(path)
+    })
 }
 
 fn walk_error(root: &Path, error: ignore::Error) -> RiftError {
@@ -9667,7 +9926,7 @@ impl ParsedSource {
         Ok(
             catalog_file_beside(root, path, (limits, read), previous, content_cache)?.map(|file| {
                 Self::parse(
-                    file,
+                    read.share_with_base(file),
                     path,
                     provider,
                     (limits.syntax(), limits.files_max()),
@@ -9853,7 +10112,14 @@ fn catalog_file(
     read: &BuildRead,
     previous: Option<&WorkspaceIndex>,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let mut handle = open_capture_file(path)?;
+    let mut handle = match open_capture_file(path) {
+        Err(error) if read_denied(&error) => {
+            return Ok(IndexRead::left_out(
+                WorkspaceIndexWarning::UnreadableSource(project_path_below(root, path)?),
+            ));
+        }
+        handle => handle?,
+    };
     let metadata = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
@@ -10340,6 +10606,8 @@ mod tests {
             | WorkspaceIndexWarning::SyntaxTooLarge { path, error }
             | WorkspaceIndexWarning::Contribution { path, error } => (path, error),
             WorkspaceIndexWarning::BinarySource(_)
+            | WorkspaceIndexWarning::UnreadableSource(_)
+            | WorkspaceIndexWarning::UnreadableFolder(_)
             | WorkspaceIndexWarning::FrameworkContextUnresolved { .. } => return false,
         };
         warning_path == path
@@ -12100,6 +12368,9 @@ mod tests {
         let directory = fixture();
         let root = directory.path();
         fs::write(root.join("src/other.rs"), "pub fn other() {}\n").expect("second source");
+        // Newer than both reads of it, the kept file is proven by neither.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        set_modified(&root.join("src/lib.rs"), later);
         let index = indexed(root, &TextFileInclusion::default());
         fs::write(root.join(".gitignore"), "src/other.rs\n").expect("ignore file");
 
@@ -12343,6 +12614,37 @@ mod tests {
             repaired.warnings().is_empty(),
             "the warning clears once the file is fixed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rebuilt_leaves_out_a_file_it_cannot_read_and_takes_it_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = fixture();
+        let root = directory.path();
+        let source = root.join("src/lib.rs");
+        let lib = project("src/lib.rs");
+        let index = indexed(root, &TextFileInclusion::default());
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).expect("close file");
+        let changes = resolved(&index, root, &["src/lib.rs"]);
+        let closed = index.rebuilt(&changes);
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).expect("open file");
+
+        let closed = closed.expect("one closed file must not fail the rebuild");
+        assert!(closed.file(&lib).is_none());
+        assert_eq!(
+            closed.warnings(),
+            [WorkspaceIndexWarning::UnreadableSource(lib.clone())]
+        );
+        assert!(closed.text_file(&project("README.txt")).is_some());
+
+        let changes = resolved(&closed, root, &["src/lib.rs"]);
+        let open = closed
+            .rebuilt(&changes)
+            .expect("the open file must rebuild");
+        assert!(open.file(&lib).is_some());
+        assert!(open.warnings().is_empty());
     }
 
     #[test]
@@ -13696,6 +13998,38 @@ mod tests {
         assert_eq!(index.file_count(), 0);
     }
 
+    /// A file system that ignores case keeps the case a folder was created with, so the walk
+    /// can meet Git's and Rift's own folders under another spelling.
+    #[test]
+    fn test_hard_floor_hides_git_and_rift_folders_stored_in_another_case() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        for (folder, symbol) in [(".Git", "git"), (".RIFT", "state"), ("Target", "ordinary")] {
+            fs::create_dir(directory.path().join(folder)).expect("folder");
+            fs::write(
+                directory.path().join(folder).join("floor.rs"),
+                format!("pub fn {symbol}() {{}}\n"),
+            )
+            .expect("source");
+        }
+        let index = build_index(&directory, &SourceVisibility::default()).expect("index");
+        assert!(!has_symbol(&index, "git"));
+        assert!(!has_symbol(&index, "state"));
+        assert!(has_symbol(&index, "ordinary"));
+
+        let policy = WorkspaceSourcePolicy::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("source policy");
+        for path in [".Git/floor.rs", ".RIFT/floor.rs"] {
+            assert!(!policy.visible(&directory.path().join(path)), "{path}");
+            assert!(policy.source_bytes(path).is_err(), "{path}");
+        }
+        assert!(policy.source_bytes("Target/floor.rs").is_ok());
+    }
+
     #[test]
     fn test_dotfiles_stay_visible() {
         let directory = tempfile::tempdir().expect("temporary workspace");
@@ -14096,43 +14430,46 @@ mod tests {
         assert!(std::error::Error::source(&path_error).is_some());
     }
 
+    /// A folder that can't be listed is left out and named itself. One that can be listed
+    /// and not entered names each of its files, and its ignore file decides nothing. Every
+    /// other file is indexed.
     #[cfg(unix)]
     #[test]
-    fn test_discover_classifies_unreadable_and_unsearchable_directories() {
-        use std::os::unix::fs::PermissionsExt;
+    fn test_build_leaves_out_only_the_folders_the_process_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
 
-        let directory = fixture();
-        let root = fs::canonicalize(directory.path()).expect("canonical root");
-        let locked = root.join("locked");
-        fs::create_dir(&locked).expect("locked directory");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("remove read");
-        let unreadable = WorkspaceIndex::build(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &rift_core::TextFileInclusion::default(),
-        )
-        .expect_err("unreadable directory");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore read");
-        assert_eq!(unreadable.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&unreadable), Some(locked.clone()));
+        let folder = WorkspaceIndexWarning::UnreadableFolder(project("locked"));
+        let file = WorkspaceIndexWarning::UnreadableSource(project("locked/entry.rs"));
+        for (mode, named) in [(0o000, folder), (0o444, file)] {
+            let directory = fixture();
+            let locked = directory.path().join("locked");
+            fs::create_dir(&locked).expect("locked directory");
+            fs::write(locked.join("entry.rs"), "pub fn entry() {}\n").expect("entry source");
+            fs::write(locked.join(".gitignore"), "ignored.rs\n").expect("ignore file");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("close folder");
+            let built = WorkspaceIndex::build(
+                directory.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+            );
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("open folder");
 
-        let unsearchable = root.join("unsearchable");
-        fs::create_dir(&unsearchable).expect("unsearchable directory");
-        fs::write(unsearchable.join("entry.rs"), "fn entry() {}").expect("entry source");
-        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o444))
-            .expect("remove search");
-        let stat_error = WorkspaceIndex::build(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &rift_core::TextFileInclusion::default(),
-        )
-        .expect_err("unsearchable directory");
-        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o755))
-            .expect("restore search");
-        assert_eq!(stat_error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&stat_error), Some(unsearchable.join("entry.rs")));
+            let index = built.expect("a closed folder costs its own files alone");
+            assert!(index.file(&project("src/lib.rs")).is_some(), "{mode:o}");
+            assert!(
+                index.file(&project("locked/entry.rs")).is_none(),
+                "{mode:o}"
+            );
+            assert!(
+                index.warnings().contains(&named),
+                "{mode:o}: {:?}",
+                index.warnings()
+            );
+            assert!(index.denied_at_or_below(&project("locked")), "{mode:o}");
+            assert!(!index.denied_at_or_below(&project("lock")), "{mode:o}");
+            assert!(!index.denied_at_or_below(&project("src")), "{mode:o}");
+        }
     }
 
     #[test]
@@ -14196,6 +14533,7 @@ mod tests {
             source: source.into_iter().map(|path| (path, provider)).collect(),
             text: Vec::new(),
             lockfiles: Vec::new(),
+            denied: BTreeSet::new(),
         }
     }
 
@@ -14453,6 +14791,7 @@ mod tests {
             source: Vec::new(),
             text: vec![big_text],
             lockfiles: Vec::new(),
+            denied: BTreeSet::new(),
         };
         let digests = captured_paths(&root, &paths, limits)
             .expect("a text file over file_bytes_max is omitted");
@@ -14466,6 +14805,7 @@ mod tests {
             source: Vec::new(),
             text: vec![over_workspace],
             lockfiles: Vec::new(),
+            denied: BTreeSet::new(),
         };
         let digests =
             captured_paths(&root, &paths, tight).expect("the per-file bound applies first");
@@ -14484,6 +14824,7 @@ mod tests {
             source: Vec::new(),
             text: vec![invalid],
             lockfiles: Vec::new(),
+            denied: BTreeSet::new(),
         };
         let digests = captured_paths(&root, &paths, limits)
             .expect("invalid UTF-8 text is omitted rather than failing the capture");
@@ -15411,6 +15752,21 @@ mod tests {
             ),
             "syntax bound cause becomes a warning"
         );
+        for facts in [
+            errors::syntax::facts_count_exceeded().error(),
+            errors::syntax::facts_depth_exceeded().error(),
+            errors::syntax::facts_source_too_large().error(),
+            errors::syntax::facts_text_exceeded().error(),
+        ] {
+            let refused = errors::index::workspace_syntax()
+                .path(context)
+                .cause(facts)
+                .error();
+            let warning = left_out_file(refused, path.clone())
+                .expect("a bound of the facts is a file omission")
+                .expect("a bound of the facts names a warning");
+            assert!(warning.holds_text(), "{warning:?}");
+        }
 
         let strict = SyntaxLimits::new(1, 1, 1).expect("positive bounds");
         let text = TextSourceFile::from_content(path.clone(), "pub fn deep() {}\n".to_owned());
@@ -19185,56 +19541,72 @@ mod tests {
         );
     }
 
-    /// A request-time capture refuses a directory the process cannot read, naming it, as
-    /// the build does.
+    /// A file and a folder closed when the index was built are no change to a capture that
+    /// meets them closed, and both are named once they open.
     #[cfg(unix)]
     #[test]
-    fn test_capture_refuses_a_directory_the_process_cannot_read() {
+    fn test_capture_agrees_with_an_index_over_entries_the_process_cannot_read() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let (directory, _) = two_file_workspace();
-        let root = fs::canonicalize(directory.path()).expect("canonical root");
-        let locked = root.join("locked");
-        fs::create_dir(&locked).expect("locked directory");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("remove read");
-        let outcome = captured_files_with_languages(
-            &root,
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-            &LastCapture::default(),
-        );
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore read");
-        let error = outcome.expect_err("an unreadable directory fails the walk");
-        assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&error), Some(locked.clone()));
+        for mode in [0o000, 0o444] {
+            let (directory, _) = two_file_workspace();
+            let root = fs::canonicalize(directory.path()).expect("canonical root");
+            let (locked, sealed) = (root.join("locked"), root.join("sealed.rs"));
+            fs::create_dir(&locked).expect("locked directory");
+            fs::write(locked.join("inner.rs"), "pub fn inner() {}\n").expect("inner source");
+            fs::write(&sealed, "pub fn sealed() {}\n").expect("sealed source");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("close folder");
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("close file");
+            let index = indexed(&root, &TextFileInclusion::default());
+            let (closed, last) = captured_against(&root, &index, &LastCapture::default());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("open folder");
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644)).expect("open file");
+            let (open, _) = captured_against(&root, &index, &last);
+
+            assert!(closed.is_current(), "{mode:o}: {closed:?}");
+            for path in ["locked/inner.rs", "sealed.rs"] {
+                assert_eq!(
+                    open.get(&project(path)),
+                    Some(PathChange::Added),
+                    "{mode:o}: {path}"
+                );
+            }
+        }
     }
 
-    /// A request-time capture refuses a file the process cannot read, naming it, as the
-    /// build does.
+    /// Files the index holds that the process can read no more are changes, and no other
+    /// file is.
     #[cfg(unix)]
     #[test]
-    fn test_capture_refuses_a_file_the_process_cannot_read() {
+    fn test_capture_names_held_files_the_process_can_no_longer_read() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let (directory, _) = two_file_workspace();
-        let root = fs::canonicalize(directory.path()).expect("canonical root");
-        let sealed = root.join("sealed.txt");
-        fs::write(&sealed, "sealed\n").expect("sealed file");
-        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("remove read");
-        let outcome = captured_files_with_languages(
-            &root,
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-            &LastCapture::default(),
-        );
-        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644)).expect("restore read");
-        let error = outcome.expect_err("a read this process cannot make fails the capture");
-        assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&error), Some(sealed.clone()));
+        for mode in [0o000, 0o444] {
+            let (directory, _) = two_file_workspace();
+            let root = fs::canonicalize(directory.path()).expect("canonical root");
+            let (locked, sealed) = (root.join("locked"), root.join("sealed.rs"));
+            fs::create_dir(&locked).expect("locked directory");
+            fs::write(locked.join("inner.rs"), "pub fn inner() {}\n").expect("inner source");
+            fs::write(&sealed, "pub fn sealed() {}\n").expect("sealed source");
+            let index = indexed(&root, &TextFileInclusion::default());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("close folder");
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("close file");
+            let (capture, _) = captured_against(&root, &index, &LastCapture::default());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("open folder");
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644)).expect("open file");
+
+            assert_eq!(
+                capture.get(&project("locked/inner.rs")),
+                Some(PathChange::Removed),
+                "{mode:o}"
+            );
+            assert_eq!(
+                capture.get(&project("sealed.rs")),
+                Some(PathChange::Modified),
+                "{mode:o}"
+            );
+            assert_eq!(capture.changes().len(), 2, "{mode:o}: {capture:?}");
+        }
     }
 
     /// An indexed capture never opens a file no language or text rule selects. A visible
@@ -19422,26 +19794,31 @@ mod tests {
         }
     }
 
+    /// A walk passes over an entry it has no permission to read, and refuses when that is
+    /// the root itself.
     #[test]
-    fn test_walk_refuses_a_permission_error_for_an_existing_entry() {
+    fn test_walk_passes_over_a_permission_error_below_the_root_only() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
         let path = root.join("kept.rs");
         fs::write(&path, "pub fn kept() {}\n").expect("source");
-        let error = ignore::Error::WithPath {
-            path: path.clone(),
+        let denied = |path: &Path| ignore::Error::WithPath {
+            path: path.to_path_buf(),
             err: Box::new(ignore::Error::Io(std::io::Error::from(
                 std::io::ErrorKind::PermissionDenied,
             ))),
         };
-        let error = super::walked_entry(root, Err(error)).expect_err("existing entry refuses");
+        assert_eq!(
+            super::denied_below(root, &denied(&path)),
+            Some(path.clone())
+        );
+        let entry = super::walked_entry(root, Err(denied(&path))).expect("the walk goes on");
+        assert!(entry.is_none());
+
+        assert_eq!(super::denied_below(root, &denied(root)), None);
+        let error = super::walked_entry(root, Err(denied(root))).expect_err("a closed root");
         assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&error), Some(path));
-        let source = std::error::Error::source(&error)
-            .and_then(|source| source.downcast_ref::<ignore::Error>())
-            .and_then(ignore::Error::io_error)
-            .expect("original walk error");
-        assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error_path(&error).as_deref(), Some(root));
     }
 
     #[test]
@@ -20895,72 +21272,145 @@ mod tests {
         );
     }
 
-    /// Racy checkout files are parsed under their captured stat identities, while a cold
-    /// build of the same checkout publishes the same facts.
+    /// The files [`main_and_linked_checkouts`] commits and its worktree leaves as they were.
+    const EQUAL_FILES: [&str; 8] = [
+        "Cargo.lock",
+        "README.md",
+        "a.rs",
+        "c.rs",
+        "d.rs",
+        "e.rs",
+        "lib.rs",
+        "notes.rst",
+    ];
+
+    /// Moves the modification time of the file at `path` to `time`.
+    fn set_modified(path: &Path, time: std::time::SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("fixture handle")
+            .set_modified(time)
+            .expect("modification time");
+    }
+
+    /// Moves the modification time of the file at `path` an hour back, to another second than
+    /// the one [`main_and_linked_checkouts`] settled it at a minute back. Git on Windows
+    /// compares whole seconds and the creation time, so in the same second the file written
+    /// again would still prove its blob.
+    fn set_written_again(path: &Path) {
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+        set_modified(path, earlier);
+    }
+
+    /// `overlay`, of the worktree at `linked`, lies over `base` and holds `b.rs` alone. It
+    /// shares every other file by its text, under a read that Git proves no blob for. The
+    /// lockfile keeps the key of this checkout's own read.
+    fn assert_shares_equal_texts(
+        overlay: &WorkspaceIndex,
+        base: &WorkspaceIndex,
+        linked: &Path,
+        case: &str,
+    ) {
+        assert_facts_as_cold(overlay, linked, case);
+        assert!(overlay.base().is_some(), "{case}");
+        let own = overlay.files.own().keys().map(ProjectPath::as_str);
+        assert_eq!(own.collect::<Vec<_>>(), ["b.rs"], "{case}");
+        assert_eq!(parsed_apart_from(overlay, base), ["b.rs"], "{case}");
+        for name in EQUAL_FILES {
+            let path = ProjectPath::new(name).expect("fixture path");
+            let read = overlay
+                .held_record(&path)
+                .and_then(|record| record.read.copied())
+                .expect("the read of this checkout");
+            let metadata = fs::metadata(linked.join(name)).expect("metadata");
+            assert_eq!(
+                read.identity,
+                FileIdentity::Stat(FileStat::of(&metadata)),
+                "Git proves no blob for {name}: {case}"
+            );
+            assert_eq!(
+                overlay.file_key(&path) == base.file_key(&path),
+                name != "Cargo.lock",
+                "{name}: {case}"
+            );
+        }
+    }
+
+    /// A file newer than the index Git wrote has no stat that proves its blob.
     #[test]
-    fn test_an_overlay_preparation_parses_files_without_a_proven_blob_identity() {
-        use rift_history::fixture::{commit_all, git, init};
-
-        let first = tempfile::tempdir().expect("first checkout");
-        let parent = tempfile::tempdir().expect("linked checkout parent");
-        let second = parent.path().join("linked");
-        init(first.path());
-        let files = [
-            ("lib.rs", "pub mod kept;\npub fn entry() {}\n"),
-            ("kept.rs", "pub fn kept() {}\n"),
-            ("README.md", "# Kept\n"),
-        ];
-        for (path, text) in files {
-            fs::write(first.path().join(path), text).expect("fixture file");
+    fn test_an_overlay_preparation_shares_equal_texts_without_a_proven_blob_identity() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        for name in EQUAL_FILES {
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            set_modified(&linked.join(name), later);
         }
-        commit_all(first.path(), "add sources");
-        git(
-            first.path(),
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                second.to_str().expect("temporary path is UTF-8"),
-                "HEAD",
-            ],
-        );
-        fs::write(
-            second.join("lib.rs"),
-            "pub mod kept;\npub fn entry() {\n    kept::kept();\n}\n",
-        )
-        .expect("edited source");
-        // Newer than the index Git wrote, no file's stat proves its blob.
-        for (path, _) in files {
-            fs::File::options()
-                .write(true)
-                .open(second.join(path))
-                .expect("fixture handle")
-                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
-                .expect("a modification time after the index file's");
-        }
-        let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
-        let seeded = seeded_publication(&second, &peer);
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
 
-        assert_publishes_as_cold(&seeded, &second, "laid over a base by captured stat");
-        let kept = project("kept.rs");
-        assert_ne!(
-            seeded.file_key(&kept),
-            peer.file_key(&kept),
-            "a racy working-tree capture has its own stat identity"
-        );
-        assert!(matches!(
-            seeded
-                .text_file(&kept)
-                .and_then(TextSourceFile::read_record),
-            Some(ReadRecord {
-                identity: FileIdentity::Stat(_),
-                proven: false,
-                ..
-            })
-        ));
-        let parsed = parsed_apart_from(&seeded, &peer);
-        assert_eq!(parsed, ["README.md", "kept.rs", "lib.rs"]);
+        assert_shares_equal_texts(&seeded, &peer, &linked, "files newer than the index");
+    }
+
+    /// Git writes the files and the index of a new worktree within a second. Where only
+    /// whole seconds count, as on Windows or for a worktree on another device than the
+    /// repository, no stat then proves a blob.
+    #[test]
+    fn test_an_overlay_preparation_of_a_new_worktree_shares_its_files_in_whole_seconds() {
+        use rift_history::fixture::git;
+
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        git(main.path(), &["config", "core.checkStat", "minimal"]);
+        let second = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for name in EQUAL_FILES {
+            set_modified(&linked.join(name), second);
+            git(&linked, &["add", name]);
+        }
+        let index = main.path().join(".git/worktrees/linked/index");
+        set_modified(&index, second + std::time::Duration::from_millis(400));
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+
+        assert_shares_equal_texts(&seeded, &peer, &linked, "a new worktree in whole seconds");
+    }
+
+    /// A copy, as `cp -R` makes one, has another stat than the file Git wrote.
+    #[test]
+    fn test_an_overlay_preparation_shares_copied_files() {
+        let (main, parent, linked) = main_and_linked_checkouts();
+        for name in EQUAL_FILES {
+            let copy = parent.path().join("copy");
+            fs::copy(linked.join(name), &copy).expect("copied file");
+            fs::rename(&copy, linked.join(name)).expect("copy in place of the file");
+            set_written_again(&linked.join(name));
+        }
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+
+        assert_shares_equal_texts(&seeded, &peer, &linked, "copied files");
+    }
+
+    /// A whole index of the worktree shares the same files once it is laid over the base.
+    #[test]
+    fn test_a_whole_index_rebased_onto_the_main_checkout_shares_files_written_again() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        for name in EQUAL_FILES {
+            let text = fs::read(linked.join(name)).expect("text");
+            fs::write(linked.join(name), text).expect("the same text");
+            set_written_again(&linked.join(name));
+        }
+        let whole = indexed(&linked, &TextFileInclusion::default());
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+
+        let rebased = whole
+            .rebased_cancellable(
+                &WorkspaceBase::new(None, Arc::clone(&peer)),
+                &SourceVisibility::default(),
+                &|| false,
+            )
+            .expect("the rebase must land")
+            .expect("the base was derived under the same inputs");
+
+        assert_shares_equal_texts(&rebased, &peer, &linked, "files written again");
     }
 
     /// A main checkout of six committed Rust sources, a page, a text file no provider

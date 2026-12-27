@@ -1,21 +1,29 @@
 //! The files an overlay places again because its delta changes the tree's structure.
 //!
-//! A delta that adds, deletes or renames a source file, adds, removes or renames a module
-//! declaration, or changes what a package depends on, targets or builds moves files the
-//! delta does not touch. Those files are found by reference: a module's subtree and the
-//! files its base states a use of, a dependency's importers, and the files whose
-//! references the base left without a target. Only a change of a package's targets,
-//! features or build script widens the whole package.
+//! A delta that adds, deletes or renames a source file, or adds, removes or renames a module
+//! declaration, moves files the delta does not touch. Those files are found by reference: a
+//! module's subtree and the files its base states a use of, and the files whose references
+//! the base left without a target. An edit to a crate root or a module file that leaves the
+//! structure alone widens nothing.
 //!
-//! An edit to a crate root, a module file or a manifest that leaves the structure alone
-//! widens nothing: a manifest is compared as parsed data, so a version or a metadata
-//! edit never triggers.
+//! A `build.rs` and an `__init__.py` widen nothing, whether they are edited, added or removed.
+//! No module path names a build script, and a file beside an `__init__.py` is the module it is
+//! without it. What either decides of another file is compared as a manifest's word is, below.
+//!
+//! A `Cargo.toml`, `package.json`, `tsconfig.json` or `pyproject.toml` widens nothing here,
+//! whatever its edit changes. What such a manifest says reaches a file in one of two ways,
+//! and each is compared as the value its reader takes. It places the file: a build over the
+//! tree compares every placement with the one the base holds. Or it answers a question a
+//! static pass asked: the pass runs again when the answer is another one.
+//!
+//! A Gradle script or a pom has no such reader. It is compared as text without its version
+//! and its description: an edit of its dependencies widens their importers, any other edit
+//! the package.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
-use rift_syntax::{PythonExtension, RustSymbolKind};
-use serde_json::Value;
+use rift_syntax::RustSymbolKind;
 
 use super::{IndexContents, IndexedFile, WorkspaceIndex};
 
@@ -51,7 +59,7 @@ enum RootKind {
     RustCrateRoot,
     /// `mod.rs`: its modules sit beside it.
     RustModuleFile,
-    /// `build.rs`: it builds the whole package.
+    /// `build.rs`: a crate of its own.
     RustBuildScript,
     /// `__init__.py`: its folder is a package.
     PythonInit,
@@ -69,235 +77,63 @@ impl RootKind {
     }
 }
 
-/// What a manifest edit changes in its package.
+/// What an edit of a build script or a pom changes in its package.
 #[derive(Debug, PartialEq, Eq)]
 enum ManifestChange {
     /// Nothing the structure reads: a version or a metadata edit.
     Unchanged,
-    /// The dependencies named changed, by the name they are imported under and the
-    /// package they stand for. `added` holds the names a file of the tree may now import
-    /// that the base could not resolve.
+    /// The dependencies named changed, by their coordinate and the parts of it. `added`
+    /// holds the names a file of the tree may now import that the base could not resolve.
     Dependencies {
         names: BTreeSet<String>,
         added: BTreeSet<String>,
     },
-    /// Targets, features, build or anything else the package is read by.
+    /// Plugins, source sets or anything else the package is read by.
     Package,
 }
 
-/// The keys of a manifest no resolution reads.
-struct Layout {
-    /// Dependency tables of a package, each an import name to its specification.
-    named: &'static [&'static [&'static str]],
-    /// Dependency tables no package imports from until it names an entry.
-    shared: &'static [&'static [&'static str]],
-    /// Dependency arrays of requirement strings.
-    requirements: &'static [&'static [&'static str]],
-    /// Tables of dependency arrays.
-    groups: &'static [&'static [&'static str]],
-    /// Keys that describe the package and never place a file.
-    metadata: &'static [&'static [&'static str]],
-}
-
-const CARGO: Layout = Layout {
-    named: &[
-        &["dependencies"],
-        &["dev-dependencies"],
-        &["build-dependencies"],
-    ],
-    shared: &[&["workspace", "dependencies"]],
-    requirements: &[],
-    groups: &[],
-    metadata: &[
-        &["package", "version"],
-        &["package", "description"],
-        &["package", "authors"],
-        &["package", "license"],
-        &["package", "license-file"],
-        &["package", "repository"],
-        &["package", "homepage"],
-        &["package", "documentation"],
-        &["package", "readme"],
-        &["package", "keywords"],
-        &["package", "categories"],
-        &["package", "publish"],
-        &["package", "exclude"],
-        &["package", "include"],
-        &["package", "metadata"],
-        &["package", "rust-version"],
-        &["workspace", "package", "version"],
-        &["workspace", "package", "description"],
-        &["workspace", "package", "authors"],
-        &["workspace", "package", "license"],
-        &["workspace", "package", "repository"],
-        &["workspace", "package", "homepage"],
-        &["workspace", "package", "documentation"],
-        &["workspace", "package", "readme"],
-        &["workspace", "package", "keywords"],
-        &["workspace", "package", "categories"],
-        &["workspace", "package", "publish"],
-        &["workspace", "package", "exclude"],
-        &["workspace", "package", "include"],
-        &["workspace", "package", "rust-version"],
-        &["workspace", "metadata"],
-        &["workspace", "lints"],
-        &["profile"],
-        &["lints"],
-        &["badges"],
-    ],
-};
-
-const PACKAGE_JSON: Layout = Layout {
-    named: &[
-        &["dependencies"],
-        &["devDependencies"],
-        &["peerDependencies"],
-        &["optionalDependencies"],
-    ],
-    shared: &[],
-    requirements: &[],
-    groups: &[],
-    metadata: &[
-        &["version"],
-        &["description"],
-        &["author"],
-        &["contributors"],
-        &["license"],
-        &["repository"],
-        &["homepage"],
-        &["bugs"],
-        &["keywords"],
-        &["scripts"],
-        &["files"],
-        &["publishConfig"],
-    ],
-};
-
-const PYPROJECT: Layout = Layout {
-    named: &[
-        &["tool", "poetry", "dependencies"],
-        &["tool", "poetry", "dev-dependencies"],
-    ],
-    shared: &[],
-    requirements: &[&["project", "dependencies"]],
-    groups: &[
-        &["project", "optional-dependencies"],
-        &["dependency-groups"],
-    ],
-    metadata: &[
-        &["project", "version"],
-        &["project", "description"],
-        &["project", "authors"],
-        &["project", "maintainers"],
-        &["project", "license"],
-        &["project", "readme"],
-        &["project", "keywords"],
-        &["project", "classifiers"],
-        &["project", "urls"],
-        &["tool", "poetry", "version"],
-        &["tool", "poetry", "description"],
-        &["tool", "poetry", "authors"],
-        &["tool", "poetry", "maintainers"],
-        &["tool", "poetry", "license"],
-        &["tool", "poetry", "readme"],
-        &["tool", "poetry", "keywords"],
-        &["tool", "poetry", "classifiers"],
-        &["tool", "poetry", "urls"],
-    ],
-};
-
 impl ManifestKind {
-    /// What changed between the manifest's text before and after the delta.
-    fn change(self, before: Option<&str>, after: Option<&str>) -> ManifestChange {
-        let (Some(before), Some(after)) = (before, after) else {
-            return ManifestChange::Package;
-        };
+    /// How the text of this manifest is read for what an edit of it changes. `None` for a
+    /// manifest whose readers compare the values they take from it.
+    fn script(self) -> Option<fn(&str) -> Scripted> {
         match self {
-            Self::Cargo => Self::parsed(toml_value(before), toml_value(after), Some(&CARGO)),
-            Self::Pyproject => {
-                Self::parsed(toml_value(before), toml_value(after), Some(&PYPROJECT))
-            }
-            Self::PackageJson => Self::parsed(
-                serde_json::from_str(before).ok(),
-                serde_json::from_str(after).ok(),
-                Some(&PACKAGE_JSON),
-            ),
-            Self::TsConfig => Self::parsed(lenient_value(before), lenient_value(after), None),
-            Self::Gradle => build_script_change(&gradle_split(before), &gradle_split(after)),
-            Self::Pom => build_script_change(&pom_split(before), &pom_split(after)),
+            Self::Gradle => Some(gradle_split),
+            Self::Pom => Some(pom_split),
+            Self::Cargo | Self::PackageJson | Self::TsConfig | Self::Pyproject => None,
         }
-    }
-
-    fn parsed(
-        before: Option<Value>,
-        after: Option<Value>,
-        layout: Option<&Layout>,
-    ) -> ManifestChange {
-        let (Some(mut before), Some(mut after)) = (before, after) else {
-            return ManifestChange::Package;
-        };
-        let Some(layout) = layout else {
-            return if before == after {
-                ManifestChange::Unchanged
-            } else {
-                ManifestChange::Package
-            };
-        };
-        let before_dependencies = split(&mut before, layout);
-        let after_dependencies = split(&mut after, layout);
-        if before != after {
-            return ManifestChange::Package;
-        }
-        let (mut names, added) =
-            compared(&before_dependencies.declared, &after_dependencies.declared);
-        names.extend(compared(&before_dependencies.shared, &after_dependencies.shared).0);
-        if names.is_empty() {
-            return ManifestChange::Unchanged;
-        }
-        ManifestChange::Dependencies { names, added }
     }
 }
 
-/// The dependencies of a manifest, each by the name a file imports it under.
-type Declared = BTreeMap<String, Value>;
-
-/// The dependencies a manifest declares.
-#[derive(Default)]
-struct Dependencies {
-    /// The package's own tables.
-    declared: Declared,
-    /// The tables a package inherits an entry from.
-    shared: Declared,
+/// What changed between the text of a build script or a pom before and after the delta.
+fn script_change(
+    split: fn(&str) -> Scripted,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> ManifestChange {
+    match (before, after) {
+        (Some(before), Some(after)) => build_script_change(&split(before), &split(after)),
+        _ => ManifestChange::Package,
+    }
 }
+
+/// The dependencies of a build script or a pom, each by its coordinate with the rest of its
+/// declaration.
+type Declared = BTreeMap<String, String>;
 
 /// The names of the dependencies that differ between two declarations, and of those among
-/// them the tree declares: an alias renamed, or a package replaced, changes both names.
+/// them the tree declares.
 fn compared(before: &Declared, after: &Declared) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut names, mut added) = (BTreeSet::new(), BTreeSet::new());
-    for alias in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-        let (was, is) = (before.get(alias), after.get(alias));
-        if was == is {
+    for name in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        if before.get(name) == after.get(name) {
             continue;
         }
-        names.insert(alias.clone());
-        for specification in [was, is].into_iter().flatten() {
-            names.insert(package_of(alias, specification));
-        }
-        if let Some(specification) = is {
-            added.insert(alias.clone());
-            added.insert(package_of(alias, specification));
+        names.insert(name.clone());
+        if after.contains_key(name) {
+            added.insert(name.clone());
         }
     }
     (names, added)
-}
-
-/// The package a dependency is declared for: its `package` key when it renames one.
-fn package_of(alias: &str, specification: &Value) -> String {
-    specification
-        .get("package")
-        .and_then(Value::as_str)
-        .unwrap_or(alias)
-        .to_owned()
 }
 
 /// A build script or a pom read as the text that sets the package apart from its
@@ -384,7 +220,7 @@ fn gradle_split(text: &str) -> Scripted {
                 }
                 _ => (argument.to_owned(), ""),
             };
-            dependencies.insert(key, Value::String(format!("{token} {tail}")));
+            dependencies.insert(key, format!("{token} {tail}"));
             continue;
         }
         rest.push(line);
@@ -477,7 +313,7 @@ fn pom_split(text: &str) -> Scripted {
         );
         dependencies.insert(
             key,
-            Value::String(element.split_whitespace().collect::<Vec<_>>().join(" ")),
+            element.split_whitespace().collect::<Vec<_>>().join(" "),
         );
         remaining = tail;
     }
@@ -513,108 +349,6 @@ fn element_text<'a>(element: &'a str, tag: &str) -> &'a str {
         .map_or("", |(text, _)| text.trim())
 }
 
-fn toml_value(text: &str) -> Option<Value> {
-    serde_json::to_value(toml::from_str::<toml::Value>(text).ok()?).ok()
-}
-
-fn lenient_value(text: &str) -> Option<Value> {
-    serde_json::to_value(serde_json_lenient::from_str::<serde_json_lenient::Value>(text).ok()?).ok()
-}
-
-/// Removes `layout`'s metadata and dependency tables from `manifest` and returns the
-/// dependencies, each by the name it is imported under with the specification a version
-/// edit leaves alone. What stays in `manifest` is what the package is read by.
-fn split(manifest: &mut Value, layout: &Layout) -> Dependencies {
-    let mut dependencies = Dependencies::default();
-    for location in layout.metadata {
-        take(manifest, location);
-    }
-    for location in layout.named {
-        named(take(manifest, location), &mut dependencies.declared);
-    }
-    for location in layout.shared {
-        named(take(manifest, location), &mut dependencies.shared);
-    }
-    for location in layout.requirements {
-        requirements(take(manifest, location), &mut dependencies.declared);
-    }
-    for location in layout.groups {
-        if let Some(Value::Object(groups)) = take(manifest, location) {
-            for group in groups.into_values() {
-                requirements(Some(group), &mut dependencies.declared);
-            }
-        }
-    }
-    if let Some(Value::Object(targets)) = manifest.get_mut("target") {
-        for target in targets.values_mut() {
-            for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                named(take(target, &[table]), &mut dependencies.declared);
-            }
-        }
-    }
-    prune(manifest);
-    dependencies
-}
-
-fn take(manifest: &mut Value, location: &[&str]) -> Option<Value> {
-    let (last, parents) = location.split_last()?;
-    let mut node = manifest;
-    for key in parents {
-        node = node.get_mut(*key)?;
-    }
-    node.as_object_mut()?.remove(*last)
-}
-
-/// Drops the objects a removal left empty, so a table that is absent on one side and
-/// emptied on the other reads the same.
-fn prune(node: &mut Value) {
-    if let Value::Object(entries) = node {
-        for entry in entries.values_mut() {
-            prune(entry);
-        }
-        entries.retain(|_, entry| !matches!(entry, Value::Object(inner) if inner.is_empty()));
-    }
-}
-
-fn named(table: Option<Value>, dependencies: &mut BTreeMap<String, Value>) {
-    let Some(Value::Object(table)) = table else {
-        return;
-    };
-    for (alias, specification) in table {
-        dependencies.insert(alias, without_version(specification));
-    }
-}
-
-fn requirements(list: Option<Value>, dependencies: &mut BTreeMap<String, Value>) {
-    let Some(Value::Array(list)) = list else {
-        return;
-    };
-    for requirement in list.iter().filter_map(Value::as_str) {
-        let end = requirement
-            .find(|character: char| {
-                !(character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
-            })
-            .unwrap_or(requirement.len());
-        dependencies.insert(requirement[..end].to_owned(), Value::Null);
-    }
-}
-
-/// A dependency's specification without its version: the version names a release, and
-/// the source the tree is resolved against is the same.
-fn without_version(mut specification: Value) -> Value {
-    match &mut specification {
-        Value::Object(fields) => {
-            fields.remove("version");
-            if fields.is_empty() {
-                Value::Null
-            } else {
-                specification
-            }
-        }
-        _ => Value::Null,
-    }
-}
-
 /// The directory of a path, empty for a path at the root.
 fn directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(directory, _)| directory)
@@ -645,7 +379,7 @@ fn module_directory(path: &str) -> String {
 /// The name a file's module is referred to by: its stem, or its folder for `mod.rs`.
 fn module_name(path: &str) -> String {
     let name = match RootKind::of(file_name(path)) {
-        Some(RootKind::RustModuleFile | RootKind::PythonInit) => file_name(directory(path)),
+        Some(RootKind::RustModuleFile) => file_name(directory(path)),
         _ => file_name(path)
             .rsplit_once('.')
             .map_or(file_name(path), |(stem, _)| stem),
@@ -785,38 +519,6 @@ impl TreeFiles for IndexContents {
     }
 }
 
-/// The Python files of `tree` whose import root a build path moves that both trees ask for:
-/// `package-dir` names the root only while no `setup.py`, `setup.cfg` or `pdm_build.py` can
-/// say otherwise and every module the manifest lists is on disk. `setup.cfg` is no source or
-/// text file of the tree, so the captured build paths tell it and the changed files do not.
-pub(super) fn rerooted(tree: &IndexContents, base: &WorkspaceIndex) -> BTreeSet<ProjectPath> {
-    let mut moved = BTreeSet::new();
-    for (path, kind) in &tree.build_paths {
-        let same = base.build_paths.get(path).is_none_or(|held| held == kind);
-        let path = path.0.as_str();
-        if same || !(file_name(path) == "setup.cfg" || PythonExtension::split(path).is_some()) {
-            continue;
-        }
-        let mut project = directory(path);
-        while !project.is_empty()
-            && !ProjectPath::new(joined(project, "pyproject.toml"))
-                .is_ok_and(|manifest| tree.holds(&manifest))
-        {
-            project = directory(project);
-        }
-        moved.extend(
-            tree.files
-                .keys()
-                .filter(|file| {
-                    within(file.as_str(), project)
-                        && PythonExtension::split(file.as_str()).is_some()
-                })
-                .cloned(),
-        );
-    }
-    moved
-}
-
 /// The tree a delta lays over a base, read for the structure it changes.
 pub(super) struct Structure<'tree> {
     tree: &'tree dyn TreeFiles,
@@ -854,8 +556,7 @@ impl<'tree> Structure<'tree> {
             return;
         }
         let root = RootKind::of(name);
-        if root == Some(RootKind::RustBuildScript) {
-            self.widen_package(&self.package_directory(path), placed);
+        if matches!(root, Some(RootKind::RustBuildScript | RootKind::PythonInit)) {
             return;
         }
         let before = self.base.source(path);
@@ -863,7 +564,7 @@ impl<'tree> Structure<'tree> {
         match (before, after) {
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => {
-                self.widen_module(path, before.is_some(), root, placed);
+                self.widen_module(path, before.is_some(), placed);
             }
             (Some(before), Some(after)) => {
                 if is_rust(path.as_str()) {
@@ -876,11 +577,14 @@ impl<'tree> Structure<'tree> {
         }
     }
 
-    /// A manifest edit: its package, or the importers of the dependencies it changes.
+    /// An edit of a build script or a pom: its package, or the importers of the dependencies
+    /// it changes. Any other manifest widens nothing: see the module documentation.
     fn widen_manifest(&self, kind: ManifestKind, path: &ProjectPath, placed: &mut Widened) {
+        let Some(split) = kind.script() else {
+            return;
+        };
         let directory = directory(path.as_str());
-        let change = kind.change(self.base.text(path), self.tree.text(path));
-        match change {
+        match script_change(split, self.base.text(path), self.tree.text(path)) {
             ManifestChange::Unchanged => {}
             ManifestChange::Package => self.widen_package(directory, placed),
             ManifestChange::Dependencies { names, added } => {
@@ -899,18 +603,7 @@ impl<'tree> Structure<'tree> {
 
     /// An added, deleted or renamed source file: the files below the module it is, the
     /// files that declare it, and the files whose references named nothing.
-    fn widen_module(
-        &self,
-        path: &ProjectPath,
-        in_base: bool,
-        root: Option<RootKind>,
-        placed: &mut Widened,
-    ) {
-        let package = self.package_directory(path);
-        if root == Some(RootKind::PythonInit) {
-            self.widen_package(directory(path.as_str()), placed);
-            return;
-        }
+    fn widen_module(&self, path: &ProjectPath, in_base: bool, placed: &mut Widened) {
         let semantics = &self.base.semantics;
         if in_base {
             for module in semantics.module_subtree(path.as_str()) {
@@ -929,7 +622,7 @@ impl<'tree> Structure<'tree> {
             }
         }
         self.widen_unresolved(
-            &package,
+            &self.package_directory(path),
             &BTreeSet::from([module_name(path.as_str())]),
             placed,
         );
@@ -1076,135 +769,23 @@ impl<'tree> Structure<'tree> {
 mod tests {
     use super::*;
 
-    const CARGO_BEFORE: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1\"\nlocal = { path = \"../local\", version = \"=0.1.0\" }\n";
-
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    fn cargo(after: &str) -> ManifestChange {
-        ManifestKind::Cargo.change(Some(CARGO_BEFORE), Some(after))
+    fn gradle(before: &str, after: &str) -> ManifestChange {
+        script_change(gradle_split, Some(before), Some(after))
     }
 
-    #[test]
-    fn a_version_edit_changes_no_structure() {
-        let after = CARGO_BEFORE
-            .replace("0.1.0\"\n[dep", "0.2.0\"\ndescription = \"x\"\n[dep")
-            .replace("serde = \"1\"", "serde = \"2\"")
-            .replace("=0.1.0", "=0.2.0");
-        assert_eq!(cargo(&after), ManifestChange::Unchanged);
-    }
-
-    #[test]
-    fn an_added_dependency_names_only_itself() {
-        let after = format!("{CARGO_BEFORE}tokio = \"1\"\n");
-        assert_eq!(
-            cargo(&after),
-            ManifestChange::Dependencies {
-                names: set(&["tokio"]),
-                added: set(&["tokio"]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_removed_dependency_names_only_itself() {
-        let after = CARGO_BEFORE.replace("serde = \"1\"\n", "");
-        assert_eq!(
-            cargo(&after),
-            ManifestChange::Dependencies {
-                names: set(&["serde"]),
-                added: set(&[]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_feature_or_target_edit_changes_the_package() {
-        assert_eq!(
-            cargo(&format!("{CARGO_BEFORE}[features]\nextra = []\n")),
-            ManifestChange::Package
-        );
-        assert_eq!(
-            cargo(&format!("{CARGO_BEFORE}[[bin]]\nname = \"tool\"\n")),
-            ManifestChange::Package
-        );
-    }
-
-    #[test]
-    fn a_package_json_dependency_edit_names_the_dependency() {
-        let before = "{\"name\":\"a\",\"version\":\"1.0.0\",\"dependencies\":{\"left\":\"1\"}}";
-        let after = "{\"name\":\"a\",\"version\":\"2.0.0\",\"dependencies\":{\"left\":\"1\",\"right\":\"1\"}}";
-        assert_eq!(
-            ManifestKind::PackageJson.change(Some(before), Some(after)),
-            ManifestChange::Dependencies {
-                names: set(&["right"]),
-                added: set(&["right"]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_pyproject_version_edit_changes_no_structure() {
-        let before = "[project]\nname = \"a\"\nversion = \"1\"\ndependencies = [\"requests>=2\"]\n";
-        let after = "[project]\nname = \"a\"\nversion = \"2\"\ndependencies = [\"requests>=3\"]\n";
-        assert_eq!(
-            ManifestKind::Pyproject.change(Some(before), Some(after)),
-            ManifestChange::Unchanged
-        );
-    }
-
-    #[test]
-    fn a_tsconfig_edit_changes_the_package() {
-        let before = "{ // comment\n \"compilerOptions\": {\"strict\": true} }";
-        let after = "{ \"compilerOptions\": {\"strict\": false} }";
-        assert_eq!(
-            ManifestKind::TsConfig.change(Some(before), Some(after)),
-            ManifestChange::Package
-        );
-        assert_eq!(
-            ManifestKind::TsConfig.change(
-                Some(before),
-                Some("{\"compilerOptions\":{\"strict\":true}}")
-            ),
-            ManifestChange::Unchanged
-        );
-    }
-
-    #[test]
-    fn a_renamed_dependency_alias_names_the_alias_and_the_package() {
-        let before = "[package]\nname = \"sample\"\n[dependencies]\nold = { package = \"dependency\", path = \"../dependency\" }\n";
-        let after = before.replace("old =", "new =");
-        assert_eq!(
-            ManifestKind::Cargo.change(Some(before), Some(&after)),
-            ManifestChange::Dependencies {
-                names: set(&["dependency", "new", "old"]),
-                added: set(&["dependency", "new"]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_workspace_dependency_added_names_no_unresolved_file() {
-        let before = "[workspace]\nmembers = []\n";
-        let after = format!("{before}[workspace.dependencies]\nserde = \"1\"\n");
-        assert_eq!(
-            ManifestKind::Cargo.change(Some(before), Some(&after)),
-            ManifestChange::Dependencies {
-                names: set(&["serde"]),
-                added: set(&[]),
-            }
-        );
+    fn pom(before: &str, after: &str) -> ManifestChange {
+        script_change(pom_split, Some(before), Some(after))
     }
 
     #[test]
     fn a_gradle_version_or_comment_edit_changes_no_structure() {
         let before = "version = '1.0'\ndescription 'a'\ndependencies {\n  implementation 'com.example:lib:1.0'\n}\n";
         let after = "version = '2.0' // bumped\ndescription 'b'\ndependencies {\n  implementation(\"com.example:lib:2.0\")\n}\n";
-        assert_eq!(
-            ManifestKind::Gradle.change(Some(before), Some(after)),
-            ManifestChange::Unchanged
-        );
+        assert_eq!(gradle(before, after), ManifestChange::Unchanged);
     }
 
     #[test]
@@ -1213,14 +794,14 @@ mod tests {
             "plugins { id 'java' }\ndependencies {\n  implementation 'com.example:lib:1.0'\n}\n";
         let added = before.replace("1.0'\n}", "1.0'\n  api 'org.other:tool:3'\n}");
         assert_eq!(
-            ManifestKind::Gradle.change(Some(before), Some(&added)),
+            gradle(before, &added),
             ManifestChange::Dependencies {
                 names: set(&["org.other", "org.other:tool", "tool"]),
                 added: set(&["org.other", "org.other:tool", "tool"]),
             }
         );
         assert_eq!(
-            ManifestKind::Gradle.change(Some(before), Some(&before.replace("'java'", "'war'"))),
+            gradle(before, &before.replace("'java'", "'war'")),
             ManifestChange::Package
         );
     }
@@ -1232,16 +813,13 @@ mod tests {
                 "<dependency><groupId>g</groupId><artifactId>a</artifactId><version>{version}</version></dependency>"
             )
         };
-        let pom = |version: &str, dependencies: &str| {
+        let text = |version: &str, dependencies: &str| {
             format!(
                 "<project><version>{version}</version><dependencies>{dependencies}</dependencies></project>"
             )
         };
         assert_eq!(
-            ManifestKind::Pom.change(
-                Some(&pom("1", &dependency("1"))),
-                Some(&pom("2", &dependency("2")))
-            ),
+            pom(&text("1", &dependency("1")), &text("2", &dependency("2"))),
             ManifestChange::Unchanged
         );
         let both = format!(
@@ -1250,7 +828,7 @@ mod tests {
             dependency("1").replace("<artifactId>a", "<artifactId>b")
         );
         assert_eq!(
-            ManifestKind::Pom.change(Some(&pom("1", &dependency("1"))), Some(&pom("1", &both))),
+            pom(&text("1", &dependency("1")), &text("1", &both)),
             ManifestChange::Dependencies {
                 names: set(&["b", "g", "g:b"]),
                 added: set(&["b", "g", "g:b"]),

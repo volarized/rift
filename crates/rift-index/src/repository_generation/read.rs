@@ -133,6 +133,18 @@ impl RepositoryView {
 }
 
 impl RepositoryView {
+    /// Every file `generation` serves, however many: it may have been written under a
+    /// source policy that admits more files than the reader's own.
+    ///
+    /// # Errors
+    /// Returns a database error for an unknown generation or an invalid path.
+    pub(crate) fn whole_inventory(
+        &self,
+        generation: i64,
+    ) -> Result<BTreeMap<ProjectPath, GenerationEntry>, RiftError> {
+        self.inventory(generation, usize::MAX)
+    }
+
     /// The files `generation` serves and their source bytes in all, counted in the store.
     pub(crate) fn generation_size(&self, generation: i64) -> Result<(usize, usize), RiftError> {
         self.read("count generation files", |db| {

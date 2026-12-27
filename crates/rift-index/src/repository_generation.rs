@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use rift_core::{FileKey, ProjectPath};
+use rift_core::{FileKey, ProjectPath, SourceVisibility};
 use rift_error::RiftError;
 use rift_protocol::identity::SymbolNamespace;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
@@ -265,8 +265,25 @@ impl Location {
     }
 }
 
+/// Names the files a source policy admits of a commit.
+///
+/// A commit holds no ignored file to hide, so `respect_gitignore` decides nothing here.
+pub(crate) fn commit_selection(visibility: &SourceVisibility) -> Arc<str> {
+    serde_json::json!([
+        visibility.include(),
+        visibility.exclude(),
+        visibility.force_include(),
+    ])
+    .to_string()
+    .into()
+}
+
 /// A checkout and local owner under one index policy. Commits are shared across
-/// checkout registrations for the same owner, project prefix and policy.
+/// checkout registrations for the same owner, project prefix, policy and source selection.
+///
+/// The policy names what a file's rows are derived under. The source selection decides
+/// which files a generation holds and no row of them: a checkout compares its files with
+/// the generation it replaces, and a commit, which is written once, is kept per selection.
 #[derive(Debug, Clone)]
 pub struct RepositoryView {
     store: Arc<RepositoryContent>,
@@ -276,6 +293,7 @@ pub struct RepositoryView {
     capacity: Option<Arc<dyn WorkCapacity>>,
     common: Arc<Path>,
     scope: Arc<[u8]>,
+    selection: Arc<str>,
     registration: [u8; 16],
     contexts: Arc<Mutex<BTreeMap<usize, ContextRow>>>,
 }
@@ -317,6 +335,7 @@ impl RepositoryView {
             capacity: None,
             common: Arc::clone(&location.common),
             scope: scope.into(),
+            selection: commit_selection(&SourceVisibility::default()),
             registration,
             contexts: Arc::default(),
         })
@@ -328,6 +347,16 @@ impl RepositoryView {
     pub fn with_files(&self, files: Arc<crate::FileProgress>, step: crate::WriteStep) -> Self {
         Self {
             files: Some((files, step)),
+            ..self.clone()
+        }
+    }
+
+    /// This view over the commits retained with the files `visibility` admits. A view that
+    /// names no source policy reads those of the default one.
+    #[must_use]
+    pub fn selecting(&self, visibility: &SourceVisibility) -> Self {
+        Self {
+            selection: commit_selection(visibility),
             ..self.clone()
         }
     }
@@ -516,11 +545,23 @@ impl RepositoryView {
     pub fn commit_position(&self, oid: &str) -> Result<Option<i64>, RiftError> {
         self.read("read commit position", |db| {
             db.query_row(
-                "SELECT position FROM repo_commits WHERE scope=?1 AND oid=?2",
-                params![self.scope.as_ref(), oid],
+                "SELECT position FROM repo_commits WHERE scope=?1 AND selection=?2 AND oid=?3",
+                params![self.scope.as_ref(), self.selection, oid],
                 |row| row.get(0),
             )
             .optional()
+        })
+    }
+
+    /// Whether commits are retained under other source selections and none under this one.
+    pub(crate) fn retains_other_selections_alone(&self) -> Result<bool, RiftError> {
+        self.read("read retained source selections", |db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM repo_commits WHERE scope=?1)
+                    AND NOT EXISTS(SELECT 1 FROM repo_commits WHERE scope=?1 AND selection=?2)",
+                params![self.scope.as_ref(), self.selection],
+                |row| row.get(0),
+            )
         })
     }
 
@@ -537,8 +578,9 @@ impl RepositoryView {
     fn committed(&self, db: &Connection, oid: &str) -> rusqlite::Result<Option<GenerationHead>> {
         db.query_row(
             "SELECT g.id,g.revision,g.git_commit FROM repo_commits c
-            JOIN repo_generations g ON g.id=c.generation WHERE c.scope=?1 AND c.oid=?2",
-            params![self.scope.as_ref(), oid],
+            JOIN repo_generations g ON g.id=c.generation
+            WHERE c.scope=?1 AND c.selection=?2 AND c.oid=?3",
+            params![self.scope.as_ref(), self.selection, oid],
             head,
         )
         .optional()

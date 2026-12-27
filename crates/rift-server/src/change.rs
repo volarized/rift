@@ -396,6 +396,24 @@ impl WorkingFile {
 }
 
 impl Side<'_> {
+    /// The compared paths below `folder`.
+    fn paths_below(&self, folder: &ProjectPath) -> impl Iterator<Item = &String> {
+        let prefix = format!("{}/", folder.as_str());
+        self.paths
+            .range(prefix.clone()..)
+            .take_while(move |path| path.starts_with(&prefix))
+    }
+
+    /// Whether `warning` names a compared path, or a closed folder that holds one.
+    fn warns_of_compared(&self, warning: &rift_index::WorkspaceIndexWarning) -> bool {
+        self.paths.contains(warning.path().as_str())
+            || matches!(
+                warning,
+                rift_index::WorkspaceIndexWarning::UnreadableFolder(folder)
+                    if self.paths_below(folder).next().is_some()
+            )
+    }
+
     fn covers(&self, row: &Row<'_>, coverage: &Coverage) -> bool {
         let index = self.index.index();
         !coverage.unknown
@@ -460,6 +478,14 @@ impl Side<'_> {
                 .collect(),
             unknown: false,
         };
+        // A closed folder is named itself, and none of its files is known to be gone.
+        coverage.paths.extend(
+            index
+                .denied_paths()
+                .flat_map(|folder| self.paths_below(folder))
+                .map(|path| ProjectPath::new(path.clone()))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
         if let Some(selected) = &self.selected {
             coverage.paths.extend(
                 selected
@@ -1123,7 +1149,7 @@ pub fn search_change(
                 .index()
                 .warnings()
                 .iter()
-                .filter(|warning| side.paths.contains(warning.path().as_str())),
+                .filter(|warning| side.warns_of_compared(warning)),
         ));
     }
     warn_comparison(complete);

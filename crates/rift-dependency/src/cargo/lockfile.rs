@@ -9,8 +9,8 @@ use crate::manifest::StaticFileFailure;
 pub(super) const GIT_SOURCE_PREFIX: &str = "git+";
 
 /// The `Cargo.lock` document, the fields the static context reads.
-#[derive(Deserialize)]
-pub(super) struct Lockfile {
+#[derive(Debug, Deserialize, PartialEq)]
+pub(crate) struct Lockfile {
     #[serde(default)]
     pub(super) package: Vec<LockedPackage>,
 }
@@ -19,7 +19,7 @@ pub(super) struct Lockfile {
 ///
 /// A package without `source` is a workspace member or a path dependency; the lockfile
 /// does not tell the two apart, so the manifests' dependency tables decide.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 pub(super) struct LockedPackage {
     pub(super) name: String,
     pub(super) version: String,
@@ -27,7 +27,7 @@ pub(super) struct LockedPackage {
 }
 
 /// Parses `Cargo.lock` bytes, naming the parser's message when they are not its document.
-pub(super) fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
+pub(crate) fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
     toml::from_slice(bytes).map_err(|error| {
         StaticFileFailure::unparsable(CARGO_LOCK_FILE_NAME, error.message().to_owned())
     })

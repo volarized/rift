@@ -269,7 +269,8 @@ The server walks `force_include` subtrees a second time without consulting repos
 rules, spending the same `files` budget as the first walk.
 
 `.git`, `.rift`, and `target` stay invisible whatever this table says: no `include`, `exclude`,
-`force_include`, or `.gitignore` entry can make the server serve them.
+`force_include`, or `.gitignore` entry can make the server serve them. `.git` and `.rift` match in
+any letter case, `target` only as written.
 
 `files` bounds how many files the index holds, 1000 to 5000000, and `workspace_size` bounds the
 bytes they hold together, 16mb to 64gb. The server refuses to index a workspace past either bound
@@ -1154,11 +1155,14 @@ max_depth = 512
 - `max_syntax_elements` bounds the syntax elements one source produces, 1 to 100000000
 - `max_depth` bounds how deep one source's syntax tree nests, 1 to 65536
 
-A source past any bound is left out of the index while the rest of the workspace serves: a
-generated file of deeply nested literals answers no [`search`](/docs/mcp#tool-search), and
-every other file still does. The server records each such file under
-`rift server logs --component index`, with the path and the bound it crossed. Raise that key to
-index the file.
+A source whose syntax tree is past `max_syntax_elements` or `max_depth` is left out of the index
+while the rest of the workspace serves: a generated file of deeply nested literals answers no
+[`search`](/docs/mcp#tool-search), and every other file still does. A source whose tree fits,
+but whose declarations and references take more than these bounds allow, keeps its text and
+leaves out its declarations: `search` finds it by its text alone.
+[`large_files`](#search) decides what stays of a source past `max_file`. The server records each
+such file under `rift server logs --component index`, with the path and the bound it crossed.
+Raise that key to index the file in full.
 
 <VersionBadge version="v0.0.66" languages={["Angular"]} />
 
