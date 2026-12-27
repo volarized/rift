@@ -276,7 +276,7 @@ in_parts! {
     rust_checkouts_read_the_declarations_of_one_type_from_both_layers:
         compare(&RUST) in first second third fourth fifth;
     typescript_checkouts_read_the_declarations_of_one_type_from_both_layers:
-        compare(&TYPESCRIPT) in first second;
+        compare(&TYPESCRIPT) in first second third;
     python_checkouts_read_the_declarations_of_one_type_from_both_layers:
         compare(&PYTHON) in first second;
 }

@@ -2666,26 +2666,26 @@ in_parts! {
     a_shared_store_follows_typescript_files_that_follow_an_edit:
         compare_shared(&TYPESCRIPT_FOLLOWERS) in first second third fourth fifth;
     a_shared_store_follows_python_files_that_follow_an_edit:
-        compare_shared(&PYTHON_FOLLOWERS) in first second third;
+        compare_shared(&PYTHON_FOLLOWERS) in first second third fourth fifth;
     a_shared_store_follows_rows_that_read_alike:
-        compare_shared(&PYTHON_LIKE_ROWS) in first second third;
+        compare_shared(&PYTHON_LIKE_ROWS) in first second third fourth fifth;
     a_shared_store_follows_the_rows_of_large_files:
         compare_shared_large(&PYTHON_LIKE_ROWS) in first second third fourth fifth sixth seventh
             eighth ninth tenth eleventh twelfth thirteenth;
     a_shared_store_follows_several_edits_of_large_files:
         compare_shared_large_chain(&PYTHON_LIKE_ROWS) in first second third;
     a_shared_store_follows_the_edits_of_angular_checkouts:
-        compare_shared(&ANGULAR) in first second;
+        compare_shared(&ANGULAR) in first second third fourth;
     rust_checkouts_read_as_a_whole_build:
         compare(&RUST) in first second third fourth fifth sixth seventh;
     python_checkouts_read_as_a_whole_build:
         compare(&PYTHON) in first second third fourth fifth;
     python_checkouts_of_a_named_import_root_read_as_a_whole_build:
-        compare(&PYTHON_ROOT) in first second;
+        compare(&PYTHON_ROOT) in first second third;
     typescript_checkouts_read_as_a_whole_build:
         compare(&TYPESCRIPT) in first second third fourth;
     angular_checkouts_read_as_a_whole_build:
-        compare(&ANGULAR) in first second;
+        compare(&ANGULAR) in first second third fourth;
     rust_checkouts_whose_unchanged_files_follow_an_edit_read_as_a_whole_build:
         compare(&RUST_FOLLOWERS) in first second third fourth fifth sixth seventh eighth ninth;
     typescript_checkouts_whose_unchanged_files_follow_an_edit_read_as_a_whole_build:
@@ -2697,7 +2697,7 @@ in_parts! {
     typescript_checkouts_keep_the_names_of_a_moved_function:
         compare(&TYPESCRIPT_REEXPORTS) in first second third fourth;
     python_checkouts_keep_the_names_of_a_moved_function:
-        compare(&PYTHON_REEXPORTS) in first second;
+        compare(&PYTHON_REEXPORTS) in first second third;
 }
 
 /// The first edit of these trees that changes a file. [`RUST`] is compared with every edit.
