@@ -32,6 +32,8 @@
 #[cfg(unix)]
 #[path = "mcp_proxy/dependency_query.rs"]
 mod dependency_query;
+#[path = "mcp_proxy/project_folders.rs"]
+mod project_folders;
 #[path = "mcp_proxy/project_profiles.rs"]
 mod project_profiles;
 use crate::global_api;
@@ -1266,6 +1268,68 @@ async fn assert_proxy_texts(
     } else {
         assert_eq!(text_of(all_result)?, text_of(text_result)?, "{request}");
     }
+    Ok(())
+}
+
+/// `page` applies to every symbol of an `edges` list: a symbol with fewer pages answers empty
+/// lists with its totals, and the others answer their page.
+#[tokio::test]
+async fn an_edges_list_answers_a_page_that_one_symbol_does_not_have() -> TestResult {
+    let directory = laid_out_workspace(
+        &[
+            (
+                "flow.mjs",
+                "export function entry() { finish(); }\nexport function again() { finish(); }\nfunction finish() {}\n",
+            ),
+            ("other.mjs", "export function other() {}\n"),
+        ],
+        "",
+    )?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = FailureWindow::begin(root);
+    let client = proxy_client(root).await?;
+    await_workspace_ready(&client).await?;
+    workspace_client::captured_seed(&client, "entry", "flow.mjs").await?;
+    workspace_client::captured_seed(&client, "other", "other.mjs").await?;
+    let request = |page: u64| {
+        json!({
+            "symbol": [
+                "rift://symbol/javascript/flow#finish",
+                "rift://symbol/javascript/other#other",
+            ],
+            "direction": "in", "max_results": 1, "page": page,
+        })
+    };
+    let first = proxied_call(&client, "edges", &request(1)).await?;
+    let pages = |answer: &serde_json::Value, index: usize| {
+        answer["symbols"][index]["pages"]
+            .as_u64()
+            .ok_or_else(|| format!("the answer counts its pages: {answer}"))
+    };
+    let (long, short) = (pages(&first, 0)?, pages(&first, 1)?);
+    assert!(long > short, "{first}");
+    for page in [short + 1, long + 1] {
+        let answer = proxied_call(&client, "edges", &request(page)).await?;
+        for (index, last) in [long, short].into_iter().enumerate() {
+            let entry = &answer["symbols"][index];
+            assert_eq!(entry["page"], page, "{answer}");
+            assert_eq!(entry["pages"], last, "{answer}");
+            let incoming = &entry["edges"]["in"];
+            assert_eq!(
+                incoming["total"], first["symbols"][index]["edges"]["in"]["total"],
+                "{answer}"
+            );
+            assert_eq!(
+                incoming["items"].as_array().map(Vec::len),
+                Some(usize::from(page <= last)),
+                "{answer}"
+            );
+            assert_eq!(incoming.get("first").is_some(), page <= last, "{answer}");
+        }
+    }
+    client.cancel().await?;
+    failure_window.passed();
     Ok(())
 }
 

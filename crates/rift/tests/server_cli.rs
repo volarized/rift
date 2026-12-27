@@ -1,14 +1,15 @@
 //! Real-binary contract of `rift server start|stop|restart|status`.
 //!
 //! Every test drives the compiled `rift` binary against a throwaway
-//! workspace fixture, whose server binds a port the operating system assigned
-//! rather than the first free port of the default range concurrent suites
-//! share. The `election` nextest group admits one of these tests at a time.
+//! workspace fixture, whose server binds a port of its own rather than the
+//! first free port of the default range concurrent suites share. The
+//! `election` nextest group admits one of these tests at a time.
 //! Each fixture's `rift.toml` accepts a 60-second idle timeout as an
 //! orphan-safety net, and a drop guard stops any server a failed test leaves
 //! behind.
 
 use crate::harness;
+use crate::serving_port::assigned_port;
 use crate::test_case;
 use crate::workspace_client::query;
 
@@ -149,18 +150,6 @@ fn workspace_with_tables(tables: &str, keys: &str) -> TestResult<tempfile::TempD
         format!("{tables}[server]\nidle_timeout = \"60s\"\n{keys}"),
     )?;
     Ok(directory)
-}
-
-/// A loopback port the operating system assigned a moment ago and released.
-///
-/// Nextest runs each test in its own process, in parallel, and a server on the
-/// default range binds its first free port, so servers from concurrent suites
-/// hand ports between them; a fixture pins a port of its own instead.
-fn assigned_port() -> TestResult<u16> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
 }
 
 /// Holds one port the server may select, so foreground serving exits at bind.
@@ -3399,8 +3388,8 @@ fn stop_without_a_server_reports_and_discards_stale_state() -> TestResult {
     Ok(())
 }
 
-/// A server that fails at startup exits before publishing: the start reports the
-/// exited child's pid and points at the stderr file that holds the refusal.
+/// A server that fails at startup exits before it listens: the start reports the failure the
+/// server wrote to its stderr file, here the port another process holds.
 #[test]
 fn start_reports_a_server_that_exits_before_publishing() -> TestResult {
     let held = held_port_in_range()?;
@@ -3417,7 +3406,13 @@ fn start_reports_a_server_that_exits_before_publishing() -> TestResult {
         stdout_of(&started)
     );
     assert!(stderr.contains("server_start_failed"), "{stderr:?}");
-    assert!(stderr.contains("exited before publishing"), "{stderr:?}");
+    let port = held.local_addr()?.port();
+    assert!(
+        stderr.contains(&format!(
+            "exited before it was listening: port {port} on 127.0.0.1 is in use"
+        )),
+        "{stderr:?}"
+    );
     assert!(
         !document_path(root).exists(),
         "the failed server published nothing"

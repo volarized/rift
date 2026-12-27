@@ -19,7 +19,16 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 )
 
 from rift_dev import trace
-from rift_dev.nextest_run import EVIDENCE, ArtifactStore, RequestEvidence
+from rift_dev.nextest_run import (
+    EVIDENCE,
+    IN_FLIGHT_MESSAGE,
+    ArtifactStore,
+    CaseIdentity,
+    Outcome,
+    RequestEvidence,
+    TestEvent,
+    pace,
+)
 
 
 class _WindowsAcceptError(OSError):
@@ -106,6 +115,54 @@ class RequestAccountingTests(unittest.TestCase):
                     for request in (abandoned, *failed_requests, strict_request)
                 ],
             )
+
+
+class StoppedCaseTests(unittest.TestCase):
+    def test_a_stopped_case_reports_pauses_its_kept_records_no_longer_show(
+        self,
+    ) -> None:
+        second = 1_000_000_000
+        case = CaseIdentity(binary="b", test="t", full_name="b::t", selected=True)
+        stopped = TestEvent(
+            type="test",
+            event="failed",
+            name="b::t",
+            reason="time limit exceeded",
+        )
+        outcome = Outcome(case=case, started=True, result=stopped)
+        resource = (
+            ("nextest.run_id", "00000000-0000-0000-0000-000000000001"),
+            ("nextest.binary_id", "b"),
+            ("nextest.test_name", "t"),
+            ("nextest.attempt", "1"),
+            ("nextest.total_attempts", "1"),
+            ("test.case.name", "attempt"),
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "telemetry.jsonl.gz"
+            with closing(ArtifactStore(path, {"b::t": outcome})) as artifact:
+                times = (0, 1, 41, *[42] * trace.CASE_LOGS_MAX)
+                records = [(at, f"at {at}") for at in times]
+                # A timer writes this one while an operation is open, also in a case that
+                # hangs.
+                records.insert(2, (20, IN_FLIGHT_MESSAGE))
+                for at, body in records:
+                    artifact.observe(
+                        trace.LogEntry(at * second, "INFO", body, (), resource, "", "")
+                    )
+            held = artifact.telemetry([outcome])["b::t"]
+            lines = pace(artifact.stopped["b::t"], 60.0)
+
+        self.assertEqual({entry.body for entry in held.logs}, {"at 42"})
+        self.assertEqual(
+            lines,
+            [
+                "stopped after 60.0 s with 20003 log records from 1970-01-01 00:00:00.000Z to 1970-01-01 00:00:42.000Z",
+                "no log record for 40.000 s after 1970-01-01 00:00:01.000Z at 1",
+                "no log record for 1.000 s after 1970-01-01 00:00:41.000Z at 41",
+                "no log record for 1.000 s after 1970-01-01 00:00:00.000Z at 0",
+            ],
+        )
 
 
 def _post(endpoint: str, path: str, body: bytes) -> int:

@@ -66,9 +66,7 @@ fn add_worktree(main: &Path, parent: &Path, number: usize) -> TestResult<PathBuf
 
 /// Configures the repository at `main`; `workspaces` of `None` keeps the default limit.
 fn configure_repository(main: &Path, workspaces: Option<usize>) -> TestResult {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
+    let port = crate::serving_port::assigned_port()?;
     let limit = workspaces.map_or_else(String::new, |count| format!("workspaces = {count}\n"));
     std::fs::write(
         main.join("rift.toml"),

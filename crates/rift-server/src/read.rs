@@ -1754,8 +1754,15 @@ impl ReadService {
         }
     }
 
+    /// Whether this service answers from the staged files.
+    #[must_use]
+    pub const fn serves_staged(&self) -> bool {
+        self.source_state.cached
+    }
+
     /// Refuses a requested `revision` this service does not serve. A git reference is
-    /// honored by building the service at the commit it resolves to; a commit or a tree
+    /// honored by building the service at the commit it resolves to, and the staged files by
+    /// building it from the Git index; a commit or a tree
     /// must equal the one this service captured; a release names no project tree.
     ///
     /// # Errors
@@ -1769,6 +1776,7 @@ impl ReadService {
         let accepted = match requested.point() {
             RevisionPoint::Reference(_) => self.revision.is_some(),
             RevisionPoint::Commit(_) | RevisionPoint::Tree(_) => requested == &served,
+            RevisionPoint::Staged => self.serves_staged(),
             RevisionPoint::Release(..) => false,
         };
         if accepted {
@@ -1841,7 +1849,7 @@ impl ReadService {
         if git || self.revision.is_some() {
             return errors::server::read_invalid()
                 .field("scope")
-                .violation(CURRENT_TREE_ALONE)
+                .violation(LOCAL_SCOPE_NEEDED)
                 .fail();
         }
         Ok(())
@@ -1905,14 +1913,22 @@ pub fn accept_page(page: u64) -> Result<(), RiftError> {
 
 const _: () = assert!(PAGE_LIMIT_MAX <= usize::MAX as u64);
 
-/// Whether a request's `revision` names a git commit or reference: the revisions a read
-/// answers from a committed snapshot, which serves no package fact and no engine.
+/// Whether a request's `revision` names a git commit, a reference or the staged files: the
+/// states a read answers from a snapshot of its own, which serves no package fact and no
+/// engine.
 pub(crate) fn is_git_revision(revision: Option<&Revision>) -> bool {
-    revision.is_some_and(|revision| revision.git_revision().is_some())
+    revision.is_some_and(|revision| {
+        revision.git_revision().is_some() || revision.point() == RevisionPoint::Staged
+    })
 }
 
-/// Why a read refuses a `scope` past `local`, or a `packages` argument, beside a revision.
-pub(crate) const CURRENT_TREE_ALONE: &str = "package facts are served for the current tree alone";
+/// Why a read refuses a `packages` argument beside a revision.
+const CURRENT_TREE_ALONE: &str = "package facts are served for the current tree alone";
+
+/// Why a read refuses a `scope` past `local` beside a revision or a comparison. The scope can
+/// come from `[search] default_scope`, so the text says which one to name.
+pub(crate) const LOCAL_SCOPE_NEEDED: &str = "package facts are served for the current tree alone; \
+     at a revision, in staged files or in a comparison name the scope `local`";
 
 /// Why a `local` read refuses a `packages` argument.
 const LOCAL_SCOPE_ALONE: &str = "the local scope reads the project alone";

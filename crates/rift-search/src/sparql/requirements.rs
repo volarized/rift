@@ -98,6 +98,13 @@ impl AdjacencySelection {
         self.occurrences.is_none_or(|usage| usage.enclosing)
     }
 
+    /// Whether every step goes from a symbol to what it uses.
+    fn follows_outgoing(&self) -> bool {
+        std::iter::once(&self.first_step)
+            .chain(&self.steps)
+            .all(|step| step.direction == TraversalDirection::Out)
+    }
+
     /// Whether path positions require different acquisition operations.
     #[must_use]
     pub fn has_distinct_steps(&self) -> bool {
@@ -129,12 +136,16 @@ impl GraphQuery {
         if !self.reads_base() {
             return None;
         }
-        if let Query::Describe(query) = self.query()
+        // The parser projects the body of every query, also one that is left out. A query that
+        // names the local graph reads the project, also under a package in its context.
+        if !self.names_local_graph()
+            && let Query::Describe(query) = self.query()
             && let QueryExpression::Extend {
                 inner,
                 expression: Expression::NamedNode(target),
                 ..
             } = &query.pattern
+            && let QueryExpression::Project { inner, .. } = inner.as_ref()
             && matches!(inner.as_ref(), QueryExpression::Bgp { patterns } if patterns.is_empty())
             && rift_protocol::identity::SymbolAddress::parse(target.as_str()).is_ok()
         {
@@ -233,6 +244,39 @@ impl GraphQuery {
             SymbolSelection::All
         };
         Some(SyntaxSelection { symbols, source })
+    }
+
+    /// The one symbol whose own facts answer the query.
+    #[must_use]
+    pub fn selected_symbol(&self) -> Option<&str> {
+        let selection = self
+            .syntax_element_selection()
+            .map(|selected| selected.symbols)
+            .or_else(|| self.history_selection())
+            .or_else(|| self.symbol_selection());
+        match selection {
+            Some(SymbolSelection::Identified(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether a query under a package reads the release alone, apart from its services: it
+    /// asks for the facts of one symbol, or follows the outgoing edges of one.
+    ///
+    /// Any other pattern also reads the project: its symbols and edges, the packages its
+    /// manifests name, and for an incoming edge its uses of the symbol.
+    #[must_use]
+    pub fn reads_release_alone(&self) -> bool {
+        if !self.reads_base() {
+            return true;
+        }
+        if self.names_local_graph() || self.reads_package_namespaces() {
+            return false;
+        }
+        self.adjacency_selection().map_or_else(
+            || self.semantic_inventory().is_none() && self.selected_symbol().is_some(),
+            |walk| walk.follows_outgoing(),
+        )
     }
 
     /// Finds a statically anchored path or physical usage selection.

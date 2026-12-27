@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
-use rift_protocol::context::PublicationAgreement;
+use rift_protocol::context::{PublicationAgreement, ReadContext};
+use rift_protocol::identity::context_owner;
 use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult};
 use rift_protocol::read::{
     ReadWarning, SearchParams, SearchParamsTarget, SearchResult, SearchScope,
@@ -14,14 +15,16 @@ use rift_protocol::read::{
 use rift_protocol::revision::Revision;
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::{CapturedView, CapturedViewId, SymbolUnavailableReason};
-use rift_search::sparql::{GraphDataset, GraphLimits, GraphQuery, QueryCancellation};
+use rift_search::sparql::{
+    GraphDataset, GraphLimits, GraphQuery, QueryCancellation, RetrievalSelection,
+};
 use rift_server::RetainedViewLimits;
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolRequestParams, CallToolResponse};
 
 use super::{RiftProxy, identity};
 use crate::output::{QueryDisplay, QueryOutput};
-use crate::server::candidates::{QueryPageOptions, collect_retrieval, page_not_kept, query_page};
+use crate::server::candidates::{QueryPageOptions, collect_retrieval, query_page, unkept_page};
 use crate::validation::ConfigurationState;
 
 const QUERY_WORKERS: usize = 2;
@@ -198,14 +201,23 @@ impl RiftProxy {
         )?;
         parameters.request(None)?;
         let default_context = parameters.context.clone();
+        let default_lacks_worktree = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("context"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(ReadContext::search_lacks_worktree);
         let limits = GraphLimits::default();
         let deadline = tokio::time::Instant::now() + self.forward_budget;
         let root = Arc::clone(&self.root);
         let parsed = tokio::time::timeout_at(
             deadline,
             self.query_routes.work(move || {
-                parsed_query(&root, &parameters.query, &limits)
-                    .map(|query| query.with_default_context(default_context.as_ref()))
+                parsed_query(&root, &parameters.query, &limits).map(|query| {
+                    query
+                        .with_default_lacking_worktree(default_lacks_worktree)
+                        .with_default_context(default_context.as_ref())
+                })
             }),
         )
         .await
@@ -213,6 +225,14 @@ impl RiftProxy {
         let Ok(query) = parsed else {
             return self.forward_read(request.clone()).await;
         };
+        // Under a package, a query can read the project as well. The backend would take the
+        // files of the main worktree for it.
+        if default_lacks_worktree
+            && !query.reads_release_alone()
+            && let Some(context) = &parameters.context
+        {
+            super::one_checkout(self.context_start(context)?).await?;
+        }
         let mut response = self.query_plan(request, query, limits, deadline).await?;
         if let Ok(CallToolResponse::Complete(result)) = &mut response {
             QueryOutput::take_display(&mut result.meta);
@@ -230,10 +250,15 @@ impl RiftProxy {
         let parameters: rift_protocol::query::QueryToolParams =
             serde_json::from_value(request.arguments.clone().unwrap_or_default().into())
                 .map_err(|error| query_failure(&error.to_string()))?;
+        self.accept_service_worktrees(&query).await?;
         // The project or profile the context names owns the read, also beside a package,
         // whose release that backend reads.
         let route = super::candidates::candidate_route(parameters.context.as_ref())?;
-        if let Some(backend) = identity::backend_key(&route) {
+        if let Some(backend) = identity::backend_key(&route)
+            && !self
+                .services_read_elsewhere(&query, parameters.context.as_ref())
+                .await?
+        {
             let mut dispatched = request.clone();
             dispatched.arguments.get_or_insert_default().insert(
                 "context".into(),
@@ -279,6 +304,75 @@ impl RiftProxy {
         crate::blocking::answering_until(deadline, evaluation)
             .await
             .ok_or_else(|| query_failure("combined retrieval exceeded its request deadline"))?
+    }
+
+    /// Accepts the services of `query` whose context needs a worktree and names none when the
+    /// repository they read has one checkout. That is the repository of the project the
+    /// service names, or else of the one the search argument names. A service under a package
+    /// needs none when it reads packages alone.
+    ///
+    /// Every route takes this check first: a backend resolves the context of a service itself,
+    /// and one without a worktree reads the main worktree there.
+    ///
+    /// # Errors
+    /// Returns `context_required` with one row per worktree for a repository with several
+    /// checkouts, and `context_project_unknown` for a project no registration names.
+    async fn accept_service_worktrees(&self, query: &GraphQuery) -> Result<(), RiftError> {
+        for service in query.retrieval_requests() {
+            let Some(own) = service
+                .context
+                .as_ref()
+                .filter(|_| service.context_lacks_worktree)
+            else {
+                continue;
+            };
+            if own.package().is_some() && reads_packages_alone(service, own) {
+                continue;
+            }
+            super::one_checkout(self.context_start(own)?).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether a service of `query` reads another project, profile or checkout than `context`,
+    /// the search argument. One call reads one checkout in the backend of a project or
+    /// profile, so the proxy reads the services of such a query one by one. A commit is the
+    /// same in every checkout of a repository. A package is not: a search under it reads the
+    /// live files of the worktree beside it.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::context::resolve_context`] for either context.
+    async fn services_read_elsewhere(
+        &self,
+        query: &GraphQuery,
+        context: Option<&ReadContext>,
+    ) -> Result<bool, RiftError> {
+        let Some(context) = context else {
+            return Ok(false);
+        };
+        for service in query.retrieval_requests() {
+            let Some(own) = &service.context else {
+                continue;
+            };
+            if (own.project(), own.profile()) != (context.project(), context.profile()) {
+                return Ok(true);
+            }
+            // One that needs a worktree and names none is accepted only where every checkout
+            // answers it alike.
+            let same_everywhere = own.revision().is_some() || service.context_lacks_worktree;
+            if same_everywhere || own.worktree() == context.worktree() {
+                continue;
+            }
+            // One checkout has two spellings, its Git name and its folder.
+            let start = self.context_start(context)?;
+            let called = context.clone().without_project();
+            let called = super::context_route(&start, called).await?;
+            let served = super::context_route(&start, own.clone().without_project()).await?;
+            if served != called {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn forward_query_to(
@@ -375,12 +469,23 @@ impl RiftProxy {
                     }
                 };
                 dataset.annotate_providers(&mut answer)?;
+                let retention = RetainedViewLimits::from(&configuration);
+                let options = QueryPageOptions {
+                    include: params.include,
+                    configuration: &configuration,
+                    page: params.page,
+                    max_results: params.max_results,
+                    warnings,
+                    display: QueryDisplay::for_answer(&answer),
+                };
+                if params.page > 1 {
+                    return Ok((unkept_page(&answer, options)?, None, retention));
+                }
                 let view = proxy_view(selected.iter().filter_map(|result| result.view.as_ref()))?;
                 if cancellation.is_cancelled() {
                     return errors::search::query_cancelled().fail();
                 }
-                let display = QueryDisplay::for_answer(&answer);
-                let bytes = serde_json::to_vec(&(&answer, &warnings, &display))
+                let bytes = serde_json::to_vec(&(&answer, &options.warnings, &options.display))
                     .map_err(encoding_failure)?;
                 let retained = RetainedAnswer {
                     key,
@@ -388,23 +493,8 @@ impl RiftProxy {
                     view: view.clone(),
                     bytes: bytes.into(),
                 };
-                let page = query_page(
-                    &view,
-                    &answer,
-                    QueryPageOptions {
-                        include: params.include,
-                        configuration: &configuration,
-                        page: params.page,
-                        max_results: params.max_results,
-                        warnings,
-                        display,
-                    },
-                )?;
-                Ok((
-                    page,
-                    Some(retained),
-                    RetainedViewLimits::from(&configuration),
-                ))
+                let page = query_page(Some(&view), &answer, options)?;
+                Ok((page, Some(retained), retention))
             })
             .await?;
         if let Some(retained) = retained {
@@ -458,8 +548,10 @@ impl RiftProxy {
     ) -> Result<Result<Vec<Box<SearchResult>>, Box<Response>>, RiftError> {
         let mut selected = Vec::new();
         let mut publication = PublicationAgreement::default();
+        let staged = Revision::staged();
         for service in query.retrieval_requests() {
             let mut request = service.request.clone();
+            let mut reader = self;
             let route = if let Some(context) = &service.context {
                 rift_protocol::identity::candidate_context(Some(context))?;
                 let mut routed = producer_request("search_retrieval", &request)?;
@@ -473,13 +565,23 @@ impl RiftProxy {
                 let context = self.combined_context(&routed).await?;
                 // A release names no tree of the project, so a search under a package
                 // context reads the served files.
-                request.revision = context
-                    .commit
-                    .as_deref()
-                    .map(Revision::commit)
-                    .transpose()?;
-                if let Some(scope) = service.context.as_ref().and_then(owner_scope) {
-                    request.scope = scope;
+                request.revision = if context.value.staged() {
+                    Some(staged.clone())
+                } else {
+                    let commit = context.commit.as_deref();
+                    commit.map(Revision::commit).transpose()?
+                };
+                if let Some(backend) = service
+                    .context
+                    .as_ref()
+                    .and_then(|own| identity::backend_key(&context_owner(own)))
+                {
+                    reader = self
+                        .backends
+                        .get(&backend)
+                        .ok_or_else(|| self.registrations.refusal(&backend, "search", "scope"))?;
+                    let root = route.as_ref().and_then(|call| call.route.root());
+                    request.scope = reader.scope_in_project(service, root).await?;
                 }
                 route
             } else {
@@ -487,10 +589,10 @@ impl RiftProxy {
             };
             let producer = async {
                 if request.pattern.is_some() && request.scope == SearchScope::All {
-                    self.combined_pattern(&request).await
+                    reader.combined_pattern(&request).await
                 } else {
                     collect_retrieval(request.clone(), ProducerFailure::from, |request| {
-                        self.query_producer(request)
+                        reader.query_producer(request)
                     })
                     .await
                 }
@@ -499,7 +601,7 @@ impl RiftProxy {
                 Some(route) => super::CALL_ROUTE.scope(route, producer).await,
                 None => producer.await,
             };
-            let (result, observed) = match producer {
+            let (mut result, observed) = match producer {
                 Ok(Ok(result)) => result,
                 Ok(Err(reason)) => {
                     return Ok(Err(Box::new(render(QueryReadResult::Unavailable(reason)))));
@@ -510,16 +612,44 @@ impl RiftProxy {
             if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(Box::new(render(unavailable(reason.reason())))));
             }
+            // Each read of the staged files names a tree of its own: a later page finds the
+            // answer of its first page without it.
+            if request.revision.as_ref() == Some(&staged) {
+                result.revision = None;
+            }
             selected.push(result);
         }
         Ok(Ok(selected))
     }
 
+    /// The scope `service` reads in the project or profile this connection serves from `root`,
+    /// as a query of that project alone reads it: packages when the service, or else the
+    /// `[search] default_scope` of that project, selects them, and otherwise its own files.
+    async fn scope_in_project(
+        &self,
+        service: &RetrievalSelection,
+        root: Option<&Path>,
+    ) -> Result<SearchScope, RiftError> {
+        let scope = if service.names_scope() {
+            service.request.scope.clone()
+        } else {
+            let root = root.map_or_else(|| Arc::clone(&self.root), Arc::from);
+            self.query_routes
+                .work(move || {
+                    Ok(ConfigurationState::accept(&root)
+                        .search_configuration()
+                        .default_scope)
+                })
+                .await?
+        };
+        Ok(match scope {
+            SearchScope::Global | SearchScope::All => scope,
+            _ => SearchScope::Local,
+        })
+    }
+
     /// Pages the retained combined answer `key` names, at the revision its producers
-    /// currently serve in `context`; `None` when a first page has no retained answer.
-    ///
-    /// # Errors
-    /// Refuses a later page whose answer is not retained.
+    /// currently serve in `context`; `None` when no answer is retained.
     async fn retained_page(
         &self,
         key: &[u8],
@@ -527,15 +657,11 @@ impl RiftProxy {
         context: &rift_protocol::context::AnswerContext,
         revision: Option<&Revision>,
     ) -> Result<Option<Response>, RiftError> {
-        let continues = params.page > 1;
         // Producers that name no revision may have moved, so a first page reads them again.
-        if !continues && revision.is_none() {
+        if params.page == 1 && revision.is_none() {
             return Ok(None);
         }
         let Some((view, bytes)) = self.query_routes.retained(key, SystemTime::now()) else {
-            if continues {
-                return Err(page_not_kept(params.page));
-            }
             return Ok(None);
         };
         let (include, page, max_results) =
@@ -550,7 +676,7 @@ impl RiftProxy {
                 let (answer, warnings, display): (QueryAnswer, Vec<ReadWarning>, QueryDisplay) =
                     serde_json::from_slice(&bytes).map_err(encoding_failure)?;
                 query_page(
-                    &view,
+                    Some(&view),
                     &answer,
                     QueryPageOptions {
                         include,
@@ -668,18 +794,12 @@ impl RiftProxy {
     }
 }
 
-/// The scope of the registered project and the profile `context` names, whose backend a
-/// producer reads; `None` for the served project, which keeps the scope its service names.
-fn owner_scope(context: &rift_protocol::context::ReadContext) -> Option<SearchScope> {
-    use rift_protocol::identity::SymbolNamespace;
-    match rift_protocol::identity::context_owner(context) {
-        SymbolNamespace::NamedLocal { name } => Some(SearchScope::NamedLocal { name }),
-        SymbolNamespace::ProfileLocal { name } => Some(SearchScope::ProfileLocal { name }),
-        SymbolNamespace::NamedProfileLocal { project, name } => {
-            Some(SearchScope::NamedProfileLocal { project, name })
-        }
-        _ => None,
-    }
+/// Whether `service`, which reads `own`, reads packages and no file of a project. The scope
+/// of a service that leaves it to another project is known only there, so it counts as
+/// reading files.
+fn reads_packages_alone(service: &RetrievalSelection, own: &ReadContext) -> bool {
+    let known = service.names_scope() || identity::backend_key(&context_owner(own)).is_none();
+    known && service.request.scope == SearchScope::Global
 }
 
 /// Parses one statement and selects the workspace's `[search] default_scope` for every

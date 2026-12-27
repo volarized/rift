@@ -6842,7 +6842,7 @@ fn test_rust_local_return_receiver_uses_the_factory_declaration_scope() {
 }
 
 #[test]
-fn test_rust_local_receiver_depth_refuses_without_exhausting_the_pass() {
+fn test_rust_receiver_is_known_after_many_names_for_one_value() {
     use std::fmt::Write as _;
     let mut source =
         "struct Item; impl Item { fn read(&self) {} } fn root(item: &Item) {".to_owned();
@@ -6860,8 +6860,9 @@ fn test_rust_local_receiver_depth_refuses_without_exhausting_the_pass() {
         &[("src/lib.rs", &source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
     );
-    assert_eq!(calls(&result, "src/lib.rs").count(), 0);
-    assert!(result.unresolved_sites > 0);
+    let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1);
+    assert_eq!(target(found[0]), "rift://symbol/rust/fixture#Item/read");
 }
 
 #[test]

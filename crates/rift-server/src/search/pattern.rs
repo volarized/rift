@@ -52,7 +52,7 @@ impl Default for PatternBounds {
 }
 
 /// Why a `pattern` cannot stand beside a field the request also names: the fields that
-/// select another result set, and the ones naming a tree the trigram index does not hold.
+/// select another result set, and the ones naming other files than those on disk.
 /// `None` for a request naming no `pattern`.
 pub(super) fn pattern_conflict(params: &SearchParams) -> Option<RiftError> {
     params.pattern.as_ref()?;
@@ -67,11 +67,12 @@ pub(super) fn pattern_conflict(params: &SearchParams) -> Option<RiftError> {
         ),
         (
             params.change.is_some(),
-            "a comparison names committed revisions the trigram index does not hold",
+            "`change` answers changed symbols, and `pattern` answers text of the files on disk",
         ),
         (
             crate::read::is_git_revision(params.revision.as_ref()),
-            "the trigram index holds the current tree alone",
+            "a pattern matches the files on disk alone; search a revision or the staged files \
+             with `query`, or leave `revision` and `staged` out of the context",
         ),
     ];
     conflicts.into_iter().find_map(|(present, reason)| {

@@ -154,7 +154,7 @@ pub struct EdgePage {
     /// The number of edges in this direction.
     pub total: u64,
     /// The position of the first item of this page among all edges of the direction.
-    /// Absent on the first page.
+    /// Absent on the first page and on a page without edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 2_u64))]
     pub first: Option<u64>,
@@ -211,7 +211,8 @@ pub struct EdgeAt {
 }
 
 impl EdgesToolResult {
-    /// Whether the answer names the requested addresses in request order.
+    /// Whether the answer names the requested addresses in request order. A symbol with fewer
+    /// pages than the request asks for answers empty lists.
     #[must_use]
     pub fn is_valid_for_request(&self, params: &EdgesParams) -> bool {
         self.symbols.len() == params.symbol.as_slice().len()
@@ -219,6 +220,6 @@ impl EdgesToolResult {
                 .symbols
                 .iter()
                 .zip(&params.symbol)
-                .all(|(entry, symbol)| &entry.symbol == symbol && entry.page <= entry.pages)
+                .all(|(entry, symbol)| &entry.symbol == symbol)
     }
 }

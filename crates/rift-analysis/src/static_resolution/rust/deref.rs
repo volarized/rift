@@ -8,9 +8,8 @@ use rift_syntax::{
     StaticBindingKind, StaticCall, StaticCallee, StaticInherentImpl, SyntaxSymbol,
 };
 
-use super::receiver_depth::ReceiverDepth;
 use super::receivers::ArgumentSite;
-use super::references::{ReceiverOwner, callee_parameters, source_text};
+use super::references::{ReceiverOwner, call_arguments, callee_parameters, source_text};
 use super::{
     CallableReturn, Cell, DeclarationKey, Namespaces, Row, SelfKind, declaration_key, generic_end,
     is_type_binding, is_value_binding, record_declaration, self_kind,
@@ -169,9 +168,7 @@ impl<'source> Namespaces<'source> {
         wrapper: Target<'source>,
         member: &str,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<Target<'source>> {
-        let depth = depth.deeper();
         let key = declaration_key(wrapper.file.path.as_str(), wrapper.symbol);
         let selected = self.local_deref.get(&(key, false))?.as_ref()?;
         let mut path = self.key_path(wrapper)?;
@@ -196,7 +193,7 @@ impl<'source> Namespaces<'source> {
         if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
             return None;
         }
-        let (callee, declared) = self.call_in_crate(file, call, work, depth)?;
+        let (callee, declared) = self.call_in_crate(file, call, work)?;
         let returned = self.returned(declared, callee)?;
         let _ = path.pop();
         let (_, wrapper_module) = path.split_last()?;
@@ -211,9 +208,7 @@ impl<'source> Namespaces<'source> {
         }
         let parameter = matched_return_parameter(callee, &returned, selected, work)?;
         let argument = typed_argument(file, callee, call, parameter)?;
-        let ReceiverOwner::Target(target, _) =
-            self.receiver_owner_at_depth(file, argument, work, depth)?
-        else {
+        let ReceiverOwner::Target(target, _) = self.receiver_owner(file, argument, work)? else {
             return None;
         };
         record_declaration(target);
@@ -373,11 +368,7 @@ fn typed_argument(
     let (Some(index), None) = (positions.next(), positions.next()) else {
         return None;
     };
-    let (_, arguments) = file
-        .facts
-        .closure_calls()
-        .iter()
-        .find(|(range, _)| *range == call.range)?;
+    let arguments = call_arguments(file.facts.closure_calls(), call.range)?;
     let first = arguments.first()?;
     if arguments.len() != parameters.len()
         || between(file.document.source, call.callee_range.end, first.start)?.trim()

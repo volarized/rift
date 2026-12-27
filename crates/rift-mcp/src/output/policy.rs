@@ -4,14 +4,16 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolResult, ClientNotification, ClientRequest, CustomResult, JsonObject, ListToolsResult,
-    ProtocolVersion, ReadResourceResult, ResourceContents, ServerConfig, ServerResult,
+    CallToolResult, ClientNotification, ClientRequest, CustomResult, Extensions, JsonObject,
+    ListToolsResult, ProtocolVersion, ReadResourceResult, ResourceContents, ServerConfig,
+    ServerResult,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::{ErrorData, Service};
 use serde_json::json;
 
 use crate::checkout_watch::ListenStreams;
+use crate::http::{OUTPUT_HEADER, OUTPUT_TEXT};
 
 /// Cache lifetime of the server discovery and tool listing, in milliseconds.
 pub(crate) const LISTING_TTL_MS: u64 = 3_600_000;
@@ -224,6 +226,16 @@ pub enum OutputPolicy {
 }
 
 impl OutputPolicy {
+    /// The policy a request names in [`OUTPUT_HEADER`]. A request without that header, or one
+    /// that came over no HTTP connection, gets every representation.
+    pub(crate) fn requested(extensions: &Extensions) -> Self {
+        let text_alone = extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.headers.get(OUTPUT_HEADER))
+            .is_some_and(|value| value == OUTPUT_TEXT);
+        if text_alone { Self::Text } else { Self::All }
+    }
+
     /// One page of the tool listing, as this policy advertises it.
     ///
     /// `Text` removes `output_schema` from every tool and shortens each input schema to its

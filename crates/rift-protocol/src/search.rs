@@ -461,8 +461,9 @@ pub struct SearchParams {
     /// Double quotes keep a phrase together, and an identifier written
     /// inside a question reaches its declaration without being quoted. A query naming
     /// several terms ranks the remaining declarations carrying all of them before the ones
-    /// carrying some. Scoring is server-defined and comparable within one answer. With
-    /// `target: "commit"`, the text matches commit messages instead.
+    /// carrying some. Scoring is server-defined and comparable within one answer. At a git
+    /// `revision` and in the staged files, it matches declaration names and qualified names
+    /// alone. With `target: "commit"`, the text matches commit messages instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// A regex matched against the text of every indexed file, in the syntax of the Rust
@@ -475,9 +476,9 @@ pub struct SearchParams {
     /// by path, then offset. With a `scope` past `local`, the global index matches the
     /// pattern over the dependency packages' source too, and those hits carry `unit` in
     /// place of `path`. The server refuses `pattern` beside `query`, `traversal`,
-    /// `change`, and a git `revision`, and with `target: "documentation"`, and it refuses a pattern
-    /// whose compiled size, candidate rows, or verified bytes pass the `[search]` bounds,
-    /// naming the bound.
+    /// `change`, and a `revision` that names a commit or the staged files, and with
+    /// `target: "documentation"`, and it refuses a pattern whose compiled size, candidate rows,
+    /// or verified bytes pass the `[search]` bounds, naming the bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = SEARCH_PATTERN_CHARS_MAX))]
     pub pattern: Option<String>,

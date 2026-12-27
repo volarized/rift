@@ -22,7 +22,7 @@ pub enum FeedbackField {
 #[serde(deny_unknown_fields)]
 #[schemars(extend("rift:since" = "v0.0.79"))]
 #[schemars(example = serde_json::json!({
-    "text": "The contributions tool returned an empty result for a symbol it found.",
+    "text": "The symbols tool returned an empty result for a symbol that search found.",
     "include": ["os", "rift_version"]
 }))]
 pub struct FeedbackParams {

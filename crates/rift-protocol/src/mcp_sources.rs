@@ -227,7 +227,7 @@ pub struct SourceFailure {
     pub message: String,
 }
 
-/// One requested source and the page of its lines.
+/// One requested source and the page of its lines. A page past the last has no lines.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceLines {
@@ -238,12 +238,14 @@ pub struct SourceLines {
     pub context: Option<AnswerContext>,
     /// The file path, key or URL of the source.
     pub path: String,
-    /// One-based line where this page starts in the file.
+    /// One-based line where this page starts in the file. Absent past the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64))]
-    pub first_line: u64,
-    /// One-based line where this page ends in the file.
+    pub first_line: Option<u64>,
+    /// One-based line where this page ends in the file. Absent past the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1_u64))]
-    pub last_line: u64,
+    pub last_line: Option<u64>,
     /// The lines of this page, with their own line breaks and none after the last line.
     pub text: String,
     /// The page. Starts at 1.
@@ -254,8 +256,7 @@ pub struct SourceLines {
     pub pages: u64,
 }
 
-/// The code of each requested source, in request order. A source that ends before the requested
-/// page is left out.
+/// The code of each requested source, in request order.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("examples" = [
@@ -267,14 +268,14 @@ pub struct SourcesToolResult {
     /// several projects: then each entry names its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<AnswerContext>,
-    /// One entry for each requested address that has the requested page.
+    /// One entry for each requested address.
     #[schemars(length(min = 1, max = SOURCES_MAX))]
     pub sources: Vec<SourceEntry>,
 }
 
 impl SourceLines {
     /// The page `page` of `text`, which starts at line `first_line` of its file, at
-    /// `max_results` lines per page. A page after the last one is `None`.
+    /// `max_results` lines per page. A page after the last one has no lines.
     #[must_use]
     pub fn page_of(
         source: SourceAddress,
@@ -283,18 +284,14 @@ impl SourceLines {
         first_line: u64,
         page: u64,
         max_results: u64,
-    ) -> Option<Self> {
+    ) -> Self {
         let lines = text.split_inclusive('\n').collect::<Vec<_>>();
         let count = lines.len() as u64;
         let pages = count.div_ceil(max_results).max(1);
-        if page == 0 || page > pages {
-            return None;
-        }
-        let from = usize::try_from((page - 1).saturating_mul(max_results)).ok()?;
-        let to = usize::try_from(page.saturating_mul(max_results))
-            .unwrap_or(usize::MAX)
-            .min(lines.len());
-        let shown = lines.get(from..to).unwrap_or_default();
+        let index = |line: u64| usize::try_from(line).unwrap_or(usize::MAX).min(lines.len());
+        let from = index(page.saturating_sub(1).saturating_mul(max_results));
+        let to = index(page.saturating_mul(max_results));
+        let shown = &lines[from..to];
         let joined = shown.concat();
         let body = joined
             .strip_suffix("\r\n")
@@ -303,16 +300,17 @@ impl SourceLines {
             .to_owned();
         let first = first_line + from as u64;
         let last = first + (shown.len() as u64).saturating_sub(1);
-        Some(Self {
+        let exists = page <= pages;
+        Self {
             source,
             context: None,
             path,
-            first_line: first,
-            last_line: last,
+            first_line: exists.then_some(first),
+            last_line: exists.then_some(last),
             text: body,
             page,
             pages,
-        })
+        }
     }
 }
 
@@ -361,20 +359,21 @@ mod tests {
     fn a_page_holds_its_lines_without_the_last_line_break() {
         let page =
             |page, max| SourceLines::page_of(address("a"), "a".into(), "x\ny\r\nz\n", 5, page, max);
-        let first = page(1, 2).expect("page 1");
-        assert_eq!((first.first_line, first.last_line), (5, 6));
+        let first = page(1, 2);
+        assert_eq!((first.first_line, first.last_line), (Some(5), Some(6)));
         assert_eq!(first.text, "x\ny");
         assert_eq!(first.pages, 2);
-        let second = page(2, 2).expect("page 2");
-        assert_eq!((second.first_line, second.last_line), (7, 7));
+        let second = page(2, 2);
+        assert_eq!((second.first_line, second.last_line), (Some(7), Some(7)));
         assert_eq!(second.text, "z");
-        assert!(page(3, 2).is_none());
-        assert!(page(0, 2).is_none());
+        let past = page(3, 2);
+        assert_eq!((past.first_line, past.last_line), (None, None));
+        assert_eq!((past.text.as_str(), past.page, past.pages), ("", 3, 2));
     }
 
     #[test]
     fn an_entry_is_told_apart_by_its_fields() {
-        let lines = SourceLines::page_of(address("a"), "a".into(), "x\n", 1, 1, 10).expect("page");
+        let lines = SourceLines::page_of(address("a"), "a".into(), "x\n", 1, 1, 10);
         let answer = SourcesToolResult {
             context: None,
             sources: vec![
@@ -402,8 +401,9 @@ mod tests {
 
     #[test]
     fn an_empty_text_is_one_empty_page() {
-        let page = SourceLines::page_of(address("a"), "a".into(), "", 1, 1, 10).expect("page");
-        assert_eq!((page.first_line, page.last_line, page.pages), (1, 1, 1));
+        let page = SourceLines::page_of(address("a"), "a".into(), "", 1, 1, 10);
+        assert_eq!((page.first_line, page.last_line), (Some(1), Some(1)));
+        assert_eq!(page.pages, 1);
         assert_eq!(page.text, "");
     }
 }

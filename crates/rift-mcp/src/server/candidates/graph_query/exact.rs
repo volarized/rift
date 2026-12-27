@@ -12,8 +12,7 @@ use rift_protocol::symbol_read::{
     SYMBOL_MAX_RESULTS, SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason,
 };
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolNode, SymbolSelection,
-    SyntaxLocation,
+    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolNode, SyntaxLocation,
 };
 
 pub(super) struct ExactFacts {
@@ -54,18 +53,6 @@ impl ExactFacts {
     }
 }
 
-pub(super) fn selected_symbol(query: &GraphQuery) -> Option<&str> {
-    let selection = query
-        .syntax_element_selection()
-        .map(|selected| selected.symbols)
-        .or_else(|| query.history_selection())
-        .or_else(|| query.symbol_selection());
-    match selection {
-        Some(SymbolSelection::Identified(id)) => Some(id),
-        _ => None,
-    }
-}
-
 impl RiftMcp {
     pub(super) async fn acquire_exact_graph(
         &self,
@@ -75,7 +62,7 @@ impl RiftMcp {
         selected_owner: &SymbolNamespace,
         deadline: RequestDeadline,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
-        let Some(id) = selected_symbol(query) else {
+        let Some(id) = query.selected_symbol() else {
             return Ok(Ok(None));
         };
         if selected_owner.is_local() {

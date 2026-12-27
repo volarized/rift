@@ -122,6 +122,157 @@ fn a_sync_reports_the_counts_info_reads_afterwards() -> TestResult {
     Ok(())
 }
 
+/// How many of its worktrees `rift index info --worktrees` counts as indexed for the project
+/// at `row`, and the contexts of these worktrees.
+fn indexed_worktrees(row: &serde_json::Value) -> (Option<u64>, Vec<&str>) {
+    let trees = &row["worktrees"];
+    let indexed = trees["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["state"] == "indexed")
+                .filter_map(|item| item["context"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    (trees["indexed"].as_u64(), indexed)
+}
+
+/// Without a server, a plain sync marks the worktree it ran in as indexed: the main worktree,
+/// then a linked one. A later `--worktrees` skips both.
+#[test]
+fn a_plain_sync_marks_its_worktree_as_indexed() -> TestResult {
+    let (_directory, main, worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let info = || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        json(&rift(
+            &main,
+            home.path(),
+            &["index", "info", "--worktrees", "--json"],
+        )?)
+    };
+    json(&rift(&main, home.path(), &["index", "sync", "--json"])?)?;
+    let own = info()?;
+    assert_eq!(
+        indexed_worktrees(&own["projects"][0]),
+        (Some(1), vec!["worktree=."]),
+        "{own}"
+    );
+
+    json(&rift(
+        &worktrees[1],
+        home.path(),
+        &["index", "sync", "--json"],
+    )?)?;
+    let both = info()?;
+    assert_eq!(
+        indexed_worktrees(&both["projects"][0]),
+        (Some(2), vec!["worktree=.", "worktree=codex-1"]),
+        "{both}"
+    );
+
+    let rest = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
+    assert!(rest.status.success(), "{rest:?}");
+    let stderr = String::from_utf8(rest.stderr)?;
+    for name in [".", "codex-1"] {
+        assert!(
+            stderr.contains(&format!("Worktree {name} is indexed at HEAD ")),
+            "{name}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+/// A plain sync whose worktree state cannot be stored keeps its index and says why: on stderr,
+/// or in the JSON outcome. `--quiet` hides the line. A sync that names the worktree fails.
+#[test]
+fn a_plain_sync_keeps_its_index_when_the_state_cannot_be_stored() -> TestResult {
+    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    let state = main.join(".git/.rift");
+    std::fs::create_dir_all(&state)?;
+    std::fs::write(state.join("worktree-state"), "not a folder")?;
+    let unmarked = "The index is built, but its worktree is not marked as indexed: ";
+
+    for flag in [None, Some("--quiet"), Some("--json")] {
+        let mut arguments = vec!["index", "sync"];
+        arguments.extend(flag);
+        let synced = rift(&main, home.path(), &arguments)?;
+        assert!(synced.status.success(), "{synced:?}");
+        let stderr = String::from_utf8_lossy(&synced.stderr);
+        assert_eq!(
+            stderr.contains(unmarked),
+            flag.is_none(),
+            "{flag:?}: {stderr}"
+        );
+        if flag == Some("--json") {
+            let outcome = json(&synced)?;
+            assert_eq!(outcome["outcome"], "synced", "{outcome}");
+            assert!(outcome["unmarked"].is_string(), "{outcome}");
+        }
+    }
+
+    let named = rift(&main, home.path(), &["index", "sync", "--worktree", "."])?;
+    assert_eq!(named.status.code(), Some(1), "{named:?}");
+    Ok(())
+}
+
+/// A sync that names a worktree whose Git status cannot be read fails before it builds.
+#[test]
+fn a_worktree_sync_with_an_unreadable_status_fails_before_the_build() -> TestResult {
+    let (_directory, main, _worktrees) = repository_with_worktrees()?;
+    let home = tempfile::tempdir()?;
+    std::fs::write(main.join(".git/index"), "not a Git index")?;
+
+    let failed = rift(&main, home.path(), &["index", "sync", "--worktree", "."])?;
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("read working tree status"), "{stderr}");
+    let database = rift_index::DatabaseName::Index.path(&main.join(".git/.rift"));
+    assert!(!database.exists(), "no build started: {stderr}");
+    Ok(())
+}
+
+/// `rift index sync --projects` marks the main worktree of each registered repository as
+/// indexed.
+#[test]
+fn a_sync_of_every_project_marks_each_main_worktree_as_indexed() -> TestResult {
+    use rift_history::fixture::{commit_all, init};
+
+    let directory = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = directory.path().join("example-project");
+    let web = directory.path().join("web");
+    for (folder, function) in [(&root, "beacon"), (&web, "page")] {
+        std::fs::create_dir(folder)?;
+        init(folder);
+        std::fs::write(folder.join("lib.rs"), format!("pub fn {function}() {{}}\n"))?;
+    }
+    std::fs::write(root.join("rift.toml"), "[projects]\nweb = \"../web\"\n")?;
+    commit_all(&root, "add source");
+    commit_all(&web, "add source");
+
+    json(&rift(
+        &root,
+        home.path(),
+        &["index", "sync", "--projects", "--json"],
+    )?)?;
+    for folder in [&root, &web] {
+        let info = json(&rift(
+            folder,
+            home.path(),
+            &["index", "info", "--worktrees", "--json"],
+        )?)?;
+        assert_eq!(
+            indexed_worktrees(&info["projects"][0]),
+            (Some(1), vec!["worktree=."]),
+            "{info}"
+        );
+    }
+    Ok(())
+}
+
 /// The count the finished `docs` stage line of `stderr` names.
 fn docs_line_pages(stderr: &str) -> Option<u64> {
     let line = stderr
@@ -266,9 +417,7 @@ async fn info_map_and_server_status_agree_on_worktree_counts() -> TestResult {
 
     let (_directory, main, _worktrees) = repository_with_worktrees()?;
     let home = tempfile::tempdir()?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
+    let port = crate::serving_port::assigned_port()?;
     std::fs::write(
         main.join("rift.toml"),
         format!(
@@ -986,15 +1135,15 @@ fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_in
     let again = json(&rift(root, home.path(), &["index", "prune", "--json"])?)?;
     assert_eq!(again["revisions"], 0, "selected history stays: {again}");
 
-    let all = json(&rift(
+    let projects = json(&rift(
         root,
         home.path(),
-        &["index", "prune", "--all", "--json"],
+        &["index", "prune", "--projects", "--json"],
     )?)?;
-    assert_eq!(all["command"], "index prune");
-    assert_eq!(all["outcome"], "pruned_all", "{all}");
+    assert_eq!(projects["command"], "index prune");
+    assert_eq!(projects["outcome"], "pruned_projects", "{projects}");
     assert_eq!(
-        synced_scopes(&all),
+        synced_scopes(&projects),
         [
             (None, None, "pruned"),
             (None, Some("dev"), "pruned"),
@@ -1002,15 +1151,15 @@ fn prune_keeps_only_the_checkouts_unless_told_a_count_and_covers_every_served_in
             (Some("beta"), None, "pruned"),
             (Some("beta"), Some("dev"), "pruned"),
         ],
-        "{all}"
+        "{projects}"
     );
-    assert_eq!(all["failed"], 0, "{all}");
+    assert_eq!(projects["failed"], 0, "{projects}");
     Ok(())
 }
 
-/// Waits until the detached sync of the index at `root` published it and ended.
-fn wait_for_detached_sync(root: &Path, home: &Path) -> TestResult {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+/// Waits until the detached sync of the index at `root` published it and ended. Past
+/// `deadline`, fails with what the sync wrote to its log.
+fn wait_for_detached_sync(root: &Path, home: &Path, deadline: std::time::Instant) -> TestResult {
     loop {
         let info = json(&rift(root, home, &["index", "info", "--json"])?)?;
         if info["projects"][0]["symbols"].is_u64() && info["sync"] == "idle" {
@@ -1026,6 +1175,9 @@ fn wait_for_detached_sync(root: &Path, home: &Path) -> TestResult {
 
 #[test]
 fn a_detached_sync_indexes_no_more_revisions_than_its_flag_allows() -> TestResult {
+    // One deadline for both rounds, ahead of the minute after which nextest ends the test: a
+    // sync that failed is reported with its log.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     for scope in [&[][..], &["--projects"]] {
         let workspace = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
@@ -1043,7 +1195,7 @@ fn a_detached_sync_indexes_no_more_revisions_than_its_flag_allows() -> TestResul
         let detached = ["index", "sync", "--background", "--max-revisions", "1"];
         let launched = rift(root, home.path(), &[&detached, scope].concat())?;
         assert!(launched.status.success(), "{launched:?}");
-        wait_for_detached_sync(root, home.path())?;
+        wait_for_detached_sync(root, home.path(), deadline)?;
 
         let synced = json(&rift(root, home.path(), &["index", "sync", "--json"])?)?;
         assert_eq!(
@@ -1189,7 +1341,16 @@ fn sync_worktrees_skips_only_the_worktrees_that_match_their_files() -> TestResul
     for name in [".", "agent-a", "codex-1", "agent-b"] {
         assert!(stderr.contains(&skipped(name)), "{name}: {stderr}");
     }
-    assert!(stderr.starts_with("[rift][TIME] 📚 Indexing 0 worktrees of "));
+    assert!(
+        stderr.starts_with(
+            "[rift][TIME] 📚 Nothing to do: every selected worktree is indexed already\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8(second.stdout)?.trim_end(),
+        "Worktrees: 4/4 indexed"
+    );
 
     // A changed file leaves the head equal and the index stale: the worktree builds again.
     std::fs::write(
@@ -1261,6 +1422,15 @@ fn sync_worktrees_beyond_the_limit_prints_the_note_and_the_leaving_worktree() ->
              \x20 Or index a specific worktree by running (the oldest indexed worktree leaves the index):\n\n\
              \x20   rift index sync --worktree={older}\n"
         )
+    );
+    let again = rift(&main, home.path(), &["index", "sync", "--worktrees"])?;
+    assert!(again.status.success(), "{again:?}");
+    let stderr = as_documented(&String::from_utf8(again.stderr)?, directory.path())?;
+    assert!(
+        stderr.starts_with(
+            "[rift][TIME] 📚 Nothing to do: every selected worktree is indexed already\n"
+        ),
+        "{stderr}"
     );
     let output = rift(&main, home.path(), &["index", "sync", "--worktree", &older])?;
     assert!(output.status.success(), "{output:?}");

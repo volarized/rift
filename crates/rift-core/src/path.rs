@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::sync::Arc;
 
 use unicode_normalization::UnicodeNormalization;
@@ -24,6 +24,53 @@ pub fn without_verbatim_prefix(path: &Path) -> &Path {
             matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
         })
         .map_or(path, Path::new)
+}
+
+/// Whether `path`, which a request names, may be resolved on disk, decided from its text alone.
+///
+/// On Windows a path can name a folder of another computer, and resolving it contacts that
+/// computer. A path on a drive is resolved, and so is one on the network share of one of
+/// `roots`, the folders already served; a relative path stays on the volume of the current
+/// folder. Every other form is not resolved. Elsewhere a path names no computer, and every
+/// path is resolved.
+#[must_use]
+pub fn may_resolve<'a>(path: &Path, roots: impl IntoIterator<Item = &'a Path>) -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    match path_prefix(path) {
+        Some(prefix) => may_resolve_prefix(prefix, roots.into_iter().filter_map(path_prefix)),
+        None => !path.has_root(),
+    }
+}
+
+/// [`may_resolve`] for a path that starts with `prefix`, beside roots that start with `roots`.
+fn may_resolve_prefix<'a>(prefix: Prefix<'_>, roots: impl Iterator<Item = Prefix<'a>>) -> bool {
+    if matches!(prefix, Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+        return true;
+    }
+    let Some((host, share)) = network_share(prefix) else {
+        return false;
+    };
+    roots
+        .filter_map(network_share)
+        .any(|root| root.0.eq_ignore_ascii_case(host) && root.1.eq_ignore_ascii_case(share))
+}
+
+/// The host and the share `prefix` names; `None` for a prefix that names no network share.
+fn network_share(prefix: Prefix<'_>) -> Option<(&OsStr, &OsStr)> {
+    match prefix {
+        Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => Some((host, share)),
+        _ => None,
+    }
+}
+
+/// The Windows prefix `path` starts with; `None` on every other platform.
+fn path_prefix(path: &Path) -> Option<Prefix<'_>> {
+    match path.components().next()? {
+        Component::Prefix(prefix) => Some(prefix.kind()),
+        _ => None,
+    }
 }
 
 /// Whether one path component is a name no workspace read enters: `.git`, `.rift`, or `target`.
@@ -272,9 +319,53 @@ fn is_dot_segment(segment: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::hash::{Hash as _, Hasher as _};
+    use std::path::{Path, Prefix};
 
-    use super::{ProjectPath, SourcePath, is_ignored_workspace_name, without_verbatim_prefix};
+    use super::{
+        ProjectPath, SourcePath, is_ignored_workspace_name, may_resolve, may_resolve_prefix,
+        without_verbatim_prefix,
+    };
+
+    #[test]
+    fn a_path_is_resolved_on_a_drive_and_on_the_share_of_a_root() {
+        let host = OsStr::new("server");
+        let share = OsStr::new("projects");
+        let other = OsStr::new("other");
+        let drive = [Prefix::VerbatimDisk(b'C')];
+        let served = Prefix::VerbatimUNC(host, share);
+        let network = [Prefix::VerbatimDisk(b'C'), served];
+        let typed = [Prefix::UNC(OsStr::new("SERVER"), OsStr::new("Projects"))];
+        let cases: [(Prefix<'_>, &[Prefix<'_>], bool); 10] = [
+            (Prefix::Disk(b'D'), &drive, true),
+            (Prefix::VerbatimDisk(b'D'), &network, true),
+            (Prefix::UNC(host, share), &network, true),
+            (Prefix::VerbatimUNC(host, share), &typed, true),
+            (Prefix::UNC(host, share), &drive, false),
+            (Prefix::UNC(host, share), &[], false),
+            (Prefix::UNC(other, share), &network, false),
+            (Prefix::UNC(host, other), &network, false),
+            (Prefix::DeviceNS(OsStr::new("UNC")), &network, false),
+            (Prefix::Verbatim(OsStr::new("Volume")), &network, false),
+        ];
+        for (prefix, roots, resolved) in cases {
+            assert_eq!(
+                may_resolve_prefix(prefix, roots.iter().copied()),
+                resolved,
+                "{prefix:?} beside {roots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_without_a_prefix_is_resolved_when_relative_or_outside_windows() {
+        assert!(may_resolve(Path::new("agent-a"), []));
+        assert_eq!(
+            may_resolve(Path::new("/work/example-project"), []),
+            !cfg!(windows)
+        );
+    }
 
     #[test]
     fn a_verbatim_drive_path_has_its_ordinary_form_and_other_paths_stay() {

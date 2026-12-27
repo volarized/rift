@@ -1,6 +1,17 @@
 error_namespace! {
     server;
 
+    context_address_worktree {
+        message = "source address {address} names worktree {worktree}, but context {context} reads it in worktree {opened}",
+        action = "pass the context of the answer the address comes from, or leave worktree out of the address, and resend the request",
+        fields = {
+            address: required(string),
+            context: required(string),
+            opened: required(string),
+            worktree: required(string),
+        },
+    }
+
     context_invalid {
         message = "context is not key=value pairs joined by &: key {key}, violation {violation}",
         action = "correct the reported key and resend the request",
@@ -28,9 +39,18 @@ error_namespace! {
         },
     }
 
+    context_project_folder_missing {
+        message = "worktree {worktree} has no folder {folder}, which this project is read from",
+        action = "name a worktree that has the folder and resend the request",
+        fields = {
+            folder: required(string),
+            worktree: required(string),
+        },
+    }
+
     context_project_unknown {
-        message = "There is no project {project} registered in rift.toml. Registered projects are:\n\n{projects}",
-        action = "pass one of the listed context values, or leave project out for the served project, and resend the request",
+        message = "There is no project {project} registered in rift.toml. {projects}",
+        action = "leave project out for the served project, or name a registered one, and resend the request",
         fields = {
             project: required(string),
             projects: required(string),
@@ -207,6 +227,14 @@ error_namespace! {
         fields = {
             detail: required(string),
             operation: required(string),
+        },
+    }
+
+    read_source_conflict {
+        message = "source is in conflict and has no staged version: {path}",
+        action = "resolve the conflict and stage the file, or leave staged out to read the file on disk",
+        fields = {
+            path: required(string),
         },
     }
 

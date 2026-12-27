@@ -167,6 +167,7 @@ impl GetSize for SyntaxFacts {
             .static_facts
             .as_ref()
             .map_or(0, crate::StaticFacts::retained_bytes);
+        let (body_edit, tracker) = self.kept_body_edit.retained_size(tracker);
         (
             identity
                 .saturating_add(language)
@@ -180,7 +181,8 @@ impl GetSize for SyntaxFacts {
                 .saturating_add(markdown)
                 .saturating_add(self.invalid_declarations.retained_bytes())
                 .saturating_add(self.macro_invocation_ranges.retained_bytes())
-                .saturating_add(self.inner_attribute_ranges.retained_bytes()),
+                .saturating_add(self.inner_attribute_ranges.retained_bytes())
+                .saturating_add(body_edit),
             tracker,
         )
     }

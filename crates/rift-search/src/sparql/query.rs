@@ -226,16 +226,39 @@ impl GraphQuery {
         &self.admission.retrieval
     }
 
-    /// Selects the search argument for every service without its own `:context`.
+    /// Records whether the search argument needs a worktree and names none, for every service
+    /// without its own `:context`. Call it before [`Self::with_default_context`].
+    #[must_use]
+    pub fn with_default_lacking_worktree(mut self, lacks_worktree: bool) -> Self {
+        for selection in &mut self.admission.retrieval {
+            if selection.context.is_none() {
+                selection.context_lacks_worktree = lacks_worktree;
+            }
+        }
+        self
+    }
+
+    /// Selects the search argument for every service without its own `:context`. A service
+    /// whose own names no project reads the project of the argument, and its profile unless it
+    /// names one.
     #[must_use]
     pub fn with_default_context(
         mut self,
         context: Option<&rift_protocol::context::ReadContext>,
     ) -> Self {
         for selection in &mut self.admission.retrieval {
-            if selection.context.is_none() {
-                selection.context = context.cloned();
-            }
+            selection.context = match (selection.context.take(), context) {
+                (None, context) => context.cloned(),
+                (Some(own), Some(context)) if own.project().is_none() => {
+                    let profile = own.profile().or_else(|| context.profile());
+                    let profile = profile.map(str::to_owned);
+                    Some(
+                        own.with_project(context.project())
+                            .with_profile(profile.as_deref()),
+                    )
+                }
+                (own, _) => own,
+            };
         }
         self
     }

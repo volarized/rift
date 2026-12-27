@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use rift_syntax::{ShippedLanguage, SyntaxFacts};
 
+use crate::source::body_edit;
 use crate::{ArchiveMemberKind, IndexedFile, ModulePlacementInput};
 
 use super::{
@@ -326,10 +327,11 @@ fn reuse_preparation(
         {
             continue;
         }
-        let Some(shift) = source
-            .upgrade()
-            .and_then(|old| prior_facts.body_edit(&old, file.syntax(), file.source()))
-        else {
+        let edit = source.upgrade().and_then(|old| {
+            let before = (&prior_facts, old.as_str());
+            body_edit(before, (file.syntax(), file.source()))
+        });
+        let Some(shift) = edit else {
             rift_tracing::info!(
                 component = "analysis",
                 operation = "analysis.rust_module_cache",

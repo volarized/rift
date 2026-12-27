@@ -10,6 +10,7 @@
 //! `left_out_declaration_count()` and `syntax_limits()`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::module_edit::words;
 use super::{
@@ -629,6 +630,18 @@ impl SyntaxFacts {
             })
     }
 
+    /// The answer of `compare`, which asks [`Self::body_edit`] of `before` with these facts as
+    /// the new ones. It is kept for the next caller that comes with the same `before`, so the
+    /// steps that each ask it of one edit share one compare.
+    #[must_use]
+    pub fn body_edit_from(
+        &self,
+        before: &Arc<Self>,
+        compare: impl FnOnce() -> Option<EditShift>,
+    ) -> Option<EditShift> {
+        self.kept_body_edit.answer(before, compare)
+    }
+
     /// The declarations an edit from `old_source` to `new_source` touches, for a Rust file
     /// both parses read without an error. Every other declaration has the text it had, the
     /// same names, signature and visibility, and lies in items whose headers are as they
@@ -1085,7 +1098,7 @@ fn declares_alike(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::cell::Cell;
 
     use rift_core::ProjectPath;
 
@@ -1626,6 +1639,33 @@ mod tests {
         let after = BEFORE.replacen("second() {}", "second( {}", 1);
         let edit = facts(BEFORE).declaration_edit(BEFORE, &facts(&after), &after);
         assert_eq!(edit, None);
+    }
+
+    /// The answer belongs to one earlier version, known by its allocation, and holds none.
+    #[test]
+    fn a_body_edit_is_compared_once_for_the_same_earlier_facts() {
+        let after = edited("    second();\n");
+        let (old, new) = (facts(BEFORE), facts(&after));
+        let compared = Cell::new(0);
+        let ask = |old: &Arc<SyntaxFacts>| {
+            new.body_edit_from(old, || {
+                compared.set(compared.get() + 1);
+                old.body_edit(BEFORE, &new, &after)
+            })
+        };
+        let shift = ask(&old);
+        assert!(shift.is_some());
+        assert_eq!((ask(&old), compared.get()), (shift, 1));
+
+        let again = facts(BEFORE);
+        assert_eq!((ask(&again), compared.get()), (shift, 2));
+        let other = facts(&edited("    let = ;\n"));
+        assert_eq!((ask(&other), compared.get()), (None, 3));
+        assert_eq!((ask(&other), compared.get()), (None, 3));
+
+        let earlier = Arc::downgrade(&other);
+        drop(other);
+        assert!(earlier.upgrade().is_none());
     }
 
     #[test]

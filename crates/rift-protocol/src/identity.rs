@@ -209,12 +209,12 @@ pub fn context_owner(context: &crate::context::ReadContext) -> SymbolNamespace {
 /// The namespace and the release a context selects for a `symbols` or `edges` read: the
 /// dependency release its `package` names, the registered project or the profile it names,
 /// or the served project.
-/// The commit of its `revision` is resolved inside its worktree by the server that reads it.
+/// The commit of its `revision`, and its `staged` files, are read inside its worktree by the
+/// server that resolves them.
 ///
 /// # Errors
-/// Returns `context_invalid` naming `staged` for a context that names it, which these reads
-/// do not take yet, and naming `package` for a package manager without a known registry,
-/// or for a package beside a `revision`, which names another commit of the project.
+/// Returns `context_invalid` naming `package` for a package manager without a known registry,
+/// or for a package beside a `revision` or `staged`, which name other files of the project.
 pub fn candidate_context(
     context: Option<&crate::context::ReadContext>,
 ) -> Result<(SymbolNamespace, Option<crate::revision::Revision>), RiftError> {
@@ -227,17 +227,11 @@ pub fn candidate_context(
             .violation(violation.to_owned())
             .error()
     };
-    if context.staged() {
-        return Err(refused(
-            "staged",
-            "this read takes the live files or one commit of a worktree",
-        ));
-    }
     if let Some(package) = context.package() {
-        if context.revision().is_some() {
+        if context.revision().is_some() || context.staged() {
             return Err(refused(
                 "package",
-                "a package names its own release; not with revision",
+                "a package names its own release; not with revision or staged",
             ));
         }
         let registry = KnownRegistry::default_for(package.manager())

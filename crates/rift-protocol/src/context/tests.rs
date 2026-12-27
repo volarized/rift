@@ -715,6 +715,85 @@ mod read_context {
         );
     }
 
+    /// Live files, staged files and a revision each worktree has for itself need a worktree;
+    /// a branch, a tag, a commit id and a package mean the same in every one.
+    #[test]
+    fn a_written_context_lacks_a_worktree_when_each_one_reads_its_own() {
+        for revision in [
+            "HEAD",
+            "HEAD~1",
+            "HEAD^",
+            "HEAD^2~3",
+            "HEAD@{1}",
+            "@",
+            "@~2",
+            "@{1}",
+            "@{upstream}",
+            "ORIG_HEAD",
+            "MERGE_HEAD^",
+            "refs/bisect/bad",
+            "refs/worktree/kept~1",
+            "refs/rewritten/onto",
+            "bisect/bad",
+            "worktree/kept~1",
+            "rewritten/onto",
+        ] {
+            let context = format!("revision={revision}");
+            assert!(ReadContext::lacks_worktree(&context), "{context}");
+            for named in [
+                format!("worktree=agent-a&{context}"),
+                format!("{context}&worktree=."),
+                format!("{context} {MAIN_WORKTREE_NOTE}"),
+            ] {
+                assert!(!ReadContext::lacks_worktree(&named), "{named}");
+            }
+        }
+        for revision in [
+            "main",
+            "main~1",
+            "main^2",
+            "main@{1}",
+            "origin/main",
+            "origin/HEAD",
+            "refs/heads/main",
+            "refs/heads/worktree/kept",
+            "refs/tags/v0.0.126",
+            "v0.0.126",
+            "RC1",
+            "5b0e1c7d",
+            "038ba410ffc77064f73241cbb1101cada0c8dd6f",
+            "agent-a/worktree",
+        ] {
+            let context = format!("revision={revision}");
+            assert!(!ReadContext::lacks_worktree(&context), "{context}");
+        }
+        for lacking in [
+            "",
+            "context: staged=true",
+            "profile=docs",
+            "project=docs-site",
+        ] {
+            assert!(ReadContext::lacks_worktree(lacking), "{lacking}");
+        }
+        for complete in [
+            "worktree=.",
+            "context: worktree=agent-a",
+            "worktree=.&staged=true",
+            "package=pkg:cargo/serde@1.0.228",
+            "package=pkg:cargo/serde@1.0.228&profile=docs",
+            "branch=main",
+        ] {
+            assert!(!ReadContext::lacks_worktree(complete), "{complete}");
+        }
+        // A search reads live files also under a package.
+        let package = "package=pkg:cargo/serde@1.0.228";
+        assert!(ReadContext::search_lacks_worktree(package));
+        assert!(!ReadContext::search_lacks_worktree(&format!(
+            "worktree=.&{package}"
+        )));
+        assert!(!ReadContext::search_lacks_worktree("revision=main"));
+    }
+
     #[test]
     fn serde_carries_the_written_value() {
         let context: ReadContext =

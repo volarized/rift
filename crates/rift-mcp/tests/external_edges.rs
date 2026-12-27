@@ -1614,6 +1614,76 @@ async fn every_read_of_a_project_symbol_answers_while_the_global_index_is_down()
     Ok(())
 }
 
+/// A worktree whose `.venv` links to the environment of the main checkout keeps the edges
+/// the engine finds into the packages installed there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_call_into_a_package_of_a_linked_environment_keeps_its_edge() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        problem: Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[source]\nexclude = ['.venv/**']\n[languages.python.lsp]\nembedded = 'ty'\n\
+         [global]\nendpoint = \"{}\"\n",
+        fixture.endpoint
+    );
+    let shared = tempfile::tempdir()?;
+    let environment = shared.path().join("environment");
+    let (_directory, client, task) = workspace_client::served_prepared_workspace(
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting>=1']\n",
+            ),
+            ("uv.lock", &python_lock("")),
+            (
+                ".venv/pyvenv.cfg",
+                "home = /usr/bin\nversion_info = 3.12.4\n",
+            ),
+            (
+                ".venv/lib/python3.12/site-packages/greeting/__init__.py",
+                "",
+            ),
+            (
+                ".venv/lib/python3.12/site-packages/greeting/core.py",
+                "def greet():\n    return None\n",
+            ),
+            (
+                ".venv/lib/python3.12/site-packages/greeting-1.0.0.dist-info/RECORD",
+                "greeting/__init__.py,,\ngreeting/core.py,,\ngreeting-1.0.0.dist-info/RECORD,,\n",
+            ),
+            (
+                "app.py",
+                "from greeting.core import greet\n\n\ndef hello():\n    greet()\n",
+            ),
+        ],
+        Some(configuration),
+        |root| {
+            let written = root.join(".venv");
+            std::fs::rename(&written, &environment).expect("the environment moves out");
+            std::os::unix::fs::symlink(&environment, &written).expect("the environment is linked");
+        },
+    )
+    .await?;
+    let hello = captured_seed(&client, "hello", "app.py").await?;
+    let query = "SELECT ?from ?to { ?from :calls ?to . ?edge a :Edge; :from ?from; :to ?to; \
+                 :kinds :calls; :provider 'engine' }";
+    let answered = workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("search", &json!({"query": query})),
+    )
+    .await?
+    .to_string();
+    for end in [hello.as_str(), "rift://symbol/python/greeting/core#greet"] {
+        assert!(answered.contains(end), "{end}: {answered}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
 const STD_SOURCE: &str =
     "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=core/src/fs.rs#100-200";
 

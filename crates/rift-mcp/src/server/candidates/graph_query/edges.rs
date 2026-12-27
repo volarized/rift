@@ -776,7 +776,7 @@ impl AcquiredAdjacency {
 
 impl RiftMcp {
     /// Refuses what was read beside the files of the tree unless they are still those of the
-    /// publication `resolved` serves. A read at a commit takes nothing from the tree.
+    /// publication `resolved` serves. A read of files Git keeps takes nothing from the tree.
     ///
     /// # Errors
     ///
@@ -785,7 +785,7 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
     ) -> Result<(), RiftError> {
-        if resolved.published.serves_commit() || self.tree_matches(&resolved.published).await? {
+        if resolved.published.serves_git_files() || self.tree_matches(&resolved.published).await? {
             return Ok(());
         }
         Err(refuse_moved_tree("engine references"))
@@ -848,9 +848,10 @@ impl RiftMcp {
                 }
             }
             if !remote_seeds.is_empty() {
-                if resolved.published.serves_commit() {
+                if resolved.published.serves_git_files() {
                     return Ok(Err(super::not_served(
-                        "edges of dependencies and standard libraries at a commit",
+                        "edges of dependencies and standard libraries at a commit or in \
+                         staged files",
                     )));
                 }
                 if let Err(refusal) = accept_remote_step(&walk.configuration, walk.step, selected) {
@@ -990,10 +991,10 @@ impl<'request> AdjacencyWalk<'request> {
         if self.step.direction != TraversalDirection::Out || self.step.kind != EdgeKind::Calls {
             return None;
         }
-        if depth > 0 && self.resolved.published.serves_commit() {
+        if depth > 0 && self.resolved.published.serves_git_files() {
             return Some(
-                "a read at a commit holds the edges of the project alone, so the calls of the \
-                 dependencies this walk reached are missing from this answer",
+                "a read at a commit or of staged files holds the edges of the project alone, so \
+                 the calls of the dependencies this walk reached are missing from this answer",
             );
         }
         (!self.configuration.enabled || depth > 0 && self.index_capabilities().await.is_none())
@@ -1003,17 +1004,17 @@ impl<'request> AdjacencyWalk<'request> {
             )
     }
 
-    /// Accepts the symbols this walk reached when the query reads their source: a commit holds
-    /// the source of the project alone.
+    /// Accepts the symbols this walk reached when the query reads their source: a commit and
+    /// the staged files hold the source of the project alone.
     ///
     /// # Errors
     ///
-    /// Refuses a symbol of a dependency at a commit.
+    /// Refuses a symbol of a dependency at a commit or in staged files.
     fn accept_commit_sources(&self) -> Result<(), RiftError> {
         let sources = self
             .selected
             .is_some_and(|selected| selected.syntax_elements.is_some());
-        if !sources || !self.resolved.published.serves_commit() {
+        if !sources || !self.resolved.published.serves_git_files() {
             return Ok(());
         }
         let acquired = &self.acquired;
@@ -1024,7 +1025,8 @@ impl<'request> AdjacencyWalk<'request> {
         };
         if acquired.local_endpoints().into_iter().any(outside) {
             return Err(super::not_served(
-                "syntax elements of dependencies and standard libraries at a commit",
+                "syntax elements of dependencies and standard libraries at a commit or in \
+                 staged files",
             ));
         }
         Ok(())

@@ -652,7 +652,9 @@ fn cli_code(error: &rift_error::RiftError) -> String {
         "rift.cli.index_worktree_limit" => "index_worktree_limit",
         "rift.cli.index_worktree_unknown" => "index_worktree_unknown",
         "rift.cli.server_already_serving" => "server_already_serving",
-        "rift.cli.server_spawn_failed" | "rift.cli.server_start_exited" => "server_start_failed",
+        "rift.cli.server_spawn_failed"
+        | "rift.cli.server_start_exited"
+        | "rift.cli.server_start_refused" => "server_start_failed",
         "rift.cli.server_start_timed_out" => "server_start_timed_out",
         "rift.cli.server_election_unreleased"
         | "rift.cli.server_holder_unknown"

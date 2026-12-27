@@ -24,6 +24,7 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use serde_json::json;
 
+pub(crate) use crate::serving_port::assigned_port;
 use crate::test_case::with_test_case_name;
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -133,18 +134,6 @@ pub(crate) const FIXTURE_WORKER_QUEUE_TIMEOUT: rift_protocol::configuration::Dur
 /// whose server binds an [`assigned_port`].
 pub(crate) fn workspace() -> TestResult<tempfile::TempDir> {
     laid_out_workspace(&[("lib.rs", LIBRARY)], &assigned_port_key()?)
-}
-
-/// A loopback port the operating system assigned a moment ago and released.
-///
-/// Nextest runs each test in its own process, in parallel, and a server on the
-/// default range binds its first free port, so servers from concurrent suites
-/// hand ports between them; a fixture pins a port of its own instead.
-pub(crate) fn assigned_port() -> TestResult<u16> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
 }
 
 /// The `[server]` key pinning an [`assigned_port`], as `laid_out_workspace`

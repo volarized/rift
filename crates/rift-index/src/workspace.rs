@@ -18513,6 +18513,46 @@ mod tests {
         ));
     }
 
+    /// Reads that run as jobs of a worker pool wait for the documentation layer, so its build
+    /// must not wait for the pool in turn. Here every worker is busy while it is built.
+    #[test]
+    fn the_documentation_layer_is_built_without_the_worker_pool() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        fs::create_dir(root.join("docs")).expect("documentation directory");
+        for page in 0..30 {
+            let mut text = String::new();
+            for section in 0..100 {
+                writeln!(text, "## Section {page}.{section}\n\nText {section}.\n")
+                    .expect("page text");
+            }
+            fs::write(root.join(format!("docs/page-{page}.md")), text).expect("page");
+        }
+        let index = indexed(root, &TextFileInclusion::default());
+        // A parallel sort hands nothing to the pool up to 2,000 entries.
+        assert!(index.documentation().index().blocks.len() > 2_000);
+        assert!(index.documentation_layer.get().is_none());
+
+        let gate = Arc::new(std::sync::Barrier::new(rayon::current_num_threads() + 1));
+        let held = Arc::clone(&gate);
+        rayon::spawn_broadcast(move |_| {
+            held.wait();
+            held.wait();
+        });
+        gate.wait();
+        let built = std::thread::scope(|scope| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let index = &index;
+            scope.spawn(move || sender.send(index.documentation_layer().is_ok()));
+            let built = receiver.recv_timeout(std::time::Duration::from_secs(20));
+            // The workers go on, so a build that waits for them ends too, and the test fails
+            // instead of hanging.
+            gate.wait();
+            built
+        });
+        assert_eq!(built, Ok(true), "the build waits for no worker");
+    }
+
     #[test]
     fn canonical_examples_sample_captured_identities_without_directory_initialization() {
         let root = tempfile::tempdir().expect("workspace");

@@ -145,12 +145,13 @@ fn force_included_search_reads_the_source_it_selects() {
         "paths": {"force_include": ["hidden.rs"]}
     }))
     .expect("forced search request");
+    let store = crate::StoreAnswer::identifier_only();
+    let references = crate::EngineReferences::default();
+    let matches = reads
+        .search_candidate_matches(&params, &store, &references)
+        .expect("the forced file is selected");
     let (inputs, material) = reads
-        .search_candidate_view_input(
-            &params,
-            &crate::StoreAnswer::identifier_only(),
-            &crate::EngineReferences::default(),
-        )
+        .search_candidate_view_input(&params, &store, &references, matches, &|| false)
         .expect("same selected candidates and source");
     let selects = inputs
         .precise
@@ -164,6 +165,45 @@ fn force_included_search_reads_the_source_it_selects() {
         });
     assert!(selects, "forced declaration row");
     assert_eq!(material.material.index.source(&path), Some(original));
+}
+
+/// Each matched name is asked about twice, as it is screened and as it becomes a hit. Whichever
+/// time nobody waits any more, the search ends there.
+#[test]
+fn a_search_nobody_waits_for_ends_at_the_next_candidate() {
+    let (_directory, reads, _) = fixture(true);
+    let params = serde_json::from_value(serde_json::json!({
+        "query": "open", "scope": "local", "target": "symbol"
+    }))
+    .expect("search request");
+    let store = crate::StoreAnswer::identifier_only();
+    let references = crate::EngineReferences::default();
+    let searched = |waited: usize| {
+        let matches = reads
+            .search_candidate_matches(&params, &store, &references)
+            .expect("matched names");
+        let names = matches.names();
+        let asked = std::cell::Cell::new(0);
+        let stopped = || {
+            asked.set(asked.get() + 1);
+            asked.get() > waited
+        };
+        let answer =
+            reads.search_candidate_view_input(&params, &store, &references, matches, &stopped);
+        (answer.map(drop), asked.get(), names)
+    };
+    let (answer, asked, names) = searched(usize::MAX);
+    answer.expect("a search somebody waits for");
+    assert!(names > 0, "the fixture declares the name");
+    assert_eq!(asked, 2 * names);
+    for waited in 0..asked {
+        let (answer, stopped_at, _) = searched(waited);
+        assert_eq!(
+            answer.expect_err("nobody waits").slug(),
+            rift_error::errors::server::read_cancelled::SLUG
+        );
+        assert_eq!(stopped_at, waited + 1);
+    }
 }
 
 #[test]

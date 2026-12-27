@@ -916,6 +916,12 @@ Read another checkout of the same repository with `context: "worktree=agent-a"`.
 The `project` context key selects a registered project; `worktree` and `revision` then select
 a checkout and commit in that project's repository.
 
+A registration can also name a folder inside a larger repository, such as
+`../monorepo/packages/web`. Every read of that project then stays in this folder, in each worktree
+and commit of the repository. A worktree without the folder is refused. The settings come from
+the `rift.toml` at the root of that repository: those of the profile whose `root` is the folder,
+or the defaults when no profile names it.
+
 <VersionBadge version="v0.0.72" />
 
 Each project also serves the profiles its own `rift.toml` defines. Rift serves each such profile
@@ -1260,8 +1266,8 @@ retained_size = "8gb"
   64gb, default `8gb`.
 
 A new capture or publication that passes a bound releases the least recently used views first.
-An answer and each later page from its view count as a use. A later page of a released view
-fails with `invalid_request` and asks for page 1 again. A new view whose own result exceeds
+An answer and each later page from its view count as a use. A later page with rows of a released
+view fails with `invalid_request` and asks for page 1 again. A new view whose own result exceeds
 `retained_size` is refused with `temporarily_unavailable`. A query over several projects fails
 with `invalid_request` when its answer has several pages and exceeds `retained_size`.
 

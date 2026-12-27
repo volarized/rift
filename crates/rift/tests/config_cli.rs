@@ -310,6 +310,50 @@ fn test_config_cli_projects_ask_to_reconnect_the_mcp_clients() -> TestResult {
     Ok(())
 }
 
+/// A `[projects]` entry whose folder does not exist, is a file, or is the project itself is
+/// refused and leaves the file as it was, set alone or with the whole table. Another entry
+/// that names no folder does not stop a correct one.
+#[test]
+fn test_config_cli_refuses_a_project_folder_that_does_not_exist() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let path = root.path().join("rift.toml");
+    let original = "[projects]\napi = \"gone\"\n";
+    fs::write(&path, original)?;
+    fs::write(root.path().join("notes"), "no folder")?;
+    for (property, value, detail) in [
+        ("projects.web", "web", "the folder `web` does not exist"),
+        ("projects.web", "notes", "`notes` is not a folder"),
+        ("projects.web", ".", "registration names the primary root"),
+        (
+            "projects",
+            "{ web = 'web' }",
+            "the folder `web` does not exist",
+        ),
+    ] {
+        let refused = run(
+            root.path(),
+            home.path(),
+            &["config", "set", property, value],
+        )?;
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(detail), "{value}: {stderr}");
+        assert!(stderr.contains("name web"), "{value}: {stderr}");
+        assert_eq!(fs::read_to_string(&path)?, original, "{value}");
+    }
+
+    fs::create_dir(root.path().join("web"))?;
+    let written = run(
+        root.path(),
+        home.path(),
+        &["config", "set", "projects.web", "web"],
+    )?;
+    assert!(written.status.success(), "{written:?}");
+    assert!(fs::read_to_string(&path)?.contains("web = \"web\""));
+    Ok(())
+}
+
 /// An equal value prints only its unchanged report: no writing line, and the file keeps its bytes.
 #[test]
 fn test_config_cli_equal_value_prints_only_the_unchanged_report() -> TestResult {
@@ -862,6 +906,10 @@ fn test_config_cli_failed_restart_exits_one_and_keeps_the_value() -> TestResult 
     assert!(
         stderr.contains("the configuration was written, but the rift server did not restart"),
         "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("port {port} on 127.0.0.1 is in use")),
+        "the error names the port: {stderr}"
     );
     assert!(stderr.contains("code: config_restart_failed"), "{stderr}");
     assert!(

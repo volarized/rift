@@ -401,12 +401,20 @@ async fn the_sources_tool_reads_files_and_ranges_as_pages_of_lines() -> TestResu
     assert_eq!(listed.is_error, Some(false), "{listed:?}");
     let listed = listed.structured_content.ok_or("structured answer")?;
     let sources = listed["sources"].as_array().ok_or("sources")?;
-    assert_eq!(sources.len(), 4, "the range ends on page 1: {listed}");
+    assert_eq!(sources.len(), 5, "{listed}");
     assert_eq!(sources[0]["text"], "c");
+    assert_eq!(
+        sources[1],
+        serde_json::json!({
+            "source": "rift://source?namespace=local&path=lib.rs#0-1",
+            "path": "lib.rs", "text": "", "page": 2, "pages": 1,
+        }),
+        "the range ends on page 1"
+    );
     for (source, path, code) in [
-        (&sources[1], "missing", "resource_not_found"),
-        (&sources[2], "lib.rs#0-900", "invalid_request"),
-        (&sources[3], "bytes.txt", "content_unavailable"),
+        (&sources[2], "missing", "resource_not_found"),
+        (&sources[3], "lib.rs#0-900", "invalid_request"),
+        (&sources[4], "bytes.txt", "content_unavailable"),
     ] {
         assert_eq!(
             source["source"],
@@ -416,11 +424,6 @@ async fn the_sources_tool_reads_files_and_ranges_as_pages_of_lines() -> TestResu
     }
 
     for arguments in [
-        serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs", "page": 3, "max_results": 2}),
-        serde_json::json!({"source": [
-            "rift://source?namespace=local&path=lib.rs",
-            "rift://source?namespace=local&path=lib.rs#0-1",
-        ], "page": 3, "max_results": 2}),
         serde_json::json!({"source": "rift://source?namespace=local&path=missing"}),
         serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs", "page": 0}),
     ] {

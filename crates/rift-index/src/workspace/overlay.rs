@@ -3066,6 +3066,40 @@ mod tests {
         assert_eq!(declared_in(&index, &thing), declared_in(&whole, &thing));
     }
 
+    /// The base keeps the rows of a file the worktree deleted. A symbol that file alone
+    /// declared has no candidate left, and a type it implemented loses that one.
+    #[test]
+    fn symbols_of_a_deleted_file_read_candidates_as_a_whole_build() {
+        const TYPE: &str = "pub struct Thing;\n";
+        const DELETED: &str = "use crate::kept::Thing;\n\
+            impl Thing {\n    pub fn go(&self) {}\n}\npub fn lost() {}\n";
+        let main = [
+            ("alpha/Cargo.toml", MANIFEST_A),
+            ("alpha/src/lib.rs", "pub mod gone;\npub mod kept;\n"),
+            ("alpha/src/gone.rs", DELETED),
+            ("alpha/src/kept.rs", TYPE),
+        ];
+        let tree = [main[0], ("alpha/src/lib.rs", "pub mod kept;\n"), main[3]];
+        let (index, whole, _roots) = worktree_layers(&main, &tree);
+        let base = Arc::clone(index.base().expect("an overlay has a base").index());
+
+        for (file, name, before, after) in [
+            ("alpha/src/kept.rs", "Thing", 2, 1),
+            ("alpha/src/gone.rs", "lost", 1, 0),
+        ] {
+            let identity = symbol_of(&base, file, name).expect("the base's symbol");
+            assert_eq!(candidates(&base, &identity).0.len(), before, "{name}");
+            let read = candidates(&index, &identity);
+            assert_eq!(read.0.len(), after, "{name}: {read:?}");
+            assert_eq!(read, candidates(&whole, &identity), "{name}");
+            assert_eq!(
+                object(&index, &identity),
+                object(&whole, &identity),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn a_symbol_declared_in_both_layers_reads_as_the_one_of_a_whole_build() {
         const TYPE: &str = "/// The type.\npub struct Thing {\n    pub size: u8,\n}\n";

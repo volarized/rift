@@ -4,7 +4,7 @@ use rift_protocol::map::WorkspaceMap;
 use rmcp::ErrorData;
 use rmcp::model::{ReadResourceResult, Resource, ResourceContents};
 
-use crate::output::{log_warnings, resource_text};
+use crate::output::{MapText, OutputPolicy, log_warnings, resource_text};
 
 /// The workspace orientation snapshot.
 pub(crate) const MAP_URI: &str = "rift://map";
@@ -32,9 +32,18 @@ pub(crate) fn declared_resources() -> Vec<Resource> {
     ]
 }
 
-/// The cached workspace map in text and JSON.
-pub(crate) fn map_answer(uri: &str, map: &WorkspaceMap) -> Result<ReadResourceResult, ErrorData> {
+/// The cached workspace map in the representations `output` names: text and JSON, or the text
+/// alone.
+pub(crate) fn map_answer(
+    uri: &str,
+    map: &WorkspaceMap,
+    output: OutputPolicy,
+) -> Result<ReadResourceResult, ErrorData> {
     log_warnings(&map.warnings);
+    if output == OutputPolicy::Text {
+        let text = resource_text(&MapText(map))?;
+        return Ok(ReadResourceResult::new(vec![text_content(uri, text)]));
+    }
     let body = serde_json::to_string(map)
         .unwrap_or_else(|error| unreachable!("the workspace map serializes: {error}"));
     Ok(answer(uri, resource_text(map)?, body))
@@ -43,14 +52,20 @@ pub(crate) fn map_answer(uri: &str, map: &WorkspaceMap) -> Result<ReadResourceRe
 /// One read answer: the compact text first, then the JSON body, both for `uri`.
 fn answer(uri: &str, text: String, json: String) -> ReadResourceResult {
     ReadResourceResult::new(vec![
-        ResourceContents::text(text, uri).with_mime_type(TEXT_MEDIA_TYPE),
+        text_content(uri, text),
         ResourceContents::text(json, uri).with_mime_type(RESOURCE_MEDIA_TYPE),
     ])
+}
+
+/// The compact text content of a resource read.
+fn text_content(uri: &str, text: String) -> ResourceContents {
+    ResourceContents::text(text, uri).with_mime_type(TEXT_MEDIA_TYPE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{MAP_URI, map_answer};
+    use crate::output::OutputPolicy;
     use rift_protocol::map::WorkspaceMap;
     use rmcp::model::{ReadResourceResult, ResourceContents};
 
@@ -102,7 +117,7 @@ mod tests {
     #[test]
     fn map_answer_carries_text_and_typed_json() {
         let map = empty_map();
-        let answer = map_answer(MAP_URI, &map).expect("the map renders");
+        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("the map renders");
         let (compact, body) = contents(&answer, MAP_URI);
         assert_eq!(compact, "workspace map\nNo indexed files.\n");
         assert_eq!(body, serde_json::to_string(&map).expect("map serializes"));
@@ -131,7 +146,7 @@ mod tests {
             }
         ]))
         .expect("worktree rows deserialize");
-        let answer = map_answer(MAP_URI, &map).expect("map renders");
+        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("map renders");
         let (text, json) = contents(&answer, MAP_URI);
         assert_eq!(
             text,
@@ -228,7 +243,7 @@ mod tests {
                 PackageAvailability::Canonical,
             ),
         ];
-        let answer = map_answer(MAP_URI, &map).expect("the map renders");
+        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("the map renders");
         let (compact, _) = contents(&answer, MAP_URI);
         assert_eq!(
             compact,
@@ -256,7 +271,7 @@ mod tests {
             commands: Vec::new(),
             settings: vec![r#""profiles.project-1.root" = "a&b\nc""#.to_owned()],
         }];
-        let answer = map_answer(MAP_URI, &map).expect("the map renders");
+        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("the map renders");
         let text = format!("{answer:?}");
         assert!(text.contains("set in rift.toml: "), "{text}");
         assert!(!text.contains("rift config set"), "{text}");
@@ -281,7 +296,7 @@ mod tests {
             ],
             settings: Vec::new(),
         }];
-        let answer = map_answer(MAP_URI, &map).expect("the map renders");
+        let answer = map_answer(MAP_URI, &map, OutputPolicy::All).expect("the map renders");
         let (compact, _) = contents(&answer, MAP_URI);
         assert_eq!(
             compact,

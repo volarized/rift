@@ -19,6 +19,7 @@ fn every_form_round_trips_through_its_spelling() {
         "main".to_owned(),
         "origin/release-1.2".to_owned(),
         "HEAD~2".to_owned(),
+        Revision::staged().to_string(),
         "pkg:cargo/serde@1.0.228".to_owned(),
         "pkg:npm/@types/node@26.6.4".to_owned(),
         "pkg:stdlib/cpython@3.12.9".to_owned(),

@@ -16,6 +16,7 @@ import zlib
 from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from typing import Annotated, Literal
@@ -66,6 +67,8 @@ CONSOLE_BYTES_MAX = 64 * 1024
 CONSOLE_ERROR_BYTES_MAX = 16 * 1024
 CONSOLE_EVIDENCE_MAX = 8
 LINE_CHARS_MAX = 2_000
+# The reason JSON+ gives for a case `terminate-after` stopped.
+STOPPED_REASON = "time limit exceeded"
 OPEN_LINES_MAX = 100
 OPENED_MESSAGE = "operation opened"
 IN_FLIGHT_MESSAGE = "operations in flight"
@@ -340,6 +343,10 @@ class ArtifactStore:
         self.received_bytes = 0
         self.member: list[bytes] = []
         self.member_bytes = 0
+        # Time and body of every log record of a stopped case, by its full name.
+        # `CaseTelemetry` keeps the newest ones alone. The records of the operations in
+        # flight are not here: a timer writes them, also while the case hangs.
+        self.stopped: dict[str, list[tuple[int, str]]] = {}
         self.lock = threading.Lock()
         self.output = self.path.open("ab")
 
@@ -504,6 +511,11 @@ class ArtifactStore:
             if (identity.binary, identity.test) in selected
         }
         held = {o.case.full_name: CaseTelemetry() for o in outcomes}
+        self.stopped = {
+            o.case.full_name: []
+            for o in outcomes
+            if o.result and o.result.reason == STOPPED_REASON
+        }
         for line in self.read(self.path):
             row = EVIDENCE.validate_json(line)
             if isinstance(row, RequestEvidence):
@@ -514,6 +526,10 @@ class ArtifactStore:
                 continue
             telemetry = held[full_name]
             if isinstance(row, LogEvidence):
+                if full_name in self.stopped and row.record.body != IN_FLIGHT_MESSAGE:
+                    self.stopped[full_name].append(
+                        (row.record.time_unix_nano, row.record.body)
+                    )
                 if len(telemetry.logs) == telemetry.logs.maxlen:
                     telemetry.dropped.logs += 1
                 telemetry.logs.append(row.record)
@@ -680,6 +696,22 @@ def timeline(telemetry: CaseTelemetry) -> list[str]:
         )
     entries.sort(key=lambda entry: entry[0])
     return [cut(line) for _, line in entries]
+
+
+def pace(logs: Iterable[tuple[int, str]], ran: float | None) -> list[str]:
+    """Whether a case stopped after `ran` seconds was slow or stuck: the times of its
+    first and last log record and its three longest pauses, each with the record before it."""
+    ordered = sorted(logs)
+    if not ordered:
+        return ["no log record received before the time limit"]
+    pauses = [(after - at, at, body) for (at, body), (after, _) in pairwise(ordered)]
+    return [
+        f"stopped after {ran} s with {len(ordered)} log records from {stamp(ordered[0][0])} to {stamp(ordered[-1][0])}",
+        *[
+            cut(f"no log record for {pause / 1e9:.3f} s after {stamp(at)} {body}")
+            for pause, at, body in sorted(pauses, reverse=True)[:3]
+        ],
+    ]
 
 
 def last_values(points: Iterable[MetricPoint]) -> list[str]:
@@ -1459,6 +1491,10 @@ def run(command: Command, arguments: Sequence[str] | None = None) -> None:
         path.write_text(report, encoding="utf-8")
         result = outcome.result
         rows = timeline(held)[-CONSOLE_EVIDENCE_MAX:]
+        if result and outcome.case.full_name in artifact.stopped:
+            logs = artifact.stopped[outcome.case.full_name]
+            in_flight = still_open(held.logs, held.spans)[-1]
+            rows = [*pace(logs, result.exec_time), in_flight, *rows]
         console = "\n".join(
             [
                 f"{outcome.case.test} failed!",

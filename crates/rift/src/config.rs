@@ -992,7 +992,11 @@ fn set_property(
     let application = property::application(&keys, *user);
     let hold = application == Application::ServerStart && !*user;
     let mut hold_write = None;
+    let projects = project_entries(&keys, &value);
     let written = set(&path, &keys, value, target, writing, &mut |document| {
+        for (name, folder) in &projects {
+            rift_mcp::index_management::accept_project(root, (name, folder), home)?;
+        }
         if hold {
             match hold_server_settings(root, document, !*no_restart) {
                 Ok(write) => hold_write = write,
@@ -1032,6 +1036,21 @@ fn set_property(
         keys,
         application,
     }))
+}
+
+/// The `[projects]` entries a set of `keys` to `value` writes, as name and folder.
+fn project_entries(keys: &[String], value: &Value) -> Vec<(String, String)> {
+    let entry = |name: &str, folder: &Value| Some((name.to_owned(), folder.as_str()?.to_owned()));
+    match keys {
+        [table, name] if table == "projects" => entry(name, value).into_iter().collect(),
+        [table] if table == "projects" => value
+            .as_inline_table()
+            .into_iter()
+            .flat_map(toml_edit::InlineTable::iter)
+            .filter_map(|(name, folder)| entry(name, folder))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `path` as every output names it: from the file system root, as a pipe or another folder

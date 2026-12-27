@@ -1087,6 +1087,30 @@ fn a_dependency_in_a_manifest_reaches_the_files_that_import_it() {
     );
 }
 
+/// A file asks which distributions a manifest names. The version of the project and the range
+/// of a requirement answer no question of a file.
+#[test]
+fn a_version_edit_in_a_manifest_resolves_no_python_file_again() {
+    let mut texts = TREE.to_vec();
+    texts.push((
+        "client.py",
+        "import requests\n\n\ndef fetch():\n    return requests.get('x')\n",
+    ));
+    let files = texts.len();
+    texts.push((
+        "pyproject.toml",
+        "[project]\nname = 'tree'\nversion = '1.0.0'\ndependencies = ['requests>=2']\n",
+    ));
+    let mut tree = Tree::of(&texts);
+    let first = tree.publish(1, None);
+    let edited = "[project]\nname = 'tree'\nversion = '2.0.0'\ndependencies = ['requests>=3']\n";
+    tree.edit(("pyproject.toml", Some(edited)));
+    let second = tree.warm(2, &first, "another version");
+    let (recomputed, reused, _) = counts(&second);
+    assert_eq!((recomputed, reused), (0, files));
+    assert_eq!(static_outputs(&first), static_outputs(&second));
+}
+
 /// The shape of a web framework: one module of error classes with an outside base that
 /// nearly every other file imports.
 #[test]

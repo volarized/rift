@@ -27,6 +27,27 @@ fn info_observes_only_the_held_sync_lock_and_never_creates_state() -> TestResult
     Ok(())
 }
 
+/// `rift index info` holds the sync lock in shared mode for a moment. A sync that starts in
+/// that moment waits for it and runs.
+#[test]
+fn a_sync_claims_its_lock_after_an_info_read_lets_go() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let state = state::state_directory(directory.path())?;
+    drop(state::SyncLock::claim(&state)?);
+    let read = fs::File::open(state.join("index-sync.lock"))?;
+    read.try_lock_shared()?;
+    let (claimed, released) = std::thread::scope(|scope| {
+        let claiming = scope.spawn(|| state::SyncLock::claim(&state));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let released = read.unlock();
+        (claiming.join(), released)
+    });
+    released?;
+    let _lock = claimed.expect("the claim ends")?;
+    assert!(state::sync_running(&state)?);
+    Ok(())
+}
+
 /// A state file that leaves the folder between its listing and the read of its size, as
 /// SQLite's `index-journal` does when a transaction ends, is no failure. Windows keeps the
 /// size with the listing, so its answer there is the listed file.
@@ -389,6 +410,21 @@ fn older_checkout(
         StoreLocation::repository(&root.join(".git"), &history::store_revision(&configuration));
     assert_eq!(held(&shared)?.len(), 4);
     Ok((root, worktree, shared))
+}
+
+/// A worktree is found from every folder of its repository, also from one it does not have.
+#[test]
+fn a_worktree_is_found_from_a_folder_it_does_not_have() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, _shared) = older_checkout(directory.path())?;
+    let started = root.join("packages").join("new");
+    fs::create_dir_all(&started)?;
+    assert_eq!(
+        super::worktree_folder(&started, "older")?,
+        worktree.canonicalize()?
+    );
+    assert_eq!(super::worktree_folder(&started, ".")?, root.canonicalize()?);
+    Ok(())
 }
 
 #[test]

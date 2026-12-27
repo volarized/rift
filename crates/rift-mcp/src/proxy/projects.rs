@@ -43,18 +43,13 @@ impl Registrations {
         home: Option<&Path>,
     ) -> Result<Self, RiftError> {
         let merged = merged(saved, cli)?;
-        let primary = root.canonicalize().map_err(|error| {
-            invalid("", &format!("primary root could not be resolved: {error}"))
-        })?;
+        let primary = canonical_primary(root)?;
         let mut roots = BTreeMap::new();
         let mut written = BTreeMap::new();
         let mut names = BTreeMap::new();
         for (name, path) in merged.0 {
             let saved_path = saved.get(&name);
-            let resolved = resolve_path(root, &name, &path, home)?;
-            if resolved == primary {
-                return Err(invalid(&name, "registration names the primary root"));
-            }
+            let resolved = resolve_beside(root, &primary, (&name, &path), home)?;
             if saved_path != Some(&path) {
                 let replaced =
                     saved_path.and_then(|saved| resolve_path(root, &name, saved, home).ok());
@@ -206,9 +201,10 @@ impl Registrations {
         })
     }
 
-    /// One row per registered project, as an error that lists them writes it:
-    /// `context: project=docs-site  | /work/docs-site`. A profile has no row.
-    pub(super) fn project_rows(&self) -> String {
+    /// The registered projects as the end of an error that lists them: one row each, such as
+    /// `context: project=docs-site  | /work/docs-site`, or that there is none. A profile has
+    /// no row.
+    pub(super) fn listed_projects(&self) -> String {
         let cells: Vec<(String, String)> = self
             .roots
             .iter()
@@ -222,12 +218,16 @@ impl Registrations {
                 )
             })
             .collect();
+        if cells.is_empty() {
+            return "No project is registered there".to_owned();
+        }
         let width = cells.iter().map(|cell| cell.0.len()).max().unwrap_or(0);
-        cells
+        let rows = cells
             .iter()
             .map(|(context, root)| format!("{context:<width$}  | {root}"))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        format!("Registered projects are:\n\n{rows}")
     }
 
     /// The canonical root of the registered project `name`; `None` for a profile or a name
@@ -261,6 +261,7 @@ impl Registrations {
     /// A profile of a registered project whose configuration was refused answers with that
     /// configuration refusal; another unknown scope lists the accepted ones.
     pub(super) fn refusal(&self, name: &str, tool: &str, field: &str) -> RiftError {
+        let scope = scope_text(name);
         let refused = name
             .split_once(PROFILE_SEPARATOR)
             .and_then(|(project, _)| self.refused.get(project));
@@ -271,28 +272,31 @@ impl Registrations {
                     "registered project {name} has no available backend"
                 ))
                 .error(),
-            (None, Some(error)) => error
-                .clone()
-                .with(ErrorContext::new("scope", format!("local@{name}"))),
+            (None, Some(error)) => error.clone().with(ErrorContext::new("scope", scope)),
             (None, None) => errors::mcp::parameter_invalid()
                 .tool(tool)
                 .field(field)
                 .accepted(self.accepted_scopes())
-                .error(),
+                .error()
+                .with(ErrorContext::new("scope", scope)),
         }
     }
 
     fn accepted_scopes(&self) -> String {
-        self.names()
-            .map(|name| {
-                if name.starts_with(PROFILE_SEPARATOR) {
-                    format!("local{name}")
-                } else {
-                    format!("local@{name}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        if self.roots.is_empty() {
+            return "only the served project, because no other project and no profile is registered"
+                .to_owned();
+        }
+        self.names().map(scope_text).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// The scope that selects the backend `name`, such as `local:docs` or `local@web`.
+fn scope_text(name: &str) -> String {
+    if name.starts_with(PROFILE_SEPARATOR) {
+        format!("local{name}")
+    } else {
+        format!("local@{name}")
     }
 }
 
@@ -377,6 +381,35 @@ fn merged(
     Ok(merged)
 }
 
+/// Refuses the registration `name` of `path` in the project at `root` when it names no
+/// folder, or the project's own folder.
+pub(super) fn accept_entry(
+    root: &Path,
+    entry: (&str, &str),
+    home: Option<&Path>,
+) -> Result<(), RiftError> {
+    resolve_beside(root, &canonical_primary(root)?, entry, home).map(drop)
+}
+
+fn canonical_primary(root: &Path) -> Result<PathBuf, RiftError> {
+    root.canonicalize()
+        .map_err(|error| invalid("", &format!("primary root could not be resolved: {error}")))
+}
+
+/// The canonical folder the registration `name` of `path` names, other than `primary`.
+fn resolve_beside(
+    root: &Path,
+    primary: &Path,
+    (name, path): (&str, &str),
+    home: Option<&Path>,
+) -> Result<PathBuf, RiftError> {
+    let resolved = resolve_path(root, name, path, home)?;
+    if resolved == primary {
+        return Err(invalid(name, "registration names the primary root"));
+    }
+    Ok(resolved)
+}
+
 fn resolve_path(
     root: &Path,
     name: &str,
@@ -398,13 +431,15 @@ fn resolve_path(
         }
     };
     let canonical = resolved.canonicalize().map_err(|error| {
-        invalid(
-            name,
-            &format!("registration path could not be resolved: {error}"),
-        )
+        let detail = if error.kind() == std::io::ErrorKind::NotFound {
+            format!("the folder `{path}` does not exist")
+        } else {
+            format!("the folder `{path}` could not be resolved: {error}")
+        };
+        invalid(name, &detail)
     })?;
     if !canonical.is_dir() {
-        return Err(invalid(name, "registration path is not a directory"));
+        return Err(invalid(name, &format!("`{path}` is not a folder")));
     }
     Ok(canonical)
 }

@@ -554,11 +554,14 @@ impl RepositoryWorkspaceRegistry {
         if self.workspaces.lock().await.contains_key(&path) {
             return Ok(path);
         }
+        let authority_root = self.authority_root.clone();
         self.lanes
             .read
             .run_with_cancellation("workspace.root", self.stop.clone(), move |_| {
-                let root = std::fs::canonicalize(path)
-                    .map_err(|_| (StatusCode::BAD_REQUEST, "workspace root is unavailable"));
+                let root = rift_history::Repository::may_resolve(&authority_root, &path)
+                    .then(|| std::fs::canonicalize(path).ok())
+                    .flatten()
+                    .ok_or((StatusCode::BAD_REQUEST, "workspace root is unavailable"));
                 Ok(root.and_then(|root| {
                     if root.is_dir() {
                         Ok(root)
@@ -730,6 +733,7 @@ impl RepositoryWorkspaceRegistry {
     /// progress; its index on disk stays. A held worktree still initializing or stopping
     /// is a place that frees or fills at once, so the wait for it ends at the admission's
     /// deadline, and the limit refusal means every held worktree has a read in progress.
+    /// While one is stopping, no other leaves.
     async fn workspace_cell(
         &self,
         root: &Path,
@@ -760,9 +764,11 @@ impl RepositoryWorkspaceRegistry {
                         transitioning = true;
                         continue;
                     };
+                    // Its place frees next, so no other worktree leaves meanwhile.
                     if workspace.stop.is_cancelled() {
+                        held.clear();
                         transitioning = true;
-                        continue;
+                        break;
                     }
                     let busy = match admission {
                         Admission::Read { .. } => workspace.activity.is_reading(),
@@ -1433,6 +1439,9 @@ impl RepositoryWorkspaceRegistry {
     /// A build, a revalidation tick, or a gate turn is no read. The main worktree and a
     /// workspace with a request in progress are never released for idleness. A release
     /// drops the server and its in-memory index; the index on disk stays.
+    ///
+    /// A workspace whose stop for a newer worktree failed answers no request any more, so the
+    /// pass stops it again until its place is free, and stores that it left the index.
     async fn evict_released(&self) {
         let _pass = self.release_gate.lock().await;
         // A failed initializer can leave waiters that retry through the same cell.
@@ -1462,10 +1471,17 @@ impl RepositoryWorkspaceRegistry {
                     .activity
                     .unread_deadline(self.settings.idle_timeout())
                     .is_some_and(|deadline| deadline <= Instant::now());
-            if !idle && !removed {
+            // The server's own stop cancels every workspace's and releases them itself.
+            let left =
+                !idle && !removed && workspace.stop.is_cancelled() && !self.stop.is_cancelled();
+            if !idle && !removed && !left {
                 continue;
             }
-            let cause = if removed { "removed" } else { "idle" };
+            let cause = match (removed, idle) {
+                (true, _) => "removed",
+                (false, true) => "idle",
+                (false, false) => "oldest",
+            };
             workspace.stop.cancel();
             drop(workspaces);
             let started = Instant::now();
@@ -1488,6 +1504,10 @@ impl RepositoryWorkspaceRegistry {
                     "workspace shutdown failed"
                 );
                 continue;
+            }
+            if left {
+                // Before the place frees, as in `release_oldest`.
+                self.store_left(&root).await;
             }
             self.workspaces.lock().await.remove(&root);
             rift_tracing::info!(
@@ -2195,12 +2215,37 @@ mod tests {
     struct RepositorySymbol {
         entry: serde_json::Value,
         revision: serde_json::Value,
+        /// What the server answered to `symbols` when it refused the call.
+        refusal: Option<String>,
     }
+
+    /// One request of a read and the time it took.
+    type Step = (&'static str, Duration);
 
     async fn repository_symbol(
         server: &HttpServer,
         root: &Path,
         name: &str,
+    ) -> Result<RepositorySymbol, Box<dyn std::error::Error>> {
+        let context = worktree_context(root)?;
+        Box::pin(repository_symbol_in_steps(
+            server,
+            root,
+            name,
+            &context,
+            &mut Vec::new(),
+        ))
+        .await
+    }
+
+    /// Reads the symbol `name` as [`repository_symbol`] does, and adds every request it makes
+    /// to `steps`, a failed one too. The connect opens a worktree that is not served yet.
+    async fn repository_symbol_in_steps(
+        server: &HttpServer,
+        root: &Path,
+        name: &str,
+        context: &str,
+        steps: &mut Vec<Step>,
     ) -> Result<RepositorySymbol, Box<dyn std::error::Error>> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
             "http://127.0.0.1:{}/api/mcp",
@@ -2211,12 +2256,15 @@ mod tests {
             HeaderName::from_static(WORKSPACE_ROOT_HEADER),
             HeaderValue::from_str(&std::fs::canonicalize(root)?.to_string_lossy())?,
         );
-        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
-        let context = worktree_context(root)?;
+        let started = tokio::time::Instant::now();
+        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await;
+        steps.push(("connect", started.elapsed()));
+        let service = service?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let lexical = oxrdf::Literal::from(name);
         let statement = format!("SELECT ?id {{ ?id a :Symbol; :name {lexical} }}");
         let (selected, revision) = loop {
+            let started = tokio::time::Instant::now();
             let response = service
                 .call_tool(
                     CallToolRequestParams::new("search").with_arguments(
@@ -2226,7 +2274,9 @@ mod tests {
                             .ok_or("tool arguments must be an object")?,
                     ),
                 )
-                .await?;
+                .await;
+            steps.push(("search", started.elapsed()));
+            let response = response?;
             let ids = response
                 .structured_content
                 .as_ref()
@@ -2250,6 +2300,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
+        let started = tokio::time::Instant::now();
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
@@ -2259,14 +2310,18 @@ mod tests {
                         .ok_or("tool arguments must be an object")?,
                 ),
             )
-            .await?;
+            .await;
+        steps.push(("symbols", started.elapsed()));
+        let response = response?;
+        let refusal = (response.is_error == Some(true)).then(|| format!("{response:?}"));
         service.cancel().await?;
         let answer = response
             .structured_content
-            .ok_or("structured content must be served")?;
+            .ok_or_else(|| format!("structured content must be served: {refusal:?}"))?;
         Ok(RepositorySymbol {
             entry: answer["symbols"][0].clone(),
             revision,
+            refusal,
         })
     }
 
@@ -5652,14 +5707,67 @@ mod tests {
         Ok(())
     }
 
+    /// A read of one worktree with the requests it made.
+    #[derive(Debug)]
+    struct MeasuredRead {
+        root: std::path::PathBuf,
+        steps: Vec<Step>,
+        found: Result<(), String>,
+    }
+
+    async fn measured_read(
+        server: &HttpServer,
+        root: &Path,
+        name: &str,
+        context: &str,
+    ) -> MeasuredRead {
+        let mut steps = Vec::new();
+        let found = Box::pin(repository_symbol_in_steps(
+            server, root, name, context, &mut steps,
+        ))
+        .await;
+        let found = match found {
+            Ok(read) => read.refusal.map_or(Ok(()), Err),
+            Err(error) => Err(error.to_string()),
+        };
+        MeasuredRead {
+            root: root.to_path_buf(),
+            steps,
+            found,
+        }
+    }
+
+    /// Every read is answered, and each of its requests by itself within `readiness`. The
+    /// failure names the requests of all reads: they run at once and slow each other.
+    fn assert_each_request_within(readiness: Duration, reads: &[MeasuredRead]) {
+        let missed = reads
+            .iter()
+            .filter(|read| {
+                read.found.is_err() || read.steps.iter().any(|(_, took)| *took >= readiness)
+            })
+            .map(|read| read.root.display().to_string())
+            .collect::<Vec<_>>();
+        let measured = reads
+            .iter()
+            .map(|read| format!("{read:?}"))
+            .collect::<Vec<_>>();
+        assert!(
+            missed.is_empty(),
+            "failed, or a request took as long as readiness_timeout, {readiness:?}: {missed:?}\n{}",
+            measured.join("\n")
+        );
+    }
+
     /// Nineteen worktrees of one repository, main and eighteen linked ones, served under the
     /// default limit of sixteen held workspaces. Reads of fifteen linked worktrees start at
     /// once and are admitted beside main; a worktree with a read in progress never leaves,
     /// so while the fifteen are held as reading, the reads of the other three are refused.
-    /// A worktree is observed building in the background, and a read of it and a read of
-    /// main each answer within `[server] readiness_timeout`. Every held linked worktree then lays its index
-    /// over main's one base generation, the held workspaces share one index pool, and the
-    /// held worktrees own together no more than twice what main owns.
+    /// A worktree is observed building in the background, and it and main are read meanwhile.
+    /// Each request of these seventeen reads is measured by itself against
+    /// `[server] readiness_timeout`: the connect, which opens the worktree, every `search`,
+    /// and `symbols`. Every held linked worktree then lays its index over main's one base
+    /// generation, the held workspaces share one index pool, and the held worktrees own
+    /// together no more than twice what main owns.
     #[tokio::test]
     async fn nineteen_worktrees_share_one_base() -> Result<(), Box<dyn std::error::Error>> {
         const HELD_LINKED: usize = 15;
@@ -5685,65 +5793,42 @@ mod tests {
             .repository_workspaces
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
-        let timed = |root: std::path::PathBuf, name: String| {
-            let server = &server;
-            async move {
-                let started = tokio::time::Instant::now();
-                let found = repository_symbol(server, &root, &name).await;
-                (
-                    root,
-                    started.elapsed(),
-                    found.map(|_| ()).map_err(|error| error.to_string()),
-                )
-            }
-        };
+        // Git blocks the thread all reads share, so it is asked before the first one starts.
+        let main_context = worktree_context(&main)?;
+        let targets = linked
+            .iter()
+            .enumerate()
+            .map(|(number, root)| Ok((root, format!("worktree{number}"), worktree_context(root)?)))
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let starts = futures_util::future::join_all(
-            linked
+            targets
                 .iter()
                 .take(HELD_LINKED)
-                .enumerate()
-                .map(|(number, root)| timed(root.clone(), format!("worktree{number}"))),
+                .map(|(root, name, context)| measured_read(&server, root, name, context)),
         );
         // A worktree whose index builds in the background, found while the starts run.
         let during_builds = async {
             let building = building_linked_worktree(registry, &main).await?;
-            let number = linked
+            let (root, name, context) = targets
                 .iter()
-                .position(|root| *root == building)
+                .find(|(root, _, _)| **root == building)
                 .ok_or("the building worktree is a linked one")?;
             let reads = Box::pin(futures_util::future::join(
-                timed(building, format!("worktree{number}")),
-                timed(main.clone(), "amber".to_owned()),
+                measured_read(&server, root, name, context),
+                measured_read(&server, &main, "amber", &main_context),
             ))
             .await;
             Ok::<_, String>(reads)
         };
         let (starts, during_builds) = tokio::join!(starts, during_builds);
         let (building_read, main_read) = during_builds?;
-        for (root, elapsed, found) in [building_read, main_read] {
-            found.map_err(|error| format!("{}: {error}", root.display()))?;
-            assert!(
-                elapsed < readiness,
-                "{} answered in {elapsed:?} during the builds, readiness_timeout is {readiness:?}",
-                root.display()
-            );
-        }
         let held = starts
             .iter()
-            .map(|(root, elapsed, found)| {
-                assert!(
-                    found.is_ok(),
-                    "{} is admitted beside main: {found:?}",
-                    root.display()
-                );
-                assert!(
-                    *elapsed < readiness,
-                    "{} answered in {elapsed:?}, readiness_timeout is {readiness:?}",
-                    root.display()
-                );
-                root.clone()
-            })
+            .map(|read| read.root.clone())
             .collect::<Vec<_>>();
+        let mut reads = vec![building_read, main_read];
+        reads.extend(starts);
+        assert_each_request_within(readiness, &reads);
         assert_eq!(held.len(), HELD_LINKED, "fifteen linked worktrees are held");
         refuse_overflow_while_reading(&server, registry, &held, &linked[HELD_LINKED..]).await?;
         assert_eq!(
@@ -5935,6 +6020,150 @@ mod tests {
             "the removed worktree left the registry"
         );
         let _ = repository_symbol(&server, &main, "amber").await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A worktree leaves while the system holds the release of its file watcher, a read serves
+    /// it again meanwhile, and the server stops.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_worktree_and_the_server_stop_while_the_system_holds_their_watchers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        // No background check beside the one the watcher's start makes due.
+        crate::server::hermetic_workspace(&main, "[server]\nvalidation_interval = \"1h\"\n")?;
+        let server = repository_server(&main).await?;
+        let registry = Arc::clone(
+            server
+                .repository_workspaces
+                .as_ref()
+                .ok_or("repository server must retain its workspace registry")?,
+        );
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&linked)
+            .cloned()
+            .ok_or("the read worktree is held")?;
+        let validation = Arc::clone(
+            &cell
+                .get()
+                .ok_or("the read worktree is built")?
+                .supervisor
+                .validation,
+        );
+        // Nothing reads the worktree from here on, so the epoch moves once its watcher runs.
+        let before = validation
+            .observed_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        // The system can start a watch late while it is busy.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut number = 0;
+        while validation
+            .observed_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == before
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the worktree's watcher tells of a change"
+            );
+            std::fs::write(
+                linked.join("lib.rs"),
+                format!("pub fn cedar() {{}}\npub fn cedar_{number}() {{}}\n"),
+            )?;
+            number += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(validation);
+
+        let held = crate::validation::release_hold::hold();
+        registry
+            .release_oldest(&linked, &cell)
+            .await
+            .map_err(|error| format!("the worktree stops: {error:?}"))?;
+        drop(cell);
+        assert!(
+            !retained_workspaces(&registry).await.0.contains(&linked),
+            "the worktree left the registry"
+        );
+        let deadline = tokio::time::Instant::now() + STEP_MAX;
+        while crate::validation::release_hold::unreleased() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the worktree's watcher waits behind the held release"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        std::fs::write(linked.join("lib.rs"), "pub fn birch() {}\n")?;
+        let _ = repository_symbol(&server, &linked, "birch").await?;
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        drop(held);
+        Ok(())
+    }
+
+    /// A worktree leaves while the start of its file watcher is held. The watcher that starts
+    /// afterwards is released.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_worktree_stops_while_its_watcher_starts() -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let registry = Arc::clone(
+            server
+                .repository_workspaces
+                .as_ref()
+                .ok_or("repository server must retain its workspace registry")?,
+        );
+        let start = crate::validation::watcher_hold::hold(&linked);
+        let _ = repository_symbol(&server, &linked, "cedar").await?;
+        let deadline = tokio::time::Instant::now() + STEP_MAX;
+        while !start.reached() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the watcher's start reaches the hold"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&linked)
+            .cloned()
+            .ok_or("the read worktree is held")?;
+        registry
+            .release_oldest(&linked, &cell)
+            .await
+            .map_err(|error| format!("the worktree stops: {error:?}"))?;
+        drop(cell);
+        assert!(
+            !retained_workspaces(&registry).await.0.contains(&linked),
+            "the worktree left the registry"
+        );
+
+        let release = crate::validation::release_hold::hold();
+        drop(start);
+        // The system can start a watch late while it is busy.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while crate::validation::release_hold::unreleased() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the watcher that started late goes to its release"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(release);
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
         stopped?;
@@ -6894,6 +7123,98 @@ mod tests {
             (body["limit"].as_u64(), body["held"].as_u64()),
             (Some(3), Some(3))
         );
+        Ok(())
+    }
+
+    /// A stop for a newer worktree that fails is completed by the next release pass: the place
+    /// frees, the worktree is stored as left, and a read opens it again. Until then no second
+    /// worktree leaves. A task that never finishes is parked where the supervisor's own task
+    /// runs, so the first stop misses its deadline.
+    #[tokio::test]
+    async fn a_failed_stop_for_a_newer_worktree_is_completed_by_the_next_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_management::{WorktreeState, worktree_states};
+        let (_main_dir, _parent, main, linked, mut registry) =
+            registry_of_linked(&["agent-a", "codex-1"])?;
+        registry.common_directory = std::fs::canonicalize(main.join(".git"))?;
+        let registry = Arc::new(registry);
+        let cells = built_cells(&registry, &[&main, &linked[0], &linked[1]]).await?;
+        for wanted in crate::worktree_indexing::wanted(&main, 3)? {
+            wanted.measured()?.store_indexed(&main, (1, 1))?;
+        }
+        store_activity(&main, &linked[0], 5_000)?;
+        store_activity(&main, &linked[1], 9_000)?;
+        let oldest = cells[1].get().ok_or("the oldest is built")?;
+        oldest.server.supervise().await;
+        let validation = &oldest.supervisor.validation;
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let supervisor_task = validation.task.lock().await.replace(stuck);
+        let supervisor_task = supervisor_task.ok_or("the built workspace runs its supervisor")?;
+        validation.cancellation.cancel();
+        tokio::time::timeout(STEP_MAX, supervisor_task).await??;
+        let extra = tempfile::tempdir()?;
+        let newest = extra.path().join("newest");
+
+        let refused = registry.workspace_cell(&newest, asked()).await.map(drop);
+        let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        assert_eq!(refused, Err((unavailable, "workspace is stopping")));
+        assert!(
+            registry.workspaces.lock().await.contains_key(&linked[0]),
+            "the worktree whose stop failed keeps its place"
+        );
+
+        let at_once = super::Admission::Read {
+            deadline: super::Instant::now(),
+        };
+        let refused = registry.workspace_cell(&newest, at_once).await.map(drop);
+        assert!(
+            registry.workspaces.lock().await.contains_key(&linked[1]),
+            "no second worktree leaves while the first one stops"
+        );
+        assert_eq!(
+            refused,
+            Err((unavailable, "repository admission timed out"))
+        );
+
+        registry.evict_released().await;
+        {
+            let held = registry.workspaces.lock().await;
+            assert!(!held.contains_key(&linked[0]), "the pass frees the place");
+            assert!(held.contains_key(&linked[1]), "the other worktree stays");
+        }
+        let states = worktree_states(&main)?;
+        let state = |root: &Path| {
+            let entry = states.iter().find(|entry| entry.root == root);
+            entry.map(|entry| entry.state.clone())
+        };
+        assert_eq!(state(&linked[0]), Some(WorktreeState::NotIndexed));
+        assert!(matches!(
+            state(&linked[1]),
+            Some(WorktreeState::Indexed { .. })
+        ));
+
+        drop(cells);
+        let read = async {
+            loop {
+                let opened = registry
+                    .workspace_for(&linked[0], |workspace| workspace.server.clone())
+                    .await;
+                // A metrics database that outlasted its close holds the lease until it ends.
+                if !matches!(opened, Err(refusal) if refusal == super::WORKSPACE_HELD) {
+                    break opened;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (server, _reading) = tokio::time::timeout(STEP_MAX, read)
+            .await?
+            .map_err(|error| format!("{error:?}"))?;
+        server.supervise().await;
+        let (_, counts) = tokio::time::timeout(STEP_MAX, server.indexed()).await?;
+        assert!(counts.symbols > 0, "the worktree answers from its index");
+        registry
+            .shutdown(tokio::time::Instant::now() + STEP_MAX)
+            .await?;
         Ok(())
     }
 

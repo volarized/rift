@@ -263,6 +263,37 @@ async fn authorized_post_preserves_root_protocol_and_session_headers() -> TestRe
     Ok(())
 }
 
+/// A request names its proxy's policy to the server when the proxy forwards text alone.
+#[tokio::test]
+async fn a_request_of_a_text_proxy_asks_for_text_alone() -> TestResult {
+    for (policy, expected) in [
+        (Some(OutputPolicy::Text), Some("text")),
+        (Some(OutputPolicy::All), None),
+        (None, None),
+    ] {
+        let served = fixture(
+            StatusCode::OK,
+            REPLY,
+            &[("content-type", "application/json")],
+        )
+        .await?;
+        let mut message = request();
+        if let (JsonRpcMessage::Request(request), Some(policy)) = (&mut message, policy) {
+            request.request.extensions_mut().insert(policy);
+        }
+        client()
+            .post_message(Arc::clone(&served.uri), message, None, None, HashMap::new())
+            .await?;
+        let received = served.received.lock().expect("captured headers");
+        let named = received[0]
+            .get("x-rift-output")
+            .map(HeaderValue::to_str)
+            .transpose()?;
+        assert_eq!(named, expected, "{policy:?}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn auth_scope_status_and_json_rpc_error_survive_transport() -> TestResult {
     for (status, challenge) in [
