@@ -19,7 +19,6 @@ use rift_error::RiftError;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 
 use rift_analysis::WorkspaceSemantics;
-use rift_analysis::documentation::DocumentationCollection;
 
 use super::widen::Structure;
 use super::{
@@ -77,39 +76,18 @@ pub(super) enum IndexLayer {
         /// Paths never read from the base: changed, deleted, and renamed-from.
         shadowed: Arc<BTreeSet<ProjectPath>>,
         /// Paths whose rows the base no longer answers for: the shadowed and the added
-        /// paths, the files whose module placement depends on one of them, and the
-        /// files whose recorded static pass read one of them.
+        /// paths, the files whose module placement depends on one of them, the files
+        /// whose recorded static pass read one of them, and, once resolved, every other
+        /// file the resolution of this tree states other uses for than the base.
         invalidated: Arc<BTreeSet<ProjectPath>>,
         /// The static resolution of this tree over the base's, once resolved.
         edges: Option<Arc<WorkspaceSemantics>>,
-        /// The base files whose module placement the delta changes: their declarations
-        /// attach documentation at other addresses, or at none.
-        moved: Arc<BTreeSet<ProjectPath>>,
-        /// The documentation of the moved files built again over `edges`, once resolved.
-        replaced: Option<Arc<ReplacedDocumentation>>,
         /// What this tree's own read of each file it shares with the base observed: the
         /// stat and the identity a capture of the tree compares the file against. The
         /// base's records are its own checkout's.
         reads: Arc<BTreeMap<ProjectPath, ReadRecord>>,
     },
 }
-
-/// The documentation an overlay builds again for the base files whose module placement
-/// changes, and the paths whose base documentation it hides in turn.
-#[derive(Debug)]
-pub(super) struct ReplacedDocumentation {
-    collection: Arc<DocumentationCollection>,
-    /// The shadowed paths and the replaced ones.
-    hidden: Arc<BTreeSet<ProjectPath>>,
-}
-
-/// The base of an overlay's documentation, the paths of it the layer hides, and the
-/// documentation the overlay builds again for moved files.
-pub(super) type DocumentationUnder<'index> = (
-    &'index WorkspaceBase,
-    &'index Arc<BTreeSet<ProjectPath>>,
-    Option<&'index Arc<DocumentationCollection>>,
-);
 
 /// The base side of one layered map.
 struct Under<Value> {
@@ -397,7 +375,6 @@ impl WorkspaceIndex {
         self.left_out = LayeredMap::over(left_out, index, &shadowed, |base| &base.left_out);
         self.notebooks = LayeredMap::over(notebooks, index, &shadowed, |base| &base.notebooks);
         let placed = Structure::new(&self, &base.index).placed(&changed);
-        let moved = Arc::new(placed.moved.clone());
         let invalidated = Arc::new(base.index.semantics.invalidated_by(
             &changed,
             &placed.roots,
@@ -409,8 +386,6 @@ impl WorkspaceIndex {
             shadowed,
             invalidated,
             edges: None,
-            moved,
-            replaced: None,
             reads,
         };
         // A directory, a view or a documentation layer built before this index had this
@@ -472,23 +447,22 @@ impl WorkspaceIndex {
     }
 
     /// Whether this overlay lies over the tree `prior` resolved: the same base, the same
-    /// shadowed, moved and invalidated paths, the same bytes in every file the overlay
-    /// holds, and the same build observations. The resolution reads nothing else, so its
-    /// result is `prior`'s. A rescan that finds the bytes it read before meets this.
+    /// shadowed paths, the same bytes in every file the overlay holds, and the same build
+    /// observations. The resolution reads nothing else, so its result is `prior`'s, and so
+    /// are the paths `prior` invalidated once it was resolved: they hold those this overlay
+    /// names before it is. A rescan that finds the bytes it read before meets this.
     fn holds_tree_resolved_by(&self, prior: &Self) -> bool {
         let (
             IndexLayer::Overlay {
                 base,
                 shadowed,
                 invalidated,
-                moved,
                 ..
             },
             IndexLayer::Overlay {
                 base: prior_base,
                 shadowed: prior_shadowed,
                 invalidated: prior_invalidated,
-                moved: prior_moved,
                 edges: Some(_),
                 ..
             },
@@ -501,8 +475,7 @@ impl WorkspaceIndex {
             && self.build_path_requests == prior.build_path_requests
             && self.build_paths == prior.build_paths
             && (Arc::ptr_eq(shadowed, prior_shadowed) || shadowed == prior_shadowed)
-            && (Arc::ptr_eq(invalidated, prior_invalidated) || invalidated == prior_invalidated)
-            && (Arc::ptr_eq(moved, prior_moved) || moved == prior_moved)
+            && prior_invalidated.is_superset(invalidated)
             && same_held_bytes(self.files.own(), prior.files.own(), |file| {
                 (file.source_content(), file.executable(), file.file_key())
             })
@@ -525,23 +498,22 @@ impl WorkspaceIndex {
             && self.notebooks.own().keys().eq(prior.notebooks.own().keys())
     }
 
-    /// Takes the resolved edges and the replaced documentation of `prior`, the build of
-    /// the tree this overlay holds again.
+    /// Takes the resolved edges and the paths they answer for of `prior`, the build of the
+    /// tree this overlay holds again.
     fn carrying_resolution_of(mut self, prior: &Self) -> Self {
         if let (
             IndexLayer::Overlay {
-                edges, replaced, ..
+                edges, invalidated, ..
             },
             IndexLayer::Overlay {
                 edges: prior_edges,
-                replaced: prior_replaced,
+                invalidated: prior_invalidated,
                 ..
             },
         ) = (&mut self.layer, &prior.layer)
         {
             edges.clone_from(prior_edges);
-            replaced.clone_from(prior_replaced);
-            self.documentation_layer = OnceLock::new();
+            invalidated.clone_from(prior_invalidated);
         }
         self
     }
@@ -744,8 +716,9 @@ impl WorkspaceIndex {
 
     /// The paths whose rows this overlay answers for in place of its base's: the changed,
     /// added, deleted and renamed files, the files whose module placement depends on one
-    /// of them, and the files whose recorded static pass read one of them. `None` for an
-    /// index that holds every file.
+    /// of them, the files whose recorded static pass read one of them, and every other file
+    /// the resolution of this tree states other uses for. `None` for an index that holds
+    /// every file.
     #[must_use]
     pub fn invalidated(&self) -> Option<&BTreeSet<ProjectPath>> {
         match &self.layer {
@@ -768,11 +741,11 @@ impl WorkspaceIndex {
     /// Resolves the edges of this overlay's tree against its base.
     ///
     /// The tree is the overlay's own files with every base file the overlay does not
-    /// shadow, resolved after the base's publication: a file outside the invalidated set
-    /// replays the rows the base holds, and every other file is resolved again with
-    /// the base's files and the overlay's as context. The overlay's declarations and
-    /// symbol view stay as [`Self::over`] left them. An index that holds every file
-    /// resolves nothing.
+    /// shadow, resolved after the base's publication: a file whose recorded passes replay
+    /// keeps the rows the base holds, and every other file is resolved again with the
+    /// base's files and the overlay's as context. A file that then states other uses than
+    /// the base joins the invalidated set. The overlay's declarations and symbol view stay
+    /// as [`Self::over`] left them. An index that holds every file resolves nothing.
     ///
     /// # Errors
     ///
@@ -814,7 +787,8 @@ impl WorkspaceIndex {
             shared: SharedFiles::default(),
         };
         // Rust namespace lookups use the whole tree even when a module is added or
-        // removed. Only the invalidated files need primary and late Rust passes.
+        // removed. While every changed Rust file is a body edit, only the invalidated files
+        // and those the base holds no record of need primary and late Rust passes.
         let built = built_contents_resolving(
             (&self.root, &self.owner),
             contents.sorted(),
@@ -826,79 +800,16 @@ impl WorkspaceIndex {
                 preparation: prior,
             },
         )?;
-        let replaced = self.replaced_documentation(&built.semantics)?;
+        let mut answered = built.semantics.files_stating_other_uses(&base.semantics);
+        answered.extend(invalidated.iter().cloned());
         if let IndexLayer::Overlay {
-            edges,
-            replaced: held,
-            ..
+            edges, invalidated, ..
         } = &mut self.layer
         {
-            *edges = Some(Arc::new(built.semantics.answering(&invalidated)));
-            *held = replaced;
-            self.documentation_layer = OnceLock::new();
+            *edges = Some(Arc::new(built.semantics.answering(&answered)));
+            *invalidated = Arc::new(answered);
         }
         Ok(self)
-    }
-
-    /// The documentation of the base files whose module placement the delta changes,
-    /// built again over `semantics`, the resolution of this tree: a whole build attaches a
-    /// declaration comment at the address its placement gives, and the base's attachment
-    /// holds the old one. `None` when no base file moves.
-    fn replaced_documentation(
-        &self,
-        semantics: &WorkspaceSemantics,
-    ) -> Result<Option<Arc<ReplacedDocumentation>>, RiftError> {
-        let IndexLayer::Overlay {
-            moved, shadowed, ..
-        } = &self.layer
-        else {
-            return Ok(None);
-        };
-        let files = moved
-            .iter()
-            .filter(|path| !self.files.own().contains_key(*path))
-            .filter_map(|path| Some((path.clone(), Arc::clone(self.files.get(path)?))))
-            .collect::<BTreeMap<_, _>>();
-        let text_files = moved
-            .iter()
-            .filter(|path| !self.text_files.own().contains_key(*path))
-            .filter_map(|path| Some((path.clone(), Arc::clone(self.text_files.get(path)?))))
-            .collect::<BTreeMap<_, _>>();
-        if files.is_empty() && text_files.is_empty() {
-            return Ok(None);
-        }
-        let collection = self.documentation_of(&files, &text_files, semantics)?;
-        let hidden = shadowed
-            .iter()
-            .chain(files.keys())
-            .chain(text_files.keys())
-            .cloned()
-            .collect();
-        Ok(Some(Arc::new(ReplacedDocumentation {
-            collection: Arc::new(collection),
-            hidden: Arc::new(hidden),
-        })))
-    }
-
-    /// The documentation layer's parts over a base: the base, the paths of its documentation
-    /// the layer hides, and the documentation this overlay builds again for moved files.
-    pub(super) fn documentation_under(&self) -> Option<DocumentationUnder<'_>> {
-        let IndexLayer::Overlay {
-            base,
-            shadowed,
-            replaced,
-            ..
-        } = &self.layer
-        else {
-            return None;
-        };
-        Some(
-            replaced
-                .as_ref()
-                .map_or((base, shadowed, None), |replaced| {
-                    (base, &replaced.hidden, Some(&replaced.collection))
-                }),
-        )
     }
 
     /// The target observations of this tree: the base's, which the unchanged packages'
@@ -2279,7 +2190,7 @@ mod tests {
             ],
         );
 
-        assert!(index.symbol_count() > index.normalized_graph().record_count());
+        assert!(index.symbol_count() > index.own_graph().record_count());
         assert_eq!(index.symbol_count(), whole.symbol_count());
     }
 
@@ -2408,49 +2319,6 @@ mod tests {
             whole.documentation_layer().expect("whole").block_count()
         );
         assert_eq!(documentation_hits(&index), documentation_hits(&whole));
-    }
-
-    #[test]
-    fn documentation_of_a_module_whose_declaration_is_removed_reads_as_a_whole_build() {
-        const DOCUMENTED: &str = "/// Documented function.\npub fn documented() {}\n";
-        let lib = format!("{}pub mod documented;\n", RUST_MAIN[1].1);
-        let main = rust_main_with(&lib, &[("src/documented.rs", DOCUMENTED)]);
-        let tree = RUST_MAIN
-            .iter()
-            .copied()
-            .chain([("src/documented.rs", DOCUMENTED)])
-            .collect::<Vec<_>>();
-        let roots = [(); 3].map(|()| tempfile::tempdir().expect("root"));
-        let base = indexed(roots[0].path(), &main);
-        let delta = indexed(roots[1].path(), &[RUST_MAIN[1]]);
-        let whole = indexed(roots[2].path(), &tree);
-        let index = delta
-            .over(WorkspaceBase::new(Some(7), Arc::new(base)), BTreeSet::new())
-            .resolve_edges()
-            .expect("resolved edges");
-
-        assert!(index.resolved_edges().is_some(), "the overlay stays one");
-        let base_blocks = index
-            .base()
-            .expect("an overlay has a base")
-            .index()
-            .documentation()
-            .index()
-            .blocks
-            .len();
-        let expected = whole.documentation_layer().expect("whole layer");
-        assert!(
-            expected.block_count() < base_blocks,
-            "the declaration was the module's placement"
-        );
-        let layer = index.documentation_layer().expect("overlay layer");
-        assert_eq!(layer.block_count(), expected.block_count());
-        assert_eq!(layer.mapping_count(), expected.mapping_count());
-        assert_eq!(documentation_hits(&index), documentation_hits(&whole));
-        assert_eq!(
-            index.documentation_warnings().collect::<Vec<_>>(),
-            whole.documentation_warnings().collect::<Vec<_>>()
-        );
     }
 
     #[test]
@@ -2804,12 +2672,13 @@ mod tests {
         assert_eq!(documentation_hits(&rebased), documentation_hits(&whole));
     }
 
+    /// Most of the tree differs from the base, so the rebase builds it whole again.
     #[test]
-    fn a_whole_index_is_not_rebased() {
+    fn a_whole_index_that_shares_little_with_the_base_stays_whole() {
         let root = tempfile::tempdir().expect("root");
         let other = tempfile::tempdir().expect("other root");
         let whole = indexed(root.path(), RUST_MAIN);
-        let base = Arc::new(indexed(other.path(), RUST_MAIN));
+        let base = Arc::new(indexed(other.path(), TYPESCRIPT_MAIN));
 
         let rebased = whole
             .rebased_cancellable(
@@ -2817,9 +2686,15 @@ mod tests {
                 &SourceVisibility::default(),
                 &|| false,
             )
-            .expect("no refusal");
+            .expect("no refusal")
+            .expect("the base was derived under the same inputs");
 
-        assert!(rebased.is_none());
+        assert!(rebased.base().is_none());
+        assert_eq!(rebased.file_count(), whole.file_count());
+        assert_eq!(
+            use_rows(rebased.static_uses()),
+            use_rows(whole.static_uses())
+        );
     }
 
     #[test]
@@ -3079,6 +2954,234 @@ mod tests {
             use_rows(index.static_uses()),
             use_rows(whole.static_uses()),
             "a whole build of the tree"
+        );
+    }
+
+    /// The edit an overlay of `main` holds, next to a whole build, with the files that
+    /// answer from the overlay and those that keep the base's rows.
+    fn assert_resolves_as_a_whole_build(
+        main: &[(&str, &str)],
+        edit: (&str, &str),
+        answered: &[&str],
+        kept: &[&str],
+    ) {
+        let (name, source) = edit;
+        let (index, whole, _roots) = built(main, &[(name, Some(source))]);
+        assert_edges_equal_a_whole_build(&index, &whole, &[name]);
+        let invalidated = index.invalidated().expect("an overlay invalidates");
+        for name in answered {
+            assert!(
+                invalidated.contains(&path(name)),
+                "{name} answers otherwise"
+            );
+        }
+        for name in kept {
+            assert!(!invalidated.contains(&path(name)), "{name} reads the base");
+        }
+    }
+
+    /// Six Python modules nothing imports but `other.py`, which uses the first.
+    const PYTHON_FILLER: [(&str, &str); 7] = [
+        ("f1.py", "def f1():\n    return 1\n"),
+        ("f2.py", "def f2():\n    return 2\n"),
+        ("f3.py", "def f3():\n    return 3\n"),
+        ("f4.py", "def f4():\n    return 4\n"),
+        ("f5.py", "def f5():\n    return 5\n"),
+        ("f6.py", "def f6():\n    return 6\n"),
+        (
+            "other.py",
+            "from f1 import f1\n\n\ndef other():\n    return f1()\n",
+        ),
+    ];
+
+    /// No Python pass is recorded, so the importer is found by its uses.
+    #[test]
+    fn a_python_rename_resolves_as_a_whole_build() {
+        let mut main = PYTHON_FILLER.to_vec();
+        main.extend([
+            ("util.py", "def a():\n    return 1\n"),
+            (
+                "main.py",
+                "from util import a\n\n\ndef run():\n    return a()\n",
+            ),
+        ]);
+        assert_resolves_as_a_whole_build(
+            &main,
+            ("util.py", "def b():\n    return 1\n"),
+            &["main.py"],
+            &["other.py", "f2.py"],
+        );
+    }
+
+    /// The importer names the package, and its uses name the module behind the re-export.
+    #[test]
+    fn a_python_reexport_of_another_module_resolves_as_a_whole_build() {
+        let mut main = PYTHON_FILLER.to_vec();
+        main.extend([
+            ("pkg/__init__.py", "from .first import value\n"),
+            ("pkg/first.py", "def value():\n    return 1\n"),
+            ("pkg/second.py", "def value():\n    return 2\n"),
+            (
+                "main.py",
+                "from pkg import value\n\n\ndef run():\n    return value()\n",
+            ),
+        ]);
+        assert_resolves_as_a_whole_build(
+            &main,
+            ("pkg/__init__.py", "from .second import value\n"),
+            &["main.py"],
+            &["other.py", "f2.py"],
+        );
+    }
+
+    const REEXPORT_LIB: &str = "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod f1;\npub mod f2;\npub mod f3;\npub mod f4;\npub mod f5;\npub mod f6;\npub mod m;\npub mod user;\n";
+    const REEXPORTED: [(&str, &str); 3] = [
+        ("src/d.rs", "pub fn callee() -> u8 {\n    2\n}\n"),
+        ("src/m.rs", "pub use crate::a::callee;\n"),
+        (
+            "src/user.rs",
+            "pub fn user() -> u8 {\n    crate::m::callee()\n}\n",
+        ),
+    ];
+
+    /// A lookup through `pub use` is not recorded: the user's pass names the file of the
+    /// function alone, not the one that re-exports it.
+    #[test]
+    fn a_rust_reexport_of_another_module_resolves_as_a_whole_build() {
+        assert_resolves_as_a_whole_build(
+            &rust_main_with(REEXPORT_LIB, &REEXPORTED),
+            ("src/m.rs", "pub use crate::d::callee;\n"),
+            &["src/user.rs"],
+            &["src/b.rs", "src/f1.rs"],
+        );
+    }
+
+    /// The build after a resolution that widened the invalidated files finds the tree it
+    /// resolved: it takes the edges, and answers for the same files.
+    #[test]
+    fn an_overlay_of_the_same_tree_carries_the_files_its_resolution_added() {
+        let main_root = tempfile::tempdir().expect("main root");
+        let root = tempfile::tempdir().expect("worktree root");
+        let main = rust_main_with(REEXPORT_LIB, &REEXPORTED);
+        let base = WorkspaceBase::new(None, Arc::new(indexed(main_root.path(), &main)));
+        let delta = indexed(root.path(), &[("src/m.rs", "pub use crate::d::callee;\n")]);
+        let again = WorkspaceIndex::build(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("the same files");
+
+        let first = delta
+            .over(base.clone(), BTreeSet::new())
+            .resolve_edges()
+            .expect("resolved edges");
+        let next = again
+            .over(base, BTreeSet::new())
+            .resolved_after(Some(&first))
+            .expect("carried edges");
+
+        assert!(Arc::ptr_eq(
+            first.resolved_edges().expect("resolved edges"),
+            next.resolved_edges().expect("carried edges")
+        ));
+        let invalidated = next.invalidated().expect("an overlay invalidates");
+        assert!(invalidated.contains(&path("src/user.rs")));
+        assert_eq!(Some(invalidated), first.invalidated());
+    }
+
+    /// Two test crates compile `tests/common/mod.rs`, whose uses in the second one come
+    /// from a pass without a record.
+    #[test]
+    fn a_rust_tree_with_a_shared_source_resolves_as_a_whole_build() {
+        const USES_COMMON: &str = "mod common;\n\n#[test]\nfn runs() {\n    common::shared();\n}\n";
+        let main = rust_main_with(
+            RUST_MAIN[1].1,
+            &[
+                ("tests/one.rs", USES_COMMON),
+                ("tests/two.rs", USES_COMMON),
+                (
+                    "tests/common/mod.rs",
+                    "pub fn shared() {\n    helper();\n}\n\nfn helper() {}\n",
+                ),
+            ],
+        );
+        assert_resolves_as_a_whole_build(
+            &main,
+            (
+                "src/a.rs",
+                "pub fn first() {}\n\npub fn callee() -> u8 {\n    1\n}\n",
+            ),
+            &["src/b.rs"],
+            &["src/c.rs", "src/f1.rs"],
+        );
+        assert_resolves_as_a_whole_build(
+            &main,
+            (
+                "tests/common/mod.rs",
+                "pub fn shared() {\n    helper();\n    helper();\n}\n\nfn helper() {}\n",
+            ),
+            &[],
+            &["src/b.rs", "src/f1.rs"],
+        );
+        assert_resolves_as_a_whole_build(
+            &main,
+            (
+                "tests/common/mod.rs",
+                "pub fn shared() {\n    other();\n}\n\nfn other() {}\n",
+            ),
+            &[],
+            &["src/b.rs", "src/f1.rs"],
+        );
+        // A body edit keeps the record of the files that read nothing of it.
+        assert_resolves_as_a_whole_build(
+            &main,
+            ("src/a.rs", "pub fn callee() -> u8 {\n    1 + 1\n}\n"),
+            &["src/b.rs"],
+            &["src/c.rs", "tests/one.rs", "tests/common/mod.rs"],
+        );
+        assert_resolves_as_a_whole_build(
+            &main,
+            ("tests/three.rs", USES_COMMON),
+            &[],
+            &["src/b.rs", "src/f1.rs"],
+        );
+    }
+
+    /// A pass that reads more declarations than a record holds has none.
+    #[test]
+    fn a_reader_of_too_many_declarations_to_record_resolves_as_a_whole_build() {
+        const DECLARED: usize = 4_200;
+        let declared = |renamed: &str| {
+            (0..DECLARED)
+                .map(|number| {
+                    if number == 7 {
+                        format!("export function {renamed}(): void {{}}\n")
+                    } else {
+                        format!("export function g{number}(): void {{}}\n")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        let names = (0..DECLARED).map(|number| format!("g{number}"));
+        let reader = format!(
+            "import {{ {} }} from './many';\nexport function reader(): void {{\n{}}}\n",
+            names.clone().collect::<Vec<_>>().join(", "),
+            names
+                .map(|name| format!("  {name}();\n"))
+                .collect::<Vec<_>>()
+                .concat()
+        );
+        let many = declared("g7");
+        let mut main = TYPESCRIPT_MAIN.to_vec();
+        main.extend([("many.ts", many.as_str()), ("reader.ts", reader.as_str())]);
+        assert_resolves_as_a_whole_build(
+            &main,
+            ("many.ts", declared("renamed").as_str()),
+            &["reader.ts"],
+            &["b.ts", "c.ts"],
         );
     }
 

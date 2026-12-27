@@ -748,22 +748,32 @@ fn validate_sources(
     validate_source_bytes_and_units(files, limits.bytes_max(), source_unit)
 }
 
+/// Whether no path is there twice. An index passes its sources and its other files each in
+/// the order of their paths, and the sort only merges such lists.
+fn have_distinct_paths(files: &[PackageSource<'_>]) -> bool {
+    let mut paths = files.iter().map(|file| file.path).collect::<Vec<_>>();
+    paths.sort();
+    paths.windows(2).all(|pair| pair[0] != pair[1])
+}
+
 fn validate_source_bytes_and_units(
     files: &[PackageSource<'_>],
     bytes_max: u64,
     source_unit: impl Fn(&PackageSource<'_>) -> Result<SourceUnitId, RiftError>,
 ) -> Result<(), RiftError> {
+    // The path alone gives a file its unit, unless the file states another one.
+    let distinct = files.iter().all(|file| file.physical.is_none()) && have_distinct_paths(files);
     let mut paths = BTreeSet::new();
     let mut units = BTreeSet::new();
     let mut bytes = 0_u64;
     for file in files {
-        if !paths.insert(file.path) {
+        if !distinct && !paths.insert(file.path) {
             return errors::analysis::package_input_duplicate_path()
                 .path(file.path.as_str())
                 .fail();
         }
         let unit = source_unit(file)?;
-        if !units.insert(unit) {
+        if !distinct && !units.insert(unit) {
             return errors::analysis::package_input_duplicate_path()
                 .path(file.path.as_str())
                 .fail();

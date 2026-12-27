@@ -12,6 +12,10 @@
 //! its own index replaced it. A worktree whose index was derived under other inputs, such as
 //! another language selection in its own `rift.toml`, keeps the base it holds. The main
 //! checkout's uncommitted edits publish its own index and rebase no worktree.
+//!
+//! A worktree whose index holds every file, because it was prepared before the main checkout
+//! or shared less than half of its tree with it, is not asked to rebase. Its next whole
+//! capture is laid over the publication last offered to it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -247,6 +251,31 @@ impl PeerIndexes {
         }
     }
 
+    /// Called after the initial preparation of the checkout at `root` published its complete
+    /// index. When it is the main checkout, each linked worktree prepared before it holds
+    /// every file itself: the next whole capture of that worktree is laid over this index.
+    pub(crate) async fn main_prepared(&self, root: &Path) {
+        if root != &*self.authority_root {
+            return;
+        }
+        let linked = self
+            .served()
+            .into_iter()
+            .filter(|(root, _)| *root != *self.authority_root)
+            .filter_map(|(_, served)| served.validation.upgrade())
+            .collect::<Vec<_>>();
+        if linked.is_empty() {
+            return;
+        }
+        self.record_base_taken();
+        let Some(base) = self.main_base().await else {
+            return;
+        };
+        for validation in linked {
+            validation.set_rebase_target(base.clone());
+        }
+    }
+
     /// Every served checkout.
     fn served(&self) -> Vec<(PathBuf, ServedCheckout)> {
         let checkouts = self
@@ -362,7 +391,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::validation::tests::initial_preparation_context;
+    use crate::blocking::WorkerLanes;
+    use crate::validation::tests::preparation_context;
     use crate::validation::{
         CaptureWorkspace, IndexSupervisorContext, RebuildOutcome, RebuildRequest,
         WorkspaceCandidate, build_workspace_candidate, prepare_initial_workspace,
@@ -418,8 +448,9 @@ mod tests {
             std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
 
             let peers = PeerIndexes::new(&main);
-            let (main, main_invalidations) = served_context(&peers, &main)?;
-            let (linked, linked_invalidations) = served_context(&peers, &linked)?;
+            let lanes = WorkerLanes::isolated(2, 60_000);
+            let (main, main_invalidations) = served_context(&peers, &main, &lanes)?;
+            let (linked, linked_invalidations) = served_context(&peers, &linked, &lanes)?;
             Ok(Self {
                 _folders: [folder, parent],
                 _invalidations: [main_invalidations, linked_invalidations],
@@ -429,11 +460,14 @@ mod tests {
         }
     }
 
+    /// The context of the checkout at `root` in the server that runs on `lanes`.
     fn served_context(
         peers: &PeerIndexes,
         root: &Path,
+        lanes: &WorkerLanes,
     ) -> TestResult<(IndexSupervisorContext, mpsc::Receiver<()>)> {
-        let (mut context, invalidations) = initial_preparation_context(root)?;
+        let (mut context, invalidations) =
+            preparation_context(root, IndexValidation::new, lanes.clone())?;
         peers.serve(root, &context.published, &context.validation);
         context.peers = Some(peers.clone());
         Ok((context, invalidations))
@@ -669,6 +703,89 @@ mod tests {
             RebuildOutcome::Published
         );
         assert!(lies_over(held(&linked).await.as_ref(), &held(&main).await));
+        Ok(())
+    }
+
+    /// A worktree prepared before the main checkout holds every file. Its next whole capture
+    /// lies over the main checkout's index, and an edit after it reads one file.
+    #[tokio::test]
+    async fn a_worktree_prepared_before_the_main_checkout_takes_its_base_at_a_whole_capture()
+    -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&linked).await?;
+        assert!(held(&linked).await.base().is_none());
+        let asked = linked.validation.observed_epoch();
+        prepare_initial_workspace(&main).await?;
+        assert_eq!(
+            linked.validation.observed_epoch(),
+            asked,
+            "a worktree that holds every file is not asked to capture"
+        );
+
+        linked.validation.observe_whole_workspace()?;
+        assert_eq!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        let before = held(&linked).await;
+        assert!(lies_over(&before, &held(&main).await));
+        assert!(!before.symbols("cedar")?.is_empty());
+
+        let edited = ProjectPath::new("wide.rs")?;
+        std::fs::write(
+            linked.root.join(edited.as_str()),
+            "pub fn wide() {}\npub fn maple() {}\n",
+        )?;
+        linked.validation.observe_paths([edited])?;
+        assert_eq!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        let after = held(&linked).await;
+        assert!(lies_over(&after, &held(&main).await));
+        assert_eq!(
+            after.sources_shared_with(&before),
+            before.file_count() - 1,
+            "one file is parsed"
+        );
+        Ok(())
+    }
+
+    /// A worktree that shares less than half of its tree with the main checkout stays whole.
+    /// The capture that found so drops the base, so no later capture builds over it again.
+    #[tokio::test]
+    async fn a_worktree_that_shares_little_with_the_main_checkout_drops_the_offered_base()
+    -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        for number in 0..18 {
+            std::fs::write(
+                linked.root.join(format!("extra{number}.rs")),
+                format!("pub fn moved{number}() {{}}\n"),
+            )?;
+        }
+        prepare_initial_workspace(&linked).await?;
+        prepare_initial_workspace(&main).await?;
+        let current = Arc::clone(&linked.published.read().await.current);
+        assert!(linked.validation.whole_index_target(&current).is_some());
+
+        linked.validation.observe_whole_workspace()?;
+        assert_ne!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Superseded
+        );
+        assert!(held(&linked).await.base().is_none());
+        let current = Arc::clone(&linked.published.read().await.current);
+        assert!(linked.validation.whole_index_target(&current).is_none());
         Ok(())
     }
 

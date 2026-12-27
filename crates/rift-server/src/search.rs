@@ -3690,7 +3690,7 @@ impl Tower {
         assert_eq!(held.syntax().symbols()[0].name, name);
         assert!(
             included
-                .normalized_graph()
+                .own_graph()
                 .records()
                 .iter()
                 .any(|record| record.identity().is_none())

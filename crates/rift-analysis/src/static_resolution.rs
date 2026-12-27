@@ -52,6 +52,7 @@ pub(crate) use javascript_exports::{
     Spelling, declared_extensions, is_declaration_file, written_typescript,
 };
 pub(crate) use occurrence_rows::{OccurrenceRange, OccurrenceRows, UsageOrder};
+use replay::lookups::{Answering, TableName};
 pub(crate) use replay::{StaticReplay, StaticReplaySource};
 
 use crate::{EnclosingDefinitions, ModulePlacementInput};
@@ -91,7 +92,7 @@ impl StaticSource<'_> {
 }
 
 /// A source occurrence and its established declaration target.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StaticOccurrence {
     pub(crate) binding: DeclarationBinding,
     pub(crate) target: NormalizedTarget,
@@ -242,6 +243,8 @@ pub(crate) struct StaticResolution {
     pub(crate) rust_call_parent_sites: BTreeMap<rift_core::SourceUnitId, BTreeSet<ByteRange>>,
     /// Existing call sites left unresolved in files with authored extern bindings.
     pub(crate) rust_extern_candidates: BTreeMap<rift_core::SourceUnitId, Vec<StaticCall>>,
+    /// What the late Rust passes of each file add, in path order, until their stages join.
+    rust_late: Vec<Arc<rust::RustLate>>,
     /// First JavaScript method parameter read after earlier parameter reads.
     pub(crate) javascript_method_parameter_start: Option<usize>,
     /// JavaScript method parameter reads awaiting capacity after earlier facts.
@@ -312,6 +315,11 @@ pub(crate) struct StaticResolution {
     pub(crate) unresolved_sites: usize,
     pub(crate) edge_calls: BTreeMap<rift_core::SourceUnitId, EdgeCallCoverage>,
     pub(crate) replay: Option<Arc<StaticReplay>>,
+    /// The Rust files this pass did not resolve: their rows are the earlier publication's.
+    pub(crate) rust_left_to_base: BTreeSet<ProjectPath>,
+    /// The batch boundaries over the rows [`Self::retain_units`] kept. The starts above
+    /// name positions of the rows before it.
+    retained_boundaries: Option<BatchBoundaries>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -457,8 +465,11 @@ fn resolve_reusing_from(
         namespace,
         previous,
         |index, work, resolution| {
+            let succession = previous
+                .map(|previous| previous.succession(index))
+                .unwrap_or_default();
             let replay =
-                replay::Replay::new(index, namespace, shared.is_empty(), previous, artifacts);
+                replay::Replay::new(index, namespace, shared, previous, artifacts, succession);
             index.resolve_files_using(work, resolution, Some(replay));
         },
     )
@@ -528,7 +539,7 @@ fn resolve_by_prepared<'source>(
     rift_tracing::traced!(
         component = "analysis",
         operation = "analysis.static_late",
-        { resolve_late(&index, documents.1, namespace, previous, work, resolution,) }
+        { resolve_late(&index, documents.1, namespace, work, resolution) }
     )
 }
 
@@ -536,20 +547,12 @@ fn resolve_late<'source>(
     index: &Index<'source>,
     shared: &'source [StaticSource<'source>],
     namespace: &ModulePlacementInput<'_>,
-    previous: Option<&StaticReplay>,
     mut work: Work,
     mut resolution: StaticResolution,
 ) -> StaticResolution {
     append_deferred_ecmascript(&mut resolution);
     external::admit_declared(namespace, &mut resolution.external);
-    resolve_rust_late(
-        index,
-        shared,
-        namespace,
-        previous,
-        &mut work,
-        &mut resolution,
-    );
+    resolve_rust_late(index, shared, namespace, &mut work, &mut resolution);
     index.resolve_python_comprehension_reads(&mut work, &mut resolution);
     resolution.javascript_callback_pattern_start = append_late_occurrences(
         &mut resolution.occurrences,
@@ -558,73 +561,22 @@ fn resolve_late<'source>(
     resolve_late_after_rust(index, work, resolution)
 }
 
-/// Runs the late Rust passes, or adds the output the previous publication recorded for
-/// them when the same Rust selection and the same inputs repeat that run.
+/// Adds the late Rust passes of every file, and runs those of the sources several crates
+/// compile, which have no record.
 fn resolve_rust_late<'source>(
     index: &Index<'source>,
     shared: &'source [StaticSource<'source>],
     namespace: &ModulePlacementInput<'_>,
-    previous: Option<&StaticReplay>,
     work: &mut Work,
     resolution: &mut StaticResolution,
 ) {
-    let held = previous
-        .and_then(|previous| previous.rust_late.clone())
-        .filter(|_| {
-            resolution
-                .replay
-                .as_ref()
-                .is_some_and(|replay| replay.rust_settled)
-        })
-        .filter(|late| late.repeats_under(resolution));
-    if let Some(late) = held {
-        late.append_into(resolution);
-        late.charge(work);
-        if let Some(replay) = resolution.replay.as_mut().and_then(Arc::get_mut) {
-            replay.rust_late = Some(late);
-        }
-        rift_tracing::info!(
-            component = "analysis",
-            operation = "analysis.static_rust_late",
-            replayed = true,
-            "Added the late Rust passes of the previous publication"
-        );
-        return;
+    let late = std::mem::take(&mut resolution.rust_late);
+    for late in &late {
+        work.used = work.used.saturating_add(late.work());
     }
-    let capture = shared.is_empty()
-        && resolution
-            .replay
-            .as_ref()
-            .is_some_and(|replay| replay.records_rust());
-    let before = capture.then(|| replay::LateBefore::capture(resolution, work.used));
-    let recovered = index.resolve_rust_extern_aliases(work, resolution);
-    let after_extern = capture.then(|| replay::LateAfterExtern::capture(resolution));
-    index.resolve_rust_receivers(work, resolution);
-    index.resolve_rust_generics(work, resolution);
-    index.resolve_rust_library_root(work, resolution);
-    resolution.rust_crate_paths_start =
-        index.resolve_rust_crate_references(work, resolution, StaticFacts::rust_crate_paths);
-    resolution.rust_crate_visibility_start =
-        index.resolve_rust_crate_references(work, resolution, StaticFacts::rust_crate_visibility);
-    index.resolve_rust_argument_values(work, resolution);
-    index.resolve_rust_import_qualifiers(work, resolution);
-    index.resolve_rust_shorthand(work, resolution);
+    resolution.append_rust_late(&late);
     index.resolve_rust_shared_sources(shared, namespace, work, resolution);
-    index.resolve_rust_parent_modules(work, resolution);
-    if let Some((before, after_extern)) = before.zip(after_extern) {
-        let late =
-            replay::RustLate::capture(resolution, before, &after_extern, recovered, work.used);
-        rift_tracing::info!(
-            component = "analysis",
-            operation = "analysis.static_rust_late",
-            replayed = false,
-            retained = late.is_some(),
-            "Resolved the late Rust passes"
-        );
-        if let Some(replay) = resolution.replay.as_mut().and_then(Arc::get_mut) {
-            replay.rust_late = late;
-        }
-    }
+    resolution.append_rust_parent_modules(&late);
 }
 
 /// The late passes after the Rust and first Python passes, in their fixed order.
@@ -803,7 +755,7 @@ enum DeferredReferences<'source> {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 enum RustReferencePass {
     Paths,
@@ -811,6 +763,8 @@ enum RustReferencePass {
     TextualMacros,
     MacroImports,
     LocalBindings,
+    /// Every pass after the queued ones ([`rust::RustLate`]).
+    Late,
 }
 
 impl get_size2::GetSize for RustReferencePass {}
@@ -827,7 +781,7 @@ impl RustReferencePass {
             Self::RootMacros => textual.then_some(Self::TextualMacros).or(locals),
             Self::TextualMacros => imports.then_some(Self::MacroImports).or(locals),
             Self::MacroImports => locals,
-            Self::LocalBindings => None,
+            Self::LocalBindings | Self::Late => None,
         }
     }
 }
@@ -1166,6 +1120,9 @@ struct File<'source> {
     member_writes: BTreeMap<(ByteRange, Option<&'source str>), Option<u64>>,
     unknown_member_writes: BTreeSet<Option<&'source str>>,
     conditions: Conditions,
+    /// The Rust implementations around a position, each by its place in the file. Built by
+    /// the first lookup; a file nobody looks into has none.
+    implementations: OnceLock<EnclosingDefinitions<usize>>,
     /// Rust modules this file's conditional item chains declare, with their admission.
     chain_modules: BTreeMap<&'source str, Option<bool>>,
 }
@@ -1275,6 +1232,10 @@ impl<'source> File<'source> {
         Self::with_declarations(document, facts, configuration, admitted_binding, work, None)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass builds every table of a file"
+    )]
     fn with_declarations(
         document: &'source StaticSource<'source>,
         facts: &'source StaticFacts,
@@ -1357,10 +1318,14 @@ impl<'source> File<'source> {
             member_writes: BTreeMap::new(),
             unknown_member_writes: BTreeSet::new(),
             conditions: Conditions::default(),
+            implementations: OnceLock::new(),
             chain_modules: BTreeMap::new(),
         };
         if file.language == Some(ShippedLanguage::Rust) {
             file.primary_reference_count = facts.rust_local_reference_start(document.source);
+            // The step each implementation takes in `File::implementations`, whichever
+            // lookup comes first.
+            work.used = work.used.saturating_add(facts.inherent_impls().len());
             file.chain_modules = crate::analyzer::module::rust_chain_modules(
                 document.source,
                 document.facts,
@@ -2346,12 +2311,16 @@ struct Index<'source> {
     graph: &'source NormalizedGraph,
     provider: ProviderId,
     files: replay::Files<'source>,
-    rust_extern_files: Vec<&'source str>,
+    /// The root of the selected library, found on first use.
+    rust_library_root: OnceLock<rust::RustLibraryRoot<'source>>,
     /// Built in preparation, or on first use when an earlier publication carries the
     /// Rust results.
     rust_namespaces: OnceLock<rust::Namespaces<'source>>,
     /// The input a namespace build on first use reads.
     rust_input: ModulePlacementInput<'source>,
+    /// The Rust files whose rows the caller reads from the earlier publication, set before
+    /// the first file is resolved. Unset, every file is resolved.
+    rust_left_to_base: OnceLock<BTreeSet<&'source str>>,
     /// The earlier tables a namespace build on first use reuses.
     rust_prior: replay::RustTables,
     /// The work charged while preparing Rust namespaces.
@@ -2401,9 +2370,10 @@ impl<'source> RustPreparation<'source> {
         work: &mut Work,
         previous: Option<&StaticReplay>,
     ) -> Option<Self> {
-        let previous = previous.filter(|_| shared.is_empty());
-        let selection =
-            previous.and_then(|previous| previous.rust_carry_for(graph, files, namespace));
+        // Nothing records whether a shared source is the one the results were read from.
+        let selection = previous
+            .filter(|_| shared.is_empty())
+            .and_then(|previous| previous.rust_carry_for(graph, files, namespace));
         if let Some(used) = selection {
             work.used = work.used.saturating_add(used);
             return Some(Self {
@@ -2421,7 +2391,9 @@ impl<'source> RustPreparation<'source> {
             operation = "analysis.static_rust_namespaces",
             {
                 let previous = previous
-                    .and_then(|previous| previous.rust_tables_for(files, namespace))
+                    .and_then(|previous| {
+                        previous.rust_tables_for(graph, files, (namespace, shared))
+                    })
                     .unwrap_or_default();
                 rust::Namespaces::new(files, shared, namespace, admitted_binding, work, previous)
             }
@@ -2470,7 +2442,6 @@ impl<'source> Index<'source> {
         let configurations = crate::analyzer::module::RustConfigurations::new(namespace);
         let preparation::PreparedFiles {
             files,
-            mut rust_extern_files,
             unavailable_sources,
             ..
         } = rift_tracing::traced!(
@@ -2505,7 +2476,6 @@ impl<'source> Index<'source> {
                 }
             }
         }
-        rust_extern_files.sort_unstable();
         let files = Arc::new(files);
         let rust = RustPreparation::new(
             graph,
@@ -2525,9 +2495,10 @@ impl<'source> Index<'source> {
             graph,
             provider: provider?,
             files: replay::Files(files),
-            rust_extern_files,
+            rust_library_root: OnceLock::new(),
             rust_namespaces: rust.namespaces,
             rust_input: *namespace,
+            rust_left_to_base: OnceLock::new(),
             rust_prior: rust.prior,
             rust_namespace_used: rust.used,
             rust_carried: rust.carried,
@@ -2566,6 +2537,17 @@ impl<'source> Index<'source> {
             .is_some_and(|(state, _)| state == rift_core::SymbolResolution::Established)
     }
 
+    /// The finished table of this name that the recorded Rust questions were put to.
+    fn rust_table(&self, name: TableName) -> Option<&dyn Answering> {
+        if name == TableName::CargoPackages {
+            return Some(self.owners.cargo_packages());
+        }
+        if name == TableName::LibraryRoot {
+            return Some(self.rust_library_root());
+        }
+        self.rust_namespaces.get()?.table(name)
+    }
+
     /// The Rust namespaces of this selection. A carried preparation builds them here on
     /// first use, recording the same preparation work as the earlier build.
     fn rust(&self) -> &rust::Namespaces<'source> {
@@ -2582,14 +2564,16 @@ impl<'source> Index<'source> {
                 component = "analysis",
                 operation = "analysis.static_rust_namespaces",
                 {
-                    rust::Namespaces::new(
-                        &self.files.0,
-                        &[],
-                        &self.rust_input,
-                        &admitted,
-                        &mut work,
-                        self.rust_prior.prepared(),
-                    )
+                    replay::unobserved(|| {
+                        rust::Namespaces::new(
+                            &self.files.0,
+                            &[],
+                            &self.rust_input,
+                            &admitted,
+                            &mut work,
+                            self.rust_prior.prepared(),
+                        )
+                    })
                 }
             );
             built.unwrap_or_default()
@@ -2625,10 +2609,17 @@ impl<'source> Index<'source> {
 
     /// Files whose rows this publication resolves; all files remain lookup context.
     fn resolution_files(&self) -> impl Iterator<Item = &File<'source>> {
-        self.files.values().filter(|file| {
-            file.language != Some(ShippedLanguage::Rust)
-                || self.rust_input.resolves_rust(file.document.path)
-        })
+        self.files
+            .values()
+            .filter(|file| !self.leaves_to_base(file.document.path))
+    }
+
+    /// Whether this publication leaves the rows of the Rust file at `path` to the earlier
+    /// one.
+    fn leaves_to_base(&self, path: &ProjectPath) -> bool {
+        self.rust_left_to_base
+            .get()
+            .is_some_and(|left| left.contains(path.as_str()))
     }
 
     fn resolve_files_using(
@@ -2639,6 +2630,18 @@ impl<'source> Index<'source> {
     ) {
         let files_started = Instant::now();
         let mut evaluation = Duration::ZERO;
+        if let Some(replay) = &replay {
+            let left = self
+                .rust_left_to_base
+                .get_or_init(|| replay.rust_left_to_base());
+            resolution.rust_left_to_base = self
+                .files
+                .values()
+                .map(|file| file.document.path)
+                .filter(|path| left.contains(path.as_str()))
+                .cloned()
+                .collect();
+        }
         let files = self.resolution_files().collect::<Vec<_>>();
         let mut deferred_references = Vec::new();
         let mut rust_qualifiers = Vec::new();
@@ -2718,7 +2721,34 @@ impl<'source> Index<'source> {
                 replay.as_mut(),
             );
         }
+        resolution.rust_late = self.rust_late_passes(resolution, replay.as_mut());
         resolution.replay = replay.map(replay::Replay::finish);
+    }
+
+    /// Runs the late Rust passes of every file apart, or repeats what `replay` holds of them.
+    #[rift_tracing::timed("analysis.static_rust_late", component = "analysis")]
+    fn rust_late_passes(
+        &self,
+        resolution: &mut StaticResolution,
+        replay: Option<&mut replay::Replay<'_, 'source>>,
+    ) -> Vec<Arc<rust::RustLate>> {
+        let files = self.rust_late_files().collect::<Vec<_>>();
+        let inputs = files
+            .iter()
+            .map(|file| rust::RustLateInputs::take(file, resolution))
+            .collect::<Vec<_>>();
+        if let Some(replay) = replay {
+            return replay.resolve_rust_late(&files, inputs);
+        }
+        if files.is_empty() {
+            return Vec::new();
+        }
+        // Built here, so that no worker waits for another to build them.
+        self.rust();
+        let configurations = OnceLock::new();
+        each_position(files.len(), |at| {
+            Arc::new(self.rust_late(files[at], &inputs[at], &configurations))
+        })
     }
 
     /// Reads additional references after resolving calls, member accesses, and types in every file.
@@ -3058,6 +3088,8 @@ impl<'source> Index<'source> {
             RustReferencePass::LocalBindings => {
                 self.rust_local_bindings(file, false, work, resolution);
             }
+            // Runs apart, once every queued pass has joined.
+            RustReferencePass::Late => {}
         }
         pass.following(file, macro_imports)
     }
@@ -3788,6 +3820,19 @@ impl StaticResolution {
     }
 }
 
+/// Runs `run` for each of `count` positions, on several workers where there are any.
+fn each_position<R: Send>(count: usize, run: impl Fn(usize) -> R + Send + Sync) -> Vec<R> {
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::IntoParallelIterator;
+        (0..count).into_par_iter().map(run).collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        (0..count).map(run).collect()
+    }
+}
+
 fn admitted_facts<'source>(
     document: &'source StaticSource<'source>,
 ) -> Option<&'source StaticFacts> {
@@ -3919,8 +3964,39 @@ pub(crate) struct StaticBatch<'a> {
 
 pub(crate) const STATIC_BATCHES: usize = 72;
 
+/// Where the resolution batches start and end among the static and the external rows.
+#[derive(Debug, Clone, Copy)]
+struct BatchBoundaries {
+    internal: [usize; STATIC_BATCHES + 1],
+    /// The first supplemental, extern alias, value qualifier and late external row.
+    external: [usize; 4],
+}
+
 impl StaticResolution {
-    pub(crate) fn batches(&self) -> [StaticBatch<'_>; STATIC_BATCHES] {
+    /// Drops the rows of every file `keep` refuses. Each kept row stays in its batch.
+    pub(crate) fn retain_units(&mut self, keep: impl Fn(&rift_core::SourceUnitId) -> bool) {
+        let boundaries = self.batch_boundaries();
+        let internal = self.occurrences.retain(|row| keep(row.binding.unit()));
+        let mut external = Vec::with_capacity(self.external.len().saturating_add(1));
+        let mut kept = 0_usize;
+        self.external.retain(|row| {
+            external.push(kept);
+            let keeps = keep(row.binding.unit());
+            kept += usize::from(keeps);
+            keeps
+        });
+        external.push(kept);
+        self.external.shrink_to_fit();
+        self.retained_boundaries = Some(BatchBoundaries {
+            internal: boundaries.internal.map(|position| internal[position]),
+            external: boundaries.external.map(|position| external[position]),
+        });
+    }
+
+    fn batch_boundaries(&self) -> BatchBoundaries {
+        if let Some(retained) = self.retained_boundaries {
+            return retained;
+        }
         let resolution = self;
         let late_external_start = resolution
             .late_external_start
@@ -3957,6 +4033,29 @@ impl StaticResolution {
         }
         let (internal, external) = supplemental_start.unwrap_or((boundaries[2], alias_external));
         boundaries[1] = internal;
+        BatchBoundaries {
+            internal: boundaries,
+            external: [
+                external,
+                alias_external,
+                value_qualifier_external,
+                late_external_start,
+            ],
+        }
+    }
+
+    pub(crate) fn batches(&self) -> [StaticBatch<'_>; STATIC_BATCHES] {
+        let resolution = self;
+        let BatchBoundaries {
+            internal: boundaries,
+            external:
+                [
+                    external,
+                    alias_external,
+                    value_qualifier_external,
+                    late_external_start,
+                ],
+        } = self.batch_boundaries();
         let (earlier_external, late_external) = resolution.external.split_at(late_external_start);
         let (ordinary_external, qualifier_external_rows) =
             earlier_external.split_at(value_qualifier_external);

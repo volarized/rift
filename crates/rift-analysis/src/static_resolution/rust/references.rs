@@ -1,6 +1,7 @@
 //! Rust containment, field accesses, overrides, and type uses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use rift_core::ReferenceRole;
 use rift_protocol::identity::SymbolAddress;
@@ -12,8 +13,8 @@ use rift_syntax::{
 
 use super::receivers::{ArgumentSite, split_references};
 use super::{
-    Namespace, Namespaces, RECEIVER_DEPTH_MAX, ReadCrate, inherent_member, is_type_binding,
-    is_value_binding, path_segments, replaced_item_use,
+    Namespace, Namespaces, RECEIVER_DEPTH_MAX, ReadCrate, TableName, inherent_member,
+    is_type_binding, is_value_binding, path_segments, record_declarations, replaced_item_use,
 };
 use crate::ModulePlacementInput;
 use crate::analyzer::module::RustConfigurations;
@@ -52,12 +53,10 @@ impl<'source> Index<'source> {
         work: &mut Work,
         resolution: &mut StaticResolution,
     ) {
-        let start = resolution.occurrences.len();
-        self.resolve_rust_crate_contexts(namespace, work, resolution);
         if shared.is_empty() {
-            resolution.rust_shared_start = (resolution.occurrences.len() != start).then_some(start);
             return;
         }
+        let start = resolution.occurrences.len();
         let configurations = RustConfigurations::new(namespace);
         let admitted = |target| {
             Self::admitted_binding(
@@ -78,25 +77,31 @@ impl<'source> Index<'source> {
             };
             self.rust_shared_references(&file, work, resolution);
         }
-        resolution.rust_shared_start = (resolution.occurrences.len() != start).then_some(start);
+        if resolution.occurrences.len() != start {
+            // The rows of the files other crates declare come before these.
+            resolution.rust_shared_start.get_or_insert(start);
+        }
     }
 
     /// Resolves the calls of a module file several crates of one package declare in each
     /// other crate's module tree, receiver calls included, as Cargo compiles the file once
     /// per crate. A call whose
     /// declaration there differs from the one in the file's own crate adds that declaration.
-    fn resolve_rust_crate_contexts(
+    pub(super) fn rust_crate_context_calls(
         &self,
-        namespace: &ModulePlacementInput<'_>,
+        primary: &File<'source>,
+        configurations: &OnceLock<RustConfigurations<'source>>,
         work: &mut Work,
         resolution: &mut StaticResolution,
     ) {
-        let rust = self.rust();
-        let mut paths = rust.crate_context_files().peekable();
-        if paths.peek().is_none() {
+        let path = primary.document.path.as_str();
+        let contexts = self.rust().crate_contexts_of(path);
+        if contexts == 0 {
             return;
         }
-        let configurations = RustConfigurations::new(namespace);
+        let configuration = configurations
+            .get_or_init(|| RustConfigurations::new(&self.rust_input))
+            .file(path);
         let admitted = |target| {
             Self::admitted_binding(
                 self.graph,
@@ -104,47 +109,38 @@ impl<'source> Index<'source> {
                 target,
             )
         };
-        for path in paths {
-            work.charge();
-            let Some(primary) = self.files.0.get(path) else {
-                continue;
+        for context in 0..contexts {
+            let Some(mut file) = File::new(
+                primary.document,
+                primary.facts,
+                Some(&configuration),
+                &admitted,
+                work,
+            ) else {
+                return;
             };
-            let configuration = configurations.file(path);
-            for context in 0..rust.crate_context_count(path) {
-                let Some(mut file) = File::new(
-                    primary.document,
-                    primary.facts,
-                    Some(&configuration),
-                    &admitted,
-                    work,
-                ) else {
-                    return;
-                };
-                file.rust_crate_context = Some(context);
-                for call in file.facts.calls() {
-                    work.charge();
-                    if !matches!(
-                        call.callee,
-                        StaticCallee::Direct
-                            | StaticCallee::Qualified
-                            | StaticCallee::Member { .. }
-                    ) {
-                        continue;
-                    }
-                    let Some(occurrence) = self.call_occurrence(&file, call, work) else {
-                        continue;
-                    };
-                    if self
-                        .call_occurrence(primary, call, work)
-                        .is_some_and(|own| {
-                            own.target == occurrence.target
-                                && own.target_binding == occurrence.target_binding
-                        })
-                    {
-                        continue;
-                    }
-                    resolution.record(Some(occurrence));
+            file.rust_crate_context = Some(context);
+            for call in file.facts.calls() {
+                work.charge();
+                if !matches!(
+                    call.callee,
+                    StaticCallee::Direct | StaticCallee::Qualified | StaticCallee::Member { .. }
+                ) {
+                    continue;
                 }
+                let Some(occurrence) = self.call_occurrence(&file, call, work) else {
+                    continue;
+                };
+                if self
+                    .call_occurrence(primary, call, work)
+                    .is_some_and(|own| {
+                        own.target == occurrence.target
+                            && own.target_binding == occurrence.target_binding
+                    })
+                {
+                    continue;
+                }
+                resolution.record(Some(occurrence));
             }
         }
     }
@@ -206,21 +202,6 @@ impl<'source> Index<'source> {
         }
         occurrence.edge_from = Some(owner);
         true
-    }
-
-    /// Adds checked Rust shorthand uses after the other Rust occurrence classes.
-    pub(in crate::static_resolution) fn resolve_rust_shorthand(
-        &self,
-        work: &mut Work,
-        result: &mut StaticResolution,
-    ) {
-        let start = result.occurrences.len();
-        for file in self.resolution_files().filter(|file| file.rust_shorthand) {
-            self.rust_local_bindings(file, true, work, result);
-        }
-        if result.occurrences.len() != start {
-            result.rust_shorthand_start = Some(start);
-        }
     }
 
     /// Adds authored Rust local definitions and reads on the work left by other references.
@@ -331,23 +312,15 @@ impl<'source> Index<'source> {
     }
 
     /// Adds receiver occurrences after the earlier declaration and reference classes.
-    pub(in crate::static_resolution) fn resolve_rust_receivers(
+    pub(super) fn rust_receivers(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.resolution_files() {
-            if !file.rust_receivers.is_empty() {
-                self.rust_receivers(file, work, result);
-            }
+        if file.rust_receivers.is_empty() {
+            return;
         }
-        if result.occurrences.len() != start {
-            result.rust_receiver_start = Some(start);
-        }
-    }
-
-    fn rust_receivers(&self, file: &File<'source>, work: &mut Work, result: &mut StaticResolution) {
         let mut receivers = BTreeMap::new();
         for &symbol in &file.rust_receivers {
             work.charge();
@@ -391,200 +364,178 @@ impl<'source> Index<'source> {
     }
 
     /// Adds direct type annotation uses after the earlier occurrence classes.
-    pub(in crate::static_resolution) fn resolve_rust_generics(
+    pub(super) fn rust_generic_uses(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.resolution_files() {
-            if file.rust_generics.is_empty() {
+        if file.rust_generics.is_empty() {
+            return;
+        }
+        for reference in file.facts.rust_generic_references() {
+            work.charge();
+            let Some(&symbol) = file.rust_generics.get(&reference.binding) else {
+                continue;
+            };
+            if file.text(reference.range) != Some(symbol.name.as_str())
+                || file.conditional(reference.range)
+                || replaced_item_use(file, reference.range)
+            {
                 continue;
             }
-            for reference in file.facts.rust_generic_references() {
-                work.charge();
-                let Some(&symbol) = file.rust_generics.get(&reference.binding) else {
-                    continue;
-                };
-                if file.text(reference.range) != Some(symbol.name.as_str())
-                    || file.conditional(reference.range)
-                    || replaced_item_use(file, reference.range)
-                {
-                    continue;
-                }
-                let target = Target {
-                    file: file.document,
-                    symbol,
-                };
-                if let Some(occurrence) = self.occurrence(
-                    file,
-                    reference.range,
-                    reference.range,
-                    reference.role,
-                    target,
-                ) {
-                    result.record(Some(occurrence));
-                }
+            let target = Target {
+                file: file.document,
+                symbol,
+            };
+            if let Some(occurrence) = self.occurrence(
+                file,
+                reference.range,
+                reference.range,
+                reference.role,
+                target,
+            ) {
+                result.record(Some(occurrence));
             }
-        }
-        if result.occurrences.len() != start {
-            result.rust_generic_start = Some(start);
         }
     }
 
     /// Retains containment from the selected Cargo file to its authored items.
-    pub(in crate::static_resolution) fn resolve_rust_library_root(
+    pub(super) fn rust_library_root_items(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        for file in self.resolution_files() {
-            let Some(root) = file.rust_library_root else {
-                continue;
-            };
-            let from = Target {
-                file: file.document,
-                symbol: root,
-            };
-            for symbol in file.document.facts.symbols() {
-                work.charge();
-                if symbol.container.is_some()
-                    || symbol.is_package_binding()
-                    || RustSymbolKind::Impl.matches(symbol.kind)
-                {
-                    continue;
-                }
-                let Some(name) = symbol.name_range else {
-                    continue;
-                };
-                let to = Target {
-                    file: file.document,
-                    symbol,
-                };
-                if let Some(edge) = self.rust_edge(file, name, EdgeKind::Contains, from, to) {
-                    result.record(Some(edge));
-                }
-            }
-        }
-        if result.occurrences.len() != start {
-            result.rust_library_root_start = Some(start);
-        }
-    }
-
-    /// Resolves written crate tokens to the selected library declaration.
-    pub(in crate::static_resolution) fn resolve_rust_crate_references(
-        &self,
-        work: &mut Work,
-        result: &mut StaticResolution,
-        select: impl Fn(&rift_syntax::StaticFacts) -> &[ByteRange],
-    ) -> Option<usize> {
-        let root = self.rust_library_root_target()?;
-        let crate_name = root.file.placement.module_path().first()?;
-        let start = result.occurrences.len();
-        for file in self.resolution_files() {
-            if file.document.placement.module().is_none() {
+        let Some(root) = file.rust_library_root else {
+            return;
+        };
+        let from = Target {
+            file: file.document,
+            symbol: root,
+        };
+        for symbol in file.document.facts.symbols() {
+            work.charge();
+            if symbol.container.is_some()
+                || symbol.is_package_binding()
+                || RustSymbolKind::Impl.matches(symbol.kind)
+            {
                 continue;
             }
-            for &range in select(file.facts) {
-                work.charge();
-                if file.text(range) != Some(RustKeyword::Crate.as_str())
-                    || file.conditional(range)
-                    || file.blocked(range.start)
-                    || self
-                        .rust()
-                        .module(file, range.start, work)
-                        .and_then(|module| module.first())
-                        != Some(crate_name)
-                {
-                    continue;
-                }
-                if let Some(occurrence) =
-                    self.occurrence(file, range, range, ReferenceRole::Read, root)
-                {
-                    result.record(Some(occurrence));
-                }
+            let Some(name) = symbol.name_range else {
+                continue;
+            };
+            let to = Target {
+                file: file.document,
+                symbol,
+            };
+            if let Some(edge) = self.rust_edge(file, name, EdgeKind::Contains, from, to) {
+                result.record(Some(edge));
             }
         }
-        (result.occurrences.len() != start).then_some(start)
     }
 
-    fn rust_library_root_target(&self) -> Option<Target<'source>> {
-        self.files.values().find_map(|file| {
-            Some(Target {
-                file: file.document,
-                symbol: file.rust_library_root?,
-            })
-        })
-    }
-
-    /// Reads the parent module named by each checked, written relative qualifier.
-    pub(in crate::static_resolution) fn resolve_rust_parent_modules(
+    /// Resolves the written crate tokens at `sites` to the selected library declaration.
+    pub(super) fn rust_crate_references(
         &self,
+        file: &File<'source>,
+        sites: &[ByteRange],
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
+        if sites.is_empty() || file.document.placement.module().is_none() {
+            return;
+        }
+        let Some(root) = self.rust_library_root_target() else {
+            return;
+        };
+        let Some(crate_name) = root.file.placement.module_path().first() else {
+            return;
+        };
+        for &range in sites {
+            work.charge();
+            if file.text(range) != Some(RustKeyword::Crate.as_str())
+                || file.conditional(range)
+                || file.blocked(range.start)
+                || self
+                    .rust()
+                    .module(file, range.start, work)
+                    .and_then(|module| module.first())
+                    != Some(crate_name)
+            {
+                continue;
+            }
+            if let Some(occurrence) = self.occurrence(file, range, range, ReferenceRole::Read, root)
+            {
+                result.record(Some(occurrence));
+            }
+        }
+    }
+
+    /// Reads the parent module named by each checked, written relative qualifier but those
+    /// at `call_sites`, which the qualified calls resolved.
+    pub(super) fn rust_parent_modules(
+        &self,
+        file: &File<'source>,
+        call_sites: &BTreeSet<ByteRange>,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        let sites = file.facts.rust_parent_module_references();
+        if sites.is_empty() {
+            return;
+        }
         let root = self.rust_library_root_target();
-        let start = result.occurrences.len();
-        for file in self.resolution_files() {
-            for &range in file.facts.rust_parent_module_references() {
-                work.charge();
-                if result
-                    .rust_call_parent_sites
-                    .get(file.document.placement.unit())
-                    .is_some_and(|sites| sites.contains(&range))
-                    || file.text(range) != Some(RustKeyword::Super.as_str())
-                    || file.conditional(range)
-                    || file.blocked(range.start)
-                {
-                    continue;
-                }
-                let Some(path) = self.rust().absolute_path(
-                    file,
-                    range.start,
-                    &[RustKeyword::Super.as_str()],
-                    work,
-                ) else {
-                    continue;
-                };
-                let target = root
-                    .filter(|target| target.file.placement.module_path() == path)
-                    .or_else(|| {
-                        self.rust()
-                            .lookup(file, range.start, &path, Namespace::Type, work)
-                            .filter(|target| {
-                                RustSymbolKind::Module.matches(target.symbol.kind)
-                                    && self.rust().key_path(*target).as_deref()
-                                        == Some(path.as_slice())
-                            })
-                    });
-                if let Some(target) = target {
-                    result.record(self.occurrence(file, range, range, ReferenceRole::Read, target));
-                }
+        for &range in sites {
+            work.charge();
+            if call_sites.contains(&range)
+                || file.text(range) != Some(RustKeyword::Super.as_str())
+                || file.conditional(range)
+                || file.blocked(range.start)
+            {
+                continue;
+            }
+            let Some(path) =
+                self.rust()
+                    .absolute_path(file, range.start, &[RustKeyword::Super.as_str()], work)
+            else {
+                continue;
+            };
+            let target = root
+                .filter(|target| target.file.placement.module_path() == path)
+                .or_else(|| {
+                    self.rust()
+                        .lookup(file, range.start, &path, Namespace::Type, work)
+                        .filter(|target| {
+                            RustSymbolKind::Module.matches(target.symbol.kind)
+                                && self.rust().key_path(*target).as_deref() == Some(path.as_slice())
+                        })
+                });
+            if let Some(target) = target {
+                result.record(self.occurrence(file, range, range, ReferenceRole::Read, target));
             }
         }
-        result.rust_parent_module_start = (result.occurrences.len() != start).then_some(start);
     }
 
     /// Reads the established qualifiers of authored Rust imports after prior references.
-    pub(in crate::static_resolution) fn resolve_rust_import_qualifiers(
+    pub(super) fn rust_import_qualifier_reads(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let root = self.rust_library_root_target();
-        let start = result.occurrences.len();
-        for file in self.resolution_files() {
-            let mut sites = ImportQualifierSites::default();
-            for imported in file.facts.rust_uses() {
-                work.charge();
-                if file.conditional(imported.range) || file.blocked(imported.range.start) {
-                    continue;
-                }
-                self.rust_import_qualifiers(file, imported, root, &mut sites, work, result);
-            }
+        if file.facts.rust_uses().is_empty() {
+            return;
         }
-        result.rust_import_qualifier_start = (result.occurrences.len() != start).then_some(start);
+        let root = self.rust_library_root_target();
+        let mut sites = ImportQualifierSites::default();
+        for imported in file.facts.rust_uses() {
+            work.charge();
+            if file.conditional(imported.range) || file.blocked(imported.range.start) {
+                continue;
+            }
+            self.rust_import_qualifiers(file, imported, root, &mut sites, work, result);
+        }
     }
 
     fn rust_import_qualifiers(
@@ -983,11 +934,13 @@ impl<'source> Namespaces<'source> {
             .and_then(|owner| {
                 let mut path = self.key_path(self.field_owner(owner))?;
                 path.push(member.trim().to_owned());
-                self.fields.get(&path).copied().flatten().filter(|target| {
-                    RustSymbolKind::Field.matches(target.symbol.kind)
-                        && self.available(*target)
-                        && self.declaration_visible(file, range.start, *target, work)
-                })
+                self.stated(TableName::Fields, &path)
+                    .target()
+                    .filter(|target| {
+                        RustSymbolKind::Field.matches(target.symbol.kind)
+                            && self.available(*target)
+                            && self.declaration_visible(file, range.start, *target, work)
+                    })
             })
     }
 
@@ -1118,10 +1071,13 @@ impl<'source> Namespaces<'source> {
             };
             let mut path = self.key_path(self.field_owner(target))?;
             path.push(member.trim().to_owned());
-            let field = self.fields.get(&path).copied().flatten().filter(|target| {
-                self.available(*target)
-                    && self.declaration_visible(file, range.start, *target, work)
-            })?;
+            let field = self
+                .stated(TableName::Fields, &path)
+                .target()
+                .filter(|target| {
+                    self.available(*target)
+                        && self.declaration_visible(file, range.start, *target, work)
+                })?;
             // The field's type is read in the crate that declares the field for the
             // value; its members belong to the crate that type resolves in.
             return self
@@ -1223,6 +1179,7 @@ impl<'source> Namespaces<'source> {
         if !callee.symbol.kinds.contains(&SymbolKind::Callable) {
             return None;
         }
+        record_declarations(callee.file.path.as_str());
         let facts = callee.file.facts.static_facts()?;
         let text = |range: ByteRange| source_text(callee.file.source, range);
         let parameters = callee_parameters(callee, member)?;
@@ -1356,10 +1313,8 @@ impl<'source> Namespaces<'source> {
         };
         let mut path = self.key_path(self.field_owner(owner))?;
         path.push(member.trim().to_owned());
-        self.fields
-            .get(&path)
-            .copied()
-            .flatten()
+        self.stated(TableName::Fields, &path)
+            .target()
             .filter(|target| {
                 self.available(*target)
                     && self.declaration_visible(file, range.start, *target, work)
@@ -1410,11 +1365,7 @@ impl<'source> Namespaces<'source> {
             {
                 return Some(target);
             }
-            let implementation = file
-                .facts
-                .inherent_impls()
-                .iter()
-                .find(|implementation| implementation.range.encloses(symbol.item_range))?;
+            let implementation = file.first_implementation_around(symbol.item_range, |_| true)?;
             return self.edge_type_target(file, implementation.type_path, work);
         }
         let path = self.module(file, symbol.item_range.start, work)?;
@@ -1583,6 +1534,7 @@ pub(super) fn callee_parameters(
     callee: Target<'_>,
     member: bool,
 ) -> Option<Vec<&rift_syntax::StaticBinding>> {
+    record_declarations(callee.file.path.as_str());
     let facts = callee.file.facts.static_facts()?;
     let body = callee.symbol.body_range?;
     let mut parameters = facts

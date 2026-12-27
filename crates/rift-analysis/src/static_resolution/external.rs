@@ -20,8 +20,10 @@ use rift_syntax::{
 };
 
 use super::python_edges::Read;
+use super::replay::lookups::{Answering, Cell, Key, Row, TableName, record_answer};
 use super::{Binding, File, Index, StaticResolution, Work};
 use crate::ModulePlacementInput;
+use crate::analyzer::module::CargoManifest;
 use crate::analyzer::module::typescript::{PACKAGE_MANIFEST, PackageFileField};
 
 mod names;
@@ -97,7 +99,7 @@ impl std::ops::Deref for ExternalTarget {
 }
 
 /// One source occurrence whose target is owned by a dependency or a standard library.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExternalOccurrence {
     #[serde(with = "super::replay::codec::binding")]
@@ -131,12 +133,53 @@ pub(super) type JavaScriptOwners = (
     BTreeMap<String, BTreeMap<String, &'static str>>,
 );
 
+/// Manifest directory, then library name to registry package.
+#[derive(Default)]
+struct CargoPackages(BTreeMap<String, BTreeMap<String, String>>);
+
+impl CargoPackages {
+    /// The package a file in `directory` reaches as `name`: only the manifest in the
+    /// nearest directory at or above it counts.
+    fn package(&self, directory: &str, name: &str) -> Option<&String> {
+        let mut nearest = directory;
+        // Each turn removes one path segment.
+        loop {
+            if let Some(rows) = self.0.get(nearest) {
+                return rows.get(name);
+            }
+            if nearest.is_empty() {
+                return None;
+            }
+            nearest = nearest.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+    }
+}
+
+/// Answers for the directory of a file and a crate name.
+impl Answering for CargoPackages {
+    fn row_at<'row>(&'row self, key: &'row Key) -> Option<&'row dyn Row> {
+        let Key::Pair(directory, name) = key else {
+            return None;
+        };
+        self.package(directory, name)
+            .map(|package| package as &dyn Row)
+    }
+
+    fn below(&self, _prefix: &[String]) -> bool {
+        false
+    }
+
+    /// No pass asks for every package.
+    fn every_row(&self) -> Vec<Cell> {
+        Vec::new()
+    }
+}
+
 /// Dependency owners named by the manifests captured with one selection.
 pub(super) struct Owners<'source> {
     owner: SymbolNamespace,
     dependencies: &'source [crate::PackageDependency<'source>],
-    /// Manifest directory, then library name to registry package.
-    cargo: Vec<(String, BTreeMap<String, String>)>,
+    cargo: CargoPackages,
     /// Manifest directory, then authored dependency name to registry package.
     npm: Vec<(String, BTreeMap<String, String>)>,
     /// Names of npm packages the selection itself holds.
@@ -165,7 +208,7 @@ impl<'source> Owners<'source> {
         let mut owners = Self {
             owner: namespace.namespace().clone(),
             dependencies: namespace.dependencies(),
-            cargo: Vec::new(),
+            cargo: CargoPackages::default(),
             npm: Vec::new(),
             npm_selected: BTreeSet::new(),
             npm_languages: BTreeMap::new(),
@@ -174,19 +217,21 @@ impl<'source> Owners<'source> {
         };
         let mut workspace = Vec::new();
         let mut inherited = Vec::new();
+        let manifests = namespace.cargo_manifests();
         for source in namespace.files().iter().chain(namespace.context_sources()) {
             work.charge();
             let path = source.path().as_str();
             let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
             match name {
                 "Cargo.toml" => {
-                    let Ok(manifest) = toml::from_str::<toml::Table>(source.text()) else {
+                    let Some(manifest) = manifests.at(directory).and_then(CargoManifest::table)
+                    else {
                         continue;
                     };
                     let (direct, pending) =
-                        cargo_dependencies(&manifest, &mut workspace, directory, work);
-                    inherited.push((owners.cargo.len(), pending));
-                    owners.cargo.push((directory.to_owned(), direct));
+                        cargo_dependencies(manifest, &mut workspace, directory, work);
+                    inherited.push((directory.to_owned(), pending));
+                    owners.cargo.0.insert(directory.to_owned(), direct);
                 }
                 PACKAGE_MANIFEST => {
                     let Ok(manifest) = serde_json::from_str::<serde_json::Value>(source.text())
@@ -218,10 +263,9 @@ impl<'source> Owners<'source> {
                 _ => {}
             }
         }
-        for (index, pending) in inherited {
+        for (directory, pending) in inherited {
             for name in pending {
                 work.charge();
-                let directory = owners.cargo.get(index)?.0.clone();
                 let Some(package) =
                     nearest(&workspace, &directory).and_then(|rows| rows.get(&name))
                 else {
@@ -230,8 +274,8 @@ impl<'source> Owners<'source> {
                 let package = package.clone();
                 owners
                     .cargo
-                    .get_mut(index)?
-                    .1
+                    .0
+                    .get_mut(&directory)?
                     .insert(name.replace('-', "_"), package);
             }
         }
@@ -283,6 +327,11 @@ impl<'source> Owners<'source> {
         }
     }
 
+    /// The registry packages the Cargo manifests name, as the passes ask for them.
+    pub(super) fn cargo_packages(&self) -> &dyn Answering {
+        &self.cargo
+    }
+
     /// Owner and public path of a Rust path whose root no selected source declares.
     fn rust(&self, file: &str, path: &[String]) -> Option<(SymbolNamespace, Vec<String>)> {
         let (head, tail) = path.split_first()?;
@@ -290,7 +339,10 @@ impl<'source> Owners<'source> {
             return Some((StandardLibrary::Rust.symbol_namespace(), path.to_vec()));
         }
         let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
-        if let Some(package) = nearest(&self.cargo, directory).and_then(|rows| rows.get(head)) {
+        record_answer(TableName::CargoPackages, || {
+            Key::Pair(directory.to_owned(), head.clone())
+        });
+        if let Some(package) = self.cargo.package(directory, head) {
             let mut spelled = vec![package.replace('-', "_")];
             spelled.extend(tail.iter().cloned());
             return Some((registry_package("cargo", package)?, spelled));

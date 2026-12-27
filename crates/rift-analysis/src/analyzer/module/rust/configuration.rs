@@ -1,12 +1,15 @@
 //! Evaluates Cargo default features and target predicates for conditional Rust items.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rift_core::ProjectPath;
+use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::{ByteRange, RustAttribute};
 use serde::Deserialize;
 
 use super::macros::{Condition, configured_with_flags, tokens};
+use super::manifests::{CargoManifest, CargoManifests};
 use crate::{ModulePlacementInput, RustTarget};
 
 pub(crate) fn valid_flags(flags: &[&str]) -> bool {
@@ -31,7 +34,7 @@ pub(crate) fn valid_flags(flags: &[&str]) -> bool {
 }
 
 pub(crate) struct Configurations<'input> {
-    manifests: BTreeMap<&'input str, Option<ManifestConfiguration>>,
+    manifests: Arc<CargoManifests>,
     captured: Option<(&'input str, BTreeSet<&'input str>)>,
     target: Option<RustTarget>,
     depth: usize,
@@ -60,7 +63,9 @@ struct Manifest {
     replace: Option<toml::Table>,
 }
 
-struct ManifestConfiguration {
+/// What a package manifest decides for the conditional items of its files.
+#[derive(Debug, PartialEq)]
+pub(super) struct ManifestConfiguration {
     features: Features,
     registry_cfg_if: bool,
     standard_crate: bool,
@@ -70,21 +75,21 @@ struct ManifestConfiguration {
 
 impl ManifestConfiguration {
     /// The configuration of the package manifest `metadata` in `directory`, with its
-    /// edition resolved against the parsed manifests `tables`.
+    /// edition resolved against `manifests`.
     fn new(
-        input: &ModulePlacementInput<'_>,
+        namespace: &SymbolNamespace,
         directory: &str,
         metadata: Manifest,
-        tables: &BTreeMap<&str, toml::Table>,
+        manifests: &CargoManifests,
     ) -> Self {
         let package = metadata.package.as_ref();
         // The ancestor walk removes one path segment per step, under the source path bound.
         let edition = package.and_then(|package| {
-            Configurations::workspace_edition(directory, package, tables, &mut || {}).1
+            Configurations::workspace_edition(directory, package, manifests, &mut || {}).1
         });
         let registry_cfg_if = matches!(
-            input.namespace(),
-            rift_protocol::identity::SymbolNamespace::Package { manager, registry, .. }
+            namespace,
+            SymbolNamespace::Package { manager, registry, .. }
                 if manager == "cargo" && registry == "crates.io"
         ) && metadata.registry_cfg_if(edition);
         // Cargo reads a manifest that names no edition as edition 2015.
@@ -99,9 +104,74 @@ impl ManifestConfiguration {
             global_paths_are_crate_rooted,
         }
     }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let names = self
+            .features
+            .declared
+            .iter()
+            .flat_map(|(name, enabled)| std::iter::once(name).chain(enabled))
+            .chain(&self.features.enabled);
+        names
+            .map(|name| size_of::<String>().saturating_add(name.len()))
+            .fold(0, usize::saturating_add)
+    }
+}
+
+/// The configuration of each folder with a package among `manifests`; `None` where the
+/// manifest cannot be read. A package keeps the one of `previous` when its own manifest
+/// and every manifest with a `[workspace]` are the held ones.
+pub(super) fn package_configurations(
+    namespace: &SymbolNamespace,
+    manifests: &CargoManifests,
+    previous: Option<&CargoManifests>,
+) -> BTreeMap<String, Option<Arc<ManifestConfiguration>>> {
+    let workspaces = |manifests: &CargoManifests| {
+        manifests
+            .iter()
+            .filter(|manifest| manifest.declares_workspace())
+            .map(|manifest| manifest.directory().to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let current = workspaces(manifests);
+    let previous = previous.filter(|previous| {
+        workspaces(previous) == current
+            && current
+                .iter()
+                .all(|directory| manifests.shares(previous, directory))
+    });
+    let mut configurations = BTreeMap::new();
+    for manifest in manifests.iter() {
+        let directory = manifest.directory();
+        if let Some(previous) = previous.filter(|held| manifests.shares(held, directory)) {
+            if let Some(held) = previous.configurations().get(directory) {
+                configurations.insert(directory.to_owned(), held.clone());
+            }
+            continue;
+        }
+        let metadata = Manifest::read(manifest);
+        // A manifest without a package configures no file.
+        if metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.package.is_none())
+        {
+            continue;
+        }
+        let configuration = metadata.map(|metadata| {
+            Arc::new(ManifestConfiguration::new(
+                namespace, directory, metadata, manifests,
+            ))
+        });
+        configurations.insert(directory.to_owned(), configuration);
+    }
+    configurations
 }
 
 impl Manifest {
+    fn read(manifest: &CargoManifest) -> Option<Self> {
+        Self::deserialize(toml::Value::Table(manifest.table()?.clone())).ok()
+    }
+
     /// The direct, unmodified crates.io cfg-if 1.x dependency under the extern prelude of
     /// a package of `edition`, the one it selects or inherits.
     fn registry_cfg_if(&self, edition: Option<&str>) -> bool {
@@ -200,6 +270,7 @@ impl Manifest {
     }
 }
 
+#[derive(Debug, PartialEq)]
 struct Features {
     declared: BTreeMap<String, Vec<String>>,
     enabled: BTreeSet<String>,
@@ -237,47 +308,6 @@ impl Features {
 
 impl<'input> Configurations<'input> {
     pub(crate) fn new(input: &ModulePlacementInput<'input>) -> Self {
-        let mut parsed = Vec::new();
-        // Every parsed manifest that declares a `[workspace]`, a workspace root without a
-        // package included, so that a member can read what it inherits.
-        let mut tables = BTreeMap::new();
-        for file in input.files().iter().chain(input.context_sources()) {
-            let manifest = file.path().as_str();
-            let parent = if manifest == "Cargo.toml" {
-                ""
-            } else if let Some(parent) = manifest.strip_suffix("/Cargo.toml") {
-                parent
-            } else {
-                continue;
-            };
-            let metadata = toml::from_str::<toml::Table>(file.text())
-                .ok()
-                .and_then(|table| {
-                    // A later manifest at the same path replaces an earlier one.
-                    if table.contains_key("workspace") {
-                        tables.insert(parent, table.clone());
-                    } else {
-                        tables.remove(parent);
-                    }
-                    Manifest::deserialize(toml::Value::Table(table)).ok()
-                });
-            parsed.push((parent, metadata));
-        }
-        let mut manifests = BTreeMap::new();
-        for (parent, metadata) in parsed {
-            if metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata.package.is_none())
-            {
-                continue;
-            }
-            let configuration = metadata
-                .map(|metadata| ManifestConfiguration::new(input, parent, metadata, &tables));
-            manifests
-                .entry(parent)
-                .and_modify(|configuration| *configuration = None)
-                .or_insert(configuration);
-        }
         let captured = input.rust_configuration().map(|(manifest, flags)| {
             let parent = manifest
                 .as_str()
@@ -286,7 +316,7 @@ impl<'input> Configurations<'input> {
             (parent, flags.iter().copied().collect())
         });
         Self {
-            manifests,
+            manifests: input.cargo_manifests(),
             captured,
             target: input.rust_target(),
             depth: input.syntax().syntax_depth_max(),
@@ -297,8 +327,8 @@ impl<'input> Configurations<'input> {
         let mut directory = path.rsplit_once('/').map_or("", |(parent, _)| parent);
         // Each lookup removes one path segment, under the source path bound.
         loop {
-            if let Some(configuration) = self.manifests.get(directory) {
-                let configuration = configuration.as_ref();
+            if let Some(configuration) = self.manifests.configurations().get(directory) {
+                let configuration = configuration.as_deref();
                 return Configuration {
                     features: configuration.map(|configuration| &configuration.features),
                     registry_cfg_if: configuration
@@ -339,7 +369,7 @@ impl<'input> Configurations<'input> {
     pub(crate) fn workspace_edition<'a>(
         directory: &'a str,
         package: &'a toml::Table,
-        manifests: &'a BTreeMap<&str, toml::Table>,
+        manifests: &'a CargoManifests,
         charge: &mut impl FnMut(),
     ) -> (Option<(&'a str, &'a toml::Value)>, Option<&'a str>) {
         let workspace = workspace(directory, package, manifests, charge);
@@ -386,20 +416,20 @@ impl<'input> Configurations<'input> {
 fn workspace<'a>(
     directory: &'a str,
     package: &toml::Table,
-    manifests: &'a BTreeMap<&str, toml::Table>,
+    manifests: &'a CargoManifests,
     charge: &mut impl FnMut(),
 ) -> Option<(&'a str, &'a toml::Value)> {
     if let Some(relative) = package.get("workspace") {
         let path = Configurations::checked_directory(directory, relative.as_str()?, charge)?;
-        let (&directory, manifest) = manifests.get_key_value(path.as_str())?;
-        return Some((directory, manifest.get("workspace")?));
+        let manifest = manifests.at(path.as_str())?;
+        return Some((manifest.directory(), manifest.table()?.get("workspace")?));
     }
     let mut ancestor = directory;
     loop {
         charge();
         if let Some(workspace) = manifests
-            .get(ancestor)
-            .and_then(|manifest| manifest.get("workspace"))
+            .at(ancestor)
+            .and_then(|manifest| manifest.table()?.get("workspace"))
         {
             return Some((ancestor, workspace));
         }

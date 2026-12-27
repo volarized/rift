@@ -109,7 +109,7 @@ fn project_prepared_by(
         &sources,
         &metadata,
         &[],
-        ExactPackageLimits::new(16, 32_768),
+        ExactPackageLimits::new(64, 65_536),
     )
     .expect("captured context")
     .with_module_preparation_of(prepared);
@@ -728,6 +728,50 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
         after.static_usages(target).collect::<Vec<_>>(),
         cold.static_usages(target).collect::<Vec<_>>(),
     );
+}
+
+#[test]
+fn a_restored_ecmascript_pass_replays_after_a_rust_declaration_edit() {
+    let caller = source_file(
+        "main.mjs",
+        "import { start as run } from './jobs.mjs'; export function caller() { run(); }",
+    );
+    let target = source_file("jobs.mjs", "export function start() {}");
+    let library = source_file("src/lib.rs", "pub fn first() {}\n");
+    let extended = source_file("src/lib.rs", "pub fn first() {}\npub fn second() {}\n");
+    let files = [&caller, &target, &library];
+    let row = static_project(&files, 1, None)
+        .static_replay_artifact(caller.path())
+        .expect("portable row");
+    let sources = files
+        .map(|file| PackageSource::new(file.path(), file.source()).with_identity(file.file_key()));
+    let language = Language::from_identity_segment("javascript").expect("language");
+    let namespace = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
+        &language,
+        &sources,
+        &[],
+        &[],
+        ExactPackageLimits::new(16, 32_768),
+    )
+    .expect("restart namespace");
+    let restarted =
+        WorkspaceSemantics::prepare_captured_project_facts_after(namespace, &files, 2, None)
+            .expect("restart preparation")
+            .build_with_replay(None, &|path, context| {
+                (path == caller.path() && row.context.as_ref() == context.as_ref())
+                    .then(|| Arc::clone(&row.bytes))
+            })
+            .expect("portable restart")
+            .semantics;
+    let replay = restarted.static_resolution.replay.as_deref();
+    assert_eq!(replay.expect("restored replay").restored, 1);
+
+    let edited = [&caller, &target, &extended];
+    let warm = static_project(&edited, 3, Some(&restarted));
+    let replay = warm.static_resolution.replay.as_deref();
+    assert_eq!(replay.expect("current replay").reused, 2);
+    assert_same_uses(&warm, &static_project(&edited, 3, None));
 }
 
 #[test]
@@ -1521,9 +1565,14 @@ fn warm_publications_equal_cold_builds_across_edits_additions_removals_and_manif
             );
         }
         let replay = replay.expect("retained replay inputs");
-        // Only the ECMAScript edits leave every Rust input unchanged.
-        assert_eq!(carried, (1..=4).contains(&step), "late Rust at {at}");
-        assert_eq!(replay.built_rust_namespaces, !carried, "namespaces at {at}");
+        // Only the ECMAScript edits leave every Rust input unchanged. After an edit that
+        // changes the answer to no question the late passes repeat as well.
+        let unchanged = (1..=4).contains(&step);
+        assert!(carried || !unchanged, "late Rust at {at}");
+        assert_eq!(
+            replay.built_rust_namespaces, !unchanged,
+            "namespaces at {at}"
+        );
         previous = Some(warm);
     }
 }
@@ -1719,6 +1768,1012 @@ fn carried_rust_namespaces_are_built_when_a_rust_file_pass_runs_again() {
                 .expect("captured replay")
         )
     );
+}
+
+/// Cargo compiles each file of `tests/` as its own crate, so `tests/common/mod.rs` belongs
+/// to two. A body edit still replays every file that reads nothing of the edited one, and
+/// every tree equals its cold build, whichever crates declare the module.
+#[test]
+fn a_body_edit_beside_a_module_of_two_crates_replays_the_other_files() {
+    const USES_COMMON: &str = "mod common;\nfn runs() { common::ready(); }\n";
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n",
+    )];
+    let build = |files: &[&IndexedFile], revision, previous: Option<&WorkspaceSemantics>| {
+        let warm = project_with_metadata(files, &metadata, revision, previous);
+        let cold = project_with_metadata(files, &metadata, revision, None);
+        assert_same_uses(&warm, &cold);
+        assert_eq!(static_outputs(&warm), static_outputs(&cold));
+        let replay = warm.static_resolution.replay.as_deref().expect("a record");
+        let counts = (replay.recomputed_rust, replay.reused_rust);
+        (warm, counts)
+    };
+    let lib = source_file("src/lib.rs", "pub mod edited;\npub mod other;\n");
+    let other = source_file("src/other.rs", "pub fn alone() { inner(); } fn inner() {}");
+    let first = source_file("tests/first.rs", USES_COMMON);
+    let second = source_file("tests/second.rs", USES_COMMON);
+    let third = source_file("tests/third.rs", USES_COMMON);
+    let edited = source_file("src/edited.rs", "pub fn one() { two(); } pub fn two() {}");
+    let edited_after = source_file(
+        "src/edited.rs",
+        "pub fn one() { two(); two(); } pub fn two() {}",
+    );
+    let common = source_file(
+        "tests/common/mod.rs",
+        "pub fn ready() { inner(); } fn inner() {}",
+    );
+    let common_after = source_file(
+        "tests/common/mod.rs",
+        "pub fn ready() { inner(); inner(); } fn inner() {}",
+    );
+
+    let (cold, _) = build(&[&edited, &lib, &other, &common, &first, &second], 1, None);
+    assert!(
+        cold.static_resolution.rust_shared_start.is_some(),
+        "the second crate states uses of its own"
+    );
+    let (body, counts) = build(
+        &[&edited_after, &lib, &other, &common, &first, &second],
+        2,
+        Some(&cold),
+    );
+    assert_eq!(counts, (1, 5), "(recomputed, replayed)");
+    let (shared, (_, replayed)) = build(
+        &[&edited_after, &lib, &other, &common_after, &first, &second],
+        3,
+        Some(&body),
+    );
+    assert!(
+        replayed >= 3,
+        "src/ reads nothing of the module: {replayed}"
+    );
+    let (added, _) = build(
+        &[
+            &edited_after,
+            &lib,
+            &other,
+            &common_after,
+            &first,
+            &second,
+            &third,
+        ],
+        4,
+        Some(&shared),
+    );
+    let (single, _) = build(
+        &[&edited_after, &lib, &other, &common_after, &first],
+        5,
+        Some(&added),
+    );
+    let _ = build(
+        &[&edited_after, &lib, &other, &common_after, &first, &second],
+        6,
+        Some(&single),
+    );
+}
+
+/// A module file of several crates states its items once for each. An edit of it, of another
+/// file, and a crate that joins or leaves update these rows, and every step equals a cold
+/// build. Tests compare the updated rows with freshly stated ones in every publication
+/// (`StatedRows::check_update`).
+#[test]
+fn an_update_beside_a_module_of_several_crates_equals_a_cold_build() {
+    const READS: &str = concat!(
+        "mod common;\n",
+        "fn runs() { common::ready().act(); }\n",
+        "fn reads(kind: common::Kind) -> u32 { drop(kind); common::LIMIT }\n",
+    );
+    const COMMON: [&str; 4] = [
+        concat!(
+            "pub const LIMIT: u32 = 1;\npub struct Kind;\npub struct Here;\n",
+            "impl Here { pub fn act(&self) {} }\npub fn ready() -> Here { Here }\n",
+        ),
+        // Another declaration at each key.
+        concat!(
+            "pub fn first() {}\npub static LIMIT: u32 = 1;\npub enum Kind { One }\n",
+            "pub struct Here;\nimpl Here { pub fn act(&self) {} }\n",
+            "pub fn ready() -> Here { Here }\n",
+        ),
+        // Two declarations of one key, and one that is gone.
+        concat!(
+            "pub struct Kind;\npub enum Kind { One }\npub struct Here;\n",
+            "impl Here { pub fn act(&self) {} }\npub fn ready() -> Here { Here }\n",
+        ),
+        // Items that only an unknown condition admits.
+        concat!(
+            "#[cfg(custom)]\npub const LIMIT: u32 = 1;\npub struct Kind;\npub struct Here;\n",
+            "impl Here { pub fn act(&self) {} }\npub fn ready() -> Here { Here }\n",
+        ),
+    ];
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n",
+    )];
+    let common = COMMON.map(|text| source_file("tests/common/mod.rs", text));
+    let lib = [
+        "pub fn alone() {}\n",
+        "pub fn alone() {}\npub fn more() {}\n",
+    ]
+    .map(|text| source_file("src/lib.rs", text));
+    let readers = ["tests/first.rs", "tests/second.rs", "tests/third.rs"]
+        .map(|path| source_file(path, READS));
+    let away = source_file("tests/second.rs", "fn runs() {}\n");
+    let [first, second, third] = &readers;
+    // What the module file and the library hold, and the other test files.
+    let steps: [(&str, usize, usize, &[&IndexedFile]); 10] = [
+        ("two crates", 0, 0, &[first, second]),
+        ("the library", 0, 1, &[first, second]),
+        ("other declarations", 1, 1, &[first, second]),
+        ("a third crate", 1, 1, &[first, second, third]),
+        (
+            "an ambiguous and a missing key",
+            2,
+            1,
+            &[first, second, third],
+        ),
+        (
+            "a crate lets go of the module",
+            2,
+            1,
+            &[first, &away, third],
+        ),
+        ("an unknown condition", 3, 1, &[first, &away, third]),
+        ("one crate", 3, 0, &[first, &away]),
+        ("two crates and an edit", 0, 0, &[first, second]),
+        ("no crate", 0, 0, &[&away]),
+    ];
+    let mut previous: Option<WorkspaceSemantics> = None;
+    for (revision, (step, module, library, tests)) in (1..).zip(steps) {
+        let mut files = vec![&lib[library], &common[module]];
+        files.extend(tests);
+        let warm = project_with_metadata(&files, &metadata, revision, previous.as_ref());
+        let cold = project_with_metadata(&files, &metadata, revision, None);
+        assert_eq!(static_outputs(&warm), static_outputs(&cold), "{step}");
+        assert_same_uses(&warm, &cold);
+        if step == "the library" {
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            assert!(replay.reused_rust_module_files >= 2, "{step}");
+        }
+        if module == 1 {
+            let earlier = previous.as_ref().map(static_outputs);
+            assert_ne!(earlier, Some(static_outputs(&warm)), "{step}");
+        }
+        previous = Some(warm);
+    }
+}
+
+/// One edit between two Rust trees that share the files in `kept`.
+struct RustEdit {
+    name: &'static str,
+    manifests: &'static [(&'static str, &'static str)],
+    kept: &'static [(&'static str, &'static str)],
+    before: &'static [(&'static str, &'static str)],
+    after: &'static [(&'static str, &'static str)],
+}
+
+const APP: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n",
+);
+const APP_LIB: (&str, &str) = (
+    "src/lib.rs",
+    "pub mod a;\npub mod b;\npub mod deep;\npub mod user;\n",
+);
+/// Reads nothing of any edited file.
+const DEEP: (&str, &str) = ("src/deep.rs", "pub mod leaf;\n");
+const LEAF: (&str, &str) = (
+    "src/deep/leaf.rs",
+    "pub fn alone() { inner(); } fn inner() {}",
+);
+
+const RUST_EDITS: &[RustEdit] = &[
+    RustEdit {
+        name: "the end of a re-export chain",
+        manifests: &[APP],
+        kept: &[
+            APP_LIB,
+            DEEP,
+            LEAF,
+            ("src/a.rs", "pub use crate::b::item;\n"),
+            (
+                "src/user.rs",
+                "use crate::a::item;\npub fn run() { item(); }\n",
+            ),
+        ],
+        before: &[("src/b.rs", "pub fn item() {}\n")],
+        after: &[("src/b.rs", "pub fn other() {}\n")],
+    },
+    RustEdit {
+        name: "the middle of a re-export chain",
+        manifests: &[APP],
+        kept: &[
+            APP_LIB,
+            DEEP,
+            LEAF,
+            ("src/b.rs", "pub fn first() {}\npub fn second() {}\n"),
+            (
+                "src/user.rs",
+                "use crate::a::item;\npub fn run() { item(); crate::a::item(); }\n",
+            ),
+        ],
+        before: &[("src/a.rs", "pub use crate::b::first as item;\n")],
+        after: &[("src/a.rs", "pub use crate::b::second as item;\n")],
+    },
+    RustEdit {
+        name: "a name a glob reaches",
+        manifests: &[APP],
+        kept: &[
+            APP_LIB,
+            DEEP,
+            LEAF,
+            ("src/a.rs", "pub use crate::b::*;\n"),
+            (
+                "src/user.rs",
+                "use crate::b::*;\npub fn run() { item(); late(); crate::a::late(); }\n",
+            ),
+        ],
+        before: &[("src/b.rs", "pub fn item() {}\n")],
+        after: &[("src/b.rs", "pub fn item() {}\npub fn late() {}\n")],
+    },
+    RustEdit {
+        name: "a second glob with the same name",
+        manifests: &[APP],
+        kept: &[
+            APP_LIB,
+            DEEP,
+            LEAF,
+            ("src/b.rs", "pub fn item() {}\n"),
+            (
+                "src/user.rs",
+                "use crate::a::*;\nuse crate::b::*;\npub fn run() { item(); }\n",
+            ),
+        ],
+        before: &[("src/a.rs", "pub fn apart() {}\n")],
+        after: &[("src/a.rs", "pub fn apart() {}\npub fn item() {}\n")],
+    },
+    RustEdit {
+        name: "a path no file declared",
+        manifests: &[APP],
+        kept: &[
+            APP_LIB,
+            DEEP,
+            LEAF,
+            ("src/a.rs", "pub fn apart() {}\n"),
+            (
+                "src/user.rs",
+                "pub fn run() { crate::b::Made::new().act(); crate::b::late(); }\n",
+            ),
+        ],
+        before: &[("src/b.rs", "fn apart() {}\n")],
+        after: &[(
+            "src/b.rs",
+            "pub struct Made;\nimpl Made {\n    pub fn new() -> Self { Self }\n    \
+             pub fn act(&self) {}\n}\npub fn late() {}\n",
+        )],
+    },
+    RustEdit {
+        name: "an exported macro",
+        manifests: &[APP],
+        kept: &[
+            APP_LIB,
+            DEEP,
+            LEAF,
+            ("src/a.rs", "pub fn apart() {}\n"),
+            (
+                "src/user.rs",
+                "use crate::shout;\npub fn run() { shout!(); crate::shout!(); }\n",
+            ),
+        ],
+        before: &[(
+            "src/b.rs",
+            "#[macro_export]\nmacro_rules! shout { () => {}; }\n",
+        )],
+        after: &[(
+            "src/b.rs",
+            "#[macro_export]\nmacro_rules! whisper { () => {}; }\n",
+        )],
+    },
+    RustEdit {
+        name: "a trait implementation in another crate",
+        manifests: &[
+            ("Cargo.toml", "[workspace]\nmembers = ['app', 'kit']\n"),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+                 [dependencies]\nkit = { path = '../kit' }\n",
+            ),
+            (
+                "kit/Cargo.toml",
+                "[package]\nname = 'kit'\nversion = '0.1.0'\nedition = '2021'\n",
+            ),
+        ],
+        kept: &[
+            (
+                "app/src/lib.rs",
+                "pub mod imp;\npub mod user;\npub struct Local;\n",
+            ),
+            (
+                "app/src/user.rs",
+                "use kit::Act;\npub fn run(value: crate::Local) { value.act(); }\n",
+            ),
+            (
+                "kit/src/lib.rs",
+                "pub mod deep;\npub trait Act { fn act(&self); }\n",
+            ),
+            (
+                "kit/src/deep.rs",
+                "pub fn alone() { inner(); } fn inner() {}",
+            ),
+        ],
+        before: &[("app/src/imp.rs", "fn apart() {}\n")],
+        after: &[(
+            "app/src/imp.rs",
+            "impl kit::Act for crate::Local { fn act(&self) {} }\n",
+        )],
+    },
+    RustEdit {
+        name: "a mod line with its file",
+        manifests: &[APP],
+        kept: &[
+            DEEP,
+            LEAF,
+            ("src/a.rs", "pub fn apart() {}\n"),
+            ("src/b.rs", "pub fn item() {}\n"),
+            (
+                "src/user.rs",
+                "use crate::b::item;\npub fn run() { item(); crate::extra::more(); }\n",
+            ),
+        ],
+        before: &[APP_LIB],
+        after: &[
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub mod deep;\npub mod extra;\npub mod user;\n",
+            ),
+            ("src/extra.rs", "pub fn more() {}\n"),
+        ],
+    },
+    RustEdit {
+        name: "a declaration in a module of two crates",
+        manifests: &[APP],
+        kept: &[
+            APP_LIB,
+            DEEP,
+            LEAF,
+            ("src/a.rs", "pub fn apart() {}\n"),
+            ("src/b.rs", "pub fn item() {}\n"),
+            ("src/user.rs", "pub fn run() { crate::b::item(); }\n"),
+            (
+                "tests/first.rs",
+                "mod common;\nfn runs() { common::ready(); common::late(); }\n",
+            ),
+            (
+                "tests/second.rs",
+                "mod common;\nfn runs() { common::ready(); }\n",
+            ),
+        ],
+        before: &[("tests/common/mod.rs", "pub fn ready() {}\n")],
+        after: &[(
+            "tests/common/mod.rs",
+            "pub fn ready() {}\npub fn late() {}\n",
+        )],
+    },
+];
+
+/// An edit that adds or removes declarations resolves the files again that asked for them,
+/// also where they found none before.
+#[test]
+fn a_declaration_edit_equals_a_cold_build() {
+    for edit in RUST_EDITS {
+        let parsed = |files: &[(&'static str, &str)]| {
+            files
+                .iter()
+                .map(|&(path, text)| (path, source_file(path, text)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let kept = parsed(edit.kept);
+        let trees = [edit.before, edit.after].map(parsed);
+        let paths = edit
+            .manifests
+            .iter()
+            .map(|(path, _)| ProjectPath::new(*path).expect("manifest path"))
+            .collect::<Vec<_>>();
+        let metadata = paths
+            .iter()
+            .zip(edit.manifests)
+            .map(|(path, (_, text))| PackageSource::new(path, text))
+            .collect::<Vec<_>>();
+        // The unchanged files keep their parsed facts, as a publication after an edit does.
+        let build = |tree: usize, revision, previous: Option<&WorkspaceSemantics>| {
+            let files = kept
+                .iter()
+                .chain(&trees[tree])
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_values()
+                .collect::<Vec<_>>();
+            project_with_metadata(&files, &metadata, revision, previous)
+        };
+        let first = build(0, 1, None);
+        let edited = build(1, 2, Some(&first));
+        let reverted = build(0, 3, Some(&edited));
+        for (warm, cold, step) in [
+            (&edited, build(1, 2, None), "edited"),
+            (&reverted, build(0, 3, None), "reverted"),
+        ] {
+            let name = edit.name;
+            assert_eq!(
+                warm.graph().records(),
+                cold.graph().records(),
+                "{name}, {step}"
+            );
+            assert_same_uses(warm, &cold);
+            assert_eq!(
+                static_outputs(warm),
+                static_outputs(&cold),
+                "{name}, {step}"
+            );
+        }
+    }
+}
+
+/// One edit of the manifests, or of the files Cargo finds targets in.
+struct ManifestEdit {
+    name: &'static str,
+    app: [&'static str; 2],
+    kit: [&'static str; 2],
+    /// A file only the edited tree has.
+    added: Option<(&'static str, &'static str)>,
+    /// How many Rust files at most are resolved again.
+    recomputed_max: usize,
+}
+
+const APP_MANIFEST: &str = "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+    [dependencies]\nkit = { path = '../kit' }\n";
+const KIT_MANIFEST: &str = "[package]\nname = 'kit'\nversion = '0.1.0'\nedition = '2021'\n\
+    [features]\nextra = []\n";
+
+/// Two packages. In `app`, `calls.rs` reaches the other package, `outside.rs` a package of
+/// the registry, and `alone.rs` neither. In `kit`, `gated.rs` has a conditional item.
+const MANIFEST_FILES: &[(&str, &str)] = &[
+    (
+        "app/src/lib.rs",
+        "pub mod alone;\npub mod calls;\npub mod outside;\n",
+    ),
+    ("app/src/alone.rs", "pub struct Alone;\n"),
+    (
+        "app/src/calls.rs",
+        "pub fn run() { kit::gated::always(); kit::gated::more(); }\n",
+    ),
+    (
+        "app/src/outside.rs",
+        "use other::Thing;\npub struct Holder(pub Thing);\n",
+    ),
+    ("kit/src/lib.rs", "pub mod deep;\npub mod gated;\n"),
+    (
+        "kit/src/deep.rs",
+        "pub fn deep() { inner(); }\nfn inner() {}\n",
+    ),
+    (
+        "kit/src/gated.rs",
+        "pub fn always() {}\n#[cfg(feature = \"extra\")]\npub fn more() {}\n",
+    ),
+];
+
+const MANIFEST_EDITS: &[ManifestEdit] = &[
+    ManifestEdit {
+        name: "a comment",
+        app: [
+            APP_MANIFEST,
+            "# A comment.\n[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+             [dependencies]\nkit = { path = '../kit' }\n",
+        ],
+        kit: [KIT_MANIFEST; 2],
+        added: None,
+        recomputed_max: 0,
+    },
+    ManifestEdit {
+        name: "the version and a description",
+        app: [APP_MANIFEST; 2],
+        kit: [
+            KIT_MANIFEST,
+            "[package]\nname = 'kit'\nversion = '0.2.0'\ndescription = 'A kit.'\n\
+             edition = '2021'\n[features]\nextra = []\n",
+        ],
+        added: None,
+        recomputed_max: 0,
+    },
+    // The file with the conditional item, its caller, and the file that declares it.
+    ManifestEdit {
+        name: "a default feature",
+        app: [APP_MANIFEST; 2],
+        kit: [
+            KIT_MANIFEST,
+            "[package]\nname = 'kit'\nversion = '0.1.0'\nedition = '2021'\n\
+             [features]\ndefault = ['extra']\nextra = []\n",
+        ],
+        added: None,
+        recomputed_max: 3,
+    },
+    // The file that names the package.
+    ManifestEdit {
+        name: "a dependency from the registry",
+        app: [
+            APP_MANIFEST,
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+             [dependencies]\nkit = { path = '../kit' }\nother = '1'\n",
+        ],
+        kit: [KIT_MANIFEST; 2],
+        added: None,
+        recomputed_max: 1,
+    },
+    // The file with calls into the package.
+    ManifestEdit {
+        name: "a local dependency",
+        app: [
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n",
+            APP_MANIFEST,
+        ],
+        kit: [KIT_MANIFEST; 2],
+        added: None,
+        recomputed_max: 1,
+    },
+    // Every file of the package may read its paths otherwise.
+    ManifestEdit {
+        name: "an edition",
+        app: [
+            APP_MANIFEST,
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2015'\n\
+             [dependencies]\nkit = { path = '../kit' }\n",
+        ],
+        kit: [KIT_MANIFEST; 2],
+        added: None,
+        recomputed_max: 4,
+    },
+    // The new file alone.
+    ManifestEdit {
+        name: "a new integration test",
+        app: [APP_MANIFEST; 2],
+        kit: [KIT_MANIFEST; 2],
+        added: Some(("kit/tests/new.rs", "fn runs() { kit::deep::deep(); }\n")),
+        recomputed_max: 1,
+    },
+    ManifestEdit {
+        name: "a new example in a folder",
+        app: [APP_MANIFEST; 2],
+        kit: [KIT_MANIFEST; 2],
+        added: Some((
+            "app/examples/shown/main.rs",
+            "fn main() { app::calls::run(); }\n",
+        )),
+        recomputed_max: 1,
+    },
+];
+
+/// After an edit of a manifest only the files whose conditional items, crate or packages it
+/// changes are resolved again, and the result equals a build from nothing.
+#[test]
+fn a_manifest_edit_equals_a_cold_build_and_resolves_only_who_asked() {
+    const WORKSPACE: &str = "[workspace]\nmembers = ['app', 'kit']\n";
+    let paths = ["Cargo.toml", "app/Cargo.toml", "kit/Cargo.toml"]
+        .map(|path| ProjectPath::new(path).expect("manifest path"));
+    let kept = MANIFEST_FILES
+        .iter()
+        .map(|&(path, text)| (path, source_file(path, text)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for edit in MANIFEST_EDITS {
+        let name = edit.name;
+        let added = edit
+            .added
+            .map(|(path, text)| (path, source_file(path, text)));
+        let build = |tree: usize, revision, previous: Option<&WorkspaceSemantics>| {
+            let texts = [WORKSPACE, edit.app[tree], edit.kit[tree]];
+            let metadata = paths
+                .iter()
+                .zip(texts)
+                .map(|(path, text)| PackageSource::new(path, text))
+                .collect::<Vec<_>>();
+            let files = kept
+                .iter()
+                .map(|(path, file)| (*path, file))
+                .chain(
+                    added
+                        .iter()
+                        .filter(|_| tree == 1)
+                        .map(|(path, file)| (*path, file)),
+                )
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_values()
+                .collect::<Vec<_>>();
+            project_with_metadata(&files, &metadata, revision, previous)
+        };
+        let first = build(0, 1, None);
+        let edited = build(1, 2, Some(&first));
+        let reverted = build(0, 3, Some(&edited));
+        for (warm, cold, step) in [
+            (&edited, build(1, 2, None), "edited"),
+            (&reverted, build(0, 3, None), "reverted"),
+        ] {
+            assert_eq!(
+                warm.graph().records(),
+                cold.graph().records(),
+                "{name}, {step}"
+            );
+            assert_same_uses(warm, &cold);
+            assert_eq!(
+                static_outputs(warm),
+                static_outputs(&cold),
+                "{name}, {step}"
+            );
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            let recomputed = replay.recomputed_rust;
+            assert!(
+                recomputed <= edit.recomputed_max,
+                "{name}, {step}: {recomputed} files resolved again"
+            );
+            let late = replay.recomputed_rust_late;
+            assert!(
+                late <= edit.recomputed_max,
+                "{name}, {step}: the late passes of {late} files ran again"
+            );
+        }
+    }
+}
+
+/// An edit of the crate root that changes a body, or the place, the admission or the file of
+/// a module, gives what a build from nothing gives.
+#[test]
+fn an_edit_of_the_crate_root_equals_a_cold_build() {
+    const BEFORE: &str = "pub mod a;\npub mod b;\npub mod macros;\npub mod user;\n\
+                          pub fn entry() { a::apart(); }\n";
+    const EDITS: [(&str, &str, &str); 5] = [
+        ("a body", "a::apart();", "a::apart(); b::item();"),
+        ("a line above", "pub mod a;", "\npub mod a;"),
+        (
+            "macros in scope",
+            "pub mod macros;",
+            "#[macro_use]\npub mod macros;",
+        ),
+        (
+            "a condition",
+            "pub mod b;",
+            "#[cfg(feature = \"extra\")]\npub mod b;",
+        ),
+        (
+            "another file",
+            "pub mod b;",
+            "#[path = \"c.rs\"]\npub mod b;",
+        ),
+    ];
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let rest = [
+        ("src/a.rs", "pub fn apart() {}\n"),
+        ("src/b.rs", "pub fn item() {}\n"),
+        ("src/c.rs", "pub fn item() { inner(); }\nfn inner() {}\n"),
+        ("src/macros.rs", "macro_rules! noted { () => {}; }\n"),
+        ("src/user.rs", "pub fn run() { crate::b::item(); }\n"),
+    ]
+    .map(|(path, text)| source_file(path, text));
+    for (name, written, edited) in EDITS {
+        assert!(BEFORE.contains(written), "{name}");
+        let roots = [BEFORE.to_owned(), BEFORE.replacen(written, edited, 1)]
+            .map(|text| source_file(APP_LIB.0, &text));
+        let build = |root: &IndexedFile, revision, previous: Option<&WorkspaceSemantics>| {
+            let [a, b, c, macros, user] = &rest;
+            project_with_metadata(
+                &[a, b, c, root, macros, user],
+                &metadata,
+                revision,
+                previous,
+            )
+        };
+        let first = build(&roots[0], 1, None);
+        let warm = build(&roots[1], 2, Some(&first));
+        let reverted = build(&roots[0], 3, Some(&warm));
+        for (warm, cold) in [
+            (&warm, build(&roots[1], 2, None)),
+            (&reverted, build(&roots[0], 3, None)),
+        ] {
+            assert_eq!(warm.graph().records(), cold.graph().records(), "{name}");
+            assert_same_uses(warm, &cold);
+            assert_eq!(static_outputs(warm), static_outputs(&cold), "{name}");
+        }
+    }
+}
+
+/// How many modules lie right below the root of [`module_tree`].
+const TREE_MODULES: usize = 24;
+
+/// A crate whose every file names the root and other modules: by `crate::`, by
+/// `pub(crate)`, by `super` and as the parent of its items. No file but the root names an
+/// item declared there.
+fn module_tree() -> Vec<(String, String)> {
+    let root = (0..TREE_MODULES)
+        .map(|number| format!("pub mod part{number:02};\n"))
+        .chain(["pub fn entry() {\n    part00::go();\n}\n".to_owned()])
+        .chain(["pub mod last;\n".to_owned()])
+        .collect::<String>();
+    let mut files = vec![
+        ("src/last.rs".to_owned(), "pub fn go() {}\n".to_owned()),
+        (APP_LIB.0.to_owned(), root),
+    ];
+    for number in 0..TREE_MODULES {
+        let next = (number + 1) % TREE_MODULES;
+        files.push((
+            format!("src/part{number:02}.rs"),
+            format!(
+                "pub mod inner;\nuse crate::part{next:02}::Held as Next;\npub(crate) struct Held;\n\
+                 pub(crate) fn go() {{ crate::part{next:02}::inner::reach(); }}\n\
+                 pub fn give(_: Next) {{ super::last::go(); }}\n"
+            ),
+        ));
+        files.push((
+            format!("src/part{number:02}/inner.rs"),
+            "pub(crate) fn reach() { super::go(); crate::last::go(); }\n".to_owned(),
+        ));
+    }
+    files.sort();
+    files
+}
+
+/// Every file of a crate names its root. An edit there that changes no declaration the
+/// other files name moves the root and the modules below the edit, and resolves the root
+/// alone. The rows of the other files state the present places like a build from nothing.
+#[test]
+fn an_edit_of_a_crate_root_resolves_the_root_alone() {
+    // Each edit of the root: its name, the text it replaces and the text it puts there.
+    const EDITS: [(&str, &str, &str); 4] = [
+        (
+            "a longer body",
+            "part00::go();",
+            "part00::go();\n    part01::go();",
+        ),
+        ("an empty body", "    part00::go();\n", ""),
+        (
+            "a line above",
+            "pub mod part00;",
+            "//! The crate.\npub mod part00;",
+        ),
+        (
+            "a function more",
+            "pub fn entry",
+            "fn apart() {}\npub fn entry",
+        ),
+    ];
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let texts = module_tree();
+    let written = texts
+        .iter()
+        .map(|(path, text)| source_file(path, text))
+        .collect::<Vec<_>>();
+    let at = texts
+        .iter()
+        .position(|(path, _)| path == APP_LIB.0)
+        .expect("a root");
+    for (name, before, after) in EDITS {
+        assert!(texts[at].1.contains(before), "{name}");
+        let root = source_file(APP_LIB.0, &texts[at].1.replacen(before, after, 1));
+        let build = |is_edited: bool, revision, previous: Option<&WorkspaceSemantics>| {
+            let mut files = written.iter().collect::<Vec<_>>();
+            if is_edited {
+                files[at] = &root;
+            }
+            project_with_metadata(&files, &metadata, revision, previous)
+        };
+        let first = build(false, 1, None);
+        let edited = build(true, 2, Some(&first));
+        // Without a change the rows that took the new places are read once more.
+        let repeated = build(true, 3, Some(&edited));
+        let reverted = build(false, 4, Some(&repeated));
+        for (warm, cold, resolved, step) in [
+            (&edited, build(true, 2, None), 1, "edited"),
+            (&repeated, build(true, 3, None), 0, "repeated"),
+            (&reverted, build(false, 4, None), 1, "reverted"),
+        ] {
+            assert_eq!(
+                warm.graph().records(),
+                cold.graph().records(),
+                "{name}, {step}"
+            );
+            assert_same_uses(warm, &cold);
+            assert_eq!(
+                static_outputs(warm),
+                static_outputs(&cold),
+                "{name}, {step}"
+            );
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            let counts = (replay.recomputed_rust, replay.recomputed_rust_late);
+            assert!(
+                counts.0 <= resolved && counts.1 <= resolved,
+                "{name}, {step}: {counts:?} files ran again"
+            );
+        }
+    }
+}
+
+/// An edit of files whose uses the late Rust passes state.
+struct LateEdit {
+    name: &'static str,
+    /// The files as they are after the edit; one the tree lacks is new.
+    changed: &'static [(&'static str, &'static str)],
+    /// The late passes of how many files run again at most.
+    late_max: usize,
+}
+
+/// `src/shared.rs` is a module of `src/lib.rs` and of `src/main.rs`, `tests/common/mod.rs`
+/// one of both tests. Each names an item of the crate that declares it. `src/alone.rs`
+/// names nothing outside itself.
+const LATE_FILES: &[(&str, &str)] = &[
+    (
+        "src/alone.rs",
+        "pub fn alone() { inner(); }\nfn inner() {}\n",
+    ),
+    (
+        "src/lib.rs",
+        "pub mod alone;\npub mod outer;\npub mod shared;\npub fn ready() {}\n",
+    ),
+    (
+        "src/main.rs",
+        "mod shared;\nfn main() { shared::go(); }\nfn ready() {}\n",
+    ),
+    (
+        "src/outer.rs",
+        "use crate::shared::Thing;\npub(crate) struct Holder(pub Thing);\n\
+         pub fn back() { super::ready(); }\n",
+    ),
+    (
+        "src/shared.rs",
+        "pub struct Thing;\npub fn go() { super::ready(); }\n",
+    ),
+    (
+        "tests/common/mod.rs",
+        "pub fn go() { super::ready(); inner(); }\nfn inner() {}\n",
+    ),
+    (
+        "tests/first.rs",
+        "mod common;\nfn runs() { common::go(); }\nfn ready() {}\n",
+    ),
+    (
+        "tests/second.rs",
+        "mod common;\nfn runs() { common::go(); }\nfn ready() {}\n",
+    ),
+];
+
+const LATE_EDITS: &[LateEdit] = &[
+    LateEdit {
+        name: "a body nothing else reads",
+        changed: &[(
+            "src/alone.rs",
+            "pub fn alone() { inner(); inner(); }\nfn inner() {}\n",
+        )],
+        late_max: 1,
+    },
+    // The item the shared module names moves in one of its two crates.
+    LateEdit {
+        name: "a body in the second test",
+        changed: &[(
+            "tests/second.rs",
+            "mod common;\nfn runs() { common::go(); common::go(); }\nfn ready() {}\n",
+        )],
+        late_max: 3,
+    },
+    LateEdit {
+        name: "a removed item of the second test",
+        changed: &[(
+            "tests/second.rs",
+            "mod common;\nfn runs() { common::go(); }\n",
+        )],
+        late_max: 3,
+    },
+    LateEdit {
+        name: "a body in the binary",
+        changed: &[(
+            "src/main.rs",
+            "mod shared;\nfn main() { shared::go(); shared::go(); }\nfn ready() {}\n",
+        )],
+        late_max: 5,
+    },
+    LateEdit {
+        name: "the binary no longer declares the module",
+        changed: &[("src/main.rs", "fn main() {}\nfn ready() {}\n")],
+        late_max: 5,
+    },
+    // The root and the files that name `ready`, which moves.
+    LateEdit {
+        name: "an item more in the library root",
+        changed: &[(
+            "src/lib.rs",
+            "pub mod alone;\npub mod outer;\npub mod shared;\npub fn first() {}\n\
+             pub fn ready() {}\n",
+        )],
+        late_max: 3,
+    },
+    // A library that precedes the selected one takes its place.
+    LateEdit {
+        name: "an earlier library",
+        changed: &[
+            (
+                "inner/src/lib.rs",
+                "pub mod part;\npub fn ready() { crate::part::go(); }\n",
+            ),
+            ("inner/src/part.rs", "pub fn go() { super::ready(); }\n"),
+        ],
+        late_max: 10,
+    },
+];
+
+/// The late passes of a file run again only after an edit of something they asked for, and
+/// their rows equal those of a build from nothing, also where two crates compile a file.
+#[test]
+fn a_late_rust_pass_runs_again_only_for_who_asked() {
+    let paths =
+        ["Cargo.toml", "inner/Cargo.toml"].map(|path| ProjectPath::new(path).expect("a path"));
+    let metadata = [
+        PackageSource::new(
+            &paths[0],
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n",
+        ),
+        PackageSource::new(
+            &paths[1],
+            "[package]\nname = 'inner'\nversion = '0.1.0'\nedition = '2021'\n",
+        ),
+    ];
+    let kept = LATE_FILES
+        .iter()
+        .map(|&(path, text)| (path, source_file(path, text)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for edit in LATE_EDITS {
+        let name = edit.name;
+        let changed = edit
+            .changed
+            .iter()
+            .map(|&(path, text)| (path, source_file(path, text)))
+            .collect::<Vec<_>>();
+        let build = |is_edited: bool, revision, previous: Option<&WorkspaceSemantics>| {
+            let edited = changed.iter().filter(|_| is_edited);
+            let files = kept
+                .iter()
+                .map(|(path, file)| (*path, file))
+                .chain(edited.map(|(path, file)| (*path, file)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_values()
+                .collect::<Vec<_>>();
+            project_with_metadata(&files, &metadata, revision, previous)
+        };
+        let first = build(false, 1, None);
+        assert!(
+            first.static_resolution.rust_shared_start.is_some(),
+            "the second crate states uses of its own"
+        );
+        let edited = build(true, 2, Some(&first));
+        let reverted = build(false, 3, Some(&edited));
+        for (warm, cold, step) in [
+            (&edited, build(true, 2, None), "edited"),
+            (&reverted, build(false, 3, None), "reverted"),
+        ] {
+            assert_eq!(
+                warm.graph().records(),
+                cold.graph().records(),
+                "{name}, {step}"
+            );
+            assert_same_uses(warm, &cold);
+            assert_eq!(
+                static_outputs(warm),
+                static_outputs(&cold),
+                "{name}, {step}"
+            );
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            let late = replay.recomputed_rust_late;
+            assert!(
+                late <= edit.late_max,
+                "{name}, {step}: the late passes of {late} files ran again"
+            );
+        }
+    }
 }
 
 fn graph_aliases(
@@ -1960,4 +3015,467 @@ fn layered_static_uses_keep_complete_base_rows_of_unshadowed_files() {
     assert!(by_target.contains(&(RowLayer::Base, layer_unit("c.mjs"))));
     assert!(!by_target.contains(&(RowLayer::Base, layer_unit("b.mjs"))));
     assert_eq!(base.static_usage_evidence(&target).count(), by_target.len());
+}
+
+/// A fixed sequence of numbers (xorshift), so that a failure repeats.
+struct Draws(u64);
+
+impl Draws {
+    fn below(&mut self, count: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        let count = u64::try_from(count).expect("a small count");
+        usize::try_from(self.0 % count).expect("a small index")
+    }
+}
+
+/// The texts one file of a crate can have, `None` where the file is absent. The library and
+/// the binary share the crate name, so each selects its own files.
+const MODULE_FILES: &[(&str, &[Option<&str>])] = &[
+    (
+        "src/lib.rs",
+        &[
+            Some("pub mod deep;\npub mod shapes;\n"),
+            Some("pub mod deep;\n#[path = \"other.rs\"]\npub mod shapes;\n"),
+            Some("pub mod deep;\n#[cfg(feature = \"extra\")]\npub mod shapes;\n"),
+            Some(
+                "cfg_if::cfg_if! { if #[cfg(feature = \"extra\")] { pub mod shapes; } else { pub mod deep; } }\n",
+            ),
+            Some("pub mod shapes;\n"),
+        ],
+    ),
+    (
+        "src/main.rs",
+        &[
+            Some("mod deep;\nmod shapes;\nfn main() { shapes::run(); }\n"),
+            Some("mod deep;\nfn main() { deep::inner::run(); app::deep::inner::run(); }\n"),
+            Some("mod deep;\n#[path = \"other.rs\"]\nmod shapes;\nfn main() { shapes::run(); }\n"),
+            None,
+        ],
+    ),
+    (
+        "src/shapes.rs",
+        &[
+            Some("pub fn run() { crate::deep::inner::run(); }\n"),
+            Some("pub fn run() { crate::deep::inner::run(); crate::deep::inner::run(); }\n"),
+            None,
+        ],
+    ),
+    ("src/shapes/mod.rs", &[None, Some("pub fn run() {}\n")]),
+    (
+        "src/other.rs",
+        &[Some("pub fn run() { crate::deep::inner::run(); }\n"), None],
+    ),
+    (
+        "src/deep.rs",
+        &[
+            Some("pub mod inner;\n"),
+            Some("pub mod inner { pub fn run() {} }\n"),
+            Some("#[path = \"odd.rs\"]\npub mod inner;\n"),
+            Some("#[path = \"other.rs\"]\npub mod inner;\n"),
+            Some("include!(\"deep/listed.rs\");\n"),
+            Some(""),
+        ],
+    ),
+    (
+        "src/deep/inner.rs",
+        &[
+            Some("pub fn run() { crate::shapes::run(); }\n"),
+            Some("#[path = \"../odd.rs\"]\nmod above;\npub fn run() { above::run(); }\n"),
+            Some("include!(\"../odd.rs\");\n"),
+            None,
+        ],
+    ),
+    (
+        "src/deep/listed.rs",
+        &[
+            Some("pub mod inner;\n"),
+            Some("pub mod inner { pub fn run() {} }\n"),
+        ],
+    ),
+    ("src/odd.rs", &[None, Some("pub fn run() {}\n")]),
+    (
+        "tests/app.rs",
+        &[None, Some("mod deep;\nfn runs() { app::shapes::run(); }\n")],
+    ),
+    ("tests/deep.rs", &[None, Some("pub fn run() {}\n")]),
+];
+
+/// The texts the manifest of the crate can have. The second states what the first does.
+const MODULE_MANIFESTS: &[&str] = &[
+    "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+    "# A comment.\n[package]\nname = 'app'\nversion = '0.2.0'\nedition = '2021'\n[features]\nextra = []\n",
+    "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[features]\ndefault = ['extra']\nextra = []\n",
+    "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\nautotests = false\n[[bin]]\nname = 'tool'\npath = 'src/main.rs'\n[features]\nextra = []\n",
+    "[package]\nname = 'app'\nversion = '0.1.0'\n[features]\nextra = []\n",
+];
+
+/// Publications that add, remove and move module files, or edit the manifest, equal cold
+/// builds. Each update also
+/// compares its module selection, the index it reads included, with one built from every
+/// file (`Namespaces::select_modules`).
+#[test]
+fn a_chain_of_module_edits_equals_a_cold_build_at_every_step() {
+    const LAST_REVISION: u64 = 97;
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let build = |text: usize, chosen: &[usize], revision, previous: Option<&WorkspaceSemantics>| {
+        let metadata = [PackageSource::new(&manifest, MODULE_MANIFESTS[text])];
+        let files = MODULE_FILES
+            .iter()
+            .zip(chosen)
+            .filter_map(|((path, texts), &at)| Some(source_file(path, texts[at]?)))
+            .collect::<Vec<_>>();
+        let files = files.iter().collect::<Vec<_>>();
+        project_with_metadata(&files, &metadata, revision, previous)
+    };
+    let mut text = 0_usize;
+    let mut chosen = vec![0_usize; MODULE_FILES.len()];
+    let mut draws = Draws(0x9E37_79B9_7F4A_7C15);
+    let mut previous = build(text, &chosen, 1, None);
+    let mut changed_answers = 0_usize;
+    for revision in 2..=LAST_REVISION {
+        let mut edits = Vec::new();
+        for _ in 0..=draws.below(2) {
+            let file = draws.below(MODULE_FILES.len());
+            let (path, texts) = MODULE_FILES[file];
+            chosen[file] = (chosen[file] + 1 + draws.below(texts.len() - 1)) % texts.len();
+            edits.push((path, chosen[file]));
+        }
+        if draws.below(4) == 0 {
+            text = (text + 1 + draws.below(MODULE_MANIFESTS.len() - 1)) % MODULE_MANIFESTS.len();
+            edits.push((manifest.as_str(), text));
+        }
+        let warm = build(text, &chosen, revision, Some(&previous));
+        let cold = build(text, &chosen, revision, None);
+        let (records, expected) = (warm.graph().records(), cold.graph().records());
+        assert_eq!(records, expected, "revision {revision}: {edits:?}");
+        let (outputs, expected) = (static_outputs(&warm), static_outputs(&cold));
+        assert_eq!(outputs, expected, "revision {revision}: {edits:?}");
+        assert_same_uses(&warm, &cold);
+        changed_answers += usize::from(outputs != static_outputs(&previous));
+        previous = warm;
+    }
+    assert!(changed_answers > 0, "no edit changed an answer");
+}
+
+#[test]
+fn a_comment_in_a_manifest_prepares_and_resolves_no_rust_file_again() {
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let library = source_file(
+        "src/lib.rs",
+        "mod items;\npub fn run() { items::make(); }\n",
+    );
+    let items = source_file("src/items.rs", "pub fn make() {}\n");
+    // A workspace lists its manifest among the documents, a package beside them.
+    for listed in [true, false] {
+        let build = |text: &str, revision, previous: Option<&WorkspaceSemantics>| {
+            if listed {
+                let manifest = source_file(manifest.as_str(), text);
+                return static_project(&[&manifest, &items, &library], revision, previous);
+            }
+            let metadata = [PackageSource::new(&manifest, text)];
+            project_with_metadata(&[&items, &library], &metadata, revision, previous)
+        };
+        let first = build(MODULE_MANIFESTS[0], 1, None);
+        let warm = build(MODULE_MANIFESTS[1], 2, Some(&first));
+        assert!(rust_preparation(&warm).shares_preparation(rust_preparation(&first)));
+        let replay = warm.static_resolution.replay.as_deref().expect("a record");
+        assert_eq!((replay.recomputed_rust, replay.reused_rust), (0, 2));
+        assert_eq!(static_outputs(&warm), static_outputs(&first));
+        // Another feature set is prepared again.
+        let featured = build(MODULE_MANIFESTS[2], 3, Some(&warm));
+        assert!(!rust_preparation(&featured).shares_preparation(rust_preparation(&warm)));
+    }
+}
+
+/// A Rust file made of slots; each slot holds one of its texts at a time.
+struct VariedFile {
+    path: &'static str,
+    slots: &'static [&'static [&'static str]],
+}
+
+/// The body edit of `pad` moves every declaration after it.
+const PAD: &[&str] = &[
+    "pub fn pad() -> u32 { 1 }\n",
+    "pub fn pad() -> u32 { 1 + 1000 + 1000 }\n",
+];
+
+/// Each `reads_*` file reaches the other files in one way, so a read missing from its
+/// record leaves that file alone behind.
+const VARIED_FILES: &[VariedFile] = &[
+    VariedFile {
+        path: "src/lib.rs",
+        slots: &[
+            PAD,
+            &["", "pub mod late;\n"],
+            &[
+                "pub mod shapes;\n",
+                "mod shapes;\n",
+                "#[cfg(feature = \"extra\")]\npub mod shapes;\n",
+                "#[path = \"other_shapes.rs\"]\npub mod shapes;\n",
+            ],
+            &["#[macro_use]\nmod macros;\n", "mod macros;\n"],
+            &["pub mod glob;\npub mod make;\npub mod traits;\n"],
+            &["pub mod reads_bounds;\npub mod reads_calls;\npub mod reads_closures;\n"],
+            &["pub mod reads_deref;\npub mod reads_fields;\npub mod reads_macros;\n"],
+            &["pub mod reads_paths;\npub mod reads_sites;\n"],
+        ],
+    },
+    VariedFile {
+        path: "src/late.rs",
+        slots: &[&["pub fn more() {}\n", "fn more() {}\n"]],
+    },
+    VariedFile {
+        path: "src/macros.rs",
+        slots: &[&[
+            "macro_rules! shout { () => {}; }\n",
+            "#[macro_export]\nmacro_rules! shout { () => {}; }\n",
+            "macro_rules! whisper { () => {}; }\n",
+        ]],
+    },
+    VariedFile {
+        path: "src/glob.rs",
+        slots: &[
+            &[
+                "pub use crate::make::*;\n",
+                "pub use crate::shapes::*;\n",
+                "pub use crate::make::other as make;\n",
+            ],
+            &["", "pub fn make() {}\n"],
+        ],
+    },
+    VariedFile {
+        path: "src/make.rs",
+        slots: &[
+            PAD,
+            &[
+                "pub fn make() -> crate::shapes::Made { loop {} }\n",
+                "pub fn make() -> crate::shapes::Other { loop {} }\n",
+                "fn make() -> crate::shapes::Made { loop {} }\n",
+            ],
+            &["pub fn other() -> crate::shapes::Other { loop {} }\n", ""],
+            &[
+                "pub struct Holder { pub make: fn() -> crate::shapes::Made, pub inner: crate::shapes::Other }\n",
+                "pub struct Holder { pub make: fn() -> crate::shapes::Other, pub inner: crate::shapes::Made }\n",
+                "pub struct Holder;\n",
+            ],
+            &[
+                "pub fn with<T, F: Fn(&T)>(value: T, call: F) { call(&value) }\n",
+                "pub fn with<F: Fn(&T), T>(call: F, value: T) { call(&value) }\n",
+            ],
+        ],
+    },
+    VariedFile {
+        path: "src/shapes.rs",
+        slots: &[
+            PAD,
+            &[
+                "pub struct Made { pub size: u32 }\n",
+                "",
+                "pub struct Made;\n",
+                "mod hidden { pub struct Made; }\n",
+            ],
+            &[
+                "impl Made { pub fn new() -> Self { loop {} } pub fn act(&self) {} }\n",
+                "impl Made { pub fn act(&self) {} }\n",
+                "impl Made { fn act(&self) {} }\n",
+                "",
+            ],
+            &[
+                "pub struct Other { pub size: u32 }\n",
+                "pub enum Other { One, Two { size: u32 } }\n",
+            ],
+            &["impl Other { pub fn act(&self) {} }\n", ""],
+            &["pub struct Wrapped { inner: Made }\n"],
+            &[
+                "impl std::ops::Deref for Wrapped { type Target = Made; fn deref(&self) -> &Made { &self.inner } }\n",
+                "impl std::ops::Deref for Wrapped { type Target = Other; fn deref(&self) -> &Other { loop {} } }\n",
+                "",
+            ],
+            &[
+                "",
+                "impl crate::traits::Pair for (Made, Other) { fn pair(&self) { self.pair(); } }\n",
+                "impl crate::traits::Pair for (Made, Other) { fn pair(&self) {} }\nimpl crate::traits::Two for (Made, Other) {}\n",
+            ],
+        ],
+    },
+    VariedFile {
+        path: "src/other_shapes.rs",
+        slots: &[&["pub struct Made;\nimpl Made { pub fn act(&self) {} }\n"]],
+    },
+    VariedFile {
+        path: "src/traits.rs",
+        slots: &[
+            PAD,
+            &[
+                "pub trait Act { fn act(&self); fn also(&self) {} }\n",
+                "pub trait Act { fn act(&self); }\n",
+            ],
+            &[
+                "",
+                "impl Act for crate::shapes::Made { fn act(&self) {} }\n",
+                "impl Act for crate::shapes::Other { fn act(&self) {} }\n",
+            ],
+            &["pub trait Pair { fn pair(&self); }\npub trait Two {}\n"],
+            // The type of the pairs in `shapes.rs`, at another path.
+            &["", "impl Two for (Made, Other) {}\n"],
+            &[
+                "pub const LIMIT: u32 = 1;\n",
+                "pub static LIMIT: u32 = 1;\n",
+                "",
+            ],
+        ],
+    },
+    VariedFile {
+        path: "src/reads_bounds.rs",
+        slots: &[&[
+            "use crate::traits::Act;\npub fn run<T: Act>(value: T) { value.act(); value.also(); }\n",
+        ]],
+    },
+    VariedFile {
+        path: "src/reads_calls.rs",
+        slots: &[
+            &["use crate::glob::*;\n", "use crate::make::make;\n"],
+            &["pub fn run() { let made = make(); made.act(); }\n"],
+        ],
+    },
+    VariedFile {
+        path: "src/reads_closures.rs",
+        slots: &[&[
+            "pub fn run(value: crate::shapes::Other) { crate::make::with(value, |taken| { taken.act(); }); }\n",
+        ]],
+    },
+    VariedFile {
+        path: "src/reads_deref.rs",
+        slots: &[&["pub fn run(wrapped: crate::shapes::Wrapped) { wrapped.act(); }\n"]],
+    },
+    VariedFile {
+        path: "src/reads_fields.rs",
+        slots: &[
+            &[
+                "pub fn call(holder: crate::make::Holder) { let made = (holder.make)(); made.act(); }\n",
+            ],
+            &[
+                "pub fn read(holder: crate::make::Holder) -> u32 { holder.inner.act(); holder.inner.size }\n",
+            ],
+        ],
+    },
+    VariedFile {
+        path: "src/reads_macros.rs",
+        slots: &[&["pub fn run() { shout!(); crate::shout!(); }\n"]],
+    },
+    VariedFile {
+        path: "src/reads_paths.rs",
+        slots: &[
+            &["use crate::shapes::Made;\nuse crate::traits::{Act, LIMIT};\n"],
+            &["pub fn run() -> u32 { Made::new().act(); crate::late::more(); LIMIT }\n"],
+            &["pub fn cast(made: Made) { <Made as Act>::act(&made); }\n"],
+        ],
+    },
+    VariedFile {
+        path: "src/reads_sites.rs",
+        slots: &[
+            &["use crate::shapes::{Made, Other};\n"],
+            &["pub fn write() -> Made { Made { size: crate::traits::LIMIT } }\n"],
+            &["pub fn read(other: Other) { if let Other::Two { size } = other { drop(size); } }\n"],
+        ],
+    },
+    VariedFile {
+        path: "tests/common/mod.rs",
+        slots: &[
+            PAD,
+            &[
+                "pub struct Here;\nimpl Here { pub fn act(&self) {} }\n",
+                "pub struct Here;\n",
+            ],
+            &[
+                "pub fn ready() -> crate::Own { loop {} }\n",
+                "pub fn ready() -> Here { Here }\n",
+            ],
+        ],
+    },
+    VariedFile {
+        path: "tests/first.rs",
+        slots: &[
+            &["mod common;\npub struct Own;\nfn runs() { common::ready().act(); }\n"],
+            &["impl Own { pub fn act(&self) {} }\n", ""],
+        ],
+    },
+    VariedFile {
+        path: "tests/second.rs",
+        slots: &[
+            &["mod common;\npub struct Own;\nfn runs() { common::ready().act(); }\n"],
+            &["", "impl Own { pub fn act(&self) {} }\n"],
+        ],
+    },
+];
+
+impl VariedFile {
+    fn parsed(&self, chosen: &[usize]) -> IndexedFile {
+        let slots = self.slots.iter().zip(chosen);
+        let text = slots.map(|(texts, &at)| texts[at]).collect::<String>();
+        source_file(self.path, &text)
+    }
+}
+
+/// A long chain of publications, each one or two edits after the one before, equals a cold
+/// build at every step. The chain matters: a body edit moves declarations while the other
+/// files are replayed, and a later declaration edit then checks what those files recorded
+/// before the move.
+#[test]
+fn a_chain_of_varied_rust_edits_equals_a_cold_build_at_every_step() {
+    const LAST_REVISION: u64 = 65;
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(
+        &manifest,
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+    )];
+    let mut chosen = VARIED_FILES
+        .iter()
+        .map(|file| vec![0_usize; file.slots.len()])
+        .collect::<Vec<_>>();
+    let mut sources = VARIED_FILES
+        .iter()
+        .zip(&chosen)
+        .map(|(file, chosen)| file.parsed(chosen))
+        .collect::<Vec<_>>();
+    let mut editable = Vec::new();
+    for (file, varied) in VARIED_FILES.iter().enumerate() {
+        for (slot, texts) in varied.slots.iter().enumerate() {
+            if texts.len() > 1 {
+                editable.push((file, slot, texts.len()));
+            }
+        }
+    }
+    let build = |sources: &[IndexedFile], revision, previous: Option<&WorkspaceSemantics>| {
+        let files = sources.iter().collect::<Vec<_>>();
+        project_with_metadata(&files, &metadata, revision, previous)
+    };
+    let mut draws = Draws(0x9E37_79B9_7F4A_7C15);
+    let mut previous = build(&sources, 1, None);
+    let (mut reused, mut changed_answers) = (0_usize, 0_usize);
+    for revision in 2..=LAST_REVISION {
+        let mut edits = Vec::new();
+        for _ in 0..=draws.below(2) {
+            let (file, slot, texts) = editable[draws.below(editable.len())];
+            let at = (chosen[file][slot] + 1 + draws.below(texts - 1)) % texts;
+            chosen[file][slot] = at;
+            sources[file] = VARIED_FILES[file].parsed(&chosen[file]);
+            edits.push((VARIED_FILES[file].path, slot, at));
+        }
+        let warm = build(&sources, revision, Some(&previous));
+        let cold = build(&sources, revision, None);
+        let (records, expected) = (warm.graph().records(), cold.graph().records());
+        assert_eq!(records, expected, "revision {revision}: {edits:?}");
+        let (outputs, expected) = (static_outputs(&warm), static_outputs(&cold));
+        assert_eq!(outputs, expected, "revision {revision}: {edits:?}");
+        assert_same_uses(&warm, &cold);
+        let replay = warm.static_resolution.replay.as_deref().expect("a record");
+        reused += replay.reused_rust;
+        changed_answers += usize::from(outputs != static_outputs(&previous));
+        previous = warm;
+    }
+    assert!(reused > 0, "no file was replayed");
+    assert!(changed_answers > 0, "no edit changed an answer");
 }

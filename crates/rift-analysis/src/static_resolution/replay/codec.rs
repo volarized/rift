@@ -145,11 +145,13 @@ impl StaticReplay {
             Some(ShippedLanguage::Rust) => self
                 .portable_rust
                 .get_or_init(|| {
-                    let context = self.rust.as_ref()?;
+                    // The stored context names sources and manifests, not the other
+                    // placements of a source several crates compile.
+                    let context = self.rust.as_ref().filter(|rust| rust.shared.is_empty())?;
                     let manifests = context
                         .manifests
                         .iter()
-                        .map(|(path, identity)| (path.as_str(), identity))
+                        .map(|manifest| (manifest.path().as_str(), manifest.identity()))
                         .collect::<Vec<_>>();
                     let config = context
                         .configuration
@@ -269,6 +271,7 @@ pub(super) fn restore(
     {
         return None;
     }
+    entry.list_restored(file.language);
     entry.measure();
     (entry.bytes <= super::RETAINED_BYTES_MAX).then(|| Arc::new(entry))
 }

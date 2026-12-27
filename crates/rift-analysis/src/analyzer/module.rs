@@ -1006,5 +1006,6 @@ pub(crate) use rust::configuration::{
 };
 pub(crate) use rust::file_scope as rust_file_scope;
 pub(crate) use rust::{
-    CargoTarget, cargo_library_target, cargo_targets, chain_modules as rust_chain_modules,
+    CargoManifest, CargoManifests, CargoTarget, CargoTargets, ManifestChanges, cargo_targets,
+    chain_modules as rust_chain_modules, manifest_directory,
 };

@@ -28,7 +28,7 @@ fn build(files: &[(&str, &str)]) -> (tempfile::TempDir, WorkspaceIndex) {
 
 fn declares(index: &WorkspaceIndex, identity: &str) -> bool {
     index
-        .normalized_graph()
+        .own_graph()
         .records()
         .iter()
         .filter_map(|record| record.identity())

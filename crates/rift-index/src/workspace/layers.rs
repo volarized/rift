@@ -509,7 +509,10 @@ mod tests {
             "src/caller.rs",
             "pub fn caller() {\n    crate::callee::callee();\n    absent();\n}\n",
         ),
-        ("src/other.rs", "pub fn other() {}\n"),
+        (
+            "src/other.rs",
+            "/// The other function.\npub fn other() {}\n",
+        ),
         ("pkg/first.py", "def first():\n    return 1\n"),
         ("pkg/gone.py", "def gone():\n    return missing()\n"),
         ("pkg/moved.py", MOVED),
@@ -686,6 +689,21 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        // Every block with the declaration it is attached to, and the warnings.
+        let documentation = |index: &WorkspaceIndex| {
+            let layer = index.documentation_layer().expect("documentation layer");
+            let mut blocks = index
+                .visible_documentation_blocks()
+                .map(|block| (block.identity.0.clone(), block.symbol.clone()))
+                .collect::<Vec<_>>();
+            blocks.sort();
+            let mut warnings = index
+                .documentation_warnings()
+                .map(|warning| format!("{warning:?}"))
+                .collect::<Vec<_>>();
+            warnings.sort();
+            (layer.block_count(), layer.mapping_count(), blocks, warnings)
+        };
         for (edit, lib) in [
             (
                 "a renamed module",
@@ -708,11 +726,12 @@ mod tests {
                 "{edit} moves the unchanged file"
             );
             assert_eq!(addresses(&index), addresses(&whole), "{edit}");
-            assert_eq!(
-                index.documentation_layer().expect("layer").mapping_count(),
-                whole.documentation_layer().expect("layer").mapping_count(),
-                "{edit}"
+            assert_ne!(
+                documentation(base),
+                documentation(&whole),
+                "{edit} moves the comment of the unchanged file"
             );
+            assert_eq!(documentation(&index), documentation(&whole), "{edit}");
         }
     }
 

@@ -7,8 +7,8 @@ use rift_provider::NormalizedGraph;
 use rift_syntax::DocumentPlacement;
 
 use crate::analyzer::module::{
-    CapturedModules, RustModuleCache, SelectedFile, TypeScriptModuleCache, placed_aliases,
-    prepare_captured_context,
+    CapturedModules, CargoManifests, RustModuleCache, SelectedFile, TypeScriptModuleCache,
+    placed_aliases, prepare_captured_context,
 };
 use crate::static_resolution::{
     CapturedRows, ProjectSymbolOrdinals, StaticReplaySource, StaticSource,
@@ -199,6 +199,7 @@ pub struct PreparedProjectSemantics<'source> {
     outside_modules: BTreeSet<rift_core::SourceUnitId>,
     rust_crates: BTreeMap<rift_core::SourceUnitId, String>,
     binding_dependents: Arc<BTreeMap<String, BTreeSet<String>>>,
+    cargo_manifests: Arc<CargoManifests>,
     rust_module_cache: Option<Arc<RustModuleCache>>,
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
     held_definitions: Option<(
@@ -292,8 +293,10 @@ impl PreparedProjectSemantics<'_> {
         } else {
             Vec::new()
         };
+        let cargo_manifests = self.cargo_manifests;
+        let input = self.input.with_cargo_manifests(&cargo_manifests);
         let static_inputs =
-            resolve_static.then_some((sources.as_slice(), shared.as_slice(), &self.input));
+            resolve_static.then_some((sources.as_slice(), shared.as_slice(), &input));
         let source_publication = self
             .held_definitions
             .as_ref()
@@ -325,6 +328,7 @@ impl PreparedProjectSemantics<'_> {
         built.semantics.outside_modules = self.outside_modules;
         built.semantics.rust_crates = self.rust_crates;
         built.semantics.binding_dependents = self.binding_dependents;
+        built.semantics.cargo_manifests = Arc::clone(&cargo_manifests);
         built.semantics.rust_module_cache = self.rust_module_cache;
         built.semantics.typescript_module_cache = self.typescript_module_cache;
         if !resolve_static && admitted_all {
@@ -484,11 +488,19 @@ impl WorkspaceSemantics {
             return errors::analysis::package_input_identity_invalid().fail();
         }
         let selected = selected_sources(&input, documents)?;
+        let cargo_manifests = CargoManifests::updated(
+            input
+                .module_preparation()
+                .or(previous)
+                .map(|prior| &prior.cargo_manifests),
+            &input,
+        );
+        let placed_by = input.with_cargo_manifests(&cargo_manifests);
         let CapturedModules {
             prepared: mut namespace,
             rust: rust_module_cache,
             typescript: typescript_module_cache,
-        } = Self::prepared_namespaces(&input, &selected, documents, previous);
+        } = Self::prepared_namespaces(&placed_by, &selected, documents, previous);
         let prior_sources = previous
             .map(|previous| &previous.captured_sources)
             .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));
@@ -497,7 +509,7 @@ impl WorkspaceSemantics {
             operation = "analysis.project_placements",
             {
                 project_placements(
-                    &input,
+                    &placed_by,
                     documents,
                     &selected,
                     &mut namespace,
@@ -554,6 +566,7 @@ impl WorkspaceSemantics {
             outside_modules,
             rust_crates,
             binding_dependents: namespace.binding_dependents,
+            cargo_manifests,
             rust_module_cache,
             typescript_module_cache,
             held_definitions: previous.map(|prior| {

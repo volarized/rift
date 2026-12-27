@@ -48,7 +48,7 @@ impl crate::WorkspaceIndex {
         let corpus = format!(
             "{}:{}",
             self.tree_revision(),
-            self.normalized_graph().index_revision().get()
+            self.own_graph().index_revision().get()
         );
         rift_protocol::context::PublicationEvidence::new(
             &rift_analysis::analyzer_revision().0,

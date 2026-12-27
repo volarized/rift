@@ -1,0 +1,1022 @@
+//! The tables the recorded steps read, and the questions a step puts to them.
+//!
+//! A [`Table`] keeps its rows private, so a step reads one only through a lookup that is
+//! recorded, misses included. A row is compared by the declarations it names, not by their
+//! positions: a declaration is its file, its name and its ordinal there. A step that reads
+//! more of a declaration than that, its text, its facts or a position, records the
+//! declaring file with [`record_declarations`].
+
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
+use std::ops::Bound;
+use std::sync::{Arc, PoisonError, RwLock};
+
+use rift_protocol::identity::SymbolAddress;
+use rift_protocol::read::SymbolKind;
+use rift_syntax::{ByteRange, DocumentPlacement, ShippedLanguage, SyntaxSymbol};
+
+use super::super::Target;
+use super::askers::{Askers, Form, Question, Stage};
+use super::{READS, reads, record_file};
+
+/// One step can put this many distinct questions to the tables. A step with more keeps no
+/// list of them.
+const QUESTIONS_MAX: usize = 16_384;
+
+/// Workers share the questions of one publication through this many locks.
+const SHARDS: usize = 16;
+
+/// The tables whose rows more than one file decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(in crate::static_resolution) enum TableName {
+    Files,
+    Values,
+    ConstantsAndStatics,
+    Types,
+    StructuralTypes,
+    Methods,
+    Members,
+    Fields,
+    ExportedMacros,
+    FieldTypes,
+    ContextFieldTypes,
+    ReturnOwners,
+    SharedReturnOwners,
+    ContextReturnOwners,
+    LocalDeref,
+    Referents,
+    ConditionalModules,
+    InactiveModules,
+    Bases,
+    Modules,
+    Imports,
+    /// Whether the configuration admits a `mod` item. No table holds it.
+    ModuleAdmission,
+    CrateRoots,
+    CrateKeys,
+    CrateContexts,
+    /// The crates that link a local crate.
+    LinkingCrates,
+    /// The local crate each crate links under a name.
+    CrateDependencies,
+    /// The registry package a manifest directory gives a dependency name.
+    CargoPackages,
+    /// The declaration that stands for the root of the selected library, under one key.
+    LibraryRoot,
+}
+
+/// The tables the files of one group of languages fill and read. A step reads only those of
+/// the language of its file, so a changed row of another group never concerns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(in crate::static_resolution) enum TableGroup {
+    EcmaScript,
+    Rust,
+    Python,
+}
+
+impl TableGroup {
+    pub(super) fn of(language: ShippedLanguage) -> Option<Self> {
+        match language {
+            ShippedLanguage::Rust => Some(Self::Rust),
+            ShippedLanguage::Python => Some(Self::Python),
+            _ => language.is_ecmascript().then_some(Self::EcmaScript),
+        }
+    }
+}
+
+impl TableName {
+    pub(super) const fn group(self) -> TableGroup {
+        match self {
+            Self::Files
+            | Self::Values
+            | Self::ConstantsAndStatics
+            | Self::Types
+            | Self::StructuralTypes
+            | Self::Methods
+            | Self::Members
+            | Self::Fields
+            | Self::ExportedMacros
+            | Self::FieldTypes
+            | Self::ContextFieldTypes
+            | Self::ReturnOwners
+            | Self::SharedReturnOwners
+            | Self::ContextReturnOwners
+            | Self::LocalDeref
+            | Self::Referents
+            | Self::ConditionalModules
+            | Self::InactiveModules
+            | Self::Bases
+            | Self::Modules
+            | Self::Imports
+            | Self::ModuleAdmission
+            | Self::CrateRoots
+            | Self::CrateKeys
+            | Self::CrateContexts
+            | Self::LinkingCrates
+            | Self::CrateDependencies
+            | Self::CargoPackages
+            | Self::LibraryRoot => TableGroup::Rust,
+        }
+    }
+}
+
+/// The owned form of a table key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(in crate::static_resolution) enum Key {
+    Path(Vec<String>),
+    Pair(String, String),
+    /// A member of a class: the file, the class and the member.
+    Member(Box<str>, Box<str>, Box<str>),
+    /// The name of a crate, or its crate key.
+    Name(Box<str>),
+    File(Box<str>),
+    /// A declaration of a file by its qualified name and its ordinal.
+    Declaration(Box<str>, Box<str>, usize),
+    /// A position in a file.
+    Site(Box<str>, ByteRange),
+    /// A position in a file, read in the crate of one of its placements.
+    PlacedSite(Box<str>, SymbolAddress, ByteRange),
+    /// A position in a file, read in one of the other crates that declare the file.
+    ContextSite(Box<str>, usize, ByteRange),
+    /// The type at a position of a file, with whether it dereferences mutably.
+    Wrapper(Box<str>, ByteRange, bool),
+}
+
+/// A key as a lookup spells it.
+pub(in crate::static_resolution) trait Asked {
+    fn key(&self) -> Key;
+
+    /// The path this key is, so that a repeated miss is found without a copy.
+    fn path(&self) -> Option<&[String]> {
+        None
+    }
+
+    /// The file a position in the key belongs to. The step learned the position there, so
+    /// it reads the file: an edit moves the row, and leaves another or none at the key.
+    fn placed_in(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl Asked for [String] {
+    fn key(&self) -> Key {
+        Key::Path(self.to_vec())
+    }
+
+    fn path(&self) -> Option<&[String]> {
+        Some(self)
+    }
+}
+
+impl Asked for Vec<String> {
+    fn key(&self) -> Key {
+        Key::Path(self.clone())
+    }
+
+    fn path(&self) -> Option<&[String]> {
+        Some(self)
+    }
+}
+
+impl Asked for (String, String) {
+    fn key(&self) -> Key {
+        Key::Pair(self.0.clone(), self.1.clone())
+    }
+}
+
+impl Asked for (&str, &str) {
+    fn key(&self) -> Key {
+        Key::Pair(self.0.to_owned(), self.1.to_owned())
+    }
+}
+
+impl Asked for (&str, &str, &str) {
+    fn key(&self) -> Key {
+        Key::Member(self.0.into(), self.1.into(), self.2.into())
+    }
+}
+
+/// The name of a crate.
+impl Asked for String {
+    fn key(&self) -> Key {
+        Key::Name(self.as_str().into())
+    }
+}
+
+impl Asked for str {
+    fn key(&self) -> Key {
+        Key::File(self.into())
+    }
+}
+
+impl Asked for (&str, ByteRange) {
+    fn key(&self) -> Key {
+        Key::Site(self.0.into(), self.1)
+    }
+
+    fn placed_in(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
+impl Asked for (&str, &SymbolAddress, ByteRange) {
+    fn key(&self) -> Key {
+        Key::PlacedSite(self.0.into(), self.1.clone(), self.2)
+    }
+
+    fn placed_in(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
+impl Asked for (&str, usize, ByteRange) {
+    fn key(&self) -> Key {
+        Key::ContextSite(self.0.into(), self.1, self.2)
+    }
+
+    fn placed_in(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
+impl Asked for (&str, ByteRange, bool) {
+    fn key(&self) -> Key {
+        Key::Wrapper(self.0.into(), self.1, self.2)
+    }
+
+    fn placed_in(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
+/// The categories of a declaration.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::static_resolution) struct Kinds(Box<[SymbolKind]>);
+
+/// A declaration without its positions: everything a pass reads of a looked-up symbol
+/// before it records the declaring file.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::static_resolution) struct Declared {
+    path: Box<str>,
+    /// The module of the placement, which tells the placements of a shared source apart.
+    module: Option<SymbolAddress>,
+    identity: Option<SymbolAddress>,
+    qualified_name: Box<str>,
+    ordinal: usize,
+    name: Box<str>,
+    kind: &'static str,
+    kinds: Kinds,
+    container: Option<Box<str>>,
+    visibility: Option<Box<str>>,
+    has_name: bool,
+    has_body: bool,
+    structural: bool,
+}
+
+/// One part of a table row, in owned form.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::static_resolution) enum Cell {
+    Nothing,
+    Count(usize),
+    Text(Box<str>),
+    Range(ByteRange),
+    Declared(Box<Declared>),
+}
+
+impl Cell {
+    pub(in crate::static_resolution) fn text(text: &str) -> Self {
+        Self::Text(text.into())
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Nothing | Self::Count(_) | Self::Range(_) => 0,
+            Self::Text(text) => text.len(),
+            Self::Declared(declared) => {
+                let address = |address: &Option<SymbolAddress>| {
+                    address.as_ref().map_or(0, |address| address.as_str().len())
+                };
+                let text = |text: &Option<Box<str>>| text.as_ref().map_or(0, |text| text.len());
+                std::mem::size_of::<Declared>()
+                    .saturating_add(declared.path.len())
+                    .saturating_add(address(&declared.module))
+                    .saturating_add(address(&declared.identity))
+                    .saturating_add(declared.qualified_name.len())
+                    .saturating_add(declared.name.len())
+                    .saturating_add(std::mem::size_of_val(declared.kinds.0.as_ref()))
+                    .saturating_add(text(&declared.container))
+                    .saturating_add(text(&declared.visibility))
+            }
+        }
+    }
+}
+
+/// A row that can be written out as cells. Equal cells name equal rows: a list states its
+/// length before its items, and an absent part is [`Cell::Nothing`].
+pub(in crate::static_resolution) trait Row {
+    fn cells(&self, cells: &mut Vec<Cell>);
+
+    /// The file of each declaration the row names.
+    fn files(&self, state: &mut dyn FnMut(&str)) {
+        for cell in &written_out(self) {
+            if let Cell::Declared(declared) = cell {
+                state(&declared.path);
+            }
+        }
+    }
+}
+
+impl Row for () {
+    fn cells(&self, _cells: &mut Vec<Cell>) {}
+}
+
+/// The declaration `symbol` of the file at `path`, placed at `placement`.
+pub(in crate::static_resolution) fn declared_cell(
+    path: &str,
+    placement: &DocumentPlacement,
+    symbol: &SyntaxSymbol,
+) -> Cell {
+    Cell::Declared(Box::new(Declared {
+        path: path.into(),
+        module: placement.module().cloned(),
+        identity: placement.logical_identity_for_symbol(symbol).cloned(),
+        qualified_name: symbol.qualified_name.as_str().into(),
+        ordinal: symbol.declaration_ordinal,
+        name: symbol.name.as_str().into(),
+        kind: symbol.kind,
+        kinds: Kinds(symbol.kinds.as_slice().into()),
+        container: symbol.container.as_deref().map(Into::into),
+        visibility: symbol.visibility.as_deref().map(Into::into),
+        has_name: symbol.name_range.is_some(),
+        has_body: symbol.body_range.is_some(),
+        structural: symbol.is_rust_structural_impl(),
+    }))
+}
+
+impl Row for Target<'_> {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        let file = self.file;
+        cells.push(declared_cell(
+            file.path.as_str(),
+            file.placement,
+            self.symbol,
+        ));
+    }
+
+    fn files(&self, state: &mut dyn FnMut(&str)) {
+        state(self.file.path.as_str());
+    }
+}
+
+impl Row for &str {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        cells.push(Cell::text(self));
+    }
+}
+
+impl Row for String {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        cells.push(Cell::text(self));
+    }
+}
+
+impl Row for ByteRange {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        cells.push(Cell::Range(*self));
+    }
+}
+
+impl<R: Row> Row for Option<R> {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        match self {
+            Some(row) => row.cells(cells),
+            None => cells.push(Cell::Nothing),
+        }
+    }
+}
+
+impl<R: Row> Row for Vec<R> {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        cells.push(Cell::Count(self.len()));
+        for row in self {
+            row.cells(cells);
+        }
+    }
+}
+
+impl<A: Row, B: Row> Row for (A, B) {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        self.0.cells(cells);
+        self.1.cells(cells);
+    }
+}
+
+pub(super) fn written_out(row: &(impl Row + ?Sized)) -> Box<[Cell]> {
+    let mut cells = Vec::new();
+    row.cells(&mut cells);
+    cells.into_boxed_slice()
+}
+
+impl Key {
+    /// The file whose position this key is.
+    pub(super) fn placed_in(&self) -> Option<&str> {
+        match self {
+            Self::Path(_)
+            | Self::Pair(..)
+            | Self::Member(..)
+            | Self::Name(_)
+            | Self::File(_)
+            | Self::Declaration(..) => None,
+            Self::Site(path, _)
+            | Self::PlacedSite(path, _, _)
+            | Self::ContextSite(path, _, _)
+            | Self::Wrapper(path, _, _) => Some(path),
+        }
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Path(path) => path_bytes(path),
+            Self::Pair(first, second) => first.capacity().saturating_add(second.capacity()),
+            Self::Member(path, class, member) => path
+                .len()
+                .saturating_add(class.len())
+                .saturating_add(member.len()),
+            Self::Declaration(path, name, _) => path.len().saturating_add(name.len()),
+            Self::Name(path)
+            | Self::File(path)
+            | Self::Site(path, _)
+            | Self::PlacedSite(path, _, _)
+            | Self::ContextSite(path, _, _)
+            | Self::Wrapper(path, _, _) => path.len(),
+        }
+    }
+}
+
+pub(super) fn path_bytes(path: &[String]) -> usize {
+    path.iter()
+        .fold(std::mem::size_of_val(path), |bytes, part| {
+            bytes.saturating_add(part.capacity())
+        })
+}
+
+/// The questions for table rows, by the address of the key the table holds and whether only
+/// its presence was asked.
+type RowQuestions = HashMap<(usize, bool), Arc<Question>>;
+
+/// The questions one publication put to the tables, shared by its steps and with the
+/// publication before it. The tables must not change while it is used: a stage that fills
+/// them has its own.
+#[derive(Debug, Default)]
+pub(in crate::static_resolution) struct Interned {
+    earlier: Askers,
+    /// The questions for table rows.
+    rows: [RwLock<RowQuestions>; SHARDS],
+    /// The other questions.
+    others: [RwLock<HashSet<Arc<Question>>>; SHARDS],
+}
+
+impl Interned {
+    pub(in crate::static_resolution) fn beside(earlier: &Askers) -> Self {
+        Self {
+            earlier: earlier.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The allocation the earlier index holds for `question`, or a new one.
+    fn sharing(&self, question: Question) -> Arc<Question> {
+        match self.earlier.held(&question) {
+            Some(held) => Arc::clone(held),
+            None => Arc::new(question),
+        }
+    }
+
+    fn row(&self, at: (usize, bool), ask: impl FnOnce() -> Question) -> Arc<Question> {
+        let shard = &self.rows[(at.0 >> 4) % SHARDS];
+        let held = shard
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&at)
+            .map(Arc::clone);
+        held.unwrap_or_else(|| {
+            let question = self.sharing(ask());
+            Arc::clone(
+                shard
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(at)
+                    .or_insert(question),
+            )
+        })
+    }
+
+    fn other(&self, question: Question) -> Arc<Question> {
+        // The length of the key spreads the questions over the locks.
+        let shard = &self.others[question.bytes() % SHARDS];
+        let question = self.sharing(question);
+        let mut others = shard.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = others.get(&question) {
+            return Arc::clone(held);
+        }
+        others.insert(Arc::clone(&question));
+        question
+    }
+}
+
+/// The distinct questions one step puts to the tables. Without `interned` it keeps none.
+#[derive(Default)]
+pub(super) struct Asking {
+    interned: Option<Arc<Interned>>,
+    /// Whether the step fills the tables. It then reads each file a row names.
+    fills: bool,
+    held: Vec<Arc<Question>>,
+    /// Addresses of keys and tables.
+    seen: HashSet<(usize, bool)>,
+    missed_paths: BTreeMap<TableName, BTreeSet<Vec<String>>>,
+    missed_keys: BTreeSet<(TableName, Key)>,
+    below: BTreeSet<(TableName, Vec<String>)>,
+    /// Addresses of the paths and the symbols of modules.
+    modules: HashSet<(usize, usize)>,
+    full: bool,
+}
+
+impl Asking {
+    pub(super) fn of(interned: Option<&Arc<Interned>>) -> Self {
+        Self {
+            interned: interned.map(Arc::clone),
+            ..Self::default()
+        }
+    }
+
+    /// The questions of the step; [`Question::Unlisted`] stands for more than
+    /// [`QUESTIONS_MAX`].
+    pub(super) fn finish(self) -> Vec<Arc<Question>> {
+        if self.full {
+            let forms = self.held.iter().filter_map(|question| question.form());
+            let groups = forms
+                .map(|form| form.table.group())
+                .collect::<BTreeSet<_>>();
+            let questions = groups.into_iter().map(Question::Unlisted);
+            questions.map(Arc::new).collect()
+        } else {
+            self.held
+        }
+    }
+
+    fn push(&mut self, question: Arc<Question>) {
+        if self.held.len() < QUESTIONS_MAX {
+            self.held.push(question);
+        } else {
+            self.full = true;
+        }
+    }
+
+    /// Whether this is the first question for the row or the table at this address.
+    fn found(&mut self, at: (usize, bool), ask: impl FnOnce() -> Question) -> bool {
+        let Some(interned) = &self.interned else {
+            return false;
+        };
+        if !self.seen.insert(at) {
+            return false;
+        }
+        // Beyond the list the caller still records the files of each row it sees first.
+        if !self.full {
+            let question = interned.row(at, ask);
+            self.push(question);
+        }
+        true
+    }
+
+    fn ask(&mut self, question: Question) {
+        if let Some(interned) = &self.interned {
+            let question = interned.other(question);
+            self.push(question);
+        }
+    }
+
+    /// A key asked of a table that has no rows of its own.
+    fn answered(&mut self, form: Form, key: Key) {
+        if !self.full && self.missed_keys.insert((form.table, key.clone())) {
+            self.ask(Question::Row(form, key));
+        }
+    }
+
+    fn missed<Q: Asked + ?Sized>(&mut self, form: Form, key: &Q) {
+        if self.full {
+            return;
+        }
+        if let Some(path) = key.path() {
+            let missed = self.missed_paths.entry(form.table).or_default();
+            if missed.contains(path) {
+                return;
+            }
+            missed.insert(path.to_vec());
+        } else if !self.missed_keys.insert((form.table, key.key())) {
+            return;
+        }
+        self.ask(Question::Row(form, key.key()));
+    }
+}
+
+/// Records that the step reads the text, the facts or a position of a declaration in the
+/// file at `path`.
+///
+/// The file joins the files the step read, so any edit of it runs the step again. A body
+/// edit has to do so as well: it moves the later declarations of the file, and a lookup
+/// that found nothing at a position of before would go on finding nothing there.
+pub(in crate::static_resolution) fn record_declarations(path: &str) {
+    record_file(path);
+}
+
+/// Records that the step asks whether the configuration admits the module `symbol` of the
+/// file at `path`. A step that fills the tables keeps the module in its rows, so it reads
+/// the file.
+pub(in crate::static_resolution) fn record_module(path: &str, symbol: &SyntaxSymbol) {
+    reads(|reads| {
+        if reads.asking.fills {
+            reads.file(path);
+        }
+        let asking = &mut reads.asking;
+        let at = (path.as_ptr().addr(), std::ptr::from_ref(symbol).addr());
+        if !asking.full && asking.modules.insert(at) {
+            let key = module_key(path, symbol);
+            asking.ask(Question::Row(TableName::ModuleAdmission.into(), key));
+        }
+    });
+}
+
+/// The key of a module among the answers of [`TableName::ModuleAdmission`].
+pub(in crate::static_resolution) fn module_key(path: &str, symbol: &SyntaxSymbol) -> Key {
+    let name = symbol.qualified_name.as_str();
+    Key::Declaration(path.into(), name.into(), symbol.declaration_ordinal)
+}
+
+/// Records a lookup in `table`, which finds its answers without rows of its own
+/// ([`Answering`]).
+pub(in crate::static_resolution) fn record_answer(table: TableName, key: impl FnOnce() -> Key) {
+    reads(|reads| reads.asking.answered(table.into(), key()));
+}
+
+/// Records a lookup of the row at `key`. `held` is the address of the key the table holds
+/// there, which does not change while the table is read. A step that fills the tables reads
+/// each of the `files` the row names.
+pub(in crate::static_resolution) fn record_row<Q: Asked + ?Sized>(
+    form: Form,
+    key: &Q,
+    held: Option<usize>,
+    files: impl FnOnce(&mut dyn FnMut(&str)),
+) {
+    reads(|reads| {
+        if let Some(path) = key.placed_in() {
+            reads.file(path);
+        }
+        match held {
+            Some(address) => {
+                let first = reads
+                    .asking
+                    .found((address, false), || Question::Row(form, key.key()));
+                if first && reads.asking.fills {
+                    files(&mut |path| reads.file(path));
+                }
+            }
+            None => reads.asking.missed(form, key),
+        }
+    });
+}
+
+/// Records a lookup that asks only whether the table has a row at `key`.
+pub(in crate::static_resolution) fn record_presence<Q: Asked + ?Sized>(
+    form: Form,
+    key: &Q,
+    held: Option<usize>,
+) {
+    reads(|reads| {
+        if let Some(path) = key.placed_in() {
+            reads.file(path);
+        }
+        match held {
+            Some(address) => {
+                reads
+                    .asking
+                    .found((address, true), || Question::Present(form, key.key()));
+            }
+            None => reads.asking.missed(form, key),
+        }
+    });
+}
+
+/// Records a lookup that asks whether any path of the table starts with `prefix`.
+pub(in crate::static_resolution) fn record_below(form: Form, prefix: &[String]) {
+    reads(|reads| {
+        let asking = &mut reads.asking;
+        if !asking.full && asking.below.insert((form.table, prefix.to_vec())) {
+            asking.ask(Question::Below(form, prefix.to_vec()));
+        }
+    });
+}
+
+/// Rows by key. A step can reach them only through a lookup that is recorded.
+#[derive(Debug)]
+pub(in crate::static_resolution) struct Table<K, V> {
+    name: TableName,
+    stage: Stage,
+    rows: BTreeMap<K, V>,
+}
+
+impl<K: Ord, V> Table<K, V> {
+    pub(in crate::static_resolution) const fn new(name: TableName) -> Self {
+        Self {
+            name,
+            stage: Stage::FINISHED,
+            rows: BTreeMap::new(),
+        }
+    }
+
+    /// States which form of the table the lookups from now on read.
+    pub(in crate::static_resolution) const fn set_stage(&mut self, stage: Stage) {
+        self.stage = stage;
+    }
+
+    pub(in crate::static_resolution) const fn form(&self) -> Form {
+        Form {
+            table: self.name,
+            stage: self.stage,
+        }
+    }
+
+    pub(in crate::static_resolution) fn insert(&mut self, key: K, row: V) {
+        self.rows.insert(key, row);
+    }
+
+    pub(in crate::static_resolution) fn entry(&mut self, key: K) -> btree_map::Entry<'_, K, V> {
+        self.rows.entry(key)
+    }
+
+    /// Takes the rows out to prepare them again.
+    pub(in crate::static_resolution) fn take_rows(&mut self) -> BTreeMap<K, V> {
+        std::mem::take(&mut self.rows)
+    }
+
+    pub(in crate::static_resolution) fn set_rows(&mut self, rows: BTreeMap<K, V>) {
+        self.rows = rows;
+    }
+
+    /// The rows while the tables are prepared or measured, which no step does.
+    pub(in crate::static_resolution) fn prepared_rows(&self) -> &BTreeMap<K, V> {
+        debug_assert!(
+            READS.with_borrow(|slot| slot.as_ref().is_none_or(|reads| reads.uncached)),
+            "a recorded step reads a table through its lookups"
+        );
+        &self.rows
+    }
+
+    pub(in crate::static_resolution) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Asked + Ord + ?Sized,
+        V: Row,
+    {
+        let found = self.rows.get_key_value(key);
+        let held = found.map(|(held, _)| std::ptr::from_ref(held).addr());
+        record_row(self.form(), key, held, |state| {
+            if let Some((_, row)) = found {
+                row.files(state);
+            }
+        });
+        found.map(|(_, row)| row)
+    }
+
+    pub(in crate::static_resolution) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Asked + Ord + ?Sized,
+    {
+        let found = self.rows.get_key_value(key);
+        let held = found.map(|(held, _)| std::ptr::from_ref(held).addr());
+        record_presence(self.form(), key, held);
+        found.is_some()
+    }
+
+    /// Every row, for a step that has to look through the table.
+    pub(in crate::static_resolution) fn values(&self) -> btree_map::Values<'_, K, V>
+    where
+        V: Row,
+    {
+        reads(|reads| {
+            let at = (std::ptr::from_ref(self).addr(), false);
+            let first = reads.asking.found(at, || Question::Whole(self.form()));
+            if first && reads.asking.fills {
+                for row in self.rows.values() {
+                    row.files(&mut |path| reads.file(path));
+                }
+            }
+        });
+        self.rows.values()
+    }
+}
+
+/// A key as a table holds it.
+pub(in crate::static_resolution) trait Held: Ord + Sized {
+    /// The row at the owned form of a key.
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V>;
+
+    /// Whether any path starts with `prefix`. Keys that are no paths have none.
+    fn below<V>(_rows: &BTreeMap<Self, V>, _prefix: &[String]) -> bool {
+        false
+    }
+}
+
+impl Held for Vec<String> {
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
+        let Key::Path(path) = key else {
+            return None;
+        };
+        rows.get(path)
+    }
+
+    fn below<V>(rows: &BTreeMap<Self, V>, prefix: &[String]) -> bool {
+        rows.range::<[String], _>((Bound::Included(prefix), Bound::Unbounded))
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(prefix))
+    }
+}
+
+impl Held for (String, String) {
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
+        let Key::Pair(first, second) = key else {
+            return None;
+        };
+        rows.get(&(first.clone(), second.clone()))
+    }
+}
+
+impl Held for String {
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
+        let Key::Name(name) = key else {
+            return None;
+        };
+        rows.get(&**name)
+    }
+}
+
+impl Held for &str {
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
+        let rows: &'row BTreeMap<&'row str, V> = rows;
+        let Key::File(path) = key else {
+            return None;
+        };
+        rows.get(&&**path)
+    }
+}
+
+impl Held for (&str, ByteRange) {
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
+        let rows: &'row BTreeMap<(&'row str, ByteRange), V> = rows;
+        let Key::Site(path, range) = key else {
+            return None;
+        };
+        rows.get(&(&**path, *range))
+    }
+}
+
+impl Held for (&str, &SymbolAddress, ByteRange) {
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
+        let rows: &'row BTreeMap<(&'row str, &'row SymbolAddress, ByteRange), V> = rows;
+        let Key::PlacedSite(path, module, range) = key else {
+            return None;
+        };
+        rows.get(&(&**path, module, *range))
+    }
+}
+
+impl Held for (&str, usize, ByteRange) {
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
+        let rows: &'row BTreeMap<(&'row str, usize, ByteRange), V> = rows;
+        let Key::ContextSite(path, context, range) = key else {
+            return None;
+        };
+        rows.get(&(&**path, *context, *range))
+    }
+}
+
+impl Held for (&str, ByteRange, bool) {
+    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
+        let rows: &'row BTreeMap<(&'row str, ByteRange, bool), V> = rows;
+        let Key::Wrapper(path, range, mutable) = key else {
+            return None;
+        };
+        rows.get(&(&**path, *range, *mutable))
+    }
+}
+
+/// A table that answers a recorded question again, without recording it.
+pub(in crate::static_resolution) trait Answering {
+    fn row_at<'row>(&'row self, key: &'row Key) -> Option<&'row dyn Row>;
+
+    fn below(&self, prefix: &[String]) -> bool;
+
+    /// Every row, in key order.
+    fn every_row(&self) -> Vec<Cell>;
+}
+
+impl<K: Held, V: Row> Answering for Table<K, V> {
+    fn row_at<'row>(&'row self, key: &'row Key) -> Option<&'row dyn Row> {
+        K::find(&self.rows, key).map(|row| row as &dyn Row)
+    }
+
+    fn below(&self, prefix: &[String]) -> bool {
+        K::below(&self.rows, prefix)
+    }
+
+    fn every_row(&self) -> Vec<Cell> {
+        let mut cells = vec![Cell::Count(self.rows.len())];
+        for row in self.rows.values() {
+            row.cells(&mut cells);
+        }
+        cells
+    }
+}
+
+impl<V> Table<Vec<String>, V> {
+    /// Whether any path of the table starts with `prefix`.
+    pub(in crate::static_resolution) fn holds_below(&self, prefix: &[String]) -> bool {
+        record_below(self.form(), prefix);
+        Held::below(&self.rows, prefix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{record, unobserved};
+    use super::*;
+
+    fn path(text: &str) -> Vec<String> {
+        text.split("::").map(str::to_owned).collect()
+    }
+
+    fn bases(paths: &[&str]) -> Table<Vec<String>, ()> {
+        let mut table = Table::new(TableName::Bases);
+        for text in paths {
+            table.insert(path(text), ());
+        }
+        table
+    }
+
+    #[test]
+    fn a_pass_lists_each_question_once_with_its_misses() {
+        let mut table = bases(&["app::a"]);
+        let form = |stage| Form {
+            table: TableName::Bases,
+            stage,
+        };
+        for stage in [Stage::FINISHED, Stage(3)] {
+            table.set_stage(stage);
+            let interned = Arc::new(Interned::default());
+            let ((), reads) = record("src/lib.rs", Some(&interned), || {
+                for _ in 0..2 {
+                    assert!(table.get(&path("app::a")).is_some());
+                    assert!(table.contains_key(&path("app::a")));
+                    assert!(!table.contains_key(&path("app::b")));
+                    assert!(table.holds_below(&path("app")));
+                    assert_eq!(table.values().count(), 1);
+                    record_declarations("src/lib.rs");
+                    record_declarations("src/a.rs");
+                }
+                assert!(!unobserved(|| table.contains_key(&path("app::c"))));
+            });
+            assert_eq!(reads.files.iter().collect::<Vec<_>>(), ["src/a.rs"]);
+            assert_eq!(
+                reads.asking.finish(),
+                [
+                    Question::Row(form(stage), Key::Path(path("app::a"))),
+                    Question::Present(form(stage), Key::Path(path("app::a"))),
+                    Question::Row(form(stage), Key::Path(path("app::b"))),
+                    Question::Below(form(stage), path("app")),
+                    Question::Whole(form(stage)),
+                ]
+                .map(Arc::new)
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_answers_a_question_again_without_a_record() {
+        let mut table = Table::new(TableName::Values);
+        table.insert(path("app::a"), "first");
+        let interned = Arc::new(Interned::default());
+        let ((), reads) = record("src/lib.rs", Some(&interned), || {
+            let table: &dyn Answering = &table;
+            let row = |text| table.row_at(&Key::Path(path(text))).map(written_out);
+            assert_eq!(row("app::a"), Some(Box::from([Cell::text("first")])));
+            assert_eq!(row("app::b"), None);
+            assert!(table.row_at(&Key::File("app::a".into())).is_none());
+            assert_eq!(
+                (table.below(&path("app")), table.below(&path("b"))),
+                (true, false)
+            );
+            assert_eq!(table.every_row(), [Cell::Count(1), Cell::text("first")]);
+        });
+        assert!(reads.asking.finish().is_empty());
+    }
+}

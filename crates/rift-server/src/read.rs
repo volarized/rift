@@ -708,9 +708,10 @@ impl ReadService {
         Ok(rescanned.unwrap_or_else(|| unreachable!("a rescan lies over no new base")))
     }
 
-    /// Rescans one current-tree snapshot as an overlay of `base`, the publication of the
-    /// main checkout that replaces the one this snapshot lies over. Answers `None` when
-    /// this snapshot is no overlay, or `base` was derived under other inputs.
+    /// Rescans one current-tree snapshot as an overlay of `base`, a publication of the main
+    /// checkout: the one that replaces the base this snapshot lies over, or the first one
+    /// for a snapshot that holds every file. Answers `None` when `base` was derived under
+    /// other inputs.
     ///
     /// # Errors
     ///

@@ -11,7 +11,8 @@ use rift_syntax::{
 use super::receivers::ArgumentSite;
 use super::references::{ReceiverOwner, callee_parameters, source_text};
 use super::{
-    CallableReturn, Namespaces, SelfKind, generic_end, is_type_binding, is_value_binding, self_kind,
+    CallableReturn, Cell, Namespaces, Row, SelfKind, generic_end, is_type_binding,
+    is_value_binding, record_declarations, self_kind,
 };
 use crate::static_resolution::{Binding, File, Target, Work};
 
@@ -48,6 +49,14 @@ pub(super) fn trait_headers<'source>(
             .or_insert(Some((edge.target, name, mutable)));
     }
     Some(traits)
+}
+
+impl Row for Implementation<'_> {
+    fn cells(&self, cells: &mut Vec<Cell>) {
+        cells.push(Cell::text(self.parameters));
+        cells.push(Cell::text(self.application));
+        cells.push(self.target.map_or(Cell::Nothing, Cell::text));
+    }
 }
 
 impl<'source> Namespaces<'source> {
@@ -206,6 +215,7 @@ impl<'source> Namespaces<'source> {
         else {
             return None;
         };
+        record_declarations(target.file.path.as_str());
         if target.file.placement.origin() != origin
             || self.key_path(target)?.first() != Some(crate_name)
         {
@@ -323,6 +333,7 @@ fn matched_return_parameter<'source>(
     selected: &Implementation<'source>,
     work: &mut Work,
 ) -> Option<&'source str> {
+    record_declarations(callee.file.path.as_str());
     let source = callee.file.source;
     let name = callee.symbol.name_range?;
     let header_end = callee.symbol.body_range?.start;

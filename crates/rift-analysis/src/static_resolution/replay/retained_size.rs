@@ -2,10 +2,16 @@ use get_size2::{GetSize, GetSizeTracker};
 use rift_protocol::{btree_material_bytes, retained_arc_material, retained_map_material};
 use rift_syntax::SyntaxFacts;
 
+use crate::analyzer::module::{CargoManifests, CargoTarget};
+
 use super::PRIMARY_ROWS_HEADER;
 use super::{Deferred, Entry, GraphRead, Primary, RustContext, Source, StaticReplay};
 
 impl StaticReplay {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one line for each table of the record"
+    )]
     pub(crate) fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let mut tracker = tracker;
         let publication = self.publication.as_ref().map_or(0, |publication| {
@@ -35,10 +41,9 @@ impl StaticReplay {
             retained_map_material(&self.rust_references, tracker, |phase, tracker| {
                 let (entry, tracker) =
                     retained_arc_material(&phase.result, tracker, Entry::retained_size);
-                (
-                    entry.saturating_add(std::mem::size_of_val(phase.macro_imports.as_ref())),
-                    tracker,
-                )
+                let late = phase.late.as_ref().map_or(0, super::HeldRustLate::bytes);
+                let imports = std::mem::size_of_val(phase.macro_imports.as_ref());
+                (entry.saturating_add(imports).saturating_add(late), tracker)
             });
         let (javascript, tracker) = match &self.javascript {
             Some(context) => {
@@ -62,9 +67,31 @@ impl StaticReplay {
             }
             None => (0, tracker),
         };
-        let (emissions, tracker) = match &self.rust_tables.emissions {
-            Some(emissions) => {
-                retained_arc_material(emissions, tracker, super::Emissions::retained)
+        let (modules, tracker) = match &self.rust_tables.modules {
+            Some(modules) => {
+                let (selection, tracker) = retained_arc_material(
+                    &modules.selection,
+                    tracker,
+                    super::ModuleSelection::retained_size,
+                );
+                let (targets, tracker) =
+                    retained_arc_material(&modules.targets, tracker, |targets, tracker| {
+                        let rows = targets.iter().map(|(root, target)| {
+                            size_of::<(String, CargoTarget)>()
+                                .saturating_add(root.len())
+                                .saturating_add(target.heap_bytes())
+                        });
+                        (rows.fold(0, usize::saturating_add), tracker)
+                    });
+                let (stated, tracker) = retained_arc_material(
+                    &modules.stated,
+                    tracker,
+                    super::StatedRows::retained_size,
+                );
+                (
+                    selection.saturating_add(targets).saturating_add(stated),
+                    tracker,
+                )
             }
             None => (0, tracker),
         };
@@ -74,7 +101,6 @@ impl StaticReplay {
             }
             None => (0, tracker),
         };
-        let (rust_late, tracker) = self.rust_late_size(tracker);
         let (paths, tracker) = self.rust_paths.get_heap_size_with_tracker(tracker);
         let (units, tracker) = self.units.iter().fold(
             (std::mem::size_of_val(self.units.as_ref()), tracker),
@@ -83,8 +109,12 @@ impl StaticReplay {
                 (bytes.saturating_add(heap), tracker)
             },
         );
-        let (graph_reads, tracker) =
-            retained_arc_material(&self.graph_reads, tracker, |_, tracker| (0, tracker));
+        // The entries count the shared probes and paths; the ledgers add their own places.
+        let graph_reads = self
+            .proofs
+            .probes
+            .len()
+            .saturating_mul(6 * std::mem::size_of::<usize>());
         let (portable, tracker) = self.portable_contexts_size(tracker);
         (
             sources
@@ -94,10 +124,11 @@ impl StaticReplay {
                 .saturating_add(imports)
                 .saturating_add(members)
                 .saturating_add(returns)
-                .saturating_add(emissions)
-                .saturating_add(rust_late)
+                .saturating_add(modules)
                 .saturating_add(paths)
                 .saturating_add(graph_reads)
+                .saturating_add(self.askers.bytes())
+                .saturating_add(self.answers.bytes())
                 .saturating_add(units)
                 .saturating_add(rust_references)
                 .saturating_add(declarations)
@@ -123,31 +154,30 @@ impl StaticReplay {
                 (bytes.saturating_add(held), tracker)
             })
     }
-
-    fn rust_late_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        match &self.rust_late {
-            Some(late) => {
-                retained_arc_material(late, tracker, |late, tracker| (late.bytes(), tracker))
-            }
-            None => (0, tracker),
-        }
-    }
 }
 
 impl RustContext {
     fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (configuration, tracker) = self.configuration.get_heap_size_with_tracker(tracker);
-        self.manifests.iter().fold(
-            (
-                vec_bytes(&self.manifests)
-                    .saturating_add(configuration)
-                    .saturating_add(self.owner.capacity()),
-                tracker,
-            ),
-            |(bytes, tracker), (path, _)| {
+        let (shared, tracker) = self.shared.iter().fold(
+            (vec_bytes(&self.shared), tracker),
+            |(bytes, tracker), (path, placement)| {
                 let (path, tracker) = path.get_heap_size_with_tracker(tracker);
-                (bytes.saturating_add(path), tracker)
+                let (placement, tracker) = placement.retained_heap(tracker);
+                (
+                    bytes.saturating_add(path).saturating_add(placement),
+                    tracker,
+                )
             },
+        );
+        let (manifests, tracker) =
+            retained_arc_material(&self.manifests, tracker, CargoManifests::retained_size);
+        (
+            manifests
+                .saturating_add(shared)
+                .saturating_add(configuration)
+                .saturating_add(self.owner.capacity()),
+            tracker,
         )
     }
 }
@@ -176,6 +206,11 @@ impl Source {
         let bytes = placement
             .saturating_add(identity)
             .saturating_add(self.package_binding_admission.capacity())
+            .saturating_add(std::mem::size_of_val(self.conditions.as_ref()))
+            .saturating_add(self.chain_modules.iter().fold(
+                std::mem::size_of_val(self.chain_modules.as_ref()),
+                |bytes, (module, _)| bytes.saturating_add(module.len()),
+            ))
             .saturating_add(released)
             .saturating_add(content)
             .saturating_add(
@@ -202,7 +237,9 @@ impl Entry {
                     .map_or(0, super::PrimaryWitness::bytes),
             );
         self.bytes = self.units.iter().fold(
-            self.direct_bytes.saturating_add(self.probe_size(tracker).0),
+            self.direct_bytes
+                .saturating_add(self.probe_size(tracker).0)
+                .saturating_add(self.questions.standalone_bytes()),
             |bytes, claim| bytes.saturating_add(claim.shared_bytes()),
         );
     }
@@ -256,7 +293,7 @@ impl Entry {
 impl GraphRead {
     pub(super) fn allocation_bytes(&self) -> usize {
         // Overcharge any subordinate allocations shared with another payload.
-        // The live table charges this GraphRead, its Arc, and its graph_reads slot once.
+        // The live table charges this GraphRead, its Arc, and its place in that table once.
         let (heap, _) = self.retained_size(get_size2::NoTracker::new(true));
         heap.saturating_add(std::mem::size_of::<Self>())
             .saturating_add(2 * std::mem::size_of::<usize>())

@@ -64,7 +64,7 @@ impl<'source> Index<'source> {
         }
     }
 
-    fn resolve_external_reference(
+    pub(in crate::static_resolution) fn resolve_external_reference(
         &self,
         file: &File<'source>,
         reference: &StaticReference,

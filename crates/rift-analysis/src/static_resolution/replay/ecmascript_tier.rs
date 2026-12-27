@@ -38,6 +38,9 @@ impl EcmascriptTier {
             bytes.saturating_add(claim.shared_bytes())
         });
         let rank = Rank::new(path, Pass::Primary, entry.used, entry.bytes, true);
+        if self.candidates.contains_key(&rank) {
+            return;
+        }
         let reclaim = self
             .bytes
             .saturating_add(bytes)

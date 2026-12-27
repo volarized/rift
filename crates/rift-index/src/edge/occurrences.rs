@@ -66,7 +66,7 @@ impl crate::WorkspaceIndex {
     fn occurrence_edges(&self) -> Box<dyn Iterator<Item = &rift_provider::NormalizedEdge> + '_> {
         let own = self
             .resolved_edges()
-            .map_or_else(|| self.normalized_graph(), |semantics| semantics.graph());
+            .map_or_else(|| self.own_graph(), |semantics| semantics.graph());
         let resolved = self.resolved_edges().is_some();
         let own = own.edges().iter().filter(move |edge| {
             !resolved
@@ -117,7 +117,7 @@ impl crate::WorkspaceIndex {
         accept_owner(self.namespace(), context)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-        let Some(provider) = self.normalized_graph().publications().provider(&syntax) else {
+        let Some(provider) = self.own_graph().publications().provider(&syntax) else {
             return Ok(Vec::new());
         };
         let revision = provider.revision().get();
@@ -181,7 +181,7 @@ impl crate::WorkspaceIndex {
         accept_owner(self.namespace(), context)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-        let Some(provider) = self.normalized_graph().publications().provider(&syntax) else {
+        let Some(provider) = self.own_graph().publications().provider(&syntax) else {
             return Ok(Vec::new());
         };
         let revision = provider.revision().get();
@@ -222,7 +222,7 @@ impl crate::WorkspaceIndex {
         accept_owner(self.namespace(), context)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
-        let Some(provider) = self.normalized_graph().publications().provider(&syntax) else {
+        let Some(provider) = self.own_graph().publications().provider(&syntax) else {
             return Ok(vec![Vec::new(); claims.len()]);
         };
         let revision = provider.revision().get();
@@ -319,7 +319,7 @@ impl crate::WorkspaceIndex {
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
         let selected = self.selected_members(context, request)?;
         let provider = self
-            .normalized_graph()
+            .own_graph()
             .publications()
             .provider(&syntax)
             .ok_or(SymbolUnavailableReason::NoResultsFound)?;
@@ -1435,7 +1435,7 @@ mod tests {
             outgoing: directions.contains(&TraversalDirection::Out),
             incoming: directions.contains(&TraversalDirection::In),
             revision: index
-                .normalized_graph()
+                .own_graph()
                 .publications()
                 .provider(&syntax)
                 .expect("syntax publication")

@@ -178,10 +178,11 @@ impl Reach {
     /// cycle through `#[path]` or `mod` declarations, which rustc refuses as circular
     /// modules.
     pub(super) fn cycles(&self, path: &str, namespace: &[String]) -> bool {
-        self.held.get(path).is_some_and(|held| {
-            held.iter()
-                .any(|module| module.len() < namespace.len() && namespace.starts_with(module))
-        })
+        // Only the module paths above `namespace` can answer, and it has few. The walk may
+        // hold the file at thousands.
+        self.held
+            .get(path)
+            .is_some_and(|held| (0..namespace.len()).any(|end| held.contains(&namespace[..end])))
     }
 
     /// Every module path the walk holds each file at.

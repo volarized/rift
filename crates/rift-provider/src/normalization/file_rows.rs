@@ -2,8 +2,7 @@
 //!
 //! A graph and a static resolution keep their rows in one whole-repository order. This
 //! directory names, for each source file, the runs of positions its rows hold, so a reader
-//! takes one file's rows as borrowed slices, and an overlay reads the rows of its base's
-//! unshadowed files in place and adds its own.
+//! takes one file's rows as borrowed slices.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -17,17 +16,6 @@ pub enum RowLayer {
     Overlay,
     /// The index the overlay is built on.
     Base,
-}
-
-/// One run of consecutive row positions that one file states in one layer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayeredRun<'a> {
-    /// The layer whose rows the positions name.
-    pub layer: RowLayer,
-    /// The file that states the rows, absent for rows no source file states.
-    pub unit: Option<&'a SourceUnitId>,
-    /// Positions in the layer's whole-repository row order.
-    pub rows: Range<usize>,
 }
 
 /// Row positions by source file, in file order, each file's runs in row order.
@@ -105,37 +93,6 @@ impl FileRuns {
         &self.unfiled
     }
 
-    /// Reads this directory as an overlay over `base`: every run of this directory in
-    /// file order, then the runs of each base file this directory does not hold and
-    /// `hidden` does not name. `hidden` answers for the paths the overlay shadows and the
-    /// base files an overlay change invalidates. Rows no file states follow their layer's
-    /// files.
-    pub fn layered<'a>(
-        &'a self,
-        base: &'a Self,
-        hidden: impl Fn(&SourceUnitId) -> bool + 'a,
-    ) -> impl Iterator<Item = LayeredRun<'a>> {
-        let run = |layer, unit| {
-            move |rows: &Range<usize>| LayeredRun {
-                layer,
-                unit,
-                rows: rows.clone(),
-            }
-        };
-        let own = self
-            .files
-            .iter()
-            .flat_map(move |(unit, runs)| runs.iter().map(run(RowLayer::Overlay, Some(unit))))
-            .chain(self.unfiled.iter().map(run(RowLayer::Overlay, None)));
-        let under = base
-            .files
-            .iter()
-            .filter(move |(unit, _)| !self.files.contains_key(*unit) && !hidden(unit))
-            .flat_map(move |(unit, runs)| runs.iter().map(run(RowLayer::Base, Some(unit))))
-            .chain(base.unfiled.iter().map(run(RowLayer::Base, None)));
-        own.chain(under)
-    }
-
     /// Bytes this directory holds on the heap.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
@@ -156,7 +113,7 @@ impl FileRuns {
 mod tests {
     use rift_core::{ProjectPath, SourceUnitId};
 
-    use super::{FileRuns, LayeredRun, RowLayer};
+    use super::FileRuns;
 
     fn unit(path: &str) -> SourceUnitId {
         SourceUnitId::for_project(&ProjectPath::new(path).expect("path")).expect("unit")
@@ -176,62 +133,5 @@ mod tests {
         assert!(runs.file(&unit("src/c.rs")).is_empty());
         let files = runs.files().map(|(unit, _)| unit).collect::<Vec<_>>();
         assert_eq!(files, [&a, &b]);
-    }
-
-    #[test]
-    fn layered_read_skips_exactly_the_shadowed_file() {
-        let (a, b, c, d) = (
-            unit("src/a.rs"),
-            unit("src/b.rs"),
-            unit("src/c.rs"),
-            unit("src/d.rs"),
-        );
-        let base = FileRuns::of([Some(&a), Some(&a), Some(&b), Some(&b), Some(&b), Some(&c)]);
-        // The overlay restates `b` and adds `d`.
-        let overlay = FileRuns::of([Some(&b), Some(&d), Some(&d)]);
-
-        let read = overlay
-            .layered(&base, |unit| *unit == b)
-            .collect::<Vec<_>>();
-
-        let run = |layer, unit, rows| LayeredRun {
-            layer,
-            unit: Some(unit),
-            rows,
-        };
-        assert_eq!(
-            read,
-            [
-                run(RowLayer::Overlay, &b, 0..1),
-                run(RowLayer::Overlay, &d, 1..3),
-                run(RowLayer::Base, &a, 0..2),
-                run(RowLayer::Base, &c, 5..6),
-            ]
-        );
-        let base_rows = read
-            .iter()
-            .filter(|run| run.layer == RowLayer::Base)
-            .map(|run| run.rows.len())
-            .sum::<usize>();
-        let shadowed = base
-            .file(&b)
-            .iter()
-            .map(std::ops::Range::len)
-            .sum::<usize>();
-        assert_eq!(base_rows, base.rows() - shadowed);
-    }
-
-    #[test]
-    fn deleted_file_hides_its_base_rows_without_an_overlay_row() {
-        let (a, b) = (unit("src/a.rs"), unit("src/b.rs"));
-        let base = FileRuns::of([Some(&a), None, Some(&b)]);
-        let overlay = FileRuns::default();
-
-        let read = overlay
-            .layered(&base, |unit| *unit == a)
-            .map(|run| (run.unit.cloned(), run.rows))
-            .collect::<Vec<_>>();
-
-        assert_eq!(read, [(Some(b), 2..3), (None, 1..2)]);
     }
 }

@@ -30,10 +30,7 @@ fn captured_symbol_material_keeps_source_graph_ranking_and_binding_facts() {
     let object = index.assembled_symbol(matched).expect("canonical facts");
     let identity = object.identity().expect("established identity").clone();
     let view = index.symbol_view().expect("captured material");
-    assert!(std::ptr::eq(
-        view.normalized_graph(),
-        index.normalized_graph()
-    ));
+    assert!(std::ptr::eq(view.normalized_graph(), index.own_graph()));
     assert_eq!(view.index_documents().len(), index.index_documents().len());
     assert_eq!(
         view.object_by_identity(&identity)

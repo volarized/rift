@@ -109,7 +109,7 @@ impl WorkspaceIndex {
         hidden: &dyn Fn(&str) -> bool,
         groups: &mut Vec<LayerGroup<'index>>,
     ) -> Result<bool, RiftError> {
-        let graph = self.normalized_graph();
+        let graph = self.own_graph();
         let positions = self.candidate_reads.positions(graph, &request.fqdn);
         let mut grouped = record_groups(graph, request, &positions, &self.files, hidden, groups)?;
         if let Some((base, shadowed)) = self.under() {
@@ -199,7 +199,7 @@ impl WorkspaceIndex {
         let mut addresses = BTreeSet::new();
         let mut layer = Some(self);
         while let Some(index) = layer {
-            let graph = index.normalized_graph();
+            let graph = index.own_graph();
             for position in 0..graph.record_count() {
                 if let Some((_, Some(owner))) = graph.record_state(position)
                     && binds_language(owner, language)
@@ -221,7 +221,7 @@ impl WorkspaceIndex {
         let mut addresses = BTreeSet::new();
         let mut layer = Some(self);
         while let Some(index) = layer {
-            let graph = index.normalized_graph();
+            let graph = index.own_graph();
             addresses.extend(
                 graph
                     .file_record_positions(unit)
@@ -243,7 +243,7 @@ impl WorkspaceIndex {
         let mut addresses = BTreeSet::new();
         let mut layer = Some(self);
         while let Some(index) = layer {
-            addresses.extend(index.normalized_graph().identity_for(reference).cloned());
+            addresses.extend(index.own_graph().identity_for(reference).cloned());
             layer = index.base().map(|base| base.index().as_ref());
         }
         addresses
@@ -266,7 +266,7 @@ impl WorkspaceIndex {
     fn holds_record(&self, address: &SymbolAddress) -> bool {
         !self
             .candidate_reads
-            .positions(self.normalized_graph(), address)
+            .positions(self.own_graph(), address)
             .is_empty()
             || self
                 .base()

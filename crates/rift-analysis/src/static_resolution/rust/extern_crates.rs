@@ -3,17 +3,16 @@
 use std::collections::BTreeSet;
 
 use rift_core::ReferenceRole;
-use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
     ByteRange, RustKeyword, RustSymbolKind, StaticBinding, StaticBindingKind, StaticCall,
 };
 
 use super::super::external::RUST_RUNTIME_CRATES;
-use super::super::replay::Recovered;
 use super::super::{Bindings, ExternalOccurrence, Index, StaticResolution};
 use super::{
-    ArgumentSite, Binding, ExternCallee, File, Namespace, Namespaces, Target, Work, is_type_binding,
+    ArgumentSite, Binding, ExternCallee, File, Namespace, Namespaces, TableName, Target, Work,
+    is_type_binding,
 };
 use crate::EnclosingDefinitions;
 
@@ -45,59 +44,31 @@ impl<'source> File<'source> {
 
 impl<'source> Index<'source> {
     /// Established calls and earlier optional references retain their work and admission order.
-    pub(in crate::static_resolution) fn resolve_rust_extern_aliases(
+    /// Answers the calls among `candidates` that got a target.
+    pub(super) fn rust_extern_aliases(
         &self,
+        file: &File<'source>,
+        candidates: &[StaticCall],
         work: &mut Work,
         result: &mut StaticResolution,
-    ) -> Recovered {
-        let mut recovered = Recovered::new();
-        let mut candidates = std::mem::take(&mut result.rust_extern_candidates);
-        let start = (result.occurrences.len(), result.external.len());
-        for path in &self.rust_extern_files {
-            let Some(file) = self.files.get(path) else {
-                continue;
-            };
-            if !self.rust_input.resolves_rust(file.document.path) {
-                continue;
-            }
-            let unit = file.document.placement.unit();
-            let mut resolved = BTreeSet::new();
-            if let Some(calls) = candidates.remove(unit) {
-                for call in calls {
-                    work.charge();
-                    if self.resolve_extern_call(file, &call, work, result) {
-                        resolved.insert(call.range);
-                    }
-                }
-            }
-            if !resolved.is_empty() {
-                if let Some(coverage) = result.edge_calls.get_mut(unit) {
-                    coverage
-                        .unresolved
-                        .retain(|range| !resolved.contains(range));
-                    coverage.recover(EdgeKind::Calls, resolved.len());
-                }
-                if let Some(remaining) = result.omitted.get_mut(&EdgeKind::Calls) {
-                    let recovered = u64::try_from(resolved.len()).unwrap_or(u64::MAX);
-                    *remaining = remaining.saturating_sub(recovered);
-                    if *remaining == 0 {
-                        result.omitted.remove(&EdgeKind::Calls);
-                    }
-                }
-                result.unresolved_sites = result.unresolved_sites.saturating_sub(resolved.len());
-                recovered.push((unit.clone(), resolved));
-            }
-            for &binding in &file.rust_extern_aliases {
-                work.charge();
-                if let Some(occurrence) = self.extern_import(file, binding, work) {
-                    result.external.push(occurrence);
-                }
+    ) -> BTreeSet<ByteRange> {
+        let mut resolved = BTreeSet::new();
+        if file.rust_extern_aliases.is_empty() {
+            return resolved;
+        }
+        for call in candidates {
+            work.charge();
+            if self.resolve_extern_call(file, call, work, result) {
+                resolved.insert(call.range);
             }
         }
-        if start != (result.occurrences.len(), result.external.len()) {
-            result.rust_extern_alias_start = Some(start);
+        for &binding in &file.rust_extern_aliases {
+            work.charge();
+            if let Some(occurrence) = self.extern_import(file, binding, work) {
+                result.external.push(occurrence);
+            }
         }
-        recovered
+        resolved
     }
 
     fn resolve_extern_call(
@@ -292,7 +263,7 @@ impl<'source> Namespaces<'source> {
         let mut local = module.to_vec();
         local.push(spelling.to_owned());
         !self.types.contains_key(&local)
-            && !self.modules.contains_key(&local)
+            && !self.states(TableName::Modules, &local)
             && self
                 .glob_target(
                     file,

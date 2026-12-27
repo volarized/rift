@@ -8,7 +8,7 @@ use rift_syntax::{
     ByteRange, RustKeyword, RustSymbolKind, StaticRustMacroBarrier, StaticRustMacroDefinition,
 };
 
-use super::{Namespaces, namespace_visible};
+use super::{Namespaces, TableName, namespace_visible};
 use crate::static_resolution::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
 
 /// Adds resolved macro imports in site order. Each one replaces an import the earlier
@@ -259,13 +259,13 @@ impl<'source> Namespaces<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let crate_name = self.module(file, written.start, work)?.first()?;
-        self.crate_roots.get(crate_name)?.as_ref()?;
+        self.single_roots
+            .get(crate_name)
+            .filter(|single| single.0)?;
         let path = [crate_name.clone(), name.to_owned()];
         let target = self
-            .exported_macros
-            .get(path.as_slice())
-            .copied()
-            .flatten()?;
+            .stated(TableName::ExportedMacros, path.as_slice())
+            .target()?;
         let definition = self.source_files.get(target.file.path.as_str())?;
         let defining_crate = self
             .module(definition, target.symbol.item_range.start, work)?
