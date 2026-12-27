@@ -3778,6 +3778,43 @@ fn a_chain_of_module_edits_equals_a_cold_build_at_every_step() {
     assert!(changed_answers > 0, "no edit changed an answer");
 }
 
+/// The binary alone reaches `src/other.rs`, so each of its module paths declares the items of
+/// the file beside the rows of the file itself, which have no address once there are two.
+#[test]
+fn a_file_that_comes_to_a_second_module_path_keeps_its_module_and_owners() {
+    const ONE_PATH: &str = "pub fn depth() {}\n";
+    const TWO_PATHS: &str = "pub fn depth() {}\n#[path = \"other.rs\"]\npub mod inner;\n";
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, MODULE_MANIFESTS[3])];
+    let library = source_file("src/lib.rs", "pub fn start() {}\n");
+    let main = source_file(
+        "src/main.rs",
+        "mod deep;\n#[path = \"other.rs\"]\nmod shapes;\nfn main() { shapes::run(); }\n",
+    );
+    let other = "pub fn run() { help(); }\nfn help() {}\n";
+    let edited = "fn help() {}\npub fn more() { run(); }\npub fn run() { help(); }\n";
+    let mut previous = None;
+    for (revision, (deep, other)) in (1..).zip([
+        (ONE_PATH, other),
+        (TWO_PATHS, other),
+        // The file itself changes while both paths reach it.
+        (TWO_PATHS, edited),
+        (TWO_PATHS, other),
+        (ONE_PATH, other),
+    ]) {
+        let deep = source_file("src/deep.rs", deep);
+        let other = source_file("src/other.rs", other);
+        let files = [&deep, &library, &main, &other];
+        let warm = project_with_metadata(&files, &metadata, revision, previous.as_ref());
+        let cold = project_with_metadata(&files, &metadata, revision, None);
+        assert_eq!(warm.graph().records(), cold.graph().records());
+        assert_same_uses(&warm, &cold);
+        let unit = layer_unit("src/other.rs");
+        assert!(warm.modules.contains_key(&unit), "revision {revision}");
+        previous = Some(warm);
+    }
+}
+
 #[test]
 fn a_comment_in_a_manifest_prepares_and_resolves_no_rust_file_again() {
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
