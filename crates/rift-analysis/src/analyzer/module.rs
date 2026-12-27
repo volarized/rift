@@ -5,6 +5,7 @@ pub(super) use address::symbol_address;
 
 use rift_syntax::ShippedLanguage;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Included, Unbounded},
     sync::Arc,
@@ -280,6 +281,57 @@ pub(super) fn prepare(
     prepare_context(&input.module_placement_input(), selected)
 }
 
+/// What one build manifest requests of the file system, read from its text alone. A caller
+/// that keeps it with the manifest parses the manifest once.
+#[derive(Debug)]
+pub struct BuildPathRequest(RequestedPaths);
+
+#[derive(Debug)]
+enum RequestedPaths {
+    /// The manifest names every path.
+    Named(Vec<rift_protocol::read::ProjectPath>),
+    /// The packages among the selected files join the paths the manifest names.
+    WithPackages(python::PackagePaths),
+}
+
+impl BuildPathRequest {
+    /// Whether the file at `path` can request a path; any other file requests none.
+    #[must_use]
+    pub fn is_manifest(path: &rift_core::ProjectPath) -> bool {
+        matches!(
+            path.as_str().rsplit('/').next(),
+            Some("package.json" | "pyproject.toml" | "Cargo.toml")
+        )
+    }
+
+    /// Parses `manifest`; `None` when it requests nothing.
+    #[must_use]
+    pub fn read(
+        manifest: crate::PackageSource<'_>,
+        syntax: rift_syntax::SyntaxLimits,
+    ) -> Option<Self> {
+        typescript::build_paths(manifest, syntax.source_bytes_max())
+            .map(RequestedPaths::Named)
+            .or_else(|| python::requested_paths(manifest, syntax))
+            .or_else(|| {
+                rust::build_paths(manifest, syntax.source_bytes_max()).map(RequestedPaths::Named)
+            })
+            .map(Self)
+    }
+
+    /// The requested paths beside the selected `files`.
+    #[must_use]
+    pub fn paths(
+        &self,
+        files: &[crate::PackageSource<'_>],
+    ) -> Option<Cow<'_, [rift_protocol::read::ProjectPath]>> {
+        match &self.0 {
+            RequestedPaths::Named(paths) => Some(Cow::Borrowed(paths)),
+            RequestedPaths::WithPackages(packages) => packages.paths(files).map(Cow::Owned),
+        }
+    }
+}
+
 /// Requests the path states that decide a build manifest's import roots or entry, without
 /// using selected-file absence as evidence.
 #[must_use]
@@ -288,9 +340,9 @@ pub fn build_paths(
     files: &[crate::PackageSource<'_>],
     syntax: rift_syntax::SyntaxLimits,
 ) -> Option<Vec<rift_protocol::read::ProjectPath>> {
-    typescript::build_paths(metadata, syntax.source_bytes_max())
-        .or_else(|| python::build_paths(metadata, files, syntax))
-        .or_else(|| rust::build_paths(metadata, syntax.source_bytes_max()))
+    BuildPathRequest::read(metadata, syntax)?
+        .paths(files)
+        .map(Cow::into_owned)
 }
 
 pub(crate) fn rust_configuration_is_valid(flags: &[&str]) -> bool {
@@ -1055,5 +1107,5 @@ pub(crate) use rust::configuration::{
 pub(crate) use rust::file_scope as rust_file_scope;
 pub(crate) use rust::{
     CargoManifest, CargoManifests, CargoTarget, CargoTargets, ManifestChanges, cargo_targets,
-    chain_modules as rust_chain_modules, manifest_directory,
+    chain_modules as rust_chain_modules,
 };

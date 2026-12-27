@@ -10,7 +10,7 @@ use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
 
 use super::{RevisionPaths, directory_depth};
 use crate::repository_generation::{
-    GenerationChange, GenerationEntry, GenerationFile, GenerationHead, RepositoryView,
+    GenerationChange, GenerationFile, GenerationHead, RepositoryView, StoredFile,
 };
 use crate::workspace::{CommittedFile, WorkspaceIndex};
 
@@ -29,7 +29,8 @@ fn committed_digest(file: &TreeFile, text: &str) -> FileKey {
 impl WorkspaceIndex {
     /// Imports the newest `commits_max` first-parent commits of the default branch, oldest
     /// first, and retains no other commit. The first generation holds a complete inventory.
-    /// Later generations replace only changed paths.
+    /// Later generations replace only changed paths, named by the object ids of the two
+    /// commits' trees.
     /// Returns the newest generation selected while holding the seed lock.
     ///
     /// # Errors
@@ -49,7 +50,9 @@ impl WorkspaceIndex {
         let window = repository.first_parent_window(&head, commits_max)?;
         let paths = RevisionPaths::build(self.root(), visibility)?;
         let mut prior: Option<(ResolvedRevision, GenerationHead)> = None;
-        let mut previous_tree = None;
+        // The files and source bytes the generation of `prior` holds, once this pass counted
+        // them.
+        let mut counted = None;
         let mut retained = BTreeSet::new();
         let newest = newest_position(view, &window)?;
         for (index, entry) in window.iter().enumerate().rev() {
@@ -59,57 +62,51 @@ impl WorkspaceIndex {
             retained.insert(oid.clone());
             if let Some(existing) = view.commit(&oid)? {
                 prior = Some((revision.clone(), existing));
-                previous_tree = None;
+                counted = None;
                 continue;
             }
-            let tree = |rev: &ResolvedRevision| {
-                let listed = repository.tree_files(rev, &|path| paths.includes(path))?;
-                Ok::<_, RiftError>(
-                    listed
-                        .into_iter()
-                        .map(|file| (file.path().to_owned(), file))
-                        .collect::<BTreeMap<_, _>>(),
-                )
-            };
-            let older = match (&prior, previous_tree.take()) {
-                (_, Some(listed)) => listed,
-                (Some((revision, _)), None) => tree(revision)?,
-                (None, None) => BTreeMap::new(),
-            };
-            let listed = tree(revision)?;
             let parent = prior.as_ref().map(|(_, head)| head.id);
-            let inventory = parent
-                .map(|id| view.inventory(id, self.limits().files_max()))
-                .transpose()?
-                .unwrap_or_default();
-            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileKey)>>::new();
-            let mut admitted = (0usize, 0usize);
-            for (path, entry) in &inventory {
-                if listed
-                    .get(path.as_str())
-                    .is_some_and(|file| older.get(path.as_str()) == Some(file))
-                {
-                    admitted.0 += 1;
-                    admitted.1 = admitted.1.saturating_add(entry.bytes);
-                } else {
-                    changes.insert(path.clone(), None);
+            let mut admitted = match (counted.take(), parent) {
+                (Some(size), _) => size,
+                (None, Some(parent)) => view.generation_size(parent)?,
+                (None, None) => (0usize, 0usize),
+            };
+            let differing = repository.changed_blobs(
+                prior.as_ref().map(|(revision, _)| revision),
+                revision,
+                &|path| paths.includes(path),
+            )?;
+            // The replaced files leave the count before any new one enters it, so no order of
+            // the paths passes a bound the commit keeps.
+            let mut replaced = BTreeMap::<ProjectPath, StoredFile>::new();
+            for blob in differing.blobs() {
+                check_cancelled(cancelled)?;
+                // A name that is no project path is one no generation holds.
+                let (Some(parent), Ok(path)) = (parent, ProjectPath::new(blob.path().to_owned()))
+                else {
+                    continue;
+                };
+                if let Some(file) = view.file(parent, &path)? {
+                    admitted.0 = admitted.0.saturating_sub(1);
+                    admitted.1 = admitted.1.saturating_sub(file.source.len());
+                    replaced.insert(path, file);
                 }
             }
-            for (path, file) in &listed {
+            let mut changes = BTreeMap::<ProjectPath, Option<(String, bool, FileKey)>>::new();
+            for blob in differing.blobs() {
                 check_cancelled(cancelled)?;
-                let previous = older.get(path);
-                if previous == Some(file) {
+                let Some(file) = blob.new_blob() else {
                     continue;
-                }
-                let path = ProjectPath::new(path.clone()).map_err(|error| {
+                };
+                let path = ProjectPath::new(blob.path().to_owned()).map_err(|error| {
                     errors::index::workspace_invalid_path()
-                        .path(Path::new(path))
+                        .path(Path::new(blob.path()))
                         .cause(error)
                         .error()
                 })?;
-                let old = inventory.get(&path);
+                let old = replaced.get(&path);
                 if let Some(text) =
-                    self.generation_source(&repository, view, parent, previous, file, old)?
+                    self.generation_source(&repository, blob.old_blob(), file, old)?
                 {
                     admitted.0 = admitted.0.saturating_add(1);
                     admitted.1 = admitted.1.saturating_add(text.len());
@@ -117,6 +114,9 @@ impl WorkspaceIndex {
                     let digest = committed_digest(file, &text);
                     changes.insert(path, Some((text, file.executable(), digest)));
                 }
+            }
+            for path in replaced.into_keys() {
+                changes.entry(path).or_insert(None);
             }
             let delta = changes
                 .iter()
@@ -131,7 +131,7 @@ impl WorkspaceIndex {
             let position = newest.saturating_sub(i64::try_from(index).unwrap_or(i64::MAX));
             let next = view.publish_commit_at(&oid, parent, position, &delta)?;
             prior = Some((revision.clone(), next));
-            previous_tree = Some(listed);
+            counted = Some(admitted);
         }
         check_cancelled(cancelled)?;
         view.retain_commits(&retained)?;
@@ -284,11 +284,9 @@ impl WorkspaceIndex {
     fn generation_source(
         &self,
         repository: &Repository,
-        view: &RepositoryView,
-        parent: Option<i64>,
         before: Option<&TreeFile>,
         file: &TreeFile,
-        old: Option<&GenerationEntry>,
+        old: Option<&StoredFile>,
     ) -> Result<Option<String>, RiftError> {
         let path = Path::new(file.path());
         let depth = directory_depth(file.path());
@@ -306,19 +304,8 @@ impl WorkspaceIndex {
         {
             return Ok(None);
         }
-        if let Some(parent) = parent
-            && before.is_some_and(|item| item.blob_id() == file.blob_id())
-        {
-            if old.is_none() {
-                return Ok(None);
-            }
-            let key = ProjectPath::new(file.path().to_owned()).map_err(|error| {
-                errors::index::workspace_invalid_path()
-                    .path(path)
-                    .cause(error)
-                    .error()
-            })?;
-            return Ok(view.file(parent, &key)?.map(|file| file.source));
+        if before.is_some_and(|item| item.blob_id() == file.blob_id()) {
+            return Ok(old.map(|file| file.source.clone()));
         }
         let bytes = match repository.blob_bytes(file, self.limits().file_bytes_max()) {
             Ok(bytes) => bytes,

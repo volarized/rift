@@ -1881,7 +1881,13 @@ impl RiftMcp {
             &population,
             &lexical,
         );
-        if let Some(peers) = options.peers.clone() {
+        // A workspace served alone folds its own edits, so it is its own main checkout. A
+        // one-shot build ends with its first publication.
+        let peers = options
+            .peers
+            .clone()
+            .or_else(|| (!options.one_shot).then(|| crate::peers::PeerIndexes::new(&root)));
+        if let Some(peers) = peers {
             peers.serve(&root, &published, &validation);
             context.peers = Some(peers);
         }

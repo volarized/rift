@@ -60,9 +60,9 @@ fn checked_declarations(
     .iter()
     .any(|shipped| shipped.language() == *language);
     let tree = if ecmascript {
-        crate::ecmascript::recovery::parse(&mut parser, source.text).map(|(tree, _)| tree)
+        crate::ecmascript::recovery::parse(&mut parser, source.text, None).map(|(tree, _)| tree)
     } else if ShippedLanguage::Rust.language() == *language {
-        crate::rust::parse_tree(&mut parser, source.text, limits)
+        crate::rust::parse_tree(&mut parser, source.text, limits, None)
     } else {
         parser.parse(source.text, None)
     }

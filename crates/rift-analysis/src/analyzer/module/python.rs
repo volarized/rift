@@ -15,6 +15,7 @@ use rift_protocol::read::ProjectPath as ObservationPath;
 use rift_syntax::{SyntaxLimits, SyntaxSymbol};
 use serde::Deserialize;
 
+use super::RequestedPaths;
 use crate::{ModulePlacementInput, PackageImportRoot, PackageImportRootOrigin, PackageSource};
 
 pub(crate) fn is_scoped_alias(symbol: &SyntaxSymbol) -> bool {
@@ -318,13 +319,38 @@ fn package_paths<'source>(
     })
 }
 
+fn observation_paths(paths: BTreeSet<ProjectPath>) -> Vec<ObservationPath> {
+    paths
+        .into_iter()
+        .map(|path| ObservationPath(path.as_str().to_owned()))
+        .collect()
+}
+
+/// The paths a manifest requests with the packages below its import root candidates.
+#[derive(Debug)]
+pub(super) struct PackagePaths {
+    named: BTreeSet<ProjectPath>,
+    candidates: [ProjectPath; 2],
+}
+
+impl PackagePaths {
+    pub(super) fn paths(&self, files: &[PackageSource<'_>]) -> Option<Vec<ObservationPath>> {
+        let mut paths = self.named.clone();
+        for candidate in &self.candidates {
+            for (module, file) in package_paths(candidate, files) {
+                paths.insert(joined(candidate, module)?);
+                paths.insert(ProjectPath::new(file).ok()?);
+            }
+        }
+        Some(observation_paths(paths))
+    }
+}
+
 /// Requests path observations without using selected-file absence as filesystem evidence.
-#[must_use]
-pub(super) fn build_paths(
+pub(super) fn requested_paths(
     metadata: PackageSource<'_>,
-    files: &[PackageSource<'_>],
     syntax: SyntaxLimits,
-) -> Option<Vec<ObservationPath>> {
+) -> Option<RequestedPaths> {
     let config = config(metadata, syntax)?;
     let root = joined(
         &config.parent,
@@ -341,12 +367,7 @@ pub(super) fn build_paths(
         for (path, _) in selection.witnesses(&root)? {
             paths.insert(path);
         }
-        return Some(
-            paths
-                .into_iter()
-                .map(|path| ObservationPath(path.as_str().to_owned()))
-                .collect(),
-        );
+        return Some(RequestedPaths::Named(observation_paths(paths)));
     }
     let src = joined(&config.parent, "src")?;
     let hook = joined(
@@ -357,25 +378,16 @@ pub(super) fn build_paths(
             .as_deref()
             .unwrap_or("pdm_build.py"),
     )?;
-    let mut paths = BTreeSet::from([
-        config.parent,
-        metadata.path().clone(),
-        root.clone(),
-        src.clone(),
-        hook,
-    ]);
-    for candidate in [&root, &src] {
-        for (module, file) in package_paths(candidate, files) {
-            paths.insert(joined(candidate, module)?);
-            paths.insert(ProjectPath::new(file).ok()?);
-        }
-    }
-    Some(
-        paths
-            .into_iter()
-            .map(|path| ObservationPath(path.as_str().to_owned()))
-            .collect(),
-    )
+    Some(RequestedPaths::WithPackages(PackagePaths {
+        named: BTreeSet::from([
+            config.parent,
+            metadata.path().clone(),
+            root.clone(),
+            src.clone(),
+            hook,
+        ]),
+        candidates: [root, src],
+    }))
 }
 
 fn observation<'paths>(

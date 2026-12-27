@@ -20,8 +20,13 @@ const BODIES_MAX: usize = 64;
 /// Returns the tree and whether bodies were left out. Recovery is accepted only when the
 /// remaining source parses without any error; otherwise the first tree is returned as the
 /// parser produced it. Each round parses the whole text once, at most `BODIES_MAX` times.
-pub(crate) fn parse(parser: &mut Parser, text: &str) -> Option<(Tree, bool)> {
-    let first = parser.parse(text, None)?;
+/// Only the first parse reads `held`.
+pub(crate) fn parse(
+    parser: &mut Parser,
+    text: &str,
+    held: Option<&mut crate::HeldTree>,
+) -> Option<(Tree, bool)> {
+    let first = crate::held_tree::parse(parser, text, held)?;
     if !first.root_node().is_error() {
         return Some((first, false));
     }
@@ -88,8 +93,9 @@ pub(super) fn parse_typescript(
     parser: &mut Parser,
     source: &str,
     limits: SyntaxLimits,
+    held: Option<&mut crate::HeldTree>,
 ) -> Option<(Tree, bool)> {
-    let (tree, omitted_bodies) = parse(parser, source)?;
+    let (tree, omitted_bodies) = parse(parser, source, held)?;
     let tree = if !omitted_bodies && tree.root_node().has_error() {
         contextual_reexports(parser, tree.root_node(), source, limits).unwrap_or(tree)
     } else {

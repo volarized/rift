@@ -217,6 +217,23 @@ pub trait SyntaxProvider: std::fmt::Debug + Send + Sync {
         limits: SyntaxLimits,
     ) -> Result<SyntaxDocument, RiftError>;
 
+    /// Answers what [`analyze`](Self::analyze) answers for `source` and parses only what
+    /// changed since the tree `held` keeps, a tree of any earlier text of the same file.
+    /// `held` keeps the new tree when it has no syntax error. A provider that reuses no tree
+    /// leaves `held` as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`analyze`](Self::analyze).
+    fn analyze_held(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+        _held: &mut crate::HeldTree,
+    ) -> Result<SyntaxDocument, RiftError> {
+        self.analyze(source, limits)
+    }
+
     /// Returns declaration ranges containing parser errors or occurring within parser error subtrees.
     ///
     /// # Errors

@@ -1439,20 +1439,17 @@ fn python_parser() -> Result<Parser, RiftError> {
     Ok(parser)
 }
 
-impl SyntaxProvider for PythonSyntaxProvider {
-    fn language(&self) -> &Language {
-        &self.language
-    }
-
-    fn analyze(
+impl PythonSyntaxProvider {
+    /// Analyzes `source`, parsed whole or through the tree `held` keeps.
+    fn analyze_with(
         &self,
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
+        held: Option<&mut crate::HeldTree>,
     ) -> Result<SyntaxDocument, RiftError> {
         limits.admit_source(source)?;
         let mut parser = python_parser()?;
-        let tree = parser
-            .parse(source.text, None)
+        let tree = crate::held_tree::parse(&mut parser, source.text, held)
             .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
         let mut rules = PythonRules {
             kinds: python_kinds(),
@@ -1526,6 +1523,29 @@ impl SyntaxProvider for PythonSyntaxProvider {
         .with_source_witness(source)
         .with_static_facts(Some(static_facts))
         .with_syntax_limits(limits))
+    }
+}
+
+impl SyntaxProvider for PythonSyntaxProvider {
+    fn language(&self) -> &Language {
+        &self.language
+    }
+
+    fn analyze(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+    ) -> Result<SyntaxDocument, RiftError> {
+        self.analyze_with(source, limits, None)
+    }
+
+    fn analyze_held(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+        held: &mut crate::HeldTree,
+    ) -> Result<SyntaxDocument, RiftError> {
+        self.analyze_with(source, limits, Some(held))
     }
 
     fn syntax_element_kinds(&self, kind: &str) -> Vec<SyntaxKind> {

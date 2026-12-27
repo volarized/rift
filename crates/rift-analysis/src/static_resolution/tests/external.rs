@@ -497,6 +497,14 @@ fn python_members_below_a_standard_module_are_called() {
             "import sys\nsys.stdout.buffer.write(b'a')\n",
             "sys#stdout/buffer/write",
         ),
+        // Every import form reaches the functions of `os.path` at one address.
+        ("from os import path\npath.join('a')\n", "os/path#join"),
+        ("from os import path as p\np.join('a')\n", "os/path#join"),
+        ("import os.path as p\np.join('a')\n", "os/path#join"),
+        (
+            "from os import path\npath.sep.join('a')\n",
+            "os/path#sep/join",
+        ),
     ] {
         assert_eq!(
             python_calls(source),

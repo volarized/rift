@@ -8,14 +8,18 @@ use std::sync::Arc;
 
 use rift_syntax::{
     ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName,
-    RustPreludeMacros, RustQuery, RustStdName, RustSymbolKind, SyntaxElement, SyntaxSymbol,
+    RustPreludeMacros, RustStdName, RustSymbolKind, SyntaxElement, SyntaxSymbol,
 };
 
 use super::super::SelectedFile;
+use super::file_rows::Reads;
 
-type Binding = (bool, Option<(rift_core::ProjectPath, ByteRange)>);
+/// Whether a macro only passes its items through, with the file that defines it. A name
+/// that one file defines twice resolves nowhere, so the file finds the definition, and a
+/// scope stays equal when other items of that file move.
+type Binding = (bool, Option<rift_core::ProjectPath>);
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Scope {
     symbols: Arc<BTreeMap<String, Binding>>,
     complete: bool,
@@ -27,7 +31,7 @@ pub(super) struct Scope {
 }
 
 /// What a crate root leaves to the standard library.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Standard {
     Unknown,
     /// The extern prelude name `std` names the standard library across the crate.
@@ -168,13 +172,11 @@ impl Scope {
             self.insert(symbol.name.clone(), false);
             return;
         }
-        Arc::make_mut(&mut self.symbols).insert(
-            symbol.name.clone(),
-            (transparent, Some((file.path.clone(), symbol.item_range))),
-        );
+        Arc::make_mut(&mut self.symbols)
+            .insert(symbol.name.clone(), (transparent, Some(file.path.clone())));
     }
 
-    fn definition(&self, name: &str) -> Option<&(rift_core::ProjectPath, ByteRange)> {
+    fn definition(&self, name: &str) -> Option<&rift_core::ProjectPath> {
         self.symbols.get(name)?.1.as_ref()
     }
 
@@ -186,7 +188,7 @@ impl Scope {
 }
 
 type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
-type Child = (String, Vec<String>, Scope);
+pub(super) type Child = (String, Vec<String>, Scope);
 /// A module file a conditional item chain declares, with the condition of its branch.
 pub(super) type Conditioned<'a> = (String, Vec<&'a str>);
 
@@ -731,22 +733,16 @@ mod tests {
     }
 
     #[test]
-    fn captured_macro_definition_references_keep_original_range_across_clones() {
+    fn a_macro_definition_keeps_its_file_across_clones_and_moved_items() {
         let source = "macro_rules! crate_root { () => { pub mod de; }; }";
         let scope = definition_scope(source, None);
         let cloned = scope.clone();
         assert_eq!(cloned.get("crate_root"), Some(&false));
-        let (path, range) = cloned.symbols["crate_root"]
-            .1
-            .as_ref()
-            .expect("original definition");
+        let path = cloned.definition("crate_root").expect("the definition");
         assert_eq!(path.as_str(), "src/crate_root.rs");
-        assert_eq!(range.start, 0);
-        assert_eq!(
-            range.end,
-            u64::try_from(source.len()).expect("bounded source")
-        );
         assert!(scope.complete && cloned.complete);
+        let moved = definition_scope(&format!("fn above() {{}}\n{source}"), None);
+        assert_eq!(moved, scope);
     }
 
     #[test]
@@ -842,7 +838,7 @@ mod tests {
     }
 }
 
-fn child_path(name: &str, directory: &str, inventory: &Inventory<'_>) -> Option<String> {
+fn child_path(name: &str, directory: &str, contains: impl Fn(&str) -> bool) -> Option<String> {
     let stem = if directory.is_empty() {
         name.to_owned()
     } else {
@@ -851,7 +847,7 @@ fn child_path(name: &str, directory: &str, inventory: &Inventory<'_>) -> Option<
     let candidates = [format!("{stem}.rs"), format!("{stem}/mod.rs")];
     let mut admitted = candidates
         .into_iter()
-        .filter(|path| inventory.contains_key(path.as_str()));
+        .filter(|path| contains(path.as_str()));
     let path = admitted.next()?;
     admitted.next().is_none().then_some(path)
 }
@@ -935,11 +931,31 @@ struct Context<'a, 'configuration> {
     inventory: &'a Inventory<'a>,
     originals: &'a super::Originals<'a>,
     configurations: &'configuration super::configuration::Configurations<'a>,
+    /// The paths read beside the file whose children the context finds.
+    reads: &'configuration std::cell::RefCell<Reads>,
     depth_max: usize,
     library: bool,
     /// Whether the package's registry cfg-if dependency names `cfg_if::cfg_if` in this
     /// file: no module of the file takes the name `cfg_if`.
     registry_cfg_if: bool,
+}
+
+impl<'a> Context<'a, '_> {
+    /// The file at `path`, read as a whole.
+    fn read(&self, path: &str) -> Option<&'a SelectedFile<'a>> {
+        self.reads.borrow_mut().content(path);
+        self.inventory.get(path).copied()
+    }
+
+    /// Whether the inventory holds `path`.
+    fn contains(&self, path: &str) -> bool {
+        self.reads.borrow_mut().presence(path);
+        self.inventory.contains_key(path)
+    }
+
+    fn child_path(&self, name: &str, directory: &str) -> Option<String> {
+        child_path(name, directory, |path| self.contains(path))
+    }
 }
 
 impl Context<'_, '_> {
@@ -954,7 +970,7 @@ impl Context<'_, '_> {
             return None;
         }
         let result = (|| {
-            let file = self.inventory.get(path)?;
+            let file = self.read(path)?;
             if !self
                 .originals
                 .get(path)
@@ -1059,8 +1075,8 @@ impl Context<'_, '_> {
         if !tokens.empty_invocation(invocation, name) {
             return None;
         }
-        let (path, range) = scope.definition(name)?;
-        let defining = self.inventory.get(path.as_str())?;
+        let path = scope.definition(name)?;
+        let defining = self.read(path.as_str())?;
         if !self
             .originals
             .get(path.as_str())
@@ -1070,7 +1086,6 @@ impl Context<'_, '_> {
                 symbol.name == name
                     && symbol.kind == RustSymbolKind::MACRO
                     && symbol.syntax_element_kind == Some(K::MACRO_DEFINITION)
-                    && symbol.item_range == *range
             })
             || path.as_str().rsplit_once('/').map(|(parent, _)| parent)
                 != file
@@ -1100,15 +1115,16 @@ impl Context<'_, '_> {
         let mut children = Vec::new();
         let mut incomplete = scope.clone();
         incomplete.clear();
+        let range = symbol.item_range;
         definition.definition_items(
-            *range,
+            range,
             name,
             &mut |module, name, default_path, paths| {
                 if module.start < range.start || module.end > range.end {
                     return None;
                 }
                 let mut candidates = Vec::new();
-                if default_path && let Some(path) = child_path(name, directory, self.inventory) {
+                if default_path && let Some(path) = self.child_path(name, directory) {
                     candidates.push(path);
                 }
                 let parent = file
@@ -1123,7 +1139,7 @@ impl Context<'_, '_> {
                         format!("{parent}/{}", path.as_str())
                     };
                     if rift_core::ProjectPath::new(candidate.as_str()).is_ok()
-                        && self.inventory.contains_key(candidate.as_str())
+                        && self.contains(candidate.as_str())
                     {
                         candidates.push(candidate);
                     }
@@ -1153,7 +1169,7 @@ impl Context<'_, '_> {
         tokens: &scope::Tokens<'_>,
         validate: bool,
     ) -> Option<()> {
-        let file = self.inventory.get(path)?;
+        let file = self.read(path)?;
         for event in events(file) {
             match event {
                 Event::Symbol(symbol) if symbol.kind == RustSymbolKind::MACRO => {
@@ -1171,7 +1187,7 @@ impl Context<'_, '_> {
                     if !super::module_has_default_path(symbol) || symbol.body_range.is_some() {
                         return None;
                     }
-                    let path = child_path(&symbol.name, directory, self.inventory)?;
+                    let path = self.child_path(&symbol.name, directory)?;
                     *scope =
                         self.exports(&path, child_directory(&path), scope.clone(), visiting)?;
                 }
@@ -1237,10 +1253,11 @@ pub(super) fn children<'a>(
         &mut Vec<Conditioned<'a>>,
     ),
     limits: rift_syntax::SyntaxLimits,
-    (library, ordinary, configurations): (
+    (library, ordinary, configurations, reads): (
         bool,
         &[super::ChildModulePath],
         &super::configuration::Configurations<'_>,
+        &std::cell::RefCell<Reads>,
     ),
 ) -> (Vec<Child>, RustPreludeMacros) {
     let (mut scope, admitted, exports, conditioned) = scope;
@@ -1257,6 +1274,7 @@ pub(super) fn children<'a>(
         inventory,
         originals,
         configurations,
+        reads,
         depth_max: limits.syntax_depth_max(),
         library,
         registry_cfg_if,
@@ -1590,7 +1608,7 @@ impl Context<'_, '_> {
                         .map(str::trim)
                         .filter(|name| super::crate_name_is_valid(name));
                     if let Some(name) = name
-                        && let Some(path) = child_path(name, directory, self.inventory)
+                        && let Some(path) = self.child_path(name, directory)
                     {
                         children.push((path, vec![name.to_owned()], scope.clone()));
                     }
@@ -1642,7 +1660,7 @@ impl Context<'_, '_> {
             *scope = inherited.clone();
         }
         for (module, condition) in modules {
-            if let Some(path) = child_path(module, directory, self.inventory) {
+            if let Some(path) = self.child_path(module, directory) {
                 children.push((path.clone(), vec![module.to_owned()], inherited.clone()));
                 conditioned.push((path, condition));
             }
@@ -1662,8 +1680,8 @@ impl Context<'_, '_> {
             chain::ScopeAfter::Unknown => return None,
         };
         for (module, _) in modules {
-            let path = child_path(module, directory, self.inventory)?;
-            let child = self.inventory.get(path.as_str())?;
+            let path = self.child_path(module, directory)?;
+            let child = self.read(path.as_str())?;
             if !self.outline_keeps_macro_scope(child) {
                 return None;
             }
@@ -1811,7 +1829,7 @@ impl Context<'_, '_> {
         if targets.next().is_some() {
             return None;
         }
-        let child = self.inventory.get(path.as_str())?;
+        let child = self.read(path.as_str())?;
         self.outline_keeps_macro_scope(child).then_some(child)
     }
 
@@ -1830,11 +1848,11 @@ impl Context<'_, '_> {
         };
         // The module's own inner attributes can introduce outer macro bindings even
         // though its written outline has neither an attribute nor a changed path.
-        RustQuery::new("(source_file (inner_attribute_item) @attribute)")
-            .and_then(|query| query.captures(file.source, limits.syntax_elements_max()))
-            .is_ok_and(|attributes| {
-                attributes.into_iter().all(|capture| {
-                    chain::token_texts(file.source, capture.range, limits).is_some_and(|tokens| {
+        file.syntax
+            .rust_inner_attribute_ranges(file.source)
+            .is_some_and(|attributes| {
+                attributes.iter().all(|&attribute| {
+                    chain::token_texts(file.source, attribute, limits).is_some_and(|tokens| {
                         let ["#", "!", "[", attribute @ .., "]"] = tokens.as_slice() else {
                             return false;
                         };
@@ -1866,8 +1884,8 @@ impl Context<'_, '_> {
         tokens: &scope::Tokens<'a>,
         (file, configuration): (&SelectedFile<'_>, &super::configuration::Configuration<'_>),
     ) -> Option<chain::CheckedBranches<'a>> {
-        let (path, range) = scope.definition(name)?;
-        let defining = self.inventory.get(path.as_str())?;
+        let path = scope.definition(name)?;
+        let defining = self.read(path.as_str())?;
         let limits = defining.syntax.syntax_limits()?;
         let mut symbols = defining
             .syntax
@@ -1875,8 +1893,8 @@ impl Context<'_, '_> {
             .iter()
             .filter(|symbol| symbol.name == name && symbol.kind == RustSymbolKind::MACRO);
         let symbol = symbols.next()?;
+        let range = symbol.item_range;
         if symbols.next().is_some()
-            || symbol.item_range != *range
             || symbol.syntax_element_kind != Some(K::MACRO_DEFINITION)
             || !self
                 .originals
@@ -1886,10 +1904,10 @@ impl Context<'_, '_> {
         {
             return None;
         }
-        let definition = chain::token_texts(defining.source, *range, limits)?;
+        let definition = chain::token_texts(defining.source, range, limits)?;
         if chain::is_captured_predicate_definition(&definition, name) {
             let defining_configuration = self.configurations.file(path.as_str());
-            if defining_configuration.admitted(defining.syntax, defining.source, *range)
+            if defining_configuration.admitted(defining.syntax, defining.source, range)
                 != Some(true)
                 || configuration.admitted(file.syntax, file.source, invocation) != Some(true)
             {

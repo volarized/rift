@@ -9,6 +9,7 @@ mod ecmascript;
 mod embedded;
 mod extract;
 mod failure;
+mod held_tree;
 mod html;
 mod javascript;
 mod json;
@@ -47,6 +48,7 @@ pub use ecmascript::{
     EcmaScriptPackageCondition, EcmaScriptSymbolKind, EcmaScriptSyntheticKind, EcmaScriptToken,
     EcmaScriptWellKnownName, syntax_cache_path_mode,
 };
+pub use held_tree::HeldTree;
 pub use html::HtmlSyntaxProvider;
 pub use javascript::JavaScriptSyntaxProvider;
 pub use json::JsonSyntaxProvider;

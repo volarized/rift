@@ -472,6 +472,36 @@ impl CollectionGate {
         Some(turn)
     }
 
+    /// Whether a build holds or waits for a turn, or a read waits for a permit.
+    pub(crate) fn busy(&self) -> bool {
+        let state = self.state();
+        state.running.is_some()
+            || state.side.is_some()
+            || !state.waiting.is_empty()
+            || state.read_waits > 0
+    }
+
+    /// Waits until no build holds or waits for a turn and no read waits for a permit.
+    /// Answers `false` once `cancellation` fires.
+    pub(crate) async fn idle(&self, cancellation: &CancellationToken) -> bool {
+        loop {
+            let notified = self.notifier().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if cancellation.is_cancelled() {
+                return false;
+            }
+            if !self.busy() {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return false,
+                () = &mut notified => {}
+            }
+        }
+    }
+
     /// Records one read lane run waiting for a permit until the answer drops; no turn is
     /// granted meanwhile.
     pub(crate) fn read_waiting(&self) -> ReadWaiting {

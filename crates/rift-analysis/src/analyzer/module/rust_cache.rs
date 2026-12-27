@@ -1,15 +1,18 @@
-//! Reuses Rust namespace preparation when a workspace changes only ECMAScript source.
+//! Carries Rust namespace preparation from one publication of a workspace to the next.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-use rift_core::FileKey;
-use rift_syntax::{EcmaScriptExtension, ShippedLanguage, SyntaxFacts};
+use rift_syntax::{ShippedLanguage, SyntaxFacts};
 
 use crate::{ArchiveMemberKind, IndexedFile, ModulePlacementInput};
 
 use super::{
     CapturedWorkspace, CargoManifests, PreparedModule, PythonModuleCache, SelectedFile,
-    TypeScriptModuleCache, finish_context, manifest_directory, prepare_partitions, rust,
+    TypeScriptModuleCache, finish_context, prepare_partitions,
+    rust::{
+        self,
+        file_rows::{FileRows, HeldRows, SourceWitness, witness},
+    },
 };
 
 #[derive(Debug)]
@@ -17,10 +20,9 @@ pub(crate) struct RustModuleCache {
     inventory: Arc<Inventory>,
     sources: Vec<SourceWitness>,
     prepared: Arc<PreparedModule>,
+    /// What each file gave the last preparation that read files.
+    rows: Arc<HeldRows>,
 }
-
-/// Shared source and provider facts selected by the captured file's identity.
-type SourceWitness = (Weak<String>, Weak<SyntaxFacts>);
 
 impl RustModuleCache {
     pub(crate) fn retained_size<T: get_size2::GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
@@ -50,8 +52,12 @@ impl RustModuleCache {
             tracker,
             Inventory::retained_size,
         );
+        let (rows, tracker) =
+            rift_protocol::retained_arc_material(&self.rows, tracker, HeldRows::retained_size);
         (
-            bytes.saturating_add(prepared).saturating_add(inventory),
+            [prepared, inventory, rows]
+                .into_iter()
+                .fold(bytes, usize::saturating_add),
             tracker,
         )
     }
@@ -60,13 +66,21 @@ impl RustModuleCache {
         Arc::ptr_eq(&self.prepared, &other.prepared)
     }
 
+    /// Whether `prepared` gives the file at `path` the same rows beside its placement: the
+    /// declarations macros make in it, and its other module paths.
+    pub(crate) fn adds_alike(&self, prepared: &PreparedModule, path: &str) -> bool {
+        let held = &self.prepared;
+        held.rust_macro_items.get(path) == prepared.rust_macro_items.get(path)
+            && held.shared_rust_modules.get(path) == prepared.shared_rust_modules.get(path)
+    }
+
     #[cfg(test)]
     pub(crate) fn prepared(&self) -> &PreparedModule {
         &self.prepared
     }
 
-    /// Whether this preparation was kept from `other` rather than rebuilt: a rebuild
-    /// allocates the anchors of each file afresh, a kept one shares them.
+    /// Whether this preparation keeps the anchors of every file of `other`, which it does
+    /// when no file was read again.
     #[cfg(test)]
     pub(crate) fn shares_anchors(&self, other: &Self) -> bool {
         let (mine, theirs) = (&self.prepared.anchors, &other.prepared.anchors);
@@ -76,6 +90,12 @@ impl RustModuleCache {
                 .iter()
                 .zip(theirs)
                 .all(|((path, anchors), (other, kept))| path == other && Arc::ptr_eq(anchors, kept))
+    }
+
+    /// The files whose rows this preparation does not take from `held`, sorted.
+    #[cfg(test)]
+    pub(crate) fn read_again(&self, held: &Self) -> Vec<&str> {
+        self.rows.read_again(&held.rows)
     }
 
     fn retained_preparation<T: get_size2::GetSizeTracker>(
@@ -144,7 +164,8 @@ pub(crate) struct CapturedModules {
 
 /// What earlier captures of the workspace prepared, by language.
 pub(crate) struct HeldModules<'a> {
-    pub(crate) rust: Option<&'a Arc<RustModuleCache>>,
+    /// The preparations of several captures, the nearest one first.
+    pub(crate) rust: &'a [&'a Arc<RustModuleCache>],
     pub(crate) typescript: Option<&'a TypeScriptModuleCache>,
     pub(crate) python: Option<&'a PythonModuleCache>,
     pub(crate) documents: &'a super::HeldDocumentAnchors<'a>,
@@ -186,20 +207,56 @@ fn prepare_rust(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
     documents: &[&IndexedFile],
-    previous: Option<&Arc<RustModuleCache>>,
+    previous: &[&Arc<RustModuleCache>],
 ) -> (PreparedModule, Option<Arc<RustModuleCache>>, &'static str) {
     let Some(inventory) = inventory_key(input, documents) else {
         return (rust::prepare(input, selected), None, "scope");
     };
-    let outcome = match reuse_preparation(previous, &inventory, documents) {
-        Ok(held) => return (held.prepared.as_ref().clone(), Some(held), "reused"),
-        Err(outcome) => outcome,
-    };
-    let prepared = rust::prepare(input, selected);
-    // The captured workspace places Rust anchors, modules, the placements of files several
-    // crates reach, the declarations macros generate, and aliases. Package projection uses
-    // the other products and still takes the ordinary namespace path.
-    let cached = PreparedModule {
+    let mut outcome = "initial";
+    for held in previous {
+        match reuse_preparation(held, &inventory, documents) {
+            Ok(held) => {
+                #[cfg(test)]
+                assert_eq!(
+                    format!("{:?}", held.prepared),
+                    format!("{:?}", captured_products(&rust::prepare(input, selected))),
+                    "a kept preparation is what a whole preparation answers"
+                );
+                return (held.prepared.as_ref().clone(), Some(held), "reused");
+            }
+            Err(refused) => outcome = refused,
+        }
+    }
+    let mut rows = FileRows::after(
+        previous
+            .iter()
+            .find(|previous| previous.inventory.reads_alike(&inventory))
+            .map(|previous| previous.rows.as_ref()),
+        documents,
+        &inventory.manifests,
+    );
+    let prepared = rust::prepare_with(input, selected, &mut rows);
+    #[cfg(test)]
+    assert_eq!(
+        format!("{prepared:?}"),
+        format!("{:?}", rust::prepare(input, selected)),
+        "an update prepares what a whole preparation does"
+    );
+    let rows = Arc::new(rows.into_held(documents, &inventory.manifests));
+    let held = Arc::new(RustModuleCache {
+        sources: source_witnesses(documents, &rows),
+        inventory,
+        prepared: Arc::new(captured_products(&prepared)),
+        rows,
+    });
+    (prepared, Some(held), outcome)
+}
+
+/// What a captured workspace takes of a preparation: Rust anchors, modules, the placements
+/// of files several crates reach, the declarations macros generate, and aliases. Package
+/// projection uses the other products and still takes the ordinary namespace path.
+fn captured_products(prepared: &PreparedModule) -> PreparedModule {
+    PreparedModule {
         anchors: prepared.anchors.clone(),
         rust_modules: prepared.rust_modules.clone(),
         outside_modules: prepared.outside_modules.clone(),
@@ -211,13 +268,7 @@ fn prepare_rust(
         exports: prepared.exports.clone(),
         unresolved_exports: prepared.unresolved_exports,
         ..PreparedModule::default()
-    };
-    let held = Arc::new(RustModuleCache {
-        inventory,
-        sources: source_witnesses(documents),
-        prepared: Arc::new(cached),
-    });
-    (prepared, Some(held), outcome)
+    }
 }
 
 /// Keeps the previous preparation when every checked source is the one it was built from,
@@ -228,15 +279,18 @@ fn prepare_rust(
 /// The index carries shared provider facts forward for an unchanged captured identity.
 /// Facts under a changed identity run the body-edit check before preparation is retained.
 fn reuse_preparation(
-    previous: Option<&Arc<RustModuleCache>>,
+    previous: &Arc<RustModuleCache>,
     inventory: &Arc<Inventory>,
     documents: &[&IndexedFile],
 ) -> Result<Arc<RustModuleCache>, &'static str> {
-    let previous = previous.ok_or("initial")?;
     if previous.inventory != *inventory {
         return Err("inventory");
     }
-    let checked = || documents.iter().filter(|file| checks_source(file));
+    let checked = || {
+        documents
+            .iter()
+            .filter(|file| checks_source(file, &previous.rows))
+    };
     if checked().count() != previous.sources.len() {
         return Err("count");
     }
@@ -310,85 +364,59 @@ fn reuse_preparation(
     };
     Ok(Arc::new(RustModuleCache {
         inventory: Arc::clone(inventory),
-        sources: source_witnesses(documents),
+        sources: source_witnesses(documents, &previous.rows),
         prepared,
+        rows: Arc::clone(&previous.rows),
     }))
 }
 
-fn source_witnesses(documents: &[&IndexedFile]) -> Vec<SourceWitness> {
+fn source_witnesses(documents: &[&IndexedFile], rows: &HeldRows) -> Vec<SourceWitness> {
     documents
         .iter()
-        .filter(|file| checks_source(file))
-        .map(|file| {
-            (
-                Arc::downgrade(file.source_content()),
-                Arc::downgrade(file.syntax_facts()),
-            )
-        })
+        .filter(|file| checks_source(file, rows))
+        .map(|file| witness(file))
         .collect()
 }
 
-/// An ECMAScript source can occupy a probed Rust module path. Its presence still enters
-/// the key. The resolver validates the Rust language before reading that source as Rust.
-/// The inventory compares the Cargo manifests by what they state. Every other context input
-/// is checked in full.
-fn checks_source(file: &IndexedFile) -> bool {
-    if manifest_directory(file.path().as_str()).is_some() {
-        return false;
-    }
-    let ecmascript =
-        ShippedLanguage::of(file.syntax().language()).is_some_and(ShippedLanguage::is_ecmascript);
-    let extension = file
-        .path()
-        .as_str()
-        .rsplit_once('.')
-        .map(|(_, extension)| extension);
-    !(ecmascript
-        && matches!(
-            extension,
-            Some(extension) if [
-                EcmaScriptExtension::Js, EcmaScriptExtension::Mjs, EcmaScriptExtension::Cjs,
-                EcmaScriptExtension::Jsx, EcmaScriptExtension::Ts, EcmaScriptExtension::Mts,
-                EcmaScriptExtension::Cts, EcmaScriptExtension::Tsx,
-            ].iter().any(|known| extension == &known.as_str()[1..])
-        ))
+/// Whether preparation reads the text of `file`: a Rust source, or a file of another
+/// language that a Rust module names and `rows` read. Any other file enters the key by its
+/// path, which a module declaration can name. Cargo manifests are compared by what they
+/// state (`CargoManifests`).
+fn checks_source(file: &IndexedFile, rows: &HeldRows) -> bool {
+    is_rust(file) || rows.reads_foreign(file.path().as_str())
+}
+
+fn is_rust(file: &IndexedFile) -> bool {
+    ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
 }
 
 #[derive(Debug, PartialEq)]
 struct Inventory {
     namespace: rift_protocol::identity::SymbolNamespace,
-    language: rift_protocol::read::Language,
     target: Option<&'static str>,
     limits: [usize; 3],
+    /// The path of each document and whether it is Rust.
     documents: Vec<(rift_core::ProjectPath, bool)>,
     files: Vec<rift_core::ProjectPath>,
-    /// The context files other than Cargo manifests.
-    context: Vec<(rift_core::ProjectPath, FileKey)>,
     /// Compared by what they state, wherever the input lists them.
     manifests: Arc<CargoManifests>,
     build_paths: Option<Vec<(String, Option<ArchiveMemberKind>)>>,
 }
 
 impl Inventory {
+    /// Whether the rows of a file read under `other` read the same here: the paths and the
+    /// manifests are compared for each row.
+    fn reads_alike(&self, other: &Self) -> bool {
+        self.namespace == other.namespace
+            && self.target == other.target
+            && self.limits == other.limits
+    }
+
     fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         use get_size2::GetSize as _;
         let (namespace, tracker) = self.namespace.get_heap_size_with_tracker(tracker);
-        let (language, tracker) = self.language.get_heap_size_with_tracker(tracker);
         let (documents, tracker) = self.documents.get_heap_size_with_tracker(tracker);
         let (files, tracker) = self.files.get_heap_size_with_tracker(tracker);
-        let (context, tracker) = self.context.iter().fold(
-            (
-                self.context
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(rift_core::ProjectPath, FileKey)>()),
-                tracker,
-            ),
-            |(bytes, tracker), (path, key)| {
-                let (heap, tracker) = path.get_heap_size_with_tracker(tracker);
-                let (identity, tracker) = key.get_heap_size_with_tracker(tracker);
-                (bytes.saturating_add(heap).saturating_add(identity), tracker)
-            },
-        );
         let (manifests, tracker) = rift_protocol::retained_arc_material(
             &self.manifests,
             tracker,
@@ -406,10 +434,8 @@ impl Inventory {
             [
                 std::mem::size_of::<Self>(),
                 namespace,
-                language,
                 documents,
                 files,
-                context,
                 manifests,
                 paths,
             ]
@@ -420,8 +446,8 @@ impl Inventory {
     }
 }
 
-/// Inputs read by preparation apart from the checked sources. Context files enter by
-/// path and captured identity, and Cargo manifests by what they state; a missing identity declines reuse.
+/// Inputs read by preparation apart from the checked sources. Preparation reads the Cargo
+/// manifests of the context alone, which are compared by what they state.
 fn inventory_key(
     input: &ModulePlacementInput<'_>,
     documents: &[&IndexedFile],
@@ -431,19 +457,15 @@ fn inventory_key(
         || input.library().is_some()
         || input.release_version().is_some()
         || !input.dependencies().is_empty()
-        || !input.import_roots().is_empty()
         || !input.modules().is_empty()
         || input.files().len() != documents.len()
-        || !documents.iter().any(|file| {
-            ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
-        })
+        || !documents.iter().any(|file| is_rust(file))
     {
         return None;
     }
     let syntax = input.syntax();
     Some(Arc::new(Inventory {
         namespace: input.namespace().clone(),
-        language: input.language().clone(),
         target: input.rust_target().map(crate::RustTarget::triple),
         limits: [
             syntax.source_bytes_max(),
@@ -452,19 +474,13 @@ fn inventory_key(
         ],
         documents: documents
             .iter()
-            .map(|file| (file.path().clone(), checks_source(file)))
+            .map(|file| (file.path().clone(), is_rust(file)))
             .collect(),
         files: input
             .files()
             .iter()
             .map(|file| file.path().clone())
             .collect(),
-        context: input
-            .context_sources()
-            .iter()
-            .filter(|file| manifest_directory(file.path().as_str()).is_none())
-            .map(|file| Some((file.path().clone(), file.identity()?.clone())))
-            .collect::<Option<_>>()?,
         manifests: input.cargo_manifests(),
         build_paths: input.build_paths().map(|paths| {
             paths

@@ -422,7 +422,9 @@ Generations and syntax facts belong to the analyzer revision that wrote them. Th
 server deletes the generations, checkout views, retained commits, and syntax facts of every other
 analyzer revision in the same transaction, so the file holds one revision's seed and the new seed
 reuses the freed pages. A server of another revision that keeps running writes its rows again;
-the next server start or `rift index compact` deletes them.
+the next server start or `rift index compact` deletes them. A newer save of a file replaces the
+facts of its earlier saves in the same checkout. `rift index compact` also deletes the facts of
+saved files that no stored generation holds.
 
 A registered syntax provider's facts are saved by source identity, analyzer revision, language,
 syntax bounds, and whether the provider treats the path as a declaration file. Worktrees

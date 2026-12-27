@@ -274,18 +274,22 @@ impl RepositoryView {
         published
     }
 
-    /// Makes `generation` the head of this checkout.
+    /// Makes `generation` the head of this checkout, and moves the projections stored as
+    /// served by it.
     pub(super) fn select_generation(
         &self,
         tx: &Transaction<'_>,
         generation: i64,
     ) -> rusqlite::Result<()> {
-        tx.execute(
+        let former = self.current(tx)?.map(|head| head.id);
+        let view = tx.query_row(
             "INSERT INTO repo_views(scope,registration,generation) VALUES(?1,?2,?3)
-            ON CONFLICT(scope,registration) DO UPDATE SET generation=excluded.generation",
+            ON CONFLICT(scope,registration) DO UPDATE SET generation=excluded.generation
+            RETURNING id",
             params![self.scope.as_ref(), self.registration, generation],
+            |row| row.get(0),
         )?;
-        Ok(())
+        crate::repository_lexical::follow(tx, view, former, generation)
     }
 
     /// The head a publication with no change over it renames instead of adding a row:

@@ -1,0 +1,483 @@
+//! The rows a Rust preparation keeps from the publication before. Every update in these
+//! tests is also compared with a whole preparation where it is made (`prepare_rust`).
+
+use std::sync::Arc;
+
+use rift_core::ProjectPath;
+
+use super::{
+    Draws, assert_same_uses, project_with_metadata, rust_preparation, source_file, static_outputs,
+};
+use crate::{IndexedFile, PackageSource, WorkspaceSemantics};
+
+type Text = (&'static str, &'static str);
+
+const APP: Text = (
+    "Cargo.toml",
+    "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+);
+
+/// The tree an edit starts from.
+const TREE: &[Text] = &[
+    (
+        "src/lib.rs",
+        "macro_rules! twice { ($x:expr) => { $x + $x }; }\n#[macro_use]\nmod macros;\n\
+         pub mod a;\npub mod b;\npub mod user;\n",
+    ),
+    (
+        "src/macros.rs",
+        "macro_rules! thrice { ($x:expr) => { $x + $x + $x }; }\n",
+    ),
+    (
+        "src/a.rs",
+        "pub struct Item;\npub fn make() -> Item { Item }\n",
+    ),
+    (
+        "src/b.rs",
+        "use crate::a::Item;\nimpl Item { pub fn go(&self) -> u8 { 1 } }\npub use crate::a::*;\n",
+    ),
+    (
+        "src/user.rs",
+        "pub use crate::a::make;\npub fn run() -> u8 { crate::b::make().go() }\n",
+    ),
+    ("tests/common/mod.rs", "pub fn shared() {}\n"),
+    (
+        "tests/one.rs",
+        "mod common;\nfn one() { common::shared(); }\n",
+    ),
+    (
+        "tests/two.rs",
+        "mod common;\nfn two() { common::shared(); }\n",
+    ),
+];
+
+/// One edit of [`TREE`]: the files with another text, `None` where the file goes, and the
+/// files whose rows are read again.
+struct Edit {
+    name: &'static str,
+    files: &'static [(&'static str, Option<&'static str>)],
+    read_again: &'static [&'static str],
+}
+
+const EDITS: &[Edit] = &[
+    Edit {
+        name: "a function is added",
+        files: &[(
+            "src/a.rs",
+            Some("pub struct Item;\npub fn make() -> Item { Item }\npub fn more() {}\n"),
+        )],
+        read_again: &["src/a.rs"],
+    },
+    Edit {
+        name: "a function a re-export names is renamed",
+        files: &[(
+            "src/a.rs",
+            Some("pub struct Item;\npub fn build() -> Item { Item }\n"),
+        )],
+        read_again: &["src/a.rs"],
+    },
+    Edit {
+        name: "the type of an implementation in another module goes",
+        files: &[("src/a.rs", Some("pub fn make() {}\n"))],
+        read_again: &["src/a.rs"],
+    },
+    Edit {
+        name: "a function above a textual macro moves it",
+        files: &[(
+            "src/lib.rs",
+            Some(
+                "pub fn above() {}\nmacro_rules! twice { ($x:expr) => { $x + $x }; }\n\
+                 #[macro_use]\nmod macros;\npub mod a;\npub mod b;\npub mod user;\n",
+            ),
+        )],
+        read_again: &["src/lib.rs"],
+    },
+    Edit {
+        name: "a function joins the module whose macros the root uses",
+        files: &[(
+            "src/macros.rs",
+            Some("fn helper() {}\nmacro_rules! thrice { ($x:expr) => { $x + $x + $x }; }\n"),
+        )],
+        read_again: &["src/lib.rs", "src/macros.rs"],
+    },
+    Edit {
+        name: "a module line and its file are added",
+        files: &[
+            (
+                "src/user.rs",
+                Some(
+                    "pub mod inner;\npub use crate::a::make;\n\
+                     pub fn run() -> u8 { crate::b::make().go() }\n",
+                ),
+            ),
+            ("src/user/inner.rs", Some("pub fn deep() {}\n")),
+        ],
+        read_again: &["src/user.rs", "src/user/inner.rs"],
+    },
+    Edit {
+        name: "a module file goes",
+        files: &[("src/user.rs", None)],
+        read_again: &["src/lib.rs"],
+    },
+    Edit {
+        name: "a file no module line names is added",
+        files: &[("src/unnamed.rs", Some("pub fn nowhere() {}\n"))],
+        read_again: &[],
+    },
+    Edit {
+        name: "a module two test targets share gains a function",
+        files: &[(
+            "tests/common/mod.rs",
+            Some("pub fn shared() {}\npub fn also() {}\n"),
+        )],
+        read_again: &["tests/common/mod.rs"],
+    },
+];
+
+/// [`TREE`] with the files of `edit` in place, sorted by path.
+fn edited(tree: &[IndexedFile], edit: &Edit) -> Vec<IndexedFile> {
+    let mut files = tree
+        .iter()
+        .filter(|file| {
+            !edit
+                .files
+                .iter()
+                .any(|(path, _)| *path == file.path().as_str())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    files.extend(
+        edit.files
+            .iter()
+            .filter_map(|(path, text)| Some(source_file(path, (*text)?))),
+    );
+    files.sort_by(|left, right| left.path().cmp(right.path()));
+    files
+}
+
+fn build(
+    files: &[IndexedFile],
+    manifests: &[Text],
+    revision: u64,
+    previous: Option<&WorkspaceSemantics>,
+) -> WorkspaceSemantics {
+    let paths = manifests
+        .iter()
+        .map(|(path, _)| ProjectPath::new(*path).expect("manifest path"))
+        .collect::<Vec<_>>();
+    let metadata = paths
+        .iter()
+        .zip(manifests)
+        .map(|(path, (_, text))| PackageSource::new(path, text))
+        .collect::<Vec<_>>();
+    let files = files.iter().collect::<Vec<_>>();
+    project_with_metadata(&files, &metadata, revision, previous)
+}
+
+fn tree(texts: &[Text]) -> Vec<IndexedFile> {
+    let mut files = texts
+        .iter()
+        .map(|(path, text)| source_file(path, text))
+        .collect::<Vec<_>>();
+    files.sort_by(|left, right| left.path().cmp(right.path()));
+    files
+}
+
+fn assert_equals_cold(warm: &WorkspaceSemantics, cold: &WorkspaceSemantics, name: &str) {
+    assert_eq!(warm.graph().records(), cold.graph().records(), "{name}");
+    assert_eq!(warm.graph().edges(), cold.graph().edges(), "{name}");
+    assert_eq!(static_outputs(warm), static_outputs(cold), "{name}");
+    assert_same_uses(warm, cold);
+}
+
+#[test]
+fn an_edit_reads_again_only_the_files_it_touches() {
+    let before = tree(TREE);
+    let first = build(&before, &[APP], 1, None);
+    for edit in EDITS {
+        let after = edited(&before, edit);
+        let warm = build(&after, &[APP], 2, Some(&first));
+        let cold = build(&after, &[APP], 2, None);
+        assert_equals_cold(&warm, &cold, edit.name);
+        assert_eq!(
+            rust_preparation(&warm).read_again(rust_preparation(&first)),
+            edit.read_again,
+            "{}",
+            edit.name
+        );
+    }
+}
+
+#[test]
+fn an_edit_in_another_language_prepares_no_rust_file() {
+    const OTHERS: [[Text; 3]; 2] = [
+        [
+            ("docs/page.md", "# One\n"),
+            ("settings.json", "{\"on\": true}\n"),
+            ("tool.py", "def one():\n    return 1\n"),
+        ],
+        [
+            ("docs/page.md", "# Two\n"),
+            ("settings.json", "{\"off\": true}\n"),
+            ("tool.py", "def two():\n    return 2\n"),
+        ],
+    ];
+    let rust = tree(TREE);
+    let files = |others: [Text; 3]| {
+        let mut files = rust.clone();
+        files.extend(tree(&others));
+        files
+    };
+    let before = files(OTHERS[0]);
+    let first = build(&before, &[APP], 1, None);
+    for (at, other) in OTHERS[1].into_iter().enumerate() {
+        let mut others = OTHERS[0];
+        others[at] = other;
+        let warm = build(&files(others), &[APP], 2, Some(&first));
+        assert!(
+            rust_preparation(&warm).shares_preparation(rust_preparation(&first)),
+            "{}",
+            other.0
+        );
+    }
+}
+
+#[test]
+fn a_feature_reads_again_the_files_of_its_own_package() {
+    const FILES: &[Text] = &[
+        (
+            "a/src/lib.rs",
+            "#[cfg(feature = \"extra\")]\npub mod gated;\npub fn one() {}\n",
+        ),
+        ("a/src/gated.rs", "pub fn two() {}\n"),
+        ("b/src/lib.rs", "pub mod part;\n"),
+        ("b/src/part.rs", "pub fn three() {}\n"),
+    ];
+    const B: Text = ("b/Cargo.toml", "[package]\nname = 'b'\nversion = '0.1.0'\n");
+    let off = (
+        "a/Cargo.toml",
+        "[package]\nname = 'a'\nversion = '0.1.0'\n[features]\nextra = []\n",
+    );
+    let on = (
+        "a/Cargo.toml",
+        "[package]\nname = 'a'\nversion = '0.1.0'\n[features]\ndefault = ['extra']\nextra = []\n",
+    );
+    let files = tree(FILES);
+    let first = build(&files, &[off, B], 1, None);
+    let warm = build(&files, &[on, B], 2, Some(&first));
+    let cold = build(&files, &[on, B], 2, None);
+    assert_equals_cold(&warm, &cold, "a feature");
+    assert_eq!(
+        rust_preparation(&warm).read_again(rust_preparation(&first)),
+        ["a/src/gated.rs", "a/src/lib.rs"]
+    );
+}
+
+#[test]
+fn a_declaration_edit_after_a_body_edit_reads_again_both_files() {
+    let before = tree(TREE);
+    let first = build(&before, &[APP], 1, None);
+    let body = edited(
+        &before,
+        &Edit {
+            name: "a body",
+            files: &[(
+                "src/a.rs",
+                Some("pub struct Item;\npub fn make() -> Item { let _x = 1; Item }\n"),
+            )],
+            read_again: &[],
+        },
+    );
+    let second = build(&body, &[APP], 2, Some(&first));
+    assert!(rust_preparation(&second).shares_anchors(rust_preparation(&first)));
+    let added = edited(
+        &body,
+        &Edit {
+            name: "a function",
+            files: &[("src/macros.rs", Some("pub fn helper() {}\n"))],
+            read_again: &[],
+        },
+    );
+    let third = build(&added, &[APP], 3, Some(&second));
+    let cold = build(&added, &[APP], 3, None);
+    assert_equals_cold(&third, &cold, "a declaration after a body");
+    let again = rust_preparation(&third).read_again(rust_preparation(&second));
+    assert!(again.contains(&"src/a.rs") && again.contains(&"src/macros.rs"));
+    assert!(!again.contains(&"tests/one.rs"));
+}
+
+/// The texts one file of a tree can have, `None` where the file is absent.
+const CHAIN: &[(&str, &[Option<&str>])] = &[
+    (
+        "src/lib.rs",
+        &[
+            Some(
+                "macro_rules! make { ($n:ident) => { pub fn $n() {} }; }\npub mod a;\npub mod b;\nmod data;\n",
+            ),
+            Some("#[macro_use]\nmod macros;\npub mod a;\npub mod b;\npub use b::*;\n"),
+            Some("pub fn top() {}\n#[macro_use]\nmod macros;\npub mod b;\npub mod a;\n"),
+            Some("pub mod a;\n#[path = \"data.json\"]\nmod data;\npub use a::Item as Thing;\n"),
+            Some("pub mod a;\n#[cfg(feature = \"extra\")]\npub mod b;\n"),
+        ],
+    ),
+    (
+        "src/macros.rs",
+        &[
+            Some("macro_rules! make { ($n:ident) => { pub fn $n() {} }; }\n"),
+            Some("fn first() {}\nmacro_rules! make { ($n:ident) => { pub fn $n() {} }; }\n"),
+            Some("macro_rules! other { () => {}; }\n"),
+            None,
+        ],
+    ),
+    (
+        "src/a.rs",
+        &[
+            Some("pub struct Item;\nmake!(built);\n"),
+            Some("pub enum Item {}\npub fn plain() {}\n"),
+            Some("pub use crate::b::Other as Item;\nthread_local! { static HELD: u8 = 1; }\n"),
+            Some("pub mod nested;\npub struct Item;\n"),
+        ],
+    ),
+    (
+        "src/a/nested.rs",
+        &[
+            Some("impl super::Item { pub fn go(&self) {} }\n"),
+            None,
+            Some("use crate::a::Item;\nimpl Item { pub fn stay(&self) {} }\npub struct Deep;\n"),
+        ],
+    ),
+    (
+        "src/b.rs",
+        &[
+            Some("pub struct Other;\nuse crate::a::Item;\nimpl Item { pub fn from_b() {} }\n"),
+            Some("pub use crate::a::*;\npub struct Other;\n"),
+            Some("pub use crate::a::Item;\n"),
+            Some("fn private() {}\nuse private as Item;\n"),
+            None,
+        ],
+    ),
+    (
+        "src/data.json",
+        &[Some("{\"on\": true}\n"), Some("{\"off\": true}\n"), None],
+    ),
+    (
+        "tests/common/mod.rs",
+        &[
+            Some("pub fn shared() {}\n"),
+            Some("pub mod part;\npub fn shared() {}\n"),
+            None,
+        ],
+    ),
+    ("tests/common/part.rs", &[Some("pub fn part() {}\n"), None]),
+    ("tests/one.rs", &[Some("mod common;\n"), None]),
+    (
+        "tests/two.rs",
+        &[Some("mod common;\n"), Some("fn two() {}\n")],
+    ),
+];
+
+const CHAIN_MANIFESTS: &[&str] = &[
+    "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+    "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[features]\ndefault = ['extra']\nextra = []\n",
+    "[package]\nname = 'app'\nversion = '0.1.0'\n[features]\nextra = []\n",
+    "[package]\nname = 'renamed'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+];
+
+/// Unlike the module chain of the parent, every text is parsed once and stays held, so an
+/// unchanged file keeps its rows from one publication to the next.
+#[test]
+fn a_chain_of_edits_keeps_the_rows_a_whole_preparation_reads() {
+    const LAST_REVISION: u64 = 161;
+    let texts = CHAIN
+        .iter()
+        .map(|(path, texts)| {
+            texts
+                .iter()
+                .map(|text| text.map(|text| source_file(path, text)))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let publish =
+        |manifest: usize, chosen: &[usize], revision, previous: Option<&WorkspaceSemantics>| {
+            let files = texts
+                .iter()
+                .zip(chosen)
+                .filter_map(|(texts, &at)| texts[at].clone())
+                .collect::<Vec<_>>();
+            build(
+                &files,
+                &[("Cargo.toml", CHAIN_MANIFESTS[manifest])],
+                revision,
+                previous,
+            )
+        };
+    let (mut manifest, mut chosen) = (0_usize, vec![0_usize; CHAIN.len()]);
+    let mut draws = Draws(0x2545_F491_4F6C_DD1D);
+    let mut previous = publish(manifest, &chosen, 1, None);
+    let (mut kept, mut read) = (0_usize, 0_usize);
+    for revision in 2..=LAST_REVISION {
+        let at = draws.below(CHAIN.len());
+        let (path, texts) = CHAIN[at];
+        chosen[at] = (chosen[at] + 1 + draws.below(texts.len() - 1)) % texts.len();
+        let mut name = format!("revision {revision}: {path} takes text {}", chosen[at]);
+        if draws.below(8) == 0 {
+            manifest =
+                (manifest + 1 + draws.below(CHAIN_MANIFESTS.len() - 1)) % CHAIN_MANIFESTS.len();
+            name.push_str(" beside another manifest");
+        }
+        let warm = publish(manifest, &chosen, revision, Some(&previous));
+        let cold = publish(manifest, &chosen, revision, None);
+        assert_equals_cold(&warm, &cold, &name);
+        let again = rust_preparation(&warm).read_again(rust_preparation(&previous));
+        read += again.len();
+        kept += usize::from(!again.contains(&"src/a.rs"));
+        previous = warm;
+    }
+    assert!(read > 0 && kept > 0, "read {read}, kept {kept}");
+}
+
+/// A file in which a macro makes a function is as it was when another file changes, so an
+/// edit in another language builds no Rust table.
+#[test]
+fn a_function_a_macro_makes_leaves_the_rust_tables_of_the_last_publication() {
+    const RUST: [Text; 2] = [
+        (
+            "src/lib.rs",
+            "pub mod made;\npub fn run() { made::first(); }\n",
+        ),
+        (
+            "src/made.rs",
+            "macro_rules! make { ($name:ident) => { pub fn $name() {} }; }\nmake!(first);\n",
+        ),
+    ];
+    let rust = tree(&RUST);
+    let with = |tool: &'static str| {
+        let mut files = rust.clone();
+        files.extend(tree(&[("tool.py", tool)]));
+        files
+    };
+    let first = build(&with("def one():\n    return 1\n"), &[APP], 1, None);
+    let edited = with("def one():\n    return 2\n");
+    let warm = build(&edited, &[APP], 2, Some(&first));
+    let cold = build(&edited, &[APP], 2, None);
+    assert_equals_cold(&warm, &cold, "an edit of tool.py");
+    let made = ProjectPath::new("src/made.rs").expect("a path");
+    let generated = |view: &WorkspaceSemantics| {
+        let held = &view.captured_sources.files[&made].generated;
+        Arc::clone(held.as_ref().expect("a macro made a function"))
+    };
+    assert!(Arc::ptr_eq(&generated(&first), &generated(&warm)));
+    let replay = warm.static_resolution.replay.as_deref().expect("a record");
+    assert!(!replay.built_rust_namespaces);
+
+    let mut renamed = edited;
+    let file = renamed.iter_mut().find(|file| *file.path() == made);
+    *file.expect("the file of the macro") = source_file(
+        "src/made.rs",
+        "macro_rules! make { ($name:ident) => { pub fn $name() {} }; }\nmake!(second);\n",
+    );
+    let after = build(&renamed, &[APP], 3, Some(&warm));
+    let cold = build(&renamed, &[APP], 3, None);
+    assert_equals_cold(&after, &cold, "another name of the function a macro makes");
+    assert!(!Arc::ptr_eq(&generated(&warm), &generated(&after)));
+}

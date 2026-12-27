@@ -832,6 +832,122 @@ impl ReadService {
         changes: &PathChanges,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
+        self.rebuilt_by(changes, None, &|| {
+            self.index.rebuilt_cancellable(changes, cancelled)
+        })
+    }
+
+    /// Rebuilds the named paths of a complete snapshot as [`Self::rebuilt_cancellable`]
+    /// does, sharing what this snapshot derived and built for every other file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] as [`Self::rebuilt_cancellable`] does.
+    pub fn edited_cancellable(
+        &self,
+        changes: &PathChanges,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        self.rebuilt_by(changes, None, &|| {
+            self.index.edited_cancellable(changes, cancelled)
+        })
+    }
+
+    /// Rebuilds the paths `changes` names as [`Self::edited_cancellable`] does, under
+    /// `source_policy`, whose ignore files read otherwise than this snapshot's. `changes`
+    /// names every path that `source_policy` hides or shows and this snapshot does not.
+    ///
+    /// The rebuilt snapshot awaits a new read of the dependency context, because the hidden
+    /// and shown files may be the first or the last of a language.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] as [`Self::rebuilt_cancellable`] does.
+    pub fn edited_under_cancellable(
+        &self,
+        changes: &PathChanges,
+        source_policy: Arc<WorkspaceSourcePolicy>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        self.rebuilt_by(changes, Some(source_policy), &|| {
+            self.index.edited_cancellable(changes, cancelled)
+        })
+    }
+
+    /// Rebuilds as [`Self::edited_cancellable`] does over the base of `laid`, an index an
+    /// earlier snapshot of this checkout was laid over a new base as, or folded into. The
+    /// edit builds on `laid` itself while that holds the tree of this snapshot. A base
+    /// derived under other inputs is left aside.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] as [`Self::rebuilt_cancellable`] does.
+    pub fn edited_as_cancellable(
+        &self,
+        laid: &Arc<WorkspaceIndex>,
+        changes: &PathChanges,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
+        self.rebuilt_by(changes, None, &|| {
+            if self.holds_tree_of(laid) {
+                return laid.edited_cancellable(changes, cancelled);
+            }
+            match self
+                .index
+                .edited_over_cancellable(&base_of(laid), changes, cancelled)?
+            {
+                Some(index) => Ok(index),
+                None => self.index.edited_cancellable(changes, cancelled),
+            }
+        })
+    }
+
+    /// This snapshot of the same tree over the base of `laid`, without a read of a file:
+    /// `laid` itself while that holds the tree of this snapshot. `None` when the base was
+    /// derived under other inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] as [`Self::rebuilt_cancellable`] does.
+    pub fn relaid_as(
+        &self,
+        laid: &Arc<WorkspaceIndex>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Self>, RiftError> {
+        let index = if self.holds_tree_of(laid) {
+            Arc::clone(laid)
+        } else {
+            match self.index.relaid_over(&base_of(laid), cancelled)? {
+                Some(index) => Arc::new(index),
+                None => return Ok(None),
+            }
+        };
+        Ok(Some(Self {
+            revisions: captured_revisions(&index),
+            index,
+            revision: self.revision.clone(),
+            source_state: self.source_state.clone(),
+            history: self.history.clone(),
+            source_policy: self.source_policy.clone(),
+            context: Arc::clone(&self.context),
+            awaited_context: self.awaited_context.clone(),
+            dependency_configuration: self.dependency_configuration.clone(),
+            stored_history: self.carried_history(),
+            captured_edges: OnceLock::new(),
+        }))
+    }
+
+    /// Whether `laid`, an index of this checkout, answers for the tree of this snapshot.
+    fn holds_tree_of(&self, laid: &WorkspaceIndex) -> bool {
+        laid.tree_revision() == self.index.tree_revision()
+    }
+
+    fn rebuilt_by(
+        &self,
+        changes: &PathChanges,
+        moved_policy: Option<Arc<WorkspaceSourcePolicy>>,
+        build: &dyn Fn() -> Result<WorkspaceIndex, RiftError>,
+    ) -> Result<Self, RiftError> {
         let source_policy = self.filesystem_policy("incremental rebuild")?;
         let span = rift_tracing::info_span!(
             "index.build",
@@ -842,14 +958,15 @@ impl ReadService {
             outcome = rift_tracing::empty!(),
         );
         span.in_scope(|| -> Result<Self, RiftError> {
-            let index = self
-                .index
-                .rebuilt_cancellable(changes, cancelled)
-                .inspect_err(|_| {
-                    span.record("outcome", "error");
-                })?;
+            let index = build().inspect_err(|_| {
+                span.record("outcome", "error");
+            })?;
             let revisions = captured_revisions(&index);
-            let awaited_context = self.awaited_context_after(source_policy, changes, &index);
+            let awaited_context = if moved_policy.is_some() {
+                Some(AwaitedContextRead::fresh())
+            } else {
+                self.awaited_context_after(source_policy, changes, &index)
+            };
             let context = Arc::clone(&self.context);
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
@@ -860,7 +977,7 @@ impl ReadService {
                 revision: self.revision.clone(),
                 source_state: self.source_state.clone(),
                 history: self.history.clone(),
-                source_policy: self.source_policy.clone(),
+                source_policy: moved_policy.or_else(|| self.source_policy.clone()),
                 context,
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
@@ -2173,6 +2290,13 @@ pub struct SourceStateSelection {
 struct SourceStateSelectors {
     submodule: Option<String>,
     cached: bool,
+}
+
+/// The base `laid` lies over, or `laid` itself when it holds every file.
+fn base_of(laid: &Arc<WorkspaceIndex>) -> rift_index::WorkspaceBase {
+    laid.base()
+        .cloned()
+        .unwrap_or_else(|| rift_index::WorkspaceBase::new(None, Arc::clone(laid)))
 }
 
 fn captured_revisions(index: &WorkspaceIndex) -> CapturedRevisions {

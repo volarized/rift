@@ -1,5 +1,5 @@
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
@@ -12,21 +12,11 @@ use rift_ranking::{
 };
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 
+use super::live::{Live, Totals};
 use crate::lexical::{
     LexicalDocumentRecord, LexicalMatch, LexicalRanking, repository_lexical_match,
 };
 use crate::repository_generation::{RepositoryRead, RepositoryView};
-
-// Filtering a missing or replaced projection before the window would resurrect a parent.
-pub(super) const LIVE: &str = "WITH RECURSIVE ancestors(id,depth) AS (
-    VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
-    JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
-), ranked AS (
-    SELECT p.path,p.lexical,row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS ordinal
-    FROM ancestors a JOIN repo_paths p ON p.generation=a.id
-), live AS MATERIALIZED (
-    SELECT path,lexical FROM ranked WHERE ordinal=1 AND lexical IS NOT NULL
-)";
 
 impl RepositoryView {
     /// Ranks the rows visible in a historical generation under this policy.
@@ -97,48 +87,25 @@ impl RepositoryRead {
     /// # Errors
     /// Returns a storage error if the vocabulary cannot be read.
     pub fn lexical_frequencies(&self, terms: &BodyTerms) -> Result<FileRowFrequencies, RiftError> {
-        let population = format!(
-            "{LIVE} SELECT v.file_rows,live.lexical FROM live
-            JOIN repo_lexical_projections v ON v.id=live.lexical"
-        );
-        // Probe each candidate's postings by ID. Keep live membership in a set so
-        // the query planner cannot scan every live projection for each candidate.
-        let selected = "WITH matching AS MATERIALIZED (
-                SELECT DISTINCT doc FROM repo_lexical_words
-                WHERE term=?1 AND col='file_content'
-            ) SELECT matching.doc,d.projection FROM matching
-            CROSS JOIN repo_lexical_documents d WHERE d.id=matching.doc";
         self.read("read generation term frequencies", |db| {
-            let mut population = db.prepare_cached(&population)?;
-            let mut live = HashSet::new();
-            let mut rows = 0_u64;
-            let projections = population.query_map([self.generation()], |row| {
-                Ok((count_row(row, 0)?, row.get::<_, i64>(1)?))
-            })?;
-            for entry in projections {
-                let (count, projection) = entry?;
-                rows = rows
-                    .checked_add(count)
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
-                live.insert(projection);
-            }
-
-            let mut statement = db.prepare_cached(selected)?;
+            let live = Live::of(db, self.generation())?;
+            let rows =
+                u64::try_from(live.totals.file_rows).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            // The join order looks up each matched row; no part of it reads every
+            // projection.
+            let mut statement = db.prepare_cached(&format!(
+                "{}, matching AS MATERIALIZED (
+                    SELECT DISTINCT doc FROM repo_lexical_words
+                    WHERE term=?2 AND col='file_content'
+                ) SELECT count(*) FROM matching
+                CROSS JOIN repo_lexical_documents d
+                CROSS JOIN live WHERE d.id=matching.doc AND live.lexical=d.projection",
+                live.with
+            ))?;
             let mut counts = Vec::new();
-            let mut visible = HashSet::new();
             for term in terms.iter() {
-                visible.clear();
-                let postings = statement.query_map([term], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-                })?;
-                for posting in postings {
-                    let (id, projection) = posting?;
-                    if live.contains(&projection) {
-                        visible.insert(id);
-                    }
-                }
                 let count =
-                    u64::try_from(visible.len()).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    statement.query_row(params![live.key, term], |row| count_row(row, 0))?;
                 counts.push((term.to_owned(), count));
             }
             Ok(FileRowFrequencies::new(rows, counts))
@@ -484,23 +451,20 @@ fn ranked(
     phase: QueryPhase,
     path: Option<&ProjectPath>,
 ) -> rusqlite::Result<Vec<Hit>> {
-    let (documents, tokens, complete): (i64, i64, bool) = tx.query_row(
-        &format!(
-            "{LIVE}
-        SELECT coalesce(sum(v.documents),0),coalesce(sum(v.tokens),0),
-        coalesce(sum(v.documents),0)=(SELECT count(*) FROM repo_lexical_documents)
-        FROM live JOIN repo_lexical_projections v ON v.id=live.lexical"
-        ),
-        [generation],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let live = Live::of(tx, generation)?;
+    let Totals {
+        documents, tokens, ..
+    } = live.totals;
     if tokens == 0 {
         return Ok(Vec::new());
     }
-    if complete {
+    let stored: i64 = tx
+        .prepare_cached("SELECT coalesce(sum(documents),0) FROM repo_lexical_projections")?
+        .query_row([], |row| row.get(0))?;
+    if documents == stored {
         // A posting belongs to one path and identity. Only one projection is live per
         // path, so equal posting and document counts prove the entire corpus is live.
-        return native_ranking(tx, generation, query, phase, path);
+        return native_ranking(tx, live, query, phase, path);
     }
     let documents = u64::try_from(documents).map_err(|_| rusqlite::Error::InvalidQuery)?;
     let tokens = u64::try_from(tokens).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -529,7 +493,7 @@ fn ranked(
         }
         let prefix =
             !member.is_phrase() && member.text().chars().count() >= QUERY_PREFIX_ALPHANUMERIC_MIN;
-        let (sql, values) = occurrences(generation, terms, prefix);
+        let (sql, values) = occurrences(live, terms, prefix);
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(values))?;
         while let Some(row) = rows.next()? {
@@ -606,16 +570,17 @@ fn refused(refusal: ScoreRefusal) -> rusqlite::Error {
 
 fn native_ranking(
     tx: &Connection,
-    generation: i64,
+    live: Live,
     query: &ParsedQuery,
     phase: QueryPhase,
     path: Option<&ProjectPath>,
 ) -> rusqlite::Result<Vec<Hit>> {
     let weights = crate::lexical::rank_weights();
     let mut sql = format!(
-        "{LIVE}
+        "{}
         SELECT d.id,live.path,d.identity,d.kind,d.byte_offset,d.byte_length,
-        bm25(repo_lexical_fts,{weights}) AS rank"
+        bm25(repo_lexical_fts,{weights}) AS rank",
+        live.with
     );
     for field in SearchableField::ALL {
         let isolated = crate::lexical::isolated_weights(field);
@@ -630,11 +595,7 @@ fn native_ranking(
     );
     let mut stmt = tx.prepare_cached(&sql)?;
     stmt.query_map(
-        params![
-            generation,
-            query.render(phase),
-            path.map(ProjectPath::as_str)
-        ],
+        params![live.key, query.render(phase), path.map(ProjectPath::as_str)],
         |row| {
             let mut fields = FieldSet::EMPTY;
             for (index, field) in SearchableField::ALL.into_iter().enumerate() {
@@ -672,9 +633,9 @@ fn metadata(row: &rusqlite::Row<'_>) -> rusqlite::Result<LexicalDocumentRecord> 
 // Match a phrase by intersecting its token postings on the same row, column, and starting
 // offset. This preserves overlapping phrases ("a a" in "a a a"). A prefix widens only the
 // final token of its member, exactly as SQLite's quoted-prefix syntax does.
-fn occurrences(generation: i64, terms: Vec<String>, prefix: bool) -> (String, Vec<Value>) {
+fn occurrences(live: Live, terms: Vec<String>, prefix: bool) -> (String, Vec<Value>) {
     let count = terms.len();
-    let mut values = vec![Value::Integer(generation)];
+    let mut values = vec![Value::Integer(live.key)];
     let mut postings = Vec::with_capacity(count);
     for (position, term) in terms.into_iter().enumerate() {
         values.push(Value::Text(term));
@@ -689,7 +650,11 @@ fn occurrences(generation: i64, terms: Vec<String>, prefix: bool) -> (String, Ve
             "SELECT doc,col,offset-{position} AS start FROM repo_lexical_words WHERE {predicate}"
         ));
     }
-    let mut sql = format!("{LIVE}, postings AS ({})", postings.join(" UNION ALL "));
+    let mut sql = format!(
+        "{}, postings AS ({})",
+        live.with,
+        postings.join(" UNION ALL ")
+    );
     if count == 1 {
         sql.push_str(", occurrences AS (SELECT doc,col FROM postings)");
     } else {

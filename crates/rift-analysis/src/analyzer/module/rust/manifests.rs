@@ -116,7 +116,7 @@ impl CargoManifest {
 }
 
 /// The folder of the manifest at `path`; `None` for any other file.
-pub(crate) fn manifest_directory(path: &str) -> Option<&str> {
+fn manifest_directory(path: &str) -> Option<&str> {
     if path == MANIFEST {
         return Some("");
     }

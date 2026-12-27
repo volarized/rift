@@ -2478,7 +2478,7 @@ pub(crate) fn global_export_ranges(
     parser
         .set_language(&grammar)
         .map_err(|_| errors::syntax::facts_kind_invalid().error())?;
-    let (tree, _) = recovery::parse(&mut parser, source)
+    let (tree, _) = recovery::parse(&mut parser, source, None)
         .ok_or_else(|| errors::syntax::facts_structure_invalid().error())?;
     let root = tree.root_node();
     let mut ranges = BTreeSet::new();
@@ -2547,8 +2547,9 @@ pub(crate) fn analyze(
     kinds: &'static EcmaScriptKinds,
     limits: SyntaxLimits,
     source: SyntaxSource<'_>,
+    held: Option<&mut crate::HeldTree>,
 ) -> Result<SyntaxDocument, RiftError> {
-    analyze_included(language, grammar, kinds, limits, source, &[])
+    analyze_ranges(language, grammar, kinds, limits, source, &[], held)
 }
 
 /// Parses original source bytes within ordered ranges supplied by the host grammar.
@@ -2559,6 +2560,18 @@ pub(crate) fn analyze_included(
     limits: SyntaxLimits,
     source: SyntaxSource<'_>,
     ranges: &[tree_sitter::Range],
+) -> Result<SyntaxDocument, RiftError> {
+    analyze_ranges(language, grammar, kinds, limits, source, ranges, None)
+}
+
+fn analyze_ranges(
+    language: &Language,
+    grammar: &tree_sitter::Language,
+    kinds: &'static EcmaScriptKinds,
+    limits: SyntaxLimits,
+    source: SyntaxSource<'_>,
+    ranges: &[tree_sitter::Range],
+    held: Option<&mut crate::HeldTree>,
 ) -> Result<SyntaxDocument, RiftError> {
     if source.text.len() > limits.source_bytes_max() {
         return errors::syntax::source_too_large()
@@ -2572,9 +2585,9 @@ pub(crate) fn analyze_included(
     let parsed = if !ranges.is_empty() {
         parser.parse(source.text, None).map(|tree| (tree, false))
     } else if ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript) {
-        recovery::parse_typescript(&mut parser, source.text, limits)
+        recovery::parse_typescript(&mut parser, source.text, limits, held)
     } else {
-        recovery::parse(&mut parser, source.text)
+        recovery::parse(&mut parser, source.text, held)
     };
     let (tree, recovered) =
         parsed.ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;

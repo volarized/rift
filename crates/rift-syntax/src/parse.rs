@@ -14,7 +14,37 @@ pub(crate) fn document(
     rules: &dyn GrammarRules,
     included: &[Range],
 ) -> Result<SyntaxDocument, RiftError> {
-    let tree = tree(source, limits, grammar, included)?;
+    extracted(
+        &tree(source, limits, grammar, included)?,
+        source,
+        limits,
+        language,
+        rules,
+    )
+}
+
+/// Parses all of `source` as [`document`] does, whole or through the tree `held` keeps.
+pub(crate) fn document_held(
+    source: SyntaxSource<'_>,
+    limits: SyntaxLimits,
+    language: &Language,
+    grammar: &Grammar,
+    rules: &dyn GrammarRules,
+    held: Option<&mut crate::HeldTree>,
+) -> Result<SyntaxDocument, RiftError> {
+    let mut parser = parser(source, limits, grammar, &[])?;
+    let tree = crate::held_tree::parse(&mut parser, source.text, held)
+        .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
+    extracted(&tree, source, limits, language, rules)
+}
+
+fn extracted(
+    tree: &Tree,
+    source: SyntaxSource<'_>,
+    limits: SyntaxLimits,
+    language: &Language,
+    rules: &dyn GrammarRules,
+) -> Result<SyntaxDocument, RiftError> {
     let (syntax_elements, symbols) =
         extract::extract(tree.root_node(), source, limits, language, rules)?;
     Ok(SyntaxDocument::new(
@@ -34,6 +64,18 @@ pub(crate) fn tree(
     grammar: &Grammar,
     included: &[Range],
 ) -> Result<Tree, RiftError> {
+    parser(source, limits, grammar, included)?
+        .parse(source.text, None)
+        .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())
+}
+
+/// The parser of `grammar` over `included` for a source `limits` admit.
+fn parser(
+    source: SyntaxSource<'_>,
+    limits: SyntaxLimits,
+    grammar: &Grammar,
+    included: &[Range],
+) -> Result<Parser, RiftError> {
     limits.admit_source(source)?;
     let mut parser = Parser::new();
     parser.set_language(grammar).map_err(|_| {
@@ -46,9 +88,7 @@ pub(crate) fn tree(
     parser
         .set_included_ranges(included)
         .map_err(|_| errors::syntax::facts_range_invalid().error())?;
-    parser
-        .parse(source.text, None)
-        .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())
+    Ok(parser)
 }
 
 pub(crate) fn kind(grammar: &Grammar, name: &str) -> u16 {

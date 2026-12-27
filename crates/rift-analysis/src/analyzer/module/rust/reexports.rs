@@ -7,7 +7,9 @@ use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{ByteRange, RustKeyword, StaticRustUse};
 
 use super::{
-    LocalDeclarations, macros,
+    file_rows::strings,
+    local_declarations::LocalDeclarations,
+    macros,
     module_scope::{ModuleScope, import_segments},
     requested_path,
 };
@@ -15,6 +17,7 @@ use crate::analyzer::module::SelectedFile;
 
 type Request = (Vec<String>, macros::Export);
 
+#[derive(Clone, Debug)]
 pub(super) struct Glob {
     namespace: Vec<String>,
     file: ProjectPath,
@@ -31,6 +34,37 @@ pub(super) struct Globs {
     shadows: BTreeSet<Shadow>,
 }
 
+/// The public imports of one file, and the names its private ones bind beside its globs.
+#[derive(Debug, Default)]
+pub(super) struct Imports {
+    pub(super) requested: Vec<Request>,
+    globs: Vec<Glob>,
+    shadows: BTreeSet<Shadow>,
+}
+
+impl Imports {
+    pub(super) fn heap_bytes(&self) -> usize {
+        let requested = self
+            .requested
+            .iter()
+            .map(|(module, (_, _, name, target, _))| {
+                strings(module.iter().chain(target)) + name.len() + size_of::<Request>()
+            });
+        let globs = self
+            .globs
+            .iter()
+            .map(|glob| strings(glob.namespace.iter().chain(&glob.target)) + size_of::<Glob>());
+        let shadows = self
+            .shadows
+            .iter()
+            .map(|(module, name)| strings(module) + name.len() + size_of::<Shadow>());
+        requested
+            .chain(globs)
+            .chain(shadows)
+            .fold(0, usize::saturating_add)
+    }
+}
+
 /// A module and a name a private import binds in it.
 pub(super) type Shadow = (Vec<String>, String);
 
@@ -42,6 +76,18 @@ impl Globs {
     /// The public glob imports held.
     pub(super) const fn members(&self) -> usize {
         self.members.len()
+    }
+
+    /// Adds the glob imports of a file. `shadowed` hears each name a private import binds
+    /// that was not held.
+    pub(super) fn join(&mut self, imports: &Imports, mut shadowed: impl FnMut(&Shadow)) {
+        self.members.extend(imports.globs.iter().cloned());
+        for shadow in &imports.shadows {
+            if !self.shadows.contains(shadow) {
+                shadowed(shadow);
+                self.shadows.insert(shadow.clone());
+            }
+        }
     }
 
     /// Takes back the public glob imports added past the first `members`.
@@ -61,27 +107,32 @@ impl Globs {
     }
 }
 
-/// Ordinary imports use the same authored module scopes as declarations. `shadowed`
-/// hears each name a private import binds that `globs` did not hold.
-pub(super) fn collect(
+/// Ordinary imports use the same authored module scopes as declarations.
+pub(super) fn imports(
     file: &SelectedFile<'_>,
     namespace: &[String],
     anchors: &BTreeMap<String, SymbolAddress>,
-    requested: &mut Vec<Request>,
-    globs: &mut Globs,
-    mut shadowed: impl FnMut(&Shadow),
-) {
+) -> Imports {
+    let mut imports = Imports::default();
     let Some(facts) = file.syntax.static_facts() else {
-        return;
+        return imports;
     };
     let Some(scopes) = file.syntax.scope() else {
-        return;
+        return imports;
     };
     let module_scope = ModuleScope::new(file, namespace, anchors);
-    // Items with unknown macro effects in a module scope; blocks never hold a module's use.
+    // Items in a module scope that a macro can replace; blocks never hold a module's use. An
+    // attribute that expands to nothing, like `deprecated`, `expect`, `rustfmt::skip` or a
+    // conditional `doc`, leaves the item as written. A `cfg` it holds decides the item later.
     let barriers = facts
         .rust_macro_barriers()
         .iter()
+        .filter(|barrier| {
+            barrier.expands
+                || barrier
+                    .prelude
+                    .intersects(rift_syntax::RustPreludeMacros::ALL)
+        })
         .filter(|barrier| module_scope.module_of(barrier.scope).is_some())
         .map(|barrier| barrier.item)
         .collect::<Vec<_>>();
@@ -109,7 +160,7 @@ pub(super) fn collect(
             .map(|_| visibility);
         if imported.glob {
             glob_modules.insert(imported.scope);
-            globs.members.push(Glob {
+            imports.globs.push(Glob {
                 namespace: module.to_vec(),
                 file: file.path.clone(),
                 range: *range,
@@ -120,7 +171,7 @@ pub(super) fn collect(
             if RustKeyword::Placeholder.matches(&name) {
                 continue;
             }
-            requested.push((
+            imports.requested.push((
                 module.to_vec(),
                 (file.path.clone(), *range, name, target, restriction),
             ));
@@ -136,13 +187,10 @@ pub(super) fn collect(
             module_scope.module_of(imported.scope),
             module_scope.name(file.source, imported),
         ) {
-            let shadow = (module.to_vec(), name);
-            if !globs.shadows.contains(&shadow) {
-                shadowed(&shadow);
-                globs.shadows.insert(shadow);
-            }
+            imports.shadows.insert((module.to_vec(), name));
         }
     }
+    imports
 }
 
 /// The module item that writes `imported`, unless macro expansion may change it.
@@ -167,47 +215,56 @@ fn written_item<'a>(
 
 /// Expand local globs into ordinary requests so visibility, admission and ambiguity
 /// checks remain identical for explicit and glob reexports.
+#[rift_tracing::timed("analysis.rust_expand_globs", component = "analysis")]
 pub(super) fn expand(
     globs: &Globs,
-    declarations: &LocalDeclarations<'_>,
+    declarations: &mut LocalDeclarations<'_, '_, '_>,
     requested: &mut Vec<Request>,
     work: &mut usize,
-    work_max: usize,
 ) -> Option<()> {
-    let mut candidates = declarations
-        .by_path
-        .keys()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mut explicit = requested
-        .iter()
-        .map(|(module, (_, _, name, _, _))| (module.clone(), name.clone()))
-        .collect::<BTreeSet<_>>();
-    explicit.extend(globs.shadows.iter().cloned());
+    let mut explicit = globs.shadows.clone();
+    // The names each module gained since its globs were visited last.
+    let mut gained = BTreeMap::<Vec<String>, BTreeSet<String>>::new();
     for (module, (_, _, name, _, _)) in requested.iter() {
-        let mut path = module.clone();
-        path.push(name.clone());
-        candidates.insert(path);
+        explicit.insert((module.clone(), name.clone()));
+        gained
+            .entry(module.clone())
+            .or_default()
+            .insert(name.clone());
     }
+    let targets = globs
+        .members
+        .iter()
+        .map(|glob| requested_path(&glob.namespace, &glob.target))
+        .collect::<Vec<_>>();
+    let mut naming = BTreeMap::<&[String], Vec<usize>>::new();
+    for (index, target) in targets.iter().enumerate() {
+        if let Some(target) = target {
+            naming.entry(target).or_default().push(index);
+        }
+    }
+    // Every glob takes the declarations of its module once. After that only a module that
+    // gained a name has something new for the globs that name it, and each glob takes a
+    // name once, so a cycle of globs ends.
+    let mut visited = naming.values().flatten().copied().collect::<BTreeSet<_>>();
     let mut seen = BTreeSet::new();
-    for _ in 0..=globs.members.len() {
-        let mut added = Vec::new();
-        for (index, glob) in globs.members.iter().enumerate() {
-            let Some(target) = requested_path(&glob.namespace, &glob.target) else {
+    let mut first = true;
+    while !visited.is_empty() {
+        let mut added = BTreeMap::<Vec<String>, BTreeSet<String>>::new();
+        for index in visited {
+            let (Some(glob), Some(Some(module))) = (globs.members.get(index), targets.get(index))
+            else {
                 continue;
             };
-            for path in candidates.range(target.clone()..) {
-                *work = work.checked_add(1)?;
-                if *work > work_max {
-                    return None;
-                }
-                if !path.starts_with(&target) {
-                    break;
-                }
-                if path.len() != target.len() + 1 {
-                    continue;
-                }
-                let name = path.last()?.clone();
+            let gained = gained.get(module);
+            declarations.charge(work, gained.map_or(0, BTreeSet::len).checked_add(1)?)?;
+            let mut names = if first {
+                declarations.members(module, work)?
+            } else {
+                BTreeSet::new()
+            };
+            names.extend(gained.into_iter().flatten().cloned());
+            for name in names {
                 if explicit.contains(&(glob.namespace.clone(), name.clone()))
                     || !seen.insert((index, name.clone()))
                 {
@@ -215,25 +272,24 @@ pub(super) fn expand(
                 }
                 let mut target = glob.target.clone();
                 target.push(name.clone());
+                added
+                    .entry(glob.namespace.clone())
+                    .or_default()
+                    .insert(name.clone());
                 requested.push((
                     glob.namespace.clone(),
-                    (
-                        glob.file.clone(),
-                        glob.range,
-                        name.clone(),
-                        target,
-                        glob.visibility,
-                    ),
+                    (glob.file.clone(), glob.range, name, target, glob.visibility),
                 ));
-                let mut path = glob.namespace.clone();
-                path.push(name);
-                added.push(path);
             }
         }
-        if added.is_empty() {
-            break;
-        }
-        candidates.extend(added);
+        visited = added
+            .keys()
+            .filter_map(|module| naming.get(module.as_slice()))
+            .flatten()
+            .copied()
+            .collect();
+        gained = added;
+        first = false;
     }
     Some(())
 }
@@ -246,9 +302,11 @@ pub(super) fn work_max(limits: rift_syntax::SyntaxLimits) -> Option<usize> {
 }
 
 /// Qualifies literal macro exports at the file module where they were requested.
-pub(super) fn qualify(namespace: &[String], exports: Vec<macros::Export>) -> Vec<Request> {
+pub(super) fn qualify(
+    namespace: &[String],
+    exports: &[macros::Export],
+) -> impl Iterator<Item = Request> {
     exports
-        .into_iter()
-        .map(|export| (namespace.to_vec(), export))
-        .collect()
+        .iter()
+        .map(|export| (namespace.to_vec(), export.clone()))
 }

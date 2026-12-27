@@ -1573,6 +1573,51 @@ fn package_publishes_restricted_reexports_in_nested_inline_rust_modules() {
 }
 
 #[test]
+fn package_rust_reexports_survive_attributes_that_expand_nothing() {
+    let statement = "pub(super) use ffi::Counter;";
+    let analyze = |attribute: &str| {
+        let source = format!(
+            "mod aead {{ mod aes {{ mod ffi {{ pub(crate) struct Counter; }} \
+             {attribute} {statement} }} }}"
+        );
+        analyze_rust_root(vec![("src/lib.rs", source.as_str())], MANIFEST)
+    };
+    for attribute in [
+        "#[cfg_attr(docsrs, doc(cfg(feature = \"std\")))]",
+        "#[cfg_attr(docsrs, doc(cfg(feature = \"std\")))] #[doc(inline)]",
+        "#[cfg_attr(docsrs, doc(hidden))]",
+        "#[deprecated]",
+        "#[expect(unused_imports)]",
+        "#[rustfmt::skip]",
+        "#[cfg_attr(all(), cfg(all()))]",
+    ] {
+        assert_nested_rust_reexport(
+            &analyze(attribute),
+            "aead/aes",
+            "Counter",
+            "pub(super)",
+            statement,
+        );
+    }
+    // An unknown attribute macro can replace the import, and a false `cfg` removes it.
+    for attribute in [
+        "#[custom]",
+        "#[cfg_attr(docsrs, custom)]",
+        "#[cfg_attr(all(), cfg(any()))]",
+    ] {
+        let alias = format!("{ROOT}/aead/aes#Counter");
+        assert!(
+            analyze(attribute)
+                .publication()
+                .edges
+                .iter()
+                .all(|edge| edge.from.as_str() != alias),
+            "{attribute}"
+        );
+    }
+}
+
+#[test]
 fn package_rust_reexports_keep_same_names_in_distinct_inline_and_file_modules() {
     let source = r"
 mod aead {

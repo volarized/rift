@@ -504,6 +504,21 @@ impl DocumentPlacement {
         self
     }
 
+    /// Whether `other` places the declarations of this source unit as this placement does,
+    /// whatever aliases either of them holds.
+    #[must_use]
+    pub fn places_alike(&self, other: &Self) -> bool {
+        self.origin == other.origin
+            && self.unit == other.unit
+            && self.identity_path == other.identity_path
+            && self.identity_anchors == other.identity_anchors
+            && self.scoped_identity_anchors == other.scoped_identity_anchors
+            && self.module == other.module
+            && self.module_path == other.module_path
+            && self.logical_declarations == other.logical_declarations
+            && self.rust_replaced_scopes == other.rust_replaced_scopes
+    }
+
     /// The explicit aliases declared by this source unit.
     #[must_use]
     pub fn aliases(&self) -> &[PlacedAlias] {

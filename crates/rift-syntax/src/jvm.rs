@@ -102,6 +102,25 @@ struct JvmSyntaxProvider {
     language: Language,
 }
 
+impl JvmSyntaxProvider {
+    /// Analyzes `source`, parsed whole or through the tree `held` keeps.
+    fn analyze_with(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+        held: Option<&mut crate::HeldTree>,
+    ) -> Result<SyntaxDocument, RiftError> {
+        crate::parse::document_held(
+            source,
+            limits,
+            &self.language,
+            self.jvm.grammar(),
+            &Rules::new(self.jvm),
+            held,
+        )
+    }
+}
+
 impl SyntaxProvider for JvmSyntaxProvider {
     fn language(&self) -> &Language {
         &self.language
@@ -112,14 +131,16 @@ impl SyntaxProvider for JvmSyntaxProvider {
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
     ) -> Result<SyntaxDocument, RiftError> {
-        crate::parse::document(
-            source,
-            limits,
-            &self.language,
-            self.jvm.grammar(),
-            &Rules::new(self.jvm),
-            &[],
-        )
+        self.analyze_with(source, limits, None)
+    }
+
+    fn analyze_held(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+        held: &mut crate::HeldTree,
+    ) -> Result<SyntaxDocument, RiftError> {
+        self.analyze_with(source, limits, Some(held))
     }
 
     fn syntax_element_kinds(&self, kind: &str) -> Vec<SyntaxKind> {

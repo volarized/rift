@@ -18,10 +18,14 @@ use rift_syntax::{
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
+use self::file_rows::FileRows;
+use self::local_declarations::{LocalDeclaration, LocalDeclarations};
 use crate::ModulePlacementInput;
 
 pub(super) mod configuration;
+pub(super) mod file_rows;
 mod implementations;
+mod local_declarations;
 mod macro_methods;
 mod macro_types;
 mod macros;
@@ -34,7 +38,7 @@ mod shared;
 mod thread_locals;
 
 pub(crate) use manifest_changes::{CargoTargets, ManifestChanges};
-pub(crate) use manifests::{CargoManifest, CargoManifests, manifest_directory};
+pub(crate) use manifests::{CargoManifest, CargoManifests};
 pub(crate) use shared::SharedRustModule;
 
 pub(crate) use module_scope::file_scope;
@@ -89,6 +93,15 @@ pub(super) fn prepare(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
 ) -> super::PreparedModule {
+    prepare_with(input, selected, &mut FileRows::default())
+}
+
+/// [`prepare`] with the rows of each file `rows` still holds from the publication before.
+pub(super) fn prepare_with(
+    input: &ModulePlacementInput<'_>,
+    selected: &[super::SelectedFile<'_>],
+    rows: &mut FileRows<'_>,
+) -> super::PreparedModule {
     let Some(inventory) = selected_inventory(selected) else {
         return super::PreparedModule::default();
     };
@@ -104,6 +117,7 @@ pub(super) fn prepare(
         (&inventory, &originals),
         (&configurations, &crate_preludes),
         (assigned, pending, targets, walks),
+        rows,
     ) else {
         return super::PreparedModule::default();
     };
@@ -117,13 +131,13 @@ pub(super) fn prepare(
         mut binding_dependents,
         ..
     } = walk;
-    let admitted = module_admission(&configurations, &inventory, &declaring, assigned.len());
+    let admitted = module_admission(&declaring, assigned.len());
     let Some(mut shared_rust_modules) = routes.projections(
         input,
         (&inventory, &originals, &assigned),
         (&configurations, &crate_preludes),
         &admitted,
-        &mut files,
+        (&mut files, &mut *rows),
     ) else {
         return super::PreparedModule::default();
     };
@@ -132,7 +146,7 @@ pub(super) fn prepare(
         projected,
         (&inventory, &originals),
         (&configurations, &crate_preludes),
-        &mut files,
+        (&mut files, &mut *rows),
     );
     let covered = covered(&assigned, &projected);
     let projected_files = projected.keys().cloned().collect::<Vec<_>>();
@@ -145,12 +159,12 @@ pub(super) fn prepare(
         &configurations,
         &admitted,
         (&shared_rust_modules, &kept),
-        &mut files.anchors,
+        (&mut files.anchors, &mut *rows),
     );
     walks.manifest_dependents(covered.keys(), &mut binding_dependents);
     let mut prepared = super::PreparedModule {
         binding_dependents: std::sync::Arc::new(binding_dependents),
-        outside_modules: walks.outside_modules(input, &inventory, &originals, &covered),
+        outside_modules: walks.outside_modules(input, (&inventory, &originals), &covered, rows),
         rust_crates: walks.charged(file_crates(&assigned, &shared_rust_modules, &kept)),
         anchors: files.anchors,
         rust_macro_items: files.macro_items,
@@ -167,8 +181,9 @@ pub(super) fn prepare(
         input,
         selected,
         (&files.requested, &files.globs),
-        &admitted,
+        (&assigned, &admitted),
         &mut prepared,
+        rows,
     );
     retain_root_anchor(input, root, &inventory, &assigned, &mut prepared);
     prepared
@@ -189,6 +204,8 @@ thread_local! {
             after: 0,
         })
     };
+    /// The work the globs of the last preparation took, and the re-export requests it read.
+    static EXPORT_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The entries the walk held before the target root the closing pass follows.
     static WALK_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -215,6 +232,7 @@ fn walked(
         Pending,
         PackageWalks,
     ),
+    rows: &mut FileRows<'_>,
 ) -> Option<ModuleWalk> {
     let mut work = shared::Work::of(inventory.len());
     #[cfg(test)]
@@ -226,6 +244,7 @@ fn walked(
             (inventory, originals, configurations),
             &mut targets,
             &mut work,
+            rows,
         );
         if !closing && work.spent() {
             work.close();
@@ -237,7 +256,12 @@ fn walked(
             (contested, work),
             walks.clone(),
         );
-        walk.run(input, inventory, originals, configurations, crate_preludes)?;
+        walk.run(
+            input,
+            (inventory, originals),
+            (configurations, crate_preludes),
+            rows,
+        )?;
         work = walk.work;
         if closing || (walk.refused.is_empty() && !work.spent()) {
             rift_tracing::info!(
@@ -539,27 +563,16 @@ impl ModuleWalk {
             &configuration::Configurations<'_>,
         ),
         (path, namespace, directory, scope, library, walk): PendingRoot,
+        rows: &mut FileRows<'_>,
     ) -> bool {
         let Some(file) = original_file(inventory, originals, &path) else {
             return true;
         };
-        let configuration = configurations.file(path.as_str());
-        let mut ordinary =
-            module_children(file, &directory, inventory, input.syntax(), &configuration);
-        retain_selected_module_routes(file, &configuration, &mut ordinary);
-        let (children, _) = macros::children(
-            file,
-            &directory,
-            inventory,
-            originals,
-            (
-                scope,
-                &mut std::collections::BTreeSet::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-            ),
+        let read = rows.module(
+            (file, &namespace),
+            (&directory, &scope, library, true),
+            (inventory, originals, configurations),
             input.syntax(),
-            (library, &ordinary, configurations),
         );
         queue_module_children(
             input.namespace(),
@@ -570,7 +583,7 @@ impl ModuleWalk {
                 (walk, self.in_targets, self.work.spent()),
                 self.in_targets.then_some(&self.contested),
             ),
-            children,
+            read.children.clone(),
             (&mut self.assigned, &mut self.routes, &mut self.journal),
             (&mut self.pending, &mut self.retraced),
         )
@@ -618,12 +631,14 @@ impl ModuleWalk {
     fn run(
         &mut self,
         input: &ModulePlacementInput<'_>,
-        inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-        originals: &Originals<'_>,
-        configurations: &configuration::Configurations<'_>,
-        crate_preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+        (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
+        (configurations, crate_preludes): (
+            &configuration::Configurations<'_>,
+            &BTreeMap<String, rift_syntax::RustPreludeMacros>,
+        ),
+        rows: &mut FileRows<'_>,
     ) -> Option<()> {
-        let mut steps = WalkSteps::default();
+        rows.times = WalkSteps::default();
         loop {
             let (next, retraced) = match self.pending.pop_front() {
                 Some(next) => (Some(next), false),
@@ -652,12 +667,13 @@ impl ModuleWalk {
                     input,
                     (inventory, originals, configurations),
                     (path, namespace, directory, scope, library, walk),
+                    rows,
                 ) {
                     self.refuse()?;
                 }
                 continue;
             }
-            let original = WalkSteps::time(&mut steps.original_file, || {
+            let original = WalkSteps::time(&mut rows.times.original_file, || {
                 original_file(inventory, originals, &path)
             });
             // Only a library walk decides whether its package may hide library items.
@@ -678,25 +694,13 @@ impl ModuleWalk {
                 {
                     continue;
                 }
-                let configuration = configurations.file(path.as_str());
-                let mut ordinary =
-                    module_children(file, &directory, inventory, input.syntax(), &configuration);
-                retain_selected_module_routes(file, &configuration, &mut ordinary);
-                let (children, _) = macros::children(
-                    file,
-                    &directory,
-                    inventory,
-                    originals,
-                    (
-                        scope,
-                        &mut std::collections::BTreeSet::new(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                    ),
+                let read = rows.module(
+                    (file, &namespace),
+                    (&directory, &scope, library, true),
+                    (inventory, originals, configurations),
                     input.syntax(),
-                    (library, &ordinary, configurations),
                 );
-                self.depend(&path, &children);
+                self.depend(&path, &read.children);
                 if !queue_module_children(
                     input.namespace(),
                     file.syntax.language(),
@@ -706,7 +710,7 @@ impl ModuleWalk {
                         (walk, self.in_targets, self.work.spent()),
                         Some(&self.contested),
                     ),
-                    children,
+                    read.children.clone(),
                     (&mut self.assigned, &mut self.routes, &mut self.journal),
                     (&mut self.pending, &mut self.retraced),
                 ) {
@@ -714,66 +718,38 @@ impl ModuleWalk {
                 }
                 continue;
             }
-            let mut admitted = std::collections::BTreeSet::new();
-            let (mut exports, mut conditioned) = (Vec::new(), Vec::new());
-            let configuration = WalkSteps::time(&mut steps.configuration, || {
-                configurations.file(path.as_str())
+            rows.times.files += 1;
+            let read = rows.module(
+                (file, &namespace),
+                (&directory, &scope, library, true),
+                (inventory, originals, configurations),
+                input.syntax(),
+            );
+            WalkSteps::time(&mut rows.times.routes, || {
+                self.routes
+                    .record(file, &namespace, &read.ordinary, &read.children);
             });
-            steps.files += 1;
-            let ordinary = WalkSteps::time(&mut steps.module_children, || {
-                let mut ordinary =
-                    module_children(file, &directory, inventory, input.syntax(), &configuration);
-                retain_selected_module_routes(file, &configuration, &mut ordinary);
-                ordinary
-            });
-            let statics = WalkSteps::time(&mut steps.thread_locals, || {
-                thread_locals::collect(file, &configuration, &scope, library, input.syntax())
-            });
-            let textual = WalkSteps::time(&mut steps.prelude_macros, || scope.prelude_macros());
-            let (children, defined) = WalkSteps::time(&mut steps.macro_children, || {
-                macros::children(
-                    file,
-                    &directory,
-                    inventory,
-                    originals,
-                    (scope, &mut admitted, &mut exports, &mut conditioned),
-                    input.syntax(),
-                    (library, &ordinary, configurations),
-                )
-            });
-            WalkSteps::time(&mut steps.routes, || {
-                self.routes.record(file, &namespace, &ordinary, &children);
-            });
-            let prelude = file_prelude(crate_preludes, &namespace, textual, defined);
             if !self.in_targets {
-                WalkSteps::time(&mut steps.traversal, || {
-                    self.walks
-                        .record(&path, file, (&ordinary, &admitted, &children));
+                WalkSteps::time(&mut rows.times.traversal, || {
+                    let closed = read.closed(file, input.syntax());
+                    self.walks.record(&path, closed, &read.children);
                 });
             }
-            WalkSteps::time(&mut steps.requests, || {
-                self.files.request(&namespace, exports);
-            });
-            WalkSteps::time(&mut steps.module_declarations, || {
-                record_module_declarations(
-                    &mut self.declaring,
-                    &mut self.journal,
-                    &path,
-                    ordinary,
-                    conditioned,
-                    &configuration,
-                );
-            });
-            WalkSteps::time(&mut steps.declarations, || {
-                retain_file_declarations(
-                    (input, file, &namespace, (&admitted, prelude)),
-                    statics,
-                    &configuration,
-                    &mut self.files,
-                );
-            });
-            self.depend(&path, &children);
-            let queued = WalkSteps::time(&mut steps.queue, || {
+            self.files.request(&namespace, &read.exports);
+            record_module_declarations(&mut self.declaring, &mut self.journal, &path, &read);
+            let declarations = rows.declarations(
+                input,
+                file,
+                (
+                    &namespace,
+                    &read,
+                    crate_prelude(crate_preludes, &namespace).union(read.prelude),
+                ),
+                configurations,
+            );
+            self.files.retain(&path, &declarations);
+            self.depend(&path, &read.children);
+            let queued = WalkSteps::time(&mut rows.times.queue, || {
                 queue_module_children(
                     input.namespace(),
                     file.syntax.language(),
@@ -783,7 +759,7 @@ impl ModuleWalk {
                         (walk, self.in_targets, self.work.spent()),
                         self.in_targets.then_some(&self.contested),
                     ),
-                    children,
+                    read.children.clone(),
                     (&mut self.assigned, &mut self.routes, &mut self.journal),
                     (&mut self.pending, &mut self.retraced),
                 )
@@ -793,12 +769,13 @@ impl ModuleWalk {
             }
         }
         self.keep();
-        steps.report();
+        rows.times.report();
         Some(())
     }
 }
 
-/// Time the module walk spent in each step it runs per file, summed over its files.
+/// Time the module walk spent in each step it runs per file, summed over its files. The
+/// rows a file holds from the publication before take none.
 #[derive(Default)]
 struct WalkSteps {
     files: usize,
@@ -807,12 +784,8 @@ struct WalkSteps {
     macro_children: Duration,
     declarations: Duration,
     original_file: Duration,
-    configuration: Duration,
-    prelude_macros: Duration,
     routes: Duration,
     traversal: Duration,
-    requests: Duration,
-    module_declarations: Duration,
     queue: Duration,
 }
 
@@ -835,12 +808,8 @@ impl WalkSteps {
             macro_children_us = micros(self.macro_children),
             declarations_us = micros(self.declarations),
             original_file_us = micros(self.original_file),
-            configuration_us = micros(self.configuration),
-            prelude_macros_us = micros(self.prelude_macros),
             routes_us = micros(self.routes),
             traversal_us = micros(self.traversal),
-            requests_us = micros(self.requests),
-            module_declarations_us = micros(self.module_declarations),
             queue_us = micros(self.queue),
             "Walked the Rust module trees"
         );
@@ -998,59 +967,67 @@ impl FileProducts {
     }
 
     /// Queues the macro exports a file of `namespace` asks its crate to re-export.
-    fn request(&mut self, namespace: &[String], exports: Vec<macros::Export>) {
+    fn request(&mut self, namespace: &[String], exports: &[macros::Export]) {
         self.requested
             .extend(reexports::qualify(namespace, exports));
     }
-}
 
-/// Retains one file's ordinary and verified macro declarations before collecting exports.
-fn retain_file_declarations(
-    (input, file, namespace, (admitted, prelude)): (
-        &ModulePlacementInput<'_>,
-        &super::SelectedFile<'_>,
-        &[String],
-        (
-            &std::collections::BTreeSet<rift_syntax::ByteRange>,
-            rift_syntax::RustPreludeMacros,
-        ),
-    ),
-    statics: Vec<rift_syntax::SyntaxSymbol>,
-    configuration: &configuration::Configuration<'_>,
-    files: &mut FileProducts,
-) {
-    let (declared, replaced) = file_declarations(
-        (input, file, namespace, (admitted, prelude)),
-        statics,
-        configuration,
-        files,
-    );
-    let path = file.path.as_str();
-    if !replaced.is_empty() {
-        let previous = files.replaced.insert(path.to_owned(), replaced);
-        files
-            .journal
-            .add(|| FileAdded::Replaced(path.to_owned(), previous));
+    /// Retains what the file at `path` declares and imports at its module path.
+    fn retain(&mut self, path: &str, declarations: &file_rows::Declarations) {
+        self.generate(path, declarations);
+        if !declarations.replaced.is_empty() {
+            let previous = self
+                .replaced
+                .insert(path.to_owned(), declarations.replaced.clone());
+            self.journal
+                .add(|| FileAdded::Replaced(path.to_owned(), previous));
+        }
+        let imports = &declarations.imports;
+        self.requested.extend(imports.requested.iter().cloned());
+        let journal = &mut self.journal;
+        self.globs.join(imports, |shadow| {
+            journal.add(|| FileAdded::Shadow(shadow.clone()));
+        });
+        let declared = std::sync::Arc::clone(&declarations.declared);
+        let previous = self.anchors.insert(path.to_owned(), declared);
+        self.journal
+            .add(|| FileAdded::Anchors(path.to_owned(), previous));
     }
-    let journal = &mut files.journal;
-    reexports::collect(
-        file,
-        namespace,
-        &declared,
-        &mut files.requested,
-        &mut files.globs,
-        |shadow| journal.add(|| FileAdded::Shadow(shadow.clone())),
-    );
-    let previous = files.anchors.insert(path.to_owned(), declared.into());
-    files
-        .journal
-        .add(|| FileAdded::Anchors(path.to_owned(), previous));
+
+    /// Retains the declarations macros generate in the file at `path`, each once, and
+    /// their expansions.
+    fn generate(&mut self, path: &str, declarations: &file_rows::Declarations) {
+        for (identity, expansion) in &declarations.expansions {
+            let previous = self.expansions.insert(identity.clone(), expansion.clone());
+            self.journal
+                .add(|| FileAdded::Expansion(identity.clone(), previous));
+        }
+        if declarations.generated.is_empty() {
+            return;
+        }
+        let items = self.macro_items.entry(path.to_owned()).or_default();
+        let held = items.len();
+        let mut names = items
+            .iter()
+            .map(|item| item.qualified_name.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        for symbol in &declarations.generated {
+            if names.insert(symbol.qualified_name.clone()) {
+                items.push(symbol.clone());
+            }
+        }
+        let gained = items.len() - held;
+        if gained > 0 {
+            self.journal
+                .add(|| FileAdded::MacroItems(path.to_owned(), gained));
+        }
+    }
 }
 
 /// The addresses of one file's ordinary declarations and of those it generates through
-/// `thread_local!` and verified `macro_rules!` items at module `namespace`, with the scopes
-/// where its crate replaces a prelude attribute macro. Generated items join the file's
-/// macro items once each, and their expansions join `files`.
+/// `thread_local!` and verified `macro_rules!` items at module `namespace`, the scopes
+/// where its crate replaces a prelude attribute macro, the generated declarations, and
+/// the expansion each one comes from.
 fn file_declarations(
     (input, file, namespace, (admitted, prelude)): (
         &ModulePlacementInput<'_>,
@@ -1063,10 +1040,11 @@ fn file_declarations(
     ),
     statics: Vec<rift_syntax::SyntaxSymbol>,
     configuration: &configuration::Configuration<'_>,
-    files: &mut FileProducts,
 ) -> (
     BTreeMap<String, SymbolAddress>,
     rift_syntax::RustReplacedScopes,
+    Vec<rift_syntax::SyntaxSymbol>,
+    BTreeMap<SymbolAddress, super::RustMacroExpansion>,
 ) {
     let replaced = shadowed_scopes(file.syntax, prelude);
     let declared = file_anchors(
@@ -1077,75 +1055,40 @@ fn file_declarations(
         configuration.global_paths_are_crate_rooted(),
     );
     let mut declared = super::retain_valid_declarations(input, file, declared);
-    let mut retained = thread_locals::retain(input, namespace, file, statics, &mut declared);
+    let mut generated = thread_locals::retain(input, namespace, file, statics, &mut declared);
     let types = macro_types::collect(file, configuration, input.syntax());
     let mut expansions = BTreeMap::new();
-    retained.extend(macro_types::retain(
+    generated.extend(macro_types::retain(
         input,
         namespace,
         file,
         types,
         (&mut declared, &mut expansions),
     ));
-    for (identity, expansion) in expansions {
-        match files.expansions.entry(identity) {
-            Entry::Occupied(mut held) => {
-                let previous = held.insert(expansion);
-                files
-                    .journal
-                    .add(|| FileAdded::Expansion(held.key().clone(), Some(previous)));
-            }
-            Entry::Vacant(free) => {
-                files
-                    .journal
-                    .add(|| FileAdded::Expansion(free.key().clone(), None));
-                free.insert(expansion);
-            }
-        }
-    }
-    if !retained.is_empty() {
-        let path = file.path.as_str();
-        let items = files.macro_items.entry(path.to_owned()).or_default();
-        let held = items.len();
-        for symbol in retained {
-            if !items
-                .iter()
-                .any(|item| item.qualified_name == symbol.qualified_name)
-            {
-                items.push(symbol);
-            }
-        }
-        let gained = items.len() - held;
-        if gained > 0 {
-            files
-                .journal
-                .add(|| FileAdded::MacroItems(path.to_owned(), gained));
-        }
-    }
-    (declared, replaced)
+    (declared, replaced, generated, expansions)
 }
 
 fn record_module_declarations(
     declaring: &mut BTreeMap<String, Vec<(String, Declaring)>>,
     journal: &mut shared::Journal<WalkAdded>,
     path: &str,
-    ordinary: Vec<ChildModulePath>,
-    conditioned: Vec<macros::Conditioned<'_>>,
-    configuration: &configuration::Configuration<'_>,
+    read: &file_rows::ModuleRows,
 ) {
-    for (child, _, item) in ordinary {
+    let ordinary = read
+        .ordinary
+        .iter()
+        .zip(&read.admission)
+        .map(|((child, _, item), admitted)| (child, Declaring::Item(*item, *admitted)));
+    let conditioned = read
+        .conditioned
+        .iter()
+        .map(|(child, admitted)| (child, Declaring::Known(*admitted)));
+    for (child, item) in ordinary.chain(conditioned) {
         journal.add(|| WalkAdded::Declaring(child.clone()));
         declaring
-            .entry(child)
+            .entry(child.clone())
             .or_default()
-            .push((path.to_owned(), Declaring::Item(item)));
-    }
-    for (child, condition) in conditioned {
-        journal.add(|| WalkAdded::Declaring(child.clone()));
-        declaring.entry(child).or_default().push((
-            path.to_owned(),
-            Declaring::Known(configuration.condition(&condition)),
-        ));
+            .push((path.to_owned(), item));
     }
 }
 
@@ -1192,7 +1135,7 @@ fn place_implementations(
         &BTreeMap<String, Vec<SharedRustModule>>,
         &std::collections::BTreeSet<String>,
     ),
-    anchors: &mut super::Anchors,
+    (anchors, rows): (&mut super::Anchors, &mut FileRows<'_>),
 ) -> BTreeMap<String, SymbolAddress> {
     let modules = Modules {
         configurations,
@@ -1201,7 +1144,7 @@ fn place_implementations(
     for path in shared.keys().filter(|path| !kept.contains(*path)) {
         anchors.remove(path);
     }
-    implementations::place(selected, assigned, &modules, configurations, anchors);
+    implementations::place(selected, assigned, &modules, configurations, anchors, rows);
     assigned
         .iter()
         .filter(|(path, _)| anchors.contains_key(*path))
@@ -1403,8 +1346,6 @@ fn retain_root_anchor(
 /// macro-produced modules) keep the admission of their own items.
 #[rift_tracing::timed("analysis.rust_prepare_admission", component = "analysis")]
 fn module_admission(
-    configurations: &configuration::Configurations<'_>,
-    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
     declaring: &BTreeMap<String, Vec<(String, Declaring)>>,
     depth_max: usize,
 ) -> BTreeMap<String, Option<bool>> {
@@ -1424,14 +1365,7 @@ fn module_admission(
                 } else {
                     Some(true)
                 };
-                let item_status = match item {
-                    Declaring::Item(item) => inventory.get(parent.as_str()).and_then(|file| {
-                        configurations
-                            .file(parent)
-                            .admitted(file.syntax, file.source, *item)
-                    }),
-                    Declaring::Known(status) => *status,
-                };
+                let (Declaring::Item(_, item_status) | Declaring::Known(item_status)) = *item;
                 status = match (status, and(parent_status, item_status)) {
                     (_, Some(true)) | (Some(true), _) => Some(true),
                     (Some(false), Some(false)) => Some(false),
@@ -1450,10 +1384,10 @@ fn module_admission(
     admitted
 }
 
-/// What declares a module file in its parent: an ordinary `mod` item, whose attributes the
-/// configuration evaluates, or a conditional item chain branch with its evaluated condition.
+/// What declares a module file in its parent, with whether the configuration admits it: an
+/// ordinary `mod` item, or a conditional item chain branch.
 enum Declaring {
-    Item(rift_syntax::ByteRange),
+    Item(rift_syntax::ByteRange, Option<bool>),
     Known(Option<bool>),
 }
 
@@ -1516,16 +1450,7 @@ struct PackageWalks {
     unpackaged_open: bool,
     /// Files no library reaches, not exempt, by the library of their package.
     charged: BTreeMap<String, String>,
-    limits: SyntaxLimits,
 }
-
-/// The modules one file declares, ordinary and through macros, and its admitted
-/// invocations.
-type FileModules<'a> = (
-    &'a [ChildModulePath],
-    &'a std::collections::BTreeSet<rift_syntax::ByteRange>,
-    &'a [(String, Vec<String>, macros::Scope)],
-);
 
 impl PackageWalks {
     /// The packages of the captured manifests, with every package whose declared library
@@ -1539,7 +1464,6 @@ impl PackageWalks {
             open: std::collections::BTreeSet::new(),
             unpackaged_open: false,
             charged: BTreeMap::new(),
-            limits: input.syntax(),
         };
         let walked = roots
             .keys()
@@ -1577,13 +1501,12 @@ impl PackageWalks {
         }
     }
 
-    /// Records the walk through `path`: it is open when the file leaves module source
-    /// unresolved, or declares a module outside its own package, as a `#[path]` attribute
-    /// can place it.
-    fn record(&mut self, path: &str, file: &super::SelectedFile<'_>, modules: FileModules<'_>) {
-        let (ordinary, admitted, children) = modules;
+    /// Records the walk through `path`: it is open when the file is not `closed`, so it
+    /// leaves module source unresolved, or declares one of `children` outside its own
+    /// package, as a `#[path]` attribute can place it.
+    fn record(&mut self, path: &str, closed: bool, children: &[macros::Child]) {
         let package = self.package(path);
-        if !module_traversal_is_closed(file, ordinary, admitted, self.limits)
+        if !closed
             || children
                 .iter()
                 .any(|(child, ..)| self.package(child) != package)
@@ -1624,11 +1547,11 @@ impl PackageWalks {
     fn outside_modules(
         &mut self,
         input: &ModulePlacementInput<'_>,
-        inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-        originals: &Originals<'_>,
+        (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
         assigned: &BTreeMap<String, Vec<String>>,
+        rows: &mut FileRows<'_>,
     ) -> std::collections::BTreeSet<String> {
-        let exempt = target_paths(input, inventory, originals, assigned, self);
+        let exempt = target_paths(input, (inventory, originals), assigned, self, rows);
         self.charged = inventory
             .iter()
             .filter(|(path, file)| {
@@ -1703,10 +1626,10 @@ fn package_directories(
 /// declarations may belong to a library module hidden by unresolved source.
 fn target_paths(
     input: &ModulePlacementInput<'_>,
-    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    originals: &Originals<'_>,
+    (inventory, originals): (&BTreeMap<&str, &super::SelectedFile<'_>>, &Originals<'_>),
     assigned: &BTreeMap<String, Vec<String>>,
     walks: &PackageWalks,
+    rows: &mut FileRows<'_>,
 ) -> std::collections::BTreeSet<String> {
     let unreached = inventory
         .iter()
@@ -1723,10 +1646,9 @@ fn target_paths(
     let configurations = configuration::Configurations::new(input);
     let mut reached = reached_files(
         input,
-        inventory,
-        originals,
-        &configurations,
+        (inventory, originals, &configurations),
         cargo_targets(input, inventory).into_keys(),
+        rows,
     );
     reached.retain(|path| !assigned.contains_key(path));
     reached.extend(unreached);
@@ -1745,10 +1667,13 @@ fn root_directory(root: &str) -> String {
 /// its branch.
 fn reached_files(
     input: &ModulePlacementInput<'_>,
-    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    originals: &Originals<'_>,
-    configurations: &configuration::Configurations<'_>,
+    (inventory, originals, configurations): (
+        &BTreeMap<&str, &super::SelectedFile<'_>>,
+        &Originals<'_>,
+        &configuration::Configurations<'_>,
+    ),
     roots: impl IntoIterator<Item = String>,
+    rows: &mut FileRows<'_>,
 ) -> std::collections::BTreeSet<String> {
     let mut read = std::collections::BTreeSet::new();
     let mut pending = roots
@@ -1767,12 +1692,11 @@ fn reached_files(
         {
             continue;
         }
-        for (child, ..) in module_children(
-            file,
-            &directory,
+        for (child, ..) in rows.module_files(
+            (file, &directory),
             inventory,
             input.syntax(),
-            &configurations.file(path.as_str()),
+            configurations,
         ) {
             let child_directory = macros::child_directory(&child).to_owned();
             pending.push_back((child, child_directory));
@@ -1789,11 +1713,14 @@ fn reached_files(
 /// branch.
 fn reached_modules(
     input: &ModulePlacementInput<'_>,
-    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    originals: &Originals<'_>,
-    configurations: &configuration::Configurations<'_>,
+    (inventory, originals, configurations): (
+        &BTreeMap<&str, &super::SelectedFile<'_>>,
+        &Originals<'_>,
+        &configuration::Configurations<'_>,
+    ),
     (root, module): (&str, &[String]),
     work: &mut shared::Work,
+    rows: &mut FileRows<'_>,
 ) -> Option<Contested> {
     let mut reach = shared::Reach::new();
     let mut pending = VecDeque::from([(root.to_owned(), root_directory(root), module.to_vec())]);
@@ -1827,12 +1754,11 @@ fn reached_modules(
         if !original_source_is_valid(file, originals) {
             continue;
         }
-        for (child, local, _) in module_children(
-            file,
-            &directory,
+        for (child, local, _) in rows.module_files(
+            (file, &directory),
             inventory,
             input.syntax(),
-            &configurations.file(path.as_str()),
+            configurations,
         ) {
             let child_directory = macros::child_directory(&child).to_owned();
             let child_module = module.iter().chain(&local).cloned().collect();
@@ -1858,6 +1784,7 @@ fn contested_modules(
     ),
     targets: &mut Pending,
     work: &mut shared::Work,
+    rows: &mut FileRows<'_>,
 ) -> Contested {
     let mut modules = Contested::new();
     targets.retain(|(root, namespace, ..)| {
@@ -1866,11 +1793,10 @@ fn contested_modules(
         }
         let reached = reached_modules(
             input,
-            inventory,
-            originals,
-            configurations,
+            (inventory, originals, configurations),
             (root, namespace),
             work,
+            rows,
         );
         for (path, reached) in reached.iter().flatten() {
             modules
@@ -1955,7 +1881,7 @@ fn target_projections(
         &configuration::Configurations<'_>,
         &BTreeMap<String, rift_syntax::RustPreludeMacros>,
     ),
-    files: &mut FileProducts,
+    (files, rows): (&mut FileProducts, &mut FileRows<'_>),
 ) -> BTreeMap<String, Vec<SharedRustModule>> {
     projected
         .into_iter()
@@ -1969,7 +1895,7 @@ fn target_projections(
                         (file, &path, &scope, textual, library),
                         (inventory, originals),
                         preludes,
-                        files,
+                        (&mut *files, &mut *rows),
                     )
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -2181,21 +2107,10 @@ fn crate_prelude(
         .unwrap_or(rift_syntax::RustPreludeMacros::NONE)
 }
 
-/// The same crate, inherited textual scope and file definitions govern every placement.
-fn file_prelude(
-    preludes: &BTreeMap<String, rift_syntax::RustPreludeMacros>,
-    namespace: &[String],
-    textual: rift_syntax::RustPreludeMacros,
-    defined: rift_syntax::RustPreludeMacros,
-) -> rift_syntax::RustPreludeMacros {
-    crate_prelude(preludes, namespace)
-        .union(textual)
-        .union(defined)
-}
-
 /// The selected library roots, assigned to their crate namespaces and queued for the
 /// module walk, and the roots of the other Cargo targets of a project, queued for the walk
 /// that follows. Two library roots of one path refuse the whole inventory.
+#[rift_tracing::timed("analysis.rust_prepare_roots", component = "analysis")]
 fn library_roots_pending(
     input: &ModulePlacementInput<'_>,
     inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
@@ -2367,22 +2282,6 @@ fn module_has_default_path(symbol: &rift_syntax::SyntaxSymbol) -> bool {
 }
 
 type ChildModulePath = (String, Vec<String>, rift_syntax::ByteRange);
-
-fn module_children(
-    file: &super::SelectedFile<'_>,
-    directory: &str,
-    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    limits: SyntaxLimits,
-    configuration: &configuration::Configuration<'_>,
-) -> Vec<ChildModulePath> {
-    module_paths(
-        file,
-        directory,
-        &|path| inventory.contains_key(path),
-        limits,
-        configuration,
-    )
-}
 
 /// Child module files with their logical names and the declaring `mod` item's range.
 ///
@@ -2954,14 +2853,18 @@ struct CargoLibrary {
     path: Option<String>,
 }
 
+type AssignedModules = BTreeMap<String, Vec<String>>;
+type AdmittedModules = BTreeMap<String, Option<bool>>;
+
 // Resolves only original public bindings against this inventory's admitted declarations.
 #[rift_tracing::timed("analysis.rust_prepare_exports", component = "analysis")]
 fn local_exports(
     input: &ModulePlacementInput<'_>,
     selected: &[super::SelectedFile<'_>],
     (requested, globs): (&[(Vec<String>, macros::Export)], &reexports::Globs),
-    admitted: &BTreeMap<String, Option<bool>>,
+    (assigned, admitted): (&AssignedModules, &AdmittedModules),
     prepared: &mut super::PreparedModule,
+    rows: &mut FileRows<'_>,
 ) {
     prepared.unresolved_exports |= !globs.is_empty();
     let Some(work_max) = reexports::work_max(input.syntax()) else {
@@ -2981,23 +2884,44 @@ fn local_exports(
     if requested.is_empty() && globs.is_empty() {
         return;
     }
-    let Some(declarations) =
-        local_declarations(selected, &prepared.anchors, &modules, &mut work, work_max)
-    else {
-        prepared.unresolved_exports = true;
-        return;
-    };
+    let mut declarations = LocalDeclarations::new(
+        selected,
+        (&prepared.anchors, assigned),
+        &modules,
+        rows,
+        work_max,
+    );
     let mut requested = requested.to_vec();
-    if reexports::expand(globs, &declarations, &mut requested, &mut work, work_max).is_none() {
+    if reexports::expand(globs, &mut declarations, &mut requested, &mut work).is_none() {
         prepared.unresolved_exports = true;
         return;
     }
-    let refused = conflicting_requests(input, &files, &requested, &modules);
+    // Each request with the address it gives its name, and its item's admission.
+    let requested = requested
+        .into_iter()
+        .filter_map(|request| {
+            let (namespace, (path, range, name, _, _)) = &request;
+            let identity = export_identity(input, namespace, name)?;
+            let file = files.get(path.as_str()).copied()?;
+            let admitted = modules.admitted(file, *range);
+            Some((request, identity, file, admitted))
+        })
+        .collect::<Vec<_>>();
+    let refused = conflicting_requests(&requested);
+    #[cfg(test)]
+    EXPORT_WORK.set((work, 0));
     let mut completed = std::collections::BTreeSet::new();
-    'passes: for _ in 0..requested.len() {
-        let before = prepared.exports.len();
-        for request in &requested {
-            let (namespace, (path, range, name, _, _)) = request;
+    // A request that resolves nowhere waits for the first re-export at the path it names:
+    // nothing else it reads changes. A pass takes the requests in order, and the next one
+    // those a later request completed a path for.
+    let mut waiting = BTreeMap::<Vec<String>, Vec<usize>>::new();
+    let mut pass = (0..requested.len()).collect::<std::collections::BTreeSet<_>>();
+    let mut later = std::collections::BTreeSet::new();
+    'passes: while !pass.is_empty() {
+        while let Some(index) = pass.pop_first() {
+            let Some((request, identity, file, admitted)) = requested.get(index) else {
+                continue;
+            };
             let Some(next) = work.checked_add(1) else {
                 break 'passes;
             };
@@ -3005,16 +2929,10 @@ fn local_exports(
             if work > work_max {
                 break 'passes;
             }
-            let Some(identity) = export_identity(input, namespace, name) else {
-                continue;
-            };
-            if completed.contains(&identity) || refused.contains(&identity) {
-                continue;
-            }
-            let Some(file) = files.get(path.as_str()) else {
-                continue;
-            };
-            if modules.admitted(file, *range) != Some(true) {
+            #[cfg(test)]
+            EXPORT_WORK.set((EXPORT_WORK.get().0, EXPORT_WORK.get().1 + 1));
+            if completed.contains(identity) || refused.contains(identity) || *admitted != Some(true)
+            {
                 continue;
             }
             // Captured conditional declarations do not establish export completeness.
@@ -3025,20 +2943,25 @@ fn local_exports(
                 .and_then(|range| macros::text_range(file.source, range));
             let target = export_target(
                 input,
-                &declarations,
-                (prepared, &mut export_paths),
+                &mut declarations,
+                (&prepared.exports, &mut export_paths, &completed),
                 (&modules, visibility),
                 request,
                 &mut work,
                 work_max,
             );
             let Some((target, target_path, target_qualified_name, target_owner)) = target else {
+                let (namespace, (_, _, _, path, _)) = request;
+                if let Some(path) = requested_path(namespace, path) {
+                    waiting.entry(path).or_default().push(index);
+                }
                 continue;
             };
-            if identity == target {
+            if *identity == target {
                 continue;
             }
-            if declarations.identities.contains(identity.as_str()) {
+            // A module's own declaration, or one the work left unread, keeps the name.
+            if declarations.declares(identity, &mut work) != Some(false) {
                 continue;
             }
             if let Some(range) = request.1.4 {
@@ -3052,13 +2975,19 @@ fn local_exports(
             completed.insert(identity.clone());
             prepared.exports.push(export_binding(
                 request,
-                identity,
+                identity.clone(),
                 (target, target_path, target_qualified_name, target_owner),
             ));
+            let resolved = waiting.remove(&identity.qualified_path());
+            for woken in resolved.into_iter().flatten() {
+                if woken > index {
+                    pass.insert(woken);
+                } else {
+                    later.insert(woken);
+                }
+            }
         }
-        if prepared.exports.len() == before {
-            break;
-        }
+        pass = std::mem::take(&mut later);
     }
     let conflicts = super::typescript::conflicting_export_identities(&prepared.exports);
     prepared
@@ -3081,6 +3010,12 @@ const fn first(range: rift_syntax::ByteRange) -> rift_syntax::ByteRange {
 }
 
 impl Modules<'_, '_> {
+    /// The admission of the declarations that reach the module file at `path`; a file no
+    /// ordinary item declares is admitted.
+    fn reached(&self, path: &str) -> Option<bool> {
+        self.admitted.get(path).copied().unwrap_or(Some(true))
+    }
+
     /// The admission of a module file itself; a file no ordinary item declares is admitted.
     fn file(&self, file: &super::SelectedFile<'_>) -> Option<bool> {
         let module = self
@@ -3210,8 +3145,12 @@ impl ExportPaths {
 
 fn export_target(
     input: &ModulePlacementInput<'_>,
-    declarations: &LocalDeclarations<'_>,
-    (prepared, export_paths): (&super::PreparedModule, &mut ExportPaths),
+    declarations: &mut LocalDeclarations<'_, '_, '_>,
+    (exports, export_paths, completed): (
+        &[super::ExportBinding],
+        &mut ExportPaths,
+        &std::collections::BTreeSet<SymbolAddress>,
+    ),
     (modules, visibility): (&Modules<'_, '_>, Option<&str>),
     request: &(Vec<String>, macros::Export),
     work: &mut usize,
@@ -3226,12 +3165,12 @@ fn export_target(
     let local = requested_path(namespace, target).and_then(|target_path| {
         // The charge is what reading the bindings in order costs, so the bound holds
         // the same requests as before.
-        let (found, read) = export_paths.first(&prepared.exports, &target_path);
+        let (found, read) = export_paths.first(exports, &target_path);
         *work = work.checked_add(read)?;
         if *work > work_max {
             return None;
         }
-        if let Some(export) = found.and_then(|found| prepared.exports.get(found)) {
+        if let Some(export) = found.and_then(|found| exports.get(found)) {
             return Some((
                 export.target.clone(),
                 export.target_path.clone(),
@@ -3244,7 +3183,6 @@ fn export_target(
             modules,
             (&target_path, namespace, visibility),
             work,
-            work_max,
         )
         .map(|(file, symbol, target)| {
             (
@@ -3258,7 +3196,7 @@ fn export_target(
     match local {
         Some(local) => Some(local),
         None if is_path_keyword(target)
-            || local_export_head(input, namespace, target, prepared, declarations) =>
+            || local_export_head(input, (namespace, target), completed, declarations, work) =>
         {
             None
         }
@@ -3266,12 +3204,14 @@ fn export_target(
     }
 }
 
+/// Whether the first name of `target` names a declaration or a re-export of the module at
+/// `namespace`, or cannot be told to name none.
 fn local_export_head(
     input: &ModulePlacementInput<'_>,
-    namespace: &[String],
-    target: &[String],
-    prepared: &super::PreparedModule,
-    declarations: &LocalDeclarations<'_>,
+    (namespace, target): (&[String], &[String]),
+    completed: &std::collections::BTreeSet<SymbolAddress>,
+    declarations: &mut LocalDeclarations<'_, '_, '_>,
+    work: &mut usize,
 ) -> bool {
     let Some(identity) = target
         .first()
@@ -3279,11 +3219,7 @@ fn local_export_head(
     else {
         return true;
     };
-    declarations.identities.contains(identity.as_str())
-        || prepared
-            .exports
-            .iter()
-            .any(|export| export.identity == identity)
+    completed.contains(&identity) || declarations.declares(&identity, work) != Some(false)
 }
 
 fn export_identity(
@@ -3300,27 +3236,25 @@ fn export_identity(
     .ok()
 }
 
-fn conflicting_requests(
-    input: &ModulePlacementInput<'_>,
-    files: &BTreeMap<&str, &super::SelectedFile<'_>>,
-    requested: &[(Vec<String>, macros::Export)],
-    modules: &Modules<'_, '_>,
-) -> std::collections::BTreeSet<SymbolAddress> {
+/// A re-export request with the address it gives its name, its file, and whether the
+/// configuration admits its item.
+type Requested<'input> = (
+    (Vec<String>, macros::Export),
+    SymbolAddress,
+    &'input super::SelectedFile<'input>,
+    Option<bool>,
+);
+
+/// The addresses several requests give, or one whose item's condition is unknown.
+fn conflicting_requests(requested: &[Requested<'_>]) -> std::collections::BTreeSet<SymbolAddress> {
     let mut seen = std::collections::BTreeSet::new();
     let mut refused = std::collections::BTreeSet::new();
-    for (namespace, (path, range, name, _, _)) in requested {
-        let Some(identity) = export_identity(input, namespace, name) else {
-            continue;
-        };
-        let Some(file) = files.get(path.as_str()) else {
-            continue;
-        };
-        let admitted = modules.admitted(file, *range);
-        if admitted == Some(false) {
+    for (_, identity, _, admitted) in requested {
+        if *admitted == Some(false) {
             continue;
         }
-        if admitted.is_none() || !seen.insert(identity.clone()) {
-            refused.insert(identity);
+        if admitted.is_none() || !seen.insert(identity) {
+            refused.insert(identity.clone());
         }
     }
     refused
@@ -3408,83 +3342,16 @@ fn is_path_keyword(target: &[String]) -> bool {
     })
 }
 
-/// One admitted declaration: its file, its syntax facts, and its identity.
-type LocalDeclaration<'input> = (
-    &'input super::SelectedFile<'input>,
-    &'input rift_syntax::SyntaxSymbol,
-    &'input SymbolAddress,
-);
-
-/// Cached declarations by identity, plus every established anchor for local-name checks.
-struct LocalDeclarations<'input> {
-    by_path: BTreeMap<Vec<String>, Vec<LocalDeclaration<'input>>>,
-    identities: std::collections::BTreeSet<&'input str>,
-}
-
-/// Visits each declaration once under `work_max`; known inactive declarations stay out.
-fn local_declarations<'input>(
-    selected: &'input [super::SelectedFile<'input>],
-    anchors: &'input super::Anchors,
-    modules: &Modules<'_, '_>,
-    work: &mut usize,
-    work_max: usize,
-) -> Option<LocalDeclarations<'input>> {
-    let mut declarations = LocalDeclarations {
-        by_path: BTreeMap::new(),
-        identities: anchors
-            .values()
-            .flat_map(|anchors| anchors.values())
-            .map(SymbolAddress::as_str)
-            .collect(),
-    };
-    for file in selected {
-        let Some(anchors) = anchors.get(file.path.as_str()) else {
-            continue;
-        };
-        for symbol in file.syntax.symbols() {
-            if RustSymbolKind::Impl.matches(symbol.kind) || symbol.is_rust_local_binding() {
-                continue;
-            }
-            *work = work.checked_add(1)?;
-            if *work > work_max {
-                return None;
-            }
-            if modules.admitted(file, symbol.item_range) == Some(false) {
-                continue;
-            }
-            if let Some(identity) = anchors.get(&symbol.qualified_name) {
-                declarations
-                    .by_path
-                    .entry(
-                        SymbolAddress::parse(identity.as_str())
-                            .ok()?
-                            .qualified_path()
-                            .clone(),
-                    )
-                    .or_default()
-                    .push((file, symbol, identity));
-            }
-        }
-    }
-    Some(declarations)
-}
-
 /// The one active declaration `path` names with a source range in its file, when the
 /// re-export written in `namespace` at `visibility` (`None` for `pub`) may name it.
 fn local_target<'input>(
-    declarations: &LocalDeclarations<'input>,
+    declarations: &mut LocalDeclarations<'input, '_, '_>,
     modules: &Modules<'_, '_>,
     (path, namespace, visibility): (&[String], &[String], Option<&str>),
     work: &mut usize,
-    work_max: usize,
 ) -> Option<LocalDeclaration<'input>> {
-    *work = work.checked_add(1)?;
-    if *work > work_max {
-        return None;
-    }
-    let [(file, symbol, identity)] = declarations.by_path.get(path)?.as_slice() else {
-        return None;
-    };
+    declarations.charge(work, 1)?;
+    let (file, symbol, identity) = declarations.only(path, work)?;
     let admitted = modules.admitted(file, symbol.item_range);
     let spelled = file
         .source
@@ -3494,7 +3361,7 @@ fn local_target<'input>(
     (admitted == Some(true)
         && reexport_allowed(symbol.visibility.as_deref(), module, namespace, visibility)
         && spelled)
-        .then_some((*file, *symbol, *identity))
+        .then_some((file, symbol, identity))
 }
 
 /// Whether a re-export written in `namespace` at `reexport` (`None` for `pub`) may name an

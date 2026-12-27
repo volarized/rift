@@ -583,6 +583,28 @@ pub struct SyntaxFacts {
     invalid_declarations: InvalidDeclarations,
     #[serde(skip)]
     macro_invocation_ranges: MacroInvocationRanges,
+    #[serde(skip)]
+    inner_attribute_ranges: InnerAttributeRanges,
+}
+
+/// The ranges of the inner attributes a Rust source writes for its own module, answered once
+/// and kept.
+///
+/// A clone starts empty, as [`InvalidDeclarations`] does.
+#[derive(Debug, Default)]
+struct InnerAttributeRanges(std::sync::OnceLock<Option<Box<[ByteRange]>>>);
+
+impl Clone for InnerAttributeRanges {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl InnerAttributeRanges {
+    fn retained_bytes(&self) -> usize {
+        let held = self.0.get().and_then(Option::as_deref);
+        held.map_or(0, std::mem::size_of_val)
+    }
 }
 
 /// Every Rust macro invocation range of one facts value's source, answered once and kept.
@@ -662,6 +684,7 @@ impl PartialEq for SyntaxFacts {
             syntax_limits,
             invalid_declarations: _,
             macro_invocation_ranges: _,
+            inner_attribute_ranges: _,
         } = self;
         *origin == other.origin
             && *language == other.language
@@ -888,6 +911,7 @@ impl SyntaxDocument {
                 syntax_limits: None,
                 invalid_declarations: InvalidDeclarations::default(),
                 macro_invocation_ranges: MacroInvocationRanges::default(),
+                inner_attribute_ranges: InnerAttributeRanges::default(),
             }),
         }
     }
@@ -957,6 +981,17 @@ impl SyntaxDocument {
     ) -> Self {
         Arc::make_mut(&mut self.facts).macro_invocation_ranges =
             MacroInvocationRanges(std::sync::OnceLock::from((usize::MAX, ranges)));
+        self
+    }
+
+    /// Keeps the inner attribute ranges of the parse that built these facts, so
+    /// [`SyntaxFacts::rust_inner_attribute_ranges`] reads them without parsing again.
+    pub(crate) fn with_rust_inner_attribute_ranges(
+        mut self,
+        ranges: Option<Box<[ByteRange]>>,
+    ) -> Self {
+        Arc::make_mut(&mut self.facts).inner_attribute_ranges =
+            InnerAttributeRanges(std::sync::OnceLock::from(ranges));
         self
     }
 
@@ -1350,6 +1385,20 @@ impl SyntaxFacts {
         }
     }
 
+    /// Returns the ranges of the inner attributes a Rust `source` writes for its own module,
+    /// in source order. Those inside an item are not among them.
+    ///
+    /// `source` must be the bytes these facts were parsed from. Facts built by a Rust parse
+    /// already hold the answer; other facts parse `source` again on the first call and keep
+    /// that answer. `None` is a refusal: a source over the source bound or a cancelled parse.
+    #[must_use]
+    pub fn rust_inner_attribute_ranges(&self, source: &str) -> Option<&[ByteRange]> {
+        self.inner_attribute_ranges
+            .0
+            .get_or_init(|| crate::rust::inner_attribute_ranges(source, None))
+            .as_deref()
+    }
+
     /// Whether the provider explained every parser error by a checked TypeScript variance
     /// annotation.
     #[must_use]
@@ -1437,6 +1486,7 @@ impl SyntaxFacts {
             syntax_limits: Some(limits),
             invalid_declarations: InvalidDeclarations::default(),
             macro_invocation_ranges: MacroInvocationRanges::default(),
+            inner_attribute_ranges: InnerAttributeRanges::default(),
         }
     }
 }
@@ -1869,6 +1919,34 @@ mod tests {
             fresh.rust_macro_invocation_ranges(INVOCATIONS_SOURCE, count - 1),
             None
         );
+    }
+
+    #[test]
+    fn parsed_rust_facts_hold_the_inner_attributes_of_their_module() {
+        const SOURCE: &str = "#![allow(dead_code)]\n//! Text.\n#![cfg(test)]\n\
+            mod nested { #![deny(warnings)] }\n#[inline]\nfn run() { #![allow(unused)] }\n";
+        let path = ProjectPath::new("src/lib.rs").expect("valid path");
+        let document = rust_document(&path, SOURCE);
+        let texts = |ranges: &[ByteRange]| {
+            ranges
+                .iter()
+                .map(|range| {
+                    let start = usize::try_from(range.start).expect("range start");
+                    let end = usize::try_from(range.end).expect("range end");
+                    SOURCE[start..end].to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        // The parse that built the facts already answered: no read parses again.
+        let kept = document
+            .facts()
+            .rust_inner_attribute_ranges("")
+            .expect("kept ranges");
+        assert_eq!(texts(kept), ["#![allow(dead_code)]", "#![cfg(test)]"]);
+        // A copy starts empty and answers through the lazy parse: the answers agree.
+        let copy = document.facts().clone();
+        assert!(copy.inner_attribute_ranges.0.get().is_none());
+        assert_eq!(copy.rust_inner_attribute_ranges(SOURCE), Some(kept));
     }
 
     fn qualified_names(document: &SyntaxDocument) -> Vec<&str> {

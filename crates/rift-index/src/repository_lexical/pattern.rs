@@ -6,7 +6,7 @@ use rift_error::RiftError;
 use rift_ranking::Prefilter;
 use rusqlite::{Connection, params};
 
-use super::search::LIVE;
+use super::live::Live;
 use crate::{
     PatternCandidates,
     repository_generation::{RepositoryRead, RepositoryView},
@@ -50,15 +50,16 @@ fn select(
     prefilter: &Prefilter,
     line_bound: bool,
 ) -> rusqlite::Result<PatternCandidates> {
+    let live = Live::of(tx, generation)?;
     if let Some(expression) = prefilter.row_expression().filter(|_| line_bound) {
-        let found = rows(tx, generation, &expression)?;
+        let found = rows(tx, live, &expression)?;
         return Ok(PatternCandidates::indexed(
             found.into_iter().map(|(path, span)| (path, Some(span))),
         ));
     }
     let mut holding = BTreeMap::new();
     for literal in prefilter.literals() {
-        let found = rows(tx, generation, &Prefilter::literal_expression(literal))?;
+        let found = rows(tx, live, &Prefilter::literal_expression(literal))?;
         holding.insert(
             literal,
             found
@@ -82,9 +83,10 @@ fn select(
 
 type FileRows = Vec<(ProjectPath, Range<u64>)>;
 
-fn rows(tx: &Connection, generation: i64, expression: &str) -> rusqlite::Result<FileRows> {
+fn rows(tx: &Connection, live: Live, expression: &str) -> rusqlite::Result<FileRows> {
+    let with = live.with;
     let mut stmt = tx.prepare_cached(&format!(
-        "{LIVE}
+        "{with}
         SELECT live.path,d.byte_offset,d.byte_length FROM repo_lexical_trigram
         CROSS JOIN repo_lexical_documents d
         CROSS JOIN live
@@ -93,7 +95,7 @@ fn rows(tx: &Connection, generation: i64, expression: &str) -> rusqlite::Result<
         AND d.byte_offset IS NOT NULL"
     ))?;
     let mut found = Vec::new();
-    let mut rows = stmt.query(params![generation, expression])?;
+    let mut rows = stmt.query(params![live.key, expression])?;
     while let Some(row) = rows.next()? {
         let path = ProjectPath::new(row.get::<_, String>(0)?)
             .map_err(|_| rusqlite::Error::InvalidQuery)?;

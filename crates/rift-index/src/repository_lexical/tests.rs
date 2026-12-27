@@ -742,3 +742,235 @@ fn history_reads_rows_retained_commits_hold_and_the_served_tree_does_not() -> Te
     assert_eq!(current.matches().len(), 1);
     Ok(())
 }
+
+type LiveRows = (Vec<(String, i64)>, live::Totals);
+
+/// The projections `generation` serves, as a query of it reads them, and as its parents
+/// give them.
+fn live_rows(
+    view: &RepositoryView,
+    generation: i64,
+) -> Result<(LiveRows, LiveRows), rift_error::RiftError> {
+    view.read("read the served projections", |db| {
+        let rows = |live: live::Live| -> rusqlite::Result<LiveRows> {
+            let rows = db
+                .prepare(&format!(
+                    "{} SELECT path,lexical FROM live ORDER BY path",
+                    live.with
+                ))?
+                .query_map([live.key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((rows, live.totals))
+        };
+        let read = live::Live::of(db, generation)?;
+        let derived = live::Live::derived(db, generation)?;
+        Ok((rows(read)?, rows(derived)?))
+    })
+}
+
+/// The projections stored for every checkout.
+fn stored_live_rows(view: &RepositoryView) -> Result<i64, rift_error::RiftError> {
+    view.read("count the stored projections", |db| {
+        db.query_row("SELECT count(*) FROM repo_live", [], |row| row.get(0))
+    })
+}
+
+/// Edits, additions, removals and a compaction leave the projections stored beside the head
+/// equal to those its generations give, and a query answers the same from either.
+#[test]
+fn the_projections_stored_beside_the_head_follow_every_publication() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = WorkspaceContentCache::default()
+        .for_workspace(tmp.path())?
+        .repository_view(&SymbolNamespace::Local, "live")?
+        .ok_or("missing repository")?;
+    let paths = ["a.txt", "b.txt", "c.txt", "d.txt"]
+        .into_iter()
+        .map(ProjectPath::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    // Each publication names the text each path takes, or none for a removed one.
+    let publications: [&[(usize, Option<&str>)]; 6] = [
+        &[
+            (0, Some("alpha beta")),
+            (1, Some("alpha alpha gamma")),
+            (2, Some("beta")),
+        ],
+        &[(0, Some("gamma alpha beta beta"))],
+        &[(1, None)],
+        &[(3, Some("alpha")), (2, None)],
+        &[(1, Some("alpha gamma"))],
+        &[],
+    ];
+    let query = ParsedQuery::parse("alpha gamma")?;
+    let terms = BodyTerms::of(&query);
+    let prefilter =
+        rift_ranking::Prefilter::Literal(std::collections::BTreeSet::from(["alp".to_owned()]));
+    let answers = |generation: i64| -> Result<_, rift_error::RiftError> {
+        let ranked = view.search_lexical(generation, &query, QueryPhase::Broad, None)?;
+        let ranked = ranked
+            .matches()
+            .iter()
+            .map(|found| (found.path().clone(), found.rank().to_bits()))
+            .collect::<Vec<_>>();
+        Ok((
+            ranked,
+            view.lexical_frequencies(generation, &terms)?,
+            view.pattern_candidates(generation, &prefilter, true)?,
+        ))
+    };
+    let mut head = None;
+    let mut earlier = Vec::new();
+    for (index, publication) in publications.into_iter().enumerate() {
+        let encoded = publication
+            .iter()
+            .map(|(path, text)| {
+                text.map(|text| serde_json::to_vec(&[document(paths[*path].as_str(), text, "")]))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let changes = publication
+            .iter()
+            .zip(&encoded)
+            .map(|((path, text), bytes)| match text.zip(bytes.as_deref()) {
+                Some((text, bytes)) => lexical_projection(&paths[*path], text, bytes),
+                None => GenerationChange {
+                    path: &paths[*path],
+                    file: None,
+                },
+            })
+            .collect::<Vec<_>>();
+        let published = staged(&view, head, &format!("tree {index}"), &changes)?.id;
+        let (read, derived) = live_rows(&view, published)?;
+        assert_eq!(read, derived, "publication {index}");
+        assert_eq!(stored_live_rows(&view)?, i64::try_from(derived.0.len())?);
+        if head != Some(published) {
+            earlier.push((published, answers(published)?));
+        }
+        head = Some(published);
+    }
+    // Every generation but the last left the head, so its set comes from its parents now.
+    for (generation, before) in &earlier {
+        assert_eq!(&answers(*generation)?, before, "generation {generation}");
+    }
+    let head = head.ok_or("a head")?;
+    let before = live_rows(&view, head)?;
+    WorkspaceContentCache::compact_repository(tmp.path())?;
+    assert_eq!(live_rows(&view, head)?, before);
+    Ok(())
+}
+
+/// The set lost a file. The publication that writes the file counts another number of
+/// documents than the generation does, and a compaction compares every file.
+#[test]
+fn a_stored_set_that_lost_a_file_is_written_again() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    init(tmp.path());
+    let view = WorkspaceContentCache::default()
+        .for_workspace(tmp.path())?
+        .repository_view(&SymbolNamespace::Local, "live")?
+        .ok_or("missing repository")?;
+    let (a, b) = (ProjectPath::new("a.txt")?, ProjectPath::new("b.txt")?);
+    let encoded =
+        |path: &ProjectPath, text| serde_json::to_vec(&[document(path.as_str(), text, "")]);
+    let (alpha, beta) = (encoded(&a, "alpha")?, encoded(&b, "beta")?);
+    let first = staged(
+        &view,
+        None,
+        "first",
+        &[
+            lexical_projection(&a, "alpha", &alpha),
+            lexical_projection(&b, "beta", &beta),
+        ],
+    )?;
+    let database =
+        WorkspaceContentCache::repository_database_path(tmp.path())?.ok_or("Git database")?;
+    let lose = |path: &ProjectPath| {
+        Connection::open(&database)?.execute("DELETE FROM repo_live WHERE path=?1", [path.as_str()])
+    };
+
+    assert_eq!(lose(&a)?, 1);
+    let gamma = encoded(&a, "gamma")?;
+    let edit = [lexical_projection(&a, "gamma", &gamma)];
+    let edited = staged(&view, Some(first.id), "edited", &edit)?;
+    let (read, derived) = live_rows(&view, edited.id)?;
+    assert_eq!(read, derived, "after the edit of the lost file");
+    assert_eq!(read.0.len(), 2);
+
+    assert_eq!(lose(&b)?, 1);
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    let (read, derived) = live_rows(&view, edited.id)?;
+    assert_eq!(read, derived, "after the compaction");
+    assert_eq!(read.0.len(), 2);
+    Ok(())
+}
+
+/// A worktree that starts over the main checkout's generation, moves on, and is removed
+/// keeps its own set, and leaves the main checkout's as it was.
+#[test]
+fn each_checkout_stores_the_projections_of_its_own_head() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("main");
+    let linked = tmp.path().join("linked");
+    std::fs::create_dir(&root)?;
+    init(&root);
+    std::fs::write(root.join("a.txt"), "alpha")?;
+    rift_history::fixture::commit_all(&root, "add the file");
+    let linked_name = linked.to_str().ok_or("fixture path")?;
+    rift_history::fixture::git(&root, &["worktree", "add", "--detach", linked_name]);
+    let open = |root: &std::path::Path| -> Result<RepositoryView, Box<dyn std::error::Error>> {
+        WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "live")?
+            .ok_or_else(|| "missing repository".into())
+    };
+    let (main, worktree) = (open(&root)?, open(&linked)?);
+    let a = ProjectPath::new("a.txt")?;
+    let b = ProjectPath::new("b.txt")?;
+    let (a_bytes, b_bytes) = (
+        serde_json::to_vec(&[document(a.as_str(), "alpha", "")])?,
+        serde_json::to_vec(&[document(b.as_str(), "beta", "")])?,
+    );
+    let base = staged(
+        &main,
+        None,
+        "base",
+        &[
+            lexical_projection(&a, "alpha", &a_bytes),
+            lexical_projection(&b, "beta", &b_bytes),
+        ],
+    )?;
+    let edited = serde_json::to_vec(&[document(a.as_str(), "gamma", "")])?;
+    let PublishResult::Published(over) = worktree.publish_with(
+        None,
+        Some(base.id),
+        "worktree",
+        None,
+        &[lexical_projection(&a, "gamma", &edited)],
+        mark_ready,
+    )?
+    else {
+        return Err("the worktree publication conflicted".into());
+    };
+    let removed = GenerationChange {
+        path: &b,
+        file: None,
+    };
+    let next = staged(&main, Some(base.id), "main edit", &[removed])?;
+    for (view, generation, files) in [(&worktree, over.id, 2), (&main, next.id, 1)] {
+        let (read, derived) = live_rows(view, generation)?;
+        assert_eq!(read, derived);
+        assert_eq!(read.0.len(), files);
+    }
+    assert_eq!(stored_live_rows(&main)?, 3);
+    rift_history::fixture::git(&root, &["worktree", "remove", "--force", linked_name]);
+    WorkspaceContentCache::compact_repository(&root)?;
+    assert_eq!(
+        stored_live_rows(&main)?,
+        1,
+        "a removed worktree takes its set along"
+    );
+    let (read, derived) = live_rows(&main, next.id)?;
+    assert_eq!(read, derived);
+    Ok(())
+}

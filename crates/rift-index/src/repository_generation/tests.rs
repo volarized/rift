@@ -251,6 +251,98 @@ fn a_changed_path_publication_matches_a_cold_publication_of_the_same_tree() -> T
     Ok(())
 }
 
+/// A switch between branches moves `HEAD` and the files that differ. The publication that
+/// names them writes their rows alone, and serves what one of the whole tree serves.
+#[test]
+fn a_switch_writes_the_files_that_differ_between_the_branches() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    for name in ["edited", "kept", "removed"] {
+        std::fs::write(
+            root.join(format!("{name}.rs")),
+            format!("pub fn {name}() {{}}\n"),
+        )?;
+    }
+    commit_all(root, "base");
+    git(root, &["switch", "-q", "-c", "feature"]);
+    std::fs::write(root.join("edited.rs"), "pub fn edited_on_feature() {}\n")?;
+    std::fs::write(root.join("added.rs"), "pub fn added() {}\n")?;
+    std::fs::remove_file(root.join("removed.rs"))?;
+    commit_all(root, "change the sources");
+    git(root, &["switch", "-q", "main"]);
+
+    let bounds = super::RepositoryLexicalBounds {
+        unit_bytes_max: 65_536,
+    };
+    let visibility = SourceVisibility::default();
+    let build = || {
+        crate::WorkspaceIndex::build(
+            root,
+            crate::WorkspaceIndexLimits::default(),
+            &visibility,
+            &TextFileInclusion::default(),
+        )
+    };
+    let publish =
+        |index: &crate::WorkspaceIndex,
+         policy: &str,
+         changed: Option<(&crate::WorkspaceRevision, &BTreeSet<ProjectPath>)>| {
+            index.publish_repository_generation(
+                policy,
+                bounds,
+                false,
+                changed,
+                (&visibility, 1),
+                &|| false,
+            )
+        };
+    let differing = ["added.rs", "edited.rs", "removed.rs"]
+        .into_iter()
+        .map(ProjectPath::new)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut served = build()?;
+    assert!(publish(&served, "switched", None)?);
+    let store = view(root, "switched")?;
+    for branch in ["feature", "main"] {
+        git(root, &["switch", "-q", branch]);
+        let index = build()?;
+        assert!(publish(
+            &index,
+            "switched",
+            Some((served.revision(), &differing))
+        )?);
+        let head = store.head()?.expect("switched checkout");
+        let commit = rift_history::Repository::open(root)?.resolve("HEAD")?;
+        assert_eq!(head.commit, Some(commit.commit_id()), "{branch}");
+        let written = store.read("read written paths", |db| {
+            db.prepare("SELECT path FROM repo_paths WHERE generation=?1 ORDER BY path")?
+                .query_map([head.id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        assert_eq!(written, ["added.rs", "edited.rs", "removed.rs"], "{branch}");
+
+        let policy = format!("whole {branch}");
+        assert!(publish(&index, &policy, None)?);
+        let whole = view(root, &policy)?;
+        let whole_head = whole.head()?.expect("whole checkout");
+        let paths = store.inventory(head.id, 32)?;
+        assert!(
+            paths.keys().eq(whole.inventory(whole_head.id, 32)?.keys()),
+            "{branch}"
+        );
+        for path in paths.keys() {
+            assert_eq!(
+                stored_rows(store.file(head.id, path)?),
+                stored_rows(whole.file(whole_head.id, path)?),
+                "{branch}: {path}"
+            );
+        }
+        served = index;
+    }
+    Ok(())
+}
+
 // Capture witnesses name each checkout's files; derived rows describe their shared content.
 fn stored_rows(
     file: Option<super::StoredFile>,
@@ -1104,6 +1196,66 @@ fn the_first_syntax_flush_retires_earlier_revisions() -> TestResult {
     Ok(())
 }
 
+/// Compaction deletes the facts of a deleted file, and keeps those of a saved file the
+/// checkout holds and those named by a Git blob.
+#[test]
+fn compaction_releases_the_facts_of_saved_files_no_generation_holds() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root);
+    let source = "pub fn beacon() {}\n";
+    let stat = rift_core::FileStat::of(&std::fs::metadata(root)?);
+    let saved = |path: &ProjectPath| {
+        let identity = rift_core::FileIdentity::Stat(stat);
+        FileKey::captured(&root.join(path.as_str()), identity)
+    };
+    let (kept, deleted) = (
+        ProjectPath::new("kept.rs")?,
+        ProjectPath::new("deleted.rs")?,
+    );
+    let blob = FileKey::captured(
+        Path::new("committed.rs"),
+        rift_core::FileIdentity::Blob {
+            id: rift_core::GitBlobId::from_bytes([7; 20]),
+            length: u64::try_from(source.len())?,
+        },
+    );
+
+    let provider = rift_syntax::registry::provider_for_extension("rs").ok_or("Rust provider")?;
+    let limits = rift_syntax::SyntaxLimits::default();
+    let facts = provider
+        .analyze(
+            rift_syntax::SyntaxSource {
+                path: &kept,
+                text: source,
+                identity: Some(&blob),
+            },
+            limits,
+        )?
+        .into_facts();
+    let cache = WorkspaceContentCache::default().for_workspace(root)?;
+    for file in [&saved(&kept), &saved(&deleted), &blob] {
+        cache.remember(file, (limits, 0), provider, &facts, 3, false);
+    }
+    cache.flush_repository()?;
+
+    let store = view(root, "p")?;
+    let files = [&kept, &deleted].map(|path| put_key(path, source, saved(path)));
+    let first = published(store.publish(None, None, "first", None, &files)?);
+    let deletion = GenerationChange {
+        path: &deleted,
+        file: None,
+    };
+    published(store.publish(Some(first.id), Some(first.id), "second", None, &[deletion])?);
+    assert!(WorkspaceContentCache::compact_repository(root)?);
+
+    let holds = |file: &FileKey| cache.holds_syntax(file, (limits, 0), provider);
+    assert!(holds(&saved(&kept)));
+    assert!(holds(&blob));
+    assert!(!holds(&saved(&deleted)));
+    Ok(())
+}
+
 #[test]
 fn a_workspace_publication_under_a_new_revision_replaces_the_earlier_seed() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -1168,6 +1320,82 @@ fn a_workspace_publication_under_a_new_revision_replaces_the_earlier_seed() -> T
     );
     assert_eq!(unregistered(&db, store.store.analyzer.as_str())?, 0);
     assert!(pages(&store.store.path)? <= pages_published + 8);
+    Ok(())
+}
+
+/// A file is rewritten at its own size within the clock resolution of the file system, and
+/// the server stops before it reads the file again. The store then holds the earlier bytes
+/// under the very stat record the file has at the next start.
+#[test]
+fn a_restart_reads_a_file_whose_stat_names_other_stored_bytes() -> TestResult {
+    use rift_protocol::file_identity::{FileIdentity, FileStat};
+
+    const EARLIER: &str = "pub fn alpha() {}\n";
+    const LATER: &str = "pub fn bravo() {}\n";
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    init(&root);
+    std::fs::write(root.join("kept.rs"), "pub fn kept() {}\n")?;
+    commit_all(&root, "base");
+    let path = ProjectPath::new("lib.rs")?;
+    let file = root.join(path.as_str());
+    std::fs::write(&file, EARLIER)?;
+    let visibility = SourceVisibility::default();
+    let start = || -> Result<crate::WorkspaceIndex, Box<dyn std::error::Error>> {
+        let index = crate::WorkspaceIndex::build_with_languages_cancellable_and_cache(
+            &root,
+            crate::WorkspaceIndexLimits::default(),
+            &visibility,
+            &TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+            &WorkspaceContentCache::default().for_workspace(&root)?,
+            &|| false,
+        )?;
+        index.publish_repository_generation(
+            "p",
+            super::RepositoryLexicalBounds {
+                unit_bytes_max: 65_536,
+            },
+            false,
+            None,
+            (&visibility, 1),
+            &|| false,
+        )?;
+        Ok(index)
+    };
+    let first = start()?;
+    let stored = super::stored_key(first.file_key(&path).ok_or("the untracked file")?)?;
+    drop(first);
+
+    // No file system repeats every field of a stat record on demand, so the stored rows
+    // take the record of the rewritten file instead.
+    std::fs::write(&file, LATER)?;
+    let repeated = FileKey::captured(
+        &file,
+        FileIdentity::Stat(FileStat::of(&std::fs::metadata(&file)?)),
+    );
+    let store = view(&root, "p")?;
+    let db = Connection::open(&store.store.path)?;
+    db.pragma_update(None, "foreign_keys", false)?;
+    for statement in [
+        "UPDATE repo_payloads SET source_key=?1 WHERE source_key=?2",
+        "UPDATE repo_paths SET source=?1 WHERE source=?2",
+    ] {
+        assert_eq!(
+            db.execute(statement, [&super::stored_key(&repeated)?, &stored])?,
+            1
+        );
+    }
+
+    let restarted = start()?;
+    let key = restarted.file_key(&path).ok_or("the rewritten file")?;
+    assert_eq!(key, &repeated.rewritten());
+    let head = store.head()?.ok_or("the publication after the restart")?;
+    let served = store.file(head.id, &path)?.ok_or("the stored file")?;
+    assert_eq!(served.source, LATER);
+
+    // The next start finds the bytes under the key they were stored with.
+    assert_eq!(start()?.file_key(&path), Some(key));
     Ok(())
 }
 

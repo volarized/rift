@@ -748,4 +748,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_layers_of_an_overlay_hold_the_records_of_its_tree() {
+        let identities = |index: &WorkspaceIndex| {
+            let mut identities = index
+                .graph_layers()
+                .flat_map(|layer| {
+                    layer
+                        .records()
+                        .map(move |position| layer.graph().record_state(position))
+                })
+                .map(|state| state.and_then(|(_, identity)| identity.cloned()))
+                .collect::<Vec<_>>();
+            identities.sort();
+            identities
+        };
+        for (tree, edits) in TREES {
+            let (index, whole, _roots) = layered_and_whole(edits);
+            assert_eq!(identities(&index), identities(&whole), "{tree}");
+        }
+    }
 }

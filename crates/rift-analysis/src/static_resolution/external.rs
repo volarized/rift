@@ -926,6 +926,8 @@ impl<'source> Index<'source> {
 
     /// The identity of one absolute Python path whose root no selected source declares.
     fn python_target(&self, file: &File<'source>, path: &SymbolPath) -> Option<ExternalTarget> {
+        let module = python_os_path(path);
+        let path = module.as_ref().unwrap_or(path);
         let root = path.module().first()?;
         if self.python.declares_root(root) {
             return None;
@@ -1339,6 +1341,18 @@ fn python_standard_member(module: &[String], spelled: &[String]) -> Option<Symbo
             SymbolPath::declaration(module.to_vec(), spelled.to_vec())
         },
     )
+}
+
+/// The path of the module `os.path`, or of a member of it, that a name of `os` spells.
+///
+/// `os` is no package and binds this one module as a name, so `import os` and `from os import
+/// path` reach the symbols that `import os.path` reaches.
+fn python_os_path(path: &SymbolPath) -> Option<SymbolPath> {
+    let ([root], [name, members @ ..]) = (path.module(), path.declarations()) else {
+        return None;
+    };
+    (PythonModule::Os.matches(root) && PythonModule::Path.matches(name))
+        .then(|| SymbolPath::declaration(vec![root.clone(), name.clone()], members.to_vec()))
 }
 
 /// Path every import of one Python name spells in the innermost scope that binds it, or

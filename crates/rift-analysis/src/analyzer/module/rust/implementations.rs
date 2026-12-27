@@ -11,32 +11,73 @@ use super::super::{Anchors, SelectedFile};
 use super::{
     Modules,
     configuration::Configurations,
+    file_rows::{FileAnchors, FileRows, path_key, prefixes, strings},
     macros,
     module_scope::{ModuleScope, import_segments, module_items},
     requested_path,
 };
 
-/// Declarations of the captured library modules that a written type path can name.
-struct Types {
+/// What one file declares, imports and implements, in the terms of [`path_key`].
+#[derive(Debug)]
+pub(super) struct FileTypes {
+    /// The module of the file, its admission, and the declarations these rows were read with.
+    module: Vec<String>,
+    admission: Option<bool>,
+    anchors: FileAnchors,
+    /// Its modules, the file's own first, with whether the configuration admits each.
+    modules: Vec<(String, Option<bool>)>,
+    /// Its type declarations that are not inactive.
+    declared: Vec<DeclaredType>,
+    /// Its modules with a glob import that is not inactive.
+    globs: BTreeSet<String>,
+    /// The paths its `use` declarations bind, with their target when it is known.
+    bindings: Vec<(String, Option<Vec<String>>)>,
+    written: Vec<Written>,
+}
+
+/// One type declaration of a file.
+#[derive(Debug)]
+struct DeclaredType {
+    key: String,
+    path: SymbolPath,
+    /// Whether it is a struct, enum, or union.
+    nominal: bool,
+    admitted: bool,
+}
+
+/// An implementation name of a file whose every occurrence is an item of a module.
+#[derive(Debug)]
+struct Written {
+    name: String,
+    /// The path the file gives the name.
+    path: SymbolPath,
+    /// The crate path each occurrence writes its type with.
+    types: Vec<Option<Vec<String>>>,
+}
+
+/// Declarations of the captured library modules that a written type path can name, each
+/// path as its [`path_key`].
+#[derive(Default)]
+struct Types<'rows> {
     /// Paths of the type declarations of modules that are not inactive.
-    declared: BTreeMap<Vec<String>, Declared>,
+    declared: BTreeMap<&'rows str, Declared<'rows>>,
     /// Paths of the modules with whether the configuration admits one declaration of each:
     /// `Some(true)` when it does, `Some(false)` when every one is inactive.
-    modules: BTreeMap<Vec<String>, Option<bool>>,
+    modules: BTreeMap<&'rows str, Option<bool>>,
     /// Modules with a glob import that is not inactive.
-    globs: BTreeSet<Vec<String>>,
+    globs: BTreeSet<&'rows str>,
     /// What a module's `use` declarations bind; `None` when an unknown condition or a
     /// second binding of the name leaves the target open.
-    bindings: BTreeMap<Vec<String>, Option<Vec<String>>>,
+    bindings: BTreeMap<&'rows str, Option<&'rows [String]>>,
 }
 
 /// The type declarations of one path.
-struct Declared {
+struct Declared<'rows> {
     /// Whether every one of them is a struct, enum, or union.
     nominal: bool,
     /// Whether the configuration admits one of them.
     admitted: bool,
-    path: SymbolPath,
+    path: &'rows SymbolPath,
 }
 
 /// Rewrites the anchors of each implementation, and of its members, whose written type
@@ -55,16 +96,62 @@ pub(super) fn place(
     modules: &Modules<'_, '_>,
     configurations: &Configurations<'_>,
     anchors: &mut Anchors,
+    rows: &mut FileRows<'_>,
 ) {
-    let placed = placements(selected, file_modules, modules, configurations, anchors);
-    for (file, name, owner) in placed {
-        let Some(anchors) = anchors.get_mut(file) else {
-            continue;
-        };
-        if let Some(moved) = moved_anchors(anchors, name, &owner) {
-            std::sync::Arc::make_mut(anchors).extend(moved);
+    let mut files = Vec::new();
+    for file in selected {
+        let path = file.path.as_str();
+        if let Some(facts) = file.syntax.static_facts()
+            && let Some(module) = file_modules.get(path)
+            && let Some(anchors) = anchors.get(path)
+            && ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Rust)
+        {
+            let admission = modules.reached(path);
+            let types = rows.types(
+                path,
+                |held| {
+                    std::sync::Arc::ptr_eq(&held.anchors, anchors)
+                        && held.admission == admission
+                        && held.module == *module
+                },
+                || FileTypes::read((file, facts), (module, anchors), modules, configurations),
+            );
+            files.push((path, types));
         }
     }
+    let mut types = Types::default();
+    for (_, file) in &files {
+        types.join(file);
+    }
+    for (path, file) in &files {
+        let owners = file.owners(&types);
+        if owners.is_empty() {
+            continue;
+        }
+        if let Some(anchors) = anchors.get_mut(*path) {
+            *anchors = rows.moved(path, &file.anchors, owners, place_file);
+        }
+    }
+}
+
+/// The declarations of a file with each implementation of `owners` and its members at the
+/// path of its type, and the [`path_key`] of each one that moved.
+fn place_file(
+    from: &FileAnchors,
+    owners: &[(String, SymbolPath)],
+) -> (FileAnchors, BTreeSet<String>) {
+    let (mut anchors, mut paths) = (FileAnchors::clone(from), BTreeSet::new());
+    for (name, owner) in owners {
+        if let Some(moved) = moved_anchors(&anchors, name, owner) {
+            paths.extend(
+                moved
+                    .iter()
+                    .map(|(_, identity)| path_key(&identity.qualified_path())),
+            );
+            std::sync::Arc::make_mut(&mut anchors).extend(moved);
+        }
+    }
+    (anchors, paths)
 }
 
 /// The identities of `name` and its members under `owner`, or none when one is invalid.
@@ -96,74 +183,6 @@ fn moved_anchors(
             ))
         })
         .collect()
-}
-
-/// Each implementation name of a file whose owner is another module's type, with the type's
-/// path.
-fn placements<'source>(
-    selected: &'source [SelectedFile<'source>],
-    file_modules: &BTreeMap<String, Vec<String>>,
-    modules: &Modules<'_, '_>,
-    configurations: &Configurations<'_>,
-    anchors: &Anchors,
-) -> Vec<(&'source str, &'source str, SymbolPath)> {
-    let mut files = Vec::new();
-    for file in selected {
-        let path = file.path.as_str();
-        if let Some(facts) = file.syntax.static_facts()
-            && let Some(module) = file_modules.get(path)
-            && let Some(anchors) = anchors.get(path)
-            && ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Rust)
-        {
-            files.push((file, facts, module.as_slice(), anchors));
-        }
-    }
-    let mut types = Types {
-        declared: BTreeMap::new(),
-        modules: BTreeMap::new(),
-        globs: BTreeSet::new(),
-        bindings: BTreeMap::new(),
-    };
-    for (file, facts, module, anchors) in &files {
-        types.index(file, facts, module, anchors, modules);
-    }
-    let mut placed = Vec::new();
-    for (file, facts, module, anchors) in &files {
-        let crate_rooted_globals = configurations
-            .file(file.path.as_str())
-            .global_paths_are_crate_rooted();
-        let written = WrittenOwners::new(file, facts, module, crate_rooted_globals);
-        let mut owners = BTreeMap::<&str, Option<SymbolPath>>::new();
-        let items = module_items(file)
-            .map(|symbol| symbol.item_range)
-            .collect::<BTreeSet<_>>();
-        for symbol in file.syntax.symbols() {
-            let name = symbol.qualified_name.as_str();
-            if !RustSymbolKind::Impl.matches(symbol.kind) || !items.contains(&symbol.item_range) {
-                // A declaration of the name in this file owns it already, and an
-                // implementation in a block reads the block's own names.
-                owners.insert(name, None);
-                continue;
-            }
-            let owner = written
-                .path(file, anchors, symbol)
-                .and_then(|path| types.named(path));
-            owners
-                .entry(name)
-                .and_modify(|previous| {
-                    if *previous != owner {
-                        *previous = None;
-                    }
-                })
-                .or_insert(owner);
-        }
-        placed.extend(owners.into_iter().filter_map(|(name, owner)| {
-            let owner = owner?;
-            let previous = SymbolAddress::parse(anchors.get(name)?.as_str()).ok()?;
-            (previous.path() != owner).then(|| (file.path.as_str(), name, owner))
-        }));
-    }
-    placed
 }
 
 /// The types one file's implementations write, by implementation range.
@@ -250,47 +269,73 @@ impl<'source> WrittenOwners<'source> {
     }
 }
 
-impl Types {
-    fn index(
+impl FileTypes {
+    fn read(
+        (file, facts): (&SelectedFile<'_>, &StaticFacts),
+        (module, anchors): (&[String], &FileAnchors),
+        modules: &Modules<'_, '_>,
+        configurations: &Configurations<'_>,
+    ) -> Self {
+        let mut types = Self {
+            module: module.to_vec(),
+            admission: modules.reached(file.path.as_str()),
+            anchors: std::sync::Arc::clone(anchors),
+            modules: vec![(path_key(module), modules.file(file))],
+            declared: Vec::new(),
+            globs: BTreeSet::new(),
+            bindings: Vec::new(),
+            written: Vec::new(),
+        };
+        types.declare(file, anchors, modules);
+        types.import((file, facts), (module, anchors), modules);
+        types.implement((file, facts), (module, anchors), configurations);
+        types
+    }
+
+    /// Reads the modules and the types `file` declares.
+    fn declare(
         &mut self,
         file: &SelectedFile<'_>,
-        facts: &StaticFacts,
-        module: &[String],
         anchors: &BTreeMap<String, SymbolAddress>,
         modules: &Modules<'_, '_>,
     ) {
-        let scopes = ModuleScope::new(file, module, anchors);
-        self.declare_module(module.to_vec(), modules.file(file));
         for symbol in module_items(file) {
-            let Some(identity) = anchors
-                .get(&symbol.qualified_name)
-                .and_then(|id| SymbolAddress::parse(id.as_str()).ok())
-            else {
-                continue;
-            };
-            let path = identity.qualified_path().clone();
-            if RustSymbolKind::Module.matches(symbol.kind) {
-                self.declare_module(path, modules.module(file, symbol));
+            let module = RustSymbolKind::Module.matches(symbol.kind);
+            if !module
+                && (RustSymbolKind::Impl.matches(symbol.kind)
+                    || !symbol.kinds.contains(&SymbolKind::Type))
+            {
                 continue;
             }
-            if RustSymbolKind::Impl.matches(symbol.kind)
-                || !symbol.kinds.contains(&SymbolKind::Type)
-            {
+            let Some(identity) = anchors.get(&symbol.qualified_name) else {
+                continue;
+            };
+            let key = path_key(&identity.qualified_path());
+            if module {
+                self.modules.push((key, modules.module(file, symbol)));
                 continue;
             }
             let admitted = modules.declared(file, symbol.item_range);
             if admitted == Some(false) {
                 continue;
             }
-            let nominal = RustSymbolKind::nominal(symbol.kind);
-            let declared = self.declared.entry(path).or_insert(Declared {
-                nominal,
-                admitted: false,
-                path: identity.path().clone(),
+            self.declared.push(DeclaredType {
+                key,
+                path: identity.path(),
+                nominal: RustSymbolKind::nominal(symbol.kind),
+                admitted: admitted == Some(true),
             });
-            declared.nominal &= nominal && declared.path == identity.path();
-            declared.admitted |= admitted == Some(true);
         }
+    }
+
+    /// Reads what the `use` declarations of `file` bind in its modules.
+    fn import(
+        &mut self,
+        (file, facts): (&SelectedFile<'_>, &StaticFacts),
+        (module, anchors): (&[String], &BTreeMap<String, SymbolAddress>),
+        modules: &Modules<'_, '_>,
+    ) {
+        let scopes = ModuleScope::new(file, module, anchors);
         for imported in facts.rust_uses() {
             let admitted = modules.admitted(file, imported.range);
             if admitted == Some(false) {
@@ -300,7 +345,7 @@ impl Types {
                 continue;
             };
             if imported.glob {
-                self.globs.insert(module.to_vec());
+                self.globs.insert(path_key(module));
                 continue;
             }
             let Some(name) = scopes.name(file.source, imported) else {
@@ -319,6 +364,116 @@ impl Types {
                 .flatten();
             let mut path = module.to_vec();
             path.push(name);
+            self.bindings.push((path_key(&path), target));
+        }
+    }
+
+    /// Reads the type each implementation of `file` writes.
+    fn implement(
+        &mut self,
+        (file, facts): (&SelectedFile<'_>, &StaticFacts),
+        (module, anchors): (&[String], &BTreeMap<String, SymbolAddress>),
+        configurations: &Configurations<'_>,
+    ) {
+        let implements = |symbol: &SyntaxSymbol| RustSymbolKind::Impl.matches(symbol.kind);
+        if !file.syntax.symbols().iter().any(implements) {
+            return;
+        }
+        let crate_rooted_globals = configurations
+            .file(file.path.as_str())
+            .global_paths_are_crate_rooted();
+        let written = WrittenOwners::new(file, facts, module, crate_rooted_globals);
+        let items = module_items(file)
+            .map(|symbol| symbol.item_range)
+            .collect::<BTreeSet<_>>();
+        let mut names = BTreeMap::<&str, Option<Vec<Option<Vec<String>>>>>::new();
+        for symbol in file.syntax.symbols() {
+            let name = symbol.qualified_name.as_str();
+            if !implements(symbol) || !items.contains(&symbol.item_range) {
+                // A declaration of the name in this file owns it already, and an
+                // implementation in a block reads the block's own names.
+                names.insert(name, None);
+                continue;
+            }
+            if let Some(types) = names.entry(name).or_insert_with(|| Some(Vec::new())) {
+                types.push(written.path(file, anchors, symbol));
+            }
+        }
+        self.written = names
+            .into_iter()
+            .filter_map(|(name, types)| {
+                Some(Written {
+                    name: name.to_owned(),
+                    types: types?,
+                    path: anchors.get(name)?.path(),
+                })
+            })
+            .collect();
+    }
+
+    /// Each implementation name whose occurrences all name one type of another module,
+    /// with the path of that type.
+    fn owners(&self, types: &Types<'_>) -> Vec<(String, SymbolPath)> {
+        let owner = |written: &Written| {
+            let mut named = written
+                .types
+                .iter()
+                .map(|path| types.named(path.as_deref()?));
+            let first = named.next()??;
+            (*first != written.path && named.all(|owner| owner == Some(first)))
+                .then(|| first.clone())
+        };
+        self.written
+            .iter()
+            .filter_map(|written| Some((written.name.clone(), owner(written)?)))
+            .collect()
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let paths = self
+            .modules
+            .iter()
+            .map(|(key, _)| key)
+            .chain(self.declared.iter().map(|declared| &declared.key))
+            .chain(&self.globs)
+            .chain(self.bindings.iter().map(|(key, _)| key))
+            .chain(self.written.iter().map(|written| &written.name));
+        let targets = self
+            .bindings
+            .iter()
+            .filter_map(|(_, target)| target.as_ref())
+            .chain(
+                self.written
+                    .iter()
+                    .flat_map(|written| written.types.iter().flatten()),
+            );
+        let symbol_paths = (self.declared.len() + self.written.len()) * size_of::<SymbolPath>();
+        targets
+            .map(strings)
+            .fold(strings(paths), usize::saturating_add)
+            .saturating_add(strings(&self.module))
+            .saturating_add(symbol_paths)
+    }
+}
+
+impl<'rows> Types<'rows> {
+    /// Adds what one file declares and imports to what the files before it do.
+    fn join(&mut self, file: &'rows FileTypes) {
+        for (path, admitted) in &file.modules {
+            self.declare_module(path, *admitted);
+        }
+        for row in &file.declared {
+            let declared = self.declared.entry(&row.key).or_insert(Declared {
+                nominal: row.nominal,
+                admitted: false,
+                path: &row.path,
+            });
+            declared.nominal &= row.nominal && *declared.path == row.path;
+            declared.admitted |= row.admitted;
+        }
+        self.globs.extend(file.globs.iter().map(String::as_str));
+        for (path, target) in &file.bindings {
+            let target = target.as_deref();
             self.bindings
                 .entry(path)
                 .and_modify(|previous| {
@@ -330,7 +485,7 @@ impl Types {
         }
     }
 
-    fn declare_module(&mut self, path: Vec<String>, admitted: Option<bool>) {
+    fn declare_module(&mut self, path: &'rows str, admitted: Option<bool>) {
         self.modules
             .entry(path)
             .and_modify(|status| {
@@ -345,31 +500,32 @@ impl Types {
 
     /// The path of the one type `path` names, followed through the modules' import bindings.
     /// A chain that resolves follows each binding once at most, so a repeated one is a cycle.
-    fn named(&self, mut path: Vec<String>) -> Option<SymbolPath> {
+    fn named(&self, path: &[String]) -> Option<&'rows SymbolPath> {
+        let mut path = path_key(path);
         let mut followed = BTreeSet::new();
         loop {
             // The longest bound prefix is the innermost module that imports the next name.
             // An import that shares the name of an admitted module binds another namespace.
-            let bound = (1..=path.len()).rev().find(|length| {
-                let prefix = &path[..*length];
-                self.bindings.contains_key(prefix) && self.modules.get(prefix) != Some(&Some(true))
-            });
-            if let Some(declared) = self.declared.get(&path) {
+            let bound = std::iter::once(path.as_str())
+                .chain(prefixes(&path).rev())
+                .find(|prefix| {
+                    self.bindings.contains_key(*prefix)
+                        && self.modules.get(*prefix) != Some(&Some(true))
+                });
+            if let Some(declared) = self.declared.get(path.as_str()) {
                 // Beside a declaration with an unknown condition an import or a glob can be
                 // the type of the other configuration.
                 let competes = !declared.admitted
                     && (bound.is_some()
-                        || (1..path.len()).any(|length| self.globs.contains(&path[..length])));
-                return (declared.nominal && !competes).then(|| declared.path.clone());
+                        || prefixes(&path).any(|prefix| self.globs.contains(prefix)));
+                return (declared.nominal && !competes).then_some(declared.path);
             }
-            let length = bound?;
-            if self.modules.get(&path[..length]) == Some(&None)
-                || !followed.insert(path[..length].to_vec())
-            {
+            let bound = bound?;
+            if self.modules.get(bound) == Some(&None) || !followed.insert(bound.to_owned()) {
                 return None;
             }
-            let mut next = self.bindings.get(&path[..length])?.clone()?;
-            next.extend_from_slice(&path[length..]);
+            let mut next = path_key((*self.bindings.get(bound)?)?);
+            next.push_str(&path[bound.len()..]);
             path = next;
         }
     }

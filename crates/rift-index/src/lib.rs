@@ -8,6 +8,7 @@ mod database;
 mod database_thread;
 mod documentation;
 mod documentation_store;
+mod held_trees;
 mod language;
 mod lexical;
 mod located_syntax_element;

@@ -29,7 +29,8 @@ pub(super) fn retain(
         if admitted.get(path) != Some(&Some(true)) {
             continue;
         }
-        let Some([(parent, Declaring::Item(item))]) = declaring.get(path).map(Vec::as_slice) else {
+        let Some([(parent, Declaring::Item(item, _))]) = declaring.get(path).map(Vec::as_slice)
+        else {
             continue;
         };
         let Some(file) = inventory.get(path.as_str()) else {
