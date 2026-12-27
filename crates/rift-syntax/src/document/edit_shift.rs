@@ -460,7 +460,7 @@ impl SyntaxFacts {
     /// `rust/macros.rs`), which still refuses.
     /// Text that is only inserted or only removed can stand at several places, and right at an
     /// end of a row it can belong to the row or stand beside it. The compare tries each
-    /// ([`EditShift::alignments`], [`EditShift::reads`]), so a line may be added next to a
+    /// (`EditShift::alignments`, `EditShift::reads`), so a line may be added next to a
     /// macro call or an item in the body.
     ///
     /// So are the macro calls inside the edited body, with the value parameters of the
