@@ -1,148 +1,87 @@
-import { ArrowRightIcon } from "@phosphor-icons/react/dist/ssr";
+import { ArrowUpRightIcon } from "@phosphor-icons/react/dist/ssr";
 import Link from "next/link";
 
-import { ParticleFlow } from "@/components/landing/flow";
-import { LandingPanel } from "@/components/landing/panel";
-import { buttonVariants } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { Illustration } from "@/components/landing/illustration";
+import { Logo } from "@/components/logo";
 import "./landing.css";
 
-const DIFFERENCES = [
+const STORIES = [
+  {
+    id: "context",
+    statement: "Agents depend on context and tooling",
+    body: "rift provides contextual, precise and well-structured codebase reading tools",
+  },
   {
     id: "language-providers",
-    statement: "Code facts with symbol history.",
-    title: "Programming language providers",
-    body: "Rift combines syntax and symbol history to give agents context about the code they read.",
+    statement: "Code facts with symbol history",
+    body: "Rift combines syntax and symbol history to give agents context about the code they read",
   },
   {
     id: "dependencies",
-    statement: "Source from the project and its dependencies.",
-    title: "Dependency discovery",
-    body: "Rift works in accordance with your project context and dependencies, providing details about them for your agents.",
+    statement: "Source from the project and its dependencies",
+    body: "Rift works in accordance with your project context and dependencies, providing details about them for your agents",
   },
   {
     id: "mcp",
-    statement: "Structured code reads.",
-    title: "MCP tools and resources",
-    body: "Agents find declarations, inspect syntax, and follow edges through MCP tools.",
+    statement: "Structured code reads",
+    body: "Agents find declarations, inspect syntax, and follow edges through MCP tools",
   },
-];
+] as const;
 
-function Statement({ children }: { children: React.ReactNode }) {
+function StartLinks({ docsLabel = "Docs" }: { docsLabel?: string }) {
   return (
-    <h2 className="m-0 text-[clamp(1.65rem,3vw,2.8rem)] leading-[1.13] font-semibold tracking-tight text-balance">
-      {children}
-    </h2>
-  );
-}
-
-function Body({ children }: { children: React.ReactNode }) {
-  return (
-    <p className="m-0 text-base leading-relaxed text-pretty text-muted-foreground sm:text-lg">
-      {children}
-    </p>
-  );
-}
-
-function StartLinks({
-  className,
-  docsLabel = "Read the docs",
-}: {
-  className?: string;
-  docsLabel?: string;
-}) {
-  return (
-    <div className={cn("flex flex-wrap items-center gap-2 sm:gap-3", className)}>
-      <Link
-        href="/docs/installation"
-        className={cn(
-          buttonVariants({ size: "lg" }),
-          "font-mono font-semibold tracking-wide dark:shadow-[0_0_24px] dark:shadow-primary/35",
-        )}
-      >
-        Install
-        <ArrowRightIcon weight="bold" className="h-4 w-4" />
+    <>
+      <Link href="/docs/installation" className="landing-action">
+        Install <ArrowUpRightIcon aria-hidden="true" weight="light" />
       </Link>
-      <Link
-        href="/docs"
-        className={cn(
-          buttonVariants({ variant: "outline", size: "lg" }),
-          "font-mono tracking-wide",
-        )}
-      >
-        {docsLabel}
-        <ArrowRightIcon weight="bold" className="h-4 w-4 text-primary-text" />
+      <Link href="/docs" className="landing-action">
+        {docsLabel} <ArrowUpRightIcon aria-hidden="true" weight="light" />
       </Link>
-    </div>
-  );
-}
-
-function Stop({
-  children,
-  id,
-  alternate = false,
-  finale = false,
-}: {
-  children: React.ReactNode;
-  id: string;
-  alternate?: boolean;
-  finale?: boolean;
-}) {
-  return (
-    <section
-      id={id}
-      data-flow-stop=""
-      className={cn(
-        "landing-stop",
-        alternate && "landing-stop--alternate",
-        finale && "landing-stop--finale",
-      )}
-    >
-      <LandingPanel className="landing-stop__panel">
-        <div className="grid gap-4 p-5 sm:gap-5 sm:p-7 lg:p-9">{children}</div>
-      </LandingPanel>
-      {finale && <div className="landing-stop__sphere" aria-hidden="true" />}
-    </section>
+    </>
   );
 }
 
 export default function HomePage() {
   return (
     <div className="landing-page">
-      <ParticleFlow />
-      <section id="overview" className="landing-hero" data-flow-stop="">
-        <h1 className="landing-hero__title uppercase">
-          Codebase Intelligence
-          <br />
-          Layer
-        </h1>
-        <p className="landing-hero__tagline uppercase">For agents and humans</p>
-        <LandingPanel className="landing-hero__actions">
-          <StartLinks className="landing-hero__links" docsLabel="Docs" />
-        </LandingPanel>
+      <div className="landing-intro" aria-hidden="true">
+        <Logo animate stitches={34} strokeWidth={0.36} />
+      </div>
+      <section id="overview" className="landing-cover">
+        <div className="landing-masthead">
+          <h1>
+            <span className="landing-title">RIFT</span> <span>Codebase</span>{" "}
+            <span>Intelligence</span> <span>Layer</span>
+          </h1>
+          <p>For agents and humans</p>
+        </div>
+        <div className="landing-art" aria-hidden="true">
+          <Illustration name="rift" />
+        </div>
+        <div className="landing-actions">
+          <StartLinks />
+        </div>
       </section>
-
-      <Stop id="context" alternate>
-        <Statement>Agents depend on context and tooling.</Statement>
-        <Body>rift provides contextual, precise and well-structured codebase reading tools.</Body>
-      </Stop>
-
-      {DIFFERENCES.map((item, index) => (
-        <Stop key={item.id} id={item.id} alternate={index === 1}>
-          <Statement>{item.statement}</Statement>
-          <div className="grid gap-2">
-            <h3 className="m-0 font-mono text-xs leading-relaxed font-medium text-primary-text sm:text-sm">
-              {item.title}
-            </h3>
-            <Body>{item.body}</Body>
+      {STORIES.map(({ id, statement, body }) => (
+        <section key={id} id={id} className="landing-story">
+          <div className="landing-copy">
+            <h2>{statement}</h2>
+            <p>{body}</p>
           </div>
-        </Stop>
+          <div className="landing-art" aria-hidden="true">
+            <Illustration name={id} />
+          </div>
+        </section>
       ))}
-
-      <Stop id="get-started" finale>
-        <Statement>Bring understanding and cohesiveness to your agentic workflow</Statement>
-        <StartLinks />
-      </Stop>
+      <section id="get-started" className="landing-close">
+        <h2>Bring understanding and cohesiveness to your agentic workflow</h2>
+        <div className="landing-art" aria-hidden="true">
+          <Illustration name="rift" />
+        </div>
+        <div className="landing-actions">
+          <StartLinks docsLabel="Read the docs" />
+        </div>
+      </section>
     </div>
   );
 }
