@@ -48,8 +48,20 @@ const TABLES: [TableName; 12] = [
     TableName::Values,
 ];
 
+/// The forms whose differing rows every list of [`StatedRows::changed_since`] names, so no
+/// answer has to be held for them.
+pub(in crate::static_resolution) fn always_listed() -> BTreeSet<Form> {
+    let stated = TABLES.into_iter().map(stated_form);
+    let others = [
+        TableName::Files,
+        TableName::CrateContexts,
+        TableName::ModuleAdmission,
+    ];
+    others.into_iter().map(Form::from).chain(stated).collect()
+}
+
 /// The form in which the files state the rows of a table.
-fn stated_form(table: TableName) -> Form {
+pub(super) fn stated_form(table: TableName) -> Form {
     match table {
         TableName::Types | TableName::Values | TableName::Members | TableName::Methods => Form {
             table,
@@ -68,7 +80,7 @@ const SEPARATOR: char = '\0';
 pub(super) struct PathKey(Arc<str>);
 
 impl PathKey {
-    fn new<S: AsRef<str>>(path: &[S]) -> Self {
+    pub(super) fn new<S: AsRef<str>>(path: &[S]) -> Self {
         let mut text = String::new();
         for (at, part) in path.iter().enumerate() {
             if at > 0 {
@@ -87,15 +99,20 @@ impl PathKey {
         self.parts().map(str::to_owned).collect()
     }
 
-    fn order<S: AsRef<str>>(&self, path: &[S]) -> Ordering {
+    pub(super) fn order<S: AsRef<str>>(&self, path: &[S]) -> Ordering {
         self.parts().cmp(path.iter().map(AsRef::as_ref))
     }
 
-    fn starts_with(&self, prefix: &[String]) -> bool {
+    pub(super) fn starts_with(&self, prefix: &[String]) -> bool {
         let mut parts = self.parts();
         prefix
             .iter()
             .all(|part| parts.next() == Some(part.as_str()))
+    }
+
+    /// The bytes of the text.
+    pub(super) fn bytes(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -115,14 +132,25 @@ pub(super) struct InlineModule {
 
 /// One declaration that states a key.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Contributor {
-    path: ProjectPath,
+pub(super) struct Contributor {
+    pub(super) path: ProjectPath,
     /// The place of the declaration among the symbols of the file.
     ordinal: u32,
     /// For a method, the place of its implementation among those of the file; for a type
     /// without a name of its own, the place of its row among those of the file; for a
     /// module item, the placement that states it ([`other_placement`]); else zero.
     place: u32,
+}
+
+impl Contributor {
+    /// The declaration at `ordinal` in the file, at the own placement of the file.
+    pub(super) const fn declared(path: ProjectPath, ordinal: u32) -> Self {
+        Self {
+            path,
+            ordinal,
+            place: 0,
+        }
+    }
 }
 
 /// The placement of the file, by its position among the other ones, that states the row
@@ -137,7 +165,7 @@ fn other_placement(table: TableName, place: u32) -> Option<usize> {
 
 /// Every declaration that states one key, by file and place.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Contributors {
+pub(super) enum Contributors {
     One(Contributor),
     Many {
         by: Arc<[Contributor]>,
@@ -167,7 +195,7 @@ impl Contributors {
     }
 
     /// The one declaration the row names; `None` when several claim its key.
-    fn named(&self) -> Option<&Contributor> {
+    pub(super) fn named(&self) -> Option<&Contributor> {
         match self {
             Self::One(contributor) => Some(contributor),
             Self::Many { by, one_path } => by.first().filter(|_| *one_path),
@@ -770,17 +798,40 @@ pub(super) struct Sources<'files, 'source> {
 }
 
 impl<'source> Sources<'_, 'source> {
-    fn bind(self, table: TableName, by: &Contributor) -> Option<Target<'source>> {
-        let path = by.path.as_str();
-        let file = match other_placement(table, by.place) {
-            Some(other) => *self.placed.get(path)?.get(other)?,
-            None => self.files.get(path)?.document,
+    /// The file at `path` at one of its other placements, or at its own one.
+    pub(super) fn source(
+        self,
+        path: &str,
+        other: Option<usize>,
+    ) -> Option<&'source StaticSource<'source>> {
+        match other {
+            Some(other) => self.placed.get(path)?.get(other).copied(),
+            None => Some(self.files.get(path)?.document),
+        }
+    }
+
+    /// Which placement `source` is: its position among the other ones of the file, or
+    /// `Some(None)` for the own one.
+    #[allow(clippy::option_option)]
+    pub(super) fn placement(self, source: &StaticSource<'_>) -> Option<Option<usize>> {
+        let same = |held: &StaticSource<'_>| {
+            std::ptr::from_ref(held).addr() == std::ptr::from_ref(source).addr()
         };
+        let path = source.path.as_str();
+        if same(self.files.get(path)?.document) {
+            return Some(None);
+        }
+        let mut others = self.placed.get(path)?.iter();
+        others.position(|other| same(other)).map(Some)
+    }
+
+    fn bind(self, table: TableName, by: &Contributor) -> Option<Target<'source>> {
+        let file = self.source(by.path.as_str(), other_placement(table, by.place))?;
         let symbol = file.facts.symbols().get(by.ordinal as usize)?;
         Some(Target { file, symbol })
     }
 
-    fn cell(self, table: TableName, by: &Contributor) -> Option<Cell> {
+    pub(super) fn cell(self, table: TableName, by: &Contributor) -> Option<Cell> {
         let Target { file, symbol } = self.bind(table, by)?;
         Some(declared_cell(file.path.as_str(), file.placement, symbol))
     }
@@ -1019,8 +1070,30 @@ impl StatedRows {
         (bytes, tracker)
     }
 
-    fn row<S: AsRef<str>>(&self, table: TableName, path: &[S]) -> Option<&(PathKey, Contributors)> {
+    pub(super) fn row<S: AsRef<str>>(
+        &self,
+        table: TableName,
+        path: &[S],
+    ) -> Option<&(PathKey, Contributors)> {
         self.tables.get(&table)?.find(|key| key.order(path))
+    }
+
+    /// Whether `table` has a row at `prefix` or below.
+    pub(super) fn below(&self, table: TableName, prefix: &[String]) -> bool {
+        let rows = self.tables.get(&table);
+        rows.and_then(|rows| rows.first_from(|key| key.order(prefix)))
+            .is_some_and(|(key, _)| key.starts_with(prefix))
+    }
+
+    pub(super) fn contributors_at(&self, table: TableName, key: &PathKey) -> Option<&Contributors> {
+        self.tables.get(&table)?.get(key)
+    }
+
+    /// Every key of `table`.
+    #[cfg(test)]
+    pub(super) fn keys(&self, table: TableName) -> impl Iterator<Item = &PathKey> {
+        let rows = self.tables.get(&table);
+        rows.into_iter().flat_map(Rows::iter).map(|(key, _)| key)
     }
 
     /// The row at `key` written out with `declared`; without cells, which no row that names
@@ -1031,7 +1104,7 @@ impl StatedRows {
         key: &PathKey,
         declared: impl Fn(&Contributor) -> Option<Cell>,
     ) -> Option<Box<[Cell]>> {
-        let contributors = self.tables.get(&table)?.get(key)?;
+        let contributors = self.contributors_at(table, key)?;
         let cells: Option<Vec<Cell>> = match table {
             TableName::Bases | TableName::ConditionalModules | TableName::InactiveModules => None,
             TableName::Methods => {
@@ -1057,11 +1130,9 @@ impl StatedRows {
         sources: Sources<'_, '_>,
     ) -> ChangedRows {
         let mut changed = ChangedRows::default();
-        changed.cover(TableName::Files);
-        for table in TABLES {
-            changed.cover(stated_form(table));
+        for form in always_listed() {
+            changed.cover(form);
         }
-        changed.cover(TableName::CrateContexts);
         let bases = |modules: &[FileModulePaths]| {
             let mut cells = Vec::new();
             for paths in modules {
@@ -1077,7 +1148,6 @@ impl StatedRows {
             let rows = rows.files.get(path)?;
             (!rows.others.is_empty()).then(|| bases(&rows.others))
         };
-        changed.cover(TableName::ModuleAdmission);
         let mut keys = BTreeSet::new();
         for path in touched {
             // A key stated twice keeps its first row before and its last row after.
@@ -1152,7 +1222,7 @@ impl StatedRows {
 
     /// The declaration an earlier row names. A file that states its rows again may have
     /// other facts now, so those the row was read from decide while the index holds them.
-    fn earlier(
+    pub(super) fn earlier(
         &self,
         table: TableName,
         by: &Contributor,
@@ -1185,8 +1255,19 @@ impl StatedRows {
         sources: Sources<'_, '_>,
     ) {
         assert_eq!(self, fresh, "the stated rows after a change of {touched:?}");
-        for table in TABLES {
-            assert!(changed.covers(stated_form(table)), "{table:?}");
+        // No table answers for one of these forms again, so a pass that asked one would keep
+        // its earlier result if the list left the form out.
+        let others = [
+            TableName::Files,
+            TableName::CrateContexts,
+            TableName::ModuleAdmission,
+        ];
+        for form in others
+            .map(Form::from)
+            .into_iter()
+            .chain(TABLES.map(stated_form))
+        {
+            assert!(changed.covers(form), "{form:?}");
         }
         let mut expected = ChangedRows::default();
         for table in TABLES {
@@ -1216,7 +1297,7 @@ impl StatedRows {
 }
 
 /// The key as a lookup in `table` spells it.
-fn owned_key(table: TableName, key: &PathKey) -> Key {
+pub(super) fn owned_key(table: TableName, key: &PathKey) -> Key {
     let mut path = key.to_path();
     if table == TableName::StructuralTypes
         && let [crate_name, name] = path.as_mut_slice()
@@ -1244,7 +1325,7 @@ impl<'source> Stated<'source> {
     }
 }
 
-fn address<K, V>(row: &(K, V)) -> usize {
+pub(super) fn address<K, V>(row: &(K, V)) -> usize {
     std::ptr::from_ref(&row.0).addr()
 }
 
@@ -1252,12 +1333,26 @@ fn address<K, V>(row: &(K, V)) -> usize {
 /// [`Table`](crate::static_resolution::replay::lookups::Table), and the rows the other
 /// tables start with.
 impl<'source> Namespaces<'source> {
-    fn bind(&self, table: TableName, by: &Contributor) -> Option<Target<'source>> {
-        let sources = Sources {
+    /// The sources the rows are bound to.
+    pub(super) fn sources(&self) -> Sources<'_, 'source> {
+        Sources {
             files: &self.source_files.0,
             placed: &self.placed,
-        };
-        sources.bind(table, by)
+        }
+    }
+
+    pub(super) fn bind(&self, table: TableName, by: &Contributor) -> Option<Target<'source>> {
+        self.sources().bind(table, by)
+    }
+
+    /// The keys of `table` that the file at `path` states, each once.
+    pub(super) fn keys_of(&self, table: TableName, path: &ProjectPath) -> BTreeSet<Vec<String>> {
+        let rows = self.stated.files.get(path);
+        let statements = rows.into_iter().flat_map(|rows| &rows.statements);
+        statements
+            .filter(|row| row.table == table)
+            .map(|row| row.key.to_path())
+            .collect()
     }
 
     /// The declaration `table` names at `path`.
@@ -1304,10 +1399,7 @@ impl<'source> Namespaces<'source> {
     /// Whether a file has its module at `prefix` or below, at any of its placements.
     pub(super) fn base_below(&self, prefix: &[String]) -> bool {
         record_below(TableName::Bases.into(), prefix);
-        let bases = self.stated.tables.get(&TableName::Bases);
-        bases
-            .and_then(|bases| bases.first_from(|key| key.order(prefix)))
-            .is_some_and(|(key, _)| key.starts_with(prefix))
+        self.stated.below(TableName::Bases, prefix)
     }
 
     /// The module paths of the file at `path` in its own crate.

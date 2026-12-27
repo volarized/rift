@@ -2040,6 +2040,77 @@ fn cfg_expression_preserves_unknown_predicate_and_original_const_branches() {
     }
 }
 
+/// A local of a function has the name of an attribute of the crate and is none.
+#[test]
+fn a_word_in_a_function_body_is_no_attribute_of_the_crate() {
+    for name in ["no_std", "no_implicit_prelude", "macro_use"] {
+        let suffix = format!("pub fn plain() {{ let {name} = 1; drop({name}); }}");
+        let found = cfg_expression_anchors("", &suffix, "cfg!(debug_assertions)");
+        assert!(found["src/runtime.rs"].contains_key("Runtime"), "{name}");
+    }
+}
+
+/// Whether the module that a macro call below `item` declares is found.
+fn finds_the_module_below(item: &str) -> bool {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let source = format!("#[macro_use] mod macros; {item} cfg_rt! {{ pub mod runtime; }}");
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", source.as_str()),
+            ("src/macros.rs", definition),
+            ("src/runtime.rs", "pub struct Runtime;"),
+        ],
+        None,
+        false,
+    );
+    found.contains_key("src/runtime.rs")
+}
+
+#[test]
+fn a_function_body_keeps_the_macros_in_scope_below_it() {
+    for item in [
+        "",
+        "pub fn fail() { panic!(\"x\"); }",
+        "pub fn list() -> Vec<u8> { vec![1] }",
+        "pub fn unknown() { unknown! {}; other::unknown!(); }",
+        "pub fn defines() { macro_rules! cfg_rt { () => {}; } }",
+        "pub fn imports() { use other::Macro as cfg_rt; }",
+        "pub fn negates(x: bool) -> bool { if !(x) { true } else { false } }",
+        "pub fn never() -> ! { loop {} }",
+        "pub fn outer() { fn inner() { vec![1]; } vec![2]; }",
+        "impl Timer { #[inline] pub fn poll(&self) { assert!(true); } fn stop(&self) -> ! { panic!() } }",
+        "trait Poll { fn poll(&self) { assert!(true); } fn stop(&self); }",
+    ] {
+        assert!(finds_the_module_below(item), "{item}");
+    }
+}
+
+#[test]
+fn a_function_header_or_attribute_with_unknown_effects_ends_the_macro_scope() {
+    for item in [
+        "#[unknown] pub fn plain() {}",
+        "pub fn sized(x: [u8; size!()]) {}",
+        "impl Timer { #[unknown] fn poll(&self) {} }",
+        "impl Timer { items! {} fn poll(&self) {} }",
+        "const SIZE: u8 = { size!() };",
+    ] {
+        assert!(!finds_the_module_below(item), "{item}");
+    }
+}
+
+/// `macro_export` makes a macro a name of the crate root, wherever its definition stands.
+#[test]
+fn a_macro_exported_from_a_function_body_can_replace_a_prelude_macro() {
+    for (name, found) in [("cfg", false), ("other", true)] {
+        let prefix =
+            format!("pub fn plain() {{ #[macro_export] macro_rules! {name} {{ () => {{}}; }} }} ");
+        let anchors = cfg_expression_anchors(&prefix, "", "cfg!(debug_assertions)");
+        assert_eq!(anchors.contains_key("src/runtime.rs"), found, "{name}");
+    }
+}
+
 #[test]
 fn cfg_expression_refuses_shadow_import_unknown_effect_and_prelude_changes() {
     for (prefix, suffix) in [

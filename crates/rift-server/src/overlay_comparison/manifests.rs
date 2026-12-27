@@ -1379,6 +1379,139 @@ const PYTHON: Tree = Tree {
     ],
 };
 
+/// Three modules, built by a pom, a Gradle script and one in Kotlin, whose files use each
+/// other within a module and across two of them. No reader of the index takes a value from any
+/// of the scripts.
+const JVM: Tree = Tree {
+    files: &[
+        (
+            "pom.xml",
+            "<project>\n  <groupId>com.acme</groupId>\n  <artifactId>beacon</artifactId>\n  <version>1.0.0</version>\n  <dependencies>\n    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.0</version></dependency>\n  </dependencies>\n</project>\n",
+        ),
+        (
+            "src/main/java/com/acme/Shape.java",
+            "package com.acme;\npublic interface Shape {\n  int area();\n}\n",
+        ),
+        (
+            "src/main/java/com/acme/Square.java",
+            "package com.acme;\nimport org.slf4j.Logger;\npublic class Square implements Shape {\n  private Logger logger;\n  public int area() { return scaled(2); }\n  public int scaled(int side) { return side * side; }\n}\n",
+        ),
+        (
+            "tool/build.gradle",
+            "plugins { id 'java' }\ndependencies {\n  implementation 'org.slf4j:slf4j-api:2.0.0'\n}\n",
+        ),
+        (
+            "tool/src/main/java/com/tool/Use.java",
+            "package com.tool;\nimport com.acme.Square;\npublic class Use {\n  public int use() { return new Square().area(); }\n}\n",
+        ),
+        (
+            "kit/build.gradle.kts",
+            "plugins { kotlin(\"jvm\") version \"2.2.0\" }\nval release = 17\n",
+        ),
+        (
+            "kit/src/main/kotlin/com/kit/Held.kt",
+            "package com.kit\nimport com.acme.Shape\nopen class Held(val shape: Shape) {\n  fun size(): Int = shape.area()\n}\n",
+        ),
+    ],
+    flow: ("area", "scaled"),
+    apart: &[
+        "src/main/java/com/acme/Shape.java",
+        "src/main/java/com/acme/Square.java",
+        "tool/src/main/java/com/tool/Use.java",
+        "kit/src/main/kotlin/com/kit/Held.kt",
+    ],
+    edits: &[
+        ManifestEdit {
+            name: "a pom comment",
+            edits: &[(
+                "pom.xml",
+                Some(
+                    "<project><!-- built nightly -->\n  <groupId>com.acme</groupId>\n  <artifactId>beacon</artifactId>\n  <version>1.0.0</version>\n  <dependencies>\n    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.0</version></dependency>\n  </dependencies>\n</project>\n",
+                ),
+            )],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "a pom version",
+            edits: &[(
+                "pom.xml",
+                Some(
+                    "<project>\n  <groupId>com.acme</groupId>\n  <artifactId>beacon</artifactId>\n  <version>1.1.0</version>\n  <dependencies>\n    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.0</version></dependency>\n  </dependencies>\n</project>\n",
+                ),
+            )],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "a pom dependency",
+            edits: &[(
+                "pom.xml",
+                Some(
+                    "<project>\n  <groupId>com.acme</groupId>\n  <artifactId>beacon</artifactId>\n  <version>1.0.0</version>\n  <dependencies>\n    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-simple</artifactId><version>2.0.0</version></dependency>\n  </dependencies>\n</project>\n",
+                ),
+            )],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "a pom source folder",
+            edits: &[(
+                "pom.xml",
+                Some(
+                    "<project>\n  <groupId>com.acme</groupId>\n  <artifactId>beacon</artifactId>\n  <version>1.0.0</version>\n  <build><sourceDirectory>code</sourceDirectory></build>\n  <dependencies>\n    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.0</version></dependency>\n  </dependencies>\n</project>\n",
+                ),
+            )],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "a removed pom",
+            edits: &[("pom.xml", None)],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "a Gradle dependency",
+            edits: &[(
+                "tool/build.gradle",
+                Some(
+                    "plugins { id 'java' }\ndependencies {\n  implementation 'org.slf4j:slf4j-api:2.1.0'\n}\n",
+                ),
+            )],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "a Gradle plugin and source set",
+            edits: &[(
+                "tool/build.gradle",
+                Some(
+                    "plugins { id 'war' }\ndependencies {\n  implementation 'org.slf4j:slf4j-api:2.0.0'\n}\nsourceSets { main { java { srcDirs = ['code'] } } }\n",
+                ),
+            )],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "a removed Gradle script",
+            edits: &[("tool/build.gradle", None)],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "a Gradle script in Kotlin",
+            edits: &[(
+                "kit/build.gradle.kts",
+                Some("plugins { kotlin(\"jvm\") version \"2.2.0\" }\nval release = 21\n"),
+            )],
+            resolves: Resolves::Nothing,
+        },
+        ManifestEdit {
+            name: "an added pom",
+            edits: &[(
+                "kit/pom.xml",
+                Some(
+                    "<project>\n  <groupId>com.acme</groupId>\n  <artifactId>beacon</artifactId>\n  <version>1.0.0</version>\n  <dependencies>\n    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.0</version></dependency>\n  </dependencies>\n</project>\n",
+                ),
+            )],
+            resolves: Resolves::Nothing,
+        },
+    ],
+};
+
 in_parts! {
     an_edited_cargo_manifest_resolves_the_files_of_a_worktree_that_read_it:
         compare_worktree(&RUST) in first second third fourth fifth sixth seventh eighth ninth;
@@ -1420,6 +1553,12 @@ fn python_manifests_edited_in_main_and_in_a_worktree_stay_apart() -> TestResult 
         &PYTHON,
         ("a removed manifest", "another pdm package folder"),
     )
+}
+
+#[test]
+fn an_edited_gradle_or_maven_script_resolves_no_other_file() -> TestResult {
+    compare_worktree(&JVM, Part::WHOLE)?;
+    compare_main(&JVM, Part::WHOLE)
 }
 
 /// The backend asks whether `setup.py` exists, and an ignored one is no file of the tree.

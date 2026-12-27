@@ -163,7 +163,7 @@ async fn package_calls_keep_all_records_before_naming()
         .published_workspace(
             crate::server::wire::ErrorPhase::Read,
             deadline,
-            crate::server::HistoryRead::Skipped,
+            crate::server::StoreRead::Rows,
         )
         .await
         .map_err(|error| format!("{error:?}"))?;

@@ -60,6 +60,9 @@ struct Part {
 }
 
 impl Part {
+    /// The undivided comparison.
+    const WHOLE: Self = Self { position: 0, of: 1 };
+
     /// The part called `name` among `parts`.
     fn named(name: &str, parts: &[&str]) -> TestResult<Self> {
         let position = parts.iter().position(|part| *part == name);

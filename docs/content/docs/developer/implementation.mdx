@@ -361,7 +361,8 @@ visible file with the previous index, and reads the files that moved and those t
 hide or show. It reads every visible file when at least half of them moved. A
 written `rift.toml` reads and parses the whole workspace when `[source]`, a language file
 selection, `[search.text]` inclusion or chunk bound, `[documentation]`, `[dependencies]`, or
-`[providers.syntax]` changed. Every other accepted configuration change reuses the published tree.
+`[providers.syntax]` changed. Any other edit of `rift.toml` reads the text of that file again and
+shares every other file with the previous index.
 
 Before each settled current-tree tool read, the server compares every included workspace file
 with the record the publication holds for it, then waits until the published index counter

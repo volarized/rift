@@ -1,0 +1,947 @@
+//! Whether an edit of one Python function body leaves what other files read of its file.
+//!
+//! A file that imports from a Python module looks further inside it. It reads the names the
+//! module binds, the classes with their members and bases, and what a member holds:
+//! `self.part = part` leads into the method, on to the parameter `part` and its annotation.
+//! So a body can state something other files read, and most of a body does not.
+//!
+//! The rows the Python steps read of another file are, on [`SyntaxFacts`]: `symbols()`,
+//! `export_bindings()` and `has_errors()`; on [`StaticFacts`]: `bindings()`, `calls()`,
+//! `heritage_edges()`, `python_initializers()`, `python_deletions()`, `non_none_guards()`,
+//! `loops()`, `expression_scopes()`, `evaluated_outside()` and `unsupported_bindings()`. The
+//! rows left out here (references, keyword arguments, the lists of local reads) are read by
+//! the passes over their own file alone, which run again after every edit.
+//!
+//! Every row outside the edited body has to stand as before. Of those inside, the rows that
+//! can answer another file have to: member writes and attribute targets, `global` and
+//! `nonlocal`, classes and functions, and every name one of these leads to ([`Names`]).
+
+use std::collections::BTreeSet;
+
+use rift_protocol::language::ShippedLanguage;
+use rift_protocol::read::SymbolKind;
+
+use super::edit_shift::EditShift;
+use super::{ByteRange, PythonOverload, SyntaxExportBinding, SyntaxFacts, SyntaxSymbol};
+use crate::{
+    HeritageEdge, PythonBuiltin, PythonDeletion, PythonKeyword, StaticBinding, StaticBindingKind,
+    StaticCall, StaticCallee, StaticFacts, StaticPythonInitializer,
+};
+
+/// An edit inside one Python function body that no other file reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PythonBodyEdit {
+    shift: EditShift,
+    old_body: ByteRange,
+    new_body: ByteRange,
+}
+
+impl PythonBodyEdit {
+    /// The shift the positions behind the edit take.
+    #[must_use]
+    pub const fn shift(self) -> EditShift {
+        self.shift
+    }
+
+    /// The edited body in the old and in the new source.
+    #[must_use]
+    pub const fn bodies(self) -> (ByteRange, ByteRange) {
+        (self.old_body, self.new_body)
+    }
+}
+
+/// Where the text around one changed region went.
+#[derive(Clone, Copy)]
+struct Moves {
+    start: u64,
+    old_end: u64,
+    new_end: u64,
+}
+
+impl Moves {
+    const fn of(shift: EditShift) -> Self {
+        Self {
+            start: shift.prefix(),
+            old_end: shift.old_inside().end,
+            new_end: shift.new_inside().end,
+        }
+    }
+
+    const fn lands(self, old: u64, new: u64) -> bool {
+        (old <= self.start && new == old)
+            || (old >= self.old_end && new == old - self.old_end + self.new_end)
+    }
+
+    /// Whether both ends stand where they stood. The changed region can lie between them.
+    const fn placed(self, old: ByteRange, new: ByteRange) -> bool {
+        self.lands(old.start, new.start) && self.lands(old.end, new.end)
+    }
+
+    /// Where a range whose text is read stands now; `None` when the edit reaches into it.
+    const fn text(self, old: ByteRange) -> Option<ByteRange> {
+        if old.end <= self.start {
+            return Some(old);
+        }
+        if old.start < self.old_end {
+            return None;
+        }
+        Some(ByteRange {
+            start: old.start - self.old_end + self.new_end,
+            end: old.end - self.old_end + self.new_end,
+        })
+    }
+
+    fn same(self, old: ByteRange, new: ByteRange) -> bool {
+        self.text(old) == Some(new)
+    }
+
+    fn same_optional(self, old: Option<ByteRange>, new: Option<ByteRange>) -> bool {
+        match (old, new) {
+            (Some(old), Some(new)) => self.same(old, new),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Whether both lists have the same length and `agrees` holds for each pair.
+fn pairs<T>(old: &[T], new: &[T], agrees: impl Fn(&T, &T) -> bool) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|(old, new)| agrees(old, new))
+}
+
+fn text(source: &str, range: ByteRange) -> Option<&str> {
+    source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+}
+
+fn runs(symbol: &SyntaxSymbol) -> bool {
+    let kinds = &symbol.kinds;
+    kinds.contains(&SymbolKind::Callable) || kinds.contains(&SymbolKind::Property)
+}
+
+fn constructs(symbol: &SyntaxSymbol) -> bool {
+    symbol.kinds.contains(&SymbolKind::Constructible)
+}
+
+/// `kind` with each of its ranges put through `range`. `None` when that has none for one of
+/// them, or for a kind no Python source has.
+fn evidence(
+    kind: StaticBindingKind,
+    mut range: impl FnMut(ByteRange) -> Option<ByteRange>,
+) -> Option<StaticBindingKind> {
+    use StaticBindingKind as Kind;
+    Some(match kind {
+        Kind::Local
+        | Kind::Shadow
+        | Kind::PythonNone
+        | Kind::PythonEmptyList
+        | Kind::PythonGlobal
+        | Kind::PythonNonlocal => kind,
+        Kind::PythonImport { module, export } => Kind::PythonImport {
+            module: range(module)?,
+            export: match export {
+                Some(export) => Some(range(export)?),
+                None => None,
+            },
+        },
+        Kind::PythonReceiver { class_name } => Kind::PythonReceiver {
+            class_name: range(class_name)?,
+        },
+        Kind::PythonAnnotation { annotation } => Kind::PythonAnnotation {
+            annotation: range(annotation)?,
+        },
+        Kind::PythonInstance { constructor } => Kind::PythonInstance {
+            constructor: range(constructor)?,
+        },
+        Kind::PythonAlias { value } => Kind::PythonAlias {
+            value: range(value)?,
+        },
+        Kind::PythonElement { iterable, position } => Kind::PythonElement {
+            iterable: range(iterable)?,
+            position,
+        },
+        Kind::PythonUnpacked { value, position } => Kind::PythonUnpacked {
+            value: range(value)?,
+            position,
+        },
+        Kind::PythonMemberWrite { receiver } => Kind::PythonMemberWrite {
+            receiver: range(receiver)?,
+        },
+        Kind::PythonGuard { annotation } => Kind::PythonGuard {
+            annotation: range(annotation)?,
+        },
+        Kind::PythonFunction {
+            annotation,
+            decorator,
+        } => Kind::PythonFunction {
+            annotation: range(annotation)?,
+            decorator: match decorator {
+                Some(decorator) => Some(range(decorator)?),
+                None => None,
+            },
+        },
+        Kind::PythonModule { module } => Kind::PythonModule {
+            module: range(module)?,
+        },
+        _ => return None,
+    })
+}
+
+/// How often the values of a body are followed. Each round leads on through every name bound
+/// before its use, so only names bound the other way round take a further one.
+const ROUNDS_MAX: usize = 16;
+
+/// The names whose rows in the edited body can answer another file: those the module binds
+/// or a function declares `global` or `nonlocal`, those an `isinstance` condition checks,
+/// those a member write, an attribute target or a class in the body names, and those their
+/// values name in turn. A builtin the resolution asks for is one as well, because any binding
+/// of it in the file hides it.
+#[derive(Default)]
+struct Names(BTreeSet<String>);
+
+impl Names {
+    fn hold(&self, name: &str) -> bool {
+        self.0.contains(name) || PythonBuiltin::parse(name).is_some()
+    }
+
+    /// Adds every identifier in `text`. A quoted annotation is text too. An identifier can
+    /// hold marks that are no letters, and only a space or an ASCII character ends one. The
+    /// resolution drops any space around a quoted name.
+    fn add(&mut self, text: Option<&str>) {
+        let words = text.unwrap_or_default().split(|character: char| {
+            character.is_whitespace()
+                || (character.is_ascii() && character != '_' && !character.is_ascii_alphanumeric())
+        });
+        for word in words.filter(|word| !word.is_empty()) {
+            if !self.0.contains(word) {
+                self.0.insert(word.to_owned());
+            }
+        }
+    }
+
+    /// The names for both sides of an edit. `None` for a binding no Python source has, and
+    /// when the values lead on for more than [`ROUNDS_MAX`] rounds.
+    fn of(sides: [&Side<'_>; 2]) -> Option<Self> {
+        let mut names = Self::default();
+        for side in sides {
+            side.start(&mut names);
+        }
+        for _ in 0..ROUNDS_MAX {
+            let before = names.0.len();
+            for side in sides {
+                side.follow(&mut names)?;
+            }
+            if names.0.len() == before {
+                return Some(names);
+            }
+        }
+        None
+    }
+}
+
+/// One of the two sources with the body that differs.
+struct Side<'facts> {
+    source: &'facts str,
+    symbols: &'facts [SyntaxSymbol],
+    facts: &'facts StaticFacts,
+    exports: &'facts [SyntaxExportBinding],
+    body: ByteRange,
+    /// The functions whose local names no other file finds by a qualified name: the edited
+    /// one and those inside it, each unless a class has the same qualified name.
+    functions: BTreeSet<&'facts str>,
+    /// The names a class in the body has.
+    classes: BTreeSet<&'facts str>,
+    /// The names bound to an empty list outside the body, whose elements are what the file
+    /// appends anywhere in their scope.
+    lists: BTreeSet<&'facts str>,
+    /// The calls of `append`, each with the text of its receiver.
+    appends: Vec<(&'facts str, &'facts StaticCall)>,
+}
+
+/// The rows of one side that have to stand as before.
+struct Rows<'facts> {
+    symbols: Vec<&'facts SyntaxSymbol>,
+    bindings: Vec<&'facts StaticBinding>,
+    calls: Vec<&'facts StaticCall>,
+    deletions: Vec<&'facts PythonDeletion>,
+    guards: Vec<(ByteRange, ByteRange)>,
+    loops: Vec<ByteRange>,
+    expressions: Vec<ByteRange>,
+    evaluated_outside: Vec<(ByteRange, ByteRange)>,
+}
+
+impl<'facts> Side<'facts> {
+    fn new(
+        facts: &'facts SyntaxFacts,
+        source: &'facts str,
+        function: &SyntaxSymbol,
+    ) -> Option<Self> {
+        let body = function.body_range?;
+        let rows = facts.static_facts()?;
+        let symbols = facts.symbols();
+        let is_inside = |symbol: &SyntaxSymbol| body.encloses(symbol.item_range);
+        let classes = symbols
+            .iter()
+            .filter(|symbol| constructs(symbol))
+            .collect::<Vec<_>>();
+        let class_paths = classes
+            .iter()
+            .map(|class| class.qualified_name.as_str())
+            .collect::<BTreeSet<_>>();
+        let functions = symbols
+            .iter()
+            .filter(|symbol| runs(symbol))
+            .filter(|symbol| symbol.item_range == function.item_range || is_inside(symbol))
+            .map(|symbol| symbol.qualified_name.as_str())
+            .filter(|path| !class_paths.contains(path))
+            .collect();
+        let lists = rows
+            .bindings()
+            .iter()
+            .filter(|binding| binding.kind == StaticBindingKind::PythonEmptyList)
+            .filter(|binding| !body.encloses(binding.name))
+            .filter_map(|binding| text(source, binding.name))
+            .collect();
+        let appends = rows
+            .calls()
+            .iter()
+            .filter_map(|call| {
+                let StaticCallee::Member { receiver, member } = call.callee else {
+                    return None;
+                };
+                let is_append = text(source, member)
+                    .is_some_and(|member| PythonKeyword::Append.matches(member));
+                Some((text(source, receiver).filter(|_| is_append)?, call))
+            })
+            .collect();
+        Some(Self {
+            source,
+            symbols,
+            facts: rows,
+            exports: facts.export_bindings().unwrap_or_default(),
+            body,
+            functions,
+            classes: classes
+                .iter()
+                .filter(|class| is_inside(class))
+                .map(|class| class.name.as_str())
+                .collect(),
+            lists,
+            appends,
+        })
+    }
+
+    fn text(&self, range: ByteRange) -> Option<&'facts str> {
+        text(self.source, range)
+    }
+
+    /// Adds the names the rows of the file itself select.
+    fn start(&self, names: &mut Names) {
+        for binding in self.facts.bindings() {
+            let is_module = binding.scope.start == 0
+                && usize::try_from(binding.scope.end) == Ok(self.source.len());
+            // A checked name states its class until the file binds that name again, in
+            // whatever scope: `python_guard_available` asks no further.
+            let is_shared = matches!(
+                binding.kind,
+                StaticBindingKind::PythonGlobal
+                    | StaticBindingKind::PythonNonlocal
+                    | StaticBindingKind::PythonGuard { .. }
+            );
+            let is_inside = self.body.encloses(binding.name);
+            let name = self.text(binding.name);
+            if is_shared || (is_module && !is_inside) {
+                names.add(name);
+            } else if is_inside
+                && let Some((receiver, _)) = name.and_then(|name| name.rsplit_once('.'))
+            {
+                names.add(Some(receiver));
+            }
+        }
+        for class in self.symbols.iter().filter(|symbol| constructs(symbol)) {
+            if self.body.encloses(class.item_range) {
+                // From the first decorator on: `@dataclass` states the initializer.
+                names.add(self.text(class.range));
+            }
+        }
+    }
+
+    /// Adds the names that the values of the names so far lead to. A value mostly names what
+    /// stands before it, so the last binding comes first.
+    fn follow(&self, names: &mut Names) -> Option<()> {
+        for binding in self.facts.bindings().iter().rev() {
+            if self.body.encloses(binding.name) && self.answers(binding, names) {
+                evidence(binding.kind, |range| {
+                    names.add(self.text(range));
+                    Some(range)
+                })?;
+            }
+        }
+        for (list, call) in &self.appends {
+            if self.fills(list, names) {
+                names.add(self.text(call.range));
+            }
+        }
+        Some(())
+    }
+
+    /// Whether another file can read `binding`, a row of the body.
+    fn answers(&self, binding: &StaticBinding, names: &Names) -> bool {
+        let is_write = matches!(
+            binding.kind,
+            StaticBindingKind::PythonMemberWrite { .. }
+                | StaticBindingKind::PythonGlobal
+                | StaticBindingKind::PythonNonlocal
+        );
+        is_write
+            || self.text(binding.name).is_none_or(|name| {
+                name.contains('.') || PythonKeyword::Star.matches(name) || names.hold(name)
+            })
+    }
+
+    /// Whether an `append` to a list of this name adds an element another file can ask for.
+    fn fills(&self, list: &str, names: &Names) -> bool {
+        self.lists.contains(list) || names.hold(list)
+    }
+
+    /// Whether another file can read `symbol`.
+    fn declares(&self, symbol: &SyntaxSymbol, names: &Names) -> bool {
+        let container = symbol.container.as_deref();
+        !self.body.encloses(symbol.item_range)
+            || runs(symbol)
+            || constructs(symbol)
+            || container.is_none_or(|container| !self.functions.contains(container))
+            || names.hold(&symbol.name)
+    }
+
+    fn rows(&self, names: &Names) -> Option<Rows<'facts>> {
+        let mut bindings = Vec::new();
+        let mut values = Vec::new();
+        // Where a lookup of another file can come to in the body.
+        let mut points = BTreeSet::new();
+        for binding in self.facts.bindings() {
+            let is_inside = self.body.encloses(binding.name);
+            if is_inside && !self.answers(binding, names) {
+                continue;
+            }
+            bindings.push(binding);
+            if !is_inside {
+                continue;
+            }
+            points.insert(binding.name.start);
+            evidence(binding.kind, |range| {
+                points.insert(range.start);
+                values.push(range);
+                Some(range)
+            })?;
+            // `Name = wrap(Name)` keeps the class of that name, so its arguments count.
+            if let StaticBindingKind::PythonInstance { constructor } = binding.kind
+                && self
+                    .text(binding.name)
+                    .is_some_and(|name| self.classes.contains(name))
+            {
+                let calls = self.facts.calls().iter();
+                let made = calls.filter(|call| call.callee_range == constructor);
+                values.extend(made.map(|call| call.range));
+            }
+        }
+        let mut symbols = Vec::new();
+        for symbol in self.symbols {
+            if !self.declares(symbol, names) {
+                continue;
+            }
+            symbols.push(symbol);
+            if self.body.encloses(symbol.item_range) {
+                points.insert(symbol.item_range.start);
+            }
+        }
+        for (list, call) in &self.appends {
+            if self.fills(list, names) {
+                points.insert(call.range.start);
+                values.push(call.range);
+            }
+        }
+        let calls = self.facts.calls().iter();
+        let calls = calls.filter(|call| values.iter().any(|value| value.encloses(call.range)));
+        let around = |range: ByteRange| {
+            !self.body.encloses(range) || points.range(range.start..range.end).next().is_some()
+        };
+        let keeps_name = |name: ByteRange| {
+            !self.body.encloses(name) || self.text(name).is_none_or(|name| names.hold(name))
+        };
+        let ranges = |ranges: &[ByteRange]| {
+            let ranges = ranges.iter().copied();
+            ranges.filter(|range| around(*range)).collect::<Vec<_>>()
+        };
+        let deletions = self.facts.python_deletions().iter();
+        let guards = self.facts.non_none_guards().iter().copied();
+        let evaluated_outside = self.facts.evaluated_outside().iter().copied();
+        Some(Rows {
+            symbols,
+            bindings,
+            calls: calls.collect(),
+            deletions: deletions
+                .filter(|deletion| keeps_name(deletion.name))
+                .collect(),
+            guards: guards.filter(|(name, _)| keeps_name(*name)).collect(),
+            loops: ranges(self.facts.loops()),
+            expressions: ranges(self.facts.expression_scopes()),
+            evaluated_outside: evaluated_outside
+                .filter(|(scope, _)| around(*scope))
+                .collect(),
+        })
+    }
+}
+
+impl Moves {
+    fn binding(self, old: &StaticBinding, new: &StaticBinding) -> bool {
+        self.same(old.name, new.name)
+            && self.placed(old.scope, new.scope)
+            && self.lands(old.available_from, new.available_from)
+            && evidence(old.kind, |range| self.text(range)) == Some(new.kind)
+    }
+
+    fn call(self, old: &StaticCall, new: &StaticCall) -> bool {
+        self.same(old.range, new.range)
+            && self.same(old.callee_range, new.callee_range)
+            && match (old.callee, new.callee) {
+                (
+                    StaticCallee::Member { receiver, member },
+                    StaticCallee::Member {
+                        receiver: new_receiver,
+                        member: new_member,
+                    },
+                ) => self.same(receiver, new_receiver) && self.same(member, new_member),
+                (old, new) => old == new,
+            }
+    }
+
+    fn deletion(self, old: &PythonDeletion, new: &PythonDeletion) -> bool {
+        self.same(old.name, new.name)
+            && self.placed(old.function, new.function)
+            && self.placed(old.block, new.block)
+    }
+
+    fn heritage(self, old: &HeritageEdge, new: &HeritageEdge) -> bool {
+        self.same(old.from, new.from) && self.same(old.target, new.target) && old.kind == new.kind
+    }
+
+    fn initializer(self, old: &StaticPythonInitializer, new: &StaticPythonInitializer) -> bool {
+        self.placed(old.class, new.class)
+            && self.same(old.decorator, new.decorator)
+            && self.same_optional(old.base, new.base)
+            && pairs(&old.fields, &new.fields, |old, new| {
+                self.same(old.name, new.name) && self.same(old.annotation, new.annotation)
+            })
+    }
+
+    fn export(self, old: &SyntaxExportBinding, new: &SyntaxExportBinding) -> bool {
+        old.kind == new.kind
+            && old.type_only == new.type_only
+            && old.container == new.container
+            && self.placed(old.range, new.range)
+            && self.same_optional(old.local, new.local)
+            && self.same_optional(old.exported, new.exported)
+            && self.same_optional(old.source, new.source)
+    }
+
+    fn overload(self, old: Option<&PythonOverload>, new: Option<&PythonOverload>) -> bool {
+        match (old, new) {
+            (
+                Some(PythonOverload::Overload {
+                    import_statement,
+                    module,
+                    imported,
+                    binding,
+                    decorator,
+                }),
+                Some(PythonOverload::Overload {
+                    import_statement: new_statement,
+                    module: new_module,
+                    imported: new_imported,
+                    binding: new_binding,
+                    decorator: new_decorator,
+                }),
+            ) => {
+                self.same(*import_statement, *new_statement)
+                    && self.same(*module, *new_module)
+                    && self.same_optional(*imported, *new_imported)
+                    && self.same(*binding, *new_binding)
+                    && self.same(*decorator, *new_decorator)
+            }
+            (old, new) => old == new,
+        }
+    }
+
+    /// Whether `new` declares what `old` did. The documentation of the edited function lies
+    /// in its body, and no step reads it, nor where any documentation stands.
+    fn symbol(self, old: &SyntaxSymbol, new: &SyntaxSymbol, is_edited: bool) -> bool {
+        let SyntaxSymbol {
+            name,
+            qualified_name,
+            declaration_ordinal,
+            container,
+            kind,
+            syntax_element_kind,
+            kinds,
+            visibility,
+            range,
+            item_range,
+            name_range,
+            body_range,
+            signatures,
+            documentation,
+            documentation_ranges: _,
+            module_path,
+            python_overload,
+            rust_structural_impl: _,
+            ecmascript_implicit_export: _,
+        } = old;
+        let placed = |old: Option<ByteRange>, new: Option<ByteRange>| match (old, new) {
+            (Some(old), Some(new)) => self.placed(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        *name == new.name
+            && *qualified_name == new.qualified_name
+            && *declaration_ordinal == new.declaration_ordinal
+            && *container == new.container
+            && *kind == new.kind
+            && *syntax_element_kind == new.syntax_element_kind
+            && *kinds == new.kinds
+            && *visibility == new.visibility
+            && self.placed(*range, new.range)
+            && self.placed(*item_range, new.item_range)
+            && placed(*name_range, new.name_range)
+            && placed(*body_range, new.body_range)
+            && *signatures == new.signatures
+            && (is_edited || *documentation == new.documentation)
+            && *module_path == new.module_path
+            && self.overload(python_overload.as_ref(), new.python_overload.as_ref())
+    }
+
+    /// Whether every row another file can read stands as before.
+    fn keep(self, before: &Side<'_>, after: &Side<'_>, edited: ByteRange) -> Option<bool> {
+        let names = Names::of([before, after])?;
+        let (old, new) = (before.rows(&names)?, after.rows(&names)?);
+        let ranges = |old: &[ByteRange], new: &[ByteRange]| {
+            pairs(old, new, |old, new| self.placed(*old, *new))
+        };
+        // Decorators, bases and what follows an annotation are read as text, so a function or
+        // a class inside the body must not hold the edit.
+        let is_apart = |old: &SyntaxSymbol, new: &SyntaxSymbol| {
+            let is_item = runs(old) || constructs(old);
+            !is_item || !before.body.encloses(old.item_range) || self.same(old.range, new.range)
+        };
+        let agrees = pairs(&old.symbols, &new.symbols, |old, new| {
+            self.symbol(old, new, old.item_range == edited) && is_apart(old, new)
+        }) && pairs(&old.bindings, &new.bindings, |old, new| {
+            self.binding(old, new)
+        }) && pairs(&old.calls, &new.calls, |old, new| self.call(old, new))
+            && pairs(&old.deletions, &new.deletions, |old, new| {
+                self.deletion(old, new)
+            })
+            && pairs(&old.guards, &new.guards, |old, new| {
+                self.same(old.0, new.0) && self.placed(old.1, new.1)
+            })
+            && ranges(&old.loops, &new.loops)
+            && ranges(&old.expressions, &new.expressions)
+            && pairs(
+                &old.evaluated_outside,
+                &new.evaluated_outside,
+                |old, new| self.placed(old.0, new.0) && self.placed(old.1, new.1),
+            );
+        let (before_rows, after_rows) = (before.facts, after.facts);
+        Some(
+            agrees
+                && ranges(
+                    before_rows.unsupported_bindings(),
+                    after_rows.unsupported_bindings(),
+                )
+                && pairs(
+                    before_rows.heritage_edges(),
+                    after_rows.heritage_edges(),
+                    |old, new| self.heritage(old, new),
+                )
+                && pairs(
+                    before_rows.python_initializers(),
+                    after_rows.python_initializers(),
+                    |old, new| self.initializer(old, new),
+                )
+                && pairs(before.exports, after.exports, |old, new| {
+                    self.export(old, new)
+                }),
+        )
+    }
+}
+
+impl SyntaxFacts {
+    /// The edit from `old_source` to `new_source` when it lies in one Python function body
+    /// and every row another file reads of this one stands in `new` as before, but for its
+    /// place. `None` is a miss: the caller treats the file as changed. Both parses have to be
+    /// free of errors and to hold every declaration.
+    #[must_use]
+    pub fn python_body_edit(
+        &self,
+        old_source: &str,
+        new: &Self,
+        new_source: &str,
+    ) -> Option<PythonBodyEdit> {
+        let limits = self.syntax_limits?;
+        if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Python)
+            || new.language != self.language
+            || self.has_errors
+            || new.has_errors
+            || new.syntax_limits != Some(limits)
+            || self.left_out_declarations != 0
+            || new.left_out_declarations != 0
+        {
+            return None;
+        }
+        EditShift::alignments(old_source, new_source)
+            .into_iter()
+            .find_map(|shift| self.body_edit_at(old_source, new, new_source, shift))
+    }
+
+    fn body_edit_at(
+        &self,
+        old_source: &str,
+        new: &Self,
+        new_source: &str,
+        shift: EditShift,
+    ) -> Option<PythonBodyEdit> {
+        let moves = Moves::of(shift);
+        let mut around = self
+            .symbols
+            .iter()
+            .filter(|symbol| runs(symbol))
+            .filter_map(|symbol| Some((symbol.body_range?, symbol)))
+            .filter(|(body, _)| body.start <= moves.start && moves.old_end <= body.end)
+            .collect::<Vec<_>>();
+        // Text at the end of an inner body can belong to the outer one.
+        around.sort_by_key(|(body, _)| body.end - body.start);
+        around.into_iter().find_map(|(old_body, function)| {
+            let now = new.symbols.iter().find(|symbol| {
+                runs(symbol)
+                    && symbol.qualified_name == function.qualified_name
+                    && symbol.declaration_ordinal == function.declaration_ordinal
+            })?;
+            let new_body = now.body_range?;
+            if !moves.placed(old_body, new_body) {
+                return None;
+            }
+            let before = Side::new(self, old_source, function)?;
+            let after = Side::new(new, new_source, now)?;
+            let is_kept = moves.keep(&before, &after, function.item_range)?;
+            is_kept.then_some(PythonBodyEdit {
+                shift,
+                old_body,
+                new_body,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rift_core::ProjectPath;
+
+    use super::*;
+    use crate::provider::{SyntaxLimits, SyntaxSource};
+
+    const SOURCE: &str = "import os\n\nLIMIT = 1\nROWS = []\n\n\nclass Shape:\n    \
+                          def __init__(self, part: os):\n        self.part = part\n        \
+                          done = 1\n\n\ndef make(count):\n    total = count\n    \
+                          return total\n\n\ndef after():\n    return make(1)\n";
+
+    fn facts(source: &str) -> Arc<SyntaxFacts> {
+        let key = rift_core::FileKey::released(
+            concat!(module_path!(), "::facts").to_owned(),
+            "1".to_owned(),
+            "source".to_owned(),
+        );
+        let path = ProjectPath::new("shapes.py").expect("valid path");
+        crate::registry::provider_for_extension("py")
+            .expect("the Python provider claims py")
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: source,
+                    identity: Some(&key),
+                },
+                SyntaxLimits::default(),
+            )
+            .expect("the Python fixture parses")
+            .shared_facts()
+    }
+
+    fn edit(before: &str, after: &str) -> Option<PythonBodyEdit> {
+        facts(before).python_body_edit(before, &facts(after), after)
+    }
+
+    /// Puts `edited` in place of `written` in [`SOURCE`], and takes it back.
+    fn both_ways(written: &str, edited: &str) -> [bool; 2] {
+        assert_eq!(SOURCE.matches(written).count(), 1, "{written}");
+        let after = SOURCE.replacen(written, edited, 1);
+        assert!(!facts(&after).has_errors(), "{after}");
+        [edit(SOURCE, &after), edit(&after, SOURCE)].map(|edit| edit.is_some())
+    }
+
+    #[test]
+    fn an_edit_of_what_only_the_body_reads_is_a_body_edit() {
+        for (written, edited) in [
+            ("    total = count\n", "    total = count\n    more = 2\n"),
+            ("    total = count\n", "    after()\n    total = count\n"),
+            ("    total = count\n", "    total = count + 1\n"),
+            ("    return total\n", "    return count\n"),
+            ("    return total\n", "    return total\n    after()\n"),
+            (
+                "    total = count\n",
+                "    \"\"\"Counts.\"\"\"\n    total = count\n",
+            ),
+            (
+                "        done = 1\n",
+                "        done = 2\n        more = done\n",
+            ),
+            (
+                "    total = count\n",
+                "    for total in count:\n        after()\n",
+            ),
+        ] {
+            assert_eq!(both_ways(written, edited), [true, true], "{edited}");
+        }
+    }
+
+    #[test]
+    fn the_shift_starts_in_the_body_and_moves_what_follows() {
+        let after = SOURCE.replacen(
+            "    total = count\n",
+            "    more = 2\n    total = count\n",
+            1,
+        );
+        let found = edit(SOURCE, &after).expect("a body edit");
+        let (old, new) = found.bodies();
+        assert!(old.start <= found.shift().prefix() && found.shift().prefix() <= old.end);
+        assert_eq!(new.end - old.end, 13);
+    }
+
+    #[test]
+    fn an_edit_of_what_another_file_can_read_is_none() {
+        for (written, edited) in [
+            // What a member holds, by its value, a new write, and the name the value reads.
+            ("self.part = part", "self.part = LIMIT"),
+            ("        done = 1\n", "        self.done = 1\n"),
+            (
+                "        self.part = part\n",
+                "        part = LIMIT\n        self.part = part\n",
+            ),
+            (
+                "        self.part = part\n",
+                "        for one in part:\n            self.part = part\n",
+            ),
+            // Names of the module, bound from inside or hidden inside.
+            (
+                "    total = count\n",
+                "    global LIMIT\n    LIMIT = count\n    total = count\n",
+            ),
+            (
+                "    total = count\n",
+                "    global __all__\n    __all__ = ['make']\n    total = count\n",
+            ),
+            ("    total = count\n", "    os = 1\n    total = count\n"),
+            ("    total = count\n", "    len = 1\n    total = count\n"),
+            // What a list of the module holds.
+            (
+                "    total = count\n",
+                "    ROWS.append(count)\n    total = count\n",
+            ),
+            // Declarations in the body.
+            (
+                "    total = count\n",
+                "    def total():\n        return 1\n\n",
+            ),
+            (
+                "    total = count\n",
+                "    class Total:\n        part = 1\n\n    total = count\n",
+            ),
+            // Outside every body.
+            ("def make(count):", "def make(count, more):"),
+            ("def make(count):", "def make(count) -> int:"),
+            ("def make(count):", "@after\ndef make(count):"),
+            ("LIMIT = 1\n", "LIMIT = 2\n"),
+            (
+                "LIMIT = 1\n",
+                "if os:\n    LIMIT = 1\nelse:\n    LIMIT = None\n",
+            ),
+        ] {
+            assert_eq!(both_ways(written, edited), [false, false], "{edited}");
+        }
+    }
+
+    /// The method of a class in a body can state what a member of that class holds.
+    #[test]
+    fn a_class_in_a_body_stands_as_it_is() {
+        let source = "def make():\n    class Inner:\n        def fill(self, part):\n            \
+                      self.part = part\n            return 1\n\n    return Inner()\n";
+        let member = source.replacen("self.part = part", "self.other = part", 1);
+        assert_eq!(edit(source, &member), None);
+        let below = source.replacen("return Inner()", "return Inner", 1);
+        assert!(edit(source, &below).is_some());
+    }
+
+    /// A decorator above a class in a body states how that class is constructed.
+    #[test]
+    fn the_decorator_of_a_class_in_a_body_is_held() {
+        let source = "def make():\n    from dataclasses import dataclass\n\n    @dataclass\n    \
+                      class Inner:\n        size: int\n\n    return Inner\n";
+        let other = source.replacen(
+            "from dataclasses import dataclass",
+            "from functools import cache as dataclass",
+            1,
+        );
+        assert_eq!(edit(source, &other), None);
+        assert_eq!(edit(&other, source), None);
+    }
+
+    /// The second name holds a sign that joins two letters and is none itself.
+    #[test]
+    fn a_name_with_marks_is_one_name() {
+        for name in ["held", "\u{915}\u{94d}\u{92f}"] {
+            let source = format!(
+                "class Shape:\n    def __init__(self, one, two):\n        {name} = one\n        \
+                 self.part = {name}\n"
+            );
+            assert!(!facts(&source).has_errors(), "{name}");
+            let other = source.replacen("= one", "= two", 1);
+            assert_eq!(edit(&source, &other), None, "{name}");
+        }
+    }
+
+    /// The inner function runs between the check and the write that reads the checked name.
+    #[test]
+    fn a_checked_name_is_held_in_every_scope() {
+        let source = "class Shape:\n    def __init__(self, part):\n        \
+                      if not isinstance(part, int):\n            return\n\n        \
+                      def inner():\n            return 1\n\n        self.part = part\n";
+        let quiet = source.replacen("return 1", "other = 1\n            return other", 1);
+        assert!(edit(source, &quiet).is_some());
+        let bound = source.replacen("return 1", "part = 1\n            return part", 1);
+        assert_eq!(edit(source, &bound), None);
+        assert_eq!(edit(&bound, source), None);
+    }
+
+    #[test]
+    fn a_space_of_any_kind_ends_a_name() {
+        let mut names = Names::default();
+        names.add(Some("'held\u{a0}'"));
+        assert!(names.hold("held"));
+    }
+
+    #[test]
+    fn a_source_with_errors_has_no_body_edit() {
+        let broken = SOURCE.replacen("total = count", "total = = count", 1);
+        assert_eq!(edit(SOURCE, &broken), None);
+        assert_eq!(edit(&broken, SOURCE), None);
+    }
+}

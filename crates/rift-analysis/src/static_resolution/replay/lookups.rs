@@ -448,7 +448,7 @@ impl<A: Row, B: Row> Row for (A, B) {
     }
 }
 
-pub(super) fn written_out(row: &(impl Row + ?Sized)) -> Box<[Cell]> {
+pub(in crate::static_resolution) fn written_out(row: &(impl Row + ?Sized)) -> Box<[Cell]> {
     let mut cells = Vec::new();
     row.cells(&mut cells);
     cells.into_boxed_slice()
@@ -457,6 +457,11 @@ pub(super) fn written_out(row: &(impl Row + ?Sized)) -> Box<[Cell]> {
 impl Key {
     /// The file whose position this key is.
     pub(super) fn placed_in(&self) -> Option<&str> {
+        self.site().map(|(path, _)| path)
+    }
+
+    /// The position this key is, with its file.
+    pub(super) fn site(&self) -> Option<(&str, ByteRange)> {
         match self {
             Self::Path(_)
             | Self::Pair(..)
@@ -464,10 +469,10 @@ impl Key {
             | Self::Name(_)
             | Self::File(_)
             | Self::Declaration(..) => None,
-            Self::Site(path, _)
-            | Self::PlacedSite(path, _, _)
-            | Self::ContextSite(path, _, _)
-            | Self::Wrapper(path, _, _) => Some(path),
+            Self::Site(path, range)
+            | Self::PlacedSite(path, _, range)
+            | Self::ContextSite(path, _, range)
+            | Self::Wrapper(path, range, _) => Some((path, *range)),
         }
     }
 
@@ -672,9 +677,10 @@ impl Asking {
 /// Records that the step reads the text, the facts or a position of a declaration in the
 /// file at `path`.
 ///
-/// The file joins the files the step read, so any edit of it runs the step again. A body
-/// edit has to do so as well: it moves the later declarations of the file, and a lookup
-/// that found nothing at a position of before would go on finding nothing there.
+/// The file joins the files the step read, so an edit of it runs the step again. A body
+/// edit does so only for a step that asked a table for a position it moved
+/// (`ShiftedFile::reaches`): that question would go on finding nothing there. Every other
+/// step reads the same of the file, and what it names there takes its present place.
 pub(in crate::static_resolution) fn record_declarations(path: &str) {
     record_file(path);
 }
@@ -988,14 +994,6 @@ impl<K: Held, V: Row> Answering for Table<K, V> {
     }
 }
 
-impl<V> Table<Vec<String>, V> {
-    /// Whether any path of the table starts with `prefix`.
-    pub(in crate::static_resolution) fn holds_below(&self, prefix: &[String]) -> bool {
-        record_below(self.form(), prefix);
-        Held::below(&self.rows, prefix)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::askers::{Asker, Questions, Step};
@@ -1029,7 +1027,7 @@ mod tests {
                     assert!(table.get(&path("app::a")).is_some());
                     assert!(table.contains_key(&path("app::a")));
                     assert!(!table.contains_key(&path("app::b")));
-                    assert!(table.holds_below(&path("app")));
+                    record_below(table.form(), &path("app"));
                     assert_eq!(table.values().count(), 1);
                     record_declarations("src/lib.rs");
                     record_declarations("src/a.rs");

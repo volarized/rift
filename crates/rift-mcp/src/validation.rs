@@ -262,10 +262,10 @@ impl RebuildRequest {
     /// Resolves this observation into the change set the candidate builds from.
     ///
     /// Changed source, language, or text-search configuration reads the whole workspace.
-    /// Other accepted configuration moves no file, so the files named beside `rift.toml` are
-    /// the whole change. A path whose bytes cannot be read for any reason other than its
-    /// absence, a directory, or the per-file byte bound asks for a whole scan, because that
-    /// scan decides whether the path is a refusal or a removal.
+    /// Any other setting changes the text of `rift.toml` alone, which is compared as every
+    /// named file is. A path whose bytes cannot be read for any reason other than its absence,
+    /// a directory, or the per-file byte bound asks for a whole scan, because that scan
+    /// decides whether the path is a refusal or a removal.
     fn change_set(&self, root: &Path, configuration: &ConfigurationState) -> ChangeSet {
         let Some(previous) = self.previous.as_ref() else {
             return ChangeSet::Full;
@@ -273,27 +273,23 @@ impl RebuildRequest {
         if self.work.whole_workspace {
             return ChangeSet::Full;
         }
-        let mut named = Cow::Borrowed(&self.work.paths);
-        if previous.configuration.fingerprint != configuration.fingerprint {
-            if previous
+        if previous.configuration.fingerprint != configuration.fingerprint
+            && previous
                 .configuration
                 .index_configuration_differs(configuration)
-            {
-                return ChangeSet::Full;
-            }
-            named
-                .to_mut()
-                .retain(|path| path.as_str() != WORKSPACE_CONFIGURATION_FILE);
+        {
+            return ChangeSet::Full;
         }
-        if previous.holds_files_below_a_gone_path(root, &named)
-            || previous.names_an_opened_folder(root, &named)
+        let named = &self.work.paths;
+        if previous.holds_files_below_a_gone_path(root, named)
+            || previous.names_an_opened_folder(root, named)
         {
             return ChangeSet::Full;
         }
         let Some(source_policy) = previous.source_policy.as_deref() else {
             return ChangeSet::Full;
         };
-        let Some(observed) = observed_records(root, &previous.reads, &named, source_policy) else {
+        let Some(observed) = observed_records(root, &previous.reads, named, source_policy) else {
             return ChangeSet::Full;
         };
         let changes = PathChanges::resolve(observed, |path| previous.file_record(path));
@@ -3896,10 +3892,12 @@ fn named_changes(
 
 /// What one candidate owes the lexical index before it publishes.
 ///
-/// A change set names exactly the paths whose rows move, and deriving their units is the
-/// candidate's own work, so it runs beside the parse rather than inside the commit. A whole
-/// rebuild names no difference: the lane compares every file the publication holds with the
-/// digests the store recorded, and derives units only for the files that differ.
+/// A change set names exactly the paths whose rows move. In a Git repository the lane derives
+/// their units when it writes the generation, so the candidate hands over the paths alone and
+/// publishes without them. Elsewhere deriving them is the candidate's own work, so it runs
+/// beside the parse rather than inside the commit. A whole rebuild names no difference: the
+/// lane compares every file the publication holds with the digests the store recorded, and
+/// derives units only for the files that differ.
 pub(crate) fn lexical_write(
     published: &PublishedWorkspace,
     change_set: &ChangeSet,
@@ -3913,7 +3911,13 @@ pub(crate) fn lexical_write(
             component = "index",
             operation = "index.lexical_write",
             paths = changes.len(),
-            { LexicalWrite::Change(published.reads.lexical_change(changes)) }
+            {
+                if published.reads.workspace_index().has_git_repository() {
+                    LexicalWrite::Paths(published.reads.lexical_paths(changes))
+                } else {
+                    LexicalWrite::Change(published.reads.lexical_change(changes))
+                }
+            }
         ),
     }
 }
@@ -4173,41 +4177,18 @@ fn shared_workspace_candidate(
     epoch: u64,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<PublishedWorkspace, RiftError> {
-    if changes.is_empty() && moved_policy.is_none() && !previous.reads.project_environment_moved() {
-        let configuration_changed = previous.configuration.fingerprint != configuration.fingerprint;
-        let non_index_configuration_changed = configuration_changed
-            && !previous
-                .configuration
-                .index_configuration_differs(&configuration);
-        let configuration_path_observed = non_index_configuration_changed
-            && observed_paths
-                .iter()
-                .any(|path| path.as_str() == WORKSPACE_CONFIGURATION_FILE);
-        let holds_observed = if configuration_path_observed {
-            let observed_for_tree = observed_paths
-                .iter()
-                .filter(|path| path.as_str() != WORKSPACE_CONFIGURATION_FILE)
-                .cloned()
-                .collect();
-            previous.holds_observed(root, &observed_for_tree)
-        } else {
-            previous.holds_observed(root, observed_paths)
-        };
-        if holds_observed {
-            let mut candidate = previous.under(configuration, epoch);
-            if let Some(laid) = next_base
-                && let Some(reads) = previous.reads.relaid_as(laid, cancelled)?
-            {
-                candidate.reads = Arc::new(reads);
-            }
-            if configuration_path_observed {
-                let visible_files =
-                    previous.update_visible_keys(root, &previous.reads, observed_paths)?;
-                candidate.visible_keys = visible_files.digests;
-                candidate.visible_refused = visible_files.refused;
-            }
-            return Ok(candidate);
+    if changes.is_empty()
+        && moved_policy.is_none()
+        && !previous.reads.project_environment_moved()
+        && previous.holds_observed(root, observed_paths)
+    {
+        let mut candidate = previous.under(configuration, epoch);
+        if let Some(laid) = next_base
+            && let Some(reads) = previous.reads.relaid_as(laid, cancelled)?
+        {
+            candidate.reads = Arc::new(reads);
         }
+        return Ok(candidate);
     }
     // A publication of a running preparation holds a part of the sources, so it is no base.
     let source_policy = moved_policy
@@ -4364,8 +4345,8 @@ pub(crate) enum LexicalWrite {
     Refresh,
     /// The units one change set names, derived beside the parse.
     Change(LexicalChange),
-    /// The paths several writes named, derived from the newest of their publications when
-    /// the lane runs them.
+    /// The paths one or several writes named, derived from the newest of their publications
+    /// when the lane runs them.
     Paths(BTreeSet<ProjectPath>),
 }
 
@@ -5413,8 +5394,8 @@ impl<Store: LexicalStore> LexicalTask<Store> {
 
     /// The change `write` owes the store for `published`.
     ///
-    /// A change set's units were derived beside the parse. Merged paths are derived again
-    /// from the newest publication, on the worker pool. A whole write reads the sources the
+    /// A change set's units were derived beside the parse. Named paths are derived here from
+    /// the newest publication, on the worker pool. A whole write reads the sources the
     /// store recorded under `derivation_revision` and compares every file `published` holds
     /// with them, so only a file whose bytes or reading moved, or that one side lacks, is
     /// derived; a store holding rows another derivation wrote is cleared first, and every
@@ -11293,6 +11274,65 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// What the rebuild of an edited `lib.rs` below `root` owes the lexical index.
+    fn write_of_an_edit(root: &std::path::Path) -> TestResult<super::LexicalWrite> {
+        // The server attaches the repository when it starts; a default cache holds none.
+        let content_cache = rift_index::WorkspaceContentCache::default().for_workspace(root)?;
+        let capture = super::workspace_capture_with_cache(content_cache);
+        let limits = WorkspaceIndexLimits::default();
+        let initial = super::RebuildRequest::initial(0);
+        let super::WorkspaceCandidate::Stable { published, .. } = capture(root, limits, &initial)?
+        else {
+            return Err("a stable fixture must build a stable candidate".into());
+        };
+        let (validation, _receiver) = IndexValidation::new(limits.files_max());
+        let state = RwLock::new(IndexState {
+            current: with_read_context(root, published)?,
+            failure: None,
+        });
+        fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+        validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
+        let request = validation.take_pending();
+        let outcome =
+            super::capture_rebuild_with(root, limits, &state, &validation, request, capture)?;
+        let super::CapturedRebuild::Candidate { write, .. } = outcome else {
+            return Err("an edited file publishes a candidate".into());
+        };
+        Ok(write)
+    }
+
+    /// The lane derives the units of a repository generation when it writes them, so a
+    /// rebuild derives none before it publishes.
+    #[test]
+    fn an_edit_in_a_repository_hands_the_lexical_lane_its_paths() -> TestResult {
+        let edited = BTreeSet::from([rift_core::ProjectPath::new("lib.rs")?]);
+        let sources = [
+            ("lib.rs", "pub fn beacon() {}\n"),
+            ("other.rs", "pub fn harbor() {}\n"),
+        ];
+
+        let repository = pinned_workspace()?;
+        rift_history::fixture::init(repository.path());
+        for (path, source) in sources {
+            fs::write(repository.path().join(path), source)?;
+        }
+        rift_history::fixture::commit_all(repository.path(), "seed");
+        let super::LexicalWrite::Paths(paths) = write_of_an_edit(repository.path())? else {
+            return Err("a repository write names its paths alone".into());
+        };
+        assert_eq!(paths, edited);
+
+        let folder = pinned_workspace()?;
+        for (path, source) in sources {
+            fs::write(folder.path().join(path), source)?;
+        }
+        let super::LexicalWrite::Change(change) = write_of_an_edit(folder.path())? else {
+            return Err("a write outside a repository carries its units".into());
+        };
+        assert!(change.replaced().iter().eq(&edited));
+        Ok(())
+    }
+
     /// Issue #623: an unchanged full observation validates bytes without rebuilding facts.
     #[test]
     fn an_unchanged_whole_observation_shares_complete_published_facts() -> TestResult {
@@ -11862,46 +11902,114 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn non_index_configuration_changes_reuse_the_published_tree() -> TestResult {
-        let configurations = ["[server]\nnum_workers = 2\n", "[server]\nnum_workers = 3\n"];
-        for configuration in configurations {
-            let directory = tempfile::tempdir()?;
-            fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
-            let previous = stable_candidate(directory.path(), 0)?;
-            fs::write(directory.path().join("rift.toml"), configuration)?;
-            let request = RebuildRequest {
-                epoch: 1,
-                work: super::PendingWork::naming([rift_core::ProjectPath::new("rift.toml")?]),
-                previous: Some(Arc::clone(&previous)),
-                cancellation: CancellationToken::new(),
-                observation: None,
-            };
+    /// The text of `path` in the index `published` serves, with where it is held in memory.
+    fn held_text<'a>(
+        published: &'a PublishedWorkspace,
+        path: &ProjectPath,
+    ) -> Option<(&'a str, *const u8)> {
+        let file = published.reads.workspace_index().text_file(path)?;
+        Some((file.content(), file.content().as_ptr()))
+    }
 
-            let WorkspaceCandidate::Stable {
-                published: candidate,
-                change_set,
-            } = build_workspace_candidate(
-                directory.path(),
-                WorkspaceIndexLimits::default(),
-                &request,
-            )?
-            else {
-                return Err("a stable configuration change must build a candidate".into());
-            };
-            assert!(
-                matches!(change_set, ChangeSet::Incremental(ref paths) if paths.is_empty()),
-                "non-index configuration must produce an empty incremental change: {configuration}"
-            );
-            assert!(
-                Arc::ptr_eq(&previous.reads, &candidate.reads),
-                "non-index configuration must reuse the published tree: {configuration}"
-            );
+    /// An edit of `rift.toml` that moves no setting of the index moves the text of that file,
+    /// and no other file is read for it. The publication then holds what is on disk, so the
+    /// next read asks for no second rebuild. A registered project does the same for its own
+    /// `rift.toml`.
+    #[test]
+    fn an_edited_configuration_moves_its_own_text_alone() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let project = directory.path().join("project");
+        let registered = directory.path().join("docs");
+        for root in [&project, &registered] {
+            fs::create_dir(root)?;
+            fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+            fs::write(root.join("notes.md"), "A lantern by the harbor.\n")?;
+        }
+        let projects = "[projects]\ndocs = \"../docs\"\n";
+        fs::write(project.join("rift.toml"), projects)?;
+        let configuration = ProjectPath::new("rift.toml")?;
+        let others = [ProjectPath::new("lib.rs")?, ProjectPath::new("notes.md")?];
+        for root in [&project, &registered] {
+            let mut previous = stable_candidate(root, 0)?;
+            for (step, text, is_accepted) in [
+                ("added", Some("[server]\nnum_workers = 2\n"), true),
+                ("changed", Some("[server]\nnum_workers = 16\n"), true),
+                (
+                    "commented",
+                    Some("# harbor\n[server]\nnum_workers = 16\n"),
+                    true,
+                ),
+                ("broken", Some("[server\nnum_workers = 16\n"), false),
+                ("repaired", Some("[server]\nnum_workers = 3\n"), true),
+                ("removed", None, true),
+            ] {
+                let case = format!("{}: {step}", root.display());
+                let file = root.join(configuration.as_str());
+                match text {
+                    Some(text) => fs::write(&file, text)?,
+                    None => fs::remove_file(&file)?,
+                }
+                let (published, change_set) = rebuilt_naming(root, &previous, &configuration)?;
+                assert_eq!(
+                    changed_paths(&change_set),
+                    Some(vec!["rift.toml".to_owned()]),
+                    "{case}"
+                );
+                assert_eq!(
+                    held_text(&published, &configuration).map(|(held, _)| held),
+                    text,
+                    "{case}"
+                );
+                for path in &others {
+                    let held = held_text(&published, path);
+                    assert!(held.is_some(), "{case}: {path}");
+                    assert_eq!(held, held_text(&previous, path), "{case}: {path}");
+                }
+                assert!(
+                    !super::lexical_write(&published, &change_set).is_empty(),
+                    "{case}: the search rows of the file are written"
+                );
+                assert_eq!(published.configuration.is_accepted(), is_accepted, "{case}");
+                assert_eq!(
+                    super::whole_workspace_standing(
+                        root,
+                        &published,
+                        &published.configuration,
+                        WorkspaceIndexLimits::default(),
+                        &|| false,
+                    )?,
+                    super::WholeWorkspaceStanding::Unchanged,
+                    "{case}"
+                );
+                previous = published;
+            }
+        }
+        Ok(())
+    }
+
+    /// A `rift.toml` that leaves itself out has no text in the index, so an edit of a setting
+    /// the index does not read changes no file, and the published tree is shared whole.
+    #[test]
+    fn an_edited_configuration_that_leaves_itself_out_shares_the_published_tree() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let path = ProjectPath::new("rift.toml")?;
+        let hidden = "[source]\nexclude = [\"rift.toml\"]\n";
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(root.join(path.as_str()), hidden)?;
+        let mut previous = stable_candidate(root, 0)?;
+        for workers in [2, 16] {
+            let text = format!("{hidden}[server]\nnum_workers = {workers}\n");
+            fs::write(root.join(path.as_str()), text)?;
+            let (published, change_set) = rebuilt_naming(root, &previous, &path)?;
+            assert_eq!(changed_paths(&change_set), Some(Vec::new()), "{workers}");
+            assert!(Arc::ptr_eq(&previous.reads, &published.reads), "{workers}");
             assert_eq!(
-                previous.reads.tree_revision(),
-                candidate.reads.tree_revision(),
-                "non-index configuration must retain the tree revision: {configuration}"
+                published.configuration.fingerprint,
+                super::configuration_fingerprint(root),
+                "{workers}"
             );
+            previous = published;
         }
         Ok(())
     }
@@ -11940,7 +12048,7 @@ pub(crate) mod tests {
         assert_eq!(
             changed_paths(&change_set),
             Some(
-                ["added.rs", "gone.rs", "lib.rs"]
+                ["added.rs", "gone.rs", "lib.rs", "rift.toml"]
                     .map(str::to_owned)
                     .to_vec()
             )

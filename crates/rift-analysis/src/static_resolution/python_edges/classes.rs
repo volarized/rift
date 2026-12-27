@@ -522,7 +522,12 @@ impl<'source> Index<'source> {
                 }
                 StarName::Unknown => return false,
             }
-            let Some(bindings) = file.by_name.get(name) else {
+            let bindings = match position {
+                Some(_) => file.by_name.get(name).cloned(),
+                // Another file gets what the module holds, no local name of a function.
+                None => Some(file.python_held_bindings(name)).filter(|held| !held.is_empty()),
+            };
+            let Some(bindings) = bindings else {
                 // Python resolves a name no scope binds among the builtins.
                 if dotted || BUILTIN_CLASSES.binary_search(&name).is_err() {
                     return false;
@@ -570,10 +575,12 @@ impl<'source> Index<'source> {
                 };
                 // A module of the selected sources re-exports a binding it holds.
                 let source = self.python_export_file(self.files.get(path)?, export, work)?;
-                source
-                    .by_name
-                    .contains_key(export)
-                    .then_some(ExternalBinding::Reexport(source, export))
+                let is_held = source.python_module_binds(export)
+                    || matches!(
+                        self.python_star_export(source, export, work),
+                        StarName::Module(_)
+                    );
+                is_held.then_some(ExternalBinding::Reexport(source, export))
             }
             _ => None,
         }

@@ -510,7 +510,9 @@ declarations and syntax elements from the files the workspace's source policy in
 The server starts with an empty publication, then publishes discovered paths, the first bounded
 batch of prepared files, and the complete index. A read waits for the complete index within
 `[server] readiness_timeout`; when the wait ends first, it fails with `read_unavailable` and the
-indexing progress, through the same gate for every read. Static edges are
+indexing progress, through the same gate for every read. A `search` that ranks text or matches a
+pattern also waits for the search rows of that index. The other reads answer from the index in
+memory, while its search rows are still being written. Static edges are
 resolved by the publication that completes preparation: an earlier publication holds none and
 reports its static call coverage as unavailable.
 

@@ -1280,6 +1280,43 @@ mod tests {
         Ok(())
     }
 
+    /// An edit of a setting the index does not read moves the text of `rift.toml` alone, in the
+    /// main checkout and in a worktree that has a `rift.toml` of its own.
+    #[tokio::test]
+    async fn an_edited_configuration_is_the_one_file_a_checkout_reads() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        let path = ProjectPath::new("rift.toml")?;
+        let committed = std::fs::read_to_string(main.root.join(path.as_str()))?;
+        // The worktree holds its own `lib.rs` beside the edited file.
+        for (context, own_files, settings) in [(&main, 1, [2, 16]), (&linked, 2, [3, 8])] {
+            for workers in settings {
+                let text = format!("{committed}[server]\nnum_workers = {workers}\n");
+                let before = held(context).await;
+                edit(context, path.as_str(), &text).await?;
+                let after = held(context).await;
+                let file = after.text_file(&path).ok_or("the file is indexed")?;
+                assert_eq!(file.content(), text);
+                assert!(lies_over(&after, &first), "{workers}");
+                assert_eq!(after.own_file_count(), own_files, "{workers}");
+                assert!(
+                    after.sources_shared_with(&before) + 1 >= before.file_count(),
+                    "{workers}: no other file is parsed"
+                );
+            }
+        }
+        let base = first.text_file(&path).ok_or("the file is indexed")?;
+        assert_eq!(base.content(), committed, "the shared index is unchanged");
+        Ok(())
+    }
+
     /// The main checkout publishes a source edit and a manifest while its earlier edit is
     /// folded. Neither is lost: the next edit lies over the fold and holds all three files.
     #[tokio::test]

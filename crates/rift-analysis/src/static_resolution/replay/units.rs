@@ -14,7 +14,7 @@ use rift_provider::{
 };
 
 use super::shared_map::SharedMap;
-use super::{GraphRead, Index, StaticReplay};
+use super::{GraphRead, Index, OpenedRead, StaticReplay, base_of};
 
 #[derive(Clone, Debug)]
 pub(super) struct UnitClaim {
@@ -75,16 +75,30 @@ pub(super) struct UnitLedger {
 }
 
 impl UnitLedger {
-    pub(super) fn acquire(&mut self, claims: &[UnitClaim]) {
-        for claim in claims {
-            if let Some(count) = self.claims.get_mut(claim.unit()) {
-                *count += 1;
-            } else {
-                self.claims.insert(ByUnit(Arc::clone(&claim.key)), 1);
-                self.bytes = self.bytes.saturating_add(claim.shared_bytes());
+    /// Counts the claims of one entry. All claims on a unit name it under one key, and an
+    /// entry with another key comes in only after every claim under the earlier one went
+    /// out. An entry that breaks this is refused, and the ledger stays as it was.
+    pub(super) fn acquire(&mut self, claims: &[UnitClaim]) -> Option<()> {
+        for (position, claim) in claims.iter().enumerate() {
+            let held = self.claims.get_key_value(claim.unit());
+            let is_same = held.map(|(ByUnit(key), _)| *key == claim.key);
+            debug_assert_ne!(is_same, Some(false), "one key for {:?}", claim.unit());
+            match is_same {
+                Some(false) => {
+                    self.release(&claims[..position]);
+                    return None;
+                }
+                Some(true) => {
+                    *self.claims.get_mut(claim.unit()).expect("a held unit") += 1;
+                }
+                None => {
+                    self.claims.insert(ByUnit(Arc::clone(&claim.key)), 1);
+                    self.bytes = self.bytes.saturating_add(claim.shared_bytes());
+                }
             }
             self.positive = self.positive.saturating_add(claim.count());
         }
+        Some(())
     }
 
     pub(super) fn release(&mut self, claims: &[UnitClaim]) {
@@ -116,7 +130,12 @@ struct UnitView<'source> {
 
 pub(super) struct Units<'index, 'source> {
     graph: &'source NormalizedGraph,
-    previous: Option<&'index StaticReplay>,
+    /// The publication whose keys the units keep while they are as they were: the previous
+    /// one, or the base of an overlay.
+    stamped: Option<&'index StaticReplay>,
+    /// Whether a unit is claimed only under the key it has there. The builds of an overlay
+    /// follow the base alone, so no other key can be carried from one to the next.
+    is_overlaid: bool,
     views: BTreeMap<&'source str, OnceLock<Option<UnitView<'source>>>>,
     index: &'index Index<'source>,
 }
@@ -133,9 +152,11 @@ impl<'index, 'source> Units<'index, 'source> {
             .filter(|(_, file)| file.document.captured.is_some())
             .map(|(&path, _)| (path, OnceLock::new()))
             .collect();
+        let base = base_of(index);
         Self {
             graph: index.graph,
-            previous,
+            stamped: base.or(previous),
+            is_overlaid: base.is_some(),
             views,
             index,
         }
@@ -158,13 +179,18 @@ impl<'index, 'source> Units<'index, 'source> {
                 unit,
                 file.document.facts.source_identity()?,
             )?;
-            let previous = self.previous.and_then(|prior| prior.unit_stamp(unit));
+            let previous = self.stamped.and_then(|prior| prior.unit_stamp(unit));
+            if self.is_overlaid && previous.is_none() {
+                return None;
+            }
             let observed = previous
                 .and_then(|prior| view.carry(&prior.receipt))
                 .or_else(|| view.key())?;
-            let key = previous
-                .filter(|prior| prior.key.as_ref() == &observed)
-                .map_or_else(|| Arc::new(observed), |prior| Arc::clone(&prior.key));
+            let key = match previous.filter(|prior| prior.key.as_ref() == &observed) {
+                Some(prior) => Arc::clone(&prior.key),
+                None if self.is_overlaid => return None,
+                None => Arc::new(observed),
+            };
             let receipt = view.receipt(&key)?;
             let stamp = UnitStamp {
                 key,
@@ -181,31 +207,42 @@ impl<'index, 'source> Units<'index, 'source> {
         (view.stamp.key.as_ref() == key).then(|| view.stamp.clone())
     }
 
-    /// The stamps of every claimed unit in this publication, in unit order.
-    pub(super) fn stamps(&self, ledger: &UnitLedger) -> Box<[UnitStamp]> {
-        let mut stamps = ledger
+    /// The stamps of the claimed units in this publication, in unit order, and the units
+    /// that do not have the key they are claimed under.
+    pub(super) fn stamps(&self, ledger: &UnitLedger) -> (Box<[UnitStamp]>, Vec<SourceUnitId>) {
+        let mut stamps = Vec::with_capacity(ledger.claims.len());
+        let mut unproven = Vec::new();
+        for (_, ByUnit(key), _) in ledger.claims.parts().iter().flat_map(|part| part.iter()) {
+            match self.stamp(key) {
+                Some(stamp) => stamps.push(stamp),
+                None => unproven.push(key.unit().clone()),
+            }
+        }
+        stamps.sort_unstable_by(|left, right| left.unit().cmp(right.unit()));
+        (stamps.into_boxed_slice(), unproven)
+    }
+
+    /// Whether `ledger` has claims on `unit` under a key the unit does not have here.
+    pub(super) fn is_unproven(&self, ledger: &UnitLedger, unit: &SourceUnitId) -> bool {
+        let held = ledger.claims.get_key_value(unit);
+        held.is_some_and(|(ByUnit(key), _)| self.stamp(key).is_none())
+    }
+
+    /// The units claimed in `prior` that are not as they were.
+    pub(super) fn invalid<'a>(&self, prior: &'a StaticReplay) -> BTreeSet<&'a SourceUnitId> {
+        prior
+            .proofs
+            .units
             .claims
             .parts()
             .iter()
             .flat_map(|part| part.iter())
-            .map(|(_, ByUnit(key), _)| {
-                self.stamp(key)
-                    .expect("retained normalized unit was checked")
+            .map(|(_, ByUnit(key), _)| key)
+            .filter(|key| {
+                self.view(key.unit())
+                    .is_none_or(|view| view.stamp.key != **key)
             })
-            .collect::<Vec<_>>();
-        stamps.sort_unstable_by(|left, right| left.unit().cmp(right.unit()));
-        stamps.into_boxed_slice()
-    }
-
-    pub(super) fn invalid<'a>(&self, prior: &'a StaticReplay) -> BTreeSet<&'a SourceUnitId> {
-        prior
-            .units
-            .iter()
-            .filter(|stamp| {
-                self.view(stamp.unit())
-                    .is_none_or(|view| view.stamp.key != stamp.key)
-            })
-            .map(UnitStamp::unit)
+            .map(|key| key.unit())
             .collect()
     }
 
@@ -285,6 +322,35 @@ impl UnitClaim {
         Some(())
     }
 
+    /// The claimed declarations of an edited unit with the place each had in `previous`, and
+    /// what the graph of `index` states of them now. That graph has to continue the one of
+    /// `previous`: then a declaration that is established still has the same target. `None`
+    /// when one is not, or when the earlier publication is no longer held.
+    pub(super) fn opened(
+        &self,
+        previous: &StaticReplay,
+        index: &Index<'_>,
+    ) -> Option<Vec<OpenedRead>> {
+        let stamp = previous.unit_stamp(self.unit())?;
+        if stamp.key != self.key {
+            return None;
+        }
+        let declarations = stamp.receipt.declarations(&self.locals)?;
+        let opened = declarations.into_iter().map(|(reference, before)| {
+            let (target, binding) = index.target_state(&reference)?;
+            let kept = matches!(target, NormalizedTarget::Symbol(_));
+            (kept && binding.unit() == before.unit()).then(|| OpenedRead {
+                before: (target.clone(), before),
+                now: Arc::new(GraphRead {
+                    reference,
+                    expected: Some((target, binding.clone())),
+                    follows: false,
+                }),
+            })
+        });
+        opened.collect()
+    }
+
     pub(super) fn count(&self) -> usize {
         self.locals.len()
     }
@@ -315,15 +381,15 @@ mod tests {
 
     use super::{UnitClaim, UnitLedger};
 
-    #[test]
-    fn the_last_claim_releases_the_shared_unit_charge() {
+    /// The key of `leaf.ts` with this text, in a graph of its own.
+    fn unit_key(text: &str) -> Arc<rift_provider::SyntaxUnitKey> {
         let path = ProjectPath::new("leaf.ts").expect("project path");
         let document = registry::provider_for_extension("ts")
             .expect("syntax provider")
             .analyze(
                 SyntaxSource {
                     path: &path,
-                    text: "export function leaf() {}",
+                    text,
                     identity: None,
                 },
                 SyntaxLimits::default(),
@@ -341,7 +407,7 @@ mod tests {
             .contributions()
             .len();
         let identity = rift_core::FileKey::released("fixture".into(), "1".into(), path.to_string());
-        let key = Arc::new(
+        Arc::new(
             graph
                 .syntax_unit(
                     0..rows,
@@ -351,7 +417,12 @@ mod tests {
                 .expect("whole source")
                 .key()
                 .expect("unit key"),
-        );
+        )
+    }
+
+    #[test]
+    fn the_last_claim_releases_the_shared_unit_charge() {
+        let key = unit_key("export function leaf() {}");
         let first = UnitClaim {
             key: Arc::clone(&key),
             locals: Box::new([1, 4]),
@@ -362,12 +433,56 @@ mod tests {
         };
         let mut budget = UnitLedger::default();
         let charge = first.shared_bytes();
-        budget.acquire(std::slice::from_ref(&first));
-        budget.acquire(std::slice::from_ref(&second));
+        assert_eq!(budget.acquire(std::slice::from_ref(&first)), Some(()));
+        assert_eq!(budget.acquire(std::slice::from_ref(&second)), Some(()));
         assert_eq!((budget.bytes(), budget.positive_reads()), (charge, 3));
         budget.release(&[first]);
         assert_eq!((budget.bytes(), budget.positive_reads()), (charge, 1));
         budget.release(&[second]);
         assert_eq!((budget.bytes(), budget.positive_reads()), (0, 0));
+    }
+
+    /// Two claims on `leaf.ts` as it was, and one as it is after an edit.
+    fn edited_unit() -> (UnitLedger, UnitClaim, UnitClaim) {
+        let [earlier, present] = [
+            "export function leaf() {}",
+            "export function leaf() { leaf(); }",
+        ]
+        .map(|text| UnitClaim {
+            key: unit_key(text),
+            locals: Box::new([1]),
+        });
+        assert_ne!(earlier.key, present.key);
+        let mut ledger = UnitLedger::default();
+        for _ in 0..2 {
+            assert_eq!(ledger.acquire(std::slice::from_ref(&earlier)), Some(()));
+        }
+        (ledger, earlier, present)
+    }
+
+    #[test]
+    fn an_edited_unit_is_claimed_anew_after_every_earlier_claim_went_out() {
+        let (mut ledger, earlier, present) = edited_unit();
+        for _ in 0..2 {
+            ledger.release(std::slice::from_ref(&earlier));
+        }
+        for claims in 1..=2 {
+            assert_eq!(ledger.acquire(std::slice::from_ref(&present)), Some(()));
+            assert_eq!(ledger.positive_reads(), claims);
+        }
+        let (super::ByUnit(key), _) = ledger
+            .claims
+            .get_key_value(present.unit())
+            .expect("a claimed unit");
+        assert_eq!(*key, present.key);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "one key for")]
+    fn an_edited_unit_with_an_earlier_claim_is_not_claimed_anew() {
+        let (mut ledger, earlier, present) = edited_unit();
+        ledger.release(std::slice::from_ref(&earlier));
+        let _ = ledger.acquire(std::slice::from_ref(&present));
     }
 }

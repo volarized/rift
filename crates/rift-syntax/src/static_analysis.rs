@@ -507,7 +507,7 @@ impl StaticConditionalItem {
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
             range: shift.range(self.range)?,
-            attribute: shift.range(self.attribute)?,
+            attribute: shift.text(self.attribute)?,
         })
     }
 }
@@ -517,7 +517,7 @@ impl StaticInherentImpl {
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
             range: shift.range(self.range)?,
-            type_path: shift.range(self.type_path)?,
+            type_path: shift.text(self.type_path)?,
         })
     }
 }
@@ -530,16 +530,29 @@ impl StaticRustUse {
             path: self
                 .path
                 .iter()
-                .map(|range| shift.range(*range))
+                .map(|range| shift.text(*range))
                 .collect::<Option<Vec<_>>>()?,
             scope: shift.scope(self.scope)?,
             glob: self.glob,
-            visibility: shift.optional(self.visibility)?,
+            visibility: match self.visibility {
+                Some(range) => Some(shift.text(range)?),
+                None => None,
+            },
         })
     }
 }
 
 impl StaticRustMacroBarrier {
+    /// Whether this is an item or a statement of a block in `body` whose expansion can write
+    /// anything into that block, such as a macro call.
+    fn is_block_expansion(&self, body: ByteRange) -> bool {
+        self.block
+            && self.expands
+            && self.prelude == RustPreludeMacros::NONE
+            && body.encloses(self.item)
+            && matches!(self.scope, crate::document::ScopeRange::Inner(scope) if body.encloses(scope))
+    }
+
     /// The row moved through `shift`, or `None` when an end lies inside the edit.
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
@@ -554,7 +567,7 @@ impl StaticRustMacroDefinition {
     /// The row moved through `shift`, or `None` when an end lies inside the edit.
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
-            name: shift.range(self.name)?,
+            name: shift.text(self.name)?,
             item: shift.range(self.item)?,
             scope: shift.scope(self.scope)?,
         })
@@ -586,7 +599,7 @@ impl StaticBinding {
     /// The row moved through `shift`, or `None` when a position lies inside the edit.
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
-            name: shift.range(self.name)?,
+            name: shift.text(self.name)?,
             scope: shift.range(self.scope)?,
             available_from: shift.position(self.available_from)?,
             kind: self.kind.shifted(shift)?,
@@ -670,7 +683,7 @@ impl StaticBindingKind {
             },
             Self::RustUse { path } => Self::RustUse { path: range(path)? },
             Self::RustExternCrate { crate_name } => Self::RustExternCrate {
-                crate_name: range(crate_name)?,
+                crate_name: shift.text(crate_name)?,
             },
             Self::RustReceiver { type_path } => Self::RustReceiver {
                 type_path: range(type_path)?,
@@ -1498,6 +1511,11 @@ impl StaticFacts {
     /// source for each side, are left out on both sides unless named `std`: the pass reads
     /// a binding row by its `RustUse`, `RustExternCrate` or `RustTypeParameter` kind, and
     /// otherwise only to ask whether it binds `std` (`Scope::new` in `rust/macros.rs`).
+    /// So are the mutable locals inside it: the pass numbers them for a package release
+    /// (`LocalComponents` in `rust.rs`), and beside it only the references of the file itself
+    /// read them. And so are the macro barriers whose expansion can write only into a block of
+    /// it: the pass reads a barrier of a block by the prelude macros that name it alone
+    /// (`shadowed_scopes` in `rust.rs`), and these have none.
     pub(crate) fn rust_namespace_rows_shift(
         &self,
         new: &Self,
@@ -1505,13 +1523,22 @@ impl StaticFacts {
         (old_source, old_body): (&str, ByteRange),
         (new_source, new_body): (&str, ByteRange),
     ) -> bool {
-        fn rows<T: PartialEq>(old: &[T], new: &[T], map: impl Fn(&T) -> Option<T>) -> bool {
+        fn rows<T: PartialEq>(
+            old: &[T],
+            new: &[T],
+            shift: crate::EditShift,
+            map: impl Fn(&T, crate::EditShift) -> Option<T>,
+        ) -> bool {
             old.len() == new.len()
                 && old
                     .iter()
                     .zip(new)
-                    .all(|(old, new)| map(old).as_ref() == Some(new))
+                    .all(|(old, new)| shift.reads(|shift| map(old, shift).as_ref() == Some(new)))
         }
+        let outside = |locals: &[ByteRange], body: ByteRange| {
+            let locals = locals.iter().filter(|local| !body.encloses(**local));
+            locals.copied().collect::<Vec<_>>()
+        };
         let bindings = || {
             fn kept<'a>(
                 facts: &'a StaticFacts,
@@ -1529,35 +1556,53 @@ impl StaticFacts {
                 kept(new, new_source, new_body),
             );
             old.len() == new.len()
-                && old
-                    .iter()
-                    .zip(&new)
-                    .all(|(old, new)| old.shifted(shift).as_ref() == Some(*new))
+                && old.iter().zip(&new).all(|(old, new)| {
+                    shift.reads(|shift| old.shifted(shift).as_ref() == Some(*new))
+                })
+        };
+        let barriers = |facts: &Self, body: ByteRange| {
+            let barriers = facts.rust_macro_barriers().iter().copied();
+            let kept = barriers.filter(|barrier| !barrier.is_block_expansion(body));
+            kept.collect::<Vec<_>>()
         };
         self.rust_crate_prelude() == new.rust_crate_prelude()
             && self.rust_file_prelude() == new.rust_file_prelude()
-            && rows(self.rust_uses(), new.rust_uses(), |row| row.shifted(shift))
             && rows(
-                self.rust_macro_barriers(),
-                new.rust_macro_barriers(),
-                |row| row.shifted(shift),
+                self.rust_uses(),
+                new.rust_uses(),
+                shift,
+                StaticRustUse::shifted,
+            )
+            && rows(
+                &barriers(self, old_body),
+                &barriers(new, new_body),
+                shift,
+                StaticRustMacroBarrier::shifted,
             )
             && rows(
                 self.rust_macro_definitions(),
                 new.rust_macro_definitions(),
-                |row| row.shifted(shift),
+                shift,
+                StaticRustMacroDefinition::shifted,
             )
             && bindings()
-            && rows(self.conditional_items(), new.conditional_items(), |row| {
-                row.shifted(shift)
-            })
-            && rows(self.inherent_impls(), new.inherent_impls(), |row| {
-                row.shifted(shift)
-            })
             && rows(
-                self.rust_mutable_locals(),
-                new.rust_mutable_locals(),
-                |row| shift.range(*row),
+                self.conditional_items(),
+                new.conditional_items(),
+                shift,
+                StaticConditionalItem::shifted,
+            )
+            && rows(
+                self.inherent_impls(),
+                new.inherent_impls(),
+                shift,
+                StaticInherentImpl::shifted,
+            )
+            && rows(
+                &outside(self.rust_mutable_locals(), old_body),
+                &outside(new.rust_mutable_locals(), new_body),
+                shift,
+                |row, shift| shift.range(*row),
             )
     }
 

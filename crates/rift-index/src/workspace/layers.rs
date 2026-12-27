@@ -391,27 +391,40 @@ impl WorkspaceIndex {
     }
 
     /// Whether static call evidence covers every file of the language of the file at `path`.
+    ///
+    /// An overlay corrects its base's count of files with an open call for the files it
+    /// answers for, so the answer never walks the base's files.
     pub(crate) fn static_call_evidence_complete(&self, path: &ProjectPath) -> bool {
         let Ok(unit) = SourceUnitId::for_project(path) else {
             return false;
         };
-        if self.base().is_none() {
-            return self.warnings.is_empty()
-                && self.semantics.static_call_evidence_complete(&unit, None);
+        if !self.warnings.is_empty() {
+            return false;
         }
-        let Some(language) = self.file(path).and_then(call_language) else {
+        let (Some(base), Some(invalidated)) = (self.base(), self.invalidated()) else {
+            return self.semantics.static_call_evidence_complete(&unit, None);
+        };
+        let Some((language, _)) = self.resolution_of(&unit).static_call_coverage(&unit) else {
             return false;
         };
-        let whole_file = ByteRange {
-            start: 0,
-            end: u64::MAX,
-        };
-        self.files()
-            .filter(|file| call_language(file) == Some(language))
-            .all(|file| {
-                SourceUnitId::for_project(file.path())
-                    .is_ok_and(|unit| self.calls_complete_within(&unit, whole_file))
-            })
+        let below = &base.index().semantics;
+        let mut gaps = below.static_call_gaps(language);
+        for path in invalidated {
+            let Ok(unit) = SourceUnitId::for_project(path) else {
+                continue;
+            };
+            let open = match self.own_resolution().static_call_coverage(&unit) {
+                Some((stated, complete)) => stated == language && !complete,
+                None => self.file(path).and_then(call_language) == Some(language),
+            };
+            if open {
+                return false;
+            }
+            if below.static_call_coverage(&unit) == Some((language, false)) {
+                gaps = gaps.saturating_sub(1);
+            }
+        }
+        gaps == 0
     }
 
     /// Whether static call evidence covers every call inside one contribution: no build
@@ -496,10 +509,7 @@ impl WorkspaceIndex {
 /// The language whose files must all be resolved before a call into `file` is known to be
 /// the last: JavaScript and TypeScript count as one, because their imports cross.
 fn call_language(file: &IndexedFile) -> Option<ShippedLanguage> {
-    match ShippedLanguage::of(file.syntax().language())?.without_dialect() {
-        ShippedLanguage::JavaScript => Some(ShippedLanguage::TypeScript),
-        language => Some(language),
-    }
+    WorkspaceSemantics::caller_language(file.syntax().language())
 }
 
 #[cfg(test)]
@@ -688,6 +698,46 @@ mod tests {
                         path.as_str()
                     );
                 }
+            }
+        }
+    }
+
+    /// Two Python files of main state a call without a target.
+    #[test]
+    fn incoming_calls_are_covered_once_no_file_of_the_language_has_an_open_call() {
+        const CLOSED: &str = "def moved():\n    return 1\n";
+        const OPEN: &str = "def second():\n    return missing()\n";
+        let cases: [(&str, &[Edit], bool); 4] = [
+            ("one of two deleted", &[("pkg/gone.py", None)], false),
+            (
+                "one deleted and one closed",
+                &[("pkg/gone.py", None), ("pkg/moved.py", Some(CLOSED))],
+                true,
+            ),
+            (
+                "both deleted",
+                &[("pkg/gone.py", None), ("pkg/moved.py", None)],
+                true,
+            ),
+            (
+                "both deleted and another opened",
+                &[
+                    ("pkg/gone.py", None),
+                    ("pkg/moved.py", None),
+                    ("pkg/second.py", Some(OPEN)),
+                ],
+                false,
+            ),
+        ];
+        let path = ProjectPath::new("pkg/first.py").expect("path");
+        for (tree, edits, covered) in cases {
+            let (index, whole, _roots) = layered_and_whole(edits);
+            for index in [&index, &whole] {
+                assert_eq!(
+                    index.static_edge_calls_complete(&path, None),
+                    covered,
+                    "{tree}"
+                );
             }
         }
     }

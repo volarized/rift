@@ -8,7 +8,8 @@ use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticRustValueRead};
 
 use super::{
-    Namespace, Namespaces, is_value_binding, path_segments, record_declarations, replaced_item_use,
+    Namespace, Namespaces, TableName, is_value_binding, path_segments, record_declarations,
+    replaced_item_use,
 };
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
 
@@ -325,7 +326,7 @@ impl<'source> Namespaces<'source> {
         {
             let mut member = self.key_path(owner)?;
             member.push(name.clone());
-            let variant = self.values.get(&member).copied().flatten()?;
+            let variant = self.item(TableName::Values, &member).target()?;
             return (RustSymbolKind::Variant.matches(variant.symbol.kind)
                 && self.available(variant)
                 && (read.pattern || value_constructor(variant))

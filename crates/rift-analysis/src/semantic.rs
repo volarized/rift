@@ -53,7 +53,7 @@ pub struct WorkspaceSemantics {
     static_resolution: StaticResolution,
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
     /// External occurrences by target, then position.
-    external_occurrence_order: Vec<usize>,
+    external_occurrence_order: ExternalOrder,
     /// Static occurrences by the file that states them, made on the first read by file.
     static_occurrence_files: std::sync::OnceLock<rift_provider::FileRuns>,
     /// External occurrences by the file that states them, made on the first read by file.
@@ -63,6 +63,9 @@ pub struct WorkspaceSemantics {
         std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>>,
     /// How many static uses this publication retains, counted on the first read.
     static_use_total: std::sync::OnceLock<usize>,
+    /// How many files of each caller language state a call without a target, counted on the
+    /// first read.
+    static_call_gaps: std::sync::OnceLock<std::collections::BTreeMap<ShippedLanguage, usize>>,
     /// How many static uses each file retains, counted on the first read by file.
     static_use_file_counts:
         std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, usize>>,
@@ -340,7 +343,7 @@ pub struct PreparedSemantics {
         std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress>,
     revision: u64,
     previous_static: Option<Arc<StaticReplay>>,
-    previous_usages: Option<Arc<crate::static_resolution::UsageOrder>>,
+    previous_usages: Option<UsageOrders>,
     definition_reuse: Option<owners::DefinitionReuse>,
     /// Documents whose contributions were refused.
     pub refused_contributions: Vec<(ProjectPath, RiftError)>,
@@ -421,11 +424,12 @@ impl PreparedSemantics {
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
-            external_occurrence_order: Vec::new(),
+            external_occurrence_order: Arc::default(),
             static_occurrence_files: std::sync::OnceLock::new(),
             external_occurrence_files: std::sync::OnceLock::new(),
             static_use_files: std::sync::OnceLock::new(),
             static_use_total: std::sync::OnceLock::new(),
+            static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
             use_units: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
@@ -448,6 +452,13 @@ impl PreparedSemantics {
     }
 }
 
+type ExternalOrder =
+    Arc<crate::static_resolution::UsageOrder<crate::static_resolution::ExternalOccurrence>>;
+
+/// The usages of one publication by the declaration they name: one of the workspace, and one
+/// of a package or runtime.
+pub(crate) type UsageOrders = (Arc<crate::static_resolution::UsageOrder>, ExternalOrder);
+
 type ExternalTarget<'input> = dyn Fn(&rift_core::ContributionReference) -> Option<rift_protocol::identity::SymbolAddress>
     + 'input;
 type StaticInputs<'call, 'source> = (
@@ -458,29 +469,23 @@ type StaticInputs<'call, 'source> = (
 
 impl StaticResolution {
     fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let external_inline = self.external.capacity().saturating_mul(std::mem::size_of::<
-            crate::static_resolution::ExternalOccurrence,
-        >());
-        let (external, tracker) = self.external.iter().fold(
-            (external_inline, tracker),
-            |(bytes, tracker), occurrence| {
-                let (contribution, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
-                    &occurrence.target_binding,
-                    tracker,
-                );
-                let (revision, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
-                    &occurrence.target_revision,
-                    tracker,
-                );
-                (
-                    bytes
-                        .saturating_add(occurrence.target.as_str().len())
-                        .saturating_add(contribution)
-                        .saturating_add(revision),
-                    tracker,
-                )
-            },
-        );
+        let (external, tracker) = self.external.retained_size(tracker, |occurrence, tracker| {
+            let (contribution, tracker) =
+                get_size2::GetSize::get_heap_size_with_tracker(&occurrence.target_binding, tracker);
+            let (revision, tracker) = get_size2::GetSize::get_heap_size_with_tracker(
+                &occurrence.target_revision,
+                tracker,
+            );
+            (
+                occurrence
+                    .target
+                    .as_str()
+                    .len()
+                    .saturating_add(contribution)
+                    .saturating_add(revision),
+                tracker,
+            )
+        });
         let (rows, tracker) = self
             .occurrences
             .retained_size(tracker, StaticOccurrence::retained_heap);
@@ -548,6 +553,7 @@ impl WorkspaceSemantics {
     /// files that state a use of one of its declarations. The `referring` files name a moved
     /// module or a dependency, which no pass of this publication read.
     #[must_use]
+    #[rift_tracing::timed("analysis.invalidated_files", component = "analysis")]
     pub fn invalidated_by(
         &self,
         changed: &std::collections::BTreeSet<rift_core::ProjectPath>,
@@ -607,8 +613,9 @@ impl WorkspaceSemantics {
     /// states: an overlay answers for them, and every other file reads from `base`.
     ///
     /// `base` is the publication this one was built after. The files left to it are
-    /// not compared: their recorded passes replay, so their rows are the base's.
+    /// not compared: the recorded passes of both are the same, and so are their rows.
     #[must_use]
+    #[rift_tracing::timed("analysis.files_stating_other_uses", component = "analysis")]
     pub fn files_stating_other_uses(
         &self,
         base: &Self,
@@ -659,7 +666,7 @@ impl WorkspaceSemantics {
             .iter()
             .filter(|run| run.external)
             .flat_map(move |run| {
-                let rows = &self.static_resolution.external[run.rows.clone()];
+                let rows = self.static_resolution.external.range(run.rows.clone());
                 rows.iter().map(move |row| (run.mode, row))
             })
     }
@@ -709,29 +716,18 @@ impl WorkspaceSemantics {
             .map(|(unit, _)| unit.key().as_str())
     }
 
-    /// The files with a static use of the external package `name`: its importers. Names
-    /// compare with `-` and `_` alike, as Cargo does, and a name also stands for the
-    /// packages below it (`group` for `group.artifact`).
+    /// The recorded passes a later build of this tree takes over.
+    pub(crate) fn static_replay(&self) -> Option<&StaticReplay> {
+        self.static_resolution.replay.as_deref()
+    }
+
+    /// Whether this publication and `other` hold the same recorded pass of the file at
+    /// `path`: the build of one took it from the other instead of resolving the file again.
     #[must_use]
-    pub fn importers_of(&self, name: &str) -> std::collections::BTreeSet<String> {
-        let normal = |value: &str| value.replace('-', "_");
-        let name = normal(name);
-        self.static_uses()
-            .filter(|used| {
-                matches!(
-                    used.target_owner,
-                    Some(rift_protocol::identity::SymbolNamespace::Package { name: owner, .. })
-                        if {
-                            let owner = normal(owner);
-                            owner == name
-                                || owner
-                                    .strip_prefix(name.as_str())
-                                    .is_some_and(|rest| rest.starts_with(['.', ':', '/']))
-                        }
-                )
-            })
-            .map(|used| used.source.unit().key().as_str().to_owned())
-            .collect()
+    pub fn shares_static_pass_with(&self, other: &Self, path: &rift_core::ProjectPath) -> bool {
+        self.static_replay()
+            .zip(other.static_replay())
+            .is_some_and(|(mine, theirs)| mine.holds_primary_of(theirs, path))
     }
 
     /// Whether this publication holds a process-local cache for static resolution.
@@ -751,36 +747,63 @@ impl WorkspaceSemantics {
         unit: &rift_core::SourceUnitId,
         range: Option<rift_syntax::ByteRange>,
     ) -> bool {
-        let coverage = &self.static_resolution.edge_calls;
-        let Some(selected) = coverage.get(unit) else {
-            return false;
+        let Some(range) = range else {
+            return self
+                .static_call_coverage(unit)
+                .is_some_and(|(language, _)| self.static_call_gaps(language) == 0);
         };
-        if let Some(range) = range {
-            return !selected.unavailable
-                && !selected
-                    .unresolved
-                    .iter()
-                    .any(|site| range.encloses(*site) || site.encloses(range));
-        }
-        let Some(language) =
-            ShippedLanguage::of(&selected.language).map(ShippedLanguage::without_dialect)
-        else {
-            return false;
-        };
-        coverage
-            .values()
-            .filter(|source| {
-                let source =
-                    ShippedLanguage::of(&source.language).map(ShippedLanguage::without_dialect);
-                match language {
-                    ShippedLanguage::JavaScript | ShippedLanguage::TypeScript => matches!(
-                        source,
-                        Some(ShippedLanguage::JavaScript | ShippedLanguage::TypeScript)
-                    ),
-                    _ => source == Some(language),
-                }
+        self.static_resolution
+            .edge_calls
+            .get(unit)
+            .is_some_and(|selected| {
+                !selected.unavailable
+                    && !selected
+                        .unresolved
+                        .iter()
+                        .any(|site| range.encloses(*site) || site.encloses(range))
             })
-            .all(|source| !source.unavailable && source.unresolved.is_empty())
+    }
+
+    /// The language whose files can call a declaration of `language`: its dialects are one
+    /// language, and so are JavaScript and TypeScript.
+    #[must_use]
+    pub fn caller_language(language: &rift_protocol::read::Language) -> Option<ShippedLanguage> {
+        match ShippedLanguage::of(language)?.without_dialect() {
+            ShippedLanguage::JavaScript => Some(ShippedLanguage::TypeScript),
+            language => Some(language),
+        }
+    }
+
+    /// The caller language of one captured file, and whether every call it states has a
+    /// target.
+    #[must_use]
+    pub fn static_call_coverage(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> Option<(ShippedLanguage, bool)> {
+        let coverage = self.static_resolution.edge_calls.get(unit)?;
+        let complete = !coverage.unavailable && coverage.unresolved.is_empty();
+        Some((Self::caller_language(&coverage.language)?, complete))
+    }
+
+    /// How many captured files of the caller language `language` state a call without a
+    /// target.
+    #[must_use]
+    pub fn static_call_gaps(&self, language: ShippedLanguage) -> usize {
+        self.static_call_gaps
+            .get_or_init(|| {
+                let mut gaps = std::collections::BTreeMap::<ShippedLanguage, usize>::new();
+                for unit in self.static_resolution.edge_calls.keys() {
+                    if let Some((language, false)) = self.static_call_coverage(unit) {
+                        let count = gaps.entry(language).or_default();
+                        *count = count.saturating_add(1);
+                    }
+                }
+                gaps
+            })
+            .get(&language)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Builds one syntax publication and one normalized graph over one file set.
@@ -1057,16 +1080,20 @@ impl WorkspaceSemantics {
     pub(crate) fn hold_static_resolution(
         &mut self,
         resolution: StaticResolution,
-        previous: Option<&Arc<crate::static_resolution::UsageOrder>>,
+        previous: Option<&UsageOrders>,
     ) {
+        use crate::static_resolution::UsageOrder;
+        let (previous, external) = previous.map(|(own, external)| (own, external)).unzip();
         self.static_occurrence_order = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_usage_index",
-            { crate::static_resolution::UsageOrder::build(&resolution.occurrences, previous) }
+            { UsageOrder::build(&resolution.occurrences, previous) }
         );
-        self.external_occurrence_order = (0..resolution.external.len()).collect();
-        self.external_occurrence_order
-            .sort_unstable_by_key(|&index| (&resolution.external[index].target, index));
+        self.external_occurrence_order = rift_tracing::traced!(
+            component = "analysis",
+            operation = "analysis.external_usage_index",
+            { UsageOrder::build(&resolution.external, external) }
+        );
         self.static_resolution = resolution;
         self.forget_occurrence_files();
     }
@@ -1076,6 +1103,7 @@ impl WorkspaceSemantics {
         self.external_occurrence_files = std::sync::OnceLock::new();
         self.static_use_files = std::sync::OnceLock::new();
         self.static_use_total = std::sync::OnceLock::new();
+        self.static_call_gaps = std::sync::OnceLock::new();
         self.static_use_file_counts = std::sync::OnceLock::new();
         self.use_units = std::sync::OnceLock::new();
     }
@@ -1085,7 +1113,7 @@ impl WorkspaceSemantics {
     pub(crate) fn defer_static_resolution(&mut self, sources: &[StaticSource<'_>]) {
         self.static_resolution = crate::static_resolution::deferred(sources);
         self.static_occurrence_order = Arc::default();
-        self.external_occurrence_order = Vec::new();
+        self.external_occurrence_order = Arc::default();
         self.forget_occurrence_files();
     }
 
@@ -1156,7 +1184,9 @@ impl WorkspaceSemantics {
         &self,
         rows: std::ops::Range<usize>,
     ) -> impl Iterator<Item = StaticUsage<'_>> + use<'_> {
-        self.static_resolution.external[rows]
+        self.static_resolution
+            .external
+            .range(rows)
             .iter()
             .map(|occurrence| StaticUsage {
                 binding: &occurrence.binding,
@@ -1192,13 +1222,16 @@ impl WorkspaceSemantics {
     /// the files the overlay resolved again. Every other file reads from the base.
     ///
     /// The publication then holds what that read takes and nothing else: the rows and edges
-    /// of those files, the owners of their rows, and no replay, TypeScript or Python module
-    /// cache, or record of the rest of the tree. A later build never reads it as its
-    /// predecessor. It keeps the prepared Rust modules of the whole tree, which a later
-    /// build of the same overlay takes through
+    /// of those files, the owners of their rows, and no TypeScript or Python module cache,
+    /// or record of the rest of the tree. A later build never reads it as its predecessor.
+    /// Two things it keeps for a later build of the same overlay. That build takes the
+    /// prepared Rust modules of the whole tree through
     /// `ModulePlacementInput::with_module_preparation_of` when every input the preparation
-    /// read is as it was.
+    /// read is as it was. It takes the recorded passes through
+    /// `ModulePlacementInput::with_overlaid` over the same base; most of what they hold is
+    /// what the base holds.
     #[must_use]
+    #[rift_tracing::timed("analysis.answering_files", component = "analysis")]
     pub fn answering(mut self, paths: &std::collections::BTreeSet<rift_core::ProjectPath>) -> Self {
         let answered: std::collections::BTreeSet<String> =
             paths.iter().map(|path| path.as_str().to_owned()).collect();
@@ -1210,7 +1243,7 @@ impl WorkspaceSemantics {
             unit.resolver().as_str() != "project" || answered.contains(unit.key().as_str())
         };
         let mut resolution = std::mem::take(&mut self.static_resolution);
-        resolution.replay = None;
+        resolution.replay = resolution.replay.filter(|replay| replay.is_overlaid());
         resolution.left_to_base = std::collections::BTreeSet::new();
         resolution.retain_units(answers);
         self.hold_static_resolution(resolution, None);
@@ -1355,7 +1388,7 @@ impl WorkspaceSemantics {
                 file_use_runs(
                     &mut files,
                     rows.external.iter().map(|row| row.binding.unit()),
-                    rows.external_start,
+                    rows.external.positions().start,
                     |rows| run(true, rows),
                 );
             }
@@ -1374,7 +1407,9 @@ impl WorkspaceSemantics {
                 .map(|row| internal_use(row, run.mode, resolved_modules))
         });
         let external = run.external.then(|| {
-            self.static_resolution.external[run.rows.clone()]
+            self.static_resolution
+                .external
+                .range(run.rows.clone())
                 .iter()
                 .map(external_use)
         });
@@ -1451,14 +1486,9 @@ impl WorkspaceSemantics {
         within: &dyn Fn(&rift_core::SourceUnitId) -> bool,
     ) -> Option<&rift_protocol::identity::SymbolNamespace> {
         use rift_protocol::identity::SymbolNamespace;
-        let external = &self.static_resolution.external;
-        let order = &self.external_occurrence_order;
-        let start = order.partition_point(|index| external[*index].target < *target);
-        let end = order.partition_point(|index| external[*index].target <= *target);
-        order[start..end]
-            .iter()
+        self.external_occurrence_order
+            .for_target(&self.static_resolution.external, target)
             .rev()
-            .map(|index| &external[*index])
             .find(|row| {
                 matches!(
                     row.target_owner,
@@ -1600,25 +1630,16 @@ impl WorkspaceSemantics {
                 target_source: occurrence.target_binding.as_ref(),
                 target_revision: None,
             });
-        let external = &self.static_resolution.external;
-        let start = self
+        let external = self
             .external_occurrence_order
-            .partition_point(|index| external[*index].target < *target);
-        let end = self
-            .external_occurrence_order
-            .partition_point(|index| external[*index].target <= *target);
-        let external = self.external_occurrence_order[start..end]
-            .iter()
-            .map(|index| {
-                let occurrence = &external[*index];
-                StaticUsage {
-                    binding: &occurrence.binding,
-                    range: occurrence.callee_range,
-                    file_key: occurrence.source_identity.clone(),
-                    role: occurrence.role,
-                    target_source: occurrence.target_binding.as_ref(),
-                    target_revision: occurrence.target_revision.as_ref(),
-                }
+            .for_target(&self.static_resolution.external, target)
+            .map(|occurrence| StaticUsage {
+                binding: &occurrence.binding,
+                range: occurrence.callee_range,
+                file_key: occurrence.source_identity.clone(),
+                role: occurrence.role,
+                target_source: occurrence.target_binding.as_ref(),
+                target_revision: occurrence.target_revision.as_ref(),
             });
         declared.chain(external)
     }
@@ -1664,11 +1685,12 @@ impl WorkspaceSemantics {
             syntax_provider,
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
-            external_occurrence_order: Vec::new(),
+            external_occurrence_order: Arc::default(),
             static_occurrence_files: std::sync::OnceLock::new(),
             external_occurrence_files: std::sync::OnceLock::new(),
             static_use_files: std::sync::OnceLock::new(),
             static_use_total: std::sync::OnceLock::new(),
+            static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
             use_units: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
@@ -1904,10 +1926,11 @@ impl get_size2::GetSize for WorkspaceSemantics {
             tracker,
             crate::static_resolution::UsageOrder::retained_size,
         );
-        let external_ordering = self
-            .external_occurrence_order
-            .capacity()
-            .saturating_mul(std::mem::size_of::<usize>());
+        let (external_ordering, tracker) = rift_protocol::retained_arc_material(
+            &self.external_occurrence_order,
+            tracker,
+            crate::static_resolution::UsageOrder::retained_size,
+        );
         let files = [
             &self.static_occurrence_files,
             &self.external_occurrence_files,

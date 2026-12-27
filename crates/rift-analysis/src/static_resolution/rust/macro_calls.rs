@@ -217,7 +217,8 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         let exporting_file = self.source_files.get(reexport.file.as_str())?;
-        let original = exporting_file.use_parts(reexport.written, work)?;
+        let written = exporting_file.facts.rust_uses().get(reexport.place)?.range;
+        let original = exporting_file.use_parts(written, work)?;
         let [original] = original.as_slice() else {
             return None;
         };
@@ -225,7 +226,7 @@ impl<'source> Namespaces<'source> {
         if namespace != reexport.module.as_slice() || name != original {
             return None;
         }
-        self.textual_macro_import(exporting_file, reexport.written, original, work)
+        self.textual_macro_import(exporting_file, written, original, work)
     }
 
     fn textual_macro_import(

@@ -83,7 +83,7 @@ fn prepare_directory(
         prepared.unresolved_exports = true;
         return true;
     };
-    let modes = PackageModes::new(input, &BTreeMap::new(), &mut work, None);
+    let modes = PackageModes::new(input, &BTreeMap::new(), &mut work, None, None);
     let names = NameIndex::default();
     let resolver = Exports {
         files: &files,
@@ -924,7 +924,7 @@ mod preparation_tests {
             crate::ExactPackageLimits::new(32, 32_768),
         )
         .expect("test namespace");
-        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(), None);
+        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(), None, None);
         let files = super::super::replay::Files::default();
         let resolver = Exports {
             files: &files,

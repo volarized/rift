@@ -723,7 +723,11 @@ fn finish_collection(
     omissions: Vec<(DocumentationContentIdentity, DocumentationWarningKind)>,
     previous: Option<&DocumentationCollection>,
 ) -> Result<DocumentationCollection, RiftError> {
-    let sources = DocumentationSourceSet::new(inputs)?;
+    let sources = rift_tracing::traced!(
+        component = "documentation",
+        operation = "documentation.source_set",
+        { DocumentationSourceSet::new(inputs) }
+    )?;
     let declarations = rift_tracing::traced!(
         component = "documentation",
         operation = "documentation.checked_declarations",
@@ -750,6 +754,7 @@ fn finish_collection(
     collection.with_source_omissions(omissions)
 }
 
+#[rift_tracing::timed("documentation.notebooks", component = "documentation")]
 fn decode_notebooks(
     text_files: &BTreeMap<CoreProjectPath, Arc<TextSourceFile>>,
     selection: &DocumentationSelection,
@@ -799,6 +804,7 @@ fn decode_notebooks(
     notebooks
 }
 
+#[rift_tracing::timed("documentation.attached_inputs", component = "documentation")]
 fn append_attached_inputs<'source>(
     files: &'source BTreeMap<CoreProjectPath, Arc<IndexedFile>>,
     declarations: &DeclarationInputs<'_, 'source>,

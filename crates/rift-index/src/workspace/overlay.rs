@@ -341,6 +341,7 @@ impl WorkspaceIndex {
     /// declare what the base's do and publish other names of other files. The overlay
     /// answers for their rows, and no reader of such a file is read again for its sake: a
     /// use of a published name is one of the declaration, which a changed file holds.
+    #[rift_tracing::timed("index.overlay_lay", component = "index")]
     fn laid_over(
         mut self,
         base: WorkspaceBase,
@@ -525,7 +526,7 @@ impl WorkspaceIndex {
         match prior.filter(|prior| self.holds_tree_resolved_by(prior)) {
             Some(prior) => Ok(self.carrying_resolution_of(prior)),
             None if !edited && self.outgrows_base() => self.folded(cancelled),
-            None => self.resolve_edges_cancellable(cancelled),
+            None => self.resolve_edges_after(prior, cancelled),
         }
     }
 
@@ -863,12 +864,16 @@ impl WorkspaceIndex {
     ///
     /// Returns the build error of the resolution when the tree does not index.
     pub fn resolve_edges(self) -> Result<Self, RiftError> {
-        self.resolve_edges_cancellable(&|| false)
+        self.resolve_edges_after(None, &|| false)
     }
 
-    /// Resolves as [`Self::resolve_edges`] does, and asks `cancelled` between the phases.
-    fn resolve_edges_cancellable(
+    /// Resolves the edges as [`Self::resolve_edges`] does, and asks `cancelled` between the
+    /// phases. Over the base `prior` lies over, the passes `prior` recorded replay in place
+    /// of the base's, so a file that differs from the base is resolved again only when it,
+    /// or something its passes read, changed since `prior`.
+    fn resolve_edges_after(
         mut self,
+        prior: Option<&Self>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let IndexLayer::Overlay {
@@ -880,30 +885,35 @@ impl WorkspaceIndex {
         let invalidated = Arc::clone(invalidated);
         let base = base.index();
         let (build_path_requests, build_paths) = self.build_observations(base);
-        let contents = IndexContents {
-            files: self.files.flattened().into_owned(),
-            text_files: self.text_files.flattened().into_owned(),
-            framework_sources: self.framework_sources.flattened().into_owned(),
-            build_path_requests,
-            build_paths,
-            raw_syntax: self.raw_syntax.flattened().into_owned(),
-            left_out: self.left_out.flattened().into_owned(),
-            warnings: Vec::new(),
-            partial: false,
-            shared: SharedFiles::default(),
-        };
-        // Rust namespace lookups use the whole tree even when a module is added or
-        // removed. While every changed Rust file is a body edit, only the invalidated files
-        // and those the base holds no record of need primary and late Rust passes.
+        let contents =
+            rift_tracing::traced!(component = "index", operation = "index.overlay_tree", {
+                IndexContents {
+                    files: self.files.flattened().into_owned(),
+                    text_files: self.text_files.flattened().into_owned(),
+                    framework_sources: self.framework_sources.flattened().into_owned(),
+                    build_path_requests,
+                    build_paths,
+                    raw_syntax: self.raw_syntax.flattened().into_owned(),
+                    left_out: self.left_out.flattened().into_owned(),
+                    warnings: Vec::new(),
+                    partial: false,
+                    shared: SharedFiles::default(),
+                }
+                .sorted()
+            });
         let built = built_contents_resolving(
             (&self.root, &self.owner),
-            contents.sorted(),
+            contents,
             self.limits,
             Some(base.semantics.as_ref()),
             (&self.content_cache, cancelled),
             Resolution {
                 paths: Some(invalidated.as_ref()),
                 preparation: Some(self.semantics.as_ref()),
+                overlaid: Some(rift_analysis::OverlaidResolution {
+                    base: base.semantics.as_ref(),
+                    earlier: prior.and_then(Self::resolved_edges).map(Arc::as_ref),
+                }),
             },
         )?;
         let mut answered = built.semantics.files_stating_other_uses(&base.semantics);
@@ -1165,6 +1175,7 @@ impl IndexContents {
     /// bit at another address, so that it counts as shared: a file edited back to the text
     /// of the base leaves the overlay. The file keeps this tree's own read. Only the paths
     /// of `among` are looked at, when given, and only texts of one length are compared.
+    #[rift_tracing::timed("index.overlay_equal_files", component = "index")]
     pub(super) fn take_equal_files(
         &mut self,
         base: &WorkspaceIndex,
@@ -1212,10 +1223,7 @@ impl IndexContents {
     /// the same executable bit, which is how a read takes a file from the base. Those that
     /// do not are in `changed`, and a `forced` one is held all the same. Warnings and build
     /// observations stay whole: they describe the tree, not a file.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one comparison decides what an overlay holds"
-    )]
+    #[rift_tracing::timed("index.overlay_delta", component = "index")]
     pub(super) fn differing_from(
         &self,
         base: &WorkspaceIndex,
@@ -1356,6 +1364,7 @@ impl IndexContents {
     /// The files these contents share with `base` whose module placement the source files of
     /// `changed` can move: a `mod` line or a `#[path]` that puts an unchanged file at another
     /// address. What a manifest or a build path moves is found once the tree is placed.
+    #[rift_tracing::timed("index.overlay_moved", component = "index")]
     fn moved_over(
         &self,
         base: &WorkspaceIndex,
@@ -1368,6 +1377,7 @@ impl IndexContents {
 
     /// The source and text files that differ from `base`, those it alone holds included.
     /// With `near` no other path is compared.
+    #[rift_tracing::timed("index.overlay_changed", component = "index")]
     fn changed_over(
         &self,
         base: &WorkspaceIndex,
@@ -1482,6 +1492,7 @@ impl IndexContents {
     /// # Errors
     ///
     /// Returns the refusal of the framework resolution, or cancellation.
+    #[rift_tracing::timed("index.overlay_frameworks", component = "index")]
     pub(super) fn reframed_over(
         &self,
         (base, changed): (&WorkspaceIndex, &BTreeSet<ProjectPath>),

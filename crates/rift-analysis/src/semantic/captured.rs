@@ -15,7 +15,7 @@ use crate::static_resolution::{
 };
 use crate::{IndexedFile, ModulePlacementInput};
 
-use super::{BuiltSemantics, PlacedFacts, PreparedSemantics, WorkspaceSemantics};
+use super::{BuiltSemantics, PlacedFacts, PreparedSemantics, UsageOrders, WorkspaceSemantics};
 
 /// Input witness and provider ordinals for one completely admitted file.
 #[derive(Debug)]
@@ -480,6 +480,36 @@ impl WorkspaceSemantics {
         ))
     }
 
+    /// The usages of this workspace and those of packages and runtimes, by what they name.
+    fn usage_orders(&self) -> UsageOrders {
+        (
+            Arc::clone(&self.static_occurrence_order),
+            Arc::clone(&self.external_occurrence_order),
+        )
+    }
+
+    /// The definitions of this workspace, with the publications they belong to.
+    fn own_definitions(&self) -> HeldDefinitions {
+        (
+            Arc::downgrade(self.graph.publications()),
+            Arc::clone(&self.definitions),
+        )
+    }
+
+    /// The record of the static passes that the build of `input` follows. An overlay follows
+    /// its own last build. Over another base that build proves nothing.
+    fn replay_before(
+        input: &ModulePlacementInput<'_>,
+        previous: Option<&Self>,
+    ) -> Option<Arc<super::StaticReplay>> {
+        let own = input.overlaid().and_then(|overlaid| {
+            let earlier = overlaid.earlier?.static_resolution.replay.as_ref()?;
+            let base = overlaid.base.graph.publications();
+            earlier.lies_over(base).then(|| Arc::clone(earlier))
+        });
+        own.or_else(|| previous?.static_resolution.replay.clone())
+    }
+
     /// Prepares the module namespaces of one captured workspace from those the publication
     /// the input names holds, else `previous`, else the base of the tree. A file keeps what
     /// was prepared from it while its facts and its place are as they were.
@@ -519,14 +549,6 @@ impl WorkspaceSemantics {
                 },
             )
         })
-    }
-
-    /// The definitions of this workspace, with the publications they belong to.
-    fn own_definitions(&self) -> HeldDefinitions {
-        (
-            Arc::downgrade(self.graph.publications()),
-            Arc::clone(&self.definitions),
-        )
     }
 
     /// Admits current project declarations using unchanged syntax and placement from a
@@ -613,9 +635,8 @@ impl WorkspaceSemantics {
                 )
             }
         )?;
-        prepared.previous_usages = previous.map(|index| Arc::clone(&index.static_occurrence_order));
-        prepared.previous_static =
-            previous.and_then(|index| index.static_resolution.replay.clone());
+        prepared.previous_usages = previous.map(Self::usage_orders);
+        prepared.previous_static = Self::replay_before(&input, previous);
         let placements = placed
             .into_iter()
             .take(documents.len())

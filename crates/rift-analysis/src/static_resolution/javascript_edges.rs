@@ -366,7 +366,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<SymbolAddress> {
-        let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+        let scopes = self.javascript.scopes_of(file)?;
         let callable = scopes.callable(file, range.start, range.end);
         let value = scopes.function_values.resolve(range.start, range.end);
         let holder = match (value, callable) {
@@ -756,7 +756,7 @@ impl<'source> Index<'source> {
         if !matches!(role, ReferenceRole::Read | ReferenceRole::Write) {
             return None;
         }
-        let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+        let scopes = self.javascript.scopes_of(file)?;
         let symbol = scopes.definition(file, range.start, range.end)?;
         let assignment =
             symbol.syntax_element_kind == Some(EcmaScriptNodeKind::AssignmentExpression.as_str());
@@ -823,7 +823,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<SymbolAddress> {
-        let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+        let scopes = self.javascript.scopes_of(file)?;
         if scopes.definition(file, range.start, range.end).is_some() {
             return None;
         }

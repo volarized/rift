@@ -55,7 +55,9 @@ impl Default for Scope {
 impl Scope {
     /// The scope at a crate root that neither its manifest nor its own items give
     /// another crate the name `std`, and whether the root keeps the standard prelude
-    /// macros: no `no_std`, `no_implicit_prelude`, or `macro_use` anywhere in it.
+    /// macros: no `no_std`, `no_implicit_prelude`, or `macro_use` outside its function
+    /// bodies. No attribute in a body reaches the crate, and an edit of a body keeps what
+    /// was prepared (`SyntaxFacts::body_edit`).
     pub(super) fn crate_root(
         file: &SelectedFile<'_>,
         configuration: &super::configuration::Configuration<'_>,
@@ -79,23 +81,17 @@ impl Scope {
                 })
             });
         let mut no_std = true;
-        let prelude = u64::try_from(file.source.len())
-            .ok()
-            .zip(file.syntax.syntax_limits())
-            .is_some_and(|(end, limits)| {
-                let whole = ByteRange { start: 0, end };
-                chain::token_texts(file.source, whole, limits).is_some_and(|tokens| {
-                    no_std = tokens.contains(&RustAttribute::NO_STD);
-                    !tokens.iter().any(|token| {
-                        [
-                            RustAttribute::NO_STD,
-                            RustAttribute::NO_IMPLICIT_PRELUDE,
-                            RustAttribute::MACRO_USE,
-                        ]
-                        .contains(token)
-                    })
-                })
-            });
+        let prelude = texts_outside_bodies(file).is_some_and(|tokens| {
+            no_std = tokens.contains(&RustAttribute::NO_STD);
+            !tokens.iter().any(|token| {
+                [
+                    RustAttribute::NO_STD,
+                    RustAttribute::NO_IMPLICIT_PRELUDE,
+                    RustAttribute::MACRO_USE,
+                ]
+                .contains(token)
+            })
+        });
         // `extern crate std;` at the crate root brings the standard crate back under `no_std`.
         let whole = u64::try_from(file.source.len()).unwrap_or_default();
         let explicit_std = file.syntax.static_facts().is_some_and(|facts| {
@@ -194,6 +190,44 @@ pub(super) type Conditioned<'a> = (String, Vec<&'a str>);
 
 pub(super) fn text_range(source: &str, range: ByteRange) -> Option<&str> {
     source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+}
+
+/// The function bodies of `file` that lie in no other one, sorted.
+fn function_bodies(file: &SelectedFile<'_>) -> Vec<ByteRange> {
+    let functions = file.syntax.symbols().iter();
+    let functions = functions.filter(|symbol| RustSymbolKind::Function.matches(symbol.kind));
+    let mut bodies = functions
+        .filter_map(|symbol| symbol.body_range)
+        .collect::<Vec<_>>();
+    bodies.sort_unstable_by_key(|body| (body.start, std::cmp::Reverse(body.end)));
+    bodies.dedup_by(|body, outer| outer.encloses(*body));
+    bodies
+}
+
+/// The token texts of `file` outside its function bodies.
+fn texts_outside_bodies<'source>(file: &SelectedFile<'source>) -> Option<Vec<&'source str>> {
+    let source = file.source;
+    let whole = ByteRange {
+        start: 0,
+        end: u64::try_from(source.len()).ok()?,
+    };
+    let mut bodies = function_bodies(file).into_iter().peekable();
+    let mut body_end = 0;
+    let mut texts = Vec::new();
+    rift_syntax::tokens(source, whole, file.syntax.syntax_limits()?, |token| {
+        while let Some(body) = bodies.next_if(|body| body.start <= token.start) {
+            body_end = body_end.max(body.end);
+        }
+        if token.end <= body_end {
+            return true;
+        }
+        let Some(text) = text_range(source, token) else {
+            return false;
+        };
+        texts.push(text);
+        true
+    })
+    .then_some(texts)
 }
 
 // Every token borrows the admitted source. Unsupported literal forms refuse proof.
@@ -1200,11 +1234,7 @@ impl Context<'_, '_> {
                     }
                 }
                 Event::Item(range) => {
-                    if validate {
-                        tokens.item(range, scope, self.library)?;
-                    } else {
-                        tokens.effects(range, scope, self.library)?;
-                    }
+                    tokens.written_item(range, scope, self.library, validate)?;
                 }
                 Event::Symbol(_) => {}
             }
@@ -1963,7 +1993,7 @@ impl Context<'_, '_> {
             return;
         }
         if tokens
-            .and_then(|tokens| tokens.item(range, scope, self.library))
+            .and_then(|tokens| tokens.written_item(range, scope, self.library, true))
             .is_none()
         {
             scope.clear();

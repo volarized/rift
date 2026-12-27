@@ -1025,6 +1025,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_graph_history_refuses_while_the_store_lacks_the_served_commit() -> TestResult {
+        use rift_search::sparql::{GraphDataset, GraphLimits, QueryCancellation, SymbolSelection};
+
+        let (directory, service) = shared_path_fixture()?;
+        let folder = tempfile::tempdir()?;
+        let store = filled_store(
+            directory.path(),
+            folder.path(),
+            &HistoryConfiguration::default(),
+        )?;
+        let (stored, _) = stored(&store, HistoryStrategy::Everything);
+        stored.progress().record_plan(2, 0);
+        service.attach_history_store(&stored);
+        let id = timeline_identity(&service, service.index().symbols("beacon_one")?[0])?;
+        let input = service.local_search_view_input()?;
+        let project = || {
+            input.project_history(
+                &service,
+                SymbolSelection::Identified(id.as_str()),
+                &mut GraphDataset::builder(GraphLimits::default()),
+                &QueryCancellation::new(),
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+        };
+        project()?;
+
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon_one() { let _grown = 3; }\npub fn beacon_two() {}\n",
+        )?;
+        rift_history::fixture::commit_all(directory.path(), "grow one again");
+        let refused = project().expect_err("the store does not hold the new commit");
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
+        Ok(())
+    }
+
+    #[test]
     fn a_stored_timeline_reaches_the_first_commit() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
         let folder = tempfile::tempdir()?;

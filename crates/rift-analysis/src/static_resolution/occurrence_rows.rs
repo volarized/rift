@@ -1,4 +1,5 @@
-//! Stores primary file occurrences in ordered chunks, followed by the writable tail.
+//! Stores occurrences in ordered chunks that publications share, followed by the writable
+//! tail.
 
 mod usage_order;
 pub(crate) use usage_order::UsageOrder;
@@ -68,19 +69,28 @@ pub(super) fn hidden_usage_charge(rows: &Vec<StaticOccurrence>) -> (usize, usize
     (hidden, bytes)
 }
 
-#[derive(Default)]
-pub(crate) struct OccurrenceRows {
-    chunks: Vec<Chunk>,
+pub(crate) struct OccurrenceRows<T = StaticOccurrence> {
+    chunks: Vec<Chunk<T>>,
     sealed_len: usize,
-    open: Vec<StaticOccurrence>,
+    open: Vec<T>,
 }
 
-struct Chunk {
+struct Chunk<T> {
     start: usize,
-    rows: PrimaryRows,
+    rows: Arc<Vec<T>>,
 }
 
-impl OccurrenceRows {
+impl<T> Default for OccurrenceRows<T> {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            sealed_len: 0,
+            open: Vec::new(),
+        }
+    }
+}
+
+impl<T> OccurrenceRows<T> {
     pub(crate) fn len(&self) -> usize {
         self.sealed_len + self.open.len()
     }
@@ -89,21 +99,21 @@ impl OccurrenceRows {
         self.len() == 0
     }
 
-    pub(super) fn push(&mut self, row: StaticOccurrence) {
+    pub(super) fn push(&mut self, row: T) {
         self.open.push(row);
     }
 
-    pub(super) fn unsealed(&self) -> &[StaticOccurrence] {
+    pub(super) fn unsealed(&self) -> &[T] {
         assert!(self.chunks.is_empty(), "local pass has no sealed rows");
         &self.open
     }
 
-    pub(super) fn into_unsealed(self) -> Vec<StaticOccurrence> {
+    pub(super) fn into_unsealed(self) -> Vec<T> {
         assert!(self.chunks.is_empty(), "local pass has no sealed rows");
         self.open
     }
 
-    pub(super) fn append(&mut self, rows: &mut Vec<StaticOccurrence>) {
+    pub(super) fn append(&mut self, rows: &mut Vec<T>) {
         if self.open.is_empty() {
             std::mem::swap(&mut self.open, rows);
         } else {
@@ -117,7 +127,7 @@ impl OccurrenceRows {
     }
 
     /// Takes the rows of a local pass out.
-    pub(super) fn take_unsealed(&mut self) -> Vec<StaticOccurrence> {
+    pub(super) fn take_unsealed(&mut self) -> Vec<T> {
         assert!(self.chunks.is_empty(), "local pass has no sealed rows");
         let mut rows = std::mem::take(&mut self.open);
         shrink_spare(&mut rows);
@@ -130,7 +140,7 @@ impl OccurrenceRows {
         self.open.truncate(position - self.sealed_len);
     }
 
-    pub(crate) fn seal(&mut self) -> Option<&mut PrimaryRows> {
+    pub(crate) fn seal(&mut self) -> Option<&mut Arc<Vec<T>>> {
         if self.open.is_empty() {
             return None;
         }
@@ -138,7 +148,34 @@ impl OccurrenceRows {
         Some(self.append_chunk(rows))
     }
 
-    pub(crate) fn append_chunk(&mut self, rows: PrimaryRows) -> &mut PrimaryRows {
+    /// Closes the tail like [`Self::seal`]. When `held` has the same rows, that chunk takes
+    /// their place, so that a later publication finds it again.
+    pub(super) fn seal_as(&mut self, held: Option<&Arc<Vec<T>>>) {
+        let Some(held) = held.filter(|_| !self.open.is_empty()) else {
+            self.seal();
+            return;
+        };
+        assert_eq!(held.len(), self.open.len(), "a held copy of the tail");
+        self.open.clear();
+        self.append_chunk(Arc::clone(held));
+    }
+
+    /// Takes the rows from `position` on out of a pass that has no sealed rows.
+    pub(super) fn split_tail(&mut self, position: usize) -> Vec<T> {
+        assert!(self.chunks.is_empty(), "local pass has no sealed rows");
+        self.open.split_off(position)
+    }
+
+    /// Adds `rows` as a chunk of their own after the rows so far.
+    pub(super) fn append_shared(&mut self, rows: &Arc<Vec<T>>) {
+        if rows.is_empty() {
+            return;
+        }
+        self.seal();
+        self.append_chunk(Arc::clone(rows));
+    }
+
+    pub(crate) fn append_chunk(&mut self, rows: Arc<Vec<T>>) -> &mut Arc<Vec<T>> {
         assert!(
             self.open.is_empty() && !rows.is_empty(),
             "sealed primary precedes the tail"
@@ -151,10 +188,13 @@ impl OccurrenceRows {
 
     /// Keeps the rows `keep` accepts, in order. Answers, for every earlier position and for
     /// the end, how many rows are kept before it.
-    pub(super) fn retain(&mut self, keep: impl Fn(&StaticOccurrence) -> bool) -> Vec<usize> {
+    pub(super) fn retain(&mut self, keep: impl Fn(&T) -> bool) -> Vec<usize>
+    where
+        T: Clone,
+    {
         let mut before = Vec::with_capacity(self.len().saturating_add(1));
         let mut kept = 0_usize;
-        let mut count = |rows: &[StaticOccurrence]| {
+        let mut count = |rows: &[T]| {
             let start = kept;
             for row in rows {
                 before.push(kept);
@@ -185,7 +225,20 @@ impl OccurrenceRows {
         before
     }
 
-    pub(crate) fn range(&self, range: Range<usize>) -> OccurrenceRange<'_> {
+    /// Changes every row. A chunk another publication shares is copied first.
+    pub(super) fn change(&mut self, mut change: impl FnMut(&mut T))
+    where
+        T: Clone,
+    {
+        for chunk in &mut self.chunks {
+            Arc::make_mut(&mut chunk.rows)
+                .iter_mut()
+                .for_each(&mut change);
+        }
+        self.open.iter_mut().for_each(change);
+    }
+
+    pub(crate) fn range(&self, range: Range<usize>) -> OccurrenceRange<'_, T> {
         assert!(range.start <= range.end && range.end <= self.len());
         OccurrenceRange {
             rows: self,
@@ -194,19 +247,17 @@ impl OccurrenceRows {
         }
     }
 
-    pub(crate) fn iter(&self) -> OccurrenceIter<'_> {
+    pub(crate) fn iter(&self) -> OccurrenceIter<'_, T> {
         self.range(0..self.len()).iter()
     }
 
-    pub(crate) fn retained_size<T: GetSizeTracker>(
+    pub(crate) fn retained_size<S: GetSizeTracker>(
         &self,
-        tracker: T,
-        measure: impl Fn(&StaticOccurrence, T) -> (usize, T),
-    ) -> (usize, T) {
-        let rows = |rows: &Vec<StaticOccurrence>, tracker| {
-            let slots = rows
-                .capacity()
-                .saturating_mul(std::mem::size_of::<StaticOccurrence>());
+        tracker: S,
+        measure: impl Fn(&T, S) -> (usize, S),
+    ) -> (usize, S) {
+        let rows = |rows: &Vec<T>, tracker| {
+            let slots = rows.capacity().saturating_mul(std::mem::size_of::<T>());
             rows.iter().fold((slots, tracker), |(bytes, tracker), row| {
                 let (row, tracker) = measure(row, tracker);
                 (bytes.saturating_add(row), tracker)
@@ -216,7 +267,7 @@ impl OccurrenceRows {
         let directory = self
             .chunks
             .capacity()
-            .saturating_mul(std::mem::size_of::<Chunk>());
+            .saturating_mul(std::mem::size_of::<Chunk<T>>());
         self.chunks.iter().fold(
             (open.saturating_add(directory), tracker),
             |(bytes, tracker), chunk| {
@@ -225,7 +276,9 @@ impl OccurrenceRows {
             },
         )
     }
+}
 
+impl OccurrenceRows {
     #[cfg(test)]
     pub(crate) fn shares_primary_at(&self, other: &Self, path: &str) -> bool {
         fn at<'a>(rows: &'a OccurrenceRows, path: &str) -> Option<&'a PrimaryRows> {
@@ -240,14 +293,14 @@ impl OccurrenceRows {
     }
 }
 
-pub(super) fn shrink_spare(rows: &mut Vec<StaticOccurrence>) {
+pub(super) fn shrink_spare<T>(rows: &mut Vec<T>) {
     if rows.capacity() - rows.len() > rows.len() / 8 {
         rows.shrink_to_fit();
     }
 }
 
-impl From<Vec<StaticOccurrence>> for OccurrenceRows {
-    fn from(open: Vec<StaticOccurrence>) -> Self {
+impl<T> From<Vec<T>> for OccurrenceRows<T> {
+    fn from(open: Vec<T>) -> Self {
         Self {
             open,
             ..Self::default()
@@ -255,14 +308,14 @@ impl From<Vec<StaticOccurrence>> for OccurrenceRows {
     }
 }
 
-impl Extend<StaticOccurrence> for OccurrenceRows {
-    fn extend<I: IntoIterator<Item = StaticOccurrence>>(&mut self, rows: I) {
+impl<T> Extend<T> for OccurrenceRows<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, rows: I) {
         self.open.extend(rows);
     }
 }
 
-impl Index<usize> for OccurrenceRows {
-    type Output = StaticOccurrence;
+impl<T> Index<usize> for OccurrenceRows<T> {
+    type Output = T;
 
     fn index(&self, position: usize) -> &Self::Output {
         if position >= self.sealed_len {
@@ -273,31 +326,38 @@ impl Index<usize> for OccurrenceRows {
     }
 }
 
-impl fmt::Debug for OccurrenceRows {
+impl<T: fmt::Debug> fmt::Debug for OccurrenceRows<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_list().entries(self).finish()
     }
 }
 
-pub(crate) type OccurrenceIter<'rows> = Flatten<OccurrenceSlices<'rows>>;
+pub(crate) type OccurrenceIter<'rows, T> = Flatten<OccurrenceSlices<'rows, T>>;
 
-impl<'rows> IntoIterator for &'rows OccurrenceRows {
-    type Item = &'rows StaticOccurrence;
-    type IntoIter = OccurrenceIter<'rows>;
+impl<'rows, T> IntoIterator for &'rows OccurrenceRows<T> {
+    type Item = &'rows T;
+    type IntoIter = OccurrenceIter<'rows, T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct OccurrenceRange<'rows> {
-    rows: &'rows OccurrenceRows,
+pub(crate) struct OccurrenceRange<'rows, T = StaticOccurrence> {
+    rows: &'rows OccurrenceRows<T>,
     start: usize,
     end: usize,
 }
 
-impl<'rows> OccurrenceRange<'rows> {
+impl<T> Clone for OccurrenceRange<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for OccurrenceRange<'_, T> {}
+
+impl<'rows, T> OccurrenceRange<'rows, T> {
     #[cfg(test)]
     pub(crate) fn len(self) -> usize {
         self.end - self.start
@@ -308,7 +368,7 @@ impl<'rows> OccurrenceRange<'rows> {
         self.start..self.end
     }
 
-    pub(crate) fn slices(self) -> OccurrenceSlices<'rows> {
+    pub(crate) fn slices(self) -> OccurrenceSlices<'rows, T> {
         let first = self
             .rows
             .chunks
@@ -325,28 +385,28 @@ impl<'rows> OccurrenceRange<'rows> {
         }
     }
 
-    pub(crate) fn iter(self) -> OccurrenceIter<'rows> {
+    pub(crate) fn iter(self) -> OccurrenceIter<'rows, T> {
         self.slices().flatten()
     }
 }
 
-pub(crate) struct OccurrenceSlices<'rows> {
-    chunks: slice::Iter<'rows, Chunk>,
-    open: Option<&'rows [StaticOccurrence]>,
+pub(crate) struct OccurrenceSlices<'rows, T> {
+    chunks: slice::Iter<'rows, Chunk<T>>,
+    open: Option<&'rows [T]>,
     start: usize,
     end: usize,
 }
 
-impl<'rows> OccurrenceSlices<'rows> {
-    fn clip(&self, chunk: &'rows Chunk) -> &'rows [StaticOccurrence] {
+impl<'rows, T> OccurrenceSlices<'rows, T> {
+    fn clip(&self, chunk: &'rows Chunk<T>) -> &'rows [T] {
         let start = self.start.saturating_sub(chunk.start);
         let end = (self.end - chunk.start).min(chunk.rows.len());
         &chunk.rows[start..end]
     }
 }
 
-impl<'rows> Iterator for OccurrenceSlices<'rows> {
-    type Item = &'rows [StaticOccurrence];
+impl<'rows, T> Iterator for OccurrenceSlices<'rows, T> {
+    type Item = &'rows [T];
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(chunk) = self.chunks.next() {
@@ -356,7 +416,7 @@ impl<'rows> Iterator for OccurrenceSlices<'rows> {
     }
 }
 
-impl DoubleEndedIterator for OccurrenceSlices<'_> {
+impl<T> DoubleEndedIterator for OccurrenceSlices<'_, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.open
             .take()
@@ -415,7 +475,7 @@ mod tests {
         let (second, _) = after.retained_size(tracker, measure);
         assert_eq!(
             second,
-            after.chunks.capacity() * std::mem::size_of::<super::Chunk>()
+            after.chunks.capacity() * std::mem::size_of::<super::Chunk<StaticOccurrence>>()
         );
         assert!(first >= second + std::mem::size_of::<StaticOccurrence>());
     }
@@ -461,6 +521,27 @@ mod tests {
         );
         assert_eq!(start(&rows[2]), 3);
         assert_eq!(start(&rows[3]), 6);
+    }
+
+    #[test]
+    fn a_held_copy_of_the_tail_stands_for_it() {
+        let mut rows = OccurrenceRows::default();
+        let first = Arc::new(vec![occurrence(0), occurrence(1)]);
+        rows.extend([occurrence(0), occurrence(1)]);
+        rows.seal_as(Some(&first));
+        rows.push(occurrence(2));
+        rows.append_shared(&Arc::new(Vec::new()));
+        assert_eq!(rows.open.len(), 1, "no rows close no tail");
+        let last = Arc::new(vec![occurrence(3)]);
+        rows.append_shared(&last);
+        assert!(Arc::ptr_eq(&rows.chunks[0].rows, &first));
+        assert!(Arc::ptr_eq(&rows.chunks[2].rows, &last));
+
+        rows.change(|row| row.role = ReferenceRole::Write);
+        assert!(rows.iter().all(|row| row.role == ReferenceRole::Write));
+        assert!(first.iter().all(|row| row.role == ReferenceRole::Read));
+        let start = |row: &StaticOccurrence| row.binding.range().start();
+        assert_eq!(rows.iter().map(start).collect::<Vec<_>>(), [0, 1, 2, 3]);
     }
 
     #[test]

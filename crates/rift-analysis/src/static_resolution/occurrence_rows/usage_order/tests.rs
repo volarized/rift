@@ -21,7 +21,7 @@ fn index(rows: &OccurrenceRows, sorted: &UsageOrder, target: &SymbolAddress) -> 
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn changed_middle_and_fresh_tail_merge_in_cold_order() {
-    let wanted = target(&occurrence(0)).expect("usage").clone();
+    let wanted = occurrence(0).usage_target().expect("usage").clone();
     let different = SymbolAddress::parse("rift://symbol/typescript/file.ts#other").expect("target");
     let mut before = OccurrenceRows::default();
     let left = sealed(&mut before, vec![occurrence(12), occurrence(10)]);
@@ -61,7 +61,7 @@ fn changed_middle_and_fresh_tail_merge_in_cold_order() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn exact_chunks_share_the_whole_order_and_reordered_or_duplicate_chunks_fall_back() {
-    let wanted = target(&occurrence(0)).expect("usage").clone();
+    let wanted = occurrence(0).usage_target().expect("usage").clone();
     let mut before = OccurrenceRows::default();
     let a = sealed(&mut before, vec![occurrence(1)]);
     let b = sealed(&mut before, vec![occurrence(2)]);
@@ -100,7 +100,7 @@ fn exact_chunks_share_the_whole_order_and_reordered_or_duplicate_chunks_fall_bac
 
 #[test]
 fn flat_tail_matches_checked_canonical_order() {
-    let wanted = target(&occurrence(0)).expect("usage").clone();
+    let wanted = occurrence(0).usage_target().expect("usage").clone();
     let rows = OccurrenceRows::from(vec![occurrence(6), occurrence(3)]);
     let flat = UsageOrder::build(&rows, None);
     assert!(matches!(flat.positions, Positions::Flat(_)));
@@ -110,7 +110,7 @@ fn flat_tail_matches_checked_canonical_order() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn sparse_insert_merges_equal_targets_at_chunk_boundaries() {
-    let target = target(&occurrence(0)).expect("usage").clone();
+    let target = occurrence(0).usage_target().expect("usage").clone();
     let mut before = OccurrenceRows::default();
     let left = sealed(&mut before, (0..64).map(occurrence).collect());
     let right = sealed(&mut before, (64..128).map(occurrence).collect());

@@ -33,7 +33,7 @@ pub(crate) use entry::{
     Manifest, PACKAGE_MANIFEST, PackageFileField, PackageFileFields, PackageFiles, folder_path,
     manifest_directory, nested_runtime_candidates, package_file_candidates,
 };
-pub(crate) use resolution::ResolutionModes;
+pub(crate) use resolution::{ResolutionModes, configuration_sources};
 
 /// The shipped ECMAScript entry language of a physical module.
 fn module_language(language: &rift_protocol::read::Language) -> Option<ShippedLanguage> {

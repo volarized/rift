@@ -15,7 +15,7 @@ use super::receiver_depth::{ReceiverDepth, ReceiverLookup};
 use super::receivers::{ArgumentSite, split_references};
 use super::{
     Namespace, Namespaces, ReadCrate, TableName, inherent_member, is_type_binding,
-    is_value_binding, path_segments, record_declarations, replaced_item_use,
+    is_value_binding, path_segments, record_declarations, replaced_item_use, same_declaration,
 };
 use crate::ModulePlacementInput;
 use crate::analyzer::module::RustConfigurations;
@@ -409,7 +409,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let Some(root) = file.rust_library_root else {
+        let Some(root) = file.library_root() else {
             return;
         };
         let from = Target {
@@ -846,11 +846,7 @@ impl<'source> Index<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<rift_protocol::identity::SymbolAddress> {
-        let imported = file
-            .facts
-            .rust_uses()
-            .iter()
-            .find(|imported| imported.range == range)?;
+        let imported = file.rust_imports().at(range)?;
         if imported.scope == rift_syntax::ScopeRange::File {
             return file.document.placement.module().cloned();
         }
@@ -1029,7 +1025,7 @@ impl<'source> Namespaces<'source> {
             else {
                 continue;
             };
-            if selected.is_some_and(|previous| previous.symbol != target.symbol) {
+            if selected.is_some_and(|previous| !same_declaration(previous, target)) {
                 return None;
             }
             selected = Some(target);
@@ -1360,7 +1356,7 @@ impl<'source> Namespaces<'source> {
         // The written path of a foreign type keeps its header below the module of the block.
         let foreign = path.len() > holder.len()
             && path.starts_with(&holder)
-            && !self.types.contains_key(&path);
+            && !self.has_item(TableName::Types, &path);
         (declares || foreign).then_some(parent)
     }
 
@@ -1384,7 +1380,7 @@ impl<'source> Namespaces<'source> {
             return self.edge_type_target(file, implementation.type_path, work);
         }
         let path = self.module(file, symbol.item_range.start, work)?;
-        self.types.get(path).copied().flatten().filter(|target| {
+        self.item(TableName::Types, path).target().filter(|target| {
             target.symbol.item_range != symbol.item_range || target.file.path != file.document.path
         })
     }

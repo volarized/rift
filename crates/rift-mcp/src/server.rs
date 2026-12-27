@@ -940,6 +940,17 @@ impl HistoryRead {
     }
 }
 
+/// What a request reads beside the published tree, and so waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreRead {
+    /// The published tree alone: it holds its symbols, edges and sources itself.
+    Unread,
+    /// The search rows of the published tree.
+    Rows,
+    /// The search rows of the published tree, and the retained revisions.
+    History,
+}
+
 /// What the search store answered for both query phases of one request.
 #[derive(Debug)]
 struct PhasedRanking {
@@ -2135,7 +2146,7 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_for_revisions(wire::ErrorPhase::Read, deadline, HistoryRead::Skipped)
+            .published_for_revisions(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
             .await?;
         resolved
             .published
@@ -2411,7 +2422,7 @@ impl RiftMcp {
                     .await);
             }
             let resolved = self
-                .published_for_revisions(wire::ErrorPhase::Read, deadline, HistoryRead::Kept)
+                .published_for_revisions(wire::ErrorPhase::Read, deadline, StoreRead::History)
                 .await?;
             resolved
                 .published
@@ -2458,7 +2469,7 @@ impl RiftMcp {
             .published_for_revisions(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Unread,
             )
             .await?;
         // A committed head reads no publication, so only the working tree answers for the
@@ -3357,7 +3368,7 @@ impl RiftMcp {
             .published_workspace(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Unread,
             )
             .await?;
         let Some(git) = git else {
@@ -3385,7 +3396,7 @@ impl RiftMcp {
     {
         let deadline = self.request_deadline().await;
         let resolved = self
-            .published_workspace(wire::ErrorPhase::Read, deadline, HistoryRead::Skipped)
+            .published_workspace(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
             .await?;
         self.source_state_read(&resolved, selection, operation)
             .await
@@ -3555,7 +3566,7 @@ impl RiftMcp {
             .published_workspace(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await?;
         let outgoing = params
@@ -3646,25 +3657,25 @@ impl RiftMcp {
         &self,
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
-        history: HistoryRead,
+        read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         // The reconciliation future is large; boxing it keeps every caller's future small.
-        let resolved = Box::pin(self.published_for_revisions(phase, deadline, history)).await?;
+        let resolved = Box::pin(self.published_for_revisions(phase, deadline, read)).await?;
         if let Some(refusal) = &resolved.current_tree_refusal {
             return refusal.as_ref().mcp().tool_failure(phase).fail();
         }
         Ok(resolved)
     }
 
-    /// The publication once preparation, lexical commits, trigram batches and the
-    /// requested history fill have landed, within the caller's one read deadline.
+    /// The publication once preparation has landed and the stores hold what `read` names,
+    /// within the caller's one read deadline.
     async fn prepared_workspace(
         &self,
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
-        history: HistoryRead,
+        read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
-        let progress = (history == HistoryRead::Kept)
+        let progress = (read == StoreRead::History)
             .then(|| self.history.as_ref().map(|lane| lane.stored().progress()))
             .flatten();
         let mut freshness = FreshnessWait::within(deadline);
@@ -3679,44 +3690,8 @@ impl RiftMcp {
                     Ok(resolved)
                         if resolved.published.preparation.is_none() && resolved.stale.is_none() =>
                     {
-                        let revision = resolved.published.reads.tree_revision();
-                        if self.lexical.commit_report(revision).state == LexicalCommitState::Settled
-                            && self.lexical.trigrams_ready()
-                        {
-                            let ready = loop {
-                                let ready = match self.repository_read(&resolved.published).await {
-                                    Ok(Some(_generation)) => Ok(true),
-                                    Ok(None) => self
-                                        .search_index
-                                        .tree_revision()
-                                        .await
-                                        .map(|stored| stored.as_deref() == Some(revision)),
-                                    Err(error) => Err(error),
-                                };
-                                if let Err(error) = &ready
-                                    && is_connection_unavailable(error)
-                                {
-                                    continue;
-                                }
-                                break ready;
-                            };
-                            match ready {
-                                Ok(true) => {
-                                    if history == HistoryRead::Skipped
-                                        || self.history_ready(&resolved.published.reads).await
-                                    {
-                                        return Ok(resolved);
-                                    }
-                                }
-
-                                Err(error) => rift_tracing::warn!(
-                                    component = "search",
-                                    operation = "index.readiness",
-                                    %error,
-                                    "the lexical store did not report its published tree"
-                                ),
-                                Ok(false) => {}
-                            }
+                        if self.stores_ready(&resolved.published, read).await {
+                            return Ok(resolved);
                         }
                     }
                     Ok(_) => {}
@@ -3732,6 +3707,51 @@ impl RiftMcp {
                         None => std::future::pending::<()>().await,
                     }
                 } => {},
+            }
+        }
+    }
+
+    /// Whether the stores hold what `read` names for `published`.
+    ///
+    /// A read of the published tree alone waits for no search row, not even one a failed
+    /// write owes: the publication holds every fact it answers with.
+    async fn stores_ready(&self, published: &PublishedWorkspace, read: StoreRead) -> bool {
+        if read == StoreRead::Unread {
+            return true;
+        }
+        let revision = published.reads.tree_revision();
+        let state = self.lexical.commit_report(revision).state;
+        if state != LexicalCommitState::Settled || !self.lexical.trigrams_ready() {
+            return false;
+        }
+        let ready = loop {
+            let ready = match self.repository_read(published).await {
+                Ok(Some(_generation)) => Ok(true),
+                Ok(None) => self
+                    .search_index
+                    .tree_revision()
+                    .await
+                    .map(|stored| stored.as_deref() == Some(revision)),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = &ready
+                && is_connection_unavailable(error)
+            {
+                continue;
+            }
+            break ready;
+        };
+        match ready {
+            Ok(true) => read == StoreRead::Rows || self.history_ready(&published.reads).await,
+            Ok(false) => false,
+            Err(error) => {
+                rift_tracing::warn!(
+                    component = "search",
+                    operation = "index.readiness",
+                    %error,
+                    "the lexical store did not report its published tree"
+                );
+                false
             }
         }
     }
@@ -3776,13 +3796,14 @@ impl RiftMcp {
     /// current tree.
     ///
     /// Every read passes this one gate: it waits until the index is prepared and current,
-    /// and once `deadline` ends it fails with `read_unavailable`, whose detail reports the
-    /// indexing progress the CLI shows. A read never answers from a preparation under way.
+    /// and the stores hold what `read` names. Once `deadline` ends it fails with
+    /// `read_unavailable`, whose detail reports the indexing progress the CLI shows. A read
+    /// never answers from a preparation under way.
     async fn published_for_revisions(
         &self,
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
-        history: HistoryRead,
+        read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         self.validation.mark_read();
         // Held until the read answers: a rebuild registered meanwhile is asked for too.
@@ -3791,7 +3812,7 @@ impl RiftMcp {
         // The preparation wait is large; boxing it keeps every caller's future small.
         match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.prepared_workspace(phase, deadline, history)),
+            Box::pin(self.prepared_workspace(phase, deadline, read)),
         )
         .await
         {
@@ -4594,7 +4615,7 @@ impl RiftMcp {
             .published_for_revisions(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await
             .map_err(ErrorData::from)?
@@ -4971,7 +4992,7 @@ impl ServerHandler for RiftMcp {
                         self.published_for_revisions(
                             wire::ErrorPhase::Read,
                             deadline,
-                            crate::server::HistoryRead::Skipped,
+                            crate::server::StoreRead::Unread,
                         )
                         .await
                         .map_err(ErrorData::from)?;
@@ -8479,7 +8500,7 @@ done
             .published_workspace(
                 rift_protocol::error::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await?;
         let captures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8530,7 +8551,7 @@ done
             .published_workspace(
                 rift_protocol::error::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await?;
         let before = resolved.published.revision;
@@ -8875,6 +8896,41 @@ done
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        Ok(())
+    }
+
+    /// A history query waits for the fill and answers as the first request of its server: no
+    /// other read has attached the store to the publication before it.
+    #[tokio::test]
+    async fn a_history_query_answers_as_the_first_request_of_a_server() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        captured_rust_traversal_metadata(directory.path())?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "[server]\nreadiness_timeout = '30s'\n")?;
+        rift_history::fixture::commit_all(directory.path(), "introduce beacon");
+        let (mut held, gate) = HeldAnalysis::new();
+        let assembled = RiftMcp::assemble_settled(
+            super::absolute_root(directory.path())?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            super::workspace_watcher,
+            LexicalLane::spawn,
+            Some(gate),
+        )
+        .await?;
+        let server = assembled.supervised().await;
+        held.reached().await?;
+        wait_for_complete_publication(&server).await?;
+        let id = captured_traversal_seed(&current_publication(&server).await.reads, "beacon")?;
+
+        let (introduced, ()) = tokio::join!(Box::pin(introductions(&server, &id)), async {
+            tokio::task::yield_now().await;
+            held.release();
+        });
+
+        assert_eq!(introduced?, 1);
         Ok(())
     }
 
@@ -11132,6 +11188,158 @@ done
         Ok(())
     }
 
+    /// A module whose `caller` calls its other function, `callee`.
+    fn calling_module(callee: &str) -> String {
+        format!(
+            "export function {callee}() {{ return 1; }}\n\
+             export function caller() {{ return {callee}(); }}\n"
+        )
+    }
+
+    /// What each tool that reads the published tree alone answers about `callee` of
+    /// [`calling_module`] in `index.ts`, beside the tool's name.
+    async fn publication_answers(
+        server: &RiftMcp,
+        callee: &str,
+    ) -> TestResult<Vec<(&'static str, serde_json::Value)>> {
+        let callee = format!("rift://symbol/typescript/index#{callee}");
+        let origin = "rift://symbol/typescript/index#caller";
+        let symbols = serde_json::from_value(json!({"symbol": callee}))?;
+        let edges = serde_json::from_value(json!({"symbol": origin, "direction": "out"}))?;
+        let flows = serde_json::from_value(json!({"from": origin, "to": callee}))?;
+        let sources = serde_json::from_value(
+            json!({"source": "rift://source?namespace=local&path=index.ts"}),
+        )?;
+        let change = serde_json::from_value(json!({"from": "revision=HEAD"}))?;
+        let search = serde_json::from_value(
+            json!({"query": "SELECT ?name { ?symbol a :Symbol; :name ?name }"}),
+        )?;
+        let symbols = server
+            .symbols(Parameters(symbols), rmcp::model::Extensions::new())
+            .await?
+            .0;
+        let edges = server.edges(Parameters(edges)).await?.0;
+        let flows = serde_json::to_value(server.flows(Parameters(flows)).await?.0)?;
+        let sources = server.sources(Parameters(sources)).await?.0;
+        let change = server.change(Parameters(change)).await?.0;
+        let search = server.search_query(Parameters(search)).await?.0;
+        Ok(vec![
+            ("symbols", serde_json::to_value(symbols)?),
+            ("edges", serde_json::to_value(edges)?),
+            // The answer echoes both ends beside its flows, so the flows alone count.
+            ("flows", flows["flows"].clone()),
+            ("sources", serde_json::to_value(sources)?),
+            ("change", serde_json::to_value(change)?),
+            ("search", serde_json::to_value(search.result)?),
+        ])
+    }
+
+    /// The tools that read the published tree alone answer an edit while its search commit
+    /// is held. A search, a pattern and a search inside a query wait for that commit, so
+    /// none answers from the rows before the edit.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_search_waits_for_the_search_commit_of_an_edit() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        fs::write(root.join("index.ts"), calling_module("harbor"))?;
+        rift_history::fixture::commit_all(&root, "seed");
+        let (server, double) = server_over_gated_store(&root, "").await?;
+        double.release_one();
+        search_after_population(&server, "harbor").await?;
+        let commits = double.calls().len();
+
+        fs::write(root.join("index.ts"), calling_module("lantern"))?;
+        for (tool, answer) in Box::pin(publication_answers(&server, "lantern")).await? {
+            assert!(
+                answer.to_string().contains("lantern"),
+                "{tool} answers the edited tree: {answer}"
+            );
+        }
+        double.calls_within_bound(commits + 1).await?;
+
+        let text = serde_json::from_value(json!({"query": "lantern"}))?;
+        let pattern = serde_json::from_value(json!({"pattern": r"lant\w+\(", "target": "file"}))?;
+        let inside = serde_json::from_value(json!({
+            "query": "SELECT ?symbol { SERVICE :search { \
+                      ?hit :query 'lantern'; :target 'symbol'; :symbol ?symbol } }"
+        }))?;
+        let mut text = Box::pin(server.answered_search(Parameters(text)));
+        let mut pattern = Box::pin(server.answered_search(Parameters(pattern)));
+        let mut inside = Box::pin(server.search_query(Parameters(inside)));
+        tokio::select! {
+            _ = &mut text => return Err("a search answered before its commit".into()),
+            _ = &mut pattern => return Err("a pattern answered before its commit".into()),
+            _ = &mut inside => return Err("a query's search answered before its commit".into()),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+        }
+
+        double.release_one();
+        let (text, pattern, inside) = tokio::join!(text, pattern, inside);
+        for answer in [text?.0, pattern?.0] {
+            let paths = answer
+                .results
+                .iter()
+                .filter_map(|hit| hit.path.as_ref())
+                .map(|path| path.0.as_str())
+                .collect::<Vec<_>>();
+            assert!(paths.contains(&"index.ts"), "{paths:?}");
+        }
+        let inside = serde_json::to_value(inside?.0.result)?;
+        assert!(inside.to_string().contains("index#lantern"), "{inside}");
+        Ok(())
+    }
+
+    /// A search commit that failed fails a search, and no read of the published tree, which
+    /// holds the whole answer without the rows.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_search_commit_fails_a_search_and_no_symbol_read() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        fs::write(root.join("index.ts"), calling_module("harbor"))?;
+        rift_history::fixture::commit_all(&root, "seed");
+        let (server, double) = server_over_gated_store(&root, "").await?;
+        let revision = current_publication(&server)
+            .await
+            .reads
+            .tree_revision()
+            .to_owned();
+        double.refuse_changes();
+        double.release_one();
+        let mut owed = false;
+        for _attempt in 0..SEARCH_TIER_ATTEMPTS_MAX {
+            let state = server.lexical.commit_state(&revision);
+            owed = matches!(state, LexicalCommitState::Owed { .. });
+            if owed {
+                break;
+            }
+            tokio::time::sleep(SEARCH_TIER_POLL).await;
+        }
+        assert!(owed, "the store refused the commit");
+
+        for (tool, answer) in Box::pin(publication_answers(&server, "harbor")).await? {
+            // The file is as HEAD holds it, so `change` answers without naming it.
+            if tool != "change" {
+                assert!(answer.to_string().contains("harbor"), "{tool}: {answer}");
+            }
+        }
+        let params = serde_json::from_value(json!({"query": "harbor"}))?;
+        let failure = super::LIST_DEADLINE
+            .scope(
+                RequestDeadline::starting(Duration::from_millis(100)),
+                server.answered_search(Parameters(params)),
+            )
+            .await
+            .err()
+            .ok_or("the store misses the rows of the served tree")?;
+        let super::ToolFailure::Registered(failure, _) = failure else {
+            return Err("a missed commit returns a registered failure".into());
+        };
+        assert_eq!(failure.slug(), errors::server::read_unavailable::SLUG);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn index_status_tracks_pending_lexical_commit() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -11268,7 +11476,7 @@ done
             .published_workspace(
                 rift_protocol::error::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await
         else {

@@ -1,6 +1,8 @@
 //! Resolves Rust paths admitted by the captured crate and module inventory.
 
+mod alias_rows;
 mod deref;
+mod edited_bodies;
 mod extern_crates;
 mod field_sites;
 mod imports;
@@ -36,20 +38,25 @@ use rift_syntax::{
 
 use self::receiver_depth::{ReceiverDepth, ReceiverLookup};
 use self::receivers::ArgumentSite;
-use super::replay::askers::Stage;
+use super::replay::askers::{Form, Stage};
 use super::replay::changed_rows::ChangedRows;
 use super::replay::is_rust_module;
-use super::replay::lookups::{Cell, Row, Table, TableName, record_declarations, record_module};
+use super::replay::lookups::{
+    Cell, Key, Row, Table, TableName, record_declarations, record_module,
+};
 use super::{Binding, File, StaticSource, Target, Work};
 use crate::analyzer::module::{CargoTargets, ManifestChanges};
+pub(super) use alias_rows::AliasRows;
+use alias_rows::Items;
+pub(super) use edited_bodies::EditedBodies;
 pub(super) use imports::Imports;
 pub(super) use late::{RustLate, RustLateInputs, RustLibraryRoot};
 pub(super) use members::PreparedMembers;
 pub(super) use module_selection::ModuleSelection;
 use module_selection::Reselected;
 pub(super) use returns::PreparedReturns;
-pub(super) use stated_rows::StatedRows;
 use stated_rows::{FileModulePaths, Placed, Restated, STATED, Sources, Stated};
+pub(super) use stated_rows::{StatedRows, always_listed};
 
 /// Whether an item that a replaced prelude attribute adds to a block can take the path
 /// written at `path`. Such an item captures only the first segment of a relative path:
@@ -111,18 +118,23 @@ impl<'source> ReadCrate<'source> {
 /// The passes over one file are replayed while everything they read holds, so each lookup is
 /// recorded. A row that several files decide is in a [`Table`] or in `stated`, whose lookups
 /// record it. The other fields need none: `shared_files` and `placed` follow from the
-/// placements of the shared sources, which a replay compares as a whole; no pass reads
-/// `crate_roots`; `calls` and `bounds` state one file each, which the pass reads through
-/// `source_files` or records with [`record_declarations`].
+/// placements of the shared sources, and a file whose other placements differ counts as
+/// changed (`StaticReplay::succession`); no pass reads `crate_roots`; `calls` and `bounds`
+/// state one file each, which the pass reads through `source_files` or records with
+/// [`record_declarations`].
 pub(super) struct Namespaces<'source> {
     /// What each file states by itself. The tables no later stage adds to are read here.
     pub(super) stated: Arc<StatedRows>,
+    /// The names exports give declarations of other modules. With them the types and
+    /// values the files state are finished.
+    pub(super) aliases: Arc<AliasRows>,
+    /// The form in which the types and values are read: as the files state them until the
+    /// imports are prepared, then with the aliases.
+    item_stage: Stage,
     shared_files: BTreeMap<(&'source str, &'source SymbolAddress), FileModulePaths>,
     placed: Placed<'source>,
     /// The file scopes where type aliases declare their right-hand types.
     source_files: super::replay::Files<'source>,
-    values: Table<Vec<String>, Option<Target<'source>>>,
-    types: Table<Vec<String>, Option<Target<'source>>>,
     methods: Table<Vec<String>, Vec<Method<'source>>>,
     members: Table<Vec<String>, Option<Target<'source>>>,
     calls: BTreeMap<&'source str, StaticCallLookup<'source>>,
@@ -169,11 +181,11 @@ impl Default for Namespaces<'_> {
     fn default() -> Self {
         Self {
             stated: Arc::default(),
+            aliases: Arc::default(),
+            item_stage: STATED,
             shared_files: BTreeMap::new(),
             placed: Placed::new(),
             source_files: super::replay::Files::default(),
-            values: Table::new(TableName::Values),
-            types: Table::new(TableName::Types),
             methods: Table::new(TableName::Methods),
             members: Table::new(TableName::Members),
             calls: BTreeMap::new(),
@@ -209,19 +221,42 @@ pub(super) struct PriorModules<'previous> {
     pub(super) selection: &'previous Arc<ModuleSelection>,
     pub(super) targets: &'previous Arc<CargoTargets>,
     pub(super) stated: &'previous Arc<StatedRows>,
+    pub(super) aliases: &'previous Arc<AliasRows>,
     /// The Rust files that were added, removed or changed, those with another
     /// configuration or other placements included.
     pub(super) changed: Vec<ProjectPath>,
     pub(super) manifests: ManifestChanges,
 }
 
-/// Checked preparations from the same Rust source set and namespace.
+/// The files that state their rows again: those that differ, and those with other crate
+/// keys or another admission as a module file.
+fn touched(changed: &[ProjectPath], reselected: &Reselected) -> BTreeSet<ProjectPath> {
+    changed
+        .iter()
+        .chain(reselected.keys.keys())
+        .chain(&reselected.admission)
+        .cloned()
+        .collect()
+}
+
+/// What an earlier publication with the same configuration and target prepared.
 #[derive(Default)]
 pub(super) struct PreparedRust<'previous> {
     pub(super) modules: Option<PriorModules<'previous>>,
+    pub(super) tables: Option<PriorTables<'previous>>,
+}
+
+/// The tables that follow from the stated rows of every Rust file and from what the files
+/// write in `use` items, implementation headers, fields and signatures. They stand while no
+/// stated row differs and no file differs but by the text of a function body.
+#[derive(Default)]
+pub(super) struct PriorTables<'previous> {
     pub(super) imports: Option<&'previous Arc<Imports>>,
     pub(super) member_types: Option<&'previous Arc<PreparedMembers>>,
     pub(super) returns: Option<&'previous Arc<PreparedReturns>>,
+    /// The files with an edited body. What they declare moved, and the types of the fields
+    /// and callables they declare are read again: an item in the body can state others.
+    pub(super) bodies: EditedBodies,
 }
 
 #[derive(Clone, Copy)]
@@ -335,8 +370,6 @@ impl<'source> Namespaces<'source> {
     /// state them, and `changed_rows` names their differing rows.
     pub(super) fn table(&self, name: TableName) -> Option<&dyn super::replay::lookups::Answering> {
         let table: &dyn super::replay::lookups::Answering = match name {
-            TableName::Values => &self.values,
-            TableName::Types => &self.types,
             TableName::Methods => &self.methods,
             TableName::Members => &self.members,
             TableName::FieldTypes => &self.field_types,
@@ -438,7 +471,7 @@ impl<'source> Namespaces<'source> {
                     .copied()
                     .flatten()
                     .filter(|target| {
-                        !self.types.contains_key(&path)
+                        !self.has_item(TableName::Types, &path)
                             && target.symbol.kinds.contains(&SymbolKind::Type)
                             && self.available(*target)
                     })
@@ -558,10 +591,6 @@ impl<'source> Namespaces<'source> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one pass builds every table of the Rust files"
-    )]
     pub(super) fn new(
         files: &Arc<BTreeMap<&'source str, File<'source>>>,
         shared: &'source [StaticSource<'source>],
@@ -574,12 +603,7 @@ impl<'source> Namespaces<'source> {
             source_files: super::replay::Files(Arc::clone(files)),
             ..Self::default()
         };
-        let PreparedRust {
-            modules,
-            imports: prior_imports,
-            member_types: prior_member_types,
-            returns: prior_returns,
-        } = previous;
+        let PreparedRust { modules, tables } = previous;
         let files = files.as_ref();
         let targets = Arc::new(crate::analyzer::module::cargo_targets(input, files));
         namespaces.cargo_targets = Arc::clone(&targets);
@@ -630,7 +654,7 @@ impl<'source> Namespaces<'source> {
                 );
             }
         );
-        rift_tracing::traced!(
+        let tables = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.static_rust_imports",
             {
@@ -654,22 +678,25 @@ impl<'source> Namespaces<'source> {
                     files,
                     work,
                 )?;
-                let (imports, reused) =
-                    Imports::prepare(&mut namespaces, files, work, prior_imports)?;
-                namespaces.types.set_stage(Stage::FINISHED);
-                namespaces.values.set_stage(Stage::FINISHED);
+                namespaces.place_aliases(files, work, modules.as_ref());
+                let changed = &namespaces.changed_rows;
+                let same_rows = changed.covers(TableName::Files) && changed.len() == 0;
+                let tables = tables.filter(|_| same_rows).unwrap_or_default();
+                let (imports, reused) = Imports::prepare(&namespaces, files, work, tables.imports)?;
+                namespaces.item_stage = Stage::FINISHED;
                 namespaces.imports = imports;
                 namespaces.reused_imports = reused;
+                tables
             }
         );
-        namespaces.prepare_members(
-            files,
-            work,
-            (prior_member_types, prior_returns),
-            shared.is_empty() && input.namespace().is_local(),
-        )?;
+        namespaces.prepare_members(files, work, &tables, input.namespace().is_local())?;
         namespaces.index_shared_members(shared, input, admitted_binding, work);
         namespaces.index_context_returns(files, input, admitted_binding, work);
+        // Every test that publishes twice compares the tables it takes over with new ones.
+        #[cfg(test)]
+        if tables.imports.is_some() {
+            namespaces.check_prepared(shared, input, admitted_binding);
+        }
         Some(namespaces)
     }
 
@@ -743,12 +770,7 @@ impl<'source> Namespaces<'source> {
         };
         let (stated, changed, restated) =
             if let (Some((held, changed)), Some(reselected)) = (previous, &self.reselected) {
-                let touched = changed
-                    .iter()
-                    .chain(reselected.keys.keys())
-                    .chain(&reselected.admission)
-                    .cloned()
-                    .collect::<BTreeSet<_>>();
+                let touched = touched(changed, reselected);
                 let stated = StatedRows::updated(Some(held), &touched, state);
                 let rows = stated.changed_since(held, &touched, sources);
                 // Every test that publishes twice compares the update with rows stated by
@@ -784,16 +806,83 @@ impl<'source> Namespaces<'source> {
 
     /// Fills the tables later stages add to with the stated rows.
     fn start_tables(&mut self) {
-        let types = self.bound_rows(TableName::Types).collect();
-        let values = self.bound_rows(TableName::Values).collect();
         let members = self.bound_rows(TableName::Members).collect();
         let methods = self.bound_methods().collect();
-        self.types.set_rows(types);
-        self.types.set_stage(STATED);
-        self.values.set_rows(values);
-        self.values.set_stage(STATED);
         self.members.set_rows(members);
+        self.members.set_stage(STATED);
         self.methods.set_rows(methods);
+        self.methods.set_stage(STATED);
+    }
+
+    /// Finds the declarations the aliases name: from the earlier aliases where there are
+    /// some, except for those of a file that states its rows again and those onto one.
+    fn place_aliases(
+        &mut self,
+        files: &BTreeMap<&'source str, File<'source>>,
+        work: &mut Work,
+        previous: Option<&PriorModules<'_>>,
+    ) {
+        let every = || {
+            let rust = files
+                .values()
+                .filter(|file| file.language == Some(ShippedLanguage::Rust));
+            rust.map(|file| file.document.path.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let Some((modules, reselected)) = previous.zip(self.reselected.as_ref()) else {
+            let (aliases, _) = AliasRows::updated(self, files, None, &every(), false);
+            work.used = work.used.saturating_add(aliases.used());
+            self.aliases = Arc::new(aliases);
+            return;
+        };
+        let touched = touched(&modules.changed, reselected);
+        let reopened = self.reopens_modules(modules.stated);
+        let held = modules.aliases.as_ref();
+        let (aliases, keys) = AliasRows::updated(self, files, Some(held), &touched, reopened);
+        // Every test that publishes twice compares the update with the aliases of every file.
+        #[cfg(test)]
+        assert_eq!(
+            aliases,
+            AliasRows::updated(self, files, None, &every(), false).0,
+            "the aliases after a change of {touched:?}"
+        );
+        work.used = work.used.saturating_add(aliases.used());
+        self.aliases = Arc::new(aliases);
+        let sources = Sources {
+            files,
+            placed: &self.placed,
+        };
+        let earlier = Items {
+            stated: modules.stated,
+            aliases: held,
+        };
+        let items = Items {
+            stated: &self.stated,
+            aliases: &self.aliases,
+        };
+        let changed = Arc::get_mut(&mut self.changed_rows).expect("no reader of the list yet");
+        items.changed_since(earlier, keys, (&touched, sources), changed);
+        #[cfg(test)]
+        items.check_changes(earlier, (&touched, sources), changed);
+    }
+
+    /// Whether a module of a file that states its rows as before may exist now and did
+    /// not, or the reverse. [`Self::module_in`] asks for the root of the crate and for the
+    /// condition of every module on the way.
+    fn reopens_modules(&self, previous: &StatedRows) -> bool {
+        let rows = &self.changed_rows;
+        let types = Form {
+            table: TableName::Types,
+            stage: STATED,
+        };
+        previous.roots() != self.stated.roots()
+            || rows.of(TableName::ConditionalModules).next().is_some()
+            || rows.of(TableName::InactiveModules).next().is_some()
+            || rows.of(types).any(|(key, row)| {
+                row.changes_presence()
+                    && matches!(key, Key::Path(path)
+                        if self.stated.row(TableName::InactiveModules, path).is_some())
+            })
     }
 
     /// Adds the inherent methods and associated functions of each shared source under the
@@ -1036,10 +1125,7 @@ impl<'source> Namespaces<'source> {
         &mut self,
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
-        (prior_member_types, prior_returns): (
-            Option<&Arc<PreparedMembers>>,
-            Option<&Arc<PreparedReturns>>,
-        ),
+        tables: &PriorTables<'_>,
         capture: bool,
     ) -> Option<()> {
         rift_tracing::traced!(
@@ -1049,8 +1135,10 @@ impl<'source> Namespaces<'source> {
                 let (member_types, reused) = rift_tracing::traced!(
                     component = "analysis",
                     operation = "analysis.static_rust_member_types",
-                    { PreparedMembers::prepare(self, files, work, prior_member_types, capture) }
+                    { PreparedMembers::prepare(self, files, work, tables, capture) }
                 )?;
+                self.members.set_stage(Stage::FINISHED);
+                self.methods.set_stage(Stage::FINISHED);
                 self.member_types = member_types;
                 self.reused_member_types = reused;
                 rift_tracing::traced!(
@@ -1061,7 +1149,7 @@ impl<'source> Namespaces<'source> {
                 let (returns, reused) = rift_tracing::traced!(
                     component = "analysis",
                     operation = "analysis.static_rust_returns",
-                    { PreparedReturns::prepare(self, files, work, prior_returns, capture) }
+                    { PreparedReturns::prepare(self, files, work, tables, capture) }
                 );
                 self.returns = returns;
                 self.reused_returns = reused;
@@ -1106,11 +1194,16 @@ impl<'source> Namespaces<'source> {
             file.document.facts.shipped_language() == Some(ShippedLanguage::Rust)
         }) {
             self.admit_calls(path, file.facts, work);
-            for &(name, result) in file.facts.declared_types() {
-                work.charge();
-                if let Some(returned) = self.declared_return(file, name, result, work) {
-                    self.return_owners.insert((path, name), returned);
-                }
+            self.index_file_returns(file, work);
+        }
+    }
+
+    fn index_file_returns(&mut self, file: &File<'source>, work: &mut Work) {
+        let path = file.document.path.as_str();
+        for &(name, result) in file.facts.declared_types() {
+            work.charge();
+            if let Some(returned) = self.declared_return(file, name, result, work) {
+                self.return_owners.insert((path, name), returned);
             }
         }
     }
@@ -1306,22 +1399,95 @@ impl<'source> Namespaces<'source> {
         &mut self,
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
-    ) -> Option<()> {
+    ) {
         let mut types = BTreeMap::new();
         for (path, target) in self.bound_rows(TableName::Fields) {
             work.charge();
-            let Some(target) = target.filter(|target| {
-                RustSymbolKind::Field.matches(target.symbol.kind) && self.available(*target)
-            }) else {
-                continue;
-            };
-            let file = files.get(target.file.path.as_str())?;
-            if let Some(declared) = self.declared_field_type(file, target, work) {
+            if let Some(declared) = self.field_type_of(files, target, work) {
                 types.insert(path, declared);
             }
         }
         self.field_types.set_rows(types);
-        Some(())
+    }
+
+    /// The nominal type of the field a row of [`TableName::Fields`] names.
+    fn field_type_of(
+        &self,
+        files: &BTreeMap<&'source str, File<'source>>,
+        target: Option<Target<'source>>,
+        work: &mut Work,
+    ) -> Option<FieldType<'source>> {
+        let target = target.filter(|target| {
+            RustSymbolKind::Field.matches(target.symbol.kind) && self.available(*target)
+        })?;
+        let file = files.get(target.file.path.as_str())?;
+        self.declared_field_type(file, target, work)
+    }
+
+    /// Fails unless the imports, members, methods, field types and return owners equal those
+    /// of a build that takes nothing over, to the declaration.
+    #[cfg(test)]
+    fn check_prepared(
+        &self,
+        shared: &'source [StaticSource<'source>],
+        input: &crate::ModulePlacementInput<'_>,
+        admitted_binding: &impl Fn(Target<'source>) -> bool,
+    ) {
+        use super::replay::lookups::written_out;
+
+        let files = &self.source_files.0;
+        let none = PreparedRust::default();
+        let work = &mut Work::new();
+        let fresh = Self::new(files, shared, input, admitted_binding, work, none)
+            .expect("the tables are built within the same bounds");
+        let fresh = &fresh;
+
+        let declared = |target: Target<'source>| {
+            let file = std::ptr::from_ref(target.file).addr();
+            (file, std::ptr::from_ref(target.symbol).addr())
+        };
+        let imports = |namespaces: &Self| {
+            let rows = namespaces.imports.named.prepared_rows().iter();
+            let rows = rows.map(|(path, export)| {
+                let export = export.as_ref();
+                (
+                    path.clone(),
+                    export.map(|export| (written_out(export), export.place)),
+                )
+            });
+            (rows.collect::<Vec<_>>(), namespaces.imports.globs.clone())
+        };
+        assert_eq!(imports(self), imports(fresh), "the imports");
+        let fields = |namespaces: &Self| {
+            let rows = namespaces.field_types.prepared_rows().iter();
+            rows.map(|(path, row)| (path.clone(), declared(row.owner), written_out(row)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields(self), fields(fresh), "the field types");
+        let returns = |namespaces: &Self| {
+            let rows = namespaces.return_owners.prepared_rows().iter();
+            rows.map(|(&site, row)| (site, declared(row.owner), written_out(row)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(returns(self), returns(fresh), "the return owners");
+        let members = |namespaces: &Self| {
+            let rows = namespaces.members.prepared_rows().iter();
+            rows.map(|(path, row)| (path.clone(), row.map(declared)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(members(self), members(fresh), "the members");
+        let methods = |namespaces: &Self| {
+            let rows = namespaces.methods.prepared_rows().iter();
+            rows.map(|(path, row)| {
+                let methods = row.iter().map(|method| {
+                    let implementation = std::ptr::from_ref(method.implementation).addr();
+                    (declared(method.target), implementation)
+                });
+                (path.clone(), methods.collect::<Vec<_>>())
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(methods(self), methods(fresh), "the methods");
     }
 
     /// The nominal type the field `field` declares in the crate `file` is read in.
@@ -1500,15 +1666,10 @@ impl<'source> Namespaces<'source> {
                 rift_syntax::ScopeRange::File,
                 rift_syntax::ScopeRange::Inner,
             );
-        let imported = file
-            .facts
-            .rust_uses()
-            .iter()
-            .find(|imported| imported.range == range)?;
-        if imported.scope != scope {
+        if file.rust_imports().at(range)?.scope != scope {
             return None;
         }
-        self.types.get(path).copied().flatten().filter(|target| {
+        self.item(TableName::Types, path).target().filter(|target| {
             RustSymbolKind::Module.matches(target.symbol.kind) && self.available(*target)
         })
     }
@@ -1628,10 +1789,8 @@ impl<'source> Namespaces<'source> {
                 imported
             }
             Binding::Missing => {
-                for imported in file.facts.rust_uses() {
-                    if imported.glob && imported.scope.contains(position) {
-                        return None;
-                    }
+                if file.rust_imports().glob_applies(position) {
+                    return None;
                 }
                 if value
                     && !tail.is_empty()
@@ -1667,8 +1826,8 @@ impl<'source> Namespaces<'source> {
             prefix.push(head.clone());
             if self.states(TableName::Modules, &prefix)
                 || self.base_below(&prefix)
-                || self.types.holds_below(&prefix)
-                || self.values.holds_below(&prefix)
+                || self.item_below(TableName::Types, &prefix)
+                || self.item_below(TableName::Values, &prefix)
             {
                 return None;
             }
@@ -2099,8 +2258,8 @@ impl<'source> Namespaces<'source> {
     /// The one declaration a namespace has at `path`.
     fn declared(&self, namespace: Namespace, path: &[String]) -> Option<Target<'source>> {
         match namespace {
-            Namespace::Type => self.types.get(path).copied().flatten(),
-            Namespace::Value => self.values.get(path).copied().flatten(),
+            Namespace::Type => self.item(TableName::Types, path).target(),
+            Namespace::Value => self.item(TableName::Values, path).target(),
             Namespace::ConstantOrStatic => {
                 self.stated(TableName::ConstantsAndStatics, path).target()
             }
@@ -2110,8 +2269,8 @@ impl<'source> Namespaces<'source> {
     /// Whether any declaration claims `path` in a namespace.
     fn claimed(&self, namespace: Namespace, path: &[String]) -> bool {
         match namespace {
-            Namespace::Type => self.types.contains_key(path),
-            Namespace::Value => self.values.contains_key(path),
+            Namespace::Type => self.has_item(TableName::Types, path),
+            Namespace::Value => self.has_item(TableName::Values, path),
             Namespace::ConstantOrStatic => self.states(TableName::ConstantsAndStatics, path),
         }
     }
@@ -2333,7 +2492,7 @@ impl<'source> Namespaces<'source> {
         let module = self.module(file, position, work)?;
         let mut local = module.to_vec();
         local.push((*head).to_owned());
-        if let Some(target) = self.types.get(&local).copied().flatten()
+        if let Some(target) = self.item(TableName::Types, &local).target()
             && self.key_path(target).as_deref() == Some(local.as_slice())
             && let Binding::Found(imported) = binding
         {
@@ -2371,8 +2530,8 @@ impl<'source> Namespaces<'source> {
             Binding::Missing => {
                 let mut path = self.module(file, position, work)?.to_vec();
                 path.extend(parts.iter().map(|part| (*part).to_owned()));
-                if !self.types.contains_key(&path)
-                    && !self.values.contains_key(&path)
+                if !self.has_item(TableName::Types, &path)
+                    && !self.has_item(TableName::Values, &path)
                     && let Some((target, ended)) = self
                         .glob_target(file, position, head, Namespace::Type, None, work)
                         .and_then(GlobTarget::in_crate)
@@ -2435,8 +2594,11 @@ impl<'source> Namespaces<'source> {
         let imports = self.imports.globs.get(file.document.path.as_str())?;
         let module = self.module(file, position, work)?;
         let mut selected: Option<(rift_syntax::ScopeRange, GlobTarget<'source>)> = None;
-        for imported in imports {
+        for &place in imports {
             work.charge();
+            let Some(imported) = file.facts.rust_uses().get(place) else {
+                continue;
+            };
             let scope = imported.scope;
             if !scope.contains(position)
                 || outer.is_some_and(|outer| scope == outer || !outer.encloses_scope(scope))
@@ -2464,7 +2626,7 @@ impl<'source> Namespaces<'source> {
                     if previous == scope
                         && selected
                             .target()
-                            .is_none_or(|previous| !same_symbol(previous, target)) =>
+                            .is_none_or(|previous| !same_declaration(previous, target)) =>
                 {
                     GlobTarget::Ambiguous
                 }
@@ -2593,18 +2755,73 @@ impl<'source> Namespaces<'source> {
 
     fn module_unavailable(&self, path: &[String]) -> bool {
         self.states(TableName::ConditionalModules, path)
-            || self.states(TableName::InactiveModules, path) && !self.types.contains_key(path)
+            || self.states(TableName::InactiveModules, path)
+                && !self.has_item(TableName::Types, path)
+    }
+}
+
+/// The `use` leaves of one file, found by the range each one is written at.
+///
+/// A file can hold any number of them, and each is looked up several times.
+#[derive(Default)]
+pub(super) struct RustImports<'source> {
+    by_range: BTreeMap<ByteRange, RustImport<'source>>,
+    /// The scopes glob imports apply in.
+    globs: Vec<rift_syntax::ScopeRange>,
+}
+
+struct RustImport<'source> {
+    written: &'source rift_syntax::StaticRustUse,
+    /// The name the import binds; a glob import binds none.
+    binding: Option<&'source rift_syntax::StaticBinding>,
+}
+
+impl<'source> RustImports<'source> {
+    fn new(facts: &'source rift_syntax::StaticFacts) -> Self {
+        let mut imports = Self::default();
+        if facts.rust_uses().is_empty() {
+            return imports;
+        }
+        for written in facts.rust_uses() {
+            if written.glob {
+                imports.globs.push(written.scope);
+            }
+            imports.by_range.entry(written.range).or_insert(RustImport {
+                written,
+                binding: None,
+            });
+        }
+        for binding in facts.bindings() {
+            if let StaticBindingKind::RustUse { path } = binding.kind
+                && let Some(import) = imports.by_range.get_mut(&path)
+            {
+                import.binding.get_or_insert(binding);
+            }
+        }
+        imports
+    }
+
+    /// The import written at `range`.
+    fn at(&self, range: ByteRange) -> Option<&'source rift_syntax::StaticRustUse> {
+        self.by_range.get(&range).map(|import| import.written)
+    }
+
+    /// The binding of the import written at `range`.
+    fn binding(&self, range: ByteRange) -> Option<&'source rift_syntax::StaticBinding> {
+        self.by_range.get(&range)?.binding
+    }
+
+    /// Whether a glob import applies at `position`.
+    fn glob_applies(&self, position: u64) -> bool {
+        self.globs.iter().any(|scope| scope.contains(position))
     }
 }
 
 impl File<'_> {
     fn use_parts(&self, range: ByteRange, work: &mut Work) -> Option<Vec<String>> {
         let mut parts = Vec::new();
-        for imported in self.facts.rust_uses() {
-            work.charge();
-            if imported.range != range {
-                continue;
-            }
+        work.charge();
+        if let Some(imported) = self.rust_imports().at(range) {
             for &range in &imported.path {
                 work.charge();
                 parts.extend(
@@ -2630,11 +2847,17 @@ impl File<'_> {
     }
 
     pub(super) fn conditional(&self, range: ByteRange) -> bool {
+        if self.is_unconditional() {
+            return false;
+        }
         self.conditions
             .any(range.start, |admitted| admitted != Some(true))
     }
 
     pub(super) fn inactive(&self, range: ByteRange) -> bool {
+        if self.is_unconditional() {
+            return false;
+        }
         self.conditions
             .any(range.start, |admitted| admitted == Some(false))
     }
@@ -2728,6 +2951,11 @@ thread_local! {
 }
 
 impl<'source> File<'source> {
+    fn rust_imports(&self) -> &RustImports<'source> {
+        self.rust_imports
+            .get_or_init(|| RustImports::new(self.facts))
+    }
+
     fn implementations(&self) -> &crate::EnclosingDefinitions<usize> {
         self.implementations.get_or_init(|| {
             let implementations = self.facts.inherent_impls().iter().enumerate();
@@ -2810,12 +3038,10 @@ fn keyed_path(keys: &Table<&str, Vec<String>>, target: Target<'_>) -> Option<Vec
     Some(path)
 }
 
-/// Whether two lookups found the same symbol. The places of both decide, so the step reads
-/// their files.
-fn same_symbol(first: Target<'_>, second: Target<'_>) -> bool {
-    record_declarations(first.file.path.as_str());
-    record_declarations(second.file.path.as_str());
-    first.symbol == second.symbol
+/// Whether two lookups found the same declaration. Declarations of two files are never the
+/// same, though both files can write the same text at the same place.
+fn same_declaration(first: Target<'_>, second: Target<'_>) -> bool {
+    first.file.path == second.file.path && first.symbol == second.symbol
 }
 
 /// The final segment of a written trait path, without generic arguments.

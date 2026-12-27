@@ -13,8 +13,8 @@ use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBin
 
 use super::references::split_top_level;
 use super::{
-    Method, Namespace, Namespaces, RECEIVER_DEPTH_MAX, SelfKind, is_type_binding, is_value_binding,
-    path_segments, receiver_form, self_kind, structural_owner,
+    Method, Namespace, Namespaces, RECEIVER_DEPTH_MAX, SelfKind, TableName, is_type_binding,
+    is_value_binding, path_segments, receiver_form, self_kind, structural_owner,
 };
 use crate::static_resolution::external::{RUST_RUNTIME_CRATES, rust_prelude};
 use crate::static_resolution::{Binding, File, Target, Work};
@@ -621,7 +621,7 @@ impl<'source> Namespaces<'source> {
             Binding::Missing | Binding::Blocked if tail.is_empty() => {
                 let mut local = self.module(file, position, work)?.to_vec();
                 local.push((*head).to_owned());
-                if self.types.contains_key(&local) {
+                if self.has_item(TableName::Types, &local) {
                     return None;
                 }
                 let name = match rust_prelude(head) {

@@ -289,7 +289,7 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+        let scopes = self.javascript.scopes_of(file)?;
         if scopes
             .deferred
             .resolve(binding.name.start, binding.name.end)

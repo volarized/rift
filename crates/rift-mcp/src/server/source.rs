@@ -71,7 +71,7 @@ impl RiftMcp {
             .published_for_revisions(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Unread,
             )
             .await?;
         let requested = params.source.as_slice();
@@ -266,7 +266,7 @@ impl RiftMcp {
             .published_for_revisions(
                 wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Unread,
             )
             .await
             .map_err(ErrorData::from)?;

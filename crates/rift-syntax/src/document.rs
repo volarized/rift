@@ -13,10 +13,12 @@ use crate::markdown::MarkdownFacts;
 use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
 
 mod edit_shift;
+mod python_edit;
 mod retained_size;
 mod syntax_element_places;
 
 pub use edit_shift::{EditShift, Mapped};
+pub use python_edit::PythonBodyEdit;
 pub use syntax_element_places::{SyntaxHolder, SyntaxPlace};
 pub(crate) mod rust_macros;
 

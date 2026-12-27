@@ -388,6 +388,28 @@ pub(in crate::static_resolution) mod binding {
     }
 }
 
+/// Rows that publications share, stored as a plain list.
+pub(super) mod shared_rows {
+    use super::{Arc, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(in crate::static_resolution::replay) fn serialize<T: Serialize, S: Serializer>(
+        rows: &Arc<Vec<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        rows.as_slice().serialize(serializer)
+    }
+
+    pub(in crate::static_resolution::replay) fn deserialize<'de, T, D>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<T>>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Vec::deserialize(deserializer).map(Arc::new)
+    }
+}
+
 pub(in crate::static_resolution) mod optional_binding {
     use super::{
         DeclarationBinding, Deserialize, Deserializer, Serialize, Serializer, StoredBinding,

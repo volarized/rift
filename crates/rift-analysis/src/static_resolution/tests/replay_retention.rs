@@ -111,14 +111,15 @@ fn the_ecmascript_tier_releases_its_weakest_passes_at_its_byte_bound() {
 }
 
 #[test]
-fn a_body_edit_recomputes_the_file_and_its_readers_only() {
+fn a_body_edit_recomputes_the_file_alone() {
     const MANIFEST: (&str, &str) = (
         "Cargo.toml",
         "[package]\nname = 'shift'\nversion = '0.1.0'\n",
     );
     const ROOT: &str = "mod edited;\nmod other;\nmod reader;\n";
     const EDITED: &str = "pub fn first() -> u8 {\n    1\n}\n\npub fn second() -> u8 {\n    2\n}\n";
-    // Reads `second`, which lies below the edit, so its position moves.
+    // Reads `second`, which lies below the edit, so its position moves and the rows of the
+    // reader take the present one.
     const READER: &str = "pub fn read() -> u8 {\n    crate::edited::second()\n}\n";
     // Reads nothing of the edited file.
     const OTHER: &str =
@@ -154,13 +155,13 @@ fn a_body_edit_recomputes_the_file_and_its_readers_only() {
     parsed_after[1] = parse_sources(&sources(&after[1..2])).remove(0);
 
     // The earlier publication stays held while the next one builds, as the server holds it.
-    let first = resolve_rust_shared(&before, &parsed_before, MANIFEST, None);
+    let (graph, first) = resolve_rust_shared(&before, &parsed_before, MANIFEST, None);
     let held = first.replay.as_deref().expect("retained Rust passes");
     for path in [PATHS[0], PATHS[2], PATHS[3]] {
         assert!(held.holds_primary(path), "{path}");
     }
 
-    let mut warm = resolve_rust_shared(&after, &parsed_after, MANIFEST, Some(held));
+    let (_, mut warm) = resolve_rust_shared(&after, &parsed_after, MANIFEST, Some((&graph, held)));
     let cold = resolution_from_parsed(
         "rust",
         &sources(&after),
@@ -178,13 +179,13 @@ fn a_body_edit_recomputes_the_file_and_its_readers_only() {
     });
     assert!(reads_edited, "the reader calls into the edited file");
 
-    // The edited file and its reader run again; the root and the other file are replayed.
+    // The edited file runs again; the other files are replayed.
     let counts = (
         replay.shifted_rust,
         replay.recomputed_rust,
         replay.reused_rust,
     );
-    assert_eq!(counts, (1, 2, 2), "(shifted, recomputed, reused)");
+    assert_eq!(counts, (1, 1, 3), "(shifted, recomputed, reused)");
     assert!(replay.holds_same_primary(held, PATHS[0]));
     assert!(replay.holds_same_primary(held, PATHS[3]));
     assert!(!replay.holds_same_primary(held, PATHS[2]));

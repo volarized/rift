@@ -436,6 +436,30 @@ fn a_chain_of_edits_keeps_the_rows_a_whole_preparation_reads() {
     assert!(read > 0 && kept > 0, "read {read}, kept {kept}");
 }
 
+/// The imports of a file are put in order by the first lookup of one, so an edit that reads
+/// no Rust file orders none.
+///
+/// The tree has no file of several crates. Beside one, a test build compares the tables it
+/// takes over with new ones, and building those reads the imports of every file.
+#[test]
+fn an_edit_in_another_language_orders_no_rust_imports() {
+    let library = TREE.iter().filter(|(path, _)| path.starts_with("src/"));
+    let rust = tree(&library.copied().collect::<Vec<_>>());
+    let publish = |tool: &'static str, revision, previous: Option<&WorkspaceSemantics>| {
+        let mut files = rust.clone();
+        files.extend(tree(&[("tool.py", tool)]));
+        build(&files, &[APP], revision, previous)
+    };
+    let ordered = |view: &WorkspaceSemantics| {
+        let replay = view.static_resolution.replay.as_deref().expect("a record");
+        replay.built_rust_imports
+    };
+    let first = publish("def one():\n    return 1\n", 1, None);
+    assert!(ordered(&first) >= 2, "`b.rs` and `user.rs` import");
+    let warm = publish("def one():\n    return 2\n", 2, Some(&first));
+    assert_eq!(ordered(&warm), 0);
+}
+
 /// A file in which a macro makes a function is as it was when another file changes, so an
 /// edit in another language builds no Rust table.
 #[test]
