@@ -6000,6 +6000,13 @@ fn an_edit_over_a_prepared_publication_builds_no_table_of_it() {
     );
     base.prepare_edits();
     assert!(base.edits_prepared());
+    assert!(
+        base.static_use_files.get().is_some(),
+        "an edit compares the rows of its files with those of the base"
+    );
+    assert!(!base.counts_prepared(), "no edit waits for the counts");
+    let _ = base.static_use_count();
+    assert!(base.counts_prepared());
     let changed = std::collections::BTreeSet::from([ProjectPath::new("b.mjs").expect("path")]);
     let none = std::collections::BTreeSet::new();
     let shadowed = layer_unit("b.mjs");
@@ -6015,6 +6022,24 @@ fn an_edit_over_a_prepared_publication_builds_no_table_of_it() {
     for table in ["analysis.file_users", "analysis.static_use_counts"] {
         assert_eq!(ended(&records, table), 0, "{table}");
     }
+}
+
+/// The use directory is built once: a read of a prepared publication builds none.
+#[test]
+fn a_read_of_a_prepared_publication_builds_no_use_directory() {
+    let (base, _) = layered_projects();
+    assert!(!base.uses_prepared(), "a build leaves it to a reader");
+    let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .install()
+        .expect("recorder");
+    base.prepare_uses();
+    let built = drain.queued_records();
+    assert!(base.uses_prepared());
+    let _ = base.use_units();
+    let built_again = drain.queued_records();
+    drop(recorder);
+    assert_eq!(ended(&built, "analysis.use_units"), 1);
+    assert_eq!(ended(&built_again, "analysis.use_units"), 0);
 }
 
 #[test]

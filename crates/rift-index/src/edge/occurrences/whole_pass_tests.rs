@@ -497,6 +497,7 @@ fn a_module_another_file_declares_is_one_candidate_of_its_uses() {
     for language in index.captured_languages().into_values() {
         let members = index.record_members(&language, &context).expect("members");
         assert_eq!(members.owned_by(&module).len(), 1);
+        assert!(members.shared().is_empty());
     }
     let records = index.occurrence_records(&context).expect("records");
     let imports = records

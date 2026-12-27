@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use oxrdf::vocab::rdf;
+use rift_protocol::read::EdgeKind;
 use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 
@@ -134,6 +135,8 @@ impl EdgeReification {
 pub struct SemanticInventory {
     /// The query can inspect complete captured symbol metadata.
     pub symbols: bool,
+    /// The query selects symbols by their class, which every end of an edge has.
+    pub symbol_class: bool,
     /// Edge facts the query can inspect.
     pub edges: SemanticEdges,
     /// Resolved edge kinds the query can inspect.
@@ -223,6 +226,20 @@ pub(super) fn constant_names(patterns: &[TriplePattern]) -> Option<BTreeSet<Stri
 }
 
 impl SemanticInventory {
+    /// The kinds of the captured uses the query can inspect, or `None` when it can inspect
+    /// every kind. A query whose only edges are calls sees no use of another kind.
+    #[must_use]
+    pub fn edge_kinds(&self) -> Option<&'static [EdgeKind]> {
+        const CALLS: &[EdgeKind] = &[EdgeKind::Calls];
+        let others = self.edges.relations
+            || self.edges.metadata
+            || !self.edges.reification.is_empty()
+            || self.adjacency.references
+            || self.occurrences.is_some()
+            || self.symbol_class;
+        (self.adjacency.calls && !others).then_some(CALLS)
+    }
+
     pub(super) fn include_patterns(
         &mut self,
         patterns: &[TriplePattern],
@@ -286,7 +303,10 @@ impl SemanticInventory {
                     self.occurrences.get_or_insert_default();
                 }
                 Some("start" | "end" | "unit") => *needs_reifier = true,
-                None if class(pattern) == Some("Symbol") => self.symbols = true,
+                None if class(pattern) == Some("Symbol") => {
+                    self.symbols = true;
+                    self.symbol_class = true;
+                }
                 None if class(pattern) == Some("Occurrence") => {
                     self.occurrences.get_or_insert_default();
                 }

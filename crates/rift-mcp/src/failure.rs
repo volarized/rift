@@ -282,6 +282,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Code::ContentUnavailable,
             Retry::OperatorAction,
             &[
+                "rift.server.read_history_unanalyzed",
                 "rift.server.read_incomplete_analysis",
                 "rift.server.search_coverage_unavailable",
             ],
@@ -538,6 +539,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.history.revision_unknown",
                 "rift.server.search_exact_release_unavailable",
                 "rift.server.read_exact_release",
+                "rift.server.read_history_outside_selection",
             ],
         ),
         (
@@ -777,6 +779,16 @@ mod tests {
             (
                 "rift.server.search_coverage_unavailable",
                 Code::ContentUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                "rift.server.read_history_unanalyzed",
+                Code::ContentUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                "rift.server.read_history_outside_selection",
+                Code::ResourceNotFound,
                 Retry::OperatorAction,
             ),
         ] {

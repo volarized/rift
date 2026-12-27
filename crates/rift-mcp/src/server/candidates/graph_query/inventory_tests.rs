@@ -272,6 +272,37 @@ async fn queries_by_constant_names_answer_as_the_whole_inventory_does() -> TestR
     Ok(())
 }
 
+/// A query for calls alone answers what it answers when the class of the callers, which every
+/// caller has, makes it read the uses of every kind.
+#[tokio::test]
+async fn queries_for_calls_alone_answer_as_every_kind_of_use_does() -> TestResult {
+    use rift_search::sparql::{GraphLimits, GraphQuery};
+
+    let (_directory, server) = named_fixture().await?;
+    for text in [
+        "SELECT ?a ?b { @ ?a :calls ?b }",
+        "SELECT ?a ?n ?m { @ ?a :calls ?b; :name ?n . ?b :name ?m }",
+        "SELECT ?a ?b { @ ?a :calls+ ?b }",
+        "SELECT ?a ?c { @ ?a :calls ?b OPTIONAL { ?b :calls ?c } }",
+        "SELECT ?a ?b { @ ?a :calls ?b FILTER NOT EXISTS { ?b :calls ?c } }",
+        "SELECT ?b (COUNT(?a) AS ?n) { @ ?a :calls ?b } GROUP BY ?b",
+        "SELECT ?a ?b { @ ?a :calls ?b } ORDER BY ?a ?b LIMIT 3 OFFSET 1",
+    ] {
+        let mut answers = Vec::new();
+        for (class, alone) in [("", true), ("?a a :Symbol .", false)] {
+            let query = text.replace('@', class);
+            let parsed = GraphQuery::parse(&query, &GraphLimits::default())?;
+            let required = parsed.semantic_inventory().ok_or("inventory")?;
+            assert_eq!(required.edge_kinds().is_some(), alone, "{query}");
+            let (rows, _) = answered(&server, &query).await?;
+            assert!(!rows.is_empty(), "{query}");
+            answers.push(rows);
+        }
+        assert_eq!(answers[0], answers[1], "{text}");
+    }
+    Ok(())
+}
+
 /// A module that another file declares by `declare module` is one candidate of its uses: their
 /// count is answered, and many such modules leave a query for all calls within its bounds.
 #[tokio::test]

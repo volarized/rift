@@ -1085,14 +1085,14 @@ fn normalized_query_text_preserves_literals_and_normalizes_syntax() -> Result<()
         let first = GraphQuery::parse(text, &limits)?;
         let repeated = GraphQuery::parse(&format!("  {text}\n# page"), &limits)?;
         assert_eq!(
-            first.normalized_text(),
-            repeated.normalized_text(),
+            first.normalized_text()?,
+            repeated.normalized_text()?,
             "{text}"
         );
     }
     let first = GraphQuery::parse("SELECT ?v { VALUES ?v { 'a  b' } }", &limits)?;
     let changed = GraphQuery::parse("SELECT ?v { VALUES ?v { 'a b' } }", &limits)?;
-    assert_ne!(first.normalized_text(), changed.normalized_text());
+    assert_ne!(first.normalized_text()?, changed.normalized_text()?);
     Ok(())
 }
 
@@ -1117,6 +1117,64 @@ fn semantic_inventory_requests_engine_types_and_heritage() {
             };
             assert!(enabled, "{query}: {required:?}");
         }
+    }
+}
+
+/// A query reads the call uses alone while calls are its only edges and no pattern reaches a
+/// symbol by its class, which the ends of every edge have. The algebra around the patterns
+/// changes nothing about that.
+#[test]
+fn a_query_for_calls_alone_reads_no_other_kind_of_use() {
+    let limits = GraphLimits::default();
+    let calls: Option<&[EdgeKind]> = Some(&[EdgeKind::Calls]);
+    let alone = [
+        "SELECT ?a ?b { ?a :calls ?b } LIMIT 1000",
+        "SELECT ?a ?b { ?a :calls+ ?b }",
+        "SELECT ?a ?b { ?a ^:calls ?b }",
+        "SELECT ?n ?m { ?a :calls ?b ; :name ?n . ?b :name ?m }",
+        "SELECT ?a ?c { ?a :calls ?b OPTIONAL { ?b :calls ?c } }",
+        "SELECT ?a ?b { { ?a :calls ?b } UNION { ?b :calls ?a } }",
+        "SELECT ?a ?b { ?a :calls ?b { SELECT ?b { ?b :calls ?c } } }",
+        "SELECT ?a { ?a :calls ?b FILTER NOT EXISTS { ?b :calls ?c } }",
+        "SELECT ?b (COUNT(?a) AS ?n) { ?a :calls ?b } GROUP BY ?b",
+    ];
+    let every = [
+        "SELECT ?a ?b { ?a :references ?b }",
+        "SELECT ?a ?b { ?a :calls ?b . ?a :reads ?c }",
+        "SELECT ?a ?b { ?a :calls ?b . ?c :contains ?a }",
+        "SELECT ?a ?b { ?a :calls|:references ?b }",
+        "SELECT ?a ?b { ?a :contains/:calls ?b }",
+        "SELECT ?a ?c { ?a :calls ?b OPTIONAL { ?b :reads ?c } }",
+        "SELECT ?a ?b { { ?a :calls ?b } UNION { ?a :contains ?b } }",
+        "SELECT ?a ?b { ?a :calls ?b { SELECT ?a { ?a :writes ?c } } }",
+        "SELECT ?a ?b { ?a :calls ?b MINUS { ?a :imports ?b } }",
+        "SELECT ?a ?b { ?a :calls ?b FILTER NOT EXISTS { ?a :contains ?b } }",
+        "SELECT ?a ?b { ?a a :Symbol; :calls ?b }",
+        "SELECT ?a ?k { ?a a :Symbol; :kind ?k; :calls ?b }",
+        "SELECT ?a ?b { ?a :calls ?b OPTIONAL { ?b a :Symbol; :kind 'class' } }",
+        "SELECT ?a ?u { ?a :calls ?b . ?b :usages ?u }",
+        "SELECT ?a ?b { ?e a :Edge; :from ?a . ?a :calls ?b }",
+        "SELECT ?b ?d { ?use rdf:reifies <<( ?a :calls ?b )>>; :derivation ?d }",
+    ];
+    for (texts, expected) in [(&alone[..], calls), (&every[..], None)] {
+        for text in texts {
+            let query = GraphQuery::parse(text, &limits).expect("query parses");
+            let required = query.semantic_inventory().expect("inventory");
+            assert_eq!(required.edge_kinds(), expected, "{text}");
+        }
+    }
+    // A pattern whose facts can't be told selects no inventory to read a part of.
+    for text in [
+        "SELECT ?a ?p ?b { ?a :calls ?b . ?a ?p ?c }",
+        "SELECT ?a ?t { ?a :calls ?b . ?a a ?t }",
+        "SELECT ?a ?b { ?a :calls* ?b }",
+        "SELECT ?a ?b { ?a :calls? ?b }",
+        "SELECT ?a ?b { ?a :calls ?c . ?c !:references ?b }",
+        "SELECT ?a ?k { ?a :calls ?b; :kind ?k }",
+        "SELECT ?a ?b { GRAPH ?g { ?a :calls ?b } }",
+    ] {
+        let query = GraphQuery::parse(text, &limits).expect("query parses");
+        assert_eq!(query.semantic_inventory(), None, "{text}");
     }
 }
 

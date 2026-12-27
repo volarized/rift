@@ -503,6 +503,44 @@ fn pattern_search(scope_input: &str) -> TestResult<CallToolRequestParams> {
         .with_arguments(serde_json::from_value(json!({"query": statement}))?))
 }
 
+/// A query over several projects reads through its searches alone: each other part is refused
+/// by name before a project is asked.
+#[tokio::test]
+async fn a_query_over_several_projects_names_the_part_it_does_not_serve() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let (local, _local_connection) = connect_recording_upstream(&proxy).await?;
+    let (api, _api_connection) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let search = "SERVICE :search { ?hit :pattern 'beacon'; :scope 'all'; :target 'symbol'; :symbol ?symbol }";
+    for (statement, named) in [
+        (
+            format!("SELECT ?name {{ {search} ?symbol :name ?name }}"),
+            "graph patterns outside SERVICE :search",
+        ),
+        (
+            format!(
+                "SELECT ?flow {{ {search} SERVICE :flows {{ ?flow :query 'beacon'; \
+                 :steps ?step . ?step :value ?symbol }} }}"
+            ),
+            "SERVICE :flows",
+        ),
+    ] {
+        let request = CallToolRequestParams::new("search")
+            .with_arguments(serde_json::from_value(json!({"query": statement}))?);
+        let error = proxy
+            .query_forward(&request)
+            .await
+            .err()
+            .ok_or("the combination is refused")?;
+        assert_eq!(error.slug().as_str(), "rift.server.read_unsupported");
+        assert!(error.message().contains(named), "{}", error.message());
+    }
+    assert!(local.received().is_empty());
+    assert!(api.received().is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn service_context_resolves_a_worktree_revision_before_forwarding() -> TestResult {
     let primary = tempfile::tempdir()?;
@@ -805,7 +843,7 @@ async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
     );
     let second = result(
         proxy
-            .query_forward(&paged(2, Some("worktree=agent-a"))?)
+            .query_forward(&paged(1, Some("worktree=agent-a"))?)
             .await??,
     )?;
     assert_eq!(
@@ -937,10 +975,44 @@ fn query_retention_uses_configured_bytes_and_preserves_views_on_refusal() {
     assert!(store.retained(&retained_answer(0, 4).key, now).is_some());
     store.retain(retained_answer(2, 4), limits, now);
     assert!(store.retained(&retained_answer(1, 4).key, now).is_none());
-    store.retain(retained_answer(3, 73), limits, now);
+    assert!(!store.retain(retained_answer(3, 73), limits, now));
     assert!(store.retained(&retained_answer(0, 4).key, now).is_some());
     assert!(store.retained(&retained_answer(2, 4).key, now).is_some());
     assert!(store.retained(&retained_answer(3, 73).key, now).is_none());
+}
+
+/// An answer over the byte bound is refused when it has a later page, which nothing could
+/// answer, and stands when its one page is all of it.
+#[test]
+fn an_answer_too_large_to_keep_is_refused_only_with_later_pages() {
+    let store = super::QueryRoutes::default();
+    let limits = rift_server::RetainedViewLimits::new(2, 72);
+    let page = |total| {
+        rift_protocol::query::QueryReadResult::Results(Box::new(QueryResult {
+            context: None,
+            answer: rift_protocol::query::QueryAnswer::Bindings {
+                variables: Vec::new(),
+                bindings: Vec::new(),
+            },
+            view: None,
+            revision: None,
+            pagination: Some(rift_protocol::read::Pagination::new(1, 10, total)),
+            warnings: Vec::new(),
+        }))
+    };
+    let refused = store
+        .keep(&page(11), retained_answer(0, 73), limits)
+        .expect_err("the second page has no answer to read");
+    assert!(
+        refused.to_string().contains("too large to page"),
+        "{refused}"
+    );
+    assert!(
+        store
+            .keep(&page(10), retained_answer(0, 73), limits)
+            .is_ok()
+    );
+    assert!(store.keep(&page(11), retained_answer(0, 4), limits).is_ok());
 }
 
 #[test]
@@ -975,7 +1047,7 @@ async fn proxy_retention_uses_the_primary_project_configuration() -> TestResult 
 }
 
 #[tokio::test]
-async fn combined_query_reads_each_page_after_another_query() -> TestResult {
+async fn combined_query_refuses_a_later_page_of_a_released_answer() -> TestResult {
     let primary = tempfile::tempdir()?;
     let registered = tempfile::tempdir()?;
     std::fs::write(
@@ -1005,7 +1077,14 @@ async fn combined_query_reads_each_page_after_another_query() -> TestResult {
     assert_eq!(binding_count(proxy.query_forward(&other).await??)?, 1);
     let arguments = first.arguments.get_or_insert_default();
     arguments.insert("page".to_owned(), json!(2));
-    assert_eq!(binding_count(proxy.query_forward(&first).await??)?, 1);
+    let refused = proxy
+        .query_forward(&first)
+        .await
+        .expect_err("another answer took the only place");
+    assert!(
+        refused.to_string().contains("read page 1 again"),
+        "{refused}"
+    );
     assert_eq!(tools(&local), ["search_retrieval"; 3]);
     assert_eq!(tools(&api), ["search_retrieval"; 3]);
     Ok(())
@@ -1086,5 +1165,32 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
             }
         }
     }
+    Ok(())
+}
+
+/// The combined answer of several projects stops with its request while it writes their hits.
+#[test]
+fn a_cancelled_query_writes_no_hits_of_its_producers() -> TestResult {
+    use rift_error::errors;
+    use rift_search::sparql::{GraphLimits, GraphQuery, QueryCancellation};
+
+    let limits = GraphLimits::default();
+    let query = GraphQuery::parse(
+        "SELECT ?hit { SERVICE :search { ?hit :pattern 'beacon' } }",
+        &limits,
+    )?;
+    let result: rift_protocol::read::SearchResult = serde_json::from_value(json!({
+        "results": [{"hit": {"target": "file", "size": 1}, "path": "a.rs"}],
+        "pagination": {"page": 1, "pages": 1, "max_results": 1, "total": 1},
+    }))?;
+    let selected = [Box::new(result)];
+    let cancellation = QueryCancellation::new();
+    let (dataset, _) = super::retrieval_dataset(&query, &selected, limits, &cancellation)?;
+    assert!(dataset.triple_count() > 0);
+
+    cancellation.cancel();
+    let error = super::retrieval_dataset(&query, &selected, limits, &cancellation)
+        .expect_err("nobody waits for the query");
+    assert_eq!(error.slug(), errors::search::query_cancelled::SLUG);
     Ok(())
 }

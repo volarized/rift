@@ -399,10 +399,12 @@ impl RiftMcp {
             .accepted_for_tool(super::wire::ErrorPhase::Read)?;
         let reads = Arc::clone(&resolved.published.reads);
         let (directions, revision) = (params.directions(), params.revision.clone());
+        let index = reads.workspace_index_handle();
+        let prepare = move || index.prepare_uses();
         let (symbols, owners) = self
             .lanes
             .read
-            .run_while_awaited("edge publications", move |awaited| {
+            .run_prepared_while_awaited("edge publications", prepare, move |awaited| {
                 let cancelled = || awaited.is_cancelled();
                 let revision = revision.as_ref();
                 let symbols = edge_publications(
@@ -1147,9 +1149,7 @@ mod tests {
     use rift_protocol::mcp_edges::SymbolEdgesResult;
     use rift_protocol::symbol_read::SymbolCandidatesResult;
     use serde_json::json;
-    use std::future::{Future as _, poll_fn};
     use std::sync::Arc;
-    use std::task::Poll;
     use std::time::Duration;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -1541,6 +1541,63 @@ mod tests {
         assert_eq!(group.total, u64::try_from(cap + 50)?);
         assert_eq!(group.items.len(), 5);
         assert!(group.items.iter().all(|item| item.path.is_none()));
+        Ok(())
+    }
+
+    /// The edges a source shows are looked up before those it only counts, which are looked up
+    /// when one of the first has no file.
+    #[tokio::test]
+    async fn a_source_places_the_edges_it_shows_first() -> TestResult {
+        let names = (0..120)
+            .map(|index| format!("caller{index:03}"))
+            .collect::<Vec<_>>();
+        let callers = names
+            .iter()
+            .map(|name| format!("export function {name}() {{ hub(); }}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let (_directory, server) =
+            edge_server(&format!("export function hub() {{}}\n{callers}")).await?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+        }))?;
+        let request = params.request(None)?;
+        let near: rift_protocol::identity::SourceAddress =
+            serde_json::from_value(json!("rift://source?namespace=local&path=index.ts"))?;
+        for (absent, looked_up) in [(0, 5), (2, 100)] {
+            // The address of a symbol without a file orders before every caller.
+            let addresses = (0..absent)
+                .map(|index| format!("rift://symbol/typescript/absent#missing{index}"))
+                .chain(
+                    names
+                        .iter()
+                        .map(|name| format!("rift://symbol/typescript/index#{name}")),
+                );
+            let mut edges = std::collections::BTreeMap::new();
+            for address in addresses {
+                let symbol: rift_protocol::identity::SymbolAddress =
+                    serde_json::from_value(json!(address))?;
+                edges.insert(("calls".to_owned(), symbol), None);
+            }
+            let deadline = server.request_deadline().await;
+            let (group, examined) = server
+                .edge_group(&request, &near, edges, false, deadline)
+                .await;
+            assert_eq!(group.total, 120 + absent);
+            let shown = group
+                .items
+                .iter()
+                .map(|item| (item.symbol.as_str().rsplit('#').next(), item.line))
+                .collect::<Vec<_>>();
+            let expected = names
+                .iter()
+                .map(|name| Some(name.as_str()))
+                .zip((2..).map(Some))
+                .take(5)
+                .collect::<Vec<_>>();
+            assert_eq!(shown, expected, "{absent} edges without a file");
+            assert_eq!(examined, looked_up, "{absent} edges without a file");
+        }
         Ok(())
     }
 
@@ -3100,11 +3157,14 @@ mod tests {
         });
         admitted.await?;
 
-        let mut pending = Box::pin(server.read_symbols(request()?));
-        poll_fn(|context| {
-            assert!(pending.as_mut().poll(context).is_pending());
-            Poll::Ready(())
-        })
+        let asked = request()?;
+        let mut pending =
+            Box::pin(async { server.read_symbols(asked).await.map(|answer| answer.0) });
+        crate::server::tests::waits_after(
+            pending.as_mut(),
+            || server.lanes.gate.read_waits() > 0,
+            "the read waits for the held permit",
+        )
         .await;
         server.validation.cancellation.cancel();
         // The permit is held until the release below, so only the cancellation can end the read.

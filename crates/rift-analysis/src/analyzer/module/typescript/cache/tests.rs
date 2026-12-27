@@ -1,3 +1,4 @@
+use super::super::scope_prefix;
 use super::*;
 use crate::{ExactPackageLimits, PackageSource};
 use rift_protocol::read::Language;
@@ -352,6 +353,203 @@ fn scoped_identities_are_checked_again_only_after_a_file_states_others() {
     assert!(!Arc::ptr_eq(&first.scoped, &fewer.scoped));
     let (_, back) = run(&owner, &[&source, &other], None, Some(&fewer));
     assert!(!Arc::ptr_eq(&fewer.scoped, &back.scoped));
+}
+
+#[test]
+fn an_edited_file_keeps_its_addresses_while_it_declares_the_same_names() {
+    const TEXT: &str = "export function first() { return 1; }
+export class Second { static x() {} x() {} }
+namespace Third { export const inner = 1; }
+export { first as other };
+";
+    const ASSIGNED: &str = "function f() {} f.member = function () {}; exports.g = f;";
+    const AMBIENT: &str = "declare module 'one' { export const value: number; }";
+    let owner = SymbolNamespace::Local;
+    let with = |old: &str, new: &str| TEXT.replace(old, new);
+    let steps = [
+        ("src/a.ts", TEXT, with("return 1", "return 100"), true),
+        ("src/a.ts", TEXT, format!("// Above.\n{TEXT}"), true),
+        (
+            "src/a.ts",
+            TEXT,
+            with("first as other", "first as another"),
+            true,
+        ),
+        (
+            "src/a.ts",
+            TEXT,
+            with("function first", "function renamed"),
+            false,
+        ),
+        (
+            "src/a.ts",
+            TEXT,
+            with("static x() {}", "static y() {}"),
+            false,
+        ),
+        (
+            "src/a.ts",
+            TEXT,
+            with("inner = 1;", "inner = 1; const more = 2;"),
+            false,
+        ),
+        (
+            "src/a.ts",
+            TEXT,
+            with("namespace Third {", "namespace Third"),
+            false,
+        ),
+        ("src/a.js", ASSIGNED, format!("\n{ASSIGNED}"), false),
+        ("src/a.d.ts", AMBIENT, AMBIENT.replace("one", "two"), false),
+    ];
+    for (path, before, after, is_held) in steps {
+        let held = file(path, before);
+        let (_, first) = run(&owner, &[&held], None, None);
+        let edited = file(path, &after);
+        // `run` compares the names, the scopes and the exports with a preparation from nothing.
+        let (_, next) = run(&owner, &[&edited], None, Some(&first));
+        let [held, now] = [&first, &next].map(|cache| {
+            let mut files = cache.files.values();
+            Arc::clone(&files.next().expect("the prepared file").module.anchors)
+        });
+        assert_eq!(Arc::ptr_eq(&held, &now), is_held, "{after}");
+    }
+}
+
+#[test]
+fn edits_check_the_scoped_names_of_files_that_share_a_module() {
+    let owner = SymbolNamespace::Local;
+    let renamed = SCOPED.replace("helper", "assistant");
+    let exported = SCOPED.replace("A as Kept", "A as Other");
+    let (renamed, exported) = (renamed.as_str(), exported.as_str());
+    let ambient = "declare module 'elsewhere' { export function helper(): void; }";
+    // Both files declare the module `./src/k`, and so state the same identities.
+    let steps: [&[(&str, &str)]; 9] = [
+        &[("src/k.ts", SCOPED), ("src/other.ts", SCOPED)],
+        &[
+            ("src/k.mts", SCOPED),
+            ("src/k.ts", SCOPED),
+            ("src/other.ts", SCOPED),
+        ],
+        &[
+            ("src/k.mts", SCOPED),
+            ("src/k.ts", renamed),
+            ("src/other.ts", SCOPED),
+        ],
+        &[
+            ("src/k.mts", renamed),
+            ("src/k.ts", renamed),
+            ("src/other.ts", SCOPED),
+        ],
+        &[("src/k.mts", renamed), ("src/other.ts", exported)],
+        &[
+            ("src/k.mts", renamed),
+            ("src/other.ts", exported),
+            ("src/types.d.ts", ambient),
+        ],
+        &[
+            ("src/k.mts", SCOPED),
+            ("src/other.ts", exported),
+            ("src/types.d.ts", ambient),
+        ],
+        &[("src/types.d.ts", ambient)],
+        &[("src/k.ts", SCOPED), ("src/other.ts", SCOPED)],
+    ];
+    let mut prior: Option<Arc<TypeScriptModuleCache>> = None;
+    for step in steps {
+        let files = step
+            .iter()
+            .map(|(path, text)| file(path, text))
+            .collect::<Vec<_>>();
+        // `run` compares each result with a preparation from nothing.
+        let (_, next) = run(
+            &owner,
+            &files.iter().collect::<Vec<_>>(),
+            None,
+            prior.as_deref(),
+        );
+        prior = Some(next);
+    }
+}
+
+#[test]
+fn a_check_of_the_changed_modules_refuses_what_a_check_of_every_file_does() {
+    const ROUNDS: usize = 2_000;
+    // A fixed xorshift sequence, so a failure names the same state on every run.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let id = |module: u64, name: u64| {
+        SymbolAddress::parse(&format!("rift://symbol/typescript/m{module}.ts#n{name}"))
+            .expect("symbol address")
+    };
+    let source = file("f.ts", "const value = 1; export { value as beacon };");
+    let (exporting, _) = run(&SymbolNamespace::Local, &[&source], None, None);
+    let export = exporting.exports.first().expect("one export");
+    let mut prepared = PreparedModule::default();
+    let mut check = ScopedCheck::default();
+    let mut followed = 0_usize;
+    let mut refusing = 0_usize;
+    for round in 0..ROUNDS {
+        // Six files of three modules. One of eight writes gives a file names of two modules.
+        for _ in 0..=below(2) {
+            let place = below(6);
+            let path = format!("f{place}.ts");
+            prepared.anchors.remove(&path);
+            prepared.scoped_anchors.remove(&path);
+            prepared.exports.retain(|export| export.path != path);
+            if below(4) == 0 {
+                continue;
+            }
+            let module = place % 3;
+            let second = if below(8) == 0 {
+                (module + 1) % 3
+            } else {
+                module
+            };
+            let anchors = BTreeMap::from([
+                ("n0".to_owned(), id(module, below(5))),
+                ("n1".to_owned(), id(module, below(5))),
+                ("last".to_owned(), id(second, below(5))),
+            ]);
+            let scoped = BTreeMap::from([
+                (
+                    "n0".to_owned(),
+                    BTreeMap::from([(1, id(module, 3 + below(8)))]),
+                ),
+                (
+                    "own".to_owned(),
+                    BTreeMap::from([(1, id(second, 3 + below(8)))]),
+                ),
+            ]);
+            prepared.anchors.insert(path.clone(), anchors.into());
+            prepared.scoped_anchors.insert(path.clone(), scoped.into());
+            if below(3) == 0 {
+                prepared.exports.push(ExportBinding {
+                    path,
+                    identity: id(module, 3 + below(8)),
+                    ..export.clone()
+                });
+                prepared
+                    .exports
+                    .sort_by(|one, other| one.path.cmp(&other.path));
+            }
+        }
+        let whole = ScopedCheck::of(&prepared, |_, _, _| true);
+        let next = check.after(&prepared, |_, _| None);
+        followed += usize::from(next.is_some());
+        refusing += usize::from(!whole.refused.is_empty());
+        if let Some(next) = &next {
+            assert_eq!(next.refused, whole.refused, "round {round}: {prepared:?}");
+        }
+        check = next.unwrap_or(whole);
+    }
+    assert!(followed > ROUNDS / 4, "{followed}");
+    assert!(refusing > ROUNDS / 4, "{refusing}");
 }
 
 #[test]

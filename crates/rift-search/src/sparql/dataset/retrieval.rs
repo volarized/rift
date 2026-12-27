@@ -5,7 +5,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::read::{SearchHitTarget, SearchResult};
 use serde_json::Value;
 
-use super::{GraphDatasetBuilder, structural_blank_node};
+use super::{GraphDatasetBuilder, nested_blank_node, structural_blank_node};
 use crate::sparql::{RetrievalSelection, VOCABULARY_NAMESPACE, retrieval::RDF_JSON};
 
 impl GraphDatasetBuilder {
@@ -44,8 +44,7 @@ impl GraphDatasetBuilder {
                 Literal::from(provider.as_ref()),
             ));
         }
-        self.insert_triples(triples, oxrdf::GraphNameRef::DefaultGraph);
-        Ok(())
+        self.insert_fact(triples, oxrdf::GraphNameRef::DefaultGraph)
     }
 
     /// Adds the original producer rows to the graph selected by this service.
@@ -132,7 +131,7 @@ impl GraphDatasetBuilder {
                 }
                 _ => {}
             }
-            self.insert_triples(triples, (&selection.graph).into());
+            self.insert_fact(triples, (&selection.graph).into())?;
         }
         Ok(())
     }
@@ -152,10 +151,11 @@ fn project_fields(
             match value {
                 Value::Array(values) => {
                     for (index, value) in values.into_iter().enumerate() {
-                        let child = child(&subject, &key, index);
+                        let item = || child(&subject, &key, index);
                         if matches!(key.as_str(), "kinds" | "evidence" | "modifiers") {
-                            emit(&subject, &key, value, child, &mut pending, triples)?;
+                            emit(&subject, &key, value, item, &mut pending, triples)?;
                         } else {
+                            let child = item();
                             triples.push(Triple::new(
                                 subject.clone(),
                                 vocabulary(&key),
@@ -172,7 +172,7 @@ fn project_fields(
                                 &child.clone().into(),
                                 "value",
                                 value,
-                                child,
+                                || child,
                                 &mut pending,
                                 triples,
                             )?;
@@ -184,7 +184,7 @@ fn project_fields(
                         &subject,
                         &key,
                         value,
-                        child(&subject, &key, 0),
+                        || child(&subject, &key, 0),
                         &mut pending,
                         triples,
                     )?;
@@ -195,17 +195,19 @@ fn project_fields(
     Ok(())
 }
 
+/// Adds the fact `key` of `subject`. `child` labels a structured value, so it runs for one alone.
 fn emit(
     subject: &NamedOrBlankNode,
     key: &str,
     value: Value,
-    child: BlankNode,
+    child: impl FnOnce() -> BlankNode,
     pending: &mut Vec<(NamedOrBlankNode, Value)>,
     triples: &mut Vec<Triple>,
 ) -> Result<(), RiftError> {
     let object: Term = match value {
         Value::Null => return Ok(()),
         Value::Object(_) if key != "extensions" => {
+            let child = child();
             pending.push((child.clone().into(), value));
             child.into()
         }
@@ -246,7 +248,11 @@ fn emit(
 }
 
 fn child(subject: &NamedOrBlankNode, key: &str, index: usize) -> BlankNode {
-    structural_blank_node(&[&subject.to_string(), key, &index.to_string()])
+    let index = index.to_string();
+    match subject {
+        NamedOrBlankNode::BlankNode(parent) => nested_blank_node(parent, &[key, &index]),
+        NamedOrBlankNode::NamedNode(iri) => structural_blank_node(&[&iri.to_string(), key, &index]),
+    }
 }
 
 fn vocabulary(key: &str) -> NamedNode {
@@ -270,11 +276,18 @@ fn projection_failure() -> RiftError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use oxrdf::NamedOrBlankNode;
+    use rift_error::errors;
     use rift_protocol::query::QueryAnswer;
-    use rift_protocol::read::SearchResult;
+    use rift_protocol::read::{Edge, SearchResult};
+    use rift_protocol::revision::Revision;
     use serde_json::json;
 
-    use crate::sparql::{GraphDataset, GraphLimits, GraphQuery, QueryCancellation};
+    use crate::sparql::{
+        EdgeReification, GraphDataset, GraphLimits, GraphQuery, QueryCancellation, SymbolRelation,
+    };
 
     #[test]
     fn retrieval_projects_registries_of_shared_symbol_addresses()
@@ -324,6 +337,86 @@ mod tests {
             assert_eq!(row["registry"]["value"], registry);
             assert_eq!(row["name"]["value"], name);
         }
+        Ok(())
+    }
+
+    /// A query that nobody waits for writes no more hits and edges.
+    #[test]
+    fn hits_and_edges_are_refused_once_the_query_is_cancelled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = GraphLimits::default();
+        let query = GraphQuery::parse(
+            "SELECT ?hit { SERVICE :search { ?hit :pattern 'beacon' } }",
+            &limits,
+        )?;
+        let [selection] = query.retrieval_requests() else {
+            return Err("one retrieval service".into());
+        };
+        let result: SearchResult = serde_json::from_value(json!({
+            "results": [{"hit": {"target": "file", "size": 1}, "path": "a.rs"}],
+            "pagination": {"page": 1, "pages": 1, "max_results": 1, "total": 1},
+        }))?;
+        let edge: Edge = serde_json::from_value(json!({
+            "from": "rift://symbol/rust/app/caller", "to": "rift://symbol/rust/app/callee",
+            "kind": "calls", "kinds": ["calls"], "derivation": "resolution"
+        }))?;
+        let mut derivation = EdgeReification::default();
+        assert!(derivation.include("derivation"));
+        let release = Revision::parse("pkg:cargo/demo@1.0.0")?;
+        let cancellation = QueryCancellation::new();
+        let mut builder = GraphDataset::builder(limits).cancelled_by(&cancellation);
+        builder.insert_retrieval(selection, &result)?;
+        let written = builder.dataset.len();
+        assert!(written > 0);
+
+        cancellation.cancel();
+        for refused in [
+            builder.insert_retrieval(selection, &result),
+            builder.insert_edge(&edge),
+            builder.insert_reified_edge(
+                &edge,
+                SymbolRelation::Calls,
+                derivation,
+                (None, Some(&release)),
+            ),
+        ] {
+            let error = refused.expect_err("nobody waits for the query");
+            assert_eq!(error.slug(), errors::search::query_cancelled::SLUG);
+        }
+        assert_eq!(builder.dataset.len(), written);
+        Ok(())
+    }
+
+    /// A text answer cuts the labels to the width that tells them apart.
+    #[test]
+    fn labels_of_an_edge_and_the_nodes_below_it_differ_near_their_beginning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const WIDTH: usize = 12;
+        let edge: Edge = serde_json::from_value(json!({
+            "from": "rift://symbol/rust/app/caller", "to": "rift://symbol/rust/app/callee",
+            "kind": "calls", "kinds": ["calls"], "derivation": "resolution",
+            "occurrence": {
+                "unit": "rift://source?namespace=local&path=src/lib.rs",
+                "range": {"start": 10, "end": 16}
+            }
+        }))?;
+        let mut builder = GraphDataset::builder(GraphLimits::default());
+        builder.insert_edge(&edge)?;
+        let labels = builder
+            .dataset
+            .iter()
+            .filter_map(|fact| match fact.subject {
+                NamedOrBlankNode::BlankNode(node) => Some(node.as_str().to_owned()),
+                NamedOrBlankNode::NamedNode(_) => None,
+            })
+            .collect::<BTreeSet<_>>();
+        // The edge, its occurrence, and the range there.
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        let cut = labels
+            .iter()
+            .map(|label| &label[..WIDTH])
+            .collect::<BTreeSet<_>>();
+        assert_eq!(cut.len(), labels.len(), "{labels:?}");
         Ok(())
     }
 

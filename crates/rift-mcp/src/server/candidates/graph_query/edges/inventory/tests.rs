@@ -65,6 +65,7 @@ async fn a_seeded_walk_past_the_deadline_fails_with_engine_progress()
         .acquire_adjacency(
             &resolved,
             &selected,
+            !query.is_exact(),
             deadline,
             &rift_protocol::identity::SymbolNamespace::Local,
         )
@@ -300,4 +301,100 @@ fn incomplete_engine_answers_keep_their_facts_and_report_missing_kinds() {
         matches!(read.warnings.as_slice(), [ReadWarning::EdgeCoverageMissing { kinds, .. }]
         if kinds == &[EdgeKind::Calls, EdgeKind::References])
     );
+}
+
+/// The installed `to_string` of a new workspace, captured after each of `additions` was
+/// appended to its file.
+#[cfg(unix)]
+async fn installed_captures(
+    additions: &[&str],
+) -> Result<Vec<Arc<super::super::InstalledTarget>>, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::server::candidates::graph_query::tests::dependency_inventory::{
+        recorded_rust_package, recorded_rust_workspace,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    recorded_rust_workspace(&root, cache.path(), false)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let deadline = server.request_deadline().await;
+    let resolved = server
+        .published_workspace(
+            crate::server::wire::ErrorPhase::Read,
+            deadline,
+            crate::server::StoreRead::Rows,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let engines = server.engine_pool_for(&resolved.published).await;
+    let reads = &resolved.published.reads;
+    let roots = rift_server::CalleeRoots::read(reads, &engines);
+    let mut calls = Box::pin(rift_server::graph_calls(
+        reads,
+        &engines,
+        &roots,
+        &SymbolAddress::parse("rift://symbol/rust/fixture#encode")?,
+        TraversalDirection::Out,
+        deadline.at(),
+    ))
+    .await?;
+    let (callee, _) = calls.packages.pop().ok_or("package target")?;
+    let accepted = resolved
+        .published
+        .configuration
+        .accepted_for_tool(crate::server::wire::ErrorPhase::Read)
+        .map_err(|error| format!("{error:?}"))?;
+    let file = recorded_rust_package(cache.path()).join("src/ser.rs");
+    let mut captures = Vec::new();
+    for addition in additions {
+        let text = std::fs::read_to_string(&file)?;
+        std::fs::write(&file, format!("{text}{addition}"))?;
+        let target =
+            super::super::InstalledTarget::capture(callee.clone(), &roots, &root, &accepted)?;
+        captures.push(Arc::new(target));
+    }
+    server.engine_pool().await.shutdown().await;
+    Ok(captures)
+}
+
+/// Two copies of a package with different files are no change: the walk keeps both edges. One
+/// file that differs in two reads of a query ends its attempt once, and is kept as first read
+/// after that.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_second_capture_of_a_package_symbol_keeps_the_walk()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::server::{AttemptEnd, noting_moved_tree};
+
+    let own = Box::pin(installed_captures(&["", "// edited\n"])).await?;
+    let other = Box::pin(installed_captures(&["// another copy\n"])).await?;
+    let [first, edited] = own.as_slice() else {
+        return Err("two captures".into());
+    };
+    let read = |target: &Arc<super::super::InstalledTarget>| {
+        let id = target.id()?.clone();
+        Ok::<_, RiftError>(InventoryRead {
+            installed: BTreeMap::from([(id, Arc::clone(target))]),
+            ..Default::default()
+        })
+    };
+    let in_time = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600));
+    for (second, reread_until, ended) in [
+        (&other[0], in_time, AttemptEnd::Answered),
+        (edited, in_time, AttemptEnd::DependencyMoved),
+        (edited, None, AttemptEnd::Answered),
+    ] {
+        let mut acquired = super::super::AcquiredAdjacency::default();
+        acquired.admit_package_details(&read(first)?)?;
+        let second = read(second)?;
+        let (admitted, end) = noting_moved_tree(reread_until, async {
+            acquired.admit_package_details(&second)
+        })
+        .await;
+        assert_eq!(end, ended);
+        assert_eq!(admitted.is_ok(), ended == AttemptEnd::Answered);
+        assert!(Arc::ptr_eq(&acquired.installed[first.id()?], first));
+    }
+    Ok(())
 }

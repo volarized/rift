@@ -77,6 +77,8 @@ pub(crate) const INDEX_CAPTURE_ATTEMPTS_MAX: usize = 3;
 /// exact path so acceptance can decide whether index-owned configuration changed.
 #[derive(Debug, Default)]
 pub(crate) struct PendingWork {
+    /// The collection turn the rebuild of this work runs on.
+    turn: RebuildTurn,
     paths: BTreeSet<ProjectPath>,
     whole_workspace: bool,
     /// The files events named while the whole workspace is asked for, or before it was. Their
@@ -113,6 +115,16 @@ impl PendingWork {
     /// Whether this observation asks for every visible file to be read again.
     pub(crate) const fn covers_whole_workspace(&self) -> bool {
         self.whole_workspace
+    }
+
+    /// The turn a rebuild of this work asks for first: work that does not ask for the whole
+    /// workspace is an edit, until its capture finds that it needs a whole index.
+    const fn first_turn(&self) -> RebuildTurn {
+        if self.whole_workspace {
+            RebuildTurn::Comparison
+        } else {
+            RebuildTurn::Edit
+        }
     }
 
     /// Whether this observation names files and asks for no more than them.
@@ -228,6 +240,23 @@ impl PendingWork {
         self.requested_by_read |= other.requested_by_read;
         self.commit = self.commit.take().or(other.commit);
     }
+}
+
+/// The collection turn a rebuild runs on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RebuildTurn {
+    /// A turn a waiting read withholds unless a request waits on this workspace. The rebuild
+    /// may build a whole index on it.
+    #[default]
+    Whole,
+    /// The turn of an edit, which no waiting read withholds. A rebuild that needs a whole
+    /// index gives it back; see [`WorkspaceCandidate::NeedsWhole`].
+    Edit,
+    /// The turn of an edit when a read waits as it is granted, and [`Self::Whole`] otherwise.
+    Comparison,
+    /// As [`Self::Whole`], after a comparison of the whole workspace on the turn given back
+    /// found that named files do not reach the tree: the rebuild does not compare again.
+    Compared,
 }
 
 /// One rebuild's inputs: the observation it answers, and the publication it may share
@@ -405,6 +434,14 @@ impl PublishedWorkspace {
         selected.preparation = None;
         selected.source_policy = None;
         selected
+    }
+
+    /// Whether this publication answers from the files of a commit, not from those of the
+    /// working tree.
+    pub(crate) fn serves_commit(&self) -> bool {
+        self.reads
+            .served_revision()
+            .is_ok_and(|served| served.git_revision().is_some())
     }
 
     pub(crate) fn workspace_map(&self) -> &WorkspaceMap {
@@ -870,6 +907,59 @@ fn write_published(
     state
 }
 
+/// One writer's hold on the publication; see [`enter_publication`].
+struct PublicationEntry<'entry, Answer> {
+    state: rift_tracing::Held<tokio::sync::RwLockWriteGuard<'entry, IndexState>>,
+    pending: std::sync::MutexGuard<'entry, PendingWork>,
+    writer: std::sync::MutexGuard<'entry, ()>,
+    observed_epoch: u64,
+    answer: Answer,
+}
+
+/// Takes the publication lane and the published snapshot's write lock for one writer, with
+/// what `compare` answered for the work pending in the lane and the epoch observed.
+///
+/// No writer waits for the snapshot inside the lane. A read that queued for the snapshot
+/// holds its place before it runs again, and requests and the supervisor enter the lane on
+/// the threads that run it. A snapshot that is not free is therefore waited for outside the
+/// lane.
+///
+/// What is observed during that wait counts as observed after the publication: `compare` is
+/// not asked again, so no read waits for its files, and the observation stays pending under
+/// an epoch past the answer's. The entry holds the epoch observed last, so a writer knows
+/// that it publishes behind it. An event of the watch waits for the writer: the publication
+/// replaced may not include the file it names.
+///
+/// The writers take turns, so nothing is published between the answer and its publication,
+/// and a writer that holds the snapshot waits in the lane for an observation at most, never
+/// for the comparison of another writer.
+///
+/// Blocks its thread, so it runs on a blocking one.
+fn enter_publication<'entry, Answer>(
+    validation: &'entry IndexValidation,
+    published: &'entry RwLock<IndexState>,
+    compare: impl FnOnce(&PendingWork, u64) -> Answer,
+) -> PublicationEntry<'entry, Answer> {
+    let writer = validation.locked_writer();
+    let pending = validation.locked_pending();
+    let answer = compare(&pending, validation.observed_epoch());
+    let free = rift_tracing::lock(PUBLISHED_SNAPSHOT_LOCK).try_acquire(|| published.try_write());
+    let (state, pending) = if let Ok(state) = free {
+        (state, pending)
+    } else {
+        drop(pending);
+        let state = write_published(published);
+        (state, validation.locked_pending())
+    };
+    PublicationEntry {
+        state,
+        pending,
+        writer,
+        observed_epoch: validation.observed_epoch(),
+        answer,
+    }
+}
+
 /// Takes the published snapshot's read lock, recorded as the lock
 /// [`PUBLISHED_SNAPSHOT_LOCK`] in shared mode: a read that waits behind a held or queued
 /// write records that wait and the time the read stays held.
@@ -1036,12 +1126,14 @@ pub(crate) struct IndexValidation {
     /// The pending rebuild a read already waited out before it answered stale.
     stale_fallback: SyncMutex<Option<StaleFallback>>,
     read_asks: SyncMutex<ReadAsks>,
-    /// When the last read passed the index gate; none before the first one.
-    last_read: SyncMutex<Option<Instant>>,
     /// The publication linearization point, holding the work the next rebuild owes.
     /// Observation and publication both take it, so a path observed between a rebuild's
     /// capture and its publication cannot be lost.
     pub(crate) publication_lane: SyncMutex<PendingWork>,
+    /// Keeps the writers of the publication in turn, and an event of the watch from being
+    /// classified while one of them waits; see [`enter_publication`]. Entered before the
+    /// publication lane, by a writer on a blocking thread and by the watch on its own.
+    publication_writer: SyncMutex<()>,
     paths_max: usize,
     /// Whether this validation serves reads. A one-shot sync serves none: it prepares no
     /// read and starts no dependency context read, whose probes nothing would wait for.
@@ -1148,17 +1240,45 @@ impl IndexSupervisorContext {
         .await
     }
 
-    /// As [`Self::collection_turn`], at background priority: the tick of a workspace no
-    /// read reached keeps no place ahead of a worktree that is read.
-    pub(crate) async fn background_collection_turn(&self) -> Option<CollectionTurn> {
-        self.lanes
-            .gate
-            .turn(
-                &self.root,
-                crate::collection_gate::CollectionPriority::Background,
-                &self.validation.cancellation,
-            )
-            .await
+    /// As [`Self::collection_turn`], for a rebuild on `turn`.
+    async fn rebuild_turn(&self, turn: RebuildTurn) -> Option<CollectionTurn> {
+        match turn {
+            RebuildTurn::Whole | RebuildTurn::Compared => self.collection_turn().await,
+            RebuildTurn::Edit => {
+                let gate = &self.lanes.gate;
+                gate.edit_turn(
+                    &self.root,
+                    gate.priority(&self.root),
+                    &self.validation.cancellation,
+                )
+                .await
+            }
+            RebuildTurn::Comparison => {
+                let gate = &self.lanes.gate;
+                gate.comparison_turn(
+                    &self.root,
+                    gate.priority(&self.root),
+                    &self.validation.cancellation,
+                )
+                .await
+            }
+        }
+    }
+
+    /// The part of this context a background check needs. It holds no lane a publication
+    /// feeds, so a check that ends after the supervisor keeps none of them open.
+    fn for_check(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            limits: self.limits,
+            published: Arc::clone(&self.published),
+            validation: Arc::clone(&self.validation),
+            lanes: self.lanes.clone(),
+            population: None,
+            lexical: None,
+            context_reader: Arc::clone(&self.context_reader),
+            peers: None,
+        }
     }
 }
 
@@ -1476,8 +1596,8 @@ impl IndexValidation {
                 superseded_epoch: AtomicU64::new(0),
                 stale_fallback: SyncMutex::new(None),
                 read_asks: SyncMutex::default(),
-                last_read: SyncMutex::new(None),
                 publication_lane: SyncMutex::new(PendingWork::default()),
+                publication_writer: SyncMutex::default(),
                 paths_max,
                 serves_reads,
                 initial_preparation: SyncMutex::new(None),
@@ -1497,22 +1617,6 @@ impl IndexValidation {
             }),
             receiver,
         )
-    }
-
-    /// Records that a read reached the index now.
-    pub(crate) fn mark_read(&self) {
-        *self
-            .last_read
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
-    }
-
-    /// Whether no read reached the index within the last `window`.
-    pub(crate) fn unread_for(&self, window: Duration) -> bool {
-        self.last_read
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_none_or(|read| read.elapsed() >= window)
     }
 
     /// Gives the supervisor the one preparation created for this workspace.
@@ -1579,18 +1683,18 @@ impl IndexValidation {
         published: &PublishedWorkspace,
     ) {
         if self.local_views.set(views).is_ok() {
-            self.publish_local_views(published);
+            self.bound_local_views(published);
         }
     }
 
-    fn publish_local_views(&self, published: &PublishedWorkspace) {
+    fn bound_local_views(&self, published: &PublishedWorkspace) {
         if let Some(views) = self.local_views.get().and_then(|views| views.get()) {
             let limits = published.configuration.is_accepted().then(|| {
                 rift_server::RetainedViewLimits::from(
                     &published.configuration.search_configuration().query,
                 )
             });
-            views.publish_current(&published.reads, limits);
+            views.accept_limits(limits);
         }
     }
 
@@ -1907,6 +2011,13 @@ impl IndexValidation {
         drop(publication);
     }
 
+    /// Takes the turn of a writer of the publication; see [`enter_publication`].
+    fn locked_writer(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publication_writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Enters the publication lane, taking the pending work it guards.
     fn locked_pending(&self) -> std::sync::MutexGuard<'_, PendingWork> {
         self.publication_lane
@@ -1998,6 +2109,12 @@ impl IndexValidation {
     /// Returns latest filesystem-event epoch.
     pub(crate) fn observed_epoch(&self) -> u64 {
         self.observed_epoch.load(Ordering::SeqCst)
+    }
+
+    /// The latest observed epoch, for a lane that prepares reads; `None` in a process that
+    /// serves none.
+    pub(crate) fn observed_by_reads(&self) -> Option<Arc<AtomicU64>> {
+        self.serves_reads.then(|| Arc::clone(&self.observed_epoch))
     }
 
     /// Latest capture superseded after this publication was built, if any.
@@ -2152,8 +2269,8 @@ impl IndexValidation {
             .published
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Account for the incoming publication before a reader can resolve it.
-        self.publish_local_views(published);
+        // The bounds of the incoming publication hold before a reader can resolve it.
+        self.bound_local_views(published);
         *current = Some(Arc::clone(published));
     }
 
@@ -2162,7 +2279,10 @@ impl IndexValidation {
     /// promises to cover them.
     ///
     /// The event counts into `watch.events` under its kind and the route it took.
+    ///
+    /// Waits for a writer of the publication, so it runs on the thread of the watch.
     fn observe_event(&self, roots: &WatchRoots, event: &Event) -> Result<Option<u64>, RiftError> {
+        let writer = self.locked_writer();
         let mut publication = self.locked_pending();
         let impact = watch_event_impact(roots, self, event);
         let route = impact.route();
@@ -2201,6 +2321,7 @@ impl IndexValidation {
             }
         };
         drop(publication);
+        drop(writer);
         result
     }
 
@@ -3531,6 +3652,12 @@ pub(crate) enum WorkspaceCandidate {
         /// What this candidate replaced, in the shape the lexical index consumes.
         change_set: ChangeSet,
     },
+    /// The rebuild runs on the turn of an edit and needs a whole index. The capture built
+    /// nothing.
+    NeedsWhole {
+        /// Whether the capture compared the whole workspace to find that out.
+        compared: bool,
+    },
     /// Configuration moved during capture.
     ConfigurationChanged,
     /// An observation made while the capture ran asks for the whole workspace and names no
@@ -3643,6 +3770,23 @@ struct RebaseTarget<'request> {
 }
 
 impl<'request> RebaseTarget<'request> {
+    /// The base a capture that is whole anyway takes: the one the main checkout offered last.
+    /// An edit does not wait for one, and neither does one of the index configuration: it lays
+    /// none of the files it holds over that base.
+    fn of_whole_capture(
+        request: &'request RebuildRequest,
+        configuration: &ConfigurationState,
+    ) -> Option<Self> {
+        let previous = request.previous.as_deref()?;
+        if previous
+            .configuration
+            .index_configuration_differs(configuration)
+        {
+            return None;
+        }
+        Self::recorded(request).or_else(|| Self::recorded_for_whole_index(request))
+    }
+
     /// The target recorded for the worktree whose rebuild `request` describes, when its
     /// publication lies over another base.
     fn recorded(request: &'request RebuildRequest) -> Option<Self> {
@@ -3744,23 +3888,15 @@ fn build_workspace_candidate_with_cache(
     );
     let configuration = ConfigurationState::accept(root);
     let change_set = request.change_set(root, &configuration);
-    // A capture that is whole anyway takes the base the main checkout offered last. An edit
-    // does not wait for one, and neither does one of the index configuration: it lays none of
-    // the files it holds over that base.
-    let shares_files = request.previous.as_deref().is_some_and(|previous| {
-        !previous
-            .configuration
-            .index_configuration_differs(&configuration)
-    });
-    let rebase = (shares_files && matches!(change_set, ChangeSet::Full))
-        .then(|| {
-            RebaseTarget::recorded(request)
-                .or_else(|| RebaseTarget::recorded_for_whole_index(request))
-        })
+    let rebase = matches!(change_set, ChangeSet::Full)
+        .then(|| RebaseTarget::of_whole_capture(request, &configuration))
         .flatten();
     let running = RunningCapture::new(request);
     let cancelled = || request.cancellation.is_cancelled() || running.is_superseded();
-    let named = if matches!(change_set, ChangeSet::Full) && rebase.is_none() {
+    let compares = matches!(change_set, ChangeSet::Full)
+        && rebase.is_none()
+        && request.work.turn != RebuildTurn::Compared;
+    let named = if compares {
         named_changes(root, limits, request, &configuration, &cancelled)
     } else {
         Ok(None)
@@ -3781,6 +3917,9 @@ fn build_workspace_candidate_with_cache(
         ),
         None => (change_set, Cow::Borrowed(&request.work.paths), None),
     };
+    if matches!(change_set, ChangeSet::Full) && request.work.turn == RebuildTurn::Edit {
+        return Ok(WorkspaceCandidate::NeedsWhole { compared: compares });
+    }
     let captured = match &change_set {
         ChangeSet::Full => {
             let sharing = match request.previous.as_deref() {
@@ -4317,21 +4456,54 @@ pub(crate) fn populate_search(published: &PublishedWorkspace, serves_reads: bool
     }
 }
 
-/// Builds the tables the first edit over `published` asks for, on the blocking pool, so that
-/// edit does not wait for them. They belong to the index that holds every file, which the
-/// edits over it share: behind each of those nothing is left to build.
-async fn prepare_edits(published: Arc<PublishedWorkspace>) {
-    let index = whole_index_beneath(&published);
+/// Builds what the next query and the next edit over `published` ask for, on the blocking pool,
+/// so neither waits for it.
+///
+/// The query reads the symbol view. An edit replaces it, so none is built once `observed`, the
+/// latest observed epoch, passed the publication, or once nobody else holds the publication.
+///
+/// The edit reads tables of the index that holds every file, and so does a read of the edges
+/// of a symbol. The edits over that index share them: behind each of those nothing is left to
+/// build. `prepare_tables` makes them, on a thread this does not wait for: they take long after
+/// a first build, and the view of an edit published meanwhile is built beside them. A question
+/// or an edit that comes before a table is done waits for the rest of that table.
+async fn prepare_behind(
+    published: Arc<PublishedWorkspace>,
+    observed: Arc<AtomicU64>,
+    prepare_tables: impl FnOnce(&rift_index::WorkspaceIndex) + Send + 'static,
+) {
+    let index = published.reads.workspace_index_handle();
+    let whole = whole_index_beneath(&published);
+    let epoch = published.epoch;
+    let retired = Arc::downgrade(&published);
     drop(published);
-    if index.edits_prepared() {
+    if !(whole.edits_prepared() && whole.uses_prepared() && whole.counts_prepared()) {
+        drop(tokio::task::spawn_blocking(move || prepare_tables(&whole)));
+    }
+    if index.view_prepared() {
         return;
     }
     let _ = tokio::task::spawn_blocking(move || {
-        rift_tracing::traced!(component = "index", operation = "index.prepare_edits", {
-            index.prepare_edits();
+        rift_tracing::traced!(component = "index", operation = "index.prepare_view", {
+            index.prepare_view(&|| {
+                observed.load(Ordering::SeqCst) > epoch || retired.strong_count() == 0
+            });
         });
     })
     .await;
+}
+
+/// Builds the tables of `whole` that [`prepare_behind`] names, those asked for soonest first:
+/// an edit asks within its build, a question about a symbol after it, and the counts are for
+/// the recorded totals alone.
+fn prepare_tables(whole: &rift_index::WorkspaceIndex) {
+    rift_tracing::traced!(component = "index", operation = "index.prepare_edits", {
+        whole.prepare_edits();
+    });
+    rift_tracing::traced!(component = "index", operation = "index.prepare_uses", {
+        whole.prepare_uses();
+    });
+    let _ = whole.static_use_count();
 }
 
 /// Writes one `warn` record counting the files `published` warns about, by kind, or none
@@ -4439,6 +4611,11 @@ impl LexicalWrite {
             Self::Change(change) => change.is_empty(),
             Self::Paths(paths) => paths.is_empty(),
         }
+    }
+
+    /// Whether this write covers the whole tree.
+    const fn is_whole(&self) -> bool {
+        matches!(self, Self::Whole | Self::Refresh)
     }
 
     /// The write's form, as a record names it.
@@ -4707,6 +4884,8 @@ struct LexicalBacklog {
     held: Option<LexicalCommit>,
     /// The tree revisions the running write answers for, while one runs.
     running: Vec<String>,
+    /// Whether the running write covers the whole tree, while one runs.
+    running_whole: bool,
     /// Why the store missed a commit, while it has. The next write then compares every file
     /// its publication holds with the file keys the store recorded.
     whole_owed: Option<String>,
@@ -4744,6 +4923,7 @@ impl LexicalBacklog {
         let commit = self.held.take()?;
         let whole_owed = self.whole_owed.take().is_some();
         self.running = commit.answers.iter().cloned().collect();
+        self.running_whole = whole_owed || commit.write.is_whole();
         self.held_since = None;
         self.running_since = Some(Instant::now());
         self.running_part = None;
@@ -4753,8 +4933,19 @@ impl LexicalBacklog {
     /// Records that the running write ended, success or failure.
     fn end_running(&mut self) {
         self.running.clear();
+        self.running_whole = false;
         self.running_since = None;
         self.running_part = None;
+    }
+
+    /// Whether a write of the whole tree runs, is held, or is owed.
+    fn whole_unwritten(&self) -> bool {
+        self.running_whole
+            || self.whole_owed.is_some()
+            || self
+                .held
+                .as_ref()
+                .is_some_and(|commit| commit.write.is_whole())
     }
 
     /// Records that the store missed a commit for the reason `cause` renders, so the next
@@ -4976,6 +5167,8 @@ impl LexicalLane {
         let _ = self.queue.counts_target.set(IndexCountsTarget {
             directory,
             election,
+            #[cfg(test)]
+            held: None,
         });
     }
 
@@ -5077,6 +5270,12 @@ impl LexicalLane {
         self.queue.locked().report_of(tree_revision)
     }
 
+    /// Whether a write of the whole tree runs, is held, or is owed: the store then lacks
+    /// rows of any number of files for as long as that write takes.
+    pub(crate) fn whole_unwritten(&self) -> bool {
+        self.queue.locked().whole_unwritten()
+    }
+
     /// Whether the trigram batches have indexed every row handed to the lane.
     pub(crate) fn trigrams_ready(&self) -> bool {
         self.queue.locked().trigrams_ready
@@ -5141,12 +5340,53 @@ struct LexicalTask<Store> {
 struct IndexCountsTarget {
     directory: PathBuf,
     election: Option<Weak<crate::ElectionGuard>>,
+    /// Holds the counting until a test sends or drops the other end.
+    #[cfg(test)]
+    held: Option<Arc<SyncMutex<std::sync::mpsc::Receiver<()>>>>,
 }
 
-async fn write_published_counts(
-    target: IndexCountsTarget,
-    counts: crate::index_management::IndexCounts,
-) {
+#[cfg(test)]
+impl IndexCountsTarget {
+    fn wait_while_held(&self) {
+        if let Some(held) = &self.held {
+            let _ = held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+        }
+    }
+}
+
+/// The counts of one publication, and where they are recorded, while they are made.
+type CountedPublication =
+    tokio::task::JoinHandle<(IndexCountsTarget, crate::index_management::IndexCounts)>;
+
+/// Counts the symbols and edges of `reads` on the blocking pool, beside the write that
+/// commits them.
+fn count_published(target: IndexCountsTarget, reads: Arc<ReadService>) -> CountedPublication {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        target.wait_while_held();
+        let counts = crate::index_management::IndexCounts::capture(&reads);
+        (target, counts)
+    })
+}
+
+/// Writes the counts once they are made. A count or a write that failed is a warning: the
+/// commit stands without it.
+async fn write_published_counts(counted: CountedPublication) {
+    let (target, counts) = match counted.await {
+        Ok(counted) => counted,
+        Err(error) => {
+            rift_tracing::warn!(
+                component = "search",
+                operation = "search.commit",
+                %error,
+                "could not count the indexed symbols and edges"
+            );
+            return;
+        }
+    };
     let election = match target.election {
         Some(guard) => {
             let Some(guard) = guard.upgrade() else { return };
@@ -5220,18 +5460,17 @@ impl<Store: LexicalStore> LexicalTask<Store> {
             phase = "start",
             "lexical commit committing"
         );
-        let counts = self.queue.counts_target.get().map(|target| {
-            (
-                target.clone(),
-                crate::index_management::IndexCounts::capture(&commit.published.reads),
-            )
-        });
+        let counted = self
+            .queue
+            .counts_target
+            .get()
+            .map(|target| count_published(target.clone(), Arc::clone(&commit.published.reads)));
         let outcome = self.transaction(commit, whole_owed, repository_base).await;
         let next_base = outcome.is_ok().then_some(revision);
         // A refused commit already recorded its cause, which the store is now owed.
         if outcome.is_ok() {
-            if let Some((target, counts)) = counts {
-                write_published_counts(target, counts).await;
+            if let Some(counted) = counted {
+                write_published_counts(counted).await;
             }
             rift_tracing::info!(
                 component = "search",
@@ -5696,9 +5935,9 @@ fn record_commit_failure(tree_revision: &str, form: &'static str, error: &RiftEr
 }
 
 /// The population lane: one long-lived task that reports each publication's chunked files
-/// and, in a process that serves reads, prepares the first edit over it, and the handle a
-/// caller hands one publication to. The lane runs one pass per publication on its own task,
-/// so no request and no startup step awaits a pass.
+/// and, in a process that serves reads, prepares the next query and the next edit over it,
+/// and the handle a caller hands one publication to. The lane runs one pass per publication on
+/// its own task, so no request, no edit and no startup step awaits a pass.
 ///
 /// Requests coalesce. The channel holds exactly one publication, so a request landing while
 /// an earlier one still waits overwrites it, and the lane always runs the newest tree it
@@ -5707,7 +5946,15 @@ fn record_commit_failure(tree_revision: &str, form: &'static str, error: &RiftEr
 /// there would keep the whole index of the former base until the next edit.
 #[derive(Clone, Debug)]
 pub(crate) struct PopulationLane {
-    publications: Arc<watch::Sender<Option<Arc<PublishedWorkspace>>>>,
+    publications: Arc<watch::Sender<Option<PopulationRequest>>>,
+}
+
+/// One publication the population lane owes a pass.
+#[derive(Debug)]
+struct PopulationRequest {
+    published: Arc<PublishedWorkspace>,
+    /// Whether its chunked files are still to be reported.
+    owes_report: bool,
 }
 
 impl PopulationLane {
@@ -5715,8 +5962,11 @@ impl PopulationLane {
     ///
     /// The task ends when the server does. It races the same cancellation token the index
     /// supervisor runs under, which the last server clone's drop guard cancels.
-    pub(crate) fn spawn(cancellation: CancellationToken, serves_reads: bool) -> Self {
-        let (publications, mut requests) = watch::channel::<Option<Arc<PublishedWorkspace>>>(None);
+    ///
+    /// `observed` is the latest observed epoch of a process that serves reads, and `None` in
+    /// one that serves none.
+    pub(crate) fn spawn(cancellation: CancellationToken, observed: Option<Arc<AtomicU64>>) -> Self {
+        let (publications, mut requests) = watch::channel::<Option<PopulationRequest>>(None);
         let publications = Arc::new(publications);
         let waiting = Arc::downgrade(&publications);
         tokio::spawn(async move {
@@ -5737,12 +5987,18 @@ impl PopulationLane {
                     false
                 });
                 drop(publications);
-                let Some(published) = requested else {
+                let Some(PopulationRequest {
+                    published,
+                    owes_report,
+                }) = requested
+                else {
                     continue;
                 };
-                populate_search(&published, serves_reads);
-                if serves_reads {
-                    prepare_edits(published).await;
+                if owes_report {
+                    populate_search(&published, observed.is_some());
+                }
+                if let Some(observed) = &observed {
+                    prepare_behind(published, Arc::clone(observed), prepare_tables).await;
                 }
             }
         });
@@ -5759,7 +6015,25 @@ impl PopulationLane {
     /// written. That is a debug line rather than a caller's failure, because the work this
     /// publication came from already landed.
     pub(crate) fn request(&self, published: Arc<PublishedWorkspace>) {
-        if published.preparation.is_some() {
+        self.hand(PopulationRequest {
+            published,
+            owes_report: true,
+        });
+    }
+
+    /// Hands on a publication that an observation without a change stamped with its epoch.
+    ///
+    /// The pass before it built no symbol view when that observation was already made. The
+    /// files were reported then, or are by the pass this one takes the place of.
+    fn request_unchanged(&self, published: Arc<PublishedWorkspace>) {
+        self.hand(PopulationRequest {
+            published,
+            owes_report: false,
+        });
+    }
+
+    fn hand(&self, mut request: PopulationRequest) {
+        if request.published.preparation.is_some() {
             return;
         }
         if self.publications.is_closed() {
@@ -5770,12 +6044,14 @@ impl PopulationLane {
             );
             return;
         }
-        let epoch = published.epoch;
         self.publications.send_if_modified(|waiting| {
-            if waiting.as_ref().is_some_and(|held| held.epoch > epoch) {
-                return false;
+            if let Some(held) = waiting {
+                if held.published.epoch > request.published.epoch {
+                    return false;
+                }
+                request.owes_report |= held.owes_report;
             }
-            *waiting = Some(published);
+            *waiting = Some(request);
             true
         });
     }
@@ -5788,7 +6064,7 @@ pub(crate) enum RebuildOutcome {
     Published,
     /// Every path the observation named already held the bytes the publication holds,
     /// under the same configuration: nothing was built, the publication now carries the
-    /// observation's epoch, and nothing is handed to the lanes.
+    /// observation's epoch, and only the population lane is handed it, for its symbol view.
     Unchanged,
     /// New observation invalidated candidate before publication.
     Superseded,
@@ -5799,9 +6075,9 @@ pub(crate) enum RebuildOutcome {
 
 /// Owns native watcher and reconciles coalesced invalidations until shutdown.
 ///
-/// Each turn runs a due background validation, then the rebuild pending work owes. On the
-/// turn after a superseded rebuild the owed rebuild runs first and the validation takes
-/// the following turn; `BackgroundValidation::rebuild_runs_first` bounds that order.
+/// Each turn runs the rebuild pending work owes. A due background check starts on a turn and
+/// runs beside the following ones, so no edit waits for it; what it finds is observed as an
+/// event of the watcher is.
 ///
 /// A published rebuild hands its snapshot to the population lane, then moves on to the
 /// next batch. The supervisor awaiting a pass itself
@@ -6580,8 +6856,12 @@ fn publish_dependency_context_after(
             let Some(validation) = owner.upgrade() else {
                 return;
             };
-            let lane = validation.locked_pending();
-            let mut state = write_published(&published);
+            let PublicationEntry {
+                mut state,
+                pending: lane,
+                writer,
+                ..
+            } = enter_publication(&validation, &published, |_, _| ());
             let previous = Arc::clone(&state.current);
             let awaited = !validation.cancellation.is_cancelled()
                 && previous.preparation.is_none()
@@ -6589,6 +6869,7 @@ fn publish_dependency_context_after(
             if awaited && !awaits_same_context(&previous, &pending) {
                 drop(state);
                 drop(lane);
+                drop(writer);
                 drop(validation);
                 pending = previous;
                 continue;
@@ -6634,6 +6915,7 @@ fn publish_dependency_context_after(
             drop(reading);
             drop(state);
             drop(lane);
+            drop(writer);
             if let Some(answer) = answer {
                 validation.changed.notify_waiters();
                 rift_tracing::info!(
@@ -6718,38 +7000,40 @@ fn publish_preparation(
     lexical: Option<LexicalHandoff>,
     selection_moved: bool,
 ) -> RebuildOutcome {
-    let mut pending = validation.locked_pending();
-    let observed_epoch = validation.observed_epoch();
     let complete = candidate.preparation.is_none();
-    // Owed a whole capture, which this publication stands behind and never answers.
-    let owed_whole = selection_moved || (complete && pending.is_unscoped());
-    if (pending.is_unscoped() && !complete)
-        || candidate.configuration.file_state != configuration_file_state(root)
-    {
-        trace_preparation_superseded(candidate.epoch, observed_epoch, &pending);
-        drop(pending);
-        return RebuildOutcome::Superseded;
-    }
-    let answer = if owed_whole {
-        // The same build-path proof every other answer starts with.
-        let cancelled = || validation.cancellation.is_cancelled();
-        matches!(
-            captured_build_paths_match(root, &candidate.reads, &cancelled),
-            Ok(true)
-        )
-        .then(|| Arc::clone(candidate))
-    } else {
-        answered_candidate(root, candidate, &pending, observed_epoch, &|| {
-            validation.cancellation.is_cancelled()
-        })
-        .publication(candidate)
-    };
+    let cancelled = || validation.cancellation.is_cancelled();
+    let PublicationEntry {
+        mut state,
+        mut pending,
+        writer: _writer,
+        observed_epoch,
+        answer: (owed_whole, answer),
+    } = enter_publication(validation, published, |pending, observed_epoch| {
+        // Owed a whole capture, which this publication stands behind and never answers.
+        let owed_whole = selection_moved || (complete && pending.is_unscoped());
+        let answer = if (pending.is_unscoped() && !complete)
+            || candidate.configuration.file_state != configuration_file_state(root)
+        {
+            None
+        } else if owed_whole {
+            // The same build-path proof every other answer starts with.
+            matches!(
+                captured_build_paths_match(root, &candidate.reads, &cancelled),
+                Ok(true)
+            )
+            .then(|| Arc::clone(candidate))
+        } else {
+            answered_candidate(root, candidate, pending, observed_epoch, &cancelled)
+                .publication(candidate)
+        };
+        (owed_whole, answer)
+    });
     let Some(answer) = answer else {
+        drop(state);
         trace_preparation_superseded(candidate.epoch, observed_epoch, &pending);
         drop(pending);
         return RebuildOutcome::Superseded;
     };
-    let mut state = write_published(published);
     if validation.cancellation.is_cancelled() {
         return RebuildOutcome::Cancelled;
     }
@@ -6891,6 +7175,20 @@ async fn run_index_supervisor_loop(
     }
 }
 
+/// Hands the current publication to the population lane, after a rebuild that published it or
+/// that found it `Unchanged`.
+async fn hand_to_population(context: &IndexSupervisorContext, outcome: RebuildOutcome) {
+    let (current, _) = read_published(&context.published).await.snapshot();
+    let Some(lane) = context.population.as_ref() else {
+        return;
+    };
+    if outcome == RebuildOutcome::Unchanged {
+        lane.request_unchanged(current);
+    } else {
+        lane.request(current);
+    }
+}
+
 /// The supervisor's work: background preparation, the initial publication, then one
 /// rebuild per coalesced batch of invalidations until cancellation.
 async fn supervise(
@@ -6900,15 +7198,12 @@ async fn supervise(
     prepared: tokio::sync::oneshot::Sender<()>,
 ) {
     let validation = Arc::clone(&context.validation);
-    let published = Arc::clone(&context.published);
     let Some((mut background, mut version_control)) = start_background(&context).await else {
         return;
     };
     prepare_supervised(&context).await;
     // A closed receiver means the watcher task ended, which needs no start.
     let _ = prepared.send(());
-    // Whether the last rebuild turn ended superseded, so its work is owed again.
-    let mut superseded = false;
     // Whether the last turn rebuilt named files while Git held its index lock. What waits for
     // the lock is owed then, and its signal is taken.
     let mut lock_held = false;
@@ -6922,6 +7217,7 @@ async fn supervise(
             &mut version_control,
         )
         .await;
+        background.hold_large_sources(&context).await;
         let trigger = if std::mem::take(&mut lock_held) {
             background.trigger_now()
         } else {
@@ -6935,6 +7231,8 @@ async fn supervise(
             };
             trigger
         };
+        // The history fill gives way from here until this turn ends.
+        let _rebuilding = context.lanes.gate.rebuilding();
         if !wait_for_index_quiet(&validation).await {
             return;
         }
@@ -6949,19 +7247,8 @@ async fn supervise(
                 continue;
             }
         }
-        // After a superseded rebuild, the rebuild it left owed runs before a due validation.
-        let after_superseded = std::mem::take(&mut superseded);
-        let deferred =
-            lock_held || background.defers(trigger, after_superseded, validation.observed_epoch());
-        if trigger == background::Trigger::Validation
-            && !deferred
-            && let Err(error) = background.validate(&context).await
-        {
-            if validation.cancellation.is_cancelled() {
-                return;
-            }
-            publish_rebuild_failure(&context, validation.observed_epoch(), error).await;
-            continue;
+        if trigger == background::Trigger::Validation && !lock_held {
+            background.begin(&context);
         }
         // The bounded signal may remain after a timer took the work it announced.
         // Drain before taking pending work, so a later observation retains its signal.
@@ -6985,20 +7272,10 @@ async fn supervise(
         };
         let epoch = request.epoch;
         let result = rebuild_observed(&context, request, capture.clone()).await;
-        // A publication behind the observation leaves the paths it did not read owed,
-        // exactly as a superseded rebuild leaves its own.
-        superseded = matches!(result, Ok(RebuildOutcome::Superseded))
-            || validation
-                .superseded_after(read_published(&published).await.snapshot().0.epoch)
-                .is_some();
         match result {
-            Ok(RebuildOutcome::Published) => {
-                let (current, _) = read_published(&published).await.snapshot();
-                if let Some(lane) = context.population.as_ref() {
-                    lane.request(current);
-                }
+            Ok(outcome @ (RebuildOutcome::Published | RebuildOutcome::Unchanged)) => {
+                hand_to_population(&context, outcome).await;
             }
-            Ok(RebuildOutcome::Unchanged) => {}
             Ok(RebuildOutcome::Superseded) => trace_superseded(epoch, validation.observed_epoch()),
             Ok(RebuildOutcome::Cancelled) => return,
             Err(error) => {
@@ -7207,7 +7484,7 @@ async fn publish_rebuild_failure(context: &IndexSupervisorContext, epoch: u64, e
 /// publication's read service is stamped with the observation's epoch under the same
 /// linearization, so requests waiting on that epoch proceed, and the outcome is
 /// [`RebuildOutcome::Unchanged`]: nothing is recorded as a publication, and the supervisor
-/// hands nothing to the lanes.
+/// hands it to the population lane alone.
 ///
 /// A superseded candidate hands nothing to the lane. A capture superseded while it runs
 /// stops between files or at a phase boundary; see [`RunningCapture`]. That capture, and
@@ -7253,12 +7530,40 @@ pub(crate) async fn rebuild_workspace(
 
 /// Captures and publishes one rebuild, as [`rebuild_workspace`] documents; a publication
 /// records `trigger`.
-async fn rebuild_captured(
+///
+/// Work that does not ask for the whole workspace runs on the turn of an edit first, and so
+/// does work that asks for it while a read waits. When the capture finds that it needs a whole
+/// index, that turn ends and the same work is captured again on a turn that may build one.
+/// That happens once: no turn after the first is an edit's.
+async fn rebuild_captured<Capture: CaptureWorkspace + Send + 'static>(
     context: &IndexSupervisorContext,
-    request: RebuildRequest,
-    capture: impl CaptureWorkspace + Send + 'static,
+    mut request: RebuildRequest,
+    mut capture: Capture,
     trigger: &'static str,
 ) -> Result<RebuildOutcome, RiftError> {
+    request.work.turn = request.work.first_turn();
+    loop {
+        match rebuild_on_turn(context, request, capture, trigger).await? {
+            RebuildAttempt::Ended(outcome) => return Ok(outcome),
+            RebuildAttempt::NeedsWhole(again, used) => (request, capture) = (again, used),
+        }
+    }
+}
+
+/// How one attempt of [`rebuild_captured`] ended.
+enum RebuildAttempt<Capture> {
+    Ended(RebuildOutcome),
+    /// The request to capture again on the turn its work names, with the capture it runs.
+    NeedsWhole(RebuildRequest, Capture),
+}
+
+/// Captures and publishes `request` on the turn its work names.
+async fn rebuild_on_turn<Capture: CaptureWorkspace + Send + 'static>(
+    context: &IndexSupervisorContext,
+    mut request: RebuildRequest,
+    capture: Capture,
+    trigger: &'static str,
+) -> Result<RebuildAttempt<Capture>, RiftError> {
     let epoch = request.epoch;
     let root = context.root.clone();
     let limits = context.limits;
@@ -7267,9 +7572,16 @@ async fn rebuild_captured(
     // One turn covers the capture and its publication. Each blocking closure keeps its
     // own share, so a cancelled caller that stops waiting leaves the turn with the
     // closure that still runs.
-    let Some(turn) = context.collection_turn().await else {
-        return Ok(RebuildOutcome::Cancelled);
+    let Some(turn) = context.rebuild_turn(request.work.turn).await else {
+        return Ok(RebuildAttempt::Ended(RebuildOutcome::Cancelled));
     };
+    if request.work.turn == RebuildTurn::Comparison {
+        request.work.turn = if turn.is_edit() {
+            RebuildTurn::Edit
+        } else {
+            RebuildTurn::Whole
+        };
+    }
     let turn = Arc::new(turn);
     let capture_turn = Arc::clone(&turn);
     let captured_at = match &context.peers {
@@ -7280,21 +7592,24 @@ async fn rebuild_captured(
         let complete = request.work.completes(&head);
         (head, complete)
     });
-    let captured = tokio::select! {
-        () = context.validation.cancellation.cancelled() => return Ok(RebuildOutcome::Cancelled),
+    let (captured, capture) = tokio::select! {
+        () = context.validation.cancellation.cancelled() => {
+            return Ok(RebuildAttempt::Ended(RebuildOutcome::Cancelled));
+        }
         captured = context.lanes.collection.run("filesystem index rebuild", move || {
             let _turn = capture_turn;
-            capture_rebuild_with(
+            let captured = capture_rebuild_with(
                 &root,
                 limits,
                 &captured_state,
                 &captured_validation,
                 request,
-                capture,
-            )
+                &capture,
+            )?;
+            Ok((captured, capture))
         }) => captured?,
     };
-    match captured {
+    let outcome = match captured {
         CapturedRebuild::Candidate {
             published,
             change_set,
@@ -7313,7 +7628,7 @@ async fn rebuild_captured(
                 trace_publication(epoch, trigger);
                 offer_published_base(context, captured_at).await;
             }
-            Ok(outcome)
+            outcome
         }
         CapturedRebuild::Unchanged { published, work } => {
             let unchanged = ChangeSet::Incremental(PathChanges::default());
@@ -7322,14 +7637,18 @@ async fn rebuild_captured(
                 ensure_dependency_context_read(context).await;
                 offer_published_base(context, captured_at).await;
             }
-            Ok(match outcome {
+            match outcome {
                 RebuildOutcome::Published => RebuildOutcome::Unchanged,
                 other => other,
-            })
+            }
         }
-        CapturedRebuild::Superseded => Ok(RebuildOutcome::Superseded),
-        CapturedRebuild::Cancelled => Ok(RebuildOutcome::Cancelled),
-    }
+        CapturedRebuild::NeedsWhole(again) => {
+            return Ok(RebuildAttempt::NeedsWhole(again, capture));
+        }
+        CapturedRebuild::Superseded => RebuildOutcome::Superseded,
+        CapturedRebuild::Cancelled => RebuildOutcome::Cancelled,
+    };
+    Ok(RebuildAttempt::Ended(outcome))
 }
 
 /// Tells the linked worktrees of the repository that the main checkout published, when this
@@ -7430,6 +7749,9 @@ pub(crate) enum CapturedRebuild {
         /// The observation's work, returned to the supervisor when nothing publishes.
         work: PendingWork,
     },
+    /// The rebuild ran on the turn of an edit and needs a whole index. The request asks for
+    /// the same work on a turn that may build one.
+    NeedsWhole(RebuildRequest),
     /// The observation was already superseded, a later observation superseded the capture
     /// while it ran, or configuration moved during the capture.
     Superseded,
@@ -7498,6 +7820,15 @@ pub(crate) fn capture_rebuild_with(
             published,
             change_set,
         } => (published, change_set),
+        WorkspaceCandidate::NeedsWhole { compared } => {
+            request.previous = None;
+            request.work.turn = if compared {
+                RebuildTurn::Compared
+            } else {
+                RebuildTurn::Whole
+            };
+            return Ok(CapturedRebuild::NeedsWhole(request));
+        }
         WorkspaceCandidate::ConfigurationChanged => {
             let _ = validation.observe_whole_workspace();
             return Ok(CapturedRebuild::Superseded);
@@ -7626,13 +7957,18 @@ pub(crate) fn publish_rebuild_after(
     lexical: Option<LexicalHandoff>,
     after_state_lock: impl FnOnce(),
 ) -> RebuildOutcome {
-    let publication = validation.locked_pending();
-    let observed_epoch = validation.observed_epoch();
-    let candidate = answered_candidate(root, candidate, &publication, observed_epoch, &|| {
-        validation.cancellation.is_cancelled()
-    })
-    .publication(candidate);
-    let mut state = write_published(published);
+    let PublicationEntry {
+        mut state,
+        pending: publication,
+        writer: _writer,
+        observed_epoch,
+        answer: candidate,
+    } = enter_publication(validation, published, |pending, observed_epoch| {
+        answered_candidate(root, candidate, pending, observed_epoch, &|| {
+            validation.cancellation.is_cancelled()
+        })
+        .publication(candidate)
+    });
     after_state_lock();
     if validation.cancellation.is_cancelled() {
         drop(state);
@@ -7810,13 +8146,20 @@ pub(crate) fn record_rebuild_failure(
     epoch: u64,
     error: RiftError,
 ) -> bool {
-    let publication = validation.locked_pending();
-    let observed_epoch = validation.observed_epoch();
-    let recorded = write_published(published).record_failure(epoch, observed_epoch, error);
+    let PublicationEntry {
+        mut state,
+        pending: publication,
+        writer,
+        observed_epoch,
+        ..
+    } = enter_publication(validation, published, |_, _| ());
+    let recorded = state.record_failure(epoch, observed_epoch, error);
+    drop(state);
     if recorded {
         validation.forget_stale_fallback();
     }
     drop(publication);
+    drop(writer);
     if recorded {
         validation.forget_read_asks(observed_epoch);
     }
@@ -8544,7 +8887,9 @@ pub(crate) mod tests {
     ) -> TestResult<Arc<PublishedWorkspace>> {
         match build_workspace_candidate(root, limits, &RebuildRequest::initial(epoch))? {
             WorkspaceCandidate::Stable { published, .. } => with_read_context(root, published),
-            WorkspaceCandidate::ConfigurationChanged | WorkspaceCandidate::Superseded => {
+            WorkspaceCandidate::NeedsWhole { .. }
+            | WorkspaceCandidate::ConfigurationChanged
+            | WorkspaceCandidate::Superseded => {
                 Err("fixture configuration must remain stable".into())
             }
         }
@@ -9029,6 +9374,205 @@ pub(crate) mod tests {
         }
         assert_published_fixture(&fixture);
         assert_eq!(fixture.validation.observed_epoch(), 2);
+        Ok(())
+    }
+
+    /// Longest one step of a test that holds a publication back may take before it fails.
+    const HELD_STEP_MAX: Duration = Duration::from_secs(30);
+
+    /// Publishes `candidate` on a thread of its own and answers where its outcome arrives.
+    fn publish_beside(
+        fixture: &PublicationFixture,
+        candidate: &Arc<super::PublishedWorkspace>,
+    ) -> std::sync::mpsc::Receiver<RebuildOutcome> {
+        let (ended, outcome) = std::sync::mpsc::channel();
+        let root = fixture.root().to_path_buf();
+        let state = Arc::clone(&fixture.state);
+        let validation = Arc::clone(&fixture.validation);
+        let candidate = Arc::clone(candidate);
+        std::thread::spawn(move || {
+            ended.send(super::publish_rebuild(
+                &root,
+                &state,
+                &validation,
+                &candidate,
+            ))
+        });
+        outcome
+    }
+
+    /// Returns once a writer stands in the queue of the published snapshot: from then on no
+    /// other read gets a place.
+    fn until_a_writer_waits(state: &RwLock<IndexState>) {
+        let started = std::time::Instant::now();
+        while state.try_read().is_ok() {
+            assert!(started.elapsed() < HELD_STEP_MAX, "no writer ever waited");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A read that queued for the published snapshot holds its place before it runs again.
+    /// Here the runtime's one thread records an observation first, while a rebuild waits for
+    /// that place: the observation gets in, the read ends, and the rebuild publishes.
+    #[test]
+    fn a_publication_that_waits_for_a_read_leaves_the_runtime_free() -> TestResult {
+        use std::sync::mpsc;
+
+        let fixture = publication_fixture()?;
+        drop(fixture.validation.take_pending());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+
+        let held = fixture.state.blocking_write();
+        let (queued, read_queued) = mpsc::channel();
+        let reading = Arc::clone(&fixture.state);
+        let read = runtime.spawn(async move {
+            let mut read = Box::pin(super::read_published(&reading));
+            std::future::poll_fn(|context| {
+                assert!(read.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            queued.send(()).expect("the test waits for the read");
+            read.await.current.epoch
+        });
+        read_queued.recv_timeout(HELD_STEP_MAX)?;
+
+        let (occupied, thread_occupied) = mpsc::channel();
+        let (observe, may_observe) = mpsc::channel::<()>();
+        let observing = Arc::clone(&fixture.validation);
+        let edited = ProjectPath::new("lib.rs")?;
+        let observation = runtime.spawn(async move {
+            occupied.send(()).expect("the test waits for the thread");
+            // Keeps the runtime's one thread, so the read cannot run.
+            may_observe
+                .recv()
+                .expect("the test lets the observation go");
+            observing.observe_read_paths([edited])
+        });
+        thread_occupied.recv_timeout(HELD_STEP_MAX)?;
+        drop(held);
+
+        let publication = publish_beside(&fixture, &fixture.after);
+        until_a_writer_waits(&fixture.state);
+        observe.send(())?;
+
+        let Ok(outcome) = publication.recv_timeout(HELD_STEP_MAX) else {
+            // The runtime's thread never comes back, so nothing may wait for it.
+            runtime.shutdown_background();
+            return Err("the rebuild waits for a read that no thread is left to run".into());
+        };
+        assert_eq!(outcome, RebuildOutcome::Published);
+        assert_eq!(
+            runtime.block_on(read)?,
+            fixture.before.epoch,
+            "the read came before the rebuild"
+        );
+        let observed = runtime.block_on(observation)??;
+        assert_eq!(observed, fixture.after.epoch + 1);
+        assert_published_fixture(&fixture);
+        Ok(())
+    }
+
+    /// An edit observed while a rebuild waits for the published snapshot stays owed after
+    /// that rebuild publishes, and a second writer publishes after the first, once.
+    #[test]
+    fn an_edit_observed_while_a_publication_waits_stays_owed() -> TestResult {
+        let fixture = publication_fixture()?;
+        drop(fixture.validation.take_pending());
+        let reading = fixture.state.blocking_read();
+        let first = publish_beside(&fixture, &fixture.after);
+        until_a_writer_waits(&fixture.state);
+
+        fs::write(fixture.root().join("lib.rs"), "pub fn later() {}\n")?;
+        let (recorded, observation) = std::sync::mpsc::channel();
+        let observing = Arc::clone(&fixture.validation);
+        let edited = ProjectPath::new("lib.rs")?;
+        let path = edited.clone();
+        std::thread::spawn(move || recorded.send(observing.observe_paths([path])));
+        let observed = observation.recv_timeout(HELD_STEP_MAX)??;
+        assert_eq!(observed, fixture.after.epoch + 1);
+
+        let later = stable_candidate(fixture.root(), observed)?;
+        let second = publish_beside(&fixture, &later);
+        assert_eq!(reading.current.epoch, fixture.before.epoch);
+        drop(reading);
+
+        assert_eq!(
+            first.recv_timeout(HELD_STEP_MAX)?,
+            RebuildOutcome::Published
+        );
+        assert_eq!(
+            fixture.validation.superseded_after(fixture.after.epoch),
+            Some(observed),
+            "the first publication says that an edit past it is owed"
+        );
+        assert_eq!(
+            second.recv_timeout(HELD_STEP_MAX)?,
+            RebuildOutcome::Published
+        );
+        let pending = fixture.validation.take_pending();
+        assert_eq!(pending.epoch, observed);
+        assert_eq!(
+            pending.work.paths().collect::<Vec<_>>(),
+            [&edited],
+            "no publication drops the edit"
+        );
+        let current = Arc::clone(&fixture.state.blocking_read().current);
+        assert_workspace_identity(&current, &later);
+        Ok(())
+    }
+
+    /// An event that arrives while a publication waits is classified after it: here only the
+    /// new configuration includes the file the event names.
+    #[test]
+    fn an_event_is_classified_after_the_publication_that_waits() -> TestResult {
+        let fixture = publication_fixture()?;
+        let root = fixture.root();
+        let ignored = root.join("ignored.rs");
+        fs::write(root.join(".gitignore"), "ignored.rs\n")?;
+        fs::write(&ignored, "pub fn ignored() {}\n")?;
+        fs::write(
+            root.join("rift.toml"),
+            "[source]\nrespect_gitignore = true\n",
+        )?;
+        let before = stable_candidate(root, fixture.after.epoch)?;
+        fixture.state.blocking_write().current = Arc::clone(&before);
+        fixture.validation.install_publication(&before);
+        fs::write(
+            root.join("rift.toml"),
+            "[source]\nrespect_gitignore = false\n",
+        )?;
+        let after = stable_candidate(root, before.epoch)?;
+        drop(fixture.validation.take_pending());
+
+        let reading = fixture.state.blocking_read();
+        let publication = publish_beside(&fixture, &after);
+        until_a_writer_waits(&fixture.state);
+        let (classified, observation) = std::sync::mpsc::channel();
+        let roots = super::WatchRoots::resolve(root)?;
+        let event =
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(ignored);
+        let observing = Arc::clone(&fixture.validation);
+        std::thread::spawn(move || classified.send(observing.observe_event(&roots, &event)));
+        assert!(
+            observation
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "the event waits for the publication"
+        );
+        drop(reading);
+
+        assert_eq!(
+            publication.recv_timeout(HELD_STEP_MAX)?,
+            RebuildOutcome::Published
+        );
+        assert_eq!(
+            observation.recv_timeout(HELD_STEP_MAX)??,
+            Some(after.epoch + 1)
+        );
         Ok(())
     }
 
@@ -10792,7 +11336,9 @@ pub(crate) mod tests {
                 published,
                 change_set,
             } => Ok((published, change_set)),
-            WorkspaceCandidate::ConfigurationChanged | WorkspaceCandidate::Superseded => {
+            WorkspaceCandidate::NeedsWhole { .. }
+            | WorkspaceCandidate::ConfigurationChanged
+            | WorkspaceCandidate::Superseded => {
                 Err("fixture configuration must remain stable".into())
             }
         }
@@ -11156,9 +11702,9 @@ pub(crate) mod tests {
                 };
                 match build_workspace_candidate(root, WorkspaceIndexLimits::default(), &whole)? {
                     WorkspaceCandidate::Stable { published, .. } => Ok((closed, published)),
-                    WorkspaceCandidate::ConfigurationChanged | WorkspaceCandidate::Superseded => {
-                        Err("the fixture stays as it is".into())
-                    }
+                    WorkspaceCandidate::NeedsWhole { .. }
+                    | WorkspaceCandidate::ConfigurationChanged
+                    | WorkspaceCandidate::Superseded => Err("the fixture stays as it is".into()),
                 }
             })();
             fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
@@ -11603,7 +12149,8 @@ pub(crate) mod tests {
                         &request,
                     )? {
                         WorkspaceCandidate::Stable { published, .. } => Ok(published),
-                        WorkspaceCandidate::ConfigurationChanged
+                        WorkspaceCandidate::NeedsWhole { .. }
+                        | WorkspaceCandidate::ConfigurationChanged
                         | WorkspaceCandidate::Superseded => {
                             Err(format!("{output}: a whole capture must publish").into())
                         }
@@ -11923,7 +12470,9 @@ pub(crate) mod tests {
                     );
                     Ok(published)
                 }
-                WorkspaceCandidate::ConfigurationChanged | WorkspaceCandidate::Superseded => {
+                WorkspaceCandidate::NeedsWhole { .. }
+                | WorkspaceCandidate::ConfigurationChanged
+                | WorkspaceCandidate::Superseded => {
                     Err("fixture configuration must remain stable".into())
                 }
             }
@@ -15188,6 +15737,53 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The store takes the write while the counting still runs, and the commit settles only
+    /// behind the counts file.
+    #[tokio::test]
+    async fn a_commit_counts_beside_its_write_and_settles_behind_the_counts_file() -> TestResult {
+        let directory = pinned_workspace()?;
+        let state = tempfile::tempdir()?;
+        let published = candidate_declaring(directory.path(), 0, "beacon")?;
+        let revision = published.reads.tree_revision().to_owned();
+        let expected = crate::index_management::IndexCounts::capture(&published.reads);
+        let double = StoreDouble::new();
+        let cancellation = CancellationToken::new();
+        let _cancel = cancellation.clone().drop_guard();
+        let lane = LexicalLane::spawn_over(
+            Arc::clone(&double),
+            super::lexical_double::UNBOUNDED,
+            WorkerLanes::isolated(2, 60_000).collection,
+            cancellation.clone(),
+            Arc::from(super::lexical_double::PRODUCT_VERSION),
+        );
+        let (counting, held) = std::sync::mpsc::channel();
+        lane.queue
+            .counts_target
+            .set(super::IndexCountsTarget {
+                directory: state.path().to_owned(),
+                election: None,
+                held: Some(Arc::new(std::sync::Mutex::new(held))),
+            })
+            .map_err(|_| "the lane has a counts target")?;
+        lane.request(change_naming_lib()?, published);
+        assert_eq!(
+            double.calls_within_bound(1).await?,
+            [("apply", revision.clone())]
+        );
+        double.release_one();
+        let file = state.path().join("index-counts.json");
+        assert!(!file.exists());
+        assert_eq!(lane.commit_state(&revision), LexicalCommitState::Committing);
+        counting.send(())?;
+        commit_state_within_bound(&lane, &revision, LexicalCommitState::Settled).await?;
+        let counts: crate::index_management::IndexCounts =
+            serde_json::from_slice(&fs::read(file)?)?;
+        assert_eq!(counts, expected);
+        cancellation.cancel();
+        ended_within_bound(&lane).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_prepared_change_owes_a_commit_when_worker_admission_is_closed() -> TestResult {
         let directory = pinned_workspace()?;
@@ -15979,6 +16575,42 @@ pub(crate) mod tests {
             LexicalCommitState::Settled,
             "nothing held, nothing running, nothing owed"
         );
+        Ok(())
+    }
+
+    /// The whole tree counts as unwritten from the hand of its write until that write landed,
+    /// and again while the store is owed one. A write of named paths never counts.
+    #[test]
+    fn a_backlog_counts_the_whole_tree_as_unwritten_until_its_write_landed() -> TestResult {
+        let directory = pinned_workspace()?;
+        let publications = declaring_publications(directory.path(), 2)?;
+        let whole = super::LexicalCommit::new(LexicalWrite::Whole, Arc::clone(&publications[0]));
+        let edit = || -> TestResult<super::LexicalCommit> {
+            Ok(super::LexicalCommit::new(
+                change_naming_lib()?,
+                Arc::clone(&publications[1]),
+            ))
+        };
+        let mut backlog = super::LexicalBacklog::default();
+        assert!(!backlog.whole_unwritten(), "nothing was handed");
+        backlog.hand(whole);
+        assert!(backlog.whole_unwritten(), "the write is held");
+        backlog.take_next().ok_or("the whole write is held")?;
+        backlog.hand(edit()?);
+        assert!(backlog.whole_unwritten(), "it runs, with an edit behind it");
+        backlog.end_running();
+        assert!(!backlog.whole_unwritten(), "only the edit is left");
+
+        backlog.take_next().ok_or("the edit is held")?;
+        assert!(!backlog.whole_unwritten(), "the edit runs");
+        backlog.end_running();
+        backlog.owe_whole("the store refused".to_owned());
+        assert!(backlog.whole_unwritten(), "the store is owed a whole write");
+        backlog.hand(edit()?);
+        backlog.take_next().ok_or("the next edit is held")?;
+        assert!(backlog.whole_unwritten(), "the edit runs as a whole write");
+        backlog.end_running();
+        assert!(!backlog.whole_unwritten());
         Ok(())
     }
 
@@ -17353,7 +17985,7 @@ pub(crate) mod tests {
     async fn the_population_lane_lets_go_of_a_publication_after_its_pass() -> TestResult {
         let directory = pinned_workspace()?;
         let cancellation = CancellationToken::new();
-        let lane = super::PopulationLane::spawn(cancellation.clone(), false);
+        let lane = super::PopulationLane::spawn(cancellation.clone(), None);
         for epoch in 0..2 {
             let published = candidate_declaring(directory.path(), epoch, "beacon")?;
             let held = Arc::downgrade(&published);
@@ -17377,7 +18009,7 @@ pub(crate) mod tests {
         let directory = pinned_workspace()?;
         let cancellation = CancellationToken::new();
         let _cancel = cancellation.clone().drop_guard();
-        let lane = super::PopulationLane::spawn(cancellation, true);
+        let lane = super::PopulationLane::spawn(cancellation, Some(Arc::default()));
         let published = candidate_declaring(directory.path(), 0, "beacon")?;
         let index = published.reads.workspace_index_handle();
         assert!(
@@ -17390,6 +18022,90 @@ pub(crate) mod tests {
             attempts
                 .next()
                 .ok_or("the lane prepares no edit over the publication")?;
+            tokio::time::sleep(LANE_POLL).await;
+        }
+        // The lane was the last to hold the publication, so no query can ask for its view.
+        assert!(!index.view_prepared());
+        Ok(())
+    }
+
+    /// A serving process builds the use directory behind the publication, before any question
+    /// about a symbol asks for it.
+    #[tokio::test]
+    async fn the_population_lane_prepares_the_first_edges_of_a_whole_index() -> TestResult {
+        let directory = pinned_workspace()?;
+        let cancellation = CancellationToken::new();
+        let _cancel = cancellation.clone().drop_guard();
+        let lane = super::PopulationLane::spawn(cancellation, Some(Arc::default()));
+        let first = candidate_declaring(directory.path(), 0, "beacon")?;
+        let whole = first.reads.workspace_index_handle();
+        assert!(!whole.uses_prepared(), "the publication waits for no table");
+        lane.request(first);
+        let mut attempts = 0..LANE_ATTEMPTS_MAX;
+        while !whole.uses_prepared() {
+            attempts
+                .next()
+                .ok_or("the lane prepares no edges over the publication")?;
+            tokio::time::sleep(LANE_POLL).await;
+        }
+        Ok(())
+    }
+
+    /// The tables of a whole index take long after a first build. The view of an edit that is
+    /// published meanwhile does not wait for them.
+    #[tokio::test]
+    async fn a_view_is_built_while_the_tables_of_the_whole_index_are_made() -> TestResult {
+        let directory = pinned_workspace()?;
+        let published = candidate_declaring(directory.path(), 0, "beacon")?;
+        let index = published.reads.workspace_index_handle();
+        let (started, making) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = tokio::sync::oneshot::channel();
+        let tables = move |whole: &rift_index::WorkspaceIndex| {
+            let _ = started.send(());
+            let _ = held.recv();
+            super::prepare_tables(whole);
+            let _ = ended.send(());
+        };
+        let pass = super::prepare_behind(Arc::clone(&published), Arc::default(), tables);
+        tokio::time::timeout(Duration::from_secs(10), pass).await?;
+        tokio::time::timeout(Duration::from_secs(10), making).await??;
+        assert!(index.view_prepared());
+        assert!(!index.edits_prepared(), "the tables are still made");
+
+        release.send(())?;
+        tokio::time::timeout(Duration::from_secs(10), end).await??;
+        assert!(index.edits_prepared() && index.uses_prepared() && index.counts_prepared());
+        Ok(())
+    }
+
+    /// The view of the current state is built behind its publication. An edit observed before
+    /// the build takes its place, until the observation turns out to change nothing.
+    #[tokio::test]
+    async fn the_population_lane_builds_the_view_of_the_current_state_only() -> TestResult {
+        let directory = pinned_workspace()?;
+        let cancellation = CancellationToken::new();
+        let _cancel = cancellation.clone().drop_guard();
+        let observed = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let lane = super::PopulationLane::spawn(cancellation, Some(Arc::clone(&observed)));
+        let published = candidate_declaring(directory.path(), 0, "beacon")?;
+        let index = published.reads.workspace_index_handle();
+        lane.request(Arc::clone(&published));
+        // The pass prepares the next edit too, and decides on the view.
+        let mut attempts = 0..LANE_ATTEMPTS_MAX;
+        while !index.edits_prepared() {
+            attempts.next().ok_or("the lane runs no pass")?;
+            tokio::time::sleep(LANE_POLL).await;
+        }
+        assert!(!index.view_prepared(), "an edit is already observed");
+
+        let unchanged = Arc::new(published.under(published.configuration.clone(), 1));
+        lane.request_unchanged(Arc::clone(&unchanged));
+        let mut attempts = 0..LANE_ATTEMPTS_MAX;
+        while !index.view_prepared() {
+            attempts
+                .next()
+                .ok_or("the lane builds no view of the current state")?;
             tokio::time::sleep(LANE_POLL).await;
         }
         Ok(())
@@ -17635,6 +18351,225 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Takes both read permits of `lanes` and queues one read behind them. Answers once it
+    /// waits.
+    async fn queued_read(
+        lanes: &WorkerLanes,
+    ) -> TestResult<(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::task::JoinHandle<Result<(), rift_server::RiftError>>,
+    )> {
+        let held = Arc::clone(&lanes.read.operations)
+            .acquire_many_owned(2)
+            .await?;
+        let read = tokio::spawn({
+            let read = lanes.read.clone();
+            async move { read.run("current workspace read", || Ok(())).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while lanes.gate.read_waits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok((held, read))
+    }
+
+    /// While a read waits for a permit, the rebuild of an edit publishes. A rebuild of a named
+    /// file that needs a whole index gives its turn back, waits for the read, and publishes
+    /// then.
+    #[tokio::test]
+    async fn a_waiting_read_withholds_an_edit_only_when_it_needs_a_whole_index() -> TestResult {
+        const STEP_MAX: Duration = Duration::from_secs(10);
+        let directory = pinned_workspace()?;
+        let source = directory.path().join("lib.rs");
+        fs::write(&source, "pub fn beacon() {}\n")?;
+        let (validation, _invalidations) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(directory.path(), 0)?,
+            failure: None,
+        }));
+        let lanes = WorkerLanes::isolated(2, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
+        let (held, read) = queued_read(&lanes).await?;
+
+        fs::write(&source, "pub fn maple() {}\n")?;
+        validation.observe_paths([ProjectPath::new("lib.rs")?])?;
+        let edit = validation.take_pending();
+        let outcome = tokio::time::timeout(
+            STEP_MAX,
+            super::rebuild_workspace(&context, edit, super::workspace_capture()),
+        )
+        .await??;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let edited = published.read().await.snapshot().0;
+        assert_eq!(declarations_named(&edited, "maple")?, 1);
+
+        let configuration = directory.path().join("rift.toml");
+        let pinned = fs::read_to_string(&configuration)?;
+        fs::write(
+            &configuration,
+            format!("{pinned}[providers.syntax]\nmax_file = \"60b\"\n"),
+        )?;
+        validation.observe_paths([ProjectPath::new("rift.toml")?])?;
+        let whole = validation.take_pending();
+        let (gave_back, mut given_back) = tokio::sync::mpsc::unbounded_channel();
+        let rebuild = tokio::spawn(async move {
+            let capture = move |root: &std::path::Path,
+                                limits: WorkspaceIndexLimits,
+                                request: &RebuildRequest| {
+                let candidate = build_workspace_candidate(root, limits, request)?;
+                let _ = gave_back.send(matches!(candidate, WorkspaceCandidate::NeedsWhole { .. }));
+                Ok(candidate)
+            };
+            super::rebuild_workspace(&context, whole, capture).await
+        });
+        let first = tokio::time::timeout(STEP_MAX, given_back.recv()).await?;
+        assert_eq!(first, Some(true), "the edit's turn builds no whole index");
+        let other = CancellationToken::new();
+        let next = lanes.gate.edit_turn(
+            std::path::Path::new("/work/agent-a"),
+            crate::collection_gate::CollectionPriority::Main,
+            &other,
+        );
+        drop(
+            tokio::time::timeout(STEP_MAX, next)
+                .await?
+                .ok_or("the turn given back goes to the next edit")?,
+        );
+        assert_eq!(lanes.gate.read_waits(), 1, "the read still waits");
+        assert!(given_back.try_recv().is_err(), "the whole rebuild waits");
+        let current = published.read().await.snapshot().0;
+        assert_eq!(
+            current.configuration.file_state,
+            edited.configuration.file_state
+        );
+
+        drop(held);
+        tokio::time::timeout(STEP_MAX, read).await???;
+        let outcome = tokio::time::timeout(STEP_MAX, rebuild).await???;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        assert_eq!(given_back.recv().await, Some(false));
+        Ok(())
+    }
+
+    /// While the reads of another worktree wait for a permit, a due check of the workspace runs
+    /// and the supervisor publishes what it found. An edit after it publishes as well.
+    #[tokio::test]
+    async fn a_due_check_keeps_no_edit_waiting_while_a_read_waits() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        let configuration = root.join("rift.toml");
+        let pinned = fs::read_to_string(&configuration)?;
+        fs::write(
+            &configuration,
+            format!("{pinned}[server]\nvalidation_interval = \"1s\"\n"),
+        )?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let (validation, invalidations) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(root, 0)?,
+            failure: None,
+        }));
+        let lanes = WorkerLanes::isolated(2, 60_000);
+        let (held, read) = queued_read(&lanes).await?;
+        let supervisor = tokio::spawn(super::run_index_supervisor_with(
+            unwatched(root, &validation)?,
+            invalidations,
+            cancellation_context(root, &validation, &published, &lanes),
+            super::workspace_capture(),
+        ));
+
+        // No event names this file, so only the check finds it.
+        fs::write(root.join("missed.rs"), "pub fn maple() {}\n")?;
+        let checked = published_from(&validation, &published, 1).await?;
+        assert_eq!(declarations_named(&checked, "maple")?, 1);
+
+        fs::write(root.join("lib.rs"), "pub fn cedar() {}\n")?;
+        let epoch = validation.observe_paths([ProjectPath::new("lib.rs")?])?;
+        let edited = published_from(&validation, &published, epoch).await?;
+        assert_eq!(declarations_named(&edited, "cedar")?, 1);
+        assert_eq!(lanes.gate.read_waits(), 1, "the read still waits");
+
+        validation.cancellation.cancel();
+        supervisor.await?;
+        drop(held);
+        read.await??;
+        Ok(())
+    }
+
+    /// Work that asks for the whole workspace, as a `git add` does, publishes the one file that
+    /// moved while a read waits. When most files moved it compares them once, gives its turn
+    /// back, and builds the whole index after the read without comparing them again.
+    #[tokio::test]
+    async fn a_waiting_read_withholds_no_comparison_that_finds_few_files() -> TestResult {
+        const STEP_MAX: Duration = Duration::from_secs(10);
+        let names = ["beacon", "birch", "cedar", "maple", "willow"];
+        let directory = pinned_workspace()?;
+        let write = |name: &str, suffix: &str| {
+            let source = format!("pub fn {name}{suffix}() {{}}\n");
+            fs::write(directory.path().join(format!("{name}.rs")), source)
+        };
+        for name in names {
+            write(name, "")?;
+        }
+        let (validation, _invalidations) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let published = Arc::new(RwLock::new(IndexState {
+            current: stable_candidate(directory.path(), 0)?,
+            failure: None,
+        }));
+        let lanes = WorkerLanes::isolated(2, 60_000);
+        let context = cancellation_context(directory.path(), &validation, &published, &lanes);
+        let (captured, mut turns) = tokio::sync::mpsc::unbounded_channel();
+        let capture = move |root: &std::path::Path,
+                            limits: WorkspaceIndexLimits,
+                            request: &RebuildRequest| {
+            let candidate = build_workspace_candidate(root, limits, request)?;
+            let _ = captured.send(request.work.turn);
+            Ok(candidate)
+        };
+        let (held, read) = queued_read(&lanes).await?;
+
+        write("maple", "_edited")?;
+        validation.observe_whole_workspace()?;
+        let few = super::rebuild_workspace(&context, validation.take_pending(), capture.clone());
+        let outcome = tokio::time::timeout(STEP_MAX, few).await??;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        assert_eq!(turns.recv().await, Some(super::RebuildTurn::Edit));
+        let edited = published.read().await.snapshot().0;
+        assert_eq!(declarations_named(&edited, "maple_edited")?, 1);
+
+        for name in names.iter().take(4) {
+            write(name, "_moved")?;
+        }
+        validation.observe_whole_workspace()?;
+        let most = validation.take_pending();
+        let rebuild =
+            tokio::spawn(async move { super::rebuild_workspace(&context, most, capture).await });
+        let first = tokio::time::timeout(STEP_MAX, turns.recv()).await?;
+        assert_eq!(first, Some(super::RebuildTurn::Edit));
+        assert_eq!(lanes.gate.read_waits(), 1, "the read still waits");
+        let current = published.read().await.snapshot().0;
+        assert_eq!(declarations_named(&current, "cedar_moved")?, 0);
+
+        drop(held);
+        tokio::time::timeout(STEP_MAX, read).await???;
+        let outcome = tokio::time::timeout(STEP_MAX, rebuild).await???;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        assert_eq!(turns.recv().await, Some(super::RebuildTurn::Compared));
+        assert!(turns.recv().await.is_none(), "the turn is given back once");
+        let current = published.read().await.snapshot().0;
+        assert_eq!(declarations_named(&current, "cedar_moved")?, 1);
+        assert_eq!(
+            published_facts(&current)?,
+            published_facts(stable_candidate(directory.path(), 0)?.as_ref())?
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn supervisor_ends_when_cancelled_while_its_capture_still_blocks() -> TestResult {
         let directory = pinned_workspace()?;
@@ -17660,10 +18595,15 @@ pub(crate) mod tests {
             .recv()
             .await
             .ok_or("the supervisor must start the capture")?;
+        assert!(lanes.gate.is_urgent(), "the running rebuild is counted");
         validation.cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(1), supervisor)
             .await
             .map_err(|_| "the supervisor must end within a second while its capture blocks")??;
+        assert!(
+            !lanes.gate.is_urgent(),
+            "a supervisor that ended counts none"
+        );
         release
             .send(())
             .map_err(|_| "the capture must still block when the supervisor ends")?;

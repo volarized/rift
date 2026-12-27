@@ -4433,7 +4433,6 @@ name = "rift-index"
 version = "0.0.126"
 dependencies = [
  "async-trait",
- "get-size2",
  "ignore",
  "nix",
  "rayon",

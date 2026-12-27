@@ -47,6 +47,8 @@ pub(super) struct Admission {
     /// Whether the answer must hold in every resolution: any form but a `SELECT` of positive
     /// patterns under at most an outer slice.
     pub(super) answer: AnswerRequirement,
+    /// Whether the query has an `ORDER BY`, also inside a sub-`SELECT`.
+    pub(super) ordered: bool,
     reifier: ReifierReads,
 }
 
@@ -138,6 +140,7 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
                     | QueryExpression::Group { .. } => true,
                     _ => false,
                 };
+                admission.ordered |= matches!(pattern, QueryExpression::OrderBy { .. });
                 joined.count(pattern);
                 admit_pattern(pattern, &mut admission, &mut pending)?;
             }

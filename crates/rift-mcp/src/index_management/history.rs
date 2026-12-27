@@ -49,8 +49,14 @@ pub(super) fn sync(
         if cancellation.is_cancelled() {
             break;
         }
-        let record = analysis
-            .analyze(pending, &|| cancellation.is_cancelled())?
+        let analyzed = match analysis.analyze(pending, &|| cancellation.is_cancelled()) {
+            Ok(analyzed) => analyzed,
+            Err(error) => {
+                crate::history::record_unanalyzed(&mut writer, &analysis, pending, &error)?;
+                continue;
+            }
+        };
+        let record = analyzed
             .ok_or_else(|| {
                 unavailable(
                     "sync index history",

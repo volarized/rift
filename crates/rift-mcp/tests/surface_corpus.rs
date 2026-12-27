@@ -53,13 +53,11 @@ pub(crate) fn corpus() -> Vec<(&'static str, Value)> {
                 "paths": { "include": ["lib.rs"] }
             }),
         ),
+        // A later page continues the answer of page 1. Each third search goes to one server of
+        // the proxy suite, so this one stands two threes after the same query without `page`.
         (
             "search",
             json!({ "query": "beacon", "max_results": 1, "page": 100 }),
-        ),
-        (
-            "search",
-            json!({ "query": "beacon", "max_results": 1, "page": 50 }),
         ),
         (
             "search",

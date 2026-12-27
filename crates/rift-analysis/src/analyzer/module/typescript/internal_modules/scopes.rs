@@ -61,18 +61,22 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         return BTreeMap::new();
     }
     let symbols = file.syntax.symbols();
-    let repeated = symbols
+    let mut repeated = symbols
         .iter()
         .filter(|symbol| {
-            symbol.declaration_ordinal > 0
-                && anchors.contains_key(&symbol.qualified_name)
-                && symbols.iter().any(|declaration| {
-                    declaration.qualified_name == symbol.qualified_name
-                        && private_local_declaration(declaration)
-                })
+            symbol.declaration_ordinal > 0 && anchors.contains_key(&symbol.qualified_name)
         })
         .map(|symbol| symbol.qualified_name.as_str())
         .collect::<BTreeSet<_>>();
+    if !repeated.is_empty() {
+        // Of these, only a name with a private declaration can have local scopes.
+        repeated = symbols
+            .iter()
+            .filter(|symbol| private_local_declaration(symbol))
+            .map(|symbol| symbol.qualified_name.as_str())
+            .filter(|name| repeated.contains(name))
+            .collect();
+    }
     let Some(bindings) = file
         .syntax
         .export_bindings()
@@ -95,6 +99,7 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
     if named.is_empty() {
         return BTreeMap::new();
     }
+    let owners = declarations_of_containers(symbols, &named);
     let scopes = FileScopes::new(file.syntax, file.source);
     let mut occupied = anchors.values().cloned().collect::<BTreeSet<_>>();
     let mut identities_by_name = BTreeMap::new();
@@ -104,17 +109,10 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
                 || (exported.contains(name)
                     && symbol.container.is_none()
                     && scopes.lexical(symbol, file.source) == scopes.source))
-                && symbol.container.as_deref().is_none_or(|container| {
-                    symbols
-                        .iter()
-                        // Overload signatures do not own implementation locals.
-                        .filter(|owner| {
-                            owner.qualified_name == container
-                                && !overload_signature(owner.syntax_element_kind)
-                        })
-                        .count()
-                        == 1
-                })
+                && symbol
+                    .container
+                    .as_deref()
+                    .is_none_or(|container| owners.get(container) == Some(&1))
         }) {
             continue;
         }
@@ -157,6 +155,27 @@ pub(in crate::analyzer::module::typescript) fn private_local_identities(
         identities_by_name.insert(name.to_owned(), overrides);
     }
     identities_by_name
+}
+
+/// How many declarations each container of the `named` ones has. Overload signatures do not
+/// own implementation locals and are not counted.
+fn declarations_of_containers<'symbol>(
+    symbols: &'symbol [SyntaxSymbol],
+    named: &BTreeMap<&str, Vec<&'symbol SyntaxSymbol>>,
+) -> BTreeMap<&'symbol str, usize> {
+    let containers = named
+        .values()
+        .flatten()
+        .filter_map(|symbol| symbol.container.as_deref())
+        .collect::<BTreeSet<_>>();
+    let mut owners = BTreeMap::new();
+    for owner in symbols {
+        let name = owner.qualified_name.as_str();
+        if containers.contains(name) && !overload_signature(owner.syntax_element_kind) {
+            *owners.entry(name).or_insert(0_usize) += 1;
+        }
+    }
+    owners
 }
 
 fn overload_signature(kind: Option<&str>) -> bool {

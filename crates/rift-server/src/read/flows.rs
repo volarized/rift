@@ -367,7 +367,7 @@ fn endpoint_error(
         let closest = super::symbol::closest_symbols(
             symbol,
             super::symbol::ClosestScope::Module,
-            view.objects().map(|(id, _)| id),
+            view.established_identities(),
         );
         if !closest.is_empty() {
             detail.push_str(". Closest:");

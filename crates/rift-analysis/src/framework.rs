@@ -192,26 +192,6 @@ fn facts_refused(error: &RiftError) -> bool {
     .contains(&slug)
 }
 
-impl get_size2::GetSize for ResolvedFramework {
-    fn get_size(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
-    }
-
-    fn get_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (heap, tracker) = get_size2::GetSize::get_heap_size_with_tracker(self, tracker);
-        (std::mem::size_of::<Self>().saturating_add(heap), tracker)
-    }
-
-    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        (
-            self.templates
-                .capacity()
-                .saturating_mul(std::mem::size_of::<ByteRange>()),
-            tracker,
-        )
-    }
-}
-
 impl FrameworkContext {
     /// Resolves Angular component ownership and explicit framework selections.
     ///

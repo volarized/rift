@@ -47,6 +47,9 @@ pub(super) struct OverloadContext {
     writes_guard: bool,
     stub_signatures: BTreeSet<ByteRange>,
     guarded_members: BTreeMap<ByteRange, (ByteRange, PythonOverload)>,
+    /// The syntax elements read below the top-level imports.
+    #[cfg(test)]
+    visited: usize,
 }
 
 impl OverloadContext {
@@ -57,24 +60,59 @@ impl OverloadContext {
         stub: bool,
     ) -> Result<Self, RiftError> {
         let mut context = Self::default();
-        let kinds = python_kinds();
-        let stub = stub && !root.has_error();
         let mut cursor = root.walk();
         for statement in root.named_children(&mut cursor) {
             context.import(statement, source)?;
         }
+        if stub || context.follows_names(root, source) {
+            context.read_names(root, source, limits, stub)?;
+        }
+        Ok(context)
+    }
+
+    /// Whether a name written below the top-level imports can decide a state. In a tree without
+    /// an error a name directly after `@` is read, never bound.
+    ///
+    /// A tree deeper than its limit leaves every state unknown, but its file is refused.
+    fn follows_names(&self, root: Node<'_>, source: &str) -> bool {
+        let bound = |name: PythonName| {
+            source
+                .match_indices(name.as_str())
+                .any(|(start, _)| !source[..start].ends_with('@'))
+        };
+        root.has_error()
+            || !self.imports.is_empty()
+            || source.contains(PythonName::TypeChecking.as_str())
+            || bound(PythonName::Classmethod)
+            || bound(PythonName::Staticmethod)
+    }
+
+    /// Reads the names the whole tree binds and the functions a state is written around.
+    fn read_names(
+        &mut self,
+        root: Node<'_>,
+        source: &str,
+        limits: SyntaxLimits,
+        stub: bool,
+    ) -> Result<(), RiftError> {
+        let kinds = python_kinds();
+        let stub = stub && !root.has_error();
         let mut work = vec![(root, 0_usize)];
         let mut guarded = Vec::new();
         while let Some((syntax_element, depth)) = work.pop() {
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
             if depth > limits.syntax_depth_max() {
-                context.unknown = true;
+                self.unknown = true;
                 break;
             }
             match syntax_element.kind_id() {
                 id if id == kinds.assignment || id == kinds.augmented_assignment => {
                     if let Some(left) = syntax_element.child_by_field_name("left") {
-                        context.shadow(left, source);
-                        context.writes_guard |= left
+                        self.shadow(left, source);
+                        self.writes_guard |= left
                             .child_by_field_id(python_kinds().attribute_name.get())
                             .is_some_and(|name| {
                                 source
@@ -86,20 +124,20 @@ impl OverloadContext {
                 id if id == kinds.function || id == kinds.class => {
                     if syntax_element.kind_id() == python_kinds().function {
                         if stub && written_stub_signature(syntax_element) {
-                            context.stub_signatures.insert(byte_range(syntax_element)?);
+                            self.stub_signatures.insert(byte_range(syntax_element)?);
                         }
                         if let Some((suite, condition)) = guarded_suite(syntax_element) {
                             guarded.push((syntax_element, suite, condition));
                         }
                     }
                     if let Some(name) = syntax_element.child_by_field_name("name") {
-                        context.shadow(name, source);
+                        self.shadow(name, source);
                     }
                 }
                 id if id == kinds.node_parameters || id == kinds.lambda_parameters => {
                     let mut cursor = syntax_element.walk();
                     for child in syntax_element.named_children(&mut cursor) {
-                        context.shadow(child, source);
+                        self.shadow(child, source);
                     }
                 }
                 id if (id == kinds.import_statement || id == kinds.import_from)
@@ -107,7 +145,7 @@ impl OverloadContext {
                         .parent()
                         .is_none_or(|parent| parent.id() != root.id()) =>
                 {
-                    context.shadow_import(syntax_element, source);
+                    self.shadow_import(syntax_element, source);
                 }
                 _ => {}
             }
@@ -118,17 +156,16 @@ impl OverloadContext {
                     .map(|child| (child, depth.saturating_add(1))),
             );
         }
-        if !context.unknown && !context.writes_guard {
+        if !self.unknown && !self.writes_guard {
             for (function, suite, condition) in guarded {
-                if context.type_checking(condition, source) {
-                    let state = context.decorated_state(function, wrapper(function), source)?;
-                    context
-                        .guarded_members
+                if self.type_checking(condition, source) {
+                    let state = self.decorated_state(function, wrapper(function), source)?;
+                    self.guarded_members
                         .insert(byte_range(function)?, (byte_range(suite)?, state));
                 }
             }
         }
-        Ok(context)
+        Ok(())
     }
 
     pub(super) fn names(&self) -> OverloadNames {
@@ -551,4 +588,71 @@ fn written_stub_signature(function: Node<'_>) -> bool {
             && statement
                 .named_child(0)
                 .is_some_and(|value| value.kind_id() == python_kinds().ellipsis))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a context decides, read as every analysis reads it and with the names of the whole
+    /// tree whatever the text holds. The syntax elements the first one visited come last.
+    fn contexts(source: &str, stub: bool) -> ([OverloadContext; 2], usize) {
+        let mut parser = super::super::python_parser().expect("the Python grammar");
+        let tree = parser.parse(source, None).expect("a parse");
+        let (root, limits) = (tree.root_node(), SyntaxLimits::default());
+        let read = OverloadContext::new(root, source, limits, stub).expect("a context");
+        let mut whole = OverloadContext::default();
+        let mut cursor = root.walk();
+        for statement in root.named_children(&mut cursor) {
+            whole.import(statement, source).expect("imports");
+        }
+        whole
+            .read_names(root, source, limits, stub)
+            .expect("the names of the tree");
+        let visited = read.visited;
+        ([read, whole], visited)
+    }
+
+    #[test]
+    fn a_file_without_typing_names_is_not_walked_for_its_overloads() {
+        let plain = "import os\nfrom typing import Any\n\nclass Shape:\n    @classmethod\n    def of(cls, value=lambda one: one): return cls()\n    @staticmethod\n    def area(size): return size\n";
+        let ordinary = plain.repeat(40);
+        for (source, walked) in [
+            (ordinary.as_str(), false),
+            ("", false),
+            (
+                "def area(shape):\n    total = shape\n    return total\n",
+                false,
+            ),
+            (
+                "class Shape:\n    classmethod = None\n    @classmethod\n    def of(cls): pass\n",
+                true,
+            ),
+            (
+                "def outer(staticmethod):\n    @staticmethod\n    def area(): pass\n",
+                true,
+            ),
+            ("def outer():\n    from shapes import classmethod\n", true),
+            ("t.TYPE_CHECKING = True\n", true),
+            (
+                "from typing import overload\n@overload\ndef area(shape): ...\n",
+                true,
+            ),
+            (
+                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    def area(): ...\n",
+                true,
+            ),
+            ("import typing\ntyping = None\n", true),
+            ("def area(:\n    @classmethod\n", true),
+        ] {
+            let ([read, whole], visited) = contexts(source, false);
+            assert_eq!(visited > 0, walked, "{source}");
+            assert_eq!(read.names(), whole.names(), "{source}");
+            assert_eq!(read.guarded_members, whole.guarded_members, "{source}");
+            assert_eq!(read.stub_signatures, whole.stub_signatures, "{source}");
+        }
+        let ([read, whole], _) = contexts("def area(shape): ...\n", true);
+        assert_eq!(read.stub_signatures.len(), 1);
+        assert_eq!(read.stub_signatures, whole.stub_signatures);
+    }
 }

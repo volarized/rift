@@ -1164,6 +1164,32 @@ mod tests {
         random_edits_equal_fresh_parses("src/point.ts", &windows);
     }
 
+    /// Members that assignments write, among assignments that write none.
+    #[test]
+    fn random_edits_of_typescript_members_equal_fresh_parses() {
+        let names = [
+            "let count = 0;\ncount = 1;\ncount += 2;\n",
+            "[count] = [3];\nfor (count of [4]) {}\n",
+            "const rows: number[] = [];\nrows[0] = 5;\n",
+            "export function read(value: number): number {\n  return value;\n}\n",
+        ];
+        let members = [
+            "export class Shape {\n  constructor(size: number) {\n    this.size = size;\n    this.area = () => size;\n  }\n}\n",
+            "function Box(this: any, size: number) {\n  this.size = size;\n}\n",
+            "Box.open = Box.unfold = function unfold(step: number) { return step; };\n",
+            "Box.prototype.grow = function grow() { return this.size; };\n",
+            "({ size: Box.size } = { size: 6 });\n",
+        ];
+        for path in ["src/box.ts", "src/box.tsx"] {
+            let (follows, _) = random_edits_equal_fresh_parses(path, &names);
+            assert!(follows > 0, "{path}: edits of names move rows");
+            let (follows, broken) =
+                random_edits_equal_fresh_parses(path, &[names.as_slice(), &members].concat());
+            assert!(follows > 0, "{path}: edits of members move rows");
+            assert!(broken > 0, "{path}: sources with an error move rows too");
+        }
+    }
+
     /// Exports, members and documentation that another statement of the file decides.
     #[test]
     fn random_edits_of_javascript_equal_fresh_parses() {

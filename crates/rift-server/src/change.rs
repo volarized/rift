@@ -3,7 +3,7 @@
 use crate::{
     file_lines::FileLines,
     read::{ReadService, page},
-    search::{HitPayloads, build_symbol_hit, search_page_limit, validate_search},
+    search::{HitPayloads, SearchRows, build_symbol_hit, validate_search},
 };
 use rift_core::{
     Contribution, ContributionReference, FileIdentity, GitBlobId, LanguageFileSelections,
@@ -175,6 +175,7 @@ impl SelectedSide {
             repository_form,
             Some(current.index()),
             current.index().content_cache(),
+            &|| false,
         )
     }
 
@@ -186,6 +187,7 @@ impl SelectedSide {
         repository_form: bool,
         published: Option<&'a WorkspaceIndex>,
         cache: &rift_index::WorkspaceContentCache,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Side<'a>, RiftError> {
         let visible = rift_index::RevisionPaths::build(&self.root, &self.visibility)?;
         // A template is read under the component that names it. The published index names the
@@ -216,7 +218,7 @@ impl SelectedSide {
                 (&files, &self.visibility),
                 &self.inclusion,
                 &self.languages,
-                cache,
+                (cache, cancelled),
                 &|path| asked.contains(path),
             )?
         } else if let Some(index) = published.filter(|index| self.root == index.root()) {
@@ -722,7 +724,7 @@ fn git_index<'a>(
     inventory: (&[rift_history::TreeFile], &SourceVisibility),
     inclusion: &TextFileInclusion,
     languages: &LanguageFileSelections,
-    cache: &rift_index::WorkspaceContentCache,
+    (cache, cancelled): (&rift_index::WorkspaceContentCache, &dyn Fn() -> bool),
     selection: &dyn Fn(&str) -> bool,
 ) -> Result<SideIndex<'a>, RiftError> {
     rift_tracing::traced!(component = "change", operation = "change.index", {
@@ -734,6 +736,7 @@ fn git_index<'a>(
             (inclusion, languages),
             cache,
             selection,
+            cancelled,
         )?;
         Ok(SideIndex::Selected(Box::new(index)))
     })
@@ -817,17 +820,12 @@ fn compare(
 ) -> Vec<Compared> {
     rift_tracing::traced!(component = "change", operation = "change.compare", {
         let mut pairs = BTreeMap::<usize, usize>::new();
-        let mut ambiguous = (
-            std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::new(),
-        );
         if same_repository {
             pair_unique(
                 before,
                 after,
                 |row| Some(row.reference().clone()),
                 &mut pairs,
-                &mut ambiguous,
             );
             pair_unique(
                 before,
@@ -837,7 +835,6 @@ fn compare(
                         .map(|owner| (owner.clone(), row.reference().provider().clone()))
                 },
                 &mut pairs,
-                &mut ambiguous,
             );
             pair_unique(
                 before,
@@ -847,7 +844,6 @@ fn compare(
                         .map(|(blob, range, provider)| (blob, range, provider.clone()))
                 },
                 &mut pairs,
-                &mut ambiguous,
             );
             // Last resort for moves between changed blobs: compare only captured
             // declaration ranges. Unchanged files were selected out by OID or stat.
@@ -859,8 +855,8 @@ fn compare(
                         .map(|bytes| (bytes.to_owned(), row.reference().provider().clone()))
                 },
                 &mut pairs,
-                &mut ambiguous,
             );
+            pair_parts(before, after, &mut pairs);
         }
         let paired_after = pairs
             .values()
@@ -883,11 +879,7 @@ fn compare(
                 changes.push(Compared {
                     before: Some(position),
                     after: None,
-                    kind: if !ambiguous.0.contains(&position) && after_covered(row) {
-                        Some(ChangeKind::Removed)
-                    } else {
-                        None
-                    },
+                    kind: after_covered(row).then_some(ChangeKind::Removed),
                 });
             }
         }
@@ -899,11 +891,7 @@ fn compare(
             changes.push(Compared {
                 before: None,
                 after: Some(position),
-                kind: if !ambiguous.1.contains(&position) && before_covered(row) {
-                    Some(ChangeKind::Added)
-                } else {
-                    None
-                },
+                kind: before_covered(row).then_some(ChangeKind::Added),
             });
         }
         changes.sort_by_key(|change| {
@@ -917,16 +905,68 @@ fn compare(
     })
 }
 
+/// Pairs each unpaired row of `before` with the unpaired row of `after` that shares its `key`,
+/// when no other row of either side has that key. Rows that several others could answer stay
+/// unpaired: each is a removal or an addition at its own address.
 fn pair_unique<Key: Ord>(
     before: &[Row<'_>],
     after: &[Row<'_>],
     key: impl Fn(&Row<'_>) -> Option<Key>,
     pairs: &mut BTreeMap<usize, usize>,
-    ambiguous: &mut (
-        std::collections::BTreeSet<usize>,
-        std::collections::BTreeSet<usize>,
-    ),
 ) {
+    for (left, right) in unpaired_rows(before, after, key, pairs) {
+        if let ([left], [right]) = (left.as_slice(), right.as_slice()) {
+            pairs.insert(*left, *right);
+        }
+    }
+}
+
+/// Pairs the unpaired parts of one symbol, such as a type and its implementations, when all of
+/// them left one file and all of them are in one file now: in source order, as far as both
+/// sides have one. The other parts are removals or additions, and so are all parts of a symbol
+/// that left or reached several files, or that joined the symbol in another file which held it
+/// already: nothing tells there which part went where.
+fn pair_parts(before: &[Row<'_>], after: &[Row<'_>], pairs: &mut BTreeMap<usize, usize>) {
+    let symbol = |row: &Row<'_>| {
+        row.owner
+            .map(|owner| (owner.clone(), row.reference().provider().clone()))
+    };
+    let held = before
+        .iter()
+        .filter_map(|row| Some((row.owner?, row.matched.file.path())))
+        .collect::<std::collections::BTreeSet<_>>();
+    for (mut left, mut right) in unpaired_rows(before, after, symbol, pairs) {
+        let (Some(from), Some(to)) = (one_file(before, &left), one_file(after, &right)) else {
+            continue;
+        };
+        let joined = before[left[0]]
+            .owner
+            .is_some_and(|owner| held.contains(&(owner, to)));
+        if from == to || !joined {
+            left.sort_by_key(|&position| before[position].order_key());
+            right.sort_by_key(|&position| after[position].order_key());
+            pairs.extend(left.into_iter().zip(right));
+        }
+    }
+}
+
+/// The file all rows at `positions` lie in: none when they lie in several, or are none.
+fn one_file<'row>(rows: &'row [Row<'_>], positions: &[usize]) -> Option<&'row ProjectPath> {
+    let mut paths = positions
+        .iter()
+        .map(|&position| rows[position].matched.file.path());
+    let first = paths.next()?;
+    paths.all(|path| path == first).then_some(first)
+}
+
+/// The positions of the unpaired rows of `before` and of `after` that share one `key`, for
+/// each key.
+fn unpaired_rows<Key: Ord>(
+    before: &[Row<'_>],
+    after: &[Row<'_>],
+    key: impl Fn(&Row<'_>) -> Option<Key>,
+    pairs: &BTreeMap<usize, usize>,
+) -> Vec<(Vec<usize>, Vec<usize>)> {
     let paired = pairs
         .values()
         .copied()
@@ -950,18 +990,7 @@ fn pair_unique<Key: Ord>(
             groups.entry(key).or_default().1.push(position);
         }
     }
-    for (left, right) in groups.into_values() {
-        match (left.as_slice(), right.as_slice()) {
-            ([left], [right]) => {
-                pairs.insert(*left, *right);
-            }
-            (left, right) if !left.is_empty() && !right.is_empty() => {
-                ambiguous.0.extend(left);
-                ambiguous.1.extend(right);
-            }
-            _ => {}
-        }
-    }
+    groups.into_values().collect()
 }
 
 type ComparedRows<'a> = (Vec<Row<'a>>, Vec<Row<'a>>, Vec<Compared>, bool);
@@ -1063,6 +1092,13 @@ impl Compared {
 }
 
 /// Compares captured committed contributions through the same kernel as local reads.
+///
+/// `cancelled` is asked before each compared file is read and before the comparison.
+///
+/// # Errors
+///
+/// Returns [`RiftError`] when the repository cannot be read, and the cancelled index build
+/// once `cancelled` answers true.
 pub(crate) fn committed_changes(
     root: &Path,
     comparison: (
@@ -1077,6 +1113,7 @@ pub(crate) fn committed_changes(
         &LanguageFileSelections,
     ),
     cache: &rift_index::WorkspaceContentCache,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(Vec<rift_history_store::ContributionRecord>, bool, u64), RiftError> {
     let (before, after, blobs) = comparison;
     let paths = blobs
@@ -1111,10 +1148,11 @@ pub(crate) fn committed_changes(
     };
     let after_selection = side(after)?;
     let before_selection = before.map(side).transpose()?;
-    let mut after_side = after_selection.read_with(limits, &paths, false, None, cache)?;
+    let mut after_side =
+        after_selection.read_with(limits, &paths, false, None, cache, cancelled)?;
     let mut before_side = before_selection
         .as_ref()
-        .map(|side| side.read_with(limits, &paths, false, None, cache))
+        .map(|side| side.read_with(limits, &paths, false, None, cache, cancelled))
         .transpose()?;
     let mut expanded = paths.clone();
     expanded.extend(
@@ -1125,11 +1163,14 @@ pub(crate) fn committed_changes(
             .cloned(),
     );
     if expanded != paths {
-        after_side = after_selection.read_with(limits, &expanded, false, None, cache)?;
+        after_side = after_selection.read_with(limits, &expanded, false, None, cache, cancelled)?;
         before_side = before_selection
             .as_ref()
-            .map(|side| side.read_with(limits, &expanded, false, None, cache))
+            .map(|side| side.read_with(limits, &expanded, false, None, cache, cancelled))
             .transpose()?;
+    }
+    if cancelled() {
+        return errors::index::workspace_cancelled().fail();
     }
     let (before_rows, after_rows, changes, covered) =
         compare_sides(before_side.as_ref(), &after_side)?;
@@ -1201,13 +1242,14 @@ pub fn local_change(
     })
 }
 
-/// Projects the shared contribution comparison into the search producer's rows.
+/// Projects the shared contribution comparison into the search producer's rows, those
+/// `rows` selects.
 ///
 /// # Errors
 /// Refuses invalid selection, source, result or page bounds.
 pub fn search_change(
     root: &Path,
-    params: &SearchParams,
+    (params, rows): (&SearchParams, SearchRows),
     selection: &ChangeSelection,
     current: &ReadService,
     limits: WorkspaceIndexLimits,
@@ -1257,9 +1299,6 @@ pub fn search_change(
                 .is_none_or(|matcher| matcher.includes(&root.join(&path.0)))
         })
     });
-    if params.target == rift_protocol::read::SearchParamsTarget::File {
-        results.clear();
-    }
     let mut warnings = Vec::new();
     for side in [&compared.before, &compared.after] {
         warnings.extend(crate::read::selected_source_warnings(
@@ -1271,7 +1310,7 @@ pub fn search_change(
         ));
     }
     warn_comparison(complete);
-    let (results, pagination) = page(results, params.page, search_page_limit(params)?);
+    let (results, pagination) = page(results, params.page, rows.limit(params)?);
     Ok(SearchResult {
         view: None,
         revision: None,

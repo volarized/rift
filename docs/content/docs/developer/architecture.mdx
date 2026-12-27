@@ -411,6 +411,14 @@ store could not open and walks git on each history read.
 
 A history task fills the store. The server spawns it at start, and it analyzes newest first, so
 recent history answers soon, writing bounded batches at the share of one core `cpu_share` sets.
+While a rebuild of an edited worktree runs or waits, the task pauses, at most 10 seconds for each
+commit, so it also finishes under edits that never stop. A read or a sync that waits for the
+history ends the pause. A read also ends the wait for an idle server and the rest after a commit.
+A commit whose analysis fails does not stop the task: the store records the reason in place of the
+comparison, and a timeline passes over the commit. A failure that depends on the commit and the
+configured limits lasts. The task tries a commit that failed for any other reason again, after
+the commits it has not tried: at once when the repository's pack folder changed, and otherwise after
+a pause that doubles from one minute to one hour.
 When a worktree or the default branch moves, the task analyzes the commits the store lacks.
 It keeps the default branch's newest `max_revisions` first-parent commits, worktree changes, and the
 commit each live worktree has checked out.
@@ -440,7 +448,7 @@ validate the captured file identity before restoring those facts. Persisted stat
 check observed paths and targets before reuse, including lookups that previously found nothing.
 
 History reads wait for the selected fill plan under the request's readiness deadline.
-Once every selected commit is stored, the read answers from that store. If the deadline
+Once every selected commit is stored or recorded as failed, the read answers from that store. If the deadline
 expires first, the read fails with indexing progress and the analyzed/total commit counts.
 
 The task follows a declaration across files as it analyzes each commit. A deletion and an
@@ -518,8 +526,9 @@ The server starts with an empty publication, then publishes discovered paths and
 index. A read waits for the complete index within
 `[server] readiness_timeout`; when the wait ends first, it fails with `temporarily_unavailable`
 and the indexing progress, through the same gate for every read. A `search` that ranks text or
-matches a pattern also waits for the search rows of that index. The other reads answer from the index in
-memory, while its search rows are still being written.
+matches a pattern also waits for the search rows of that index. While the rows of the whole tree are
+being written, a pattern matches the file text in memory instead. The other reads answer from the
+index in memory, while its search rows are still being written.
 
 The complete index holds the static edges of every file. A later publication resolves the files an
 edit changed and the files whose edges it moves. The index of a linked worktree lies over the main
@@ -748,6 +757,11 @@ published index holds, line by line as ripgrep reads it.
 The trigram index is filled in the background after its text rows are written. A pattern
 read waits for those batches within the same readiness deadline as workspace preparation
 and lexical commits. If the deadline expires first, it fails with indexing progress.
+
+A write of the whole tree, such as the first one of a large repository, can take longer than that
+deadline. While one runs or is owed, a pattern read verifies every file its `paths` select over the
+text the published index holds, so it answers for the current tree, edits included, without the
+store. The hits and their order are the ones the trigram index leads to.
 
 The plan never rules out a row that could hold a match: a class too large to expand, a
 repetition that can match nothing, and a literal shorter than three characters each require

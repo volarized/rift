@@ -28,7 +28,7 @@ impl GraphDatasetBuilder {
         for path in &flows.paths {
             let mut writer = TripleWriter::default();
             write_path(&mut writer, path)?;
-            self.insert_triples(writer.0, (&selection.graph).into());
+            self.insert_fact(writer.0, (&selection.graph).into())?;
         }
         Ok(())
     }

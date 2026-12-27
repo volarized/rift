@@ -102,12 +102,16 @@ impl ReadService {
         let module = address
             .split_once('#')
             .map_or(address, |(module, _)| module);
-        Ok(self.index.symbol_view()?.objects().any(|(candidate, _)| {
-            candidate
-                .as_str()
-                .strip_prefix(module)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
-        }))
+        Ok(self
+            .index
+            .symbol_view()?
+            .established_identities()
+            .any(|candidate| {
+                candidate
+                    .as_str()
+                    .strip_prefix(module)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+            }))
     }
 
     /// Whether a project file declares `address`.

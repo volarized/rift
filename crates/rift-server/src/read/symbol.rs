@@ -6,7 +6,7 @@ use rift_protocol::language::ShippedLanguage;
 use rift_protocol::revision::Revision;
 use rift_protocol::symbol_read::{SYMBOL_CLOSEST_MAX, SymbolUnavailableReason};
 
-use rift_index::WorkspaceSymbolView;
+use rift_index::{PublicationEnd, WorkspaceSymbolView};
 
 use super::ReadService;
 use crate::file_lines::FileLines;
@@ -188,17 +188,15 @@ impl ReadService {
         id: &SymbolAddress,
     ) -> Result<Vec<SymbolAddress>, RiftError> {
         let view = self.index.symbol_view()?;
-        if view.objects().any(|(candidate, _)| candidate == id) {
+        if view.established_identity(id).is_some() {
             return Ok(Vec::new());
         }
-        Ok(closest_symbols(
-            id,
-            ClosestScope::Language,
-            view.objects().map(|(candidate, _)| candidate),
+        Ok(
+            closest_symbols(id, ClosestScope::Language, view.established_identities())
+                .into_iter()
+                .cloned()
+                .collect(),
         )
-        .into_iter()
-        .cloned()
-        .collect())
     }
 
     /// The standard library `id` belongs to when the served tree declares nothing in the
@@ -256,12 +254,16 @@ impl ReadService {
             vec![head.clone()],
             Vec::new(),
         ))?;
-        Ok(self.index.symbol_view()?.objects().any(|(candidate, _)| {
-            candidate
-                .as_str()
-                .strip_prefix(module.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
-        }))
+        Ok(self
+            .index
+            .symbol_view()?
+            .established_identities()
+            .any(|candidate| {
+                candidate
+                    .as_str()
+                    .strip_prefix(module.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
+            }))
     }
 
     /// Establishes whether the served project tree holds `id`, at `revision` when named.
@@ -308,9 +310,9 @@ fn covers_exact_identity(index: &WorkspaceSymbolView, identity: &SymbolAddress) 
     };
     let namespace = namespace.as_str().to_owned();
     let prefix = format!("{namespace}#");
-    index.objects().any(|(candidate, _)| {
-        candidate.as_str() == namespace || candidate.as_str().starts_with(&prefix)
-    })
+    index
+        .established_identities()
+        .any(|candidate| candidate.as_str() == namespace || candidate.as_str().starts_with(&prefix))
 }
 
 impl ReadService {
@@ -324,35 +326,78 @@ impl ReadService {
         Result<Vec<rift_protocol::occurrence::StoredOccurrence>, SymbolUnavailableReason>,
         RiftError,
     > {
-        let records = self.index.occurrence_records(&self.local_context()?);
-        Ok(records.and_then(|mut records| {
-            let owners = self.index.external_target_owners();
-            self.select_runtime_releases(&mut records, &|target| owners.get(target).copied())?;
-            Ok(records)
-        }))
+        self.occurrence_records_cancellable(None, &|| false)
+    }
+
+    /// Reads those of [`Self::occurrence_records`] whose use is of one of `kinds`, all of them
+    /// without `kinds`, and stops soon after `cancelled` holds.
+    ///
+    /// # Errors
+    /// Returns what [`Self::occurrence_records`] returns, and a cancelled read.
+    pub fn occurrence_records_cancellable(
+        &self,
+        kinds: Option<&[rift_protocol::read::EdgeKind]>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<
+        Result<Vec<rift_protocol::occurrence::StoredOccurrence>, SymbolUnavailableReason>,
+        RiftError,
+    > {
+        let context = self.local_context()?;
+        let read = self
+            .index
+            .occurrence_records_cancellable(&context, kinds, cancelled)
+            .and_then(|mut records| {
+                let owner_of = |target: &SymbolAddress| self.index.external_target_owner(target);
+                self.select_runtime_releases(&mut records, &owner_of, cancelled)?;
+                Ok(records)
+            });
+        match read {
+            Ok(records) => Ok(Ok(records)),
+            Err(PublicationEnd::Unavailable(reason)) => Ok(Err(reason)),
+            Err(PublicationEnd::Cancelled) => rift_error::errors::server::read_cancelled().fail(),
+        }
     }
 
     /// Gives each of `records` whose target a runtime owns, by `owner_of`, the release of that
     /// runtime the project selects.
+    ///
+    /// `owner_of` goes over the uses of a target, so it is asked once for each target, however
+    /// many records name it. The read stops before the next target once `cancelled` holds.
+    ///
+    /// # Errors
+    /// Refuses a release the project cannot select, and a cancelled read.
     pub(super) fn select_runtime_releases<'owner>(
         &self,
         records: &mut [rift_protocol::occurrence::StoredOccurrence],
         owner_of: &dyn Fn(
             &SymbolAddress,
         ) -> Option<&'owner rift_protocol::identity::SymbolNamespace>,
-    ) -> Result<(), SymbolUnavailableReason> {
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), PublicationEnd> {
+        let mut runtimes = std::collections::BTreeMap::<SymbolAddress, _>::new();
         let mut releases = std::collections::BTreeMap::new();
         for record in records {
             let target = &mut record.target;
             if target.revision.is_some() {
                 continue;
             }
-            let Some(owner) = owner_of(&target.candidate.owner).filter(|owner| {
-                matches!(
-                    owner,
-                    rift_protocol::identity::SymbolNamespace::Runtime { .. }
-                )
-            }) else {
+            let address = &target.candidate.owner;
+            let runtime = if let Some(held) = runtimes.get(address) {
+                *held
+            } else {
+                if cancelled() {
+                    return Err(PublicationEnd::Cancelled);
+                }
+                let runtime = owner_of(address).filter(|owner| {
+                    matches!(
+                        owner,
+                        rift_protocol::identity::SymbolNamespace::Runtime { .. }
+                    )
+                });
+                runtimes.insert(address.clone(), runtime);
+                runtime
+            };
+            let Some(owner) = runtime else {
                 continue;
             };
             let selected = match releases.entry(owner.clone()) {

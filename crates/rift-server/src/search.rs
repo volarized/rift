@@ -357,12 +357,30 @@ impl ReadService {
         store: &StoreAnswer,
         references: &EngineReferences,
     ) -> Result<SearchResult, RiftError> {
+        self.search_until(params, SearchRows::Page, store, references, &|| false)
+    }
+
+    /// Searches as [`Self::search_with_references`] does, answers with the hits `rows`
+    /// selects, and ends a `pattern` search with `read_cancelled` once `stopped` answers
+    /// true: it is asked before each file the pattern is matched against.
+    ///
+    /// # Errors
+    ///
+    /// Returns the search refusal, or `read_cancelled` for a stopped search.
+    pub fn search_until(
+        &self,
+        params: &SearchParams,
+        rows: SearchRows,
+        store: &StoreAnswer,
+        references: &EngineReferences,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<SearchResult, RiftError> {
         self.validate_dependency_scope(&params.scope, is_git_revision(params.revision.as_ref()))?;
         if params.target == SearchParamsTarget::Commit {
-            return self.search_commits(params);
+            return self.search_commit_rows(params, rows);
         }
         if let Some(pattern) = self.validated_pattern(params, store, references)? {
-            return self.search_pattern(params, &pattern, store);
+            return self.search_pattern((params, rows), &pattern, store, stopped);
         }
         if params.change.is_some() {
             // One snapshot holds one tree; a comparison needs two, and reaches its own
@@ -377,19 +395,16 @@ impl ReadService {
                 .fail();
         }
         self.accept_revision(params.revision.as_ref())?;
-        let ((mut results, pagination), warnings) = self.ordered_search_hits(
-            params,
-            store,
-            references,
-            |results, selected, payloads, limit| {
+        let limit = rows.limit(params)?;
+        let ((mut results, pagination), warnings) =
+            self.ordered_search_hits(params, store, references, |results, selected, payloads| {
                 let (mut results, pagination) = page(results, params.page, limit);
                 let warnings = self.populate_search_payloads(&mut results, selected, payloads)?;
                 if payloads.source {
                     store.history().populate_sources(&mut results)?;
                 }
                 Ok(((results, pagination), warnings))
-            },
-        )?;
+            })?;
         if !params.include.providers {
             for hop in results
                 .iter_mut()
@@ -424,11 +439,9 @@ impl ReadService {
             Vec<SearchHit>,
             &SelectedPaths,
             HitPayloads,
-            usize,
         ) -> Result<(Output, Vec<ReadWarning>), RiftError>,
     ) -> Result<(Output, Vec<ReadWarning>), RiftError> {
         let query = accepted_query(params)?;
-        let limit = search_page_limit(params)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
         let payloads = HitPayloads::requested(params);
 
@@ -469,7 +482,7 @@ impl ReadService {
             )?;
         }
         order_hits(&mut results, params.order);
-        let (output, payload_warnings) = finish(results, &selected, payloads, limit)?;
+        let (output, payload_warnings) = finish(results, &selected, payloads)?;
         warnings.extend(payload_warnings);
         Ok((output, warnings))
     }
@@ -875,6 +888,31 @@ fn lockfile_warning(lockfiles: &[ProjectPath]) -> Option<ReadWarning> {
     Some(ReadWarning::LockfileExcluded { files, detail })
 }
 
+/// Which of the hits it finds one search answers with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchRows {
+    /// The page the request names.
+    Page,
+    /// Every hit as one page, for a caller that reads them all, so no later page comes from
+    /// another tree. The request names page 1.
+    Every,
+}
+
+impl SearchRows {
+    /// The most hits the answer to `params` holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_request` for a page or a page size [`search_page_limit`] refuses.
+    pub fn limit(self, params: &SearchParams) -> Result<usize, RiftError> {
+        let limit = search_page_limit(params)?;
+        Ok(match self {
+            Self::Page => limit,
+            Self::Every => usize::MAX,
+        })
+    }
+}
+
 /// The page size one search answers with: its `limit`, or the default page size when it
 /// names none.
 ///
@@ -967,6 +1005,12 @@ fn validate_change(
         return errors::server::read_invalid()
             .field("change")
             .violation("query and change select different result sets")
+            .fail();
+    }
+    if params.target == SearchParamsTarget::File {
+        return errors::server::read_invalid()
+            .field("target")
+            .violation("a comparison answers declarations, and a file search answers text")
             .fail();
     }
     if !params.scope.is_project() {

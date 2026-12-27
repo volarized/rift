@@ -50,6 +50,16 @@ impl Fixture {
     /// Serves a main checkout of the shared file and `files`, and a worktree of it that
     /// changed the files `edited` names.
     async fn serve_files(files: &[(&str, &str)], edited: &[(&str, &str)]) -> TestResult<Self> {
+        Self::serve_worktree("agent-a", files, edited).await
+    }
+
+    /// [`Self::serve_files`] with the worktree in the folder `worktree`, beside the main
+    /// checkout `example-project` or below it.
+    async fn serve_worktree(
+        worktree: &str,
+        files: &[(&str, &str)],
+        edited: &[(&str, &str)],
+    ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let main = directory.path().join("example-project");
         fs::create_dir(&main)?;
@@ -74,7 +84,7 @@ impl Fixture {
         let paths = files.iter().map(|(path, _)| *path);
         let paths = paths.chain([SHARED_PATH, "rift.toml"]);
         commit_settled(&main, "add source files", paths.clone());
-        let agent = directory.path().join("agent-a");
+        let agent = directory.path().join(worktree);
         git(
             &main,
             &[
@@ -433,6 +443,69 @@ async fn shared_file_text_is_the_worktrees() -> TestResult {
     assert_eq!(
         fs::read_to_string(fixture.agent.join(SHARED_PATH))?,
         SHARED_TEXT
+    );
+    fixture.stop().await
+}
+
+/// A worktree below the main checkout's `.rift` folder, whose own `.gitignore` leaves out
+/// everything in it, holds each of its files: unchanged, edited and untracked, before the
+/// server opens it and while it is served.
+#[tokio::test]
+async fn a_worktree_below_the_ignored_state_folder_holds_all_its_files() -> TestResult {
+    const MIDDLE: &str = "rift://symbol/javascript/flow#middle";
+    const FUNCTIONS: &str =
+        "SELECT ?symbol { ?symbol a :Symbol; :kind 'function' } ORDER BY ?symbol";
+    let fixture = Fixture::serve_worktree(
+        "example-project/.rift/worktrees/agent-a",
+        &[("changed.mjs", "export function original() {}\n")],
+        &[
+            ("changed.mjs", "export function edited() {}\n"),
+            ("untracked.mjs", "export function added() {}\n"),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        fs::read_to_string(fixture.main.join(".rift/.gitignore"))?,
+        "*\n",
+        "the state folder leaves out everything below it"
+    );
+    let functions = async || -> TestResult<Vec<String>> {
+        let request = tool_request("search", &json!({"query": FUNCTIONS, "context": CONTEXT}));
+        let answer = call_retrying_acceptance(&fixture.agent_client, request).await?;
+        crate::workspace_client::query::rows(&answer)?
+            .iter()
+            .map(|row| crate::workspace_client::query::iri(row, "symbol").map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        functions().await?,
+        [
+            "rift://symbol/javascript/changed#edited",
+            ENTRY,
+            FINISH,
+            MIDDLE,
+            "rift://symbol/javascript/untracked#added",
+        ]
+    );
+
+    fs::write(
+        fixture.agent.join("changed.mjs"),
+        "export function edited_again() {}\n",
+    )?;
+    fs::write(
+        fixture.agent.join("untracked_too.mjs"),
+        "export function added_later() {}\n",
+    )?;
+    assert_eq!(
+        functions().await?,
+        [
+            "rift://symbol/javascript/changed#edited_again",
+            ENTRY,
+            FINISH,
+            MIDDLE,
+            "rift://symbol/javascript/untracked#added",
+            "rift://symbol/javascript/untracked_too#added_later",
+        ]
     );
     fixture.stop().await
 }

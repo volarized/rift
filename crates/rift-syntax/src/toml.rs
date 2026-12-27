@@ -382,7 +382,8 @@ impl SyntaxProvider for TomlSyntaxProvider {
             tree.root_node().has_error(),
         )
         .with_source_witness(source)
-        .with_syntax_limits(limits))
+        .with_syntax_limits(limits)
+        .with_invalid_declarations(tree.root_node(), source, limits))
     }
 
     /// Portable structural kinds for one TOML grammar syntax element kind. The

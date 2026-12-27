@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use rift_history::fixture::{commit_all, git, init};
+use rift_history::fixture::{commit_all, git, hash_object, init, loose_object};
 use rift_history_store::{HistoryStore, StoreLocation};
 
 use super::{BuildCheckout, IndexProgress, SyncMode, history, info, prune, state, sync};
@@ -415,6 +415,37 @@ fn pruning_keeps_checkout_history() -> TestResult {
     assert_eq!(retained.len(), 4);
     for checkout in checkouts {
         assert!(retained.contains_key(&checkout));
+    }
+    Ok(())
+}
+
+/// A sync goes on past a commit whose object Git lacks, and counts the analyzed ones.
+#[test]
+fn a_sync_goes_on_past_a_commit_it_cannot_analyze() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fixture(root)?;
+    fs::write(root.join("side.rs"), "pub fn side() {}\n")?;
+    commit_all(root, "add side");
+    fs::remove_file(loose_object(root, &hash_object(root, "side.rs")))?;
+    let configuration = ConfigurationState::accept(root);
+
+    let written = history::sync(
+        root,
+        &configuration,
+        (SyncMode::Initial, None),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+
+    assert_eq!(written, 4);
+    let revision = history::store_revision(&configuration);
+    let stored = held(&StoreLocation::repository(&root.join(".git"), &revision))?;
+    let head = rift_history::Repository::open(root)?
+        .resolve("HEAD")?
+        .commit_id();
+    assert_eq!(stored.len(), 5);
+    for (id, commit) in stored {
+        assert_eq!(commit.failure.is_some(), id == head, "{commit:?}");
     }
     Ok(())
 }

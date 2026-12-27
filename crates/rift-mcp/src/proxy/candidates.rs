@@ -12,7 +12,7 @@ use rmcp::model::{
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use crate::global::candidates::{CANDIDATE_BYTES_MAX, SearchCandidatePool};
+use crate::global::candidates::{CANDIDATE_BYTES_MAX, SearchCandidatePool, captured_publication};
 use crate::server::candidates::{
     SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
 };
@@ -752,21 +752,6 @@ fn invalid(field: &str, detail: &str) -> RiftError {
         .field(field)
         .violation(detail)
         .error()
-}
-
-fn captured_publication(pools: &[SearchCandidatePool]) -> Result<PublicationAgreement, RiftError> {
-    let mut publication = PublicationAgreement::default();
-    for pool in pools.iter().filter(|pool| pool.backend == "global") {
-        let evidence = pool.publication.as_ref().ok_or_else(|| {
-            crate::global::publication_failure(
-                rift_protocol::context::SelectionUnavailable::NoResultsFound,
-            )
-        })?;
-        publication
-            .observe(evidence)
-            .map_err(crate::global::publication_failure)?;
-    }
-    Ok(publication)
 }
 
 fn retrieval_response(

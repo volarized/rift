@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rift_core::SourceUnitId;
 use rift_error::RiftError;
+use rift_index::PublicationEnd;
 use rift_protocol::occurrence::StoredOccurrence;
 use rift_protocol::read::{SymbolAddress, TraversalDirection};
 use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason};
@@ -134,10 +135,12 @@ impl ReadService {
             .index
             .adjacent_records(&self.local_context()?, &missing, direction)
             .map_err(refused)?;
-        self.select_runtime_releases(&mut records, &|target| {
-            self.index.external_target_owner(target)
-        })
-        .map_err(refused)?;
+        let owner_of = |target: &SymbolAddress| self.index.external_target_owner(target);
+        self.select_runtime_releases(&mut records, &owner_of, &|| false)
+            .map_err(|end| match end {
+                PublicationEnd::Unavailable(reason) => refused(reason),
+                PublicationEnd::Cancelled => rift_error::errors::server::read_cancelled().error(),
+            })?;
         let mut by_address = missing
             .into_iter()
             .map(|address| (address, Vec::new()))

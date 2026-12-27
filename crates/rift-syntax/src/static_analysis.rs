@@ -2829,6 +2829,11 @@ impl<'source> Capture<'source> {
         }
     }
 
+    /// The facts captured so far.
+    pub(crate) const fn facts(&self) -> &StaticFacts {
+        &self.facts
+    }
+
     /// Adds the length of every row list, in the order [`Self::join`] takes them.
     pub(crate) fn lengths(&self, lengths: &mut Vec<usize>) {
         self.facts.0.lengths(lengths);

@@ -259,6 +259,27 @@ impl InstalledTarget {
             && self.sources.same_capture(&other.sources)
     }
 
+    /// Whether a file this capture and the `later` one of the same installed package both hold
+    /// changed between them.
+    pub(super) fn changed_before(&self, later: &Self) -> bool {
+        self.same_origin(later) && self.sources.differs_in_a_file(&later.sources)
+    }
+
+    /// Logs that the installed files of this target, the first of `targets`, changed while a
+    /// query read them, for `reason`.
+    pub(super) fn log_changed(&self, targets: usize, reason: &dyn fmt::Display) {
+        let package = SourceSet::of(&self.callee).map(|set| set.package.to_string());
+        rift_tracing::warn!(
+            component = "edges",
+            package = package.as_deref().unwrap_or_default(),
+            file = %self.callee.path(),
+            targets,
+            reason = %reason,
+            "installed dependency files changed while a query read them, so it answers from \
+             what it read first"
+        );
+    }
+
     pub(super) fn verify(&self, roots: &CalleeRoots, tree: &Path) -> Result<(), RiftError> {
         self.sources.verify(&self.callee, roots, tree)
     }
@@ -282,7 +303,6 @@ impl InstalledTarget {
                 let range = &declaration.range;
                 let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
                 let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
-                let kind = declaration.kind.as_deref().ok_or_else(coverage_failure)?;
                 let source = if include_source {
                     Some(self.source.get(start..end).ok_or_else(coverage_failure)?)
                 } else {
@@ -291,6 +311,10 @@ impl InstalledTarget {
                 let location = SyntaxLocation {
                     unit: &self.unit,
                     range,
+                };
+                let Some(kind) = declaration.kind.as_deref() else {
+                    dataset.insert_contribution_excerpt(id, &revision, location, source)?;
+                    continue;
                 };
                 dataset.insert(GraphFact::SyntaxElement(SyntaxFact {
                     address: SyntaxAddress::Contribution {

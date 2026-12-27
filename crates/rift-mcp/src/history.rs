@@ -9,23 +9,40 @@
 //! never takes a worker a request needs - and commits bounded batches. Before
 //! each batch it waits a bounded time for the server to run no request, then
 //! parses at the operator's CPU share, pausing after each commit.
+//!
+//! The task gives way to the rebuild of an edited working tree, in any worktree
+//! the process serves: it starts no batch while one runs or waits, and a batch
+//! under way pauses before its next file. The pause lasts until the requests that wait for
+//! the edit compared the tree too. The pauses of one commit end after [`BUILD_PAUSE_MAX`]
+//! in all, so the fill finishes under edits that never stop. Requests alone pause nothing.
+//! A read or a sync that waits for the history ends the pause at once. A read also ends the
+//! wait before a batch and the pause after a commit, both of which can outlast the read.
+//!
+//! A commit whose analysis fails holds up no other: the store records the reason, and the
+//! fill goes on. Where the failure can pass, as with an object Git does not hold yet, later
+//! fills try the commit again after the ones no fill has tried: at once when Git's packs
+//! changed, as a fetch leaves them, and otherwise after a pause that grows to
+//! [`RETRY_PAUSE_MAX`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rift_error::errors;
-use rift_history_store::{HistoryStore, StoreFiller, StoreLocation};
+use rift_history_store::{
+    CommitRecord, HeldCommit, HistoryStore, StoreFiller, StoreLocation, UnanalyzedCommit,
+};
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_server::{
     AnalyzedCommit, FillPlan, FillProgress, HistoryAnalysis, PendingCommit, RiftError,
     StoredHistory,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::collection_gate::CollectionGate;
 use crate::http::IdleTracker;
 use crate::validation::{ConfigurationState, derivation_revision};
 
@@ -34,9 +51,19 @@ use crate::validation::{ConfigurationState, derivation_revision};
 /// without a pause never starve the fill.
 const IDLE_WAIT: Duration = Duration::from_secs(2);
 
+/// How long one commit's analysis pauses for rebuilds of edited working trees, and for the
+/// requests that compare a tree right after one, over all its pauses. Past it the commit is
+/// analyzed beside them, so a series of edits without a gap still leaves the fill one commit
+/// after each such pause.
+const BUILD_PAUSE_MAX: Duration = Duration::from_secs(10);
+
 /// How long the task rests between plans when no read asks for a fill: a
 /// worktree's `HEAD` moves without any event the server watches.
 const REPLAN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The longest pause before the task tries failed commits again while Git's packs stay as
+/// they are.
+const RETRY_PAUSE_MAX: Duration = Duration::from_hours(1);
 
 /// A test hook run on the blocking thread before each commit's analysis.
 pub(crate) type AnalysisGate = Arc<dyn Fn() + Send + Sync>;
@@ -49,16 +76,19 @@ pub(crate) struct FillBounds {
     bytes_max: u64,
     cpu_share: f64,
     idle_wait: Duration,
+    build_pause: Duration,
 }
 
 impl FillBounds {
-    /// The bounds `history` states, with the fixed wait before a batch.
+    /// The bounds `history` states, with the fixed wait before a batch and the fixed pause
+    /// for rebuilds.
     pub(crate) fn from_configuration(history: &HistoryConfiguration) -> Self {
         Self {
             commits_max: usize::try_from(history.batch_commits).unwrap_or(usize::MAX),
             bytes_max: history.batch_size.bytes(),
             cpu_share: history.cpu_share,
             idle_wait: IDLE_WAIT,
+            build_pause: BUILD_PAUSE_MAX,
         }
     }
 
@@ -174,6 +204,35 @@ struct StoreWriter {
     /// fills gives way at its next batch. The task owns the flag: no lane counts with it,
     /// so a lane that stops leaves nothing set.
     pass_waits: Arc<AtomicBool>,
+    /// The reads and the syncs of every lane that wait for the history now. One filler
+    /// serves every lane, so a wait in one worktree ends the pause of the lane that fills.
+    awaited: watch::Sender<usize>,
+    /// The reads among them. A sync is not counted: its pass runs once the lane that fills
+    /// hands the filler back, so a batch that starts sooner would hold it up.
+    reads: watch::Sender<usize>,
+}
+
+/// One read or sync that waits for the history, counted until this drops.
+pub(crate) struct HistoryAwaited {
+    writer: Arc<StoreWriter>,
+}
+
+impl Drop for HistoryAwaited {
+    fn drop(&mut self) {
+        self.writer.awaited.send_modify(|waiting| *waiting -= 1);
+    }
+}
+
+/// One read that waits for the history, counted among the reads too until this drops.
+pub(crate) struct HistoryReadAwaited {
+    awaited: HistoryAwaited,
+}
+
+impl Drop for HistoryReadAwaited {
+    fn drop(&mut self) {
+        let reads = &self.awaited.writer.reads;
+        reads.send_modify(|waiting| *waiting -= 1);
+    }
 }
 
 /// How many passes, and how many fill requests, wait for the writer task before a sender
@@ -231,6 +290,8 @@ impl StoreWriter {
             passes,
             fills,
             pass_waits: Arc::default(),
+            awaited: watch::Sender::new(0),
+            reads: watch::Sender::new(0),
         };
         (writer, pass_requests, fill_requests)
     }
@@ -238,6 +299,81 @@ impl StoreWriter {
     /// Whether a history pass waits behind the fill that has the filler.
     fn pass_waits(&self) -> bool {
         self.pass_waits.load(Ordering::Acquire)
+    }
+
+    /// Records one read or sync that waits for the history until the answer drops.
+    fn await_history(self: &Arc<Self>) -> HistoryAwaited {
+        self.awaited.send_modify(|waiting| *waiting += 1);
+        HistoryAwaited {
+            writer: Arc::clone(self),
+        }
+    }
+
+    /// Records one read that waits for the history until the answer drops.
+    fn await_read(self: &Arc<Self>) -> HistoryReadAwaited {
+        self.reads.send_modify(|waiting| *waiting += 1);
+        HistoryReadAwaited {
+            awaited: self.await_history(),
+        }
+    }
+
+    /// Whether a read or a sync waits for the history.
+    fn is_awaited(&self) -> bool {
+        *self.awaited.borrow() > 0
+    }
+
+    /// Waits until a read or a sync waits for the history.
+    async fn awaited(&self) {
+        let mut awaited = self.awaited.subscribe();
+        // The writer holds the sender, so the wait ends only with the count.
+        let _ = awaited.wait_for(|waiting| *waiting > 0).await;
+    }
+
+    /// Waits until a read waits for the history.
+    async fn read_awaited(&self) {
+        let mut reads = self.reads.subscribe();
+        // The writer holds the sender, so the wait ends only with the count.
+        let _ = reads.wait_for(|waiting| *waiting > 0).await;
+    }
+}
+
+/// What a running fill gives way to, and what ends its pause.
+#[derive(Clone)]
+struct BuildPause {
+    builds: CollectionGate,
+    writer: Arc<StoreWriter>,
+    cancellation: CancellationToken,
+}
+
+impl BuildPause {
+    /// Whether the fill starts a pause now: a rebuild of an edited working tree runs or waits,
+    /// nothing waits for the history, and the server does not stop.
+    fn due(&self) -> bool {
+        self.builds.rebuilds() && !self.writer.is_awaited() && !self.cancellation.is_cancelled()
+    }
+
+    /// Pauses when [`Self::due`] holds until the gate is calm, `left` at most, and answers what
+    /// is left of it.
+    async fn give_way(&self, left: Duration) -> Duration {
+        if left.is_zero() || !self.due() {
+            return left;
+        }
+        let started = Instant::now();
+        rift_tracing::traced!(
+            component = "history",
+            operation = "history.build_wait",
+            async move {
+                tokio::select! {
+                    biased;
+                    () = self.cancellation.cancelled() => {}
+                    () = self.writer.awaited() => {}
+                    () = self.builds.calm() => {}
+                    () = tokio::time::sleep(left) => {}
+                }
+            }
+        )
+        .await;
+        left.saturating_sub(started.elapsed())
     }
 }
 
@@ -379,6 +515,12 @@ impl HistoryLane {
         &self.stored
     }
 
+    /// Records that a read waits for the history until the answer drops: meanwhile the fill
+    /// pauses for no rebuild, waits for no idle server, and rests after no commit.
+    pub(crate) fn awaited(&self) -> HistoryReadAwaited {
+        self.writer.await_read()
+    }
+
     /// Runs one history pass ahead of waiting fills and answers how many selected
     /// commits the store holds: with `revisions`, never more than that many. The lane
     /// plans its configured fill again afterwards.
@@ -398,6 +540,7 @@ impl HistoryLane {
         if self.pass.stop.is_cancelled() {
             return Err(failed("the history lane stopped".to_owned()));
         }
+        let _awaited = self.writer.await_history();
         self.writer
             .passes
             .send(PassRequest {
@@ -435,7 +578,7 @@ impl HistoryLane {
             (root, &rift_protocol::identity::SymbolNamespace::Local),
             configuration,
             analyzer_revision,
-            (activity, cancellation, gate),
+            ((activity, CollectionGate::new(None)), cancellation, gate),
         )
         .await?;
         fill.start();
@@ -444,11 +587,16 @@ impl HistoryLane {
 
     /// Opens one history lane bound to a fixed root and local owner, with the fill that
     /// analyzes its commits held apart: the fill starts when [`HistoryFill::start`] runs.
+    /// The fill gives way to the requests and the rebuilds the first pair counts.
     pub(crate) async fn open_with_owner(
         (root, owner): (&Path, &rift_protocol::identity::SymbolNamespace),
         configuration: &ConfigurationState,
         analyzer_revision: &str,
-        (activity, cancellation, gate): (Arc<IdleTracker>, CancellationToken, Option<AnalysisGate>),
+        ((activity, builds), cancellation, gate): (
+            (Arc<IdleTracker>, CollectionGate),
+            CancellationToken,
+            Option<AnalysisGate>,
+        ),
     ) -> Option<(Self, HistoryFill)> {
         let history = configuration.history_configuration();
         if !history.enabled || !configuration.is_accepted() {
@@ -483,8 +631,10 @@ impl HistoryLane {
             progress,
             bounds: FillBounds::from_configuration(&history),
             activity,
+            builds,
             warned_tags: HashSet::new(),
             warned_past_bound: 0,
+            retry: RetryPause::default(),
             gate,
         };
         let fill = HistoryFill {
@@ -660,9 +810,57 @@ struct HistoryTask {
     progress: Arc<FillProgress>,
     bounds: FillBounds,
     activity: Arc<IdleTracker>,
+    builds: CollectionGate,
     warned_tags: HashSet<String>,
     warned_past_bound: usize,
+    retry: RetryPause,
     gate: Option<AnalysisGate>,
+}
+
+/// When the task last tried the commits whose analysis failed for a reason that can pass.
+#[derive(Debug, Default)]
+struct RetryPause {
+    last: Option<Retry>,
+}
+
+/// One round over the failed commits.
+#[derive(Debug)]
+struct Retry {
+    at: Instant,
+    /// How long the next round waits while the packs stay as they are.
+    pause: Duration,
+    packs: Option<SystemTime>,
+}
+
+impl RetryPause {
+    /// Whether the failed commits are tried at `now`, with Git's pack folder last changed at
+    /// `packs`; notes the round when they are. The pause doubles with each round over
+    /// unchanged packs, and starts again when they changed.
+    fn due(&mut self, now: Instant, packs: Option<SystemTime>) -> bool {
+        let pause = match &self.last {
+            Some(last) if last.packs == packs => {
+                if now.saturating_duration_since(last.at) < last.pause {
+                    return false;
+                }
+                last.pause.saturating_mul(2).min(RETRY_PAUSE_MAX)
+            }
+            _ => REPLAN_INTERVAL,
+        };
+        self.last = Some(Retry {
+            at: now,
+            pause,
+            packs,
+        });
+        true
+    }
+}
+
+/// When a pack last joined or left the repository at `common_directory`: a fetch into a
+/// clone that holds not every object writes one.
+fn packs_changed(common_directory: &Path) -> Option<SystemTime> {
+    std::fs::metadata(common_directory.join("objects/pack"))
+        .and_then(|folder| folder.modified())
+        .ok()
 }
 
 impl HistoryTask {
@@ -673,8 +871,8 @@ impl HistoryTask {
     ///
     /// The task ends once `cancellation` fires: at its next await while it rests or waits
     /// for the filler, and at the next batch boundary while it fills, after it handed the
-    /// filler back. A commit already parsing on a blocking thread stops at its next
-    /// changed path.
+    /// filler back. A commit already parsing on a blocking thread stops before its next
+    /// changed file.
     async fn run(mut self, wake: Arc<Notify>, cancellation: CancellationToken) {
         let writer = Arc::clone(&self.writer);
         loop {
@@ -736,25 +934,28 @@ impl HistoryTask {
                     .held()
                     .map_err(|error| error.to_string())
                     .and_then(|held| analysis.plan(&held).map_err(|error| error.to_string()))
+                    .map(|plan| (plan, packs_changed(&analysis.common_directory())))
             });
             (filler, plan)
         })
         .await;
         let (filler, plan) = planned?;
-        let plan = match plan {
-            Ok(plan) => plan,
+        let (mut plan, packs) = match plan {
+            Ok(planned) => planned,
             Err(error) => {
                 fill_failed(&error);
                 return Some(filler);
             }
         };
+        if plan.pending().len() > plan.owed() && !self.retry.due(Instant::now(), packs) {
+            plan.leave_failed();
+        }
         self.record_releases(&plan);
-        self.progress
-            .record_plan(plan.keep().len(), plan.pending().len());
-        // A plan with nothing pending is the steady state of every later fill: only a fill
+        self.progress.record_plan(plan.keep().len(), plan.owed());
+        // A plan that owes nothing is the steady state of every later fill: only a fill
         // with commits to write records its start, and `fill_planned` its end.
         let pending = plan.pending().len();
-        if pending > 0 {
+        if plan.owed() > 0 {
             rift_tracing::info!(
                 component = "history",
                 operation = "history.fill",
@@ -772,9 +973,7 @@ impl HistoryTask {
         let store = Arc::clone(&self.store);
         let analysis = Arc::clone(&self.analysis);
         match blocking(move || observed_plan(&store, &analysis)).await {
-            Some(Ok(plan)) => self
-                .progress
-                .record_plan(plan.keep().len(), plan.pending().len()),
+            Some(Ok(plan)) => self.progress.record_plan(plan.keep().len(), plan.owed()),
             Some(Err(error)) => fill_failed(&error),
             None => {}
         }
@@ -801,32 +1000,39 @@ impl HistoryTask {
     ) -> Option<StoreFiller> {
         let mut pending = plan.pending().iter();
         let mut carried: Option<AnalyzedCommit> = None;
+        let pause = BuildPause {
+            builds: self.builds.clone(),
+            writer: Arc::clone(&self.writer),
+            cancellation: cancellation.clone(),
+        };
+        let mut left = self.bounds.build_pause;
+        let mut written = 0_usize;
         loop {
-            // A served sync's history pass waits for this boundary; the next fill replans.
-            if cancellation.is_cancelled() {
-                return Some(filler);
-            }
-            if self.writer.pass_waits() {
-                self.gave_way.store(true, Ordering::Release);
+            if self.hands_back(cancellation) {
                 return Some(filler);
             }
             let settled = self.activity.settled(self.bounds.idle_wait);
-            let stopped = rift_tracing::traced!(
+            // A read that waits for the history keeps the server from being idle itself.
+            let read_awaited = self.writer.read_awaited();
+            rift_tracing::traced!(
                 component = "history",
                 operation = "history.idle_wait",
                 async move {
                     tokio::select! {
-                        () = cancellation.cancelled() => true,
-                        _ = settled => false,
+                        () = cancellation.cancelled() => {}
+                        () = read_awaited => {}
+                        _ = settled => {}
                     }
                 }
             )
             .await;
-            if stopped {
+            left = pause.give_way(left).await;
+            if self.hands_back(cancellation) {
                 return Some(filler);
             }
             let first = carried.take();
             let remaining = &mut pending;
+            let (pause, left) = (&pause, &mut left);
             let batch = rift_tracing::traced!(
                 component = "history",
                 operation = "history.batch",
@@ -838,17 +1044,18 @@ impl HistoryTask {
                         pending = remaining.len(),
                         "history batch started"
                     );
-                    self.fill_batch(filler, first, remaining, cancellation)
+                    self.fill_batch(filler, first, remaining, (pause, left))
                         .await
                 }
             )
             .await?;
             filler = batch.filler;
             carried = batch.carried;
+            written = written.saturating_add(batch.written);
             match batch.outcome {
                 BatchOutcome::Written => {}
                 BatchOutcome::Drained => break,
-                BatchOutcome::Failed => return Some(filler),
+                BatchOutcome::Ended => return Some(filler),
             }
         }
         // The filler holds this store's exclusive lock. Its new rows all belong to
@@ -866,16 +1073,24 @@ impl HistoryTask {
                 return Some(filler);
             }
         }
-        if !plan.pending().is_empty() {
-            rift_tracing::info!(
-                component = "history",
-                operation = "history.fill",
-                written = plan.pending().len(),
-                outcome = "ok",
-                "history fill finished"
-            );
+        if plan.owed() > 0 || written > 0 {
+            let selected = plan.pending().len() + plan.left_failed();
+            fill_finished(written, selected.saturating_sub(written));
         }
         Some(filler)
+    }
+
+    /// Whether the fill hands the filler back before its next batch: the server stops, or a
+    /// served sync's history pass waits for this boundary. The next fill replans.
+    fn hands_back(&self, cancellation: &CancellationToken) -> bool {
+        if cancellation.is_cancelled() {
+            return true;
+        }
+        let pass_waits = self.writer.pass_waits();
+        if pass_waits {
+            self.gave_way.store(true, Ordering::Release);
+        }
+        pass_waits
     }
 
     /// Analyzes and writes one batch, starting at the commit `carried` over from the last
@@ -886,18 +1101,36 @@ impl HistoryTask {
         filler: StoreFiller,
         carried: Option<AnalyzedCommit>,
         pending: &mut std::slice::Iter<'_, PendingCommit>,
-        cancellation: &CancellationToken,
+        pause: (&BuildPause, &mut Duration),
     ) -> Option<FilledBatch> {
-        let (batch, carried) = self.next_batch(carried, pending, cancellation).await;
-        if batch.is_empty() {
+        let NextBatch {
+            analyzed,
+            failed,
+            carried,
+            ended,
+        } = self.next_batch(carried, pending, pause).await;
+        if analyzed.is_empty() && failed.is_empty() {
+            // Commits that failed again as before leave a batch empty with others pending.
+            let outcome = if ended {
+                BatchOutcome::Ended
+            } else if pending.as_slice().is_empty() {
+                BatchOutcome::Drained
+            } else {
+                BatchOutcome::Written
+            };
             return Some(FilledBatch {
                 filler,
                 carried,
-                outcome: BatchOutcome::Drained,
+                written: 0,
+                outcome,
             });
         }
-        let records: Vec<_> = batch.into_iter().map(AnalyzedCommit::into_record).collect();
-        let written_commits = records.len();
+        let records: Vec<_> = analyzed
+            .into_iter()
+            .map(AnalyzedCommit::into_record)
+            .collect();
+        let analyzed_commits = records.len();
+        let tried_commits = analyzed_commits.saturating_add(failed.len());
         let parent = rift_tracing::Span::current();
         let (filler, written) = blocking(move || {
             let mut filler = filler;
@@ -905,24 +1138,29 @@ impl HistoryTask {
                 parent: &parent,
                 component = "history",
                 operation = "history.write",
-                { filler.write_batch(&records) }
+                { write_tried(&mut filler, &records, &failed) }
             );
             (filler, written)
         })
         .await?;
         let outcome = match written {
             Ok(()) => {
-                self.progress.record_written(written_commits);
-                BatchOutcome::Written
+                self.progress.record_written(tried_commits);
+                if ended {
+                    BatchOutcome::Ended
+                } else {
+                    BatchOutcome::Written
+                }
             }
             Err(error) => {
                 fill_failed(&error.to_string());
-                BatchOutcome::Failed
+                BatchOutcome::Ended
             }
         };
         Some(FilledBatch {
             filler,
             carried,
+            written: analyzed_commits,
             outcome,
         })
     }
@@ -930,73 +1168,134 @@ impl HistoryTask {
     /// Analyzes pending commits into one batch: the commit `carried` over
     /// from the last batch first, then more while the batch bounds admit
     /// them. The commit that overflows the bounds is answered back, to open
-    /// the next batch. After each commit the task pauses to hold the CPU
-    /// share.
+    /// the next batch. A commit whose analysis failed joins the batch with its reason, and
+    /// the batch goes on. After each commit the task pauses to hold the CPU share.
+    ///
+    /// Before each commit, and before each file of one, the task gives way to rebuilds of
+    /// edited working trees, for what is `left` of the commit's pause. A batch that paused
+    /// between two commits ends there: its commits are written, and a stop during a later
+    /// pause does not lose their analysis.
     async fn next_batch(
         &self,
         carried: Option<AnalyzedCommit>,
         pending: &mut std::slice::Iter<'_, PendingCommit>,
-        cancellation: &CancellationToken,
-    ) -> (Vec<AnalyzedCommit>, Option<AnalyzedCommit>) {
-        let mut batch: Vec<AnalyzedCommit> = carried.into_iter().collect();
-        let mut bytes: u64 = batch.iter().map(AnalyzedCommit::parsed_bytes).sum();
-        for next in pending.by_ref() {
-            let started = Instant::now();
-            let Some(analyzed) = self.analyze(next, cancellation).await else {
+        (pause, left): (&BuildPause, &mut Duration),
+    ) -> NextBatch {
+        let mut batch = NextBatch {
+            analyzed: carried.into_iter().collect(),
+            ..NextBatch::default()
+        };
+        let mut bytes: u64 = batch
+            .analyzed
+            .iter()
+            .map(AnalyzedCommit::parsed_bytes)
+            .sum();
+        let mut failures = 0;
+        while failures < self.bounds.commits_max {
+            let is_empty = batch.analyzed.is_empty() && batch.failed.is_empty();
+            if !is_empty && !pending.as_slice().is_empty() && pause.due() {
+                *left = pause.give_way(*left).await;
+                break;
+            }
+            let Some(next) = pending.next() else {
                 break;
             };
-            let pause = self.bounds.pause_after(started.elapsed());
-            if !self
-                .bounds
-                .admits(batch.len(), bytes, analyzed.parsed_bytes())
-            {
-                self.rest(pause, cancellation).await;
-                return (batch, Some(analyzed));
+            let (tried, spent) = self.analyze(next, (pause, *left)).await;
+            *left = self.bounds.build_pause;
+            match tried {
+                TriedCommit::Analyzed(analyzed) => {
+                    let parsed = analyzed.parsed_bytes();
+                    if self.bounds.admits(batch.analyzed.len(), bytes, parsed) {
+                        bytes = bytes.saturating_add(parsed);
+                        batch.analyzed.push(*analyzed);
+                    } else {
+                        batch.carried = Some(*analyzed);
+                    }
+                }
+                TriedCommit::Failed(failed) => {
+                    failures += 1;
+                    batch.failed.extend(news_of(next, *failed));
+                }
+                TriedCommit::Ended => {
+                    batch.ended = true;
+                    break;
+                }
             }
-            bytes = bytes.saturating_add(analyzed.parsed_bytes());
-            batch.push(analyzed);
-            self.rest(pause, cancellation).await;
+            self.rest(self.bounds.pause_after(spent), &pause.cancellation)
+                .await;
+            if batch.carried.is_some() {
+                break;
+            }
         }
-        (batch, None)
+        batch
     }
 
-    /// Analyzes one commit on a blocking thread; `None` when the server
-    /// stopped, the analysis failed, or its thread panicked.
+    /// Analyzes one commit on a blocking thread, pausing for rebuilds before each file,
+    /// `left` at most in all. Answers what came of it with the time spent outside those
+    /// pauses.
     async fn analyze(
         &self,
         pending: &PendingCommit,
-        cancellation: &CancellationToken,
-    ) -> Option<AnalyzedCommit> {
+        (pause, left): (&BuildPause, Duration),
+    ) -> (TriedCommit, Duration) {
         let analysis = Arc::clone(&self.analysis);
-        let pending = pending.clone();
-        let stop = cancellation.clone();
+        let commit = pending.clone();
+        let pause = pause.clone();
+        let runtime = tokio::runtime::Handle::current();
         let gate = self.gate.clone();
         let parent = rift_tracing::Span::current();
-        let analyzed = blocking(move || {
+        let tried = tokio::task::spawn_blocking(move || {
             if let Some(gate) = gate {
                 gate();
             }
-            rift_tracing::traced!(
+            let started = Instant::now();
+            let remaining = std::cell::Cell::new(left);
+            // The analysis asks before each file, and at each path it looks for in the tree,
+            // whether it stops: here it pauses first.
+            let stopped = || {
+                if pause.due() {
+                    remaining.set(runtime.block_on(pause.give_way(remaining.get())));
+                }
+                pause.cancellation.is_cancelled()
+            };
+            let analyzed = rift_tracing::traced!(
                 parent: &parent,
                 component = "history",
                 operation = "history.analyze",
-                { analysis.analyze(&pending, &|| stop.is_cancelled()) }
-            )
+                { analysis.analyze(&commit, &stopped) }
+            );
+            let tried = match analyzed {
+                Ok(Some(analyzed)) => Ok(TriedCommit::Analyzed(Box::new(analyzed))),
+                Ok(None) => Ok(TriedCommit::Ended),
+                Err(error) => TriedCommit::failed(&analysis, &commit, Some(&error)),
+            };
+            let paused = left.saturating_sub(remaining.get());
+            (tried, started.elapsed().saturating_sub(paused))
         })
-        .await?;
-        match analyzed {
-            Ok(analyzed) => analyzed,
-            Err(error) => {
-                fill_failed(&error.to_string());
-                None
-            }
-        }
+        .await;
+        let (tried, spent) = if let Ok((tried, spent)) = tried {
+            (Some(tried), spent)
+        } else {
+            // The thread panicked with this commit, which says nothing about the others.
+            let analysis = Arc::clone(&self.analysis);
+            let commit = pending.clone();
+            let failed = blocking(move || TriedCommit::failed(&analysis, &commit, None));
+            (failed.await, Duration::ZERO)
+        };
+        let tried = tried.unwrap_or(Ok(TriedCommit::Ended));
+        let tried = tried.unwrap_or_else(|error| {
+            fill_failed(&error.to_string());
+            TriedCommit::Ended
+        });
+        (tried, spent)
     }
 
-    /// Rests `pause`, or until the server stops.
+    /// Rests `pause`, or until a read waits for the history or the server stops: the batch
+    /// is written after the rest, and the read waits for that.
     async fn rest(&self, pause: Duration, cancellation: &CancellationToken) {
         tokio::select! {
             () = cancellation.cancelled() => {}
+            () = self.writer.read_awaited() => {}
             () = tokio::time::sleep(pause) => {}
         }
     }
@@ -1032,22 +1331,138 @@ impl HistoryTask {
     }
 }
 
-/// One written batch: the filler back, the commit that overflowed the batch bounds, and
-/// what the batch did.
+/// What came of one commit's analysis.
+enum TriedCommit {
+    /// The rows the commit writes.
+    Analyzed(Box<AnalyzedCommit>),
+    /// The analysis failed for a reason of this commit's own.
+    Failed(Box<UnanalyzedCommit>),
+    /// The fill ends: the server stops, or the repository cannot be opened, which was
+    /// logged.
+    Ended,
+}
+
+impl TriedCommit {
+    /// The commit whose analysis ended with `error`, or with a panic when that is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the repository cannot be opened.
+    fn failed(
+        analysis: &HistoryAnalysis,
+        pending: &PendingCommit,
+        error: Option<&RiftError>,
+    ) -> Result<Self, RiftError> {
+        let failed = analysis.unanalyzed(pending, error)?;
+        Ok(Self::Failed(Box::new(failed)))
+    }
+}
+
+/// The commits one batch writes.
+#[derive(Default)]
+struct NextBatch {
+    analyzed: Vec<AnalyzedCommit>,
+    /// The commits whose analysis failed for a reason the store does not hold yet.
+    failed: Vec<UnanalyzedCommit>,
+    /// The commit that overflowed the batch bounds.
+    carried: Option<AnalyzedCommit>,
+    /// Whether the fill ends with this batch.
+    ended: bool,
+}
+
+/// One written batch: the filler back, the commit that overflowed the batch bounds, how
+/// many analyzed commits it wrote, and what the batch did.
 struct FilledBatch {
     filler: StoreFiller,
     carried: Option<AnalyzedCommit>,
+    written: usize,
     outcome: BatchOutcome,
 }
 
 /// What one batch did.
 enum BatchOutcome {
-    /// The batch committed its commits.
+    /// The batch committed what it had to write, and the fill goes on.
     Written,
     /// No pending commit was left to analyze, so nothing was written.
     Drained,
-    /// The store refused the batch, which was logged.
-    Failed,
+    /// The fill ends here: the server stops, or the store refused the batch or the
+    /// repository could not be opened, which was logged.
+    Ended,
+}
+
+/// Writes the commits of one batch: the analyzed ones, and the reasons of the failed ones.
+fn write_tried(
+    filler: &mut StoreFiller,
+    analyzed: &[CommitRecord],
+    failed: &[UnanalyzedCommit],
+) -> Result<(), RiftError> {
+    if !analyzed.is_empty() {
+        filler.write_batch(analyzed)?;
+    }
+    if !failed.is_empty() {
+        filler.write_unanalyzed(failed)?;
+    }
+    Ok(())
+}
+
+/// Logs that `failed`, the analysis of `pending`, failed, and answers it for the store.
+/// `None` when the store already holds the same reason: a commit that keeps failing is
+/// neither logged nor written again.
+fn news_of(pending: &PendingCommit, failed: UnanalyzedCommit) -> Option<UnanalyzedCommit> {
+    if pending.failure() == Some(&failed.failure) {
+        return None;
+    }
+    rift_tracing::warn!(
+        component = "history",
+        operation = "history.analyze",
+        outcome = "error",
+        commit = failed.id.as_str(),
+        reason = failed.failure.reason.as_str(),
+        lasting = failed.failure.lasting,
+        "a commit could not be analyzed; the history goes on without its changes"
+    );
+    Some(failed)
+}
+
+/// Records in the store that the analysis of `pending` ended with `error`, so a sync goes on
+/// with the other commits.
+///
+/// # Errors
+///
+/// Returns [`RiftError`] when the repository cannot be opened, or the store refuses the
+/// write.
+pub(crate) fn record_unanalyzed(
+    filler: &mut StoreFiller,
+    analysis: &HistoryAnalysis,
+    pending: &PendingCommit,
+    error: &RiftError,
+) -> Result<(), RiftError> {
+    match news_of(pending, analysis.unanalyzed(pending, Some(error))?) {
+        Some(failed) => filler.write_unanalyzed(&[failed]),
+        None => Ok(()),
+    }
+}
+
+/// Logs the end of a fill that wrote `written` commits and could not analyze `unanalyzed`.
+fn fill_finished(written: usize, unanalyzed: usize) {
+    if unanalyzed == 0 {
+        rift_tracing::info!(
+            component = "history",
+            operation = "history.fill",
+            written,
+            outcome = "ok",
+            "history fill finished"
+        );
+    } else {
+        rift_tracing::warn!(
+            component = "history",
+            operation = "history.fill",
+            written,
+            unanalyzed,
+            outcome = "partial",
+            "history fill finished without some commits"
+        );
+    }
 }
 
 /// Logs one failed fill step.
@@ -1062,7 +1477,8 @@ fn fill_failed(error: &str) {
 }
 
 /// Plans the selected history against what `filler` holds, writes each owed commit in a
-/// transaction of its own, and answers how many selected commits the store then holds.
+/// transaction of its own, and answers how many selected commits the store then holds
+/// analyzed.
 fn write_pass(
     filler: &mut StoreFiller,
     open: &(dyn Fn(Option<u64>) -> Result<HistoryAnalysis, RiftError> + Send + Sync),
@@ -1080,22 +1496,23 @@ fn write_pass(
         if cancelled() {
             break;
         }
-        let Some(analyzed) = analysis
-            .analyze(pending, cancelled)
-            .map_err(|error| error.to_string())?
-        else {
-            break;
-        };
-        filler
-            .write_batch(&[analyzed.into_record()])
-            .map_err(|error| error.to_string())?;
-        crate::metrics::HISTORY_REVISIONS.add(1);
+        match analysis.analyze(pending, cancelled) {
+            Ok(Some(analyzed)) => {
+                filler
+                    .write_batch(&[analyzed.into_record()])
+                    .map_err(|error| error.to_string())?;
+                crate::metrics::HISTORY_REVISIONS.add(1);
+            }
+            Ok(None) => break,
+            Err(error) => record_unanalyzed(filler, &analysis, pending, &error)
+                .map_err(|error| error.to_string())?,
+        }
     }
     let held = filler.held().map_err(|error| error.to_string())?;
     Ok(selected_held(&plan, &held))
 }
 
-/// How many selected commits the store holds, read through a read
+/// How many selected commits the store holds analyzed, read through a read
 /// connection while another server's task holds the fill lock.
 fn observed_selection(
     store: &HistoryStore,
@@ -1112,11 +1529,12 @@ fn observed_selection(
     Ok(selected_held(&plan, &held))
 }
 
-/// The commits `plan` selects that `held` names.
-fn selected_held<V>(plan: &FillPlan, held: &std::collections::HashMap<String, V>) -> usize {
+/// The commits `plan` selects that `held` names as analyzed.
+fn selected_held(plan: &FillPlan, held: &HashMap<String, HeldCommit>) -> usize {
     plan.keep()
         .iter()
-        .filter(|id| held.contains_key(*id))
+        .filter_map(|id| held.get(id))
+        .filter(|held| held.failure.is_none())
         .count()
 }
 

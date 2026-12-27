@@ -769,7 +769,7 @@ async fn successful_search_uses_remote_phases_without_local_request_fields() -> 
 
 /// Released history is refused as a whole without acquiring candidate metadata.
 #[tokio::test]
-async fn a_package_history_query_refuses_the_unavailable_feature() -> TestResult {
+async fn a_package_history_query_names_what_is_not_served() -> TestResult {
     let fixture = GlobalFixture::start(SymbolFixture::Valid).await?;
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
@@ -788,17 +788,17 @@ async fn a_package_history_query_refuses_the_unavailable_feature() -> TestResult
                 "search",
                 &json!({"query": text, "context":package_context()}),
             );
-            let (answer, warnings) =
-                ReadDiagnostics::observe(call_retrying_acceptance(&client, request)).await?;
-            assert_eq!(answer["outcome"], "unavailable", "{answer}");
-            assert_eq!(answer["reason"], "no_results_found", "{answer}");
+            let failure = failed_call(client.call_tool(request).await)?;
             assert_eq!(
-                json!(warnings),
-                json!([{
-                    "code":"global_page_warning", "warning_code":"feature_unavailable",
-                    "detail":"history for released packages and runtimes is unavailable"
-                }]),
-                "{answer}"
+                failure.code,
+                ErrorCode::CapabilityUnavailable,
+                "{failure:?}"
+            );
+            assert!(
+                failure
+                    .message
+                    .contains("history of released packages and runtimes"),
+                "{failure:?}"
             );
         }
     }

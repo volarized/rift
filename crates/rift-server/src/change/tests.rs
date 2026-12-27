@@ -84,7 +84,8 @@ impl Fixture {
         let inclusion = TextFileInclusion::default();
         let history = HistoryConfiguration::default();
         let current = ReadService::build(root, self.limits, visibility, &inclusion, history)?;
-        search_change(root, &params, &change, &current, self.limits)
+        let params = (&params, SearchRows::Page);
+        search_change(root, params, &change, &current, self.limits)
     }
 
     /// The comparison of `baseline` against `HEAD`, with no other criteria.
@@ -888,10 +889,9 @@ fn change_orders_identical_ranges_in_different_paths_by_path() -> TestResult {
 }
 
 /// Two removals sharing one addition's name, kind, and bytes pair with
-/// nothing: the evidence cannot say which removal the addition answers.
+/// nothing: each declaration is removed or added at its own path.
 #[test]
-fn ambiguous_moves_emit_an_operator_warning() -> TestResult {
-    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+fn a_move_from_several_places_lists_each_declaration_apart() -> TestResult {
     let base = [
         ("src/first.rs", "pub fn travelled() {}\n"),
         ("src/second.rs", "pub fn travelled() {}\n"),
@@ -902,8 +902,156 @@ fn ambiguous_moves_emit_an_operator_warning() -> TestResult {
 
     let answer = fixture.baseline_to_head()?;
 
-    assert_eq!(changes(&answer), []);
-    assert_operator_warning(&mut drain, "change.compare");
+    assert_eq!(
+        changes(&answer),
+        [
+            row("travelled", "removed", Some("src/first.rs"), None),
+            row("travelled", "removed", Some("src/second.rs"), None),
+            row("travelled", "added", None, Some("src/third.rs")),
+        ]
+    );
+    Ok(())
+}
+
+/// The saved files, two commits and the history name a function that two modules lose and a
+/// third one gains the same way: by the address it has in each of them.
+#[test]
+fn a_move_from_several_places_names_each_address_in_every_comparison() -> TestResult {
+    const TRAVELLED: &str = "pub fn travelled() {}\n";
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod first;\npub mod second;\n"),
+        ("src/first.rs", TRAVELLED),
+        ("src/second.rs", TRAVELLED),
+    ])?;
+    let root = fixture.directory.path();
+    for path in ["src/first.rs", "src/second.rs"] {
+        fs::remove_file(root.join(path))?;
+    }
+    write_all(
+        root,
+        &[
+            ("src/lib.rs", "pub mod third;\n"),
+            ("src/third.rs", TRAVELLED),
+        ],
+    )?;
+    let address = |module: &str| Some(format!("rift://symbol/rust/beacon/{module}#travelled"));
+    let listed = |to: Value| -> TestResult<Vec<NamedChange>> {
+        let mut rows = Vec::new();
+        for path in ["src/first.rs", "src/second.rs", "src/third.rs"] {
+            let selection = json!({"from": {"revision": "baseline"}, "to": to});
+            let named = named_changes(root, selection, path)?;
+            rows.extend(named.into_iter().filter(|(_, before, after)| {
+                [before, after]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| name.ends_with("#travelled"))
+            }));
+        }
+        Ok(rows)
+    };
+    let expected = [
+        (ChangeKind::Removed, address("first"), None),
+        (ChangeKind::Removed, address("second"), None),
+        (ChangeKind::Added, None, address("third")),
+    ];
+    assert_eq!(listed(json!({}))?, expected, "the saved files");
+    commit_all(root, "head");
+    assert_eq!(
+        listed(json!({"revision": "HEAD"}))?,
+        expected,
+        "two commits"
+    );
+    let recorded = recorded_names(&fixture)?;
+    for (_, before, after) in expected {
+        let named = (before, after);
+        assert!(recorded.contains(&named), "{named:?}: {recorded:?}");
+    }
+    Ok(())
+}
+
+/// A file moves, and the type in it and its implementation change in the same step: each part
+/// is paired with the one it was, for the saved files, two commits and the history.
+#[test]
+fn a_moved_file_keeps_the_parts_of_a_type_that_changed() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod task;\n"),
+        ("src/task.rs", "pub struct Task;\n\nimpl Task {}\n"),
+    ])?;
+    let root = fixture.directory.path();
+    fs::remove_file(root.join("src/task.rs"))?;
+    write_all(
+        root,
+        &[(
+            "src/task/mod.rs",
+            "pub struct Task {}\n\nimpl Task { }\n\nimpl Clone for Task {}\n",
+        )],
+    )?;
+    let name = Some("rift://symbol/rust/beacon/task#Task".to_owned());
+    let expected = [
+        (ChangeKind::Modified, None, name.clone()),
+        (ChangeKind::Modified, None, name.clone()),
+        (ChangeKind::Added, None, name.clone()),
+    ];
+    let saved = json!({"from": {"revision": "baseline"}, "to": {}});
+    assert_eq!(named_changes(root, saved, "src/task/mod.rs")?, expected);
+    commit_all(root, "head");
+    let commits = json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}});
+    assert_eq!(named_changes(root, commits, "src/task/mod.rs")?, expected);
+    assert_eq!(
+        recorded_names(&fixture)?,
+        [
+            (name.clone(), name.clone()),
+            (name.clone(), name.clone()),
+            (None, name)
+        ]
+    );
+    Ok(())
+}
+
+/// One part of a type leaves a file, and two changed ones join the type in the file that held
+/// it before: nothing tells which of the two it was, so each is listed on its own.
+#[test]
+fn parts_that_join_a_type_in_its_own_file_are_listed_apart() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod board;\npub mod jobs;\n"),
+        ("src/board.rs", "pub struct Task;\n"),
+        ("src/jobs.rs", "impl crate::board::Task {}\n"),
+    ])?;
+    let root = fixture.directory.path();
+    write_all(
+        root,
+        &[
+            (
+                "src/board.rs",
+                "pub struct Task;\n\nimpl Task {}\n\nimpl Clone for Task {}\n",
+            ),
+            ("src/jobs.rs", ""),
+        ],
+    )?;
+    let name = Some("rift://symbol/rust/beacon/board#Task".to_owned());
+    assert_eq!(
+        uncommitted(root, "src/jobs.rs")?,
+        [(ChangeKind::Removed, name.clone(), None)]
+    );
+    assert_eq!(
+        uncommitted(root, "src/board.rs")?,
+        [
+            (ChangeKind::Added, None, name.clone()),
+            (ChangeKind::Added, None, name),
+        ]
+    );
     Ok(())
 }
 
@@ -990,18 +1138,25 @@ fn change_compares_only_the_paths_the_selector_keeps() -> TestResult {
     Ok(())
 }
 
-/// A comparison reaches declarations alone, so a `file` target answers none.
+/// A comparison answers declarations, and a file search answers text.
 #[test]
-fn change_with_a_file_target_answers_no_hit() -> TestResult {
+fn change_with_a_file_target_refuses_as_an_invalid_request() -> TestResult {
     let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?
         .head(&[("src/added.rs", "pub fn added() {}\n")], &[])?;
 
-    let answer = fixture.search(&json!({
-        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
-        "target": "file"
-    }))?;
+    let error = fixture
+        .search(&json!({
+            "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+            "target": "file"
+        }))
+        .expect_err("a file search beside change must refuse");
 
-    assert!(answer.results.is_empty(), "{answer:?}");
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "field" && value == "target")
+    );
     Ok(())
 }
 
@@ -1776,7 +1931,7 @@ fn local_tool_and_sparql_producer_expose_the_same_comparison() -> TestResult {
     assert_eq!(tool.changes.len(), 4, "{tool:?}");
     let retrieval = search_change(
         root.path(),
-        &params,
+        (&params, SearchRows::Page),
         selection,
         &current,
         current.workspace_limits(),
@@ -2990,7 +3145,9 @@ fn recorded_names(fixture: &Fixture) -> TestResult<Vec<(Option<String>, Option<S
     let repository = Repository::open(root)?;
     let before = repository.resolve("baseline")?;
     let after = repository.resolve("HEAD")?;
-    let blobs = repository.changed_blobs(Some(&before), &after, &|_| true)?;
+    // As the history task lists them: the commit can hold the state folder of an earlier read.
+    let visible = rift_index::RevisionPaths::build(root, &SourceVisibility::default())?;
+    let blobs = repository.changed_blobs(Some(&before), &after, &|path| visible.includes(path))?;
     let (records, ..) = committed_changes(
         root,
         (Some(&before), &after, blobs.blobs()),
@@ -3001,6 +3158,7 @@ fn recorded_names(fixture: &Fixture) -> TestResult<Vec<(Option<String>, Option<S
             &LanguageFileSelections::default(),
         ),
         &rift_index::WorkspaceContentCache::default(),
+        &|| false,
     )?;
     let name = |side: &Option<SymbolAddress>| side.as_ref().map(ToString::to_string);
     Ok(records
@@ -3198,6 +3356,7 @@ fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResu
             &LanguageFileSelections::default(),
         ),
         &rift_index::WorkspaceContentCache::default(),
+        &|| false,
     )?;
     assert!(covered);
     assert!(changes.iter().any(|change| matches!((&change.before, &change.after), (Some(before), Some(after)) if before != after && before.to_string().contains("beacon") && after.to_string().contains("beacon"))));
@@ -3301,7 +3460,8 @@ fn a_layered_worktree_compares_as_a_whole_build_does() -> TestResult {
         .ok_or("the parameters name a change")?;
     let answers = |service: &ReadService| -> TestResult<(ChangeResult, Value)> {
         let (root, limits) = (service.index().root(), service.workspace_limits());
-        let hits = search_change(root, &params, &selection, service, limits)?;
+        let params = (&params, SearchRows::Page);
+        let hits = search_change(root, params, &selection, service, limits)?;
         Ok((
             local_change(root, &selection, service, limits)?,
             serde_json::to_value(hits)?,

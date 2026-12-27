@@ -112,6 +112,17 @@ const READING_KINDS: [PythonNodeKind; 6] = [
     PythonNodeKind::NotOperator,
     PythonNodeKind::ReturnStatement,
 ];
+/// Syntax elements the grammar writes without a suite below them. A lambda's body is one
+/// expression, so no expression holds a suite.
+const SUITELESS_KINDS: [PythonNodeKind; 7] = [
+    PythonNodeKind::BooleanOperator,
+    PythonNodeKind::Call,
+    PythonNodeKind::ComparisonOperator,
+    PythonNodeKind::Decorator,
+    PythonNodeKind::ExpressionStatement,
+    PythonNodeKind::Parameters,
+    PythonNodeKind::ReturnStatement,
+];
 /// Grammar field holding a call's callee.
 const FUNCTION_FIELD: &str = "function";
 /// Targets that bind every name they hold: `a, b`, `(a, b)`, `[a, *b]`.
@@ -256,6 +267,7 @@ struct PythonKinds {
     sequence_kinds: Vec<u16>,
     loop_kinds: Vec<u16>,
     reading_kinds: Vec<u16>,
+    suiteless_kinds: Vec<u16>,
     argument_list: u16,
     function_field: NonZeroU16,
     operator: NonZeroU16,
@@ -356,6 +368,9 @@ impl PythonKinds {
                 .map(|kind| kind_id(language, kind.as_str()))
                 .to_vec(),
             reading_kinds: READING_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
+            suiteless_kinds: SUITELESS_KINDS
                 .map(|kind| kind_id(language, kind.as_str()))
                 .to_vec(),
             argument_list: kind_id(language, PythonNodeKind::ArgumentList.as_str()),
@@ -1181,29 +1196,37 @@ impl PythonRules {
         Ok(())
     }
 
-    /// Reads every accepted syntax element and statement list once.
+    /// Reads every statement list once.
     fn attribute_docs(&self, root: Node<'_>, text: &str) -> Result<AttributeDocs, RiftError> {
         let mut documented = BTreeMap::new();
         let mut cursor = root.walk();
-        'walk: loop {
+        loop {
             let syntax_element = cursor.node();
             if [self.kinds.module, self.kinds.block].contains(&syntax_element.kind_id()) {
                 self.attribute_block_docs(syntax_element, text, &mut documented)?;
             }
-            if cursor.goto_first_child() {
-                continue;
-            }
-            loop {
-                if cursor.goto_next_sibling() {
-                    continue 'walk;
-                }
-                if !cursor.goto_parent() {
-                    break 'walk;
-                }
+            if !next_around_suites(self.kinds, &mut cursor) {
+                return Ok(documented);
             }
         }
-        Ok(documented)
     }
+}
+
+/// Moves `cursor` to the next syntax element in source order and answers whether there is one.
+/// The parts of an element that holds no suite are passed over. With a syntax error in it, an
+/// element can hold anything and is entered.
+fn next_around_suites(kinds: &PythonKinds, cursor: &mut tree_sitter::TreeCursor<'_>) -> bool {
+    let syntax_element = cursor.node();
+    let suiteless = kinds.suiteless_kinds.contains(&syntax_element.kind_id());
+    if (!suiteless || syntax_element.has_error()) && cursor.goto_first_child() {
+        return true;
+    }
+    while !cursor.goto_next_sibling() {
+        if !cursor.goto_parent() {
+            return false;
+        }
+    }
+    true
 }
 
 impl GrammarRules for PythonRules {
@@ -1545,7 +1568,8 @@ impl PythonSyntaxProvider {
         .with_export_bindings(export_bindings)
         .with_source_witness(source)
         .with_static_facts(Some(static_facts))
-        .with_syntax_limits(limits))
+        .with_syntax_limits(limits)
+        .with_invalid_declarations(tree.root_node(), source, limits))
     }
 }
 

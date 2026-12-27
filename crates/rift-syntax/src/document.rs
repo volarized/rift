@@ -13,6 +13,8 @@ use crate::markdown::MarkdownFacts;
 use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
 
 mod edit_shift;
+#[cfg(test)]
+mod invalid_declaration_tests;
 mod module_edit;
 mod python_edit;
 mod python_names;
@@ -639,6 +641,8 @@ impl MacroInvocationRanges {
 
 /// Parse-error validation of one facts value's declarations, answered once and kept.
 ///
+/// An analysis that found an error answers it from its own tree.
+///
 /// A clone starts empty: a caller that copies facts through [`Arc::make_mut`] may change the
 /// declarations the copy holds, so the copy validates its own.
 #[derive(Debug, Default)]
@@ -656,6 +660,26 @@ impl Clone for InvalidDeclarations {
 }
 
 impl InvalidDeclarations {
+    /// Leaves the ranges of `symbols` in a kept answer, after others were taken out.
+    fn narrow(&mut self, symbols: &[SyntaxSymbol]) {
+        let Some((_, invalid)) = self.0.get_mut() else {
+            return;
+        };
+        let Some(invalid) = invalid else {
+            // Fewer declarations can pass a bound that refused all of them.
+            *self = Self::default();
+            return;
+        };
+        if invalid.is_empty() {
+            return;
+        }
+        let declared = symbols
+            .iter()
+            .map(|symbol| symbol.item_range)
+            .collect::<std::collections::BTreeSet<_>>();
+        invalid.retain(|range| declared.contains(range));
+    }
+
     fn retained_bytes(&self) -> usize {
         self.0
             .get()
@@ -930,9 +954,9 @@ impl SyntaxDocument {
             .iter()
             .any(SyntaxSymbol::is_package_binding)
         {
-            Arc::make_mut(&mut self.facts)
-                .symbols
-                .retain(|symbol| !symbol.is_package_binding());
+            let facts = Arc::make_mut(&mut self.facts);
+            facts.symbols.retain(|symbol| !symbol.is_package_binding());
+            facts.invalid_declarations.narrow(&facts.symbols);
         }
         self
     }
@@ -997,6 +1021,35 @@ impl SyntaxDocument {
     ) -> Self {
         Arc::make_mut(&mut self.facts).inner_attribute_ranges =
             InnerAttributeRanges(std::sync::OnceLock::from(ranges));
+        self
+    }
+
+    /// Keeps which declarations the errors below `root` invalidate, so
+    /// [`SyntaxFacts::invalid_declarations`] answers under `limits` without parsing again.
+    ///
+    /// `root` is the tree of the whole `source` these facts were read from. Call this last:
+    /// the answer covers the declarations the document holds now. Facts without an error keep
+    /// nothing.
+    pub(crate) fn with_invalid_declarations(
+        mut self,
+        root: tree_sitter::Node<'_>,
+        source: crate::SyntaxSource<'_>,
+        limits: crate::SyntaxLimits,
+    ) -> Self {
+        if !self.facts.has_errors {
+            return self;
+        }
+        let ranges = self.facts.item_ranges();
+        let invalid = crate::parse_errors::invalid_declarations_in(
+            root,
+            &self.facts.language,
+            source,
+            limits,
+            &ranges,
+        )
+        .ok();
+        Arc::make_mut(&mut self.facts).invalid_declarations =
+            InvalidDeclarations(std::sync::OnceLock::from((limits, invalid)));
         self
     }
 
@@ -1325,13 +1378,21 @@ impl SyntaxFacts {
         self.has_errors
     }
 
+    fn item_ranges(&self) -> Vec<ByteRange> {
+        self.symbols
+            .iter()
+            .map(|symbol| symbol.item_range)
+            .collect()
+    }
+
     /// Item ranges of these facts' declarations that contain a parser error or sit inside an
     /// error subtree, as [`crate::SyntaxProvider::invalid_declarations`] answers them.
     ///
-    /// `source` must be the bytes these facts were parsed from. The first call under `limits`
-    /// parses `source` again; later calls under the same limits reuse that answer, so a pass
-    /// that runs on every index build validates a held file once. `None` is a refusal: no
-    /// provider for the language or a crossed syntax bound.
+    /// `source` must be the bytes these facts were parsed from. Facts an analysis under
+    /// `limits` built from a source with an error already hold the answer. Other facts parse
+    /// `source` again on the first call; later calls under the same limits reuse that answer,
+    /// so a pass that runs on every index build validates a held file once. `None` is a
+    /// refusal: no provider for the language or a crossed syntax bound.
     #[must_use]
     pub fn invalid_declarations(
         &self,
@@ -1339,13 +1400,8 @@ impl SyntaxFacts {
         limits: crate::SyntaxLimits,
     ) -> Option<std::collections::BTreeSet<ByteRange>> {
         let validate = || {
-            let ranges = self
-                .symbols
-                .iter()
-                .map(|symbol| symbol.item_range)
-                .collect::<Vec<_>>();
             crate::registry::provider_for_language(&self.language)?
-                .invalid_declarations(source, limits, &ranges)
+                .invalid_declarations(source, limits, &self.item_ranges())
                 .ok()
         };
         let (validated, invalid) = self

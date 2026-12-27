@@ -2537,6 +2537,43 @@ fn facts_at_a_name_are_those_of_the_whole_read_and_no_others() -> TestResult {
     Ok(())
 }
 
+/// A query that names a symbol assembles the objects that can carry the name, whatever the
+/// size of the project.
+#[test]
+fn a_name_assembles_the_objects_that_can_carry_it() -> TestResult {
+    let read = |others: usize| -> TestResult<[usize; 3]> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("leaf.mjs"),
+            "export function leaf() { return leaf(); }\n",
+        )?;
+        for other in 0..others {
+            std::fs::write(
+                directory.path().join(format!("other{other}.mjs")),
+                format!("export function other{other}() {{}}\n"),
+            )?;
+        }
+        let service = build(directory.path())?;
+        let mut counts = [0; 3];
+        for (count, name) in counts.iter_mut().zip(["missing", "leaf", "leaf"]) {
+            let names = std::collections::BTreeSet::from([name.to_owned()]);
+            let before = rift_index::objects_assembled();
+            service.named_facts(&names)?.ok_or("facts")?;
+            *count = rift_index::objects_assembled() - before;
+        }
+        Ok(counts)
+    };
+    let few = read(2)?;
+    assert_eq!(few[0], 0, "no declaration has the name");
+    assert!(
+        (1..=2).contains(&few[1]),
+        "the function and its module: {few:?}"
+    );
+    assert_eq!(few[2], 0, "an object is assembled once");
+    assert_eq!(read(40)?, few);
+    Ok(())
+}
+
 #[test]
 fn facts_at_a_name_leave_an_address_a_package_shares_to_the_whole_read() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -2857,5 +2894,70 @@ fn a_short_preview_holds_the_whole_source() -> TestResult {
         source.preview.as_deref(),
         Some("function short() {\n  return 1;\n}")
     );
+    Ok(())
+}
+
+/// A read of all uses looks up the runtime of each target once, however many uses name it, and
+/// ends between two targets when nobody waits for it any more.
+#[test]
+fn a_read_looks_up_the_runtime_of_each_target_once_and_ends_when_cancelled() -> TestResult {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const USES: usize = 50;
+    let body = |edit: &str| {
+        let uses = "  describe('runs');\n  local();\n".repeat(USES);
+        format!(
+            "import {{ describe }} from 'node:test';\nfunction local() {{}}\nexport function run() {{\n{uses}}}\n{edit}"
+        )
+    };
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("use.mjs");
+    std::fs::write(&path, body(""))?;
+    let previous = build(directory.path())?;
+    std::fs::write(&path, body("export function added() {}\n"))?;
+    let changes = rift_index::capture_changes(
+        directory.path(),
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        previous.index(),
+    )?
+    .into_changes();
+    let edited = previous.edited_cancellable(&changes, &|| false)?;
+    assert!(edited.index().base().is_some(), "the edit lies over main");
+
+    for service in [&previous, &edited] {
+        let mut records = service
+            .index
+            .occurrence_records(&service.local_context()?)
+            .map_err(|reason| format!("{reason:?}"))?;
+        let mut named = BTreeMap::<SymbolAddress, usize>::new();
+        for record in records
+            .iter()
+            .filter(|record| record.target.revision.is_none())
+        {
+            let target = record.target.candidate.owner.clone();
+            *named.entry(target).or_default() += 1;
+        }
+        let describe = SymbolAddress::parse("rift://symbol/javascript/test#describe")?;
+        assert!(named.get(&describe) >= Some(&USES), "{named:?}");
+        assert!(named.len() > 1, "{named:?}");
+
+        let asked = AtomicUsize::new(0);
+        let owner_of = |target: &SymbolAddress| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            service.index.external_target_owner(target)
+        };
+        let cancelled = || asked.load(Ordering::Relaxed) == 1;
+        let ended = service.select_runtime_releases(&mut records.clone(), &owner_of, &cancelled);
+        assert!(matches!(ended, Err(PublicationEnd::Cancelled)), "{ended:?}");
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+
+        asked.store(0, Ordering::Relaxed);
+        service
+            .select_runtime_releases(&mut records, &owner_of, &|| false)
+            .map_err(|end| format!("{end:?}"))?;
+        assert_eq!(asked.load(Ordering::Relaxed), named.len(), "{named:?}");
+    }
     Ok(())
 }

@@ -259,9 +259,10 @@ impl RiftMcp {
             let capture = Arc::clone(reads);
             let (records, owners) = self
                 .lanes
-                .read
-                .run("captured occurrence inventory", move || {
-                    let records = super::captured_records(&capture)?;
+                .run_graph_query("captured occurrence inventory", move |cancellation| {
+                    let records = super::captured_records(&capture, required, &|| {
+                        cancellation.is_cancelled()
+                    })?;
                     let owners = capture.external_target_owners_of(&records);
                     Ok((records, owners))
                 })
@@ -348,13 +349,7 @@ impl RiftMcp {
         let read = self
             .read_engine_inventory(resolved, engines, inventory, end)
             .await?;
-        if !self
-            .engine_tree_matches(&resolved.published)
-            .await
-            .map_err(|_| coverage_failure())?
-        {
-            return Err(coverage_failure());
-        }
+        self.accept_unmoved_tree(resolved).await?;
         let read = Arc::new(read);
         cache.remember(inventory.facts, Arc::clone(&read), end);
         Ok(read)

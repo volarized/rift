@@ -925,7 +925,8 @@ impl RustSyntaxProvider {
             symbols,
             tree.root_node().has_error(),
         )
-        .with_static_facts(Some(facts));
+        .with_static_facts(Some(facts))
+        .with_invalid_declarations(tree.root_node(), source, limits);
         Ok(match ranges {
             Some((invocations, attributes)) => document
                 .with_rust_macro_invocation_ranges(invocations)

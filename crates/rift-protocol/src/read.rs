@@ -837,9 +837,6 @@ pub enum ReadWarning {
     /// project files; package and runtime facts selected by that context are missing
     /// until a later read finds it.
     DependencyContextPending,
-    /// The query requires a local symbol inventory that the server does not offer.
-    /// Use `SERVICE :search` to select package facts.
-    LocalSymbolInventoryUnavailable,
     /// A file answers nothing from its bytes. Either the index left the claimed file out -
     /// its bytes are not valid UTF-8, or, for a file the request names through
     /// `paths.force_include` or a comparison, it crosses a per-file bound - so it answers no

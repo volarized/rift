@@ -12,6 +12,7 @@ use rift_protocol::occurrence::OccurrenceCandidate;
 use rift_protocol::read::{Language, SymbolAddress as LogicalSymbolAddress, TextRange};
 use rift_protocol::source_bytes::{SourceContent, SourceRead};
 
+use super::evaluation::QueryCancellation;
 use super::limits::GraphLimits;
 use super::vocabulary::{VocabularyClass, VocabularyProperty as Property};
 
@@ -305,6 +306,7 @@ impl GraphDataset {
             edge_reifiers: std::collections::BTreeMap::new(),
             choices: ChoiceGraphs::new(),
             under: None,
+            cancellation: QueryCancellation::new(),
         }
     }
 
@@ -358,9 +360,20 @@ pub struct GraphDatasetBuilder {
     choices: ChoiceGraphs,
     /// The graph facts are written to while [`Self::insert_under`] runs.
     under: Option<NamedNode>,
+    /// Ends the inserts once it is cancelled.
+    cancellation: QueryCancellation,
 }
 
 impl GraphDatasetBuilder {
+    /// Refuses every fact with `query_cancelled` once `cancellation` was cancelled, so that
+    /// writing many of them ends soon after the request that asked for them.
+    pub fn cancelled_by(self, cancellation: &QueryCancellation) -> Self {
+        Self {
+            cancellation: cancellation.clone(),
+            ..self
+        }
+    }
+
     /// Adds the commit and release events and the co-changed symbols from an acquired symbol
     /// history.
     ///
@@ -409,13 +422,13 @@ impl GraphDatasetBuilder {
     ///
     /// # Errors
     ///
-    /// Returns `graph_identity_invalid` when an identity is not an IRI of its expected form; the
-    /// dataset then holds none of the fact's triples.
+    /// Returns `graph_identity_invalid` when an identity is not an IRI of its expected form, and
+    /// `query_cancelled` as [`Self::cancelled_by`] says; the dataset then holds none of the
+    /// fact's triples.
     pub fn insert(&mut self, fact: GraphFact<'_>) -> Result<(), RiftError> {
         let mut written = TripleWriter::default();
         fact.write_triples(&mut written)?;
-        self.insert_triples(written.0, GraphNameRef::DefaultGraph);
-        Ok(())
+        self.insert_fact(written.0, GraphNameRef::DefaultGraph)
     }
 
     /// Writes the facts `write` inserts under `candidates`: they hold only where the symbol
@@ -437,8 +450,9 @@ impl GraphDatasetBuilder {
     }
 
     /// Moves the facts written under candidates that are each alone at their symbol into the
-    /// default graph: no choice changes them.
-    fn settle_sole_candidates(&mut self) {
+    /// default graph: no choice changes them. Stops between two sets of candidates once
+    /// `cancelled` holds, and returns whether it reached the end.
+    fn settle_sole_candidates(&mut self, cancelled: &dyn Fn() -> bool) -> bool {
         let mut held = BTreeMap::<String, BTreeSet<&OccurrenceCandidate>>::new();
         for candidate in self.choices.keys().flatten() {
             held.entry(candidate_iri(candidate))
@@ -451,6 +465,9 @@ impl GraphDatasetBuilder {
         };
         let settled = self.choices.keys().filter(|set| sole(set)).cloned();
         for set in settled.collect::<Vec<_>>() {
+            if cancelled() {
+                return false;
+            }
             let Some(graph) = self.choices.remove(&set) else {
                 continue;
             };
@@ -465,6 +482,20 @@ impl GraphDatasetBuilder {
                     .insert(triple.in_graph(GraphNameRef::DefaultGraph));
             }
         }
+        true
+    }
+
+    /// Adds the triples of one fact, unless the query was cancelled.
+    fn insert_fact(
+        &mut self,
+        triples: Vec<Triple>,
+        graph: GraphNameRef<'_>,
+    ) -> Result<(), RiftError> {
+        if self.cancellation.is_cancelled() {
+            return errors::search::query_cancelled().fail();
+        }
+        self.insert_triples(triples, graph);
+        Ok(())
     }
 
     fn insert_triples(&mut self, triples: Vec<Triple>, graph: GraphNameRef<'_>) {
@@ -473,7 +504,7 @@ impl GraphDatasetBuilder {
             _ => graph,
         };
         for triple in triples {
-            self.dataset.insert(triple.as_ref().in_graph(graph));
+            self.dataset.insert(triple.in_graph(graph));
         }
     }
 
@@ -577,8 +608,7 @@ impl GraphDatasetBuilder {
         if let Some(source) = source {
             out.literal(&syntax_element, Property::Source, source);
         }
-        self.insert_triples(out.0, GraphNameRef::DefaultGraph);
-        Ok(())
+        self.insert_fact(out.0, GraphNameRef::DefaultGraph)
     }
 
     /// Publishes the default local facts under their named graph.
@@ -595,7 +625,26 @@ impl GraphDatasetBuilder {
     /// Accepts the dataset.
     #[must_use]
     pub fn build(mut self) -> GraphDataset {
-        self.settle_sole_candidates();
+        self.settle_sole_candidates(&|| false);
+        self.settled()
+    }
+
+    /// Accepts the dataset as [`Self::build`] does, and stops soon after `cancellation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `query_cancelled` once `cancellation` was cancelled.
+    pub fn build_cancellable(
+        mut self,
+        cancellation: &QueryCancellation,
+    ) -> Result<GraphDataset, RiftError> {
+        if !self.settle_sole_candidates(&|| cancellation.is_cancelled()) {
+            return errors::search::query_cancelled().fail();
+        }
+        Ok(self.settled())
+    }
+
+    fn settled(self) -> GraphDataset {
         GraphDataset {
             dataset: self.dataset,
             limits: self.limits,
@@ -938,15 +987,33 @@ impl TripleWriter {
 
 /// A blank node labeled by the complete, length-delimited structural fields.
 fn structural_blank_node(parts: &[&str]) -> BlankNode {
+    let mut label = String::from("b");
+    push_fields(&mut label, parts);
+    BlankNode::new_unchecked(label)
+}
+
+/// A blank node below `parent`, labeled by the length of the label of `parent`, the fields that
+/// lead from there to the node, and the label of `parent` itself. Each level adds its own fields
+/// alone, however deep the node is. A text answer cuts labels to the width that tells them
+/// apart, so what differs stands before what the labels share.
+fn nested_blank_node(parent: &BlankNode, parts: &[&str]) -> BlankNode {
+    let parent = parent.as_str();
+    // Every other label begins with another letter. The label of `parent` begins with a letter
+    // and a field with a digit, so the fields end where it begins.
+    let mut label = format!("n{}_", parent.len());
+    push_fields(&mut label, parts);
+    label.push_str(parent);
+    BlankNode::new_unchecked(label)
+}
+
+fn push_fields(label: &mut String, parts: &[&str]) {
     use std::fmt::Write as _;
 
-    let mut label = String::from("b");
     for part in parts {
-        write!(&mut label, "{}_", part.len()).expect("String accepts formatted fields");
+        write!(label, "{}_", part.len()).expect("String accepts formatted fields");
         label.push_str(&data_encoding::HEXLOWER.encode(part.as_bytes()));
         label.push('_');
     }
-    BlankNode::new_unchecked(label)
 }
 
 /// Accepts `value` as an IRI under `prefix`.
@@ -972,7 +1039,31 @@ pub(super) fn candidate_iri(candidate: &OccurrenceCandidate) -> String {
 
 #[cfg(test)]
 mod structural_key_tests {
-    use super::structural_blank_node;
+    use super::{nested_blank_node, structural_blank_node};
+
+    #[test]
+    fn a_nested_blank_node_adds_its_own_fields_to_the_label_of_its_parent() {
+        let parent = structural_blank_node(&["graph", "7"]);
+        let mut node = parent.clone();
+        for _ in 0..16 {
+            let below = nested_blank_node(&node, &["range", "0"]);
+            let added = below.as_str().strip_suffix(node.as_str());
+            let own = format!("n{}_5_72616e6765_1_30_", node.as_str().len());
+            assert_eq!(added, Some(own.as_str()));
+            node = below;
+        }
+        assert!(oxrdf::BlankNode::new(node.as_str().to_owned()).is_ok());
+
+        // Where one level ends and the next begins is part of the label.
+        let nodes = [
+            structural_blank_node(&["graph", "7", "range", "0"]),
+            nested_blank_node(&parent, &["range", "0"]),
+            nested_blank_node(&nested_blank_node(&parent, &["range"]), &["0"]),
+            nested_blank_node(&parent, &["range0", ""]),
+        ];
+        let labels = nodes.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(labels.len(), nodes.len());
+    }
 
     #[test]
     fn blank_node_keys_preserve_fields_and_boundaries_at_every_length() {

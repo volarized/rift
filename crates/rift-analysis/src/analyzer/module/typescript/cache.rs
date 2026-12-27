@@ -10,8 +10,8 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::{ScopedIdentityAnchors, SyntaxFacts};
 
 use super::{
-    ExportBinding, PreparedModule, ScopedCheck, SelectedFile, prepare_file, prepare_with,
-    scope_prefix,
+    ExportBinding, PreparedModule, ScopedCheck, SelectedFile, common_scope,
+    declares_the_same_names, identities_of, prepare_file, prepare_named_file, prepare_with,
 };
 use crate::{IndexedFile, ModulePlacementInput};
 
@@ -36,6 +36,13 @@ impl File {
         std::ptr::eq(self.facts.as_ptr(), document.syntax())
     }
 
+    /// The addresses of the file's names, while `now` declares the same ones: an edit inside
+    /// a body moves declarations and names none.
+    fn anchors_for(&self, now: &SyntaxFacts) -> Option<Arc<BTreeMap<String, SymbolAddress>>> {
+        let held = self.facts.upgrade()?;
+        declares_the_same_names(&held, now).then(|| Arc::clone(&self.module.anchors))
+    }
+
     fn retained<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
         let mut bytes = 0usize;
         if self.facts.strong_count() == 0 && tracker.track(self.facts.as_ptr().cast::<()>()) {
@@ -50,30 +57,34 @@ impl File {
 }
 
 impl FileModuleFacts {
-    fn capture(input: &ModulePlacementInput<'_>, file: &SelectedFile<'_>) -> Self {
+    /// Prepares `file`, whose earlier facts of the same path and owner `held` holds.
+    fn capture(
+        input: &ModulePlacementInput<'_>,
+        file: &SelectedFile<'_>,
+        held: Option<&File>,
+    ) -> Self {
         let mut prepared = PreparedModule::default();
         let module = format!("./{}", file.path.as_str());
-        prepare_file(input, file, &module, &mut prepared);
-        let anchors = prepared
-            .anchors
-            .remove(file.path.as_str())
-            .unwrap_or_default();
-        let common_scope_end = anchors
-            .values()
-            .next()
-            .and_then(scope_prefix)
-            .filter(|prefix| anchors.values().all(|id| scope_prefix(id) == Some(*prefix)))
-            .and_then(|prefix| u16::try_from(prefix.len()).ok());
+        match held.and_then(|held| held.anchors_for(file.syntax)) {
+            Some(anchors) => prepare_named_file(input, file, &module, anchors, &mut prepared),
+            None => prepare_file(input, file, &module, &mut prepared),
+        };
+        let path = file.path.as_str();
+        let identities = identities_of(&prepared.anchors, &prepared.scoped_anchors, path);
+        let common_scope_end =
+            common_scope(identities).and_then(|scope| u16::try_from(scope.len()).ok());
+        let anchors = prepared.anchors.remove(path).unwrap_or_default();
         Self {
             reexport_work: OnceLock::new(),
             anchors,
-            scoped: prepared.scoped_anchors.remove(file.path.as_str()),
+            scoped: prepared.scoped_anchors.remove(path),
             common_scope_end,
             exports: prepared.exports,
             unresolved: prepared.unresolved_exports,
         }
     }
 
+    /// The scope of every identity the file states, while it states those of `current`.
     fn common_scope<'a>(
         &'a self,
         current: &Arc<BTreeMap<String, SymbolAddress>>,
@@ -255,14 +266,12 @@ pub(in crate::analyzer::module) fn prepare_captured(
             prepare_file(input, selected, &module, prepared);
             return;
         };
-        let file = if let Some(file) = prior
-            .and_then(|prior| prior.files.get(selected.path))
-            .filter(|file| file.matches(document))
-        {
+        let held = prior.and_then(|prior| prior.files.get(selected.path));
+        let file = if let Some(file) = held.filter(|file| file.matches(document)) {
             reused += 1;
             Arc::clone(&file.module)
         } else {
-            Arc::new(FileModuleFacts::capture(input, selected))
+            Arc::new(FileModuleFacts::capture(input, selected, held))
         };
         file.append(selected.path, prepared);
         files.insert(
@@ -278,12 +287,19 @@ pub(in crate::analyzer::module) fn prepare_captured(
         .filter(|check| check.holds_for(&prepared));
     let scoped = held.map_or_else(
         || {
-            Arc::new(ScopedCheck::of(&prepared, |path, anchors, candidates| {
+            let scope_of = |path: &str, anchors: &Arc<_>| {
                 files
                     .get(path)
                     .and_then(|file: &File| file.module.common_scope(anchors))
-                    .is_none_or(|prefix| candidates.contains(prefix))
-            }))
+            };
+            let check = prior
+                .and_then(|prior| prior.scoped.after(&prepared, scope_of))
+                .unwrap_or_else(|| {
+                    ScopedCheck::of(&prepared, |path, anchors, candidates| {
+                        scope_of(path, anchors).is_none_or(|scope| candidates.contains(scope))
+                    })
+                });
+            Arc::new(check)
         },
         Arc::clone,
     );
