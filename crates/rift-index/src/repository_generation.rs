@@ -155,6 +155,20 @@ impl TransactionBounds {
     }
 }
 
+/// The lexical rows of one path, as the publication that writes them takes them.
+#[derive(Debug, Clone, Copy)]
+pub enum LexicalRows<'a> {
+    /// Encoded rows.
+    Encoded(&'a [u8]),
+    /// The rows of a large file as they were derived: an edit writes few of them, so encoding
+    /// all of them only to decode them again is work without a use.
+    Derived(DerivedRecords<'a>),
+}
+
+/// The lexical records derived for one path.
+#[derive(Debug, Clone, Copy)]
+pub struct DerivedRecords<'a>(pub(crate) &'a [crate::lexical::LexicalDocumentRecord]);
+
 /// Captured source and derived projections for one added or replaced path.
 #[derive(Debug, Clone)]
 pub struct GenerationFile<'a> {
@@ -164,8 +178,8 @@ pub struct GenerationFile<'a> {
     pub source_key: FileKey,
     /// Executable state at capture.
     pub executable: bool,
-    /// Encoded lexical facts under this view's policy.
-    pub lexical: Option<&'a [u8]>,
+    /// Lexical facts under this view's policy.
+    pub lexical: Option<LexicalRows<'a>>,
     /// File classification and framework inputs for these lexical facts.
     pub lexical_context: Option<String>,
     /// Encoded semantic facts under this view's policy.

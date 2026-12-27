@@ -1,10 +1,10 @@
 use super::overlay::Ascending;
 use super::{
     Arc, BTreeMap, BTreeSet, DocumentationCollection, DocumentationContentIdentity,
-    DocumentationSourceIdentity, IdentifierMatcher, IndexDocument, IndexedFile, Language,
-    NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol, RiftError,
-    SymbolAddress, SymbolDeclarations, SymbolMatch, SymbolNamespace, TextSourceFile,
-    WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
+    DocumentationSourceIdentity, IdentifierMatcher, IndexedFile, Language, NormalizedGraph,
+    NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol, RiftError, SymbolAddress,
+    SymbolDeclarations, SymbolMatch, SymbolNamespace, TextSourceFile, WorkspaceIndex,
+    WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
 };
 
 pub(in crate::workspace) mod candidates;
@@ -16,7 +16,7 @@ pub(super) use candidates::CandidateReads;
 #[cfg(test)]
 mod tests;
 
-/// Immutable source, semantic and ranking material from one admitted workspace publication.
+/// Immutable source and semantic material from one admitted workspace publication.
 ///
 /// Build-only path matchers, weak rebuild caches and operation observations are not retained.
 #[derive(Clone, Debug)]
@@ -30,12 +30,11 @@ pub struct WorkspaceSymbolView {
     semantics: Arc<WorkspaceSemantics>,
     declarations: Arc<SymbolDeclarations>,
     documentation: Arc<DocumentationCollection>,
-    documents: Arc<[IndexDocument]>,
     limits: WorkspaceIndexLimits,
     identity_complete: bool,
     retained_bytes: usize,
-    /// The base's view an overlay reads for every path it does not shadow. The maps and
-    /// documents above then hold the overlay's own files alone.
+    /// The base's view an overlay reads for every path it does not shadow. The maps above
+    /// then hold the overlay's own files alone.
     under: Option<ViewUnder>,
 }
 
@@ -60,6 +59,7 @@ impl WorkspaceIndex {
             .map_err(Clone::clone)
     }
 
+    #[rift_tracing::timed("index.symbol_view", component = "index")]
     fn build_symbol_view(&self) -> Result<WorkspaceSymbolView, RiftError> {
         let declarations = self.declarations()?;
         let under = match self.under() {
@@ -68,11 +68,6 @@ impl WorkspaceIndex {
                 shadowed: Arc::clone(shadowed),
             }),
             None => None,
-        };
-        let documents = if under.is_some() {
-            self.index_documents_for(self.files.own().keys().chain(self.text_files.own().keys()))
-        } else {
-            self.index_documents()
         };
         let mut view = WorkspaceSymbolView {
             root: self.root.clone(),
@@ -93,7 +88,6 @@ impl WorkspaceIndex {
             semantics: Arc::clone(&self.semantics),
             declarations: Arc::clone(declarations),
             documentation: Arc::clone(&self.documentation),
-            documents: Arc::from(documents),
             limits: self.limits,
             identity_complete: !self.inventory_partial(),
             retained_bytes: 0,
@@ -295,13 +289,6 @@ impl WorkspaceSymbolView {
     #[must_use]
     pub fn normalized_graph(&self) -> &NormalizedGraph {
         self.semantics.graph()
-    }
-
-    /// Ranking documents derived from the captured source and declaration facts of the
-    /// files this view holds itself; an overlay's view holds none of its base's.
-    #[must_use]
-    pub fn index_documents(&self) -> &[IndexDocument] {
-        &self.documents
     }
 
     /// Captured documentation facts, including original source ownership.

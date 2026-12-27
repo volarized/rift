@@ -1296,6 +1296,21 @@ impl GrammarRules for RustGrammarRules {
             )
     }
 
+    /// A macro the module defines can add bindings to the functions behind it.
+    fn member_context(
+        &self,
+        owner: Node<'_>,
+        body: Node<'_>,
+        text: &str,
+    ) -> Option<extract::MemberContext> {
+        let divided = matches!(
+            RustGrammarSyntaxKind::from_id(owner.kind_id()),
+            Some(RustGrammarSyntaxKind::ModItem | RustGrammarSyntaxKind::ImplItem)
+        ) && owner.child_by_field_name(RustGrammarField::Body.as_str()) == Some(body)
+            && !crate::static_analysis::holds_binding_macro(body, text);
+        divided.then(extract::MemberContext::default)
+    }
+
     fn module_path(
         &self,
         visited: Visited<'_, '_>,

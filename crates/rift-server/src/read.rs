@@ -29,19 +29,24 @@ use rift_syntax::{ByteRange, SyntaxProvider, registry};
 
 use crate::history::{StoredHistory, SymbolTimelines};
 
+mod adjacent;
 mod canonical;
 mod captured;
 mod edges;
 mod flows;
 mod holders;
+mod named;
 mod source_bytes;
 mod symbol;
+use adjacent::HeldEdges;
+pub use adjacent::{AddressEdges, AddressUses};
 pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
 pub use captured::{CapturedEdge, CapturedEdges};
 pub use edges::{CandidateEdgeProjection, page_candidate_edges};
 pub use holders::DependencyHolders;
+pub use named::NamedFacts;
 pub use symbol::{ProjectUse, SymbolPresence};
 
 /// Inputs for one cancellable current-tree read-service build.
@@ -123,9 +128,9 @@ pub struct ReadService {
     /// The history store symbol-history reads answer from, attached by the serving
     /// layer; with none attached, a timeline walks git per request.
     stored_history: OnceLock<StoredHistory>,
-    /// The captured uses of this snapshot as edges, read from its occurrence records at the
-    /// first edge read.
-    captured_edges: OnceLock<CapturedEdges>,
+    /// The captured uses this snapshot read as edges: at the addresses reads asked for, and
+    /// all of them once a read needs every one.
+    captured_edges: HeldEdges,
 }
 
 impl ReadService {
@@ -307,7 +312,7 @@ impl ReadService {
                 awaited_context: Some(AwaitedContextRead::fresh()),
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
-                captured_edges: OnceLock::new(),
+                captured_edges: HeldEdges::default(),
             })
         })
     }
@@ -337,7 +342,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
-            captured_edges: OnceLock::new(),
+            captured_edges: HeldEdges::default(),
         }
     }
 
@@ -364,7 +369,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
-            captured_edges: OnceLock::new(),
+            captured_edges: HeldEdges::default(),
         }
     }
 
@@ -549,12 +554,13 @@ impl ReadService {
     }
 
     /// The captured static uses of this snapshot as edges between symbols, in both
-    /// directions, read from its occurrence records.
+    /// directions, read from its occurrence records. The read goes over the whole project: a
+    /// read of a few addresses asks [`Self::edges_at`].
     ///
     /// # Errors
     /// Returns the context failure and a refused record read.
     pub fn edges(&self) -> Result<&CapturedEdges, RiftError> {
-        if let Some(edges) = self.captured_edges.get() {
+        if let Some(edges) = self.captured_edges.whole.get() {
             return Ok(edges);
         }
         let records = self.occurrence_records()?.map_err(|reason| {
@@ -568,16 +574,12 @@ impl ReadService {
         let mut edges = CapturedEdges::new(&records)?;
         let owners = self
             .index
-            .static_uses()
-            .filter_map(|row| {
-                let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
-                    return None;
-                };
-                Some((target, row.target_owner?.address_namespace()))
-            })
+            .external_target_owners()
+            .into_iter()
+            .map(|(target, owner)| (target, owner.address_namespace()))
             .collect();
         edges.retain_target_owners(&owners);
-        Ok(self.captured_edges.get_or_init(|| edges))
+        Ok(self.captured_edges.whole.get_or_init(|| edges))
     }
 
     /// How many static uses this snapshot captured.
@@ -821,7 +823,7 @@ impl ReadService {
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
-                captured_edges: OnceLock::new(),
+                captured_edges: HeldEdges::default(),
             }))
         })
     }
@@ -909,7 +911,7 @@ impl ReadService {
             awaited_context: Some(AwaitedContextRead::fresh()),
             dependency_configuration: dependencies,
             stored_history: self.carried_history(),
-            captured_edges: OnceLock::new(),
+            captured_edges: HeldEdges::default(),
         }
     }
 
@@ -972,7 +974,7 @@ impl ReadService {
             awaited_context: self.awaited_context.clone(),
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
-            captured_edges: OnceLock::new(),
+            captured_edges: HeldEdges::default(),
         }))
     }
 
@@ -1015,7 +1017,7 @@ impl ReadService {
                 awaited_context,
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
-                captured_edges: OnceLock::new(),
+                captured_edges: HeldEdges::default(),
             })
         })
     }
@@ -1426,7 +1428,7 @@ impl ReadService {
             awaited_context: None,
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
-            captured_edges: OnceLock::new(),
+            captured_edges: HeldEdges::default(),
         })
     }
 
@@ -1719,8 +1721,9 @@ impl ReadService {
     /// excluded it, bounded by [`SOURCE_WARNINGS_MAX`], and none of either when
     /// nothing applies.
     ///
-    /// A file a bound left out is outside the indexed set, as a file the source
-    /// policy excludes is: the build names it in the log, and no answer carries it.
+    /// The declarations of a file past a bound are outside the indexed set, as those of a
+    /// file the source policy excludes are: the build names the file in the log, and it is
+    /// not among these warnings. The text of a file past a syntax bound is in the index.
     pub(crate) fn warnings(&self) -> Vec<ReadWarning> {
         let mut warnings = self.revisions.warnings();
         warnings.extend(selected_source_warnings(
@@ -2202,7 +2205,8 @@ pub(crate) fn selected_source_warnings<'warning>(
 }
 
 /// The one warning naming the files held as text the syntax provider does not parse, at
-/// most [`SOURCE_WARNINGS_MAX`] of them, or none when no file is.
+/// most [`SOURCE_WARNINGS_MAX`] of them, or none when no file is. Its detail counts the
+/// files past each limit.
 fn unparsed_warning(unparsed: &[&WorkspaceIndexWarning]) -> Option<ReadWarning> {
     if unparsed.is_empty() {
         return None;
@@ -2212,11 +2216,21 @@ fn unparsed_warning(unparsed: &[&WorkspaceIndexWarning]) -> Option<ReadWarning> 
         .take(SOURCE_WARNINGS_MAX)
         .map(|warning| file_id(warning.path()))
         .collect();
+    let mut past = BTreeMap::<Option<&str>, usize>::new();
+    for warning in unparsed {
+        *past.entry(warning.syntax_limit_key()).or_default() += 1;
+    }
+    let limits = past
+        .iter()
+        .map(|(key, count)| match key {
+            Some(key) => format!("{count} past [providers.syntax] {key}"),
+            None => format!("{count} past a fixed limit of the parser"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let detail = format!(
-        "{count} files are past [providers.syntax] max_file, max_syntax_elements or max_depth, \
-         so the index holds their text alone: search reads it, and none of their declarations \
-         were extracted; raising that bound parses them",
-        count = unparsed.len(),
+        "the index holds the text of these files and none of their declarations: {limits}; \
+         a file past a [providers.syntax] limit is parsed once that limit is raised above it"
     );
     Some(ReadWarning::LargeFileUnparsed { files, detail })
 }
@@ -2390,10 +2404,10 @@ fn base_of(laid: &Arc<WorkspaceIndex>) -> rift_index::WorkspaceBase {
 }
 
 fn captured_revisions(index: &WorkspaceIndex) -> CapturedRevisions {
-    let digest = index.tree_revision();
+    let tree_revision = index.tree_revision();
     CapturedRevisions {
-        tree_revision: digest.clone(),
-        index_tree_revision: digest,
+        tree_revision: tree_revision.clone(),
+        index_tree_revision: tree_revision,
     }
 }
 
@@ -2879,7 +2893,7 @@ pub(crate) mod tests {
         let text = rift_core::TextFileInclusion::default();
         let history = HistoryConfiguration::default();
         let service = ReadService::build(directory.path(), limits, &visibility, &text, history)?;
-        let digests = |paths: &[(&str, u64)]| {
+        let file_keys = |paths: &[(&str, u64)]| {
             rift_index::WorkspaceFileKeys::new(paths.iter().map(|(path, generation)| {
                 (
                     rift_core::ProjectPath::new(*path).expect("fixture path"),
@@ -2905,8 +2919,8 @@ pub(crate) mod tests {
         let tool: &[u8] = b"print('probe')\n";
         fs::write(directory.path().join("tool.py"), tool)?;
         let gained = service.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[]),
-            &digests(&[("tool.py", 1)]),
+            &file_keys(&[]),
+            &file_keys(&[("tool.py", 1)]),
         ))?;
         assert_eq!(
             gained.dependency_context_state(),
@@ -2921,8 +2935,8 @@ pub(crate) mod tests {
 
         fs::remove_file(directory.path().join("src/extra.rs"))?;
         let kept = gained.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[("src/extra.rs", 1)]),
-            &digests(&[]),
+            &file_keys(&[("src/extra.rs", 1)]),
+            &file_keys(&[]),
         ))?;
         assert!(
             std::sync::Arc::ptr_eq(&kept.context, &gained.context),
@@ -2931,8 +2945,8 @@ pub(crate) mod tests {
 
         fs::remove_file(directory.path().join("tool.py"))?;
         let lost = kept.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[("tool.py", 1)]),
-            &digests(&[]),
+            &file_keys(&[("tool.py", 1)]),
+            &file_keys(&[]),
         ))?;
         assert_eq!(
             lost.dependency_context_state(),
@@ -3214,11 +3228,11 @@ pub(crate) mod tests {
     /// Equal index and capture revisions warn nothing: the answer's index covers the tree
     /// the read captured.
     #[test]
-    fn captured_revisions_matching_digests_carry_no_warnings() {
-        let digest = "aaaaaaaaaaaaaaaa.1".to_owned();
+    fn equal_captured_revisions_carry_no_warnings() {
+        let tree_revision = "aaaaaaaaaaaaaaaa.1".to_owned();
         let revisions = super::CapturedRevisions {
-            tree_revision: digest.clone(),
-            index_tree_revision: digest,
+            tree_revision: tree_revision.clone(),
+            index_tree_revision: tree_revision,
         };
         assert_eq!(revisions.warnings(), Vec::new());
     }
@@ -3226,7 +3240,7 @@ pub(crate) mod tests {
     /// A lagging index emits one `stale_index` warning carrying both revisions, so the
     /// caller sees which two trees disagree.
     #[test]
-    fn captured_revisions_lagging_index_emits_stale_index_with_both_digests() -> TestResult {
+    fn captured_revisions_lagging_index_emits_stale_index_with_both_revisions() -> TestResult {
         let revisions = super::CapturedRevisions {
             tree_revision: "aaaaaaaaaaaaaaaa.2".to_owned(),
             index_tree_revision: "aaaaaaaaaaaaaaaa.1".to_owned(),
@@ -3513,7 +3527,7 @@ pub(crate) mod tests {
     fn a_rebuild_from_a_pending_context_reads_no_context() -> TestResult {
         let (directory, service) = beacon_fixture()?;
         let pending = service.awaiting_dependency_context();
-        let digests = |paths: &[(&str, u64)]| {
+        let file_keys = |paths: &[(&str, u64)]| {
             rift_index::WorkspaceFileKeys::new(paths.iter().map(|(path, generation)| {
                 (
                     rift_core::ProjectPath::new(*path).expect("fixture path"),
@@ -3532,8 +3546,8 @@ pub(crate) mod tests {
         fs::write(directory.path().join("tool.py"), tool)?;
 
         let rebuilt = pending.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[("Cargo.toml", 1)]),
-            &digests(&[("Cargo.toml", 2), ("tool.py", 1)]),
+            &file_keys(&[("Cargo.toml", 1)]),
+            &file_keys(&[("Cargo.toml", 2), ("tool.py", 1)]),
         ))?;
         assert!(
             Arc::ptr_eq(&rebuilt.context, &pending.context),
@@ -3572,7 +3586,7 @@ pub(crate) mod tests {
         assert!(!service.awaits_same_context_read(&service));
         let pending = service.awaiting_dependency_context();
         assert!(pending.awaits_same_context_read(&pending));
-        let digests = |paths: &[(&str, u64)]| {
+        let file_keys = |paths: &[(&str, u64)]| {
             rift_index::WorkspaceFileKeys::new(paths.iter().map(|(path, generation)| {
                 (
                     rift_core::ProjectPath::new(*path).expect("fixture path"),
@@ -3599,8 +3613,8 @@ pub(crate) mod tests {
         fs::write(directory.path().join(".npmrc"), registry)?;
         let rebuilt = |before: &[&str], after: &[&str]| {
             pending.rebuilt(&rift_index::PathChanges::between(
-                &digests(&before.iter().map(|path| (*path, 1)).collect::<Vec<_>>()),
-                &digests(&after.iter().map(|path| (*path, 2)).collect::<Vec<_>>()),
+                &file_keys(&before.iter().map(|path| (*path, 1)).collect::<Vec<_>>()),
+                &file_keys(&after.iter().map(|path| (*path, 2)).collect::<Vec<_>>()),
             ))
         };
 
@@ -3664,7 +3678,7 @@ pub(crate) mod tests {
         let unavailable = service.with_dependency_context(Arc::new(
             rift_dependency::DependencyContext::unavailable("the read failed".to_owned()),
         ));
-        let digests = |paths: &[(&str, u64)]| {
+        let file_keys = |paths: &[(&str, u64)]| {
             rift_index::WorkspaceFileKeys::new(paths.iter().map(|(path, generation)| {
                 (
                     rift_core::ProjectPath::new(*path).expect("fixture path"),
@@ -3679,8 +3693,8 @@ pub(crate) mod tests {
         let source_after: &[u8] = b"pub fn beacon() {}\npub fn signal() {}\n";
         fs::write(directory.path().join("src/lib.rs"), source_after)?;
         let source_edit = unavailable.rebuilt(&rift_index::PathChanges::between(
-            &digests(&[("src/lib.rs", 1)]),
-            &digests(&[("src/lib.rs", 2)]),
+            &file_keys(&[("src/lib.rs", 1)]),
+            &file_keys(&[("src/lib.rs", 2)]),
         ))?;
         assert!(
             Arc::ptr_eq(&source_edit.context, &unavailable.context),
@@ -3698,8 +3712,8 @@ pub(crate) mod tests {
         ] {
             fs::write(directory.path().join(input), after)?;
             let rebuilt = unavailable.rebuilt(&rift_index::PathChanges::between(
-                &digests(&[(input, 1)]),
-                &digests(&[(input, 2)]),
+                &file_keys(&[(input, 1)]),
+                &file_keys(&[(input, 2)]),
             ))?;
             assert_eq!(
                 rebuilt.dependency_context_state(),
@@ -4143,12 +4157,12 @@ pub(crate) mod tests {
         let directory = committed_fixture()?;
         let service = revision_service(directory.path(), "main")?;
 
-        let digests = service
+        let refusal = service
             .visible_workspace_keys()
             .expect_err("a revision snapshot has no filesystem tree to capture");
 
-        assert_eq!(digests.slug(), rift_error::errors::server::read_task::SLUG);
-        assert!(digests.context().any(|(key, value)| {
+        assert_eq!(refusal.slug(), rift_error::errors::server::read_task::SLUG);
+        assert!(refusal.context().any(|(key, value)| {
             key == "operation" && value == "capture visible workspace identities"
         }));
         Ok(())
@@ -4238,12 +4252,12 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A committed file the syntax provider refuses under its depth bound is left out of
-    /// the revision index the way the workspace scan leaves it out, so `symbols` at
-    /// the revision still answers from the file beside it. A bound left the file out, so
-    /// the answer carries nothing for it (D37) while the revision index keeps the omission.
+    /// A committed file the syntax provider refuses under its depth bound is held as text in
+    /// the revision index the way the workspace scan holds it, so `symbols` at the revision
+    /// still answers from the file beside it. A bound left its declarations out, so the
+    /// answer carries nothing for it (D37) while the revision index keeps the omission.
     #[test]
-    fn revision_read_leaves_out_a_file_past_a_syntax_bound_and_serves_the_rest() -> TestResult {
+    fn revision_read_holds_a_file_past_a_syntax_bound_as_text_and_serves_the_rest() -> TestResult {
         let directory = committed_fixture()?;
         let deep = format!(
             "pub fn deep() -> i32 {{ {open}1{close} }}\n",
@@ -4272,7 +4286,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn revision_tree_digest_differs_from_the_drifted_working_tree() -> TestResult {
+    fn the_tree_revision_of_a_commit_differs_from_the_drifted_working_tree() -> TestResult {
         let directory = committed_fixture()?;
         let at_head = revision_service(directory.path(), "main")?;
         let working = ReadService::build(
@@ -4285,7 +4299,7 @@ pub(crate) mod tests {
         assert_ne!(
             at_head.tree_revision(),
             working.tree_revision(),
-            "drifted bytes must produce a different tree digest"
+            "drifted bytes must produce a different tree revision"
         );
         assert_eq!(
             working.revision(),
@@ -4296,7 +4310,7 @@ pub(crate) mod tests {
     }
 
     /// Each service answers at the point it captured: a git snapshot at the commit its
-    /// reference resolved to, a working-tree service at its tree digest, and a request
+    /// reference resolved to, a working-tree service at its tree revision, and a request
     /// naming any other point refuses with both revisions named.
     #[test]
     fn a_service_accepts_its_own_revision_and_refuses_every_other() -> TestResult {

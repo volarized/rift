@@ -149,3 +149,58 @@ fn sparse_insert_merges_equal_targets_at_chunk_boundaries() {
     assert_eq!(index(&after, &warm, &target)[64], 300);
     assert_eq!(index(&before, &held, &target), (0..128).collect::<Vec<_>>());
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_uses_of_one_address_stand_in_the_order_of_their_owners() {
+    let runtime = || SymbolNamespace::Runtime {
+        runtime: "node".to_owned(),
+    };
+    let package = || SymbolNamespace::Package {
+        manager: "npm".to_owned(),
+        registry: "registry.npmjs.org".to_owned(),
+        name: "test".to_owned(),
+    };
+    let external = |start: u64, target_owner: SymbolNamespace| {
+        let used = occurrence(start);
+        ExternalOccurrence {
+            target: used.usage_target().expect("usage").clone(),
+            binding: used.binding,
+            target_owner,
+            target_binding: None,
+            target_revision: None,
+            source_identity: used.source_identity,
+            callee_range: used.callee_range,
+            role: used.role,
+            edge_from: None,
+            edge_kind: None,
+            declared: false,
+        }
+    };
+    let wanted = occurrence(0).usage_target().expect("usage").clone();
+    let starts = |rows: &OccurrenceRows<ExternalOccurrence>,
+                  order: &UsageOrder<ExternalOccurrence>| {
+        let used = order.for_target(rows, &wanted);
+        used.map(|row| row.binding.range().start())
+            .collect::<Vec<_>>()
+    };
+
+    let mut before = OccurrenceRows::default();
+    before.extend([external(1, runtime()), external(2, package())]);
+    let kept = Arc::clone(before.seal().expect("nonempty chunk"));
+    before.extend([external(3, package())]);
+    let _ = before.seal();
+    let held = UsageOrder::build(&before, None);
+    assert_eq!(starts(&before, &held), [2, 3, 1]);
+
+    let mut after = OccurrenceRows::default();
+    after.append_chunk(kept);
+    after.extend([external(4, package()), external(5, runtime())]);
+    let _ = after.seal();
+    let next = UsageOrder::build(&after, Some(&held));
+    assert_eq!(starts(&after, &next), [2, 4, 1, 5]);
+    assert_eq!(
+        starts(&after, &UsageOrder::build(&after, None)),
+        [2, 4, 1, 5]
+    );
+}

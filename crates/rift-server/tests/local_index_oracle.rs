@@ -1,6 +1,6 @@
 //! Compare incremental and cold read-service facts after file replacement and restore.
 //!
-//! Keep complete file digests, index documents, documentation metadata, and edge
+//! Keep complete file keys, index documents, documentation metadata, and edge
 //! reads in equality checks; the fixture must retain live files named only by the earlier tree.
 
 use std::collections::BTreeSet;

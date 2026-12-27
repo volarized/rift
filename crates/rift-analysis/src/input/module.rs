@@ -198,12 +198,13 @@ impl<'input> ModulePlacementInput<'input> {
         })
     }
 
-    /// Resolves the static uses of `paths` and leaves the other Rust and Python files to the
-    /// publication this input is built after, retaining every source as lookup context.
+    /// Resolves the static uses of `paths` and leaves the other files to the publication this
+    /// input is built after, retaining every source as lookup context.
     ///
-    /// A file outside `paths` is left out only when every pass recorded for it is one that
-    /// publication holds and replays here. When it recorded none for the file, or a pass of
-    /// it ran again since, the file is resolved here too.
+    /// A file outside `paths` is left out only when the rows of every pass over it are known
+    /// to be those of that publication: it holds the same record of the pass, or the record
+    /// had no room and nothing the pass asked has changed. When neither is known, or a pass
+    /// ran again since, the file is resolved here too.
     #[must_use]
     pub const fn with_resolution_paths(
         mut self,

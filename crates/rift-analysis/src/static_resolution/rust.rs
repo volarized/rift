@@ -631,7 +631,11 @@ impl<'source> Namespaces<'source> {
         } = previous;
         let tables = tables.unwrap_or_default();
         let files = files.as_ref();
-        let targets = Arc::new(crate::analyzer::module::cargo_targets(input, files));
+        let targets = rift_tracing::traced!(
+            component = "analysis",
+            operation = "analysis.static_rust_targets",
+            { Arc::new(crate::analyzer::module::cargo_targets(input, files)) }
+        );
         namespaces.cargo_targets = Arc::clone(&targets);
         let modules = modules.map(|modules| PriorModules {
             manifests: modules.manifests.with_targets(modules.targets, &targets),

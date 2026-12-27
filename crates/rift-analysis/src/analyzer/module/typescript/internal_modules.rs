@@ -267,7 +267,14 @@ fn export_roots(files: &PackageFiles<'_>, exports: &Exports) -> BTreeSet<Project
                                 .iter()
                                 .filter_map(|pattern| super::target_pattern_match(pattern, path))
                             {
-                                let subpath = key.replace('*', capture);
+                                // A key with one star stays within this length, and one
+                                // with several claims no subpath.
+                                let bytes_max = key.len().saturating_add(capture.len());
+                                let Some(subpath) =
+                                    super::expanded_pattern(key, capture, bytes_max)
+                                else {
+                                    continue;
+                                };
                                 if exports
                                     .subpath_claim(&subpath)
                                     .is_some_and(|(claimed, _)| std::ptr::eq(claimed, target))

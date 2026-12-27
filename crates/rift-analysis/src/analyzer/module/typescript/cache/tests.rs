@@ -223,6 +223,10 @@ fn files_without_local_named_exports_keep_unresolved_external_bindings() {
     ));
 }
 
+fn retain_unique_scoped_identities(prepared: &mut PreparedModule) {
+    ScopedCheck::of(prepared, |_, _, _| true).apply(prepared);
+}
+
 #[test]
 fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
     let id = |name| {
@@ -240,7 +244,7 @@ fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
         BTreeMap::from([("name".into(), BTreeMap::from([(0, private.clone())]))]).into(),
     );
     let mut unique = base.clone();
-    super::super::retain_unique_scoped_identities(&mut unique, |_, _, _| true);
+    retain_unique_scoped_identities(&mut unique);
     assert_eq!(unique.scoped_anchors, base.scoped_anchors);
     assert!(Arc::ptr_eq(
         &unique.scoped_anchors["file.ts"],
@@ -254,7 +258,7 @@ fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
         "outside.ts".into(),
         BTreeMap::from([("outside".into(), private.clone())]).into(),
     );
-    super::super::retain_unique_scoped_identities(&mut partial, |_, _, _| true);
+    retain_unique_scoped_identities(&mut partial);
     let filtered = &partial.scoped_anchors["file.ts"];
     assert!(!Arc::ptr_eq(&raw, filtered));
     assert!(raw.contains_key("name") && raw.contains_key("other"));
@@ -265,7 +269,7 @@ fn scoped_owners_recheck_collisions_outside_the_candidate_path() {
             "elsewhere.ts".into(),
             BTreeMap::from([("outside".into(), conflicting)]).into(),
         );
-        super::super::retain_unique_scoped_identities(&mut changed, |_, _, _| true);
+        retain_unique_scoped_identities(&mut changed);
         assert!(changed.scoped_anchors.is_empty());
     }
 }
@@ -321,6 +325,65 @@ fn scoped_identities_are_carried_with_their_file_and_counted_once() {
     // The second cache shares the first one's namespace, so the same tracker counts it once.
     let (shared, _) = reused.retained_size(tracker);
     assert!(shared < bytes, "{shared} >= {bytes}");
+}
+
+#[test]
+fn scoped_identities_are_checked_again_only_after_a_file_states_others() {
+    let owner = SymbolNamespace::Local;
+    let steps = [
+        // A longer body moves every scoped name of the file and changes none.
+        (SCOPED.replace("var again = 1;", "var again = 100;\n"), true),
+        (format!("// A line above.\n{SCOPED}"), true),
+        (SCOPED.replace("helper", "assistant"), false),
+        (format!("{SCOPED}export function added() {{}}\n"), false),
+        (SCOPED.replace("export { A as Kept };\n", ""), false),
+        (SCOPED.to_owned(), true),
+    ];
+    let other = file("src/other.ts", SCOPED);
+    let source = file("src/k.ts", SCOPED);
+    let (_, first) = run(&owner, &[&source, &other], None, None);
+    // `run` compares each result with a preparation from nothing.
+    for (text, is_held) in steps {
+        let edited = file("src/k.ts", &text);
+        let (_, next) = run(&owner, &[&edited, &other], None, Some(&first));
+        assert_eq!(Arc::ptr_eq(&first.scoped, &next.scoped), is_held, "{text}");
+    }
+    let (_, fewer) = run(&owner, &[&source], None, Some(&first));
+    assert!(!Arc::ptr_eq(&first.scoped, &fewer.scoped));
+    let (_, back) = run(&owner, &[&source, &other], None, Some(&fewer));
+    assert!(!Arc::ptr_eq(&fewer.scoped, &back.scoped));
+}
+
+#[test]
+fn a_held_check_refuses_the_same_names_again() {
+    let refusing = || {
+        let id = |name| {
+            SymbolAddress::parse(&format!("rift://symbol/typescript/file.ts#{name}"))
+                .expect("symbol address")
+        };
+        let mut prepared = PreparedModule::default();
+        let anchors = BTreeMap::from([("name".into(), id("original"))]);
+        prepared.anchors.insert("file.ts".into(), anchors.into());
+        let outside = BTreeMap::from([("outside".into(), id("physical"))]);
+        prepared.anchors.insert("outside.ts".into(), outside.into());
+        let scoped = BTreeMap::from([
+            ("name".into(), BTreeMap::from([(0, id("physical"))])),
+            ("other".into(), BTreeMap::from([(1, id("unique-physical"))])),
+        ]);
+        prepared
+            .scoped_anchors
+            .insert("file.ts".into(), scoped.into());
+        prepared
+    };
+    let mut first = refusing();
+    let check = ScopedCheck::of(&first, |_, _, _| true);
+    check.apply(&mut first);
+    let mut next = refusing();
+    assert!(check.holds_for(&next));
+    check.apply(&mut next);
+    assert_eq!(next.scoped_anchors, first.scoped_anchors);
+    let names = next.scoped_anchors["file.ts"].keys().collect::<Vec<_>>();
+    assert_eq!(names, ["other"]);
 }
 
 #[test]

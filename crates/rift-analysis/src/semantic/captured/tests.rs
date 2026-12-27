@@ -13,6 +13,7 @@ use crate::{
 use crate::source::tests::captured_source;
 
 mod module_names;
+mod placed_tree;
 mod python_replay;
 mod rust_imports;
 mod rust_member_types;
@@ -36,13 +37,13 @@ fn source() -> IndexedFile {
 }
 
 fn source_file(path: &str, text: &str) -> IndexedFile {
-    source_file_with_key(path, text, crate::test_capture::static_digest(text))
+    source_file_with_key(path, text, crate::test_capture::static_key(text))
 }
 
 /// The file as the local index holds it: without the local names and the parameters, which
 /// only the index of a package keeps.
 fn local_file(path: &str, text: &str) -> IndexedFile {
-    let key = crate::test_capture::static_digest(text);
+    let key = crate::test_capture::static_key(text);
     file_of(path, text, key, SyntaxDocument::without_package_bindings)
 }
 
@@ -154,7 +155,7 @@ fn project_following(
             source
                 .identity()
                 .cloned()
-                .unwrap_or_else(|| crate::test_capture::digest(source.text()))
+                .unwrap_or_else(|| crate::test_capture::captured_key(source.text()))
         })
         .collect::<Vec<_>>();
     let metadata = metadata
@@ -330,6 +331,35 @@ fn shares_python_file(
 }
 
 #[test]
+fn an_edited_python_file_takes_the_addresses_of_the_names_it_keeps() {
+    let before = "def first():\n    pass\n\n\nclass Kept:\n    def run(self):\n        pass\n";
+    let first = static_project(&[&source_file("core.py", before)], 1, None);
+    for (edit, taken) in [
+        // A name at the end, one at the start that moves every other, one that goes.
+        (format!("{before}\n\ndef last():\n    pass\n"), Some(3)),
+        (format!("def zero():\n    pass\n\n\n{before}"), Some(3)),
+        (before.replacen("first", "renamed", 1), Some(2)),
+        (before.replacen("Kept", "Other", 1), Some(1)),
+        // A name stated twice is one address, and a broken file has those of its valid part.
+        (format!("{before}\n\ndef first():\n    return 2\n"), Some(3)),
+        (format!("{before}\n\ndef broken(\n"), None),
+    ] {
+        let edited = source_file("core.py", &edit);
+        let warm = static_project(&[&edited], 2, Some(&first));
+        let cold = static_project(&[&edited], 2, None);
+        let held = |view: &WorkspaceSemantics| {
+            Arc::clone(view.python_module_cache.as_ref().expect("Python modules"))
+        };
+        let (first, warm, cold) = (held(&first), held(&warm), held(&cold));
+        let (addresses, kept) = warm.addresses(&first, edited.path());
+        assert_eq!(addresses, cold.addresses(&first, edited.path()).0, "{edit}");
+        if let Some(taken) = taken {
+            assert_eq!(kept, taken, "{edit}");
+        }
+    }
+}
+
+#[test]
 fn a_python_edit_prepares_the_edited_file_alone() {
     let package = source_file("pkg/__init__.py", "from .core import Reader as Reader\n");
     let other = source_file("pkg/other.py", "def other():\n    return 1\n");
@@ -433,7 +463,7 @@ fn rust_preparation_comes_from_the_publication_the_input_names() {
     let reread = source_file_with_key(
         "src/helper.rs",
         after.source(),
-        crate::test_capture::static_digest("another identity of the same bytes"),
+        crate::test_capture::static_key("another identity of the same bytes"),
     );
     let files = [&reread_lib, &reread];
     let alone = project_prepared_by(&files, &metadata, 3, (Some(&base), None));
@@ -1045,7 +1075,7 @@ fn changed_captured_metadata_changes_identity_without_changing_source_or_history
     let mut old_identity = None;
     for (revision, name) in [(7, "beacon"), (8, "compass")] {
         let metadata = format!("[package]\nname='{name}'\nversion='1.0.0'\n");
-        let fixture_file_key_1 = crate::test_capture::digest(&metadata);
+        let fixture_file_key_1 = crate::test_capture::captured_key(&metadata);
         let context =
             [PackageSource::new(&metadata_path, &metadata).with_identity(&fixture_file_key_1)];
         let input = ModulePlacementInput::project(
@@ -1944,7 +1974,7 @@ fn a_configuration_flag_change_with_the_same_files_equals_its_cold_build() {
         &manifest,
         "[package]\nname = 'first'\nversion = '0.1.0'\n[features]\nprimary = []\n",
     )];
-    let metadata_keys = metadata.map(|source| crate::test_capture::digest(source.text()));
+    let metadata_keys = metadata.map(|source| crate::test_capture::captured_key(source.text()));
     let metadata = std::array::from_fn::<_, 1, _>(|index| {
         metadata[index].with_identity(&metadata_keys[index])
     });
@@ -4088,18 +4118,62 @@ impl OverlaidProject {
                 .cloned(),
         );
         Self {
-            semantics: built.answering(&answered),
+            semantics: built.answering(&answered, base),
             answered,
         }
     }
 
     /// Every use of the tree, each file read from the publication that answers for it.
     fn uses(&self, base: &WorkspaceSemantics) -> Vec<String> {
-        let hidden = |unit: &rift_core::SourceUnitId| {
-            ProjectPath::new(unit.key().as_str()).is_ok_and(|path| self.answered.contains(&path))
-        };
+        let hidden = |unit: &rift_core::SourceUnitId| self.hides(unit);
         let layers = self.semantics.layered_static_uses(base, &hidden);
         sorted_uses(layers.map(|(_, used)| used))
+    }
+
+    /// The owner of every use of the tree, each named by the publication that states the use.
+    fn owners(&self, base: &WorkspaceSemantics) -> Vec<String> {
+        use rift_provider::RowLayer;
+
+        let hidden = |unit: &rift_core::SourceUnitId| self.hides(unit);
+        let layers = self.semantics.layered_static_uses(base, &hidden);
+        sorted_owners(layers.map(|(layer, used)| match layer {
+            RowLayer::Overlay => (&self.semantics, used),
+            RowLayer::Base => (base, used),
+        }))
+    }
+
+    /// The module of every file of the tree, each read from the publication that answers
+    /// for the file.
+    fn modules(
+        &self,
+        base: &WorkspaceSemantics,
+    ) -> std::collections::BTreeMap<rift_core::SourceUnitId, rift_protocol::identity::SymbolAddress>
+    {
+        let mut modules = base.modules.clone();
+        modules.retain(|unit, _| !self.hides(unit));
+        modules.extend(self.semantics.modules.clone());
+        modules
+    }
+
+    /// Read over `base`, the overlay states the uses, their owners and the modules that
+    /// `fresh`, a build of the tree from nothing, states. Gives these uses.
+    fn assert_states_the_tree(
+        &self,
+        base: &WorkspaceSemantics,
+        fresh: &WorkspaceSemantics,
+        step: &str,
+    ) -> Vec<String> {
+        let expected = sorted_uses(fresh.static_uses());
+        assert_eq!(self.uses(base), expected, "{step}");
+        let owners = sorted_owners(fresh.static_uses().map(|used| (fresh, used)));
+        assert_eq!(self.owners(base), owners, "{step}");
+        assert_eq!(self.modules(base), fresh.modules, "{step}");
+        expected
+    }
+
+    /// Whether the overlay answers for the file `unit`, and not its base.
+    fn hides(&self, unit: &rift_core::SourceUnitId) -> bool {
+        ProjectPath::new(unit.key().as_str()).is_ok_and(|path| self.answered.contains(&path))
     }
 
     /// Whether this build took over the imports of the Rust files.
@@ -4155,6 +4229,16 @@ fn behind_edit(
         .collect()
 }
 
+/// The owner of each use, with where the use stands.
+fn sorted_owners<'a>(
+    uses: impl Iterator<Item = (&'a WorkspaceSemantics, crate::StaticUse<'a>)>,
+) -> Vec<String> {
+    let rows = uses.map(|(view, used)| format!("{:?} {:?}", used.source, view.use_owner(&used)));
+    let mut rows = rows.collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
 fn sorted_uses<'a>(uses: impl Iterator<Item = crate::StaticUse<'a>>) -> Vec<String> {
     let mut rows = uses.map(|used| format!("{used:?}")).collect::<Vec<_>>();
     rows.sort();
@@ -4170,18 +4254,15 @@ fn assert_a_chain_over_a_base_equals_cold_builds(
     tables: &[(&str, &[Option<&str>])],
     manifests: (&str, &[&str]),
 ) {
-    assert_a_chain_beside_a_package_equals_cold_builds(tables, manifests, None, 97);
+    assert_a_chain_beside_a_package_equals_cold_builds(tables, manifests, None);
 }
 
-/// The same with the path and the text of the manifest of another package, which stays. The
-/// last build has the revision `last`.
+/// The same with the path and the text of the manifest of another package, which stays.
 fn assert_a_chain_beside_a_package_equals_cold_builds(
     tables: &[(&str, &[Option<&str>])],
     (manifest, manifests): (&str, &[&str]),
     beside: Option<(&ProjectPath, &str)>,
-    last: u64,
 ) {
-    const BASE_MOVES_EVERY: u64 = 12;
     let manifest = ProjectPath::new(manifest).expect("manifest path");
     // Every text is parsed once: a file keeps its facts while the overlay holds it.
     let parsed = tables
@@ -4191,60 +4272,58 @@ fn assert_a_chain_beside_a_package_equals_cold_builds(
             files.collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
+    // The text of each file by its place in the table, and that of the manifest behind them.
+    let paths = tables.iter().map(|(path, _)| *path);
+    let paths = paths.chain([manifest.as_str()]).collect::<Vec<_>>();
+    let counts = tables.iter().map(|(_, texts)| texts.len());
+    let mut chosen = vec![0_usize; paths.len()];
+    let steps = overlay_steps(
+        counts.chain([manifests.len()]).collect(),
+        tables
+            .iter()
+            .map(|(_, texts)| texts.iter().position(Option::is_none)),
+    );
     let tree = |chosen: &[usize]| {
         let files = parsed.iter().zip(chosen);
         files
             .filter_map(|(texts, &at)| texts[at].as_ref())
             .collect::<Vec<_>>()
     };
-    let metadata = |text: usize| {
+    let metadata = |chosen: &[usize]| {
         let beside = beside.map(|(path, text)| PackageSource::new(path, text));
-        let varied = PackageSource::new(&manifest, manifests[text]);
+        let varied = PackageSource::new(&manifest, manifests[chosen[tables.len()]]);
         std::iter::once(varied).chain(beside).collect::<Vec<_>>()
     };
-    let cold = |text: usize, chosen: &[usize], revision| {
-        project_with_metadata(&tree(chosen), &metadata(text), revision, None)
+    let cold = |chosen: &[usize], revision| {
+        project_with_metadata(&tree(chosen), &metadata(chosen), revision, None)
     };
-    let mut chosen = vec![0_usize; tables.len()];
-    let mut text = 0_usize;
-    let (mut base_chosen, mut base_text) = (chosen.clone(), text);
-    let mut base = cold(text, &chosen, 1);
-    let mut draws = Draws(0x2545_F491_4F6C_DD1D);
+    let mut base_chosen = chosen.clone();
+    let mut base = cold(&chosen, 1);
     let mut earlier: Option<OverlaidProject> = None;
     let mut stated = sorted_uses(base.static_uses());
     let mut changed_answers = 0_usize;
-    for revision in 2..=last {
-        let mut edits = Vec::new();
-        for _ in 0..=draws.below(2) {
-            let file = draws.below(tables.len());
-            let (path, texts) = tables[file];
-            chosen[file] = (chosen[file] + 1 + draws.below(texts.len() - 1)) % texts.len();
-            edits.push((path, chosen[file]));
+    for (revision, (made, moves_base)) in (2..).zip(steps) {
+        for &(file, to) in &made {
+            chosen[file] = to;
         }
-        if draws.below(4) == 0 {
-            text = (text + 1 + draws.below(manifests.len() - 1)) % manifests.len();
-            edits.push((manifest.as_str(), text));
-        }
-        let mut changed = tables
+        let changed = paths
             .iter()
             .zip(chosen.iter().zip(&base_chosen))
             .filter(|(_, (now, before))| now != before)
-            .map(|((path, _), _)| ProjectPath::new(*path).expect("source path"))
+            .map(|(path, _)| ProjectPath::new(*path).expect("a path"))
             .collect::<std::collections::BTreeSet<_>>();
-        if text != base_text {
-            changed.insert(manifest.clone());
-        }
         let follows = (&base, earlier.as_ref());
-        let warm =
-            OverlaidProject::build(&tree(&chosen), &metadata(text), revision, follows, &changed);
-        let expected = sorted_uses(cold(text, &chosen, revision).static_uses());
-        assert_eq!(warm.uses(&base), expected, "revision {revision}: {edits:?}");
+        let metadata = metadata(&chosen);
+        let warm = OverlaidProject::build(&tree(&chosen), &metadata, revision, follows, &changed);
+        let fresh = cold(&chosen, revision);
+        let step = format!("revision {revision}: {}", Edits::named(&made, &paths));
+        let expected = warm.assert_states_the_tree(&base, &fresh, &step);
         changed_answers += usize::from(expected != stated);
         stated = expected;
-        if revision % BASE_MOVES_EVERY == 0 {
+        if moves_base {
             // The overlay keeps its last build, which lies over the base it had.
-            base = cold(text, &chosen, revision);
-            (base_chosen, base_text) = (chosen.clone(), text);
+            base = fresh;
+            base_chosen.clone_from(&chosen);
         }
         earlier = Some(warm);
     }
@@ -5389,7 +5468,8 @@ fn the_use_directory_of_an_overlay_names_the_files_it_answers_for_alone() {
     let (base, _) = layered_projects();
     assert_eq!(stating(&base), ["a.mjs", "b.mjs", "c.mjs"].map(layer_unit));
     let answered = ProjectPath::new("b.mjs").expect("project path");
-    let overlay = base.answering(&std::collections::BTreeSet::from([answered]));
+    let (under, _) = layered_projects();
+    let overlay = base.answering(&std::collections::BTreeSet::from([answered]), &under);
     assert_eq!(stating(&overlay), [layer_unit("b.mjs")]);
 }
 
@@ -5462,6 +5542,110 @@ impl Draws {
         let count = u64::try_from(count).expect("a small count");
         usize::try_from(self.0 % count).expect("a small index")
     }
+}
+
+/// The edits of a chain of builds. Each file goes from each of its texts to every other one,
+/// and an edit that was not made yet comes before one that was.
+struct Edits {
+    draws: Draws,
+    /// How many texts each file can have.
+    counts: Vec<usize>,
+    /// The file, its text before and its text after each edit that was not made yet.
+    left: Vec<(usize, usize, usize)>,
+}
+
+impl Edits {
+    fn new(counts: Vec<usize>) -> Self {
+        let of_file = |(file, &count): (usize, &usize)| {
+            let pairs = (0..count).flat_map(move |from| (0..count).map(move |to| (from, to)));
+            let edits = pairs.filter(|(from, to)| from != to);
+            edits.map(move |(from, to)| (file, from, to))
+        };
+        let left = counts.iter().enumerate().flat_map(of_file).collect();
+        Self {
+            draws: Draws(0x2545_F491_4F6C_DD1D),
+            counts,
+            left,
+        }
+    }
+
+    /// Gives one file of `chosen` another text, or up to `most` files. Returns each with its
+    /// new text.
+    fn make(&mut self, most: usize, chosen: &mut [usize]) -> Vec<(usize, usize)> {
+        let mut made = Vec::<(usize, usize)>::new();
+        for _ in 0..=self.draws.below(most) {
+            let is_made = |file: usize| made.iter().any(|(earlier, _)| *earlier == file);
+            let open = self.left.iter().enumerate();
+            let open =
+                open.filter(|(_, (file, from, _))| chosen[*file] == *from && !is_made(*file));
+            let open = open.map(|(at, _)| at).collect::<Vec<_>>();
+            let (file, to) = if open.is_empty() {
+                let file = self.draws.below(self.counts.len());
+                if is_made(file) {
+                    continue;
+                }
+                let count = self.counts[file];
+                (
+                    file,
+                    (chosen[file] + 1 + self.draws.below(count - 1)) % count,
+                )
+            } else {
+                let (file, _, to) = self.left.remove(open[self.draws.below(open.len())]);
+                (file, to)
+            };
+            chosen[file] = to;
+            made.push((file, to));
+        }
+        made
+    }
+
+    fn are_all_made(&self) -> bool {
+        self.left.is_empty()
+    }
+
+    /// What `made` did to the files at `paths`, for a message.
+    fn named(made: &[(usize, usize)], paths: &[&str]) -> String {
+        let made = made.iter();
+        let made = made.map(|(file, to)| format!("{} takes text {to}", paths[*file]));
+        made.collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// The builds of a chain over a base that moves: each with the files that take another text,
+/// and whether the base moves to it.
+///
+/// First every edit is made, in builds drawn one after the other. Then each file that can be
+/// absent goes and comes back over a base that has it. `counts` has the number of texts of
+/// each file, and `absent` which text of it is none.
+fn overlay_steps(
+    counts: Vec<usize>,
+    absent: impl Iterator<Item = Option<usize>>,
+) -> Vec<(Vec<(usize, usize)>, bool)> {
+    const BASE_MOVES_EVERY: usize = 6;
+    const DRAWN_MIN: usize = 48;
+    const DRAWN_MAX: usize = 96;
+    let mut chosen = vec![0_usize; counts.len()];
+    let mut edits = Edits::new(counts);
+    let mut steps = Vec::new();
+    while !edits.are_all_made() || steps.len() < DRAWN_MIN {
+        assert!(steps.len() < DRAWN_MAX, "an edit was not made");
+        // The base is the first build.
+        let build = steps.len() + 2;
+        let made = edits.make(2, &mut chosen);
+        steps.push((made, build % BASE_MOVES_EVERY == 0));
+    }
+    let absent = absent.enumerate();
+    let absent = absent.filter_map(|(file, absent)| Some((file, absent?)));
+    let absent = absent.collect::<Vec<_>>();
+    let there = |&(file, absent): &(usize, usize)| (file, usize::from(absent == 0));
+    if !absent.is_empty() {
+        steps.push((absent.iter().map(there).collect(), true));
+    }
+    for file in &absent {
+        steps.push((vec![*file], false));
+        steps.push((vec![there(file)], false));
+    }
+    steps
 }
 
 /// The texts one file of a crate can have, `None` where the file is absent. The library and
@@ -5627,6 +5811,48 @@ fn a_file_that_comes_to_a_second_module_path_keeps_its_module_and_owners() {
         let unit = layer_unit("src/other.rs");
         assert!(warm.modules.contains_key(&unit), "revision {revision}");
         previous = Some(warm);
+    }
+}
+
+/// A worktree over a checkout: the binary comes to reach `src/other.rs` by a second module
+/// path, and then the file itself changes, over a checkout with one of the paths and over one
+/// with both.
+#[test]
+fn a_worktree_follows_a_file_at_two_module_paths_of_one_crate() {
+    const ONE_PATH: &str = "pub fn depth() {}\n";
+    const TWO_PATHS: &str = "pub fn depth() {}\n#[path = \"other.rs\"]\npub mod inner;\n";
+    const OTHER: &str = "pub fn run() { help(); }\nfn help() {}\n";
+    const EDITED: &str = "fn help() {}\npub fn more() { run(); }\npub fn run() { help(); }\n";
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, MODULE_MANIFESTS[3])];
+    let library = source_file("src/lib.rs", "pub fn start() {}\n");
+    let main = source_file(
+        "src/main.rs",
+        "mod deep;\n#[path = \"other.rs\"]\nmod shapes;\nfn main() { shapes::run(); }\n",
+    );
+    // Every text is parsed once: a file the worktree leaves alone is the one of the checkout.
+    let deep = [ONE_PATH, TWO_PATHS].map(|text| source_file("src/deep.rs", text));
+    let other = [OTHER, EDITED].map(|text| source_file("src/other.rs", text));
+    let unit = layer_unit("src/other.rs");
+    for base_paths in [0, 1] {
+        let files = [&deep[base_paths], &library, &main, &other[0]];
+        let base = project_with_metadata(&files, &metadata, 1, None);
+        let mut earlier: Option<OverlaidProject> = None;
+        for (revision, (paths, text)) in (2..).zip([(1, 0), (1, 1), (0, 1), (1, 1), (1, 0)]) {
+            let files = [&deep[paths], &library, &main, &other[text]];
+            let edited = [
+                (paths != base_paths).then(|| deep[paths].path().clone()),
+                (text != 0).then(|| other[text].path().clone()),
+            ];
+            let changed = edited.into_iter().flatten().collect();
+            let follows = (&base, earlier.as_ref());
+            let warm = OverlaidProject::build(&files, &metadata, revision, follows, &changed);
+            let fresh = project_with_metadata(&files, &metadata, revision, None);
+            assert!(fresh.modules.contains_key(&unit), "revision {revision}");
+            let step = format!("over {base_paths}, revision {revision}: {paths}, {text}");
+            warm.assert_states_the_tree(&base, &fresh, &step);
+            earlier = Some(warm);
+        }
     }
 }
 
@@ -6334,4 +6560,1328 @@ fn typescript_passes_an_overlay_has_no_room_for_lose_no_symbol_and_no_edge() {
     for room in [Room::Half, Room::Nothing] {
         assert_little_room_changes_no_answer(&Crowd::typescript(), room);
     }
+}
+
+/// The files of a project whose `READERS` files all call both functions of one, the text of
+/// that one, and the statement in its first body.
+fn widely_read(hub: &str) -> (Tree, String, &'static str) {
+    const READERS: usize = 24;
+    let is_python = extension_of(hub) == "py";
+    let (first, body) = if is_python {
+        ("def first():\n    return 1\n\n\n", "return 1")
+    } else {
+        ("export function first() { return 1; }\n", "return 1;")
+    };
+    let text = format!("{first}{}", first.replace("first", "second"));
+    let readers = (0..READERS).map(|number| {
+        if is_python {
+            let calls =
+                "from hub import first, second\n\n\ndef run():\n    first()\n    second()\n";
+            (format!("r{number}.py"), calls.to_owned())
+        } else {
+            let calls = "import { first, second } from './hub';\n\
+                         export function run() { first(); second(); }\n";
+            (format!("r{number}.ts"), calls.to_owned())
+        }
+    });
+    let tree = readers
+        .chain([(hub.to_owned(), text.clone())])
+        .map(|(path, text)| {
+            let file = source_file(&path, &text);
+            (path, file)
+        })
+        .collect();
+    (tree, text, body)
+}
+
+/// The body of a widely read function is edited again and again, and one of its readers in
+/// between. No build resolves another reader, with or without a record, and each names the
+/// present place of what it calls.
+#[test]
+fn an_edit_of_a_body_resolves_none_of_its_readers_when_few_records_have_room() {
+    let cold = Followed {
+        previous: None,
+        prepared: None,
+        overlaid: None,
+        room: None,
+    };
+    for hub in ["hub.ts", "hub.py"] {
+        let (base_tree, hub_text, body) = widely_read(hub);
+        let ample = reaching_project(&[], &base_tree, 1, cold);
+        let (passes, answers, others) = ample.static_replay().expect("a record").charges();
+        let room = Some(others + answers + passes / 2);
+        let base = reaching_project(&[], &base_tree, 1, Followed { room, ..cold });
+        let settled = base.static_replay().expect("a record").settled_passes();
+        assert!(settled > 0, "{hub}: every record has room");
+
+        // The record of a build compares an edited file with the one it was made from while
+        // that one is held, as an index holds the files of its last build during the next.
+        let mut last: Option<(Tree, OverlaidProject)> = None;
+        for revision in 2..7_u64 {
+            let step = format!("{hub}: revision {revision}");
+            let (last_tree, earlier) = match &last {
+                Some((tree, overlay)) => (tree, Some(&overlay.semantics)),
+                None => (&base_tree, None),
+            };
+            // Revisions 4 and 5 leave the body as revision 3 has it and edit a reader.
+            let edit = if revision < 6 {
+                revision.min(3)
+            } else {
+                revision
+            };
+            let longer = body.replace('1', &format!("1 + {}", edit * 1000));
+            let text = hub_text.replacen(body, &longer, 1);
+            let mut tree = last_tree.clone();
+            if tree[hub].source() != text {
+                tree.insert(hub.to_owned(), source_file(hub, &text));
+            }
+            if revision > 3 {
+                let reader = hub.replace("hub", "r0");
+                let text = base_tree[&reader].source();
+                let text = text.replace("run", &format!("run{revision}"));
+                tree.insert(reader.clone(), source_file(&reader, &text));
+            }
+            let changed = differing_files(&tree, &base_tree);
+            let overlaid = OverlaidResolution {
+                base: &base,
+                earlier,
+            };
+            let over_base = Followed {
+                previous: Some(&base),
+                prepared: None,
+                overlaid: Some((overlaid, &changed)),
+                room,
+            };
+            let built = reaching_project(&[], &tree, revision, over_base);
+            let resolved = built.static_replay().expect("a record").recomputed;
+            // The files that differ from the base, and at most one that goes through all files.
+            let edited = if revision > 3 { 2 } else { 1 };
+            assert!(resolved <= edited + 1, "{step}: {resolved} files resolved");
+            let placed_again = built.static_resolution.placed_again.len();
+            assert!(placed_again > 0, "{step}: no rows were taken over");
+            let from_nothing = reaching_project(&[], &tree, revision, cold);
+            let files = tree.values().collect::<Vec<_>>();
+            let overlay = compared_with_cold(
+                built,
+                (files.as_slice(), &changed),
+                (&base, &from_nothing),
+                &step,
+            );
+            // Reads of the rows of one target meet them in this order.
+            let in_order = |view: &WorkspaceSemantics| {
+                view.static_uses()
+                    .filter(|used| {
+                        let path = ProjectPath::new(used.source.unit().key().as_str());
+                        path.is_ok_and(|path| overlay.answered.contains(&path))
+                    })
+                    .map(|used| format!("{used:?}"))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                in_order(&overlay.semantics),
+                in_order(&from_nothing),
+                "{step}"
+            );
+            last = Some((tree, overlay));
+        }
+    }
+}
+
+/// The files of [`reaching_tree`] that read nothing of the others.
+const OTHERS: usize = 20;
+
+/// The files of a project that reach each other in different ways, beside many that read
+/// nothing of those.
+fn reaching_tree() -> Tree {
+    const CALLS: usize = 12;
+    const FILES: [(&str, &str); 19] = [
+        ("common.cjs", "function make() {}\nexports.make = make;\n"),
+        (
+            "common_user.cjs",
+            "const { make } = require('./common.cjs');\nfunction makes() { make(); }\n",
+        ),
+        ("folder/index.ts", "export function open() {}\n"),
+        ("folder/inner.ts", "export function open() {}\n"),
+        (
+            "index.ts",
+            "export * from './left';\nexport { right } from './right';\n",
+        ),
+        ("left.ts", "export function leaf() {}\n"),
+        ("lib/tool.ts", "export function tool() {}\n"),
+        (
+            "opener.ts",
+            "import { open } from './folder';\nexport function opens() { open(); }\n",
+        ),
+        (
+            "private.ts",
+            "import { tool } from '#tool';\nexport function uses() { tool(); }\n",
+        ),
+        ("right.ts", "export function right() {}\n"),
+        (
+            "shape.ts",
+            "export function area(shape: Shape) { return shape.first; }\n",
+        ),
+        ("shape_a.d.ts", "interface Shape { first: number; }\n"),
+        ("src/tool.ts", "export function tool() {}\n"),
+        ("star_a.ts", "export function one() {}\n"),
+        ("star_b.ts", "export function two() {}\n"),
+        (
+            "star_user.ts",
+            "import { one } from './stars';\nexport function ones() { one(); }\n",
+        ),
+        (
+            "stars.ts",
+            "export * from './star_a';\nexport * from './star_b';\n",
+        ),
+        (
+            "user.ts",
+            "import { leaf, right } from './index';\nexport function run() { leaf(); right(); }\n",
+        ),
+        (
+            "waits.ts",
+            "import { late } from './late';\nexport function waits() { late(); }\n",
+        ),
+    ];
+    let others = (0..OTHERS).map(|number| {
+        let next = (number + 1) % OTHERS;
+        let names = (0..CALLS)
+            .map(|call| format!("run{call} as next{call}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let calls = (0..CALLS)
+            .map(|call| format!("export function run{call}() {{ next{call}(); }}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let text = format!("import {{ {names} }} from './o{next}';\n{calls}");
+        (format!("other/o{number}.ts"), text)
+    });
+    FILES
+        .into_iter()
+        .map(|(path, text)| (path.to_owned(), text.to_owned()))
+        .chain(others)
+        .map(|(path, text)| {
+            let file = source_file(&path, &text);
+            (path, file)
+        })
+        .collect()
+}
+
+/// The manifests of [`reaching_tree`].
+const REACHING_MANIFESTS: [(&str, &str); 4] = [
+    ("folder/package.json", "{}"),
+    (
+        "package.json",
+        r##"{"name":"app","version":"1.0.0","type":"module","imports":{"#tool":"./src/tool.ts"}}"##,
+    ),
+    (
+        "tsconfig.base.json",
+        r#"{"compilerOptions":{"moduleResolution":"bundler"}}"#,
+    ),
+    ("tsconfig.json", r#"{"extends":"./tsconfig.base.json"}"#),
+];
+
+/// An edit of [`reaching_tree`] that concerns files which do not hold it.
+struct ReachingEdit {
+    name: &'static str,
+    path: &'static str,
+    /// The text at the path from now on; `None` for a file that goes.
+    text: Option<&'static str>,
+    /// Another file whose uses have other targets after the edit. `None` where every other
+    /// file keeps its own.
+    reader: Option<&'static str>,
+    /// How many files it may resolve.
+    resolved_max: usize,
+}
+
+/// The edited file, two it concerns, and one that goes through all files.
+const FEW: usize = 4;
+
+const REACHING_EDITS: [ReachingEdit; 12] = [
+    ReachingEdit {
+        name: "a new file an import waits for",
+        path: "late.ts",
+        text: Some("export function late() {}\n"),
+        reader: Some("waits.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "a new file that comes before a folder",
+        path: "folder.ts",
+        text: Some("export function open() {}\n"),
+        reader: Some("opener.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "a second file for one module path",
+        path: "left.tsx",
+        text: Some("export function leaf() {}\n"),
+        reader: Some("user.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "a removed file",
+        path: "right.ts",
+        text: None,
+        reader: Some("user.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "another name behind two exports",
+        path: "left.ts",
+        text: Some("export function other() {}\n"),
+        reader: Some("user.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "a name that hides one behind a star",
+        path: "index.ts",
+        text: Some(
+            "export * from './left';\nexport { right } from './right';\n\
+             export function leaf() {}\n",
+        ),
+        reader: Some("user.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "a second declaration of one type",
+        path: "shape_b.d.ts",
+        text: Some("interface Shape { second: number; }\n"),
+        reader: None,
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "one name behind two stars",
+        path: "star_b.ts",
+        text: Some("export function one() {}\nexport function two() {}\n"),
+        reader: Some("star_user.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "another name of a CommonJS module",
+        path: "common.cjs",
+        text: Some("function make() {}\nexports.other = make;\n"),
+        reader: Some("common_user.cjs"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "another target of a private import",
+        path: "package.json",
+        text: Some(
+            r##"{"name":"app","version":"1.0.0","type":"module","imports":{"#tool":"./lib/tool.ts"}}"##,
+        ),
+        reader: Some("private.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "another entry of a folder",
+        path: "folder/package.json",
+        text: Some(r#"{"main":"./inner.ts"}"#),
+        reader: Some("opener.ts"),
+        resolved_max: FEW,
+    },
+    ReachingEdit {
+        name: "another module resolution in an extended configuration",
+        path: "tsconfig.base.json",
+        text: Some(r#"{"compilerOptions":{"moduleResolution":"nodenext"}}"#),
+        reader: Some("opener.ts"),
+        resolved_max: usize::MAX,
+    },
+];
+
+/// What the file at `path` uses and the file that declares it, in the order `view` states it.
+fn targets_used_in<'view>(
+    view: &'view WorkspaceSemantics,
+    path: &str,
+) -> Vec<(
+    &'view rift_provider::NormalizedTarget,
+    Option<&'view rift_core::SourceUnitId>,
+)> {
+    view.static_occurrences()
+        .filter(|row| row.binding.unit().key().as_str() == path)
+        .map(|row| {
+            let declared = row.target_binding.as_ref();
+            (
+                &row.target,
+                declared.map(rift_core::DeclarationBinding::unit),
+            )
+        })
+        .collect()
+}
+
+fn reaching_project(
+    manifests: &[(ProjectPath, String)],
+    tree: &Tree,
+    revision: u64,
+    followed: Followed<'_>,
+) -> WorkspaceSemantics {
+    let metadata = manifests
+        .iter()
+        .map(|(path, text)| PackageSource::new(path, text))
+        .collect::<Vec<_>>();
+    let files = tree.values().collect::<Vec<_>>();
+    project_following(&files, &metadata, revision, followed)
+}
+
+/// With room for the records of only a part of the files, an edit still resolves only those it
+/// concerns, whether their records are held or not. So does the next one, and each tree equals
+/// its build from nothing, laid over the base and built whole.
+#[test]
+fn an_edit_resolves_only_the_files_it_concerns_when_most_records_have_no_room() {
+    const NEXT: &str = "other/o0.ts";
+    let manifests = REACHING_MANIFESTS
+        .map(|(path, text)| (ProjectPath::new(path).expect("a path"), text.to_owned()));
+    let cold = Followed {
+        previous: None,
+        prepared: None,
+        overlaid: None,
+        room: None,
+    };
+
+    let base_tree = reaching_tree();
+    let ample = reaching_project(&manifests, &base_tree, 1, cold);
+    let (passes, answers, others) = ample.static_replay().expect("a record").charges();
+    let room = Some(others + answers + passes / 2);
+    let base = reaching_project(&manifests, &base_tree, 1, Followed { room, ..cold });
+    let replay = base.static_replay().expect("a record");
+    let (held, settled) = (replay.held_passes(), replay.settled_passes());
+    assert!(held < base_tree.len() * 3 / 4, "{held} records have room");
+    assert!(
+        held + settled + 1 >= base_tree.len(),
+        "{held} and {settled}"
+    );
+
+    for edit in REACHING_EDITS {
+        let ReachingEdit {
+            name, path, text, ..
+        } = edit;
+        let mut manifests = manifests.clone();
+        let mut tree = base_tree.clone();
+        let edited = ProjectPath::new(path).expect("a path");
+        let manifest = manifests.iter_mut().find(|(held, _)| *held == edited);
+        match (manifest, text) {
+            (Some((_, held)), Some(text)) => text.clone_into(held),
+            (None, Some(text)) => drop(tree.insert(path.to_owned(), source_file(path, text))),
+            (_, None) => drop(tree.remove(path)),
+        }
+        let mut earlier: Option<OverlaidProject> = None;
+        for (step, revision) in [(name, 2), ("the next edit", 3)] {
+            if revision == 3 {
+                let next = tree[NEXT]
+                    .source()
+                    .replacen("next0();", "next0(); next1();", 1);
+                tree.insert(NEXT.to_owned(), source_file(NEXT, &next));
+            }
+            let step = format!("{name}: {step}");
+            let mut changed = differing_files(&tree, &base_tree);
+            changed.insert(edited.clone());
+            let overlaid = OverlaidResolution {
+                base: &base,
+                earlier: earlier.as_ref().map(|earlier| &earlier.semantics),
+            };
+            let over_base = Followed {
+                previous: Some(&base),
+                prepared: None,
+                overlaid: Some((overlaid, &changed)),
+                room,
+            };
+            let built = reaching_project(&manifests, &tree, revision, over_base);
+            let resolved = built.static_replay().expect("a record").recomputed;
+            assert!(
+                resolved <= edit.resolved_max,
+                "{step}: {resolved} files resolved"
+            );
+
+            let from_nothing = reaching_project(&manifests, &tree, revision, cold);
+            if let Some(reader) = edit.reader {
+                assert_ne!(
+                    targets_used_in(&from_nothing, reader),
+                    targets_used_in(&base, reader),
+                    "{step}: {reader}"
+                );
+            }
+            let whole = Followed {
+                previous: Some(&base),
+                room,
+                ..cold
+            };
+            let whole = reaching_project(&manifests, &tree, revision, whole);
+            assert_same_uses(&whole, &from_nothing);
+            assert_eq!(
+                static_outputs(&whole),
+                static_outputs(&from_nothing),
+                "{step}"
+            );
+
+            let files = tree.values().collect::<Vec<_>>();
+            let overlay = compared_with_cold(
+                built,
+                (files.as_slice(), &changed),
+                (&base, &from_nothing),
+                &step,
+            );
+            earlier = Some(overlay);
+        }
+    }
+}
+
+/// Rust answers lie at the positions of their questions. So a publication that forgets
+/// questions last of all has to forget their answers too, or the next edit is compared with
+/// the answers to other questions. This goes through the budgets from no room for any pass
+/// to room for all of them.
+#[test]
+fn rust_answers_stay_beside_their_questions_at_every_budget() {
+    const STEPS: usize = 48;
+    /// Up to here every step counts, since with little room the questions go too. Above it
+    /// every third one does.
+    const CLOSE_STEPS: usize = 12;
+    const EDITED: &str = "src/f3.rs";
+    let mut manifests = REACHING_MANIFESTS
+        .map(|(path, text)| (ProjectPath::new(path).expect("a path"), text.to_owned()))
+        .to_vec();
+    manifests.push((
+        ProjectPath::new("Cargo.toml").expect("a path"),
+        "[package]\nname = 'app'\nversion = '0.1.0'\n".to_owned(),
+    ));
+    let mut tree = reaching_tree();
+    let modules = (0..8).map(|file| format!("pub mod f{file};\n"));
+    tree.insert(
+        "src/lib.rs".to_owned(),
+        source_file("src/lib.rs", &modules.collect::<String>()),
+    );
+    for file in 0..8 {
+        let next = (file + 1) % 8;
+        let path = format!("src/f{file}.rs");
+        // Nothing declares `late` yet.
+        let text = format!(
+            "use crate::f{next}::late;\npub fn run() {{ crate::f{next}::run(); late(); }}\n"
+        );
+        let held = source_file(&path, &text);
+        tree.insert(path, held);
+    }
+    let mut edited = tree.clone();
+    let text = format!("{}pub fn late() {{}}\n", tree[EDITED].source());
+    edited.insert(EDITED.to_owned(), source_file(EDITED, &text));
+
+    let cold = Followed {
+        previous: None,
+        prepared: None,
+        overlaid: None,
+        room: None,
+    };
+    let ample = reaching_project(&manifests, &tree, 1, cold);
+    let (passes, answers, others) = ample.static_replay().expect("a record").charges();
+    let expected = static_outputs(&reaching_project(&manifests, &edited, 2, cold));
+    for step in (0..CLOSE_STEPS).chain((CLOSE_STEPS..=STEPS).step_by(3)) {
+        let room = others + (answers + passes) * step / STEPS;
+        let limited = Followed {
+            room: Some(room),
+            ..cold
+        };
+        let base = reaching_project(&manifests, &tree, 1, limited);
+        let replay = base.static_replay().expect("a record");
+        assert!(replay.answers_what_it_asks(), "{step}: the first build");
+        let following = Followed {
+            previous: Some(&base),
+            ..limited
+        };
+        let whole = reaching_project(&manifests, &edited, 2, following);
+        let replay = whole.static_replay().expect("a record");
+        assert!(replay.answers_what_it_asks(), "{step}: the edit");
+        assert_eq!(static_outputs(&whole), expected, "{step}");
+    }
+}
+
+/// A path and the text there from now on; `None` for a file that goes.
+type FileEdit = (&'static str, Option<&'static str>);
+
+/// Edits that concern the readers of a file they do not hold, while a reader has no record.
+struct ReaderCase {
+    name: &'static str,
+    /// The files before the first edit, but for the readers.
+    files: &'static [(&'static str, &'static str)],
+    /// The path and the text of each reader; `NUMBER` in them is its number.
+    reader: (&'static str, &'static str),
+    /// Edits laid on each other. Each names what it does and writes files, or removes those
+    /// without a text, and gives the uses of the readers other targets.
+    edits: &'static [(&'static str, &'static [FileEdit])],
+}
+
+/// The calls each reader makes to a function of its own beside what it reads. Records of
+/// different size give way at different budgets.
+const READER_CALLS: [usize; 3] = [0, 6, 24];
+
+fn extension_of(path: &str) -> &str {
+    path.rsplit_once('.').expect("an extension").1
+}
+
+/// One state of the files of a [`ReaderCase`].
+struct ReaderState {
+    step: String,
+    tree: Tree,
+    manifests: Vec<(ProjectPath, String)>,
+}
+
+impl ReaderState {
+    fn new(step: String, texts: &std::collections::BTreeMap<String, String>) -> Self {
+        let is_manifest = |path: &str| matches!(extension_of(path), "json" | "toml");
+        let (manifests, files): (Vec<_>, Vec<_>) =
+            texts.iter().partition(|(path, _)| is_manifest(path));
+        let manifests = manifests.into_iter().map(|(path, text)| {
+            let path = ProjectPath::new(path.as_str()).expect("a path");
+            (path, text.clone())
+        });
+        let tree = files.into_iter().map(|(path, text)| {
+            let file = source_file(path, text);
+            (path.clone(), file)
+        });
+        Self {
+            step,
+            tree: tree.collect(),
+            manifests: manifests.collect(),
+        }
+    }
+
+    fn differing(&self, base: &Self) -> std::collections::BTreeSet<ProjectPath> {
+        let mut differing = differing_files(&self.tree, &base.tree);
+        let manifests = self.manifests.iter().zip(&base.manifests);
+        differing.extend(
+            manifests
+                .filter(|(present, held)| present != held)
+                .map(|(present, _)| present.0.clone()),
+        );
+        differing
+    }
+}
+
+impl ReaderCase {
+    fn readers() -> std::ops::Range<usize> {
+        0..READER_CALLS.len()
+    }
+
+    fn reader_path(&self, number: usize) -> String {
+        self.reader.0.replace("NUMBER", &number.to_string())
+    }
+
+    /// `text` with a function that calls another of the same file `calls` times.
+    fn with_calls(path: &str, text: &str, calls: usize) -> String {
+        let keyword = match extension_of(path) {
+            "py" => {
+                let calls = "    near()\n".repeat(calls);
+                return format!(
+                    "{text}\n\ndef near():\n    return 1\n\n\ndef busy():\n    near()\n{calls}"
+                );
+            }
+            "rs" => "fn",
+            _ => "function",
+        };
+        let calls = "    near();\n".repeat(calls);
+        format!("{text}{keyword} near() {{}}\n{keyword} busy() {{\n    near();\n{calls}}}\n")
+    }
+
+    /// The files before the first edit, then after each edit, each time followed by an edit
+    /// of a file that reads nothing of the others.
+    fn states(&self) -> Vec<ReaderState> {
+        const BESIDE: usize = 3;
+        const CALLS: usize = 16;
+        let modules = Self::readers()
+            .map(|number| format!("pub mod u{number};\n"))
+            .chain((0..BESIDE).map(|number| format!("pub mod beside{number};\n")))
+            .collect::<String>();
+        let filled = |text: &str| text.replace("MODULES", &modules);
+        let mut texts = self
+            .files
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), filled(text)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (number, calls) in READER_CALLS.into_iter().enumerate() {
+            let path = self.reader_path(number);
+            let text = self.reader.1.replace("NUMBER", &number.to_string());
+            texts.insert(path.clone(), Self::with_calls(&path, &text, calls));
+        }
+        let beside = |number: usize| self.reader_path(number).replace('u', "beside");
+        for number in 0..BESIDE {
+            let path = beside(number);
+            let text = Self::with_calls(&path, "", CALLS + number);
+            texts.insert(path, text);
+        }
+        let mut states = vec![ReaderState::new(self.name.to_owned(), &texts)];
+        for (index, (step, files)) in self.edits.iter().enumerate() {
+            for (path, text) in *files {
+                match text {
+                    Some(text) => drop(texts.insert((*path).to_owned(), filled(text))),
+                    None => drop(texts.remove(*path)),
+                }
+            }
+            let step = format!("{}: {step}", self.name);
+            states.push(ReaderState::new(step.clone(), &texts));
+            let path = beside(0);
+            let text = Self::with_calls(&path, "", CALLS + BESIDE + index);
+            texts.insert(path, text);
+            states.push(ReaderState::new(format!("{step}, the next edit"), &texts));
+        }
+        states
+    }
+
+    /// The edits that change no target in a reader, by the builds from nothing: they would
+    /// prove nothing. The edits beside the readers change none.
+    fn idle_edits(&self, states: &[ReaderState], cold: &[WorkspaceSemantics]) -> Vec<String> {
+        let mut idle = Vec::new();
+        for number in Self::readers() {
+            let path = self.reader_path(number);
+            let targets = cold.iter().map(|view| targets_used_in(view, &path));
+            let targets = targets.collect::<Vec<_>>();
+            for (index, pair) in targets.windows(2).enumerate() {
+                let is_same = pair[0] == pair[1];
+                let step = &states[index + 1].step;
+                if index % 2 == 0 && is_same {
+                    idle.push(format!("{step}: {path}"));
+                }
+                assert!(index % 2 == 0 || is_same, "{step}: {path}");
+            }
+        }
+        idle
+    }
+
+    /// The passes over the readers with a record in `view`, and those with a short list.
+    fn passes(
+        &self,
+        view: &WorkspaceSemantics,
+    ) -> (
+        std::collections::BTreeSet<usize>,
+        std::collections::BTreeSet<usize>,
+    ) {
+        let replay = view.static_replay().expect("a record");
+        let passes = Self::readers().map(|number| {
+            let path = ProjectPath::new(self.reader_path(number)).expect("a path");
+            replay.passes_over(&path)
+        });
+        let (held, settled): (Vec<_>, Vec<_>) = passes.unzip();
+        let all = |passes: Vec<Vec<usize>>| passes.into_iter().flatten().collect();
+        (all(held), all(settled))
+    }
+}
+
+/// Lays every state after the first over `base`, the build of the first at `revision`, each
+/// with the record of the one before it, and builds it whole after the one before it. Both
+/// equal the build from nothing.
+fn assert_states_follow(
+    states: &[ReaderState],
+    cold: &[WorkspaceSemantics],
+    (base, revision): (&WorkspaceSemantics, u64),
+    room: Option<usize>,
+) {
+    let mut earlier: Option<OverlaidProject> = None;
+    let mut whole: Option<WorkspaceSemantics> = None;
+    for ((state, cold), revision) in states.iter().zip(cold).zip(revision..).skip(1) {
+        let step = format!("{}, {room:?}", state.step);
+        let changed = state.differing(&states[0]);
+        let overlaid = OverlaidResolution {
+            base,
+            earlier: earlier.as_ref().map(|earlier| &earlier.semantics),
+        };
+        let over_base = Followed {
+            previous: Some(base),
+            prepared: None,
+            overlaid: Some((overlaid, &changed)),
+            room,
+        };
+        let built = reaching_project(&state.manifests, &state.tree, revision, over_base);
+        let files = state.tree.values().collect::<Vec<_>>();
+        let overlay = compared_with_cold(built, (files.as_slice(), &changed), (base, cold), &step);
+        earlier = Some(overlay);
+
+        let after = Followed {
+            previous: Some(whole.as_ref().unwrap_or(base)),
+            prepared: None,
+            overlaid: None,
+            room,
+        };
+        let built = reaching_project(&state.manifests, &state.tree, revision, after);
+        assert_eq!(static_outputs(&built), static_outputs(cold), "{step}");
+        whole = Some(built);
+    }
+}
+
+/// Runs the edits of each case at budgets where a reader keeps just the short list of what
+/// it asked. Every pass a reader has goes without a record in one of them.
+///
+/// A reader that an edit concerns can have a record afterwards. So the edits start again from
+/// a base before each of them, and none meets only readers with a record.
+fn assert_short_lists_miss_no_edit(cases: &[ReaderCase]) {
+    const BUDGETS: usize = 16;
+    let from_nothing = Followed {
+        previous: None,
+        prepared: None,
+        overlaid: None,
+        room: None,
+    };
+    let mut idle = Vec::new();
+    for case in cases {
+        let states = case.states();
+        let cold = states
+            .iter()
+            .zip(1..)
+            .map(|(state, revision)| {
+                reaching_project(&state.manifests, &state.tree, revision, from_nothing)
+            })
+            .collect::<Vec<_>>();
+        idle.extend(case.idle_edits(&states, &cold));
+
+        for (first, revision) in (0..states.len() - 1).step_by(2).zip((1..).step_by(2)) {
+            let (states, cold) = (&states[first..], &cold[first..]);
+            let step = &states[1].step;
+            let (passes, answers, others) = cold[0].static_replay().expect("a record").charges();
+            let (mut missing, _) = case.passes(&cold[0]);
+            assert!(!missing.is_empty(), "{step}: no reader has a record");
+            for budget in (0..BUDGETS).rev() {
+                let room = Some(others + answers + passes * budget / BUDGETS);
+                let limited = Followed {
+                    room,
+                    ..from_nothing
+                };
+                let base =
+                    reaching_project(&states[0].manifests, &states[0].tree, revision, limited);
+                let (_, settled) = case.passes(&base);
+                if settled.is_disjoint(&missing) {
+                    continue;
+                }
+                missing.retain(|pass| !settled.contains(pass));
+                assert_states_follow(states, cold, (&base, revision), room);
+                if missing.is_empty() {
+                    break;
+                }
+            }
+            assert!(
+                missing.is_empty(),
+                "{step}: passes {missing:?} keep a short list at no budget"
+            );
+        }
+    }
+    assert!(idle.is_empty(), "edits that concern no reader: {idle:#?}");
+}
+
+const JAVASCRIPT_CASES: [ReaderCase; 3] = {
+    const MODULE: &str = r#"{"name":"app","version":"1.0.0","type":"module"}"#;
+    [
+        ReaderCase {
+            name: "a TypeScript file beside a JavaScript file",
+            files: &[
+                ("m.js", "export function pick() {}\n"),
+                ("package.json", MODULE),
+            ],
+            reader: (
+                "uNUMBER.ts",
+                "import { pick } from './m';\nexport function runNUMBER() { pick(); }\n",
+            ),
+            edits: &[
+                (
+                    "it appears",
+                    &[(
+                        "m.ts",
+                        Some("export function pick() {}\nexport function more() {}\n"),
+                    )],
+                ),
+                ("it goes", &[("m.ts", None)]),
+            ],
+        },
+        ReaderCase {
+            name: "a CommonJS module",
+            files: &[
+                ("c.cjs", "exports.run = function run() {};\n"),
+                ("d.cjs", "exports.run = function run() {};\n"),
+                ("package.json", MODULE),
+            ],
+            reader: (
+                "uNUMBER.cjs",
+                "const c = require('./c.cjs');\nfunction runNUMBER() { c.run(); }\n",
+            ),
+            edits: &[
+                (
+                    "it hands on another file",
+                    &[("c.cjs", Some("module.exports = require('./d.cjs');\n"))],
+                ),
+                (
+                    "it loses the name",
+                    &[("c.cjs", Some("exports.other = function other() {};\n"))],
+                ),
+            ],
+        },
+        ReaderCase {
+            name: "a class between base and user",
+            files: &[
+                (
+                    "base.ts",
+                    "import { Far } from './far';\nexport class Base extends Far {}\n",
+                ),
+                ("far.ts", "export class Far { go() {} }\n"),
+                (
+                    "own.ts",
+                    "import { Base } from './base';\nexport class Own extends Base {}\n",
+                ),
+                ("package.json", MODULE),
+            ],
+            reader: (
+                "uNUMBER.ts",
+                "import { Own } from './own';\n\
+                 export function runNUMBER() { new Own().go(); }\n",
+            ),
+            edits: &[
+                (
+                    "it gains the method",
+                    &[(
+                        "base.ts",
+                        Some(
+                            "import { Far } from './far';\n\
+                             export class Base extends Far { go() {} }\n",
+                        ),
+                    )],
+                ),
+                (
+                    "it loses the method",
+                    &[(
+                        "base.ts",
+                        Some("import { Far } from './far';\nexport class Base extends Far {}\n"),
+                    )],
+                ),
+            ],
+        },
+    ]
+};
+
+#[test]
+fn javascript_readers_with_a_short_list_meet_every_edit() {
+    assert_short_lists_miss_no_edit(&JAVASCRIPT_CASES);
+}
+
+const PYTHON_CASES: [ReaderCase; 7] = {
+    const PROJECT: &str = "[project]\nname = 'app'\nversion = '1.0.0'\n";
+    const PICKS: &str = "def pick():\n    return 1\n";
+    const OTHER: &str = "def other():\n    return 1\n";
+    const PLAIN_BASE: &str = "from .far import Far\n\n\nclass Base(Far):\n    pass\n";
+    [
+        ReaderCase {
+            name: "a star import",
+            files: &[
+                ("app/__init__.py", ""),
+                ("app/a.py", PICKS),
+                ("app/b.py", OTHER),
+                ("pyproject.toml", PROJECT),
+            ],
+            reader: (
+                "uNUMBER.py",
+                "from app.a import *\nfrom app.b import *\n\n\n\
+                 def runNUMBER():\n    return pick()\n",
+            ),
+            edits: &[
+                (
+                    "a second module gains the name",
+                    &[("app/b.py", Some(PICKS))],
+                ),
+                (
+                    "that module lists no name",
+                    &[(
+                        "app/b.py",
+                        Some("def pick():\n    return 1\n\n\n__all__ = []\n"),
+                    )],
+                ),
+                (
+                    "the first module loses the name",
+                    &[("app/a.py", Some("def gone():\n    return 1\n"))],
+                ),
+            ],
+        },
+        ReaderCase {
+            name: "a package beside a module of its name",
+            files: &[("app.py", PICKS), ("pyproject.toml", PROJECT)],
+            reader: (
+                "uNUMBER.py",
+                "import app\n\n\ndef runNUMBER():\n    return app.pick()\n",
+            ),
+            edits: &[
+                (
+                    "it appears",
+                    &[
+                        ("app/__init__.py", Some("from .inner import pick\n")),
+                        ("app/inner.py", Some(PICKS)),
+                    ],
+                ),
+                (
+                    "it goes",
+                    &[("app/__init__.py", None), ("app/inner.py", None)],
+                ),
+            ],
+        },
+        ReaderCase {
+            name: "a package that hands a name on",
+            files: &[
+                ("app/__init__.py", "from .a import pick\n"),
+                ("app/a.py", PICKS),
+                ("app/b.py", PICKS),
+                ("pyproject.toml", PROJECT),
+            ],
+            reader: (
+                "uNUMBER.py",
+                "from app import pick\n\n\ndef runNUMBER():\n    return pick()\n",
+            ),
+            edits: &[
+                (
+                    "it takes the name of another module",
+                    &[("app/__init__.py", Some("from .b import pick\n"))],
+                ),
+                ("it hands nothing on", &[("app/__init__.py", Some(""))]),
+            ],
+        },
+        // A stub answers for the names its module does not state.
+        ReaderCase {
+            name: "a stub",
+            files: &[
+                ("app/__init__.py", ""),
+                ("app/m.py", OTHER),
+                ("pyproject.toml", PROJECT),
+            ],
+            reader: (
+                "uNUMBER.py",
+                "from app.m import pick\n\n\ndef runNUMBER():\n    return pick()\n",
+            ),
+            edits: &[
+                (
+                    "it appears",
+                    &[("app/m.pyi", Some("def pick() -> int: ...\n"))],
+                ),
+                ("it goes", &[("app/m.pyi", None)]),
+            ],
+        },
+        ReaderCase {
+            name: "a name that hides a submodule",
+            files: &[
+                ("app/__init__.py", ""),
+                (
+                    "app/other.py",
+                    "class Held:\n    def pick(self):\n        return 2\n",
+                ),
+                ("app/part.py", PICKS),
+                ("pyproject.toml", PROJECT),
+            ],
+            reader: (
+                "uNUMBER.py",
+                "from app import part\n\n\ndef runNUMBER():\n    return part.pick()\n",
+            ),
+            edits: &[
+                (
+                    "it appears",
+                    &[(
+                        "app/__init__.py",
+                        Some("from .other import Held\n\npart = Held()\n"),
+                    )],
+                ),
+                ("it goes", &[("app/__init__.py", Some(""))]),
+            ],
+        },
+        ReaderCase {
+            name: "a class between base and user",
+            files: &[
+                ("app/__init__.py", ""),
+                ("app/base.py", PLAIN_BASE),
+                (
+                    "app/far.py",
+                    "class Far:\n    def pick(self):\n        return 1\n",
+                ),
+                ("pyproject.toml", PROJECT),
+            ],
+            reader: (
+                "uNUMBER.py",
+                "from app.base import Base\n\n\ndef runNUMBER():\n    return Base().pick()\n",
+            ),
+            edits: &[
+                (
+                    "it gains the method",
+                    &[(
+                        "app/base.py",
+                        Some(
+                            "from .far import Far\n\n\nclass Base(Far):\n    \
+                             def pick(self):\n        return 2\n",
+                        ),
+                    )],
+                ),
+                ("it loses the method", &[("app/base.py", Some(PLAIN_BASE))]),
+            ],
+        },
+        ReaderCase {
+            name: "a file an import waits for",
+            files: &[("app/__init__.py", ""), ("pyproject.toml", PROJECT)],
+            reader: (
+                "uNUMBER.py",
+                "from app.late import pick\n\n\ndef runNUMBER():\n    return pick()\n",
+            ),
+            edits: &[
+                ("it appears", &[("app/late.py", Some(PICKS))]),
+                ("it goes", &[("app/late.py", None)]),
+            ],
+        },
+    ]
+};
+
+#[test]
+fn python_readers_with_a_short_list_meet_every_edit() {
+    assert_short_lists_miss_no_edit(&PYTHON_CASES);
+}
+
+const RUST_CASES: [ReaderCase; 8] = {
+    const APP: &str = "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n";
+    const ADDS: &str = "impl crate::kind::Kind { pub fn go(&self) {} }\n";
+    const IMPLEMENTS: &str = "impl crate::kind::Go for crate::kind::Kind { fn go(&self) {} }\n";
+    const NOTHING: &str = "pub fn nothing() {}\n";
+    const GO: &str = "pub fn go() {}\n";
+    [
+        ReaderCase {
+            name: "a module",
+            files: &[
+                ("Cargo.toml", APP),
+                ("src/lib.rs", "pub mod part;\nMODULES"),
+                ("src/other.rs", GO),
+                ("src/part.rs", GO),
+            ],
+            reader: (
+                "src/uNUMBER.rs",
+                "pub fn runNUMBER() { crate::part::go(); }\n",
+            ),
+            edits: &[
+                (
+                    "it stands in another file",
+                    &[(
+                        "src/lib.rs",
+                        Some("#[path = \"other.rs\"]\npub mod part;\nMODULES"),
+                    )],
+                ),
+                (
+                    "it stands in its own file",
+                    &[("src/lib.rs", Some("pub mod part;\nMODULES"))],
+                ),
+                (
+                    "it loses the function",
+                    &[("src/part.rs", Some("pub fn gone() {}\n"))],
+                ),
+            ],
+        },
+        ReaderCase {
+            name: "an implementation in another file",
+            files: &[
+                ("Cargo.toml", APP),
+                ("src/adds.rs", NOTHING),
+                ("src/kind.rs", "pub struct Kind;\n"),
+                ("src/lib.rs", "pub mod adds;\npub mod kind;\nMODULES"),
+            ],
+            reader: (
+                "src/uNUMBER.rs",
+                "pub fn runNUMBER(kind: crate::kind::Kind) { kind.go(); }\n",
+            ),
+            edits: &[
+                ("it appears", &[("src/adds.rs", Some(ADDS))]),
+                ("it goes", &[("src/adds.rs", Some(NOTHING))]),
+            ],
+        },
+        ReaderCase {
+            name: "a trait implementation in another file",
+            files: &[
+                ("Cargo.toml", APP),
+                ("src/adds.rs", IMPLEMENTS),
+                (
+                    "src/kind.rs",
+                    "pub struct Kind;\npub trait Go { fn go(&self) {} }\n",
+                ),
+                ("src/lib.rs", "pub mod adds;\npub mod kind;\nMODULES"),
+            ],
+            reader: (
+                "src/uNUMBER.rs",
+                "use crate::kind::Go;\n\
+                 pub fn runNUMBER(kind: crate::kind::Kind) { kind.go(); }\n",
+            ),
+            edits: &[
+                ("it goes", &[("src/adds.rs", Some(NOTHING))]),
+                ("it appears", &[("src/adds.rs", Some(IMPLEMENTS))]),
+            ],
+        },
+        ReaderCase {
+            name: "a macro of the crate root",
+            files: &[
+                ("Cargo.toml", APP),
+                (
+                    "src/lib.rs",
+                    "#[macro_export]\nmacro_rules! made { () => {} }\npub mod other;\nMODULES",
+                ),
+                ("src/other.rs", NOTHING),
+            ],
+            reader: (
+                "src/uNUMBER.rs",
+                "use crate::made;\npub fn runNUMBER() { made!(); }\n",
+            ),
+            edits: &[
+                (
+                    "it goes",
+                    &[("src/lib.rs", Some("pub mod other;\nMODULES"))],
+                ),
+                (
+                    "it appears",
+                    &[(
+                        "src/lib.rs",
+                        Some(
+                            "#[macro_export]\nmacro_rules! made { () => {} }\n\
+                             pub mod other;\nMODULES",
+                        ),
+                    )],
+                ),
+            ],
+        },
+        ReaderCase {
+            name: "an exported macro",
+            files: &[
+                ("Cargo.toml", APP),
+                ("src/lib.rs", "#[macro_use]\npub mod macros;\nMODULES"),
+                (
+                    "src/macros.rs",
+                    "#[macro_export]\nmacro_rules! made { () => {} }\n",
+                ),
+            ],
+            reader: ("src/uNUMBER.rs", "pub fn runNUMBER() { crate::made!(); }\n"),
+            edits: &[
+                (
+                    "it has another name",
+                    &[(
+                        "src/macros.rs",
+                        Some("#[macro_export]\nmacro_rules! other { () => {} }\n"),
+                    )],
+                ),
+                (
+                    "it has its name again",
+                    &[(
+                        "src/macros.rs",
+                        Some("#[macro_export]\nmacro_rules! made { () => {} }\n"),
+                    )],
+                ),
+            ],
+        },
+        ReaderCase {
+            name: "a glob import",
+            files: &[
+                ("Cargo.toml", APP),
+                ("src/all.rs", "pub use crate::near::*;\n"),
+                ("src/lib.rs", "pub mod all;\npub mod near;\nMODULES"),
+                ("src/near.rs", GO),
+            ],
+            reader: (
+                "src/uNUMBER.rs",
+                "use crate::all::*;\npub fn runNUMBER() { go(); }\n",
+            ),
+            edits: &[
+                (
+                    "a name hides the one it brings",
+                    &[(
+                        "src/all.rs",
+                        Some("pub use crate::near::*;\npub fn go() {}\n"),
+                    )],
+                ),
+                (
+                    "the name goes",
+                    &[("src/all.rs", Some("pub use crate::near::*;\n"))],
+                ),
+                ("the one it brings goes", &[("src/near.rs", Some(NOTHING))]),
+            ],
+        },
+        ReaderCase {
+            name: "the type a function returns",
+            files: &[
+                ("Cargo.toml", APP),
+                (
+                    "src/lib.rs",
+                    "pub mod make;\npub mod one;\npub mod two;\nMODULES",
+                ),
+                (
+                    "src/make.rs",
+                    "pub fn make() -> crate::one::One { todo!() }\n",
+                ),
+                (
+                    "src/one.rs",
+                    "pub struct One;\nimpl One { pub fn go(&self) {} }\n",
+                ),
+                (
+                    "src/two.rs",
+                    "pub struct Two;\nimpl Two { pub fn go(&self) {} }\n",
+                ),
+            ],
+            reader: (
+                "src/uNUMBER.rs",
+                "pub fn runNUMBER() { crate::make::make().go(); }\n",
+            ),
+            edits: &[
+                (
+                    "it is another",
+                    &[(
+                        "src/make.rs",
+                        Some("pub fn make() -> crate::two::Two { todo!() }\n"),
+                    )],
+                ),
+                (
+                    "it is the first again",
+                    &[(
+                        "src/make.rs",
+                        Some("pub fn make() -> crate::one::One { todo!() }\n"),
+                    )],
+                ),
+            ],
+        },
+        ReaderCase {
+            name: "the root file of the crate",
+            files: &[
+                ("Cargo.toml", APP),
+                ("src/lib.rs", "pub mod part;\nMODULES"),
+                ("src/part.rs", GO),
+                ("src/second.rs", "pub mod part { pub fn go() {} }\nMODULES"),
+            ],
+            reader: (
+                "src/uNUMBER.rs",
+                "pub fn runNUMBER() { crate::part::go(); }\n",
+            ),
+            edits: &[
+                (
+                    "the manifest names another",
+                    &[(
+                        "Cargo.toml",
+                        Some(
+                            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+                             [lib]\npath = 'src/second.rs'\n",
+                        ),
+                    )],
+                ),
+                ("the manifest names none", &[("Cargo.toml", Some(APP))]),
+            ],
+        },
+    ]
+};
+
+// Every case stands in one of these ranges. Each range has one case of three edits or two cases
+// of two, which take about the same number of builds.
+
+#[test]
+fn rust_readers_with_a_short_list_meet_every_edit_of_a_module() {
+    assert_short_lists_miss_no_edit(&RUST_CASES[..1]);
+}
+
+#[test]
+fn rust_readers_with_a_short_list_meet_every_edit_of_an_implementation() {
+    assert_short_lists_miss_no_edit(&RUST_CASES[1..3]);
+}
+
+#[test]
+fn rust_readers_with_a_short_list_meet_every_edit_of_a_macro() {
+    assert_short_lists_miss_no_edit(&RUST_CASES[3..5]);
+}
+
+#[test]
+fn rust_readers_with_a_short_list_meet_every_edit_of_a_glob_import() {
+    assert_short_lists_miss_no_edit(&RUST_CASES[5..6]);
+}
+
+#[test]
+fn rust_readers_with_a_short_list_meet_every_edit_of_a_returned_type_and_the_root_file() {
+    assert_short_lists_miss_no_edit(&RUST_CASES[6..]);
 }

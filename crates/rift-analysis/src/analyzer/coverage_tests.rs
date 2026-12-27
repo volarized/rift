@@ -95,7 +95,10 @@ fn unretained_refused_heading_count_keeps_inventory_incomplete() {
         variance_errors_only: original.variance_errors_only(),
         left_out_declarations: original.left_out_declaration_count() + 1,
         markdown_facts: original.markdown_facts().cloned(),
-        source_identity: original.source_identity().expect("captured digest").clone(),
+        source_identity: original
+            .source_identity()
+            .expect("captured file key")
+            .clone(),
     };
     let facts = rift_syntax::SyntaxFacts::from_parts(
         held.file.source(),

@@ -21,6 +21,7 @@ mod javascript_workspaces;
 mod kept_target;
 mod manifest_files;
 mod occurrence_rows;
+mod places;
 mod preparation;
 mod python_edges;
 mod replay;
@@ -35,6 +36,7 @@ use javascript_parameters::{ParameterReads, ScopedParameterReads};
 use javascript_stages::{EcmaScriptPasses, EcmaScriptStage};
 use python_edges::{PythonPasses, PythonStage};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -58,6 +60,7 @@ pub(crate) use javascript_exports::{
     Spelling, declared_extensions, is_declaration_file, written_typescript,
 };
 pub(crate) use occurrence_rows::{OccurrenceRange, OccurrenceRows, UsageOrder};
+pub(crate) use places::Places;
 use replay::lookups::{Answering, TableName};
 pub(crate) use replay::{StaticReplay, StaticReplaySource};
 
@@ -323,6 +326,10 @@ pub(crate) struct StaticResolution {
     pub(crate) replay: Option<Arc<StaticReplay>>,
     /// The files this pass did not resolve: their rows are the earlier publication's.
     pub(crate) left_to_base: BTreeSet<ProjectPath>,
+    /// Those of [`Self::left_to_base`] whose rows name a declaration that moved since.
+    pub(crate) placed_again: BTreeSet<ProjectPath>,
+    /// The present places of these declarations.
+    pub(crate) places: Places,
     /// The batch boundaries over the rows [`Self::retain_units`] kept. The starts above
     /// name positions of the rows before it.
     retained_boundaries: Option<BatchBoundaries>,
@@ -802,6 +809,15 @@ enum RustReferencePass {
 impl get_size2::GetSize for RustReferencePass {}
 
 impl RustReferencePass {
+    const ALL: [Self; 6] = [
+        Self::Paths,
+        Self::RootMacros,
+        Self::TextualMacros,
+        Self::MacroImports,
+        Self::LocalBindings,
+        Self::Late,
+    ];
+
     /// The next class after this one that has source evidence in `file`.
     fn following(self, file: &File<'_>, macro_imports: &[ByteRange]) -> Option<Self> {
         let imports = !macro_imports.is_empty();
@@ -2569,12 +2585,22 @@ impl<'source> RustPreparation<'source> {
             component = "analysis",
             operation = "analysis.static_rust_namespaces",
             {
-                let previous = previous
-                    .and_then(|previous| {
-                        previous.rust_tables_for(graph, files, (namespace, shared))
-                    })
-                    .unwrap_or_default();
-                Self::build_member_tables(files);
+                let previous = rift_tracing::traced!(
+                    component = "analysis",
+                    operation = "analysis.static_rust_changes",
+                    {
+                        previous
+                            .and_then(|previous| {
+                                previous.rust_tables_for(graph, files, (namespace, shared))
+                            })
+                            .unwrap_or_default()
+                    }
+                );
+                rift_tracing::traced!(
+                    component = "analysis",
+                    operation = "analysis.static_rust_file_tables",
+                    { Self::build_member_tables(files) }
+                );
                 rust::Namespaces::new(files, shared, namespace, admitted_binding, work, previous)
             }
         )?;
@@ -2821,8 +2847,12 @@ impl<'source> Index<'source> {
     ) {
         let files_started = Instant::now();
         let mut evaluation = Duration::ZERO;
-        if let Some(replay) = &replay {
-            let left = self.left_to_base.get_or_init(|| replay.left_to_base());
+        if let Some(replay) = &mut replay {
+            let (settled, places) = replay.moved_since_base();
+            let settled = settled.into_iter().cloned().collect::<BTreeSet<_>>();
+            let left = self
+                .left_to_base
+                .get_or_init(|| replay.left_to_base(&settled, places.as_ref()));
             resolution.left_to_base = self
                 .files
                 .values()
@@ -2830,6 +2860,10 @@ impl<'source> Index<'source> {
                 .filter(|path| left.contains(path.as_str()))
                 .cloned()
                 .collect();
+            let placed_again = settled.intersection(&resolution.left_to_base);
+            resolution.placed_again = placed_again.cloned().collect();
+            resolution.places = places.unwrap_or_default();
+            replay.keep_states(&resolution.places);
         }
         let files = self.resolution_files().collect::<Vec<_>>();
         let mut deferred_references = Vec::new();
@@ -3966,6 +4000,47 @@ pub(crate) struct StaticBatch<'a> {
 
 pub(crate) const STATIC_BATCHES: usize = 72;
 
+/// The `own` rows with those of `base` at the positions `taken`, batch by batch, and where
+/// each batch starts then. Rows come with the starts of their batches and the end of the last.
+/// Within a batch the rows are joined in the order of their files; the order inside a file
+/// stays.
+fn joined<T: Clone, const BOUNDS: usize>(
+    (own, own_starts): (&OccurrenceRows<T>, &[usize; BOUNDS]),
+    (base, base_starts): (&OccurrenceRows<T>, &[usize; BOUNDS]),
+    taken: &[Range<usize>],
+    unit: impl Fn(&T) -> &rift_core::SourceUnitId,
+    place: impl Fn(&T) -> T,
+) -> (OccurrenceRows<T>, [usize; BOUNDS]) {
+    let mut batches = vec![Vec::new(); BOUNDS];
+    for rows in taken {
+        for (position, row) in rows.clone().zip(base.range(rows.clone()).iter()) {
+            // An empty batch starts where the next one does.
+            let batch = base_starts.partition_point(|start| *start <= position);
+            batches[batch.saturating_sub(1)].push(place(row));
+        }
+    }
+    let mut rows = OccurrenceRows::default();
+    let mut starts = [0; BOUNDS];
+    for (batch, taken) in batches.into_iter().enumerate() {
+        starts[batch] = rows.len();
+        let start = own_starts[batch];
+        let end = own_starts.get(batch + 1).copied().unwrap_or(start);
+        let mut held = own.range(start..end).iter().peekable();
+        for row in taken {
+            let path = unit(&row).key().as_str();
+            while let Some(earlier) = held.next_if(|held| unit(held).key().as_str() < path) {
+                rows.push(earlier.clone());
+            }
+            rows.push(row);
+        }
+        for row in held {
+            rows.push(row.clone());
+        }
+    }
+    rows.seal();
+    (rows, starts)
+}
+
 /// Where the resolution batches start and end among the static and the external rows.
 #[derive(Debug, Clone, Copy)]
 struct BatchBoundaries {
@@ -3984,6 +4059,49 @@ impl StaticResolution {
             internal: boundaries.internal.map(|position| internal[position]),
             external: boundaries.external.map(|position| external[position]),
         });
+    }
+
+    /// Adds the rows `base` states of the files `units`, at its positions `internal` and
+    /// `external`, each to its batch and with the present place of what it names. Their calls
+    /// are covered as in `base`.
+    pub(crate) fn state_rows_of(
+        &mut self,
+        base: &Self,
+        units: &[rift_core::SourceUnitId],
+        (internal, external): (&[Range<usize>], &[Range<usize>]),
+    ) {
+        let places = std::mem::take(&mut self.places);
+        let (own, held) = (self.batch_boundaries(), base.batch_boundaries());
+        let (occurrences, starts) = joined(
+            (&self.occurrences, &own.internal),
+            (&base.occurrences, &held.internal),
+            internal,
+            |row| row.binding.unit(),
+            |row| places.placed(row),
+        );
+        let bounds = |boundaries: &BatchBoundaries, end| {
+            let [supplemental, alias, qualifier, late] = boundaries.external;
+            [0, supplemental, alias, qualifier, late, end]
+        };
+        let (external, external_starts) = joined(
+            (&self.external, &bounds(&own, self.external.len())),
+            (&base.external, &bounds(&held, base.external.len())),
+            external,
+            |row| row.binding.unit(),
+            Clone::clone,
+        );
+        let [_, supplemental, alias, qualifier, late, _] = external_starts;
+        self.occurrences = occurrences;
+        self.external = external;
+        self.retained_boundaries = Some(BatchBoundaries {
+            internal: starts,
+            external: [supplemental, alias, qualifier, late],
+        });
+        for unit in units {
+            if let Some(coverage) = base.edge_calls.get(unit) {
+                self.edge_calls.insert(unit.clone(), coverage.clone());
+            }
+        }
     }
 
     fn batch_boundaries(&self) -> BatchBoundaries {

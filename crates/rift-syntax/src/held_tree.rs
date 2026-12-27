@@ -367,6 +367,15 @@ mod tests {
     /// Returns how many of the [`ROUNDS`] valid sources followed the walk before them, and how
     /// many sources broken after them did.
     fn random_edits_equal_fresh_parses(path: &str, declarations: &[&str]) -> (usize, usize) {
+        random_edits_between(path, ["", ""], declarations)
+    }
+
+    /// The same for declarations between `open` and `close`.
+    fn random_edits_between(
+        path: &str,
+        [open, close]: [&str; 2],
+        declarations: &[&str],
+    ) -> (usize, usize) {
         let path = ProjectPath::new(path).expect("a project path");
         let extension = path.as_ref().extension().and_then(|name| name.to_str());
         let provider = registry::provider_for_extension(extension.expect("an extension"))
@@ -375,7 +384,8 @@ mod tests {
         let mut held = HeldTree::default();
         let mut file: Vec<&str> = declarations.repeat(3);
         let (mut reused, mut follows, mut broken_follows) = (0, 0, 0);
-        analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
+        let text = |file: &[&str]| format!("{open}{}{close}", file.concat());
+        analyzed_as_fresh(provider, &path, &text(&file), &mut held);
         for _ in 0..ROUNDS {
             let piece = declarations[sequence.below(declarations.len())];
             match sequence.below(3) {
@@ -388,7 +398,7 @@ mod tests {
                     file[place] = piece;
                 }
             }
-            let valid = file.concat();
+            let valid = text(&file);
             reused += usize::from(analyzed_as_fresh(provider, &path, &valid, &mut held));
             follows += usize::from(held.followed);
             let mut broken = valid;
@@ -581,26 +591,357 @@ mod tests {
         let provider = registry::provider_for_extension(extension.expect("an extension"))
             .expect("a shipped provider");
         let whole = format!("{mark}{}", file.concat());
+        let cut = Fresh::of(provider, &path, whole.trim_end_matches('\n'));
+        let whole = Fresh::of(provider, &path, &whole);
         for (piece, decides) in pieces {
             let mut held = HeldTree::default();
             let mut follows = 0;
-            analyzed_as_fresh(provider, &path, &whole, &mut held);
+            analyzed_as(provider, &path, &whole, &mut held);
             for place in 0..=file.len() {
                 let (before, after) = file.split_at(place);
                 let text = format!("{mark}{}{piece}{}", before.concat(), after.concat());
                 analyzed_as_fresh(provider, &path, &text, &mut held);
-                analyzed_as_fresh(provider, &path, &whole, &mut held);
+                analyzed_as(provider, &path, &whole, &mut held);
                 follows += usize::from(held.followed);
-                for text in [&text, &whole] {
-                    let text = text.trim_end_matches('\n');
-                    analyzed_as_fresh(provider, &path, text, &mut held);
-                }
-                analyzed_as_fresh(provider, &path, &whole, &mut held);
+                analyzed_as_fresh(provider, &path, text.trim_end_matches('\n'), &mut held);
+                analyzed_as(provider, &path, &cut, &mut held);
+                analyzed_as(provider, &path, &whole, &mut held);
             }
             assert!(
                 *decides || follows > file.len() / 2,
                 "{path:?}, {piece:?}: {follows} edits moved rows"
             );
+        }
+    }
+
+    /// Each edit in one statement that fills its file moves the rows of the members it leaves
+    /// unchanged. The same edits between other statements give the facts of a fresh parse.
+    fn edits_of_many_members_follow(
+        path: &str,
+        [open, close]: [&str; 2],
+        around: &str,
+        member: fn(usize) -> String,
+    ) {
+        const MEMBERS: usize = 200;
+        let path = ProjectPath::new(path).expect("a project path");
+        let extension = path.as_ref().extension().and_then(|name| name.to_str());
+        let provider = registry::provider_for_extension(extension.expect("an extension"))
+            .expect("a shipped provider");
+        for around in ["", around] {
+            let text =
+                |members: &[String]| format!("{around}{open}{}{close}{around}", members.concat());
+            let mut held = HeldTree::default();
+            let file: Vec<String> = (0..MEMBERS).map(member).collect();
+            let whole = Fresh::of(provider, &path, &text(&file));
+            analyzed_as(provider, &path, &whole, &mut held);
+            for place in [0, 1, 99, 100, 101, 102, MEMBERS - 1] {
+                let mut edited = file.clone();
+                for edit in 0..5 {
+                    let next = MEMBERS + 5 * place + edit;
+                    match edit {
+                        0 => edited[place] = member(next),
+                        1 => edited.insert(place, member(next)),
+                        2 => drop(edited.remove(place)),
+                        3 => edited.truncate(place + 1),
+                        _ => edited.push(member(next)),
+                    }
+                    analyzed_as_fresh(provider, &path, &text(&edited), &mut held);
+                    // A file cut to its first members can have one block only.
+                    let kept = edit < 3 || place > 50;
+                    assert!(held.followed || !kept, "edit {edit} of member {place}");
+                }
+                analyzed_as(provider, &path, &whole, &mut held);
+            }
+            // The outer statement changes before its body, and a statement stands before it.
+            for changed in [
+                text(&file).replacen("Many", "Other", 1),
+                format!("{around}\n{around}{}", text(&file)),
+            ] {
+                analyzed_as_fresh(provider, &path, &changed, &mut held);
+                analyzed_as(provider, &path, &whole, &mut held);
+            }
+        }
+    }
+
+    #[test]
+    fn edits_of_many_rust_members_follow() {
+        let around = "/// Text é.\n#[derive(Debug)]\npub struct Around;\n\n";
+        edits_of_many_members_follow(
+            "src/many.rs",
+            ["#[cfg(test)]\nmod Many {\n    use super::*;\n\n", "}\n"],
+            around,
+            |number| match number % 4 {
+                0 => format!("    use module{number}::{{Name{number}, vec}};\n"),
+                1 => format!("    /// Text é.\n    pub struct Item{number}(u8);\n\n"),
+                2 => format!(
+                    "    impl Area for Item{} {{\n        fn at(&self) -> u8 {{ self.0 }}\n    }}\n\n",
+                    number - 1
+                ),
+                _ => format!(
+                    "    #[test]\n    fn function{number}() {{\n        let left = {number};\n        call!(left);\n    }}\n\n"
+                ),
+            },
+        );
+        edits_of_many_members_follow(
+            "src/many.rs",
+            [
+                "impl<T: Clone> Area<T> for Many<T> {\n    type Item = T;\n\n",
+                "}\n",
+            ],
+            around,
+            |number| match number % 2 {
+                0 => format!("    const LIMIT{number}: u8 = {number};\n"),
+                _ => format!(
+                    "    /// Text é.\n    #[inline]\n    fn method{number}(&self, left: T) -> T {{\n        self.method1(left.clone())\n    }}\n\n"
+                ),
+            },
+        );
+    }
+
+    #[test]
+    fn edits_of_many_ecmascript_members_follow() {
+        for (path, open) in [
+            (
+                "src/many.ts",
+                "export abstract class Many<T> extends Base<T> {\n  first = 0;\n",
+            ),
+            (
+                "src/many.js",
+                "export class Many extends Base {\n  first = 0;\n",
+            ),
+        ] {
+            edits_of_many_members_follow(path, [open, "}\n"], "function around() {}\n", |number| {
+                match number % 3 {
+                    0 => format!("  field{number} = `é${{{number}}}`;\n"),
+                    1 => format!(
+                        "  get value{number}() {{ return this.field{}; }}\n",
+                        number - 1
+                    ),
+                    _ => format!(
+                        "  /** @param {{Base}} left */\n  method{number}(left) {{\n    let other = left;\n    this.first = other;\n  }}\n\n"
+                    ),
+                }
+            });
+        }
+        for (path, open) in [
+            (
+                "src/many.ts",
+                "export namespace Many {\n  type First = string;\n",
+            ),
+            (
+                "src/many.d.ts",
+                "declare module \"Many\" {\n  export import First = Base;\n",
+            ),
+        ] {
+            edits_of_many_members_follow(
+                path,
+                [open, "}\n"],
+                "import type { Base } from \"base\";\n",
+                |number| match number % 3 {
+                    0 => format!("  export type Name{number} = Base | \"é{number}\";\n"),
+                    1 => format!(
+                        "  /** Text. */\n  export interface Item{number} {{\n    at: First;\n  }}\n\n"
+                    ),
+                    _ => format!(
+                        "  function function{number}(left: First): Item{};\n",
+                        number - 1
+                    ),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn edits_of_many_python_members_follow() {
+        edits_of_many_members_follow(
+            "pkg/many.py",
+            [
+                "@final\nclass Many(Base):\n    \"\"\"Text é.\"\"\"\n\n    first: int = 0\n",
+                "",
+            ],
+            "LIMIT = 1\n\n\n",
+            |number| match number % 3 {
+                0 => format!("    field{number}: int = {number}\n    \"\"\"Text {number}.\"\"\"\n"),
+                1 => format!(
+                    "    @property\n    def value{number}(self):\n        return self.field{}\n\n",
+                    number - 1
+                ),
+                _ => format!(
+                    "    def method{number}(self, left=None):\n        other = left\n        self.first = other\n        return Many.first\n\n"
+                ),
+            },
+        );
+    }
+
+    /// Members that belong to the one after them, that change what others mean, or that the
+    /// rest of the body decides about.
+    #[test]
+    fn random_edits_of_rust_members_equal_fresh_parses() {
+        let (follows, _) = random_edits_between(
+            "src/lib.rs",
+            [
+                "trait Far {}\n#[cfg(test)]\nmod tests {\n",
+                "}\nimpl Far for u8 {}\n",
+            ],
+            &[
+                "    //! Inner é.\n",
+                "    #[cfg(unix)]\n",
+                "    // A comment.\n",
+                "    /// Documents.\n    fn calls(name: u8) { bind!(name); name; }\n\n",
+                "    macro_rules! bind { ($name:ident) => { let $name = 1; } }\n",
+                "    use super::{Far, vec};\n",
+                "    pub trait Far { fn far(&self); }\n",
+                "    impl Far for u16 {\n        fn far(&self) {}\n    }\n",
+                "    #[macro_use]\n    mod deep;\n    mod inner { pub fn at() { println!(); } }\n",
+            ],
+        );
+        assert!(follows > 0, "edits of a module move rows");
+        random_edits_between(
+            "src/lib.rs",
+            ["impl<T> Point<T> {\n", "}\n"],
+            &[
+                "    #[inline]\n",
+                "    /// Documents é.\n",
+                "    fn at(&self) -> T { Self::new().at() }\n",
+                "    pub const fn new() -> Self { let x = Self; x }\n\n",
+                "    const LIMIT: usize = 1;\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn random_edits_of_ecmascript_members_equal_fresh_parses() {
+        let module = [
+            "  // A comment é.\n",
+            "  /** Documents. */\n",
+            "  const near = 1;\n",
+            "  export function far(near: Shape): void;\n",
+            "  export { near };\n",
+            "  export default far;\n",
+            "  interface Shape {\n    area(): number;\n  }\n",
+            "  namespace Inner {\n    const near = 1;\n    export { near };\n  }\n",
+        ];
+        for (path, open) in [
+            ("src/point.d.ts", "declare module \"point\" {\n"),
+            ("src/point.ts", "namespace Point {\n"),
+        ] {
+            let around = "}\nexport class Last {}\n";
+            let (follows, _) = random_edits_between(path, [open, around], &module);
+            assert!(follows > 0, "{path}: edits of a module move rows");
+        }
+        for (path, member) in [
+            (
+                "src/point.ts",
+                "  @decorated()\n  // A comment.\n  decorated() {}\n",
+            ),
+            ("src/point.ts", "  at(name: string): number;\n"),
+            ("src/point.js", "  /** @type {Box} */\n"),
+            ("src/point.js", "  late\n"),
+        ] {
+            random_edits_between(
+                path,
+                [
+                    "class Point extends Base {\n",
+                    "}\nmodule.exports = { Point };\n",
+                ],
+                &[
+                    member,
+                    "  // A comment é.\n",
+                    "  /** @param {Box} size */\n",
+                    "  field = (size) => size;\n",
+                    "  static #count = 1;\n",
+                    "  constructor(size) {\n    super();\n    this.size = size;\n  }\n\n",
+                    "  method(size) {\n    exports.size = this.size;\n    return new Point(size);\n  }\n",
+                    "  static {\n    this.#count = 2;\n  }\n",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn random_edits_of_python_members_equal_fresh_parses() {
+        for class in ["class Point(Base):\n", "@dataclass\nclass Point:\n"] {
+            let (follows, _) = random_edits_between(
+                "pkg/point.py",
+                [
+                    &format!("from typing import TYPE_CHECKING, overload\n\n{class}"),
+                    "\nLIMIT = Point.x\n",
+                ],
+                &[
+                    "    \"\"\"Documents é.\"\"\"\n",
+                    "    x: int = 0\n",
+                    "    if not isinstance(x, int):\n        raise TypeError\n",
+                    "    assert isinstance(x, int)\n",
+                    "    # A comment.\n",
+                    "    del x\n",
+                    "    @overload\n    def at(self, left: int) -> int: ...\n",
+                    "    def at(self, left):\n        self.x = left\n        return [x for x in left]\n\n",
+                    "    if TYPE_CHECKING:\n        def at(self, left: str) -> str: ...\n",
+                    "    overload = None\n",
+                    "    @property\n    def y(self):\n        global LIMIT\n        return self.x\n\n",
+                    "    class Inner:\n        x = 1\n        def at(self): return x\n",
+                ],
+            );
+            assert!(follows > 0, "{class:?}: edits of a class move rows");
+        }
+    }
+
+    /// The file begins with its first statement or comment, so its scope moves with the spaces
+    /// before them.
+    #[test]
+    fn spaces_before_the_first_statement_move_rows() {
+        for (path, statements) in [
+            (
+                "src/lib.rs",
+                ["use std::fmt;\n", "pub fn at() {}\n", "fn far() { at() }\n"],
+            ),
+            (
+                "src/point.ts",
+                [
+                    "import { far } from \"far\";\n",
+                    "let near = 1;\n",
+                    "function at() { return far(near) }\n",
+                ],
+            ),
+            (
+                "src/point.js",
+                [
+                    "const far = require(\"far\");\n",
+                    "let near = 1;\n",
+                    "exports.at = function () { return far(near); };\n",
+                ],
+            ),
+            (
+                "pkg/point.py",
+                [
+                    "import far\n",
+                    "near = 1\n",
+                    "def at():\n    return far(near)\n",
+                ],
+            ),
+        ] {
+            let extension = path.rsplit('.').next().expect("an extension");
+            let path = ProjectPath::new(path).expect("a project path");
+            let provider = registry::provider_for_extension(extension).expect("a provider");
+            let comment = if extension == "py" { "#" } else { "//" };
+            let mut held = HeldTree::default();
+            let text = statements.concat();
+            analyzed_as_fresh(provider, &path, &text, &mut held);
+            for before in [
+                "\n",
+                "\n\n\n",
+                "",
+                "\u{feff}",
+                "\u{feff}\n",
+                &format!("{comment} Licence é.\n"),
+                &format!("\n{comment} Licence é.\n"),
+                &format!("\n\n{}", statements[1]),
+                "",
+            ] {
+                let text = format!("{before}{text}");
+                analyzed_as_fresh(provider, &path, &text, &mut held);
+                assert!(held.followed, "{path:?}: {before:?} before the file");
+            }
         }
     }
 

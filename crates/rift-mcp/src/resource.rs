@@ -138,9 +138,9 @@ mod tests {
             concat!(
                 "workspace map\n",
                 "worktrees (2/3 indexed):\n",
-                "\tcontext: worktree=. | /work/example-project | main | HEAD 038ba410 | indexed\n",
-                "\tcontext: worktree=agent-a | /work/example-project/.claude/worktrees/agent-a | feat/toml-errors | HEAD 4e1d2a90 | indexed\n",
-                "\tcontext: worktree=codex-1 | /work/example-project/.codex/worktrees/codex-1 | detached | HEAD 7c19d0e5 | not indexed\n",
+                "  context: worktree=.       | /work/example-project                           | main             | HEAD 038ba410 | indexed\n",
+                "  context: worktree=agent-a | /work/example-project/.claude/worktrees/agent-a | feat/toml-errors | HEAD 4e1d2a90 | indexed\n",
+                "  context: worktree=codex-1 | /work/example-project/.codex/worktrees/codex-1  | detached         | HEAD 7c19d0e5 | not indexed\n",
                 "No indexed files.\n",
             )
         );

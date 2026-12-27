@@ -305,6 +305,47 @@ impl LocalSymbolViewInput {
         Ok((seeds, coverage))
     }
 
+    /// The established symbols that carry one of `names`; `None` when a declaration without
+    /// an address carries one.
+    pub(super) fn named_symbols(
+        &self,
+        reads: &ReadService,
+        names: &BTreeSet<String>,
+    ) -> Result<Option<BTreeSet<SymbolAddress>>, RiftError> {
+        let index = &self.material.index;
+        let mut found = BTreeSet::new();
+        for (address, symbol) in index.objects() {
+            let symbol = symbol?;
+            let name = symbol.facts().name();
+            let mut carries = names.contains(name);
+            // The declarations at one address share the name it ends in. A module can also be
+            // named by its specifier, and an address that ends in another name than its
+            // symbol, such as `default`, can hold declarations of several names. So can the
+            // address of a JavaScript value that a declaration file types under another name.
+            if !carries && !address.as_str().contains('#') {
+                carries = names.contains(&address.path().specifier());
+            }
+            if !carries
+                && symbol.assembled().contributions().len() > 1
+                && (ShippedLanguage::of(&address.language()) == Some(ShippedLanguage::JavaScript)
+                    || address.path().declarations().last().map(String::as_str) != Some(name))
+            {
+                carries = symbol_contributions(reads, address)?
+                    .contributions()
+                    .any(|row| names.contains(&row.symbol().name));
+            }
+            if carries {
+                found.insert(address.clone());
+            }
+        }
+        for symbol in index.unestablished_objects() {
+            if names.contains(symbol?.facts().name()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(found))
+    }
+
     /// Projects captured symbol facts for a query whose algebra requires only symbols.
     ///
     /// An identified symbol answers exactly or refuses: its absence is a claim only complete
@@ -519,7 +560,7 @@ impl LocalSymbolViewInput {
 }
 
 /// Every admitted contribution of the address, with original candidate membership.
-fn symbol_contributions(
+pub(super) fn symbol_contributions(
     reads: &ReadService,
     id: &SymbolAddress,
 ) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {

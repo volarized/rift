@@ -311,6 +311,14 @@ fn assert_worktree_rows(
     ];
     let rows = body["worktrees"].as_array().ok_or("map worktrees")?;
     assert_eq!(rows.len(), 3, "{body}");
+    let folder_width = [main, agent, codex]
+        .map(|folder| {
+            let folder = rift_core::without_verbatim_prefix(folder);
+            folder.display().to_string().chars().count()
+        })
+        .into_iter()
+        .max()
+        .unwrap_or(0);
     let mut previous = 0;
     for (row, (name, folder, branch)) in rows.iter().zip(expected) {
         let folder = rift_core::without_verbatim_prefix(folder);
@@ -320,8 +328,8 @@ fn assert_worktree_rows(
         assert_eq!(row["head"], head, "{row}");
         let branch = branch.unwrap_or("detached");
         let line = format!(
-            "\tcontext: worktree={name} | {} | {branch} | HEAD {} | ",
-            folder.display(),
+            "  context: worktree={name:<7} | {:<folder_width$} | {branch:<16} | HEAD {} | ",
+            folder.display().to_string(),
             &head[..8],
         );
         let position = text

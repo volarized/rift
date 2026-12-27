@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{INDEX_DEBOUNCE, IndexSupervisorContext, configuration_fingerprint};
+use super::{INDEX_DEBOUNCE, IndexSupervisorContext, configuration_file_state};
 
 /// The reason the supervisor next checks its pending work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +79,7 @@ struct ValidatedInput {
     revision: rift_index::WorkspaceRevision,
     indexed: rift_index::TreeCapture,
     visible: Vec<(rift_core::ProjectPath, Option<rift_core::FileState>)>,
-    configuration: super::ConfigurationFingerprint,
+    configuration: super::ConfigurationFileState,
 }
 
 impl BackgroundValidation {
@@ -206,7 +206,7 @@ impl BackgroundValidation {
                     // The turn ends with the capture, not with a caller that stops
                     // waiting on it.
                     let _turn = turn;
-                    if configuration_fingerprint(&root) != current.configuration.fingerprint {
+                    if configuration_file_state(&root) != current.configuration.file_state {
                         return Ok((std::collections::BTreeSet::new(), true, None));
                     }
                     let mut last = last
@@ -250,7 +250,7 @@ impl BackgroundValidation {
                             cancellation.is_cancelled()
                         })?
                         || known_path_removed
-                        || configuration_fingerprint(&root) != current.configuration.fingerprint
+                        || configuration_file_state(&root) != current.configuration.file_state
                         // Naming a file does not reach one an ignore file decides, nor one
                         // rewritten under the stat it was read with: where no status change
                         // time tells the two apart, the capture compared its bytes.
@@ -259,7 +259,7 @@ impl BackgroundValidation {
                         revision: current.revision,
                         indexed,
                         visible: visible_moved,
-                        configuration: configuration_fingerprint(&root),
+                        configuration: configuration_file_state(&root),
                     };
                     Ok((paths, full, Some(input)))
                 },
@@ -1564,7 +1564,7 @@ mod tests {
                 states
                     .iter()
                     .filter(|(path, _)| current.reads.file_state(path).is_none())
-                    .map(|(path, digest)| (path.clone(), digest)),
+                    .map(|(path, file_key)| (path.clone(), file_key)),
             )
         };
         assert_eq!(
@@ -1664,7 +1664,7 @@ mod tests {
                             expected
                                 .iter()
                                 .filter(|(path, _)| current.reads.file_state(path).is_none())
-                                .map(|(path, digest)| (path.clone(), digest)),
+                                .map(|(path, file_key)| (path.clone(), file_key)),
                         );
                         if failure.is_none() && current.visible_keys.as_ref() == &unheld {
                             return current;

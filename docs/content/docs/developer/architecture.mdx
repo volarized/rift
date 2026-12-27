@@ -126,12 +126,14 @@ configuration allows you to describe:
 - how identifier matching and full-text ranking are weighted
 - which exact language entries select source files
 
-A change to the file takes effect for later requests once the server accepts it again. An
-invalid file keeps the workspace unusable until you fix it.
+A change to the file takes effect for later requests once the server accepts it again. While the
+file is invalid, each read of that workspace fails with `configuration_invalid`, and the running
+server keeps its [`[server]`](/docs/developer/configuration#server) values.
 
 A failed rebuild leaves the last snapshot intact. A current-tree read in a Git workspace
-reports the failure until a matching snapshot is available. An unversioned workspace
-can serve the previous snapshot with a `stale_index` warning. The next filesystem event or
+reports the failure until a matching snapshot is available. In an unversioned workspace the
+read waits for a rebuild that succeeds, and fails with `temporarily_unavailable` when
+[`readiness_timeout`](/docs/developer/configuration#server) ends first. The next filesystem event or
 background validation retries the rebuild. The server clears the failure after a successful
 rebuild or when the tree returns to the publication's exact bytes.
 
@@ -221,10 +223,12 @@ input pins that package's version. The
 [`[dependencies]`](/docs/developer/configuration#dependencies) `packages` list merges with
 what the files state, under the same rules.
 
-`rift://map` lists this context. The server reads it when it builds the index, and again when a
-change touches a manifest, lockfile, or version pin it read, or when a language with a standard
-library gains its first visible file or loses its last. Every other file change leaves it
-untouched.
+`rift://map` lists this context. The server reads it after it builds the index, and again when:
+
+- an edit moves a value it takes from a manifest or lockfile. A comment, or a key no resolver
+  reads, moves none
+- a version pin file such as `rust-toolchain.toml` changes
+- a language with a standard library gains its first visible file or loses its last
 
 A `uv sync` that installs from an unchanged `uv.lock` changes no visible file, since `.venv`
 holds its own `.gitignore`. The context therefore keeps the `site-packages` listing of each
@@ -417,7 +421,9 @@ generations hold replacements and deletions. Lexical reads select the worktree's
 and rank the paths and postings that generation holds. A path's word and trigram postings
 belong to the generation that published the path, and later generations inherit them until the
 path changes. The next generation of a file of 256 KiB or more writes the rows that changed and
-names the others by row id, with the bytes they moved in the file. A read retains one SQLite
+names the others by row id, with the bytes they moved in the file. The text of such a file is
+stored in pieces of whole lines, about 16 KiB each, and an edit writes the pieces it touches. A
+search reads the pieces as the text they were cut from. A read retains one SQLite
 snapshot while it uses them.
 
 Generations and syntax facts belong to the analyzer revision that wrote them. The first write of a
@@ -470,10 +476,9 @@ Provider compositions support several flow shapes:
 A transform that changes source units or facts becomes a named, revisioned step and publishes new
 Contributions, so later answers still identify its inputs.
 
-For example, a CSS integration can send templates and configuration to a registered Tailwind CLI,
-parse its generated CSS with a CSS syntax provider, and publish those facts beside authored CSS. The
-server runs the command with declared inputs, environment, timeout, and output limits. The
-composition step decodes its output.
+For example, the index of the working tree and the index of a commit come from two compositions.
+The first reads files from the project folder, the second from Git history. Both pass them through
+the same syntax and index steps.
 
 Rift validates the composition's inputs, outputs, merge rules, and cycles before it runs. The server
 then owns scheduling, caching, and invalidation. MCP requests do not assemble or modify the
@@ -483,9 +488,9 @@ Contribution equivalence or `SymbolRecord` identity.
 Each provider has a stable `ProviderId`. It
 derives an immutable Contribution collection from one tree revision and publishes it atomically.
 
-While a provider catches up after a change, requests may serve its previous revision. The server
-logs `stale_index` with the two tree revisions. A provider with no usable revision
-contributes no facts.
+After a change, the server publishes the Contributions together with the index of the new tree
+revision. A request waits for that publication and reads no earlier Contributions in its place. A
+provider with no usable revision contributes no facts.
 
 A read captures one tree revision, one index revision where it searches, and the provider
 revisions it uses. Later writes create new revisions. They do not alter the captured result. A
@@ -511,11 +516,14 @@ declarations and syntax elements from the files the workspace's source policy in
 
 The server starts with an empty publication, then publishes discovered paths and the complete
 index. A read waits for the complete index within
-`[server] readiness_timeout`; when the wait ends first, it fails with `read_unavailable` and the
-indexing progress, through the same gate for every read. A `search` that ranks text or matches a
-pattern also waits for the search rows of that index. The other reads answer from the index in
-memory, while its search rows are still being written. Static edges are
-resolved by the publication that completes preparation.
+`[server] readiness_timeout`; when the wait ends first, it fails with `temporarily_unavailable`
+and the indexing progress, through the same gate for every read. A `search` that ranks text or
+matches a pattern also waits for the search rows of that index. The other reads answer from the index in
+memory, while its search rows are still being written.
+
+The complete index holds the static edges of every file. A later publication resolves the files an
+edit changed and the files whose edges it moves. The index of a linked worktree lies over the main
+worktree's: it holds the files that differ and reads every other fact from that index.
 
 Every publication owns its preparation counts and map together, so progress describes the
 answer the caller received. A tree change can reduce those counts. Completion applies to the
@@ -526,9 +534,9 @@ so an answer never combines state from two index revisions. The
 [implementation](/docs/developer/implementation#rift-server) page describes the
 watcher, the rebuild lane, and the swap that keep this true.
 
-For a Git workspace, a read that cannot resolve a current snapshot
-reports the failure. An unversioned workspace that serves an older snapshot logs
-`stale_index` with the revisions of the indexed and captured trees.
+A current-tree read answers from a current snapshot or fails. In a Git workspace it reports the
+error of a failed rebuild at once. Otherwise it fails with `temporarily_unavailable` when
+`[server] readiness_timeout` ends before the server publishes a current snapshot.
 
 <VersionBadge
   version="v0.0.9"
@@ -559,8 +567,8 @@ read waiting until that deadline; expiration fails the read with indexing progre
 
 <VersionBadge version="v0.0.32" />
 
-A file past the per-file byte bound, one its syntax provider refuses under a syntax element or depth
-bound, one holding a declaration the Contribution contract refuses, or one standing past the
+A file past the per-file byte bound, one holding a declaration the Contribution contract
+refuses, or one standing past the
 [`[source]`](/docs/developer/configuration#source) `declarations` capacity, is left out of the
 index: it answers no search or lookup, counts nowhere in
 [`rift://map`](/docs/mcp#resource-map), and is named in
@@ -581,9 +589,8 @@ is indexed without a restart.
 Under the default [`[search.text]`](/docs/developer/configuration#search)
 `large_files = "split"`, a file past [`[providers.syntax]`](/docs/developer/configuration#providers)
 `max_file` stays in the index as text the syntax provider does not parse: search reads it in
-chunks, its declarations are absent, and the index build records it in `rift server logs`. So
-does a file whose declarations and references take more than `max_syntax_elements` or
-`max_depth` allows although its syntax tree fits.
+chunks, its declarations are absent, and the index build records it in `rift server logs`. A
+file past `max_syntax_elements` or `max_depth` keeps its text the same way.
 Symbol enumeration answers over the declarations the index holds, as if the source policy had
 excluded the file. Under `skip` the per-file byte bound is `max_file`, so such a file is left out as above,
 and a file past `max_chunk` keeps no text in search. When a read's `paths` reach a skipped file,

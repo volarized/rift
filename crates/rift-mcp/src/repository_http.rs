@@ -40,7 +40,7 @@ use crate::server::EngineHold;
 use crate::server_settings::ServerSettings;
 use crate::storage::{RepositoryDatabases, WorkspaceStorage};
 use crate::validation::IndexSupervisor;
-use crate::validation::{ConfigurationFingerprint, ConfigurationState, configuration_fingerprint};
+use crate::validation::{ConfigurationFileState, ConfigurationState, configuration_file_state};
 
 /// Maximum workspace root bytes accepted from one request.
 const WORKSPACE_ROOT_BYTES_MAX: usize = 4_096;
@@ -1647,7 +1647,7 @@ fn started_settings(authority_root: &Path) -> Option<Vec<serde_json::Value>> {
     started.server_start_settings().or_else(|| {
         ConfigurationState {
             accepted: Ok(rift_protocol::configuration::WorkspaceConfiguration::default()),
-            fingerprint: started.fingerprint.clone(),
+            file_state: started.file_state.clone(),
         }
         .server_start_settings()
     })
@@ -1753,7 +1753,7 @@ pub(crate) async fn watch_configuration(
             () = watched.moved.notified() => {}
             _ = tick.tick() => {}
         }
-        let state = configuration_fingerprint(&watched.root);
+        let state = configuration_file_state(&watched.root);
         if seen.as_ref() == Some(&state) {
             if let Some(repository) = &watched.repository
                 && repository.held.command_restart_is_due(Instant::now())
@@ -1775,8 +1775,7 @@ pub(crate) async fn watch_configuration(
             let state = ConfigurationState::accept(&root);
             // The state is captured before the bytes are read: only an unmoved file was read
             // as it settled, and not while a save had emptied it.
-            let unmoved =
-                state.fingerprint == settled && configuration_fingerprint(&root) == settled;
+            let unmoved = state.file_state == settled && configuration_file_state(&root) == settled;
             unmoved.then(|| {
                 (
                     state,
@@ -1794,7 +1793,7 @@ pub(crate) async fn watch_configuration(
             continue;
         };
         let settings = state.server_start_settings();
-        seen = Some(state.fingerprint);
+        seen = Some(state.file_state);
         match &state.accepted {
             Ok(configuration) => watched.take_over(&configuration.server),
             Err(error) => {
@@ -1829,9 +1828,9 @@ pub(crate) async fn watch_configuration(
 /// missing file stands still for [`CONFIGURATION_EMPTY_SETTLE`].
 async fn configuration_settled(
     root: &Path,
-    mut state: ConfigurationFingerprint,
+    mut state: ConfigurationFileState,
     stop: &CancellationToken,
-) -> Option<ConfigurationFingerprint> {
+) -> Option<ConfigurationFileState> {
     let mut still = Duration::ZERO;
     // Counted while the file holds text: a save that fills an empty file late has its own
     // time to finish.
@@ -1841,7 +1840,7 @@ async fn configuration_settled(
             () = stop.cancelled() => return None,
             () = tokio::time::sleep(CONFIGURATION_SETTLE) => {}
         }
-        let current = configuration_fingerprint(root);
+        let current = configuration_file_state(root);
         waits = if current.holds_text() { waits + 1 } else { 0 };
         if current == state {
             still += CONFIGURATION_SETTLE;
@@ -3793,9 +3792,9 @@ mod tests {
         let file = root.join("rift.toml");
         let stop = CancellationToken::new();
         std::fs::write(&file, "")?;
-        let emptied = crate::validation::configuration_fingerprint(root);
+        let emptied = crate::validation::configuration_file_state(root);
         std::fs::write(&file, "[server]\nnum_workers = 3\n")?;
-        let written = crate::validation::configuration_fingerprint(root);
+        let written = crate::validation::configuration_file_state(root);
 
         let started = tokio::time::Instant::now();
         let settled = super::configuration_settled(root, emptied, &stop).await;
@@ -3822,9 +3821,9 @@ mod tests {
         let root = directory.path();
         let file = root.join("rift.toml");
         let stop = CancellationToken::new();
-        let missing = crate::validation::configuration_fingerprint(root);
+        let missing = crate::validation::configuration_file_state(root);
         std::fs::write(&file, "")?;
-        let emptied = crate::validation::configuration_fingerprint(root);
+        let emptied = crate::validation::configuration_file_state(root);
 
         let started = tokio::time::Instant::now();
         let settled = super::configuration_settled(root, emptied.clone(), &stop).await;
@@ -3851,7 +3850,7 @@ mod tests {
         // Text that comes after more waits than a file that never stands still gets has its own
         // time to finish: the file was missing first and empty then.
         std::fs::remove_file(&file)?;
-        let missing = crate::validation::configuration_fingerprint(root);
+        let missing = crate::validation::configuration_file_state(root);
         let (emptied, filled) = (
             super::CONFIGURATION_SETTLE * 13 / 2,
             super::CONFIGURATION_SETTLE * 6,

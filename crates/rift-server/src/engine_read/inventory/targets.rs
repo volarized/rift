@@ -115,10 +115,7 @@ pub(super) fn sites(
     }
     let mut headers = BTreeMap::new();
     for seed in seeds {
-        for edge in reads
-            .edges()?
-            .outgoing(&SymbolAddress::parse(seed.as_str())?)
-        {
+        for edge in reads.edges_at(seed, TraversalDirection::Out)?.list() {
             if matches!(edge.kind(), EdgeKind::Extends | EdgeKind::Implements)
                 && edge.occurrence().unit().key().as_str() == file.path().as_str()
             {
@@ -387,8 +384,9 @@ impl Mapping<'_> {
             }
         }
         for (seed, ranges) in sites {
+            let outgoing = self.reads.edges_at(&seed, TraversalDirection::Out)?;
             let mut named = BTreeMap::<usize, StaticName<'_>>::new();
-            for stored in self.reads.edges()?.outgoing(&seed) {
+            for stored in outgoing.list() {
                 let occurrence = stored.occurrence();
                 let callee = stored
                     .static_callee()

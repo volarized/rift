@@ -649,7 +649,7 @@ impl RiftMcp {
                 return None;
             }
         };
-        let configuration_matches = configuration == published.configuration.fingerprint;
+        let configuration_matches = configuration == published.configuration.file_state;
         if tree.is_current() && configuration_matches {
             return Some((published.epoch, IndexCounts::capture(&published.reads)));
         }

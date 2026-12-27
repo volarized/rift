@@ -460,9 +460,9 @@ async fn the_trigram_index_matches_its_rows_after_every_replace_and_apply() -> T
         RevisionScoped::OtherRevision("revision-3".to_owned())
     );
 
-    // A binary with another executable digest derives under another derivation revision:
-    // it finds nothing it can keep, clears the store, and fills it again. The trigram
-    // index carries no revision of its own and is cleared and refilled with the rows.
+    // A binary of another version derives under another derivation revision: it finds
+    // nothing it can keep, clears the store, and fills it again. The trigram index carries
+    // no revision of its own and is cleared and refilled with the rows.
     assert_eq!(index.recorded_files("derivation-b").await?, None);
     index.clear("derivation-b").await?;
     assert_trigram_index_matches_rows(&index, &path).await?;

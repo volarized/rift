@@ -259,12 +259,11 @@ fn a_second_library_of_one_crate_name_comes_and_goes() {
     let texts = texts.collect::<Vec<_>>();
     let tables = texts.iter().map(|(path, texts)| (*path, texts.as_slice()));
     let tables = tables.chain([SECOND_ROOT]).collect::<Vec<_>>();
-    // With so many builds the library takes the name and gives it back over a base where it
-    // has the name, and over one where it has not.
+    // The library takes the name and gives it back over a base where it has the name, and
+    // over one where it has not.
     assert_a_chain_beside_a_package_equals_cold_builds(
         &tables,
         (other.as_str(), &[APART, OTHER]),
         Some((&manifest, PLAIN)),
-        61,
     );
 }

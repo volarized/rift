@@ -22,7 +22,7 @@ fn prepared_with_paths(
         .collect::<Vec<_>>();
     let source_keys = files
         .iter()
-        .map(|(_, text)| crate::test_capture::digest(text))
+        .map(|(_, text)| crate::test_capture::captured_key(text))
         .collect::<Vec<_>>();
     let sources = paths
         .iter()
@@ -36,7 +36,7 @@ fn prepared_with_paths(
         .collect::<Vec<_>>();
     let metadata_keys = metadata
         .iter()
-        .map(|(_, text)| crate::test_capture::digest(text))
+        .map(|(_, text)| crate::test_capture::captured_key(text))
         .collect::<Vec<_>>();
     let context = metadata_paths
         .iter()

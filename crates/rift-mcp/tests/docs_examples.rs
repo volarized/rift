@@ -26,7 +26,7 @@ use workspace_client::{
 const MAP_URI: &str = "rift://map";
 const FIXTURE_CONFIGURATION: &str = include_str!("fixtures/docs-example/rift.toml");
 
-/// Keeps the capture's loopback endpoint out of the illustrated configuration and tree digest.
+/// Keeps the capture's loopback endpoint out of the illustrated configuration and tree revision.
 fn served_configuration(endpoint: &str) -> String {
     format!(
         "{FIXTURE_CONFIGURATION}\n\
@@ -975,7 +975,7 @@ async fn capture_routed_examples(examples: &mut Map<String, Value>) -> TestResul
         ..FixtureOptions::default()
     })
     .await?;
-    // The loopback port changes on each capture. Keep configuration bytes out of the tree digest.
+    // The loopback port changes on each capture. Keep configuration bytes out of the tree revision.
     let configuration = format!(
         "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\n\
          [languages.rust]\nstdlib = false\n\n[source]\nexclude = [\"rift.toml\"]\n",
@@ -2457,7 +2457,7 @@ async fn docs_map_example_uses_the_example_project_folder() -> TestResult {
         .ok_or("worktree HEAD")?;
     assert!(
         text.contains(&format!(
-            "\tcontext: worktree=. | /work/example-project | main | HEAD {} | indexed\n",
+            "  context: worktree=. | /work/example-project | main | HEAD {} | indexed\n",
             &head[..8],
         )),
         "{text}"

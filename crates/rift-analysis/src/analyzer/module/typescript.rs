@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use rift_core::ProjectPath;
+use rift_core::{ProjectPath, constants::PROJECT_PATH_BYTES_MAX};
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
@@ -84,7 +84,7 @@ pub(super) fn prepare(
         let module = format!("./{}", file.path.as_str());
         prepare_file(input, file, &module, prepared);
     });
-    retain_unique_scoped_identities(&mut prepared, |_, _, _| true);
+    ScopedCheck::of(&prepared, |_, _, _| true).apply(&mut prepared);
     prepared
 }
 
@@ -330,14 +330,101 @@ fn scope_prefix(identity: &SymbolAddress) -> Option<&str> {
     )
 }
 
-#[rift_tracing::timed("analysis.typescript_scoped_identities", component = "analysis")]
-fn retain_unique_scoped_identities(
-    prepared: &mut PreparedModule,
-    may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolAddress>>, &HashSet<&str>) -> bool,
-) {
-    if prepared.scoped_anchors.is_empty() {
-        return;
+/// What the check of the scoped identities read, and the names it refused.
+///
+/// The check compares identities across every file of the tree and nothing else: where a
+/// name stands in its file is no part of it. While each file states the same names with the
+/// same identities, the check decides the same.
+#[derive(Debug, Default)]
+struct ScopedCheck {
+    anchors: super::Anchors,
+    scoped: BTreeMap<String, Arc<ScopedIdentityAnchors>>,
+    exported: Vec<SymbolAddress>,
+    /// The refused names of each file.
+    refused: BTreeMap<String, Vec<String>>,
+}
+
+impl ScopedCheck {
+    fn of(
+        prepared: &PreparedModule,
+        may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolAddress>>, &HashSet<&str>) -> bool,
+    ) -> Self {
+        if prepared.scoped_anchors.is_empty() {
+            return Self::default();
+        }
+        Self {
+            refused: refused_scoped_identities(prepared, may_own),
+            anchors: prepared.anchors.clone(),
+            scoped: prepared.scoped_anchors.clone(),
+            exported: prepared
+                .exports
+                .iter()
+                .map(|binding| binding.identity.clone())
+                .collect(),
+        }
     }
+
+    /// Whether `prepared` states what this check read. The files no edit reached hold the
+    /// same allocations and are equal without a look at them.
+    fn holds_for(&self, prepared: &PreparedModule) -> bool {
+        if prepared.scoped_anchors.is_empty() && self.scoped.is_empty() {
+            return true;
+        }
+        same_in_every_file(&self.scoped, &prepared.scoped_anchors, |held, now| {
+            held.len() == now.len()
+                && held
+                    .iter()
+                    .zip(now)
+                    .all(|((held_name, held), (name, now))| {
+                        held_name == name && held.values().eq(now.values())
+                    })
+        }) && same_in_every_file(&self.anchors, &prepared.anchors, PartialEq::eq)
+            && self
+                .exported
+                .iter()
+                .eq(prepared.exports.iter().map(|binding| &binding.identity))
+    }
+
+    /// Takes the refused names out of `prepared`.
+    fn apply(&self, prepared: &mut PreparedModule) {
+        for (path, names) in &self.refused {
+            let Some(scoped) = prepared.scoped_anchors.get_mut(path) else {
+                continue;
+            };
+            if names.len() == scoped.len() {
+                prepared.scoped_anchors.remove(path);
+                continue;
+            }
+            let scoped = Arc::make_mut(scoped);
+            for name in names {
+                scoped.remove(name);
+            }
+        }
+    }
+}
+
+/// Whether both maps hold the same files, each with the same value by `same`.
+fn same_in_every_file<V>(
+    held: &BTreeMap<String, Arc<V>>,
+    now: &BTreeMap<String, Arc<V>>,
+    same: impl Fn(&V, &V) -> bool,
+) -> bool {
+    held.len() == now.len()
+        && held
+            .iter()
+            .zip(now)
+            .all(|((held_path, held), (path, now))| {
+                held_path == path && (Arc::ptr_eq(held, now) || same(held, now))
+            })
+}
+
+/// The names of each file whose scoped identities another declaration shares. A file with
+/// no scoped name left is named as well.
+#[rift_tracing::timed("analysis.typescript_scoped_identities", component = "analysis")]
+fn refused_scoped_identities(
+    prepared: &PreparedModule,
+    may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolAddress>>, &HashSet<&str>) -> bool,
+) -> BTreeMap<String, Vec<String>> {
     // Only an original or override mentioned by a scoped group can disqualify it.
     // A path can be skipped only when its established namespace excludes every candidate.
     let mut candidates = HashSet::new();
@@ -391,7 +478,7 @@ fn retain_unique_scoped_identities(
         }
     }
     let anchors = &prepared.anchors;
-    prepared.scoped_anchors.retain(|path, scoped| {
+    let refused_in = |(path, scoped): (&String, &Arc<ScopedIdentityAnchors>)| {
         let accepted = |name: &String, overrides: &BTreeMap<usize, SymbolAddress>| {
             let Some(anchors) = anchors.get(path) else {
                 return false;
@@ -415,17 +502,13 @@ fn retain_unique_scoped_identities(
             .filter(|(name, overrides)| !accepted(name, overrides))
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
-        if refused.len() == scoped.len() {
-            return false;
-        }
-        if !refused.is_empty() {
-            let scoped = std::sync::Arc::make_mut(scoped);
-            for name in refused {
-                scoped.remove(&name);
-            }
-        }
-        true
-    });
+        (refused.len() == scoped.len() || !refused.is_empty()).then(|| (path.clone(), refused))
+    };
+    prepared
+        .scoped_anchors
+        .iter()
+        .filter_map(refused_in)
+        .collect()
 }
 
 /// Names what the files of a package declare in ambient modules.
@@ -1052,6 +1135,20 @@ fn pattern_candidates(
     Some(candidates)
 }
 
+/// The longest expanded target that can name a file: a project path behind `./`.
+const EXPANDED_TARGET_BYTES_MAX: usize = PROJECT_PATH_BYTES_MAX + "./".len();
+
+/// `pattern` with `capture` in place of every star, or `None` when that is longer than
+/// `bytes_max`. The length is known before the text is built.
+fn expanded_pattern(pattern: &str, capture: &str, bytes_max: usize) -> Option<String> {
+    let stars = pattern.bytes().filter(|byte| *byte == b'*').count();
+    let bytes = capture
+        .len()
+        .checked_mul(stars)?
+        .checked_add(pattern.len() - stars)?;
+    (bytes <= bytes_max).then(|| pattern.replace('*', capture))
+}
+
 /// Every star in a Node target repeats the same subpath capture, including slashes.
 fn target_pattern_match<'path>(pattern: &str, path: &'path str) -> Option<&'path str> {
     let (prefix, _) = pattern.split_once('*')?;
@@ -1674,7 +1771,8 @@ impl PackageImports {
                     .and_then(|suffix| suffix.strip_suffix(&pattern.suffix))
                     .filter(|matched| !matched.is_empty())
                 {
-                    selected = Some(chosen(&pattern.targets)?.replace('*', matched));
+                    let target = chosen(&pattern.targets)?;
+                    selected = expanded_pattern(&target, matched, EXPANDED_TARGET_BYTES_MAX);
                     break;
                 }
             }
@@ -1768,7 +1866,11 @@ impl Exports {
         else {
             return false;
         };
-        let expanded = target.replace('*', matched);
+        // The target names `path` with a runtime extension, so a much longer one does not.
+        let bytes_max = spelled.len().saturating_add(PROJECT_PATH_BYTES_MAX);
+        let Some(expanded) = expanded_pattern(target, matched, bytes_max) else {
+            return false;
+        };
         let Some(expanded) = expanded.strip_prefix("./") else {
             return false;
         };
@@ -2083,7 +2185,9 @@ impl ExportTarget {
     /// in place of `*`. Conditions no static consumer enables count when it enables none.
     fn names_other(&self, file: &str, matched: Option<&str>, language: ShippedLanguage) -> bool {
         let is_file = |path: &str| match matched {
-            Some(matched) => path.replace('*', matched) == file,
+            Some(matched) => {
+                expanded_pattern(path, matched, file.len()).is_some_and(|expanded| expanded == file)
+            }
             None => path == file,
         };
         let mut unmatched = true;

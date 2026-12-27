@@ -16,7 +16,7 @@ use crate::workspace::{CommittedFile, WorkspaceIndex};
 
 /// The key of one committed file: its blob id names the bytes, so a checkout whose file
 /// is that blob keys it the same without reading it.
-fn committed_digest(file: &TreeFile, text: &str) -> FileKey {
+fn committed_key(file: &TreeFile, text: &str) -> FileKey {
     FileKey::captured(
         Path::new(file.path()),
         FileIdentity::Blob {
@@ -112,8 +112,8 @@ impl WorkspaceIndex {
                     admitted.0 = admitted.0.saturating_add(1);
                     admitted.1 = admitted.1.saturating_add(text.len());
                     self.admit_generation(Path::new(path.as_str()), admitted)?;
-                    let digest = committed_digest(file, &text);
-                    changes.insert(path, Some((text, file.executable(), digest)));
+                    let file_key = committed_key(file, &text);
+                    changes.insert(path, Some((text, file.executable(), file_key)));
                 }
             }
             for path in replaced.into_keys() {
@@ -123,8 +123,8 @@ impl WorkspaceIndex {
                 .iter()
                 .map(|(path, file)| GenerationChange {
                     path,
-                    file: file.as_ref().map(|(text, executable, digest)| {
-                        GenerationFile::source(text, digest.clone(), *executable)
+                    file: file.as_ref().map(|(text, executable, file_key)| {
+                        GenerationFile::source(text, file_key.clone(), *executable)
                     }),
                 })
                 .collect::<Vec<_>>();

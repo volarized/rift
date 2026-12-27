@@ -1,10 +1,11 @@
-//! Canonical usage positions ordered by target and occurrence order.
+//! Canonical usage positions ordered by target, by its owner outside the project and by
+//! occurrence order.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use get_size2::GetSizeTracker;
-use rift_protocol::identity::SymbolAddress;
+use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_provider::NormalizedTarget;
 
 use super::{OccurrenceRows, PRIMARY_ROWS_HEADER, StaticOccurrence};
@@ -31,6 +32,18 @@ impl Position {
 pub(crate) trait UsageRow {
     /// The declaration a usage names.
     fn usage_target(&self) -> Option<&SymbolAddress>;
+
+    /// The package or runtime the usage takes the declaration from.
+    fn usage_owner(&self) -> Option<&SymbolNamespace> {
+        None
+    }
+}
+
+/// What the positions are sorted by: the target, its owner and the position.
+type Keyed<'rows, P> = (&'rows SymbolAddress, Option<&'rows SymbolNamespace>, P);
+
+fn keyed<T: UsageRow, P>(row: &T, position: P) -> Option<Keyed<'_, P>> {
+    Some((row.usage_target()?, row.usage_owner(), position))
 }
 
 impl UsageRow for StaticOccurrence {
@@ -45,6 +58,10 @@ impl UsageRow for StaticOccurrence {
 impl UsageRow for ExternalOccurrence {
     fn usage_target(&self) -> Option<&SymbolAddress> {
         Some(&self.target)
+    }
+
+    fn usage_owner(&self) -> Option<&SymbolNamespace> {
+        Some(&self.target_owner)
     }
 }
 
@@ -88,12 +105,12 @@ fn sort<T: Ord + Send>(values: &mut [T]) {
 fn keyed_chunk<'rows, T: UsageRow>(
     rows: &'rows [T],
     chunk: usize,
-    selected: &mut Vec<(&'rows SymbolAddress, Position)>,
+    selected: &mut Vec<Keyed<'rows, Position>>,
 ) {
     let chunk = u32::try_from(chunk).expect("checked chunk count");
     selected.extend(rows.iter().enumerate().filter_map(|(local, row)| {
         let local = u32::try_from(local).expect("checked chunk length");
-        Some((row.usage_target()?, Position { chunk, local }))
+        keyed(row, Position { chunk, local })
     }));
 }
 
@@ -108,15 +125,15 @@ impl<T: UsageRow> UsageOrder<T> {
                 .iter()
                 .any(|chunk| u32::try_from(chunk.rows.len()).is_err())
         {
-            let mut keyed = rows
+            let mut sorted = rows
                 .iter()
                 .enumerate()
-                .filter_map(|(i, row)| Some((row.usage_target()?, i)))
+                .filter_map(|(i, row)| keyed(row, i))
                 .collect::<Vec<_>>();
-            sort(&mut keyed);
+            sort(&mut sorted);
             return Arc::new(Self {
                 positions: Positions::Flat(
-                    keyed.into_iter().map(|(_, position)| position).collect(),
+                    sorted.into_iter().map(|(.., position)| position).collect(),
                 ),
                 counts: OnceLock::new(),
             });
@@ -142,15 +159,15 @@ impl<T: UsageRow> UsageOrder<T> {
                 return Self::chunked(rows, layout.update(rows, sorted));
             }
         }
-        let mut keyed = Vec::new();
+        let mut sorted = Vec::new();
         for (ordinal, chunk) in rows.chunks.iter().enumerate() {
-            keyed_chunk(&chunk.rows, ordinal, &mut keyed);
+            keyed_chunk(&chunk.rows, ordinal, &mut sorted);
         }
-        keyed_chunk(&rows.open, rows.chunks.len(), &mut keyed);
-        sort(&mut keyed);
+        keyed_chunk(&rows.open, rows.chunks.len(), &mut sorted);
+        sort(&mut sorted);
         Self::chunked(
             rows,
-            keyed.into_iter().map(|(_, position)| position).collect(),
+            sorted.into_iter().map(|(.., position)| position).collect(),
         )
     }
 
@@ -364,12 +381,7 @@ impl Layout {
             < held.len();
         for item in changed {
             let precedes = |pos: &Position| {
-                (
-                    pos.row(rows)
-                        .usage_target()
-                        .expect("carried canonical usage"),
-                    *pos,
-                ) < item
+                keyed(pos.row(rows), *pos).expect("carried canonical usage") < item
             };
             let end = if sparse {
                 remaining.partition_point(precedes)
@@ -377,7 +389,7 @@ impl Layout {
                 remaining.iter().take_while(|pos| precedes(pos)).count()
             };
             sorted.extend_from_slice(&remaining[..end]);
-            sorted.push(item.1);
+            sorted.push(item.2);
             remaining = &remaining[end..];
         }
         sorted.extend_from_slice(remaining);

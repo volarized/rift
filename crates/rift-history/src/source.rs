@@ -16,6 +16,17 @@ pub enum GitSourceState {
     Commit(ResolvedRevision),
 }
 
+/// What a selected tree or captured index holds at one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathState {
+    /// A regular file.
+    File,
+    /// A folder with an entry below it.
+    Directory,
+    /// No entry at the path or below it.
+    Absent,
+}
+
 /// One regular file resolved through the selected parent's recorded gitlinks.
 #[derive(Debug)]
 pub struct GitSourceFile {
@@ -269,6 +280,25 @@ impl GitSourceSelection {
         }
     }
 
+    /// What the selected tree or captured index holds at `path`, whose empty spelling is
+    /// the root.
+    ///
+    /// # Errors
+    /// Refuses invalid paths, unreadable entries, symlinks, gitlinks and conflicts: none of
+    /// them states a file, a folder or an absence.
+    pub fn path_state(&self, path: &str) -> Result<PathState, RiftError> {
+        if path.is_empty() {
+            return Ok(PathState::Directory);
+        }
+        validate_path(path)?;
+        match self.repository.source_entry(&self.state, path)? {
+            SourceEntry::Missing => Ok(PathState::Absent),
+            SourceEntry::File { .. } => Ok(PathState::File),
+            SourceEntry::Directory => Ok(PathState::Directory),
+            SourceEntry::Gitlink(_) => Err(unavailable(path)),
+        }
+    }
+
     /// Lists selected regular files under the same policy for index and commit states.
     ///
     /// Submodules and symlinks are excluded. Conflicts and intent-to-add entries are omitted and named
@@ -411,7 +441,7 @@ fn storage(operation: &str, error: impl std::fmt::Display) -> RiftError {
 
 #[cfg(test)]
 mod tests {
-    use super::{GitSourceState, Repository};
+    use super::{GitSourceState, PathState, Repository};
     use crate::fixture::{self, commit_all, git, init, merge_conflict};
     use std::fs;
 
@@ -436,6 +466,32 @@ mod tests {
             .file("file")?
             .expect("staged file");
         assert_eq!(file.read_bytes(100)?, b"committed");
+        Ok(())
+    }
+
+    /// A commit and the index state files, folders and absences, whatever the disk holds.
+    #[test]
+    fn a_selection_states_what_it_holds_at_a_path() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        fs::create_dir_all(root.path().join("lib/inner"))?;
+        fs::write(root.path().join("lib/inner/file"), "committed")?;
+        commit_all(root.path(), "initial");
+        fs::write(root.path().join("lib/late"), "saved")?;
+        let head = Repository::open(root.path())?.resolve("HEAD")?;
+        for state in [GitSourceState::Commit(head), GitSourceState::Index] {
+            let selected = Repository::open(root.path())?.select_source(state, None)?;
+            for (path, expected) in [
+                ("", PathState::Directory),
+                ("lib", PathState::Directory),
+                ("lib/inner/file", PathState::File),
+                ("lib/late", PathState::Absent),
+                ("gone/file", PathState::Absent),
+            ] {
+                assert_eq!(selected.path_state(path)?, expected, "{path}");
+            }
+            assert!(selected.path_state("lib//inner").is_err());
+        }
         Ok(())
     }
 

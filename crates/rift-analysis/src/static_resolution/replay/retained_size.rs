@@ -99,6 +99,7 @@ impl StaticReplay {
                         .map_or(0, super::HeldManifests::bytes),
                 )
                 .saturating_add(self.askers.bytes())
+                .saturating_add(self.settled.len().saturating_mul(super::SETTLED_BYTES))
                 .saturating_add(self.answers.bytes())
                 .saturating_add(self.python.as_ref().map_or(0, |python| python.bytes()))
                 .saturating_add(units)
@@ -209,8 +210,10 @@ impl StaticReplay {
 impl Overlaid {
     fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (moved, tracker) = self.moved.get_heap_size_with_tracker(tracker);
+        let (states, tracker) = self.states.retained_size(tracker);
+        let own = moved.saturating_add(states);
         self.rows.iter().fold(
-            (moved.saturating_add(vec_bytes(&self.rows)), tracker),
+            (own.saturating_add(vec_bytes(&self.rows)), tracker),
             |(bytes, tracker), rows| {
                 let (rows, tracker) = retained_arc_material(rows, tracker, |rows, tracker| {
                     rows.iter()

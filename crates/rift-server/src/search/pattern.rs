@@ -22,6 +22,7 @@ use super::{
     HitPayloads, SelectedPaths, StoreAnswer, build_symbol_hit, includes, order_hits,
     populate_symbol_lines, text_file_hit_target,
 };
+use crate::file_lines::FileLines;
 use crate::read::{ReadService, RiftError, page, project_path};
 
 /// The `[search]` bounds one `pattern` search runs under.
@@ -412,7 +413,12 @@ impl ReadService {
             order_hits(&mut results, params.order);
         }
         let (mut results, pagination) = page(results, params.page, limit);
-        populate_symbol_lines(&mut results, self.index(), selected.force_include.as_ref())?;
+        populate_symbol_lines(
+            &mut results,
+            self.index(),
+            selected.force_include.as_ref(),
+            &mut FileLines::default(),
+        )?;
         Ok(SearchResult {
             view: None,
             revision: Some(self.served_revision()?),

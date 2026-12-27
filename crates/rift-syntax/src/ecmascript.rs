@@ -2531,12 +2531,45 @@ impl GrammarRules for EcmaScriptRules<'_> {
         }))
     }
 
-    /// A comment belongs to the statement after it. Only JavaScript reads types from one.
+    /// A comment and the decorator of a member belong to what follows them. Only JavaScript
+    /// reads types from a comment.
     fn closes_block(&self, statement: Node<'_>) -> bool {
         let typed = !self.kinds.formal_parameter_kinds.is_empty();
         !statement.is_extra()
             && !statement.has_error()
+            && statement.kind_id() != self.kinds.decorator
             && (typed || self.parts_documentation(statement))
+    }
+
+    /// The name of a class expression comes from the statement around it, which can change
+    /// with a member.
+    fn member_context(
+        &self,
+        owner: Node<'_>,
+        body: Node<'_>,
+        _text: &str,
+    ) -> Option<extract::MemberContext> {
+        if self.kinds.child(owner, EcmaScriptGrammarField::Body) != Some(body) {
+            return None;
+        }
+        let modules = self.kinds.module_scopes.as_ref();
+        if modules.is_some_and(|modules| modules.declarations.contains(&owner.kind_id())) {
+            let names = self.exports.names.iter();
+            return Some(extract::MemberContext {
+                exported: names
+                    .filter(|(scope, _)| *scope == body.id())
+                    .map(|(_, name)| (*name).to_owned())
+                    .collect(),
+                closed: self.exports.closed_bodies.contains(&body.id()),
+            });
+        }
+        matches!(
+            EcmaScriptNodeKind::parse(owner.kind()),
+            Some(
+                EcmaScriptNodeKind::ClassDeclaration | EcmaScriptNodeKind::AbstractClassDeclaration
+            )
+        )
+        .then(extract::MemberContext::default)
     }
 }
 

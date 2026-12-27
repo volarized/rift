@@ -220,7 +220,7 @@ impl<K: Clone> WorkspaceFileKeys<K> {
     pub fn iter(&self) -> impl Iterator<Item = (&ProjectPath, K)> {
         self.files
             .iter()
-            .map(|(path, digest)| (path, digest.clone()))
+            .map(|(path, file_key)| (path, file_key.clone()))
     }
 }
 

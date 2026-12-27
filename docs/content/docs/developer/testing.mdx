@@ -79,8 +79,8 @@ Local index regressions compare complete incremental read-service facts with a c
 replacement, deletion, restoration, and case changes. The comparison keeps file identities, map
 values, index documents, documentation metadata, symbol pages, and edge rows.
 
-Live MCP cases validate partial maps against the served schema and check preparation diagnostics
-in the server logs. Worker and database cases force queue exhaustion, cancellation, publication
+Live MCP cases read the map as text and as JSON, and check its totals and effective settings.
+Worker and database cases force queue exhaustion, cancellation, publication
 ordering, and shutdown.
 Resource cases verify published paging without recapturing every source file.
 
@@ -305,27 +305,26 @@ Repository checks measure source and lexical indexing.
 The Next.js churn case writes a probe declaration every two seconds while `search` and `symbols`,
 by the probe's symbol, read it. It runs at least 50 calls across those reads and requires at least two writes
 during pending reads. Every call must return the same symbol address, a complete written source
-revision, and its matching byte range. When a read serves an older revision, the check looks for
-the corresponding `stale_index` diagnostic in the server logs.
+revision, and its matching byte range. The case fails when an answer holds an older revision than
+the one on disk when the read began.
 
 Each budget the case applies stands strictly inside the one outside it, so a breach fails naming
 the action that ran long instead of tearing down whatever the next budget out was waiting on:
 
 | Budget | Seconds | What it bounds |
 | --- | ---: | --- |
-| Every read after a tool's first | 20 | A read answered from an index already published |
+| Every read after a tool's first | 20 | A read that waits at most for the rebuild of the latest writes |
 | `[server] readiness_timeout` | 30 | The server's own waiting inside one read |
 | A tool's first read | 40 | The readiness budget, plus room for that answer to arrive |
-| Convergence after the writes stop | 120 | Resending all three tools until the final source lands |
-| The reads and the writes | 570 | The case's actions less what convergence is owed |
+| Convergence after the writes stop | 80 | Resending both tools until the final source lands |
+| The reads and the writes | 610 | The case's actions less what convergence is owed |
 | The case's own actions | 690 | The 720-second case bound less what cleanup costs |
 
-A tool's first read waits for the index the workspace is still building. Every read after it
-answers from a published index and never enters the readiness wait, so a steady read that does
-start waiting fails the case rather than hiding inside the first read's room. After writes stop,
-the check repeats each tool until it reads the final source. It checks for a `stale_index` record
-for the tool during each stale read. The report records source revisions, each call's duration
-and deadline, its overlapping writes, and each tool's first and maximum duration.
+A tool's first read waits for the index the workspace is still building. Every read after it waits
+at most for the rebuild of the latest writes, so a rebuild that takes longer than 20 seconds fails
+the case rather than hiding inside the first read's room. After writes stop, the check repeats each
+tool until it reads the final source. The report records source revisions, each call's duration and
+deadline, its overlapping writes, and each tool's first and maximum duration.
 
 Artifact, agent, and conformance checks also retain original OTLP records and collection
 accounting in their persistent report directories through server cleanup.

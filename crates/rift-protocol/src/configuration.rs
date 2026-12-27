@@ -1200,7 +1200,9 @@ pub struct ProvidersConfiguration {
 
 /// The `[providers.syntax]` table. A syntax provider's cost scales with the
 /// source it parses, so each source is bounded by size, syntax element count, and
-/// nesting depth; a source past any bound is left out of the index.
+/// nesting depth. A source past one of them has no declarations in the index and keeps
+/// its text there, except that `[search.text] large_files = "skip"` leaves a source past
+/// `max_file` out.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::schema::declare_syntax_ranges)]

@@ -125,14 +125,14 @@ impl<'a> Delta<'a> {
                 former = held;
             }
             let lexical = match file.payload.as_ref().and_then(|value| value.lexical) {
-                Some(bytes) => {
+                Some(rows) => {
                     let writer = match &mut projections {
                         Some(writer) => writer,
                         None => projections
                             .insert(crate::repository_lexical::ProjectionWriter::new(tx)?),
                     };
                     let large = large_file(tx, file, former)?;
-                    let (projection, count) = writer.stage(path, bytes, large.as_ref())?;
+                    let (projection, count) = writer.stage(path, rows, large.as_ref())?;
                     documents += count;
                     Some(projection)
                 }
@@ -194,14 +194,16 @@ impl<'a> Delta<'a> {
         )?;
         let mut sources = BTreeMap::new();
         for file in self.paths.values() {
-            if let Some((digest, value)) = file.source.as_ref().zip(file.payload.as_ref()) {
-                sources.entry(digest).or_insert(value.source.as_bytes());
+            if let Some((file_key, value)) = file.source.as_ref().zip(file.payload.as_ref()) {
+                sources.entry(file_key).or_insert(value.source.as_bytes());
             }
         }
         // File identity order follows the primary key, keeping nearby writes on the same pages.
-        for (digest, bytes) in sources {
-            if bytes.len() < LARGE_PAYLOAD_BYTES || !present.exists([super::stored_key(digest)?])? {
-                put.execute(params![super::stored_key(digest)?, bytes])?;
+        for (file_key, bytes) in sources {
+            if bytes.len() < LARGE_PAYLOAD_BYTES
+                || !present.exists([super::stored_key(file_key)?])?
+            {
+                put.execute(params![super::stored_key(file_key)?, bytes])?;
             }
         }
         Ok(())
@@ -487,7 +489,7 @@ impl RepositoryView {
             )?;
             let mut gaps = Vec::with_capacity(paths.len());
             for path in paths {
-                let Some((source, digest, executable)) = query
+                let Some((source, file_key, executable)) = query
                     .query_row(params![generation, path], |row| {
                         Ok((row.get(0)?, super::read_key(row, 1)?, row.get(2)?))
                     })
@@ -504,7 +506,7 @@ impl RepositoryView {
                         )
                     })?,
                     source,
-                    source_key: digest,
+                    source_key: file_key,
                     executable,
                 });
             }

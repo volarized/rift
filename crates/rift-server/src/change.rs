@@ -1,6 +1,7 @@
 //! One contribution comparison for the local tool, search and retained history.
 
 use crate::{
+    file_lines::FileLines,
     read::{ReadService, page},
     search::{HitPayloads, build_symbol_hit, search_page_limit, validate_search},
 };
@@ -71,7 +72,13 @@ impl SelectedSide {
     ) -> Result<Self, RiftError> {
         selector.source("selection")?;
         let (root, configuration) = crate::local_source_root(root, selector)?;
-        let visibility = SourceVisibility::from(&configuration.source);
+        let mut visibility = SourceVisibility::from(&configuration.source);
+        if let Some(child) = &selector.submodule {
+            // The patterns name paths of the workspace, inside its submodules too. One they
+            // leave out is refused before anything of it is read.
+            rift_index::RevisionPaths::build(&root, &visibility)?.below(child)?;
+            visibility = visibility.with_pattern_root(root.clone());
+        }
         let inclusion = TextFileInclusion::from(&configuration);
         let languages = LanguageFileSelections::from(&configuration);
         let repository = Repository::open(&root)?;
@@ -103,7 +110,7 @@ impl SelectedSide {
             selected.repository().root().to_path_buf()
         } else if let Some(child) = &selector.submodule {
             rift_history::validate_saved_submodule(&root, child)?;
-            root.join(child)
+            Repository::open(&root.join(child))?.root().to_path_buf()
         } else {
             root
         };
@@ -241,6 +248,28 @@ impl SelectedSide {
             visible: rift_index::RevisionPaths::build(&self.root, &self.visibility)?,
         })
     }
+    /// The pattern that names the file at `path` below this side's root. A glob character in
+    /// the path stands for itself.
+    fn pattern(&self, path: &str) -> String {
+        let below = self
+            .root
+            .strip_prefix(self.visibility.pattern_root(&self.root))
+            .unwrap_or(Path::new(""));
+        let mut names = below
+            .iter()
+            .map(|name| name.to_string_lossy())
+            .collect::<Vec<_>>();
+        names.push(path.into());
+        let mut pattern = String::new();
+        for character in names.join("/").chars() {
+            if r"\*?[]{}!#".contains(character) {
+                pattern.push('\\');
+            }
+            pattern.push(character);
+        }
+        pattern
+    }
+
     fn read_saved(
         &self,
         limits: WorkspaceIndexLimits,
@@ -251,20 +280,17 @@ impl SelectedSide {
             .iter()
             .map(|path| ProjectPath::new(path.clone()))
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let visible = rift_index::RevisionPaths::build(&self.root, &self.visibility)?;
         let mut includes = paths.clone();
         includes.extend(
             paths
                 .iter()
-                .flat_map(|path| rift_index::module_context_paths(path)),
+                .flat_map(|path| rift_index::module_context_paths(path))
+                .filter(|path| visible.includes(path)),
         );
-        let visible = rift_index::RevisionPaths::build(&self.root, &self.visibility)?;
         loop {
-            let visibility = SourceVisibility::new(
-                includes.iter().cloned().collect(),
-                self.visibility.exclude().to_vec(),
-                self.visibility.respect_gitignore(),
-            )
-            .with_force_include(self.visibility.force_include().to_vec());
+            let includes_below = includes.iter().map(|path| self.pattern(path)).collect();
+            let visibility = self.visibility.clone().with_include(includes_below);
             let index = WorkspaceIndex::build_with_languages_cancellable_and_cache(
                 &self.root,
                 limits,
@@ -449,6 +475,7 @@ impl Side<'_> {
         &self,
         file: &rift_index::IndexedFile,
         symbol: &rift_syntax::SyntaxSymbol,
+        lines: &mut FileLines,
     ) -> Option<u64> {
         let (text, start) = match self.working.get(file.path().as_str()) {
             Some(Some(working)) => (
@@ -462,13 +489,14 @@ impl Side<'_> {
             Some(None) => return None,
             None => (file.source(), symbol.item_range.start),
         };
-        Some(rift_core::line::line_number_at(text, start))
+        Some(lines.line(file.path().as_str(), text, start))
     }
 
     #[rift_tracing::timed("change.rows", component = "change")]
     fn rows(&self) -> Result<(Vec<Row<'_>>, Coverage), RiftError> {
         let index = self.index.index();
         let mut rows = Vec::new();
+        let mut lines = FileLines::default();
         let mut coverage = Coverage {
             paths: index
                 .warnings()
@@ -580,7 +608,7 @@ impl Side<'_> {
                         identity: ChangeIdentity {
                             fqdn: public.clone(),
                             source: address,
-                            line: self.declaration_line(file, symbol),
+                            line: self.declaration_line(file, symbol, &mut lines),
                             binding: member.candidate_binding().cloned(),
                         },
                     });
@@ -1110,15 +1138,24 @@ pub fn search_change(
     let compared = Comparison::open(root, selection, current, limits)?;
     let (before, after, changes, covered) = compared.changes()?;
     let mut results = Vec::<SearchHit>::new();
+    let (mut before_lines, mut after_lines) = (FileLines::default(), FileLines::default());
     let mut complete = covered;
     for change in changes {
         complete &= change.kind.is_some();
         let Some(wire) = change.wire(&before, &after) else {
             continue;
         };
-        let (index, row) = match (change.before, change.after) {
-            (_, Some(position)) => (compared.after.index.index(), &after[position]),
-            (Some(position), None) => (compared.before.index.index(), &before[position]),
+        let (index, row, lines) = match (change.before, change.after) {
+            (_, Some(position)) => (
+                compared.after.index.index(),
+                &after[position],
+                &mut after_lines,
+            ),
+            (Some(position), None) => (
+                compared.before.index.index(),
+                &before[position],
+                &mut before_lines,
+            ),
             (None, None) => continue,
         };
         let mut hit = build_symbol_hit(
@@ -1126,8 +1163,11 @@ pub fn search_change(
             row.matched,
             None,
             vec![MatchedField::Change],
-            HitPayloads::for_change(params),
+            HitPayloads::requested(params),
         )?;
+        // The hits come from the compared revisions' own indexes, not the published one.
+        let SymbolMatch { file, symbol, .. } = row.matched;
+        hit.line = Some(lines.line(file.path().as_str(), file.source(), symbol.range.start));
         hit.change = Some(wire);
         results.push(hit);
     }

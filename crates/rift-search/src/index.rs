@@ -130,7 +130,7 @@ impl SearchIndex {
         self.limits
     }
     /// Replaces the whole lexical set and stamps `tree_revision`, in one transaction,
-    /// recording no file digest.
+    /// recording no file key.
     ///
     /// # Errors
     ///
@@ -180,7 +180,7 @@ impl SearchIndex {
         self.lexical.recorded_files(derivation_revision).await
     }
 
-    /// Deletes every lexical row and recorded digest and stamps no publication under
+    /// Deletes every lexical row and recorded file key and stamps no publication under
     /// `derivation_revision`.
     ///
     /// # Errors
@@ -194,7 +194,7 @@ impl SearchIndex {
         self.lexical.clear(derivation_revision).await
     }
 
-    /// Applies one change set's lexical units and digests and stamps `stamp`, in one
+    /// Applies one change set's lexical units and file keys and stamps `stamp`, in one
     /// transaction, leaving the documentation metadata as it is.
     ///
     /// A rebuild that named the files it read pays one delete and one insert batch per
@@ -342,6 +342,16 @@ impl SearchIndex {
     /// Cancellation before the commit leaves the index and the lacking rows as they were.
     pub async fn index_trigrams(&self) -> Result<TrigramBatch, RiftError> {
         self.lexical.index_trigrams().await
+    }
+
+    /// Carries the index database's write-ahead log over into its file; see
+    /// [`LexicalSearchIndex::carry_log_over`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the database cannot be opened or written.
+    pub fn carry_log_over(&self) -> Result<(), RiftError> {
+        self.lexical.carry_log_over()
     }
 
     /// The tree revision the lexical tier is stamped with.

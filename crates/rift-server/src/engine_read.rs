@@ -1008,7 +1008,8 @@ fn map_callees(
         }
     }
     if let Some(sites) = observations {
-        mapped.corroborated = sites.corroborate(&reads.edges()?.outgoing(caller));
+        mapped.corroborated =
+            sites.corroborate(&reads.edges_at(caller, TraversalDirection::Out)?.list());
     }
     Ok(mapped)
 }
@@ -2232,6 +2233,8 @@ pub fn captured_graph_references(
 ) -> Result<GraphReferences, RiftError> {
     let mut occurrences = Vec::new();
     let mut complete = true;
+    let captured = reads.edges_at(target, TraversalDirection::In)?;
+    let captured = captured.list();
     for usage in reads.index().static_usage_evidence(target) {
         let binding = usage.binding;
         let range = usage.range;
@@ -2244,7 +2247,6 @@ pub fn captured_graph_references(
             complete = false;
             continue;
         };
-        let captured = reads.edges()?.incoming(target);
         let captured_edge = captured.iter().find(|edge| {
             edge.occurrence().unit() == binding.unit()
                 && edge.occurrence().range().start() <= range.start
@@ -2624,7 +2626,7 @@ fn edge_enclosing_symbol(
         return symbol_fqdn(reads.index(), crate::search::declared(file, symbol));
     }
     let placement = rift_syntax::DocumentPlacement::project_path(file.path())?;
-    Ok(reads.edges()?.edge_module(placement.unit()).cloned())
+    reads.unit_module(placement.unit())
 }
 
 fn reference_edges(occurrences: &[QueryOccurrence], provider: EdgeProvider) -> Vec<StoredEdge> {

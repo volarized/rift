@@ -349,6 +349,8 @@ pub(crate) struct BuildRead {
     proof: ReadProof,
     git: Option<GitIndexSnapshot>,
     base: Option<BaseRead>,
+    /// The index whose files these reads share where the texts are equal.
+    texts: Option<Arc<WorkspaceIndex>>,
     ahead: Option<Arc<ReadAhead>>,
 }
 
@@ -434,6 +436,7 @@ impl BuildRead {
             },
             git: git.and_then(GitIndexSource::snapshot),
             base: None,
+            texts: None,
             ahead: None,
         }
     }
@@ -473,13 +476,23 @@ impl BuildRead {
     }
 
     /// These reads, taking from `base` every file Git proves holds the blob `base` holds
-    /// at the same path.
+    /// at the same path, and sharing every other file whose text equals the one there.
     pub(crate) fn beside(mut self, base: Option<Arc<WorkspaceIndex>>) -> Self {
+        self.texts.clone_from(&base);
         self.base = base.map(|index| BaseRead {
             index,
             taken: Arc::default(),
         });
         self
+    }
+
+    /// These reads, sharing every file whose text equals the one `base` holds at the same
+    /// path. It adds no file taken by its stat: the bytes read decide.
+    pub(crate) fn sharing(&self, base: &Arc<WorkspaceIndex>) -> Self {
+        Self {
+            texts: Some(Arc::clone(base)),
+            ..self.clone()
+        }
     }
 
     /// How many files these reads took from the base without reading their bytes.
@@ -528,10 +541,10 @@ impl BuildRead {
     /// such as those of a worktree whose index names only whole seconds. The text was read
     /// already, and only texts of one length are compared.
     pub(crate) fn share_with_base(&self, file: TextSourceFile) -> TextSourceFile {
-        let Some(base) = &self.base else {
+        let Some(base) = &self.texts else {
             return file;
         };
-        match base.index.held_text(file.path()) {
+        match base.held_text(file.path()) {
             Some(held)
                 if held.executable() == file.executable()
                     && !Arc::ptr_eq(held.shared_content(), file.shared_content())

@@ -589,6 +589,11 @@ impl WorkspaceDatabase {
         self.name
     }
 
+    /// The database file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The pool bounds this database opened under.
     #[must_use]
     pub const fn pool(&self) -> DatabasePool {

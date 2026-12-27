@@ -1,6 +1,6 @@
 //! The files that state the uses of a declaration, an address or an owner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::{ContributionReference, DeclarationBinding, SourceUnitId};
 use rift_protocol::identity::SymbolAddress;
@@ -50,6 +50,72 @@ fn settle<K>(units: &mut Units<K>) {
         held.sort_unstable();
         held.dedup();
         held.shrink_to_fit();
+    }
+}
+
+/// The project files whose static uses reach each project file, by path. An edit asks it for
+/// the users of the files it changes, so it holds less than [`UseUnits`] and is made sooner.
+#[derive(Debug, Default)]
+pub(super) struct FileUsers {
+    /// Each file that states a use, held once: `users` names it by position.
+    files: Vec<Box<str>>,
+    users: Units<Box<str>>,
+}
+
+impl FileUsers {
+    /// Takes the stating and the declaring file of each use. The uses of one file come
+    /// together, in one run or a few.
+    pub(super) fn of<'a>(uses: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut positions = BTreeMap::<&'a str, usize>::new();
+        let mut reaching = Units::<&'a str>::new();
+        let mut stating = None;
+        let mut reached = BTreeSet::new();
+        for (source, target) in uses {
+            let position = match stating {
+                Some((held, position)) if held == source => position,
+                _ => {
+                    reached.clear();
+                    let next = positions.len();
+                    *positions.entry(source).or_insert(next)
+                }
+            };
+            stating = Some((source, position));
+            if reached.insert(target) {
+                hold(&mut reaching, &target, position);
+            }
+        }
+        settle(&mut reaching);
+        let mut files = positions.into_iter().collect::<Vec<_>>();
+        files.sort_unstable_by_key(|(_, position)| *position);
+        Self {
+            files: files.into_iter().map(|(path, _)| path.into()).collect(),
+            users: reaching
+                .into_iter()
+                .map(|(path, held)| (path.into(), held))
+                .collect(),
+        }
+    }
+
+    /// The files with a use of a declaration in the file at `path`.
+    pub(super) fn of_file(&self, path: &str) -> impl Iterator<Item = &str> {
+        let held = self.users.get(path).into_iter().flatten();
+        held.map(move |position| &*self.files[*position])
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        let paths = self.files.iter().chain(self.users.keys());
+        let paths = paths.fold(0_usize, |bytes, path| bytes.saturating_add(path.len()));
+        let positions = self.users.values().fold(0_usize, |bytes, held| {
+            bytes.saturating_add(held.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        });
+        self.files
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Box<str>>())
+            .saturating_add(paths)
+            .saturating_add(positions)
+            .saturating_add(rift_protocol::btree_material_bytes::<Box<str>, Vec<usize>>(
+                self.users.len(),
+            ))
     }
 }
 

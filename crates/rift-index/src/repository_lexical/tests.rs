@@ -39,7 +39,7 @@ fn lexical_projection<'a>(
             source,
             source_key: crate::test_capture(source),
             executable: false,
-            lexical: Some(bytes),
+            lexical: Some(LexicalRows::Encoded(bytes)),
             lexical_context: None,
             semantic: None,
         }),
@@ -366,7 +366,7 @@ fn request_snapshot_keeps_words_frequencies_and_trigrams_through_compaction() ->
                 source: text,
                 source_key: fixture_file_key_1.clone(),
                 executable: false,
-                lexical: Some(&bytes),
+                lexical: Some(LexicalRows::Encoded(&bytes)),
                 lexical_context: None,
                 semantic: None,
             }),
@@ -454,7 +454,7 @@ fn each_generation_keeps_its_exact_document_range_through_compaction() -> TestRe
                 source: revision,
                 source_key: fixture_file_key_1.clone(),
                 executable: false,
-                lexical: Some(&bytes),
+                lexical: Some(LexicalRows::Encoded(&bytes)),
                 lexical_context: None,
                 semantic: None,
             }),
@@ -751,7 +751,9 @@ fn stored_rows(view: &RepositoryView) -> Result<[usize; 3], Box<dyn std::error::
 /// changes all over the file, and compactions between them. Earlier generations keep theirs.
 #[test]
 fn an_edited_large_file_keeps_its_rows_and_searches_as_a_new_store() -> TestResult {
-    const FUNCTIONS: usize = 3_000;
+    // Few functions with long bodies: the file is a large one, and a search that finds all of
+    // them ranks few rows.
+    const FUNCTIONS: usize = 750;
     let open = |root: &std::path::Path| -> Result<RepositoryView, Box<dyn std::error::Error>> {
         init(root);
         Ok(WorkspaceContentCache::default()
@@ -764,7 +766,8 @@ fn an_edited_large_file_keeps_its_rows_and_searches_as_a_new_store() -> TestResu
     let path = ProjectPath::new(LARGE_PATH)?;
     let mut functions = (0..FUNCTIONS)
         .map(|index| {
-            let body = format!("alpha gamma{} {}", index % 11, "padding ".repeat(12));
+            let filler = "paddingpaddingpadding ".repeat(15);
+            let body = format!("alpha gamma{} {filler}", index % 11);
             (format!("f{index}"), body)
         })
         .collect::<Vec<_>>();
@@ -774,19 +777,20 @@ fn an_edited_large_file_keeps_its_rows_and_searches_as_a_new_store() -> TestResu
         "new", "insert", "change", "compact", "remove", "move", "scatter", "last",
     ] {
         match step {
-            "insert" => functions.insert(700, ("inserted".to_owned(), "edited alpha".to_owned())),
-            "change" => functions[1_500].1 = "edited alpha".to_owned(),
+            "insert" => functions.insert(175, ("inserted".to_owned(), "edited alpha".to_owned())),
+            "change" => functions[375].1 = "edited alpha".to_owned(),
             "compact" => {
                 assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
-                functions[2_990].1 = "edited alpha".to_owned();
+                functions[740].1 = "edited alpha".to_owned();
             }
             "remove" => drop(functions.remove(20)),
             "move" => {
                 let moved = functions.remove(100);
-                functions.insert(2_000, moved);
+                functions.insert(500, moved);
             }
             "scatter" => {
-                for function in functions.iter_mut().step_by(20) {
+                // More changes than a projection names runs.
+                for function in functions.iter_mut().step_by(10) {
                     function.1.push_str("edited");
                 }
             }
@@ -807,7 +811,13 @@ fn an_edited_large_file_keeps_its_rows_and_searches_as_a_new_store() -> TestResu
 
         let other = tempfile::tempdir()?;
         let new = open(other.path())?;
-        let alone = staged(&new, None, step, &changes)?.id;
+        // The new store takes the same rows as an index hands them over: not encoded.
+        let records = serde_json::from_slice::<Vec<LexicalDocumentRecord>>(&rows)?;
+        let mut derived = changes;
+        if let Some(file) = &mut derived[0].file {
+            file.lexical = Some(LexicalRows::Derived(DerivedRecords(&records)));
+        }
+        let alone = staged(&new, None, step, &derived)?.id;
         let current = answers(&view, generation)?;
         assert!(
             current == answers(&new, alone)?,
@@ -1521,7 +1531,7 @@ impl MovedFile {
     }
 }
 
-/// The queries a stored tree is compared by.
+/// The queries a stored tree is compared by. Each row of a tree matches one of them.
 const MOVED_QUERIES: [&str; 5] = ["alpha", "beta", "gamma", "alpha gamma", "\"a a\" beta"];
 
 /// One tree of two files that [`MOVED_ROWS`] or [`many_rows`] describes.
@@ -1582,11 +1592,20 @@ impl Moved {
     /// columns, word counts, and the place and kind of each row.
     fn assert_stored(&self, view: &RepositoryView, generation: i64) -> TestResult {
         let items = || self.rows();
+        let mut placed = std::collections::BTreeSet::new();
         for (text, expected) in MOVED_QUERIES.into_iter().zip(&self.ranked) {
             let query = ParsedQuery::parse(text)?;
             let phases = [QueryPhase::Precise, QueryPhase::Broad];
             for (phase, expected) in phases.into_iter().zip(expected) {
                 let ranked = view.search_lexical(generation, &query, phase, None)?;
+                placed.extend(ranked.matches().iter().map(|found| {
+                    (
+                        found.identity().as_str().to_owned(),
+                        found.path().as_str().to_owned(),
+                        found.kind().stored_value().to_owned(),
+                        found.file_range().map(|range| (range.start, range.end)),
+                    )
+                }));
                 let ranked = ranked
                     .matches()
                     .iter()
@@ -1598,18 +1617,8 @@ impl Moved {
                 assert_eq!(&ranked, expected, "{}: {phase:?} {text}", self.name);
             }
         }
-        let mut placed = std::collections::BTreeSet::new();
         for word in ["alpha", "beta", "gamma"] {
             let query = ParsedQuery::parse(word)?;
-            let ranked = view.search_lexical(generation, &query, QueryPhase::Precise, None)?;
-            placed.extend(ranked.matches().iter().map(|found| {
-                (
-                    found.identity().as_str().to_owned(),
-                    found.path().as_str().to_owned(),
-                    found.kind().stored_value().to_owned(),
-                    found.file_range().map(|range| (range.start, range.end)),
-                )
-            }));
             let holding = items()
                 .filter_map(|row| row.file_content.as_ref())
                 .filter(|text| text.split(' ').any(|held| held == word))
@@ -1669,7 +1678,7 @@ impl Moved {
     }
 }
 
-/// The documents stored, and the rows of the word and of the trigram index.
+/// The documents stored, and the rows of the word index and of both trigram indexes.
 fn stored_counts(view: &RepositoryView) -> Result<[u32; 3], rift_error::RiftError> {
     view.read("count stored rows", |db| {
         let count = |table: &str| {
@@ -1680,48 +1689,33 @@ fn stored_counts(view: &RepositoryView) -> Result<[u32; 3], rift_error::RiftErro
         Ok([
             count("repo_lexical_documents")?,
             count("repo_lexical_fts")?,
-            count("repo_lexical_trigram")?,
+            count("repo_lexical_trigram")? + count("repo_lexical_piece_trigram")?,
         ])
     })
 }
 
-/// Divides the edits of some trees among tests: a module of its name with one for each store.
-macro_rules! in_stores {
-    ($($(#[$doc:meta])+ $name:ident: $states:expr;)+) => {
-        $($(#[$doc])+
-        mod $name {
-            use super::{Store, TestResult, assert_each_is_stored};
-
-            #[test]
-            fn in_a_growing_store() -> TestResult {
-                assert_each_is_stored($states, Store::Growing)
-            }
-
-            #[test]
-            fn in_a_store_compacted_for_the_first_time() -> TestResult {
-                assert_each_is_stored($states, Store::FirstCompacted)
-            }
-
-            #[test]
-            fn in_a_compacted_store() -> TestResult {
-                assert_each_is_stored($states, Store::Compacted)
-            }
-        })+
-    };
+/// Edits that move, copy, retype and rename rows are each stored as a table filled at once
+/// holds them, before and after a compaction, which leaves the rows of the last tree alone.
+/// The earlier generations answer as before.
+#[test]
+fn rows_that_read_like_stored_ones_are_stored_as_they_are_now() -> TestResult {
+    let paths = [ProjectPath::new("a.ts")?, ProjectPath::new("b.ts")?];
+    assert_each_is_stored(&paths, &Moved::every(&paths, 0)?)
 }
 
-in_stores! {
-    /// Edits that move, copy, retype and rename rows are each stored as a table filled at once
-    /// holds them, before and after a compaction, which leaves the rows of the last tree alone.
-    /// The earlier generations answer as before.
-    rows_that_read_like_stored_ones_are_stored_as_they_are_now:
-        |paths| super::Moved::every(paths, 0);
-    /// The same edits of large files, whose writes keep the rows an edit left as they were.
-    rows_of_large_files_that_read_like_stored_ones_are_stored_as_they_are_now:
-        |paths| super::Moved::every(paths, super::LARGE);
-    /// A large file of many rows: scattered edits, lines above the text, a block moved to the
-    /// end, nearly every row gone, and every row back.
-    a_large_file_with_many_edits_is_stored_as_it_is_now: super::many_rows;
+/// The same edits of large files, whose writes keep the rows an edit left as they were.
+#[test]
+fn rows_of_large_files_that_read_like_stored_ones_are_stored_as_they_are_now() -> TestResult {
+    let paths = [ProjectPath::new("a.ts")?, ProjectPath::new("b.ts")?];
+    assert_each_is_stored(&paths, &Moved::every(&paths, LARGE)?)
+}
+
+/// A large file of many rows: scattered edits, lines above the text, a block moved to the
+/// end, nearly every row gone, and every row back.
+#[test]
+fn a_large_file_with_many_edits_is_stored_as_it_is_now() -> TestResult {
+    let paths = [ProjectPath::new("a.ts")?, ProjectPath::new("b.ts")?];
+    assert_each_is_stored(&paths, &many_rows(&paths)?)
 }
 
 /// Trees whose first file holds many declarations and as many rows of text.
@@ -1784,64 +1778,37 @@ fn many_rows(paths: &[ProjectPath; 2]) -> Result<Vec<Moved>, Box<dyn std::error:
         .collect()
 }
 
-/// The store of one test. The trees are published one after the other, twice without a
-/// compaction and then twice with one after each. Each store takes and compares a part of them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Store {
-    /// The first two rounds, without a compaction. Every generation answers to the end.
-    Growing,
-    /// The first round with compactions, over the store [`Self::Growing`] leaves.
-    FirstCompacted,
-    /// The second round with compactions, over the compacted last tree.
-    Compacted,
-}
-
-/// Publishes the trees of `states` as `store` says, and asserts what each generation answers.
-fn assert_each_is_stored(
-    states: impl Fn(&[ProjectPath; 2]) -> Result<Vec<Moved>, Box<dyn std::error::Error>>,
-    store: Store,
-) -> TestResult {
-    let paths = [ProjectPath::new("a.ts")?, ProjectPath::new("b.ts")?];
-    let states = states(&paths)?;
-    let twice = states.iter().chain(&states);
-    let (before, compared): (Vec<_>, Vec<_>) = match store {
-        Store::Growing => (Vec::new(), twice.collect()),
-        Store::FirstCompacted => (twice.collect(), states.iter().collect()),
-        Store::Compacted => (states.last().into_iter().collect(), states.iter().collect()),
-    };
+/// Publishes `states` one after the other, first without a compaction between them and then,
+/// over the last of them, again with one after each, and asserts what each generation answers.
+fn assert_each_is_stored(paths: &[ProjectPath; 2], states: &[Moved]) -> TestResult {
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
         .for_workspace(tmp.path())?
         .repository_view(&SymbolNamespace::Local, "moved rows")?
         .ok_or("missing repository")?;
-    let mut head = None;
-    for (round, state) in before.into_iter().enumerate() {
-        let revision = format!("before {round}");
-        head = Some(staged(&view, head, &revision, &state.changes(&paths))?.id);
-    }
-    if store == Store::Compacted {
-        WorkspaceContentCache::compact_repository(tmp.path())?;
-    }
-    let mut earlier = Vec::new();
-    for (round, state) in compared.into_iter().enumerate() {
-        let revision = format!("compared {round}");
-        let published = staged(&view, head, &revision, &state.changes(&paths))?.id;
-        state.assert_stored(&view, published)?;
-        head = Some(published);
-        if store == Store::Growing {
-            earlier.push((published, state));
-        } else {
-            WorkspaceContentCache::compact_repository(tmp.path())?;
+    for is_compacted in [false, true] {
+        let mut head = view.head()?.map(|head| head.id);
+        let mut earlier = Vec::new();
+        for (round, state) in states.iter().enumerate() {
+            let revision = format!("{is_compacted} {round}");
+            let published = staged(&view, head, &revision, &state.changes(paths))?.id;
             state.assert_stored(&view, published)?;
-            let texts = state.rows().filter(|row| row.file_content.is_some());
-            let rows = u32::try_from(state.rows().count())?;
-            let texts = u32::try_from(texts.count())?;
-            assert_eq!(stored_counts(&view)?, [rows, rows, texts], "{revision}");
+            head = Some(published);
+            if is_compacted {
+                WorkspaceContentCache::compact_repository(tmp.path())?;
+                state.assert_stored(&view, published)?;
+                let texts = state.rows().filter(|row| row.file_content.is_some());
+                let rows = u32::try_from(state.rows().count())?;
+                let texts = u32::try_from(texts.count())?;
+                assert_eq!(stored_counts(&view)?, [rows, rows, texts], "{revision}");
+            } else {
+                earlier.push((published, state));
+            }
         }
-    }
-    for (generation, state) in earlier {
-        state.assert_stored(&view, generation)?;
+        for (generation, state) in earlier {
+            state.assert_stored(&view, generation)?;
+        }
     }
     Ok(())
 }
@@ -1949,4 +1916,261 @@ fn a_write_after_an_interrupted_one_stores_its_own_rows() -> TestResult {
         current = next;
     }
     Ok(())
+}
+
+/// The path of the file whose text the next tests store in pieces.
+const TEXT_PATH: &str = "large.txt";
+
+/// The rows of a text file of `lines`, one per document of at most `document_bytes`.
+fn text_rows(
+    lines: &[String],
+    document_bytes: usize,
+) -> Result<(String, Vec<LexicalDocumentRecord>), std::num::TryFromIntError> {
+    let source = lines.concat();
+    let rows = crate::chunk::text_chunks(&source, document_bytes)
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            Ok(LexicalDocumentRecord {
+                identity: format!("{TEXT_PATH}#{index}"),
+                byte_offset: Some(i64::try_from(chunk.byte_offset())?),
+                ..document(TEXT_PATH, chunk.content(), "gamma3")
+            })
+        })
+        .collect::<Result<_, std::num::TryFromIntError>>()?;
+    Ok((source, rows))
+}
+
+/// Records with their ranks and matched columns, in the order a search returns them.
+type Ranked = Vec<(String, f64, FieldSet)>;
+
+/// The searches a stored text is compared in, and the phases of each.
+const TEXT_SEARCHES: [&str; 4] = ["alpha", "\"alpha gamma3\"", "edited gam", "tail5 tail8000"];
+const TEXT_PHASES: [QueryPhase; 2] = [QueryPhase::Precise, QueryPhase::Broad];
+
+/// One generation of a large text and what one table that holds its documents whole answers.
+/// Each comparison of the generation reads the same answers.
+struct StoredText {
+    generation: i64,
+    source: String,
+    rows: Vec<LexicalDocumentRecord>,
+    /// The answers to [`TEXT_SEARCHES`], in every phase of one after the other.
+    ranked: Vec<Ranked>,
+}
+
+impl StoredText {
+    fn of(
+        generation: i64,
+        source: String,
+        rows: Vec<LexicalDocumentRecord>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let native = Native::of(&rows.iter().collect::<Vec<_>>())?;
+        let mut ranked = Vec::new();
+        for text in TEXT_SEARCHES {
+            let query = ParsedQuery::parse(text)?;
+            for phase in TEXT_PHASES {
+                ranked.push(native.ranked(&query, phase, None, u32::MAX)?);
+            }
+        }
+        Ok(Self {
+            generation,
+            source,
+            rows,
+            ranked,
+        })
+    }
+}
+
+/// The first bytes of the pieces `generation` stores its text in.
+fn piece_offsets(
+    view: &RepositoryView,
+    generation: i64,
+) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let offsets = view.read("read the pieces", |db| {
+        let live = live::Live::of(db, generation)?;
+        db.prepare(&format!(
+            "{} SELECT s.byte_offset FROM live
+             JOIN repo_lexical_pieces s ON s.projection=live.lexical ORDER BY s.byte_offset",
+            live.with
+        ))?
+        .query_map([live.key], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    Ok(offsets
+        .into_iter()
+        .map(usize::try_from)
+        .collect::<Result<_, _>>()?)
+}
+
+/// Asserts that the generation of `stored` answers as one table that holds each document
+/// whole: ranks, columns and counts, the phrases that begin in one piece and end in the next,
+/// and the lines a pattern is looked for in.
+fn assert_text_answers(view: &RepositoryView, stored: &StoredText) -> TestResult {
+    let (generation, source, rows) = (stored.generation, &stored.source, &stored.rows);
+    let mut answers = stored.ranked.iter();
+    for text in TEXT_SEARCHES {
+        let query = ParsedQuery::parse(text)?;
+        for phase in TEXT_PHASES {
+            let expected = answers.next().ok_or("an answer of the table")?;
+            let ranked = view.search_lexical(generation, &query, phase, None)?;
+            let ranked = ranked
+                .matches()
+                .iter()
+                .map(|found| {
+                    let identity = found.identity().as_str().to_owned();
+                    (identity, found.rank(), found.fields())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(&ranked, expected, "{phase:?} {text}");
+        }
+    }
+    for word in ["alpha", "gamma3", "edited", "tail5"] {
+        let holding = rows
+            .iter()
+            .filter_map(|row| row.file_content.as_ref())
+            .filter(|text| text.split_whitespace().any(|held| held == word))
+            .count();
+        let terms = BodyTerms::of(&ParsedQuery::parse(word)?);
+        let counted = view.lexical_frequencies(generation, &terms)?;
+        assert_eq!(
+            counted.rows_holding(word),
+            u64::try_from(holding)?,
+            "{word}"
+        );
+    }
+
+    let offsets = piece_offsets(view, generation)?;
+    assert!(offsets.len() > 8, "pieces: {}", offsets.len());
+    for &offset in &offsets[1..] {
+        let last = source[..offset].split_whitespace().next_back();
+        let first = source[offset..].split_whitespace().next();
+        let (last, first) = (last.ok_or("a last word")?, first.ok_or("a first word")?);
+        let query = ParsedQuery::parse(&format!("\"{last} {first}\""))?;
+        let found = view.search_lexical(generation, &query, QueryPhase::Precise, None)?;
+        let found = found
+            .matches()
+            .iter()
+            .map(|hit| hit.identity().as_str().to_owned())
+            .collect::<Vec<_>>();
+        // A phrase lies within one document.
+        let begins_document = rows
+            .iter()
+            .any(|row| row.byte_offset.map(usize::try_from) == Some(Ok(offset)));
+        let expected = rows
+            .iter()
+            .filter(|row| {
+                let content = row.file_content.as_deref().unwrap_or_default();
+                !begins_document && content.contains(&format!("{last}\n{first} "))
+            })
+            .map(|row| row.identity.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(found, expected, "{last} {first}");
+        assert_eq!(found.is_empty(), begins_document, "{last} {first}");
+    }
+
+    let trigrams = ["gam", "amm", "mma", "ma7"].map(str::to_owned);
+    let prefilter = rift_ranking::Prefilter::Literal(std::collections::BTreeSet::from(trigrams));
+    let candidates = view.pattern_candidates(generation, &prefilter, true)?;
+    let spans = candidates
+        .candidates()
+        .iter()
+        .flat_map(crate::PatternCandidate::spans)
+        .collect::<Vec<_>>();
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        let end = start + u64::try_from(line.len())?;
+        assert!(
+            !line.contains("gamma7")
+                || spans
+                    .iter()
+                    .any(|span| span.start <= start && end <= span.end),
+            "the line at {start} is looked at"
+        );
+        start = end;
+    }
+    Ok(())
+}
+
+/// Every edit of a large text writes the pieces around it alone, and each generation answers
+/// as one table that holds the documents whole, also where a phrase crosses two pieces. A
+/// compaction leaves the pieces of the last generation, which are those of a new store.
+fn assert_pieces_answer_as_the_whole_text(document_bytes: usize) -> TestResult {
+    const LINES: usize = 12_000;
+    let open = |root: &std::path::Path| -> Result<RepositoryView, Box<dyn std::error::Error>> {
+        init(root);
+        Ok(WorkspaceContentCache::default()
+            .for_workspace(root)?
+            .repository_view(&SymbolNamespace::Local, "pieces")?
+            .ok_or("Git view")?)
+    };
+    let path = ProjectPath::new(TEXT_PATH)?;
+    let tmp = tempfile::tempdir()?;
+    let view = open(tmp.path())?;
+    let mut lines = (0..LINES)
+        .map(|index| format!("n{index} alpha gamma{} tail{index}\n", index % 11))
+        .collect::<Vec<_>>();
+    let mut head = None;
+    let mut earlier = Vec::new();
+    for step in ["new", "insert", "change", "move", "remove"] {
+        let edited = format!("n{step} edited alpha tail{step}\n");
+        match step {
+            "insert" => lines.insert(4_000, edited),
+            "change" => lines[0] = edited,
+            "move" => lines[1_000..7_000].rotate_left(200),
+            "remove" => drop(lines.pop()),
+            _ => {}
+        }
+        let (source, rows) = text_rows(&lines, document_bytes)?;
+        assert!(source.len() >= KEPT_SOURCE_BYTES_MIN, "a large file");
+        let encoded = serde_json::to_vec(&rows)?;
+        let before = stored_pieces(&view)?;
+        let changes = [lexical_projection(&path, &source, &encoded)];
+        let published = staged(&view, head, step, &changes)?.id;
+        let written = stored_pieces(&view)? - before;
+        assert!(
+            step == "new" || (1..=12).contains(&written),
+            "{step}: {written}"
+        );
+        let stored = StoredText::of(published, source, rows)?;
+        assert_text_answers(&view, &stored)?;
+        head = Some(published);
+        earlier.push(stored);
+    }
+    for stored in &earlier {
+        assert_text_answers(&view, stored)?;
+    }
+
+    assert!(WorkspaceContentCache::compact_repository(tmp.path())?);
+    let last = earlier.pop().ok_or("a last generation")?;
+    assert_text_answers(&view, &last)?;
+    let other = tempfile::tempdir()?;
+    let new = open(other.path())?;
+    let encoded = serde_json::to_vec(&last.rows)?;
+    let changes = [lexical_projection(&path, &last.source, &encoded)];
+    let alone = staged(&new, None, "alone", &changes)?.id;
+    assert_eq!(
+        piece_offsets(&view, last.generation)?,
+        piece_offsets(&new, alone)?
+    );
+    assert_eq!(stored_pieces(&view)?, stored_pieces(&new)?);
+    Ok(())
+}
+
+#[test]
+fn the_pieces_of_a_large_text_answer_as_the_whole_text_in_several_documents() -> TestResult {
+    assert_pieces_answer_as_the_whole_text(100 << 10)
+}
+
+#[test]
+fn the_pieces_of_a_large_text_answer_as_the_whole_text_in_one_document() -> TestResult {
+    assert_pieces_answer_as_the_whole_text(1 << 20)
+}
+
+/// The pieces whose words are stored, whichever projection names them.
+fn stored_pieces(view: &RepositoryView) -> Result<u32, rift_error::RiftError> {
+    view.read("count stored pieces", |db| {
+        db.query_row("SELECT count(*) FROM repo_lexical_piece_fts", [], |row| {
+            row.get(0)
+        })
+    })
 }

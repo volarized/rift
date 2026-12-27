@@ -56,8 +56,13 @@ fn has_project_edge(
     reads: &rift_server::ReadService,
     address: &rift_protocol::identity::SymbolAddress,
 ) -> Result<bool, RiftError> {
-    let edges = reads.edges()?;
-    Ok(!edges.incoming(address).is_empty() || !edges.outgoing(address).is_empty())
+    use rift_protocol::read::TraversalDirection;
+    for direction in [TraversalDirection::Out, TraversalDirection::In] {
+        if !reads.edges_at(address, direction)?.list().is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What the dependencies answered for the addresses the project does not declare.
@@ -310,7 +315,7 @@ impl RiftMcp {
                         .contributions()
                         .map(|row| row.identity().owner().clone())
                         .collect::<std::collections::BTreeSet<_>>();
-                    if has_project_edge(&reads, address)? {
+                    if !owners.contains(address) && has_project_edge(&reads, address)? {
                         owners.insert(address.clone());
                     }
                     owners.extend(released.get(address).into_iter().flatten().cloned());
@@ -731,7 +736,12 @@ impl RiftMcp {
                     .await
             } else if let Some(required) = local_semantics {
                 Ok(Ok(self
-                    .acquire_semantic_inventory(resolved, required, deadline)
+                    .acquire_semantic_inventory(
+                        resolved,
+                        required,
+                        query.constant_names(),
+                        deadline,
+                    )
                     .await?))
             } else if query.symbol_selection().is_some()
                 || query.history_selection().is_some()
@@ -1044,13 +1054,16 @@ fn project_semantic_inventory(
     deadline: RequestDeadline,
 ) -> Result<(), RiftError> {
     if required.symbols {
-        input.project_symbols(
-            reads,
-            rift_search::sparql::SymbolSelection::All,
-            dataset,
-            cancellation,
-            deadline.at().into_std(),
-        )?;
+        use rift_search::sparql::SymbolSelection;
+        let end = deadline.at().into_std();
+        if let Some(symbols) = acquired.named_symbols() {
+            for symbol in symbols {
+                let selection = SymbolSelection::Identified(symbol.as_str());
+                input.project_symbols(reads, selection, dataset, cancellation, end)?;
+            }
+        } else {
+            input.project_symbols(reads, SymbolSelection::All, dataset, cancellation, end)?;
+        }
     }
     acquired.project_captured_inventory(dataset, input, reads, cancellation, deadline)?;
     acquired.project_local(
@@ -3496,6 +3509,72 @@ pub fn beta() {}
             ],
         ))
         .await
+    }
+
+    #[tokio::test]
+    async fn graph_walks_read_a_project_symbol_whose_address_a_package_has_too() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        for (path, text) in [
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\",\"dependencies\":{\"lib\":\"1.0.0\"}}",
+            ),
+            ("leaf.mjs", "export function leaf() {}\n"),
+            (
+                "lib.mjs",
+                "import { leaf } from './leaf.mjs';\nexport function load() { leaf(); }\n",
+            ),
+            (
+                "app.mjs",
+                "import { load } from './lib.mjs';\nexport function run() { load(); }\n",
+            ),
+            (
+                "other.mjs",
+                "import { load } from 'lib';\nexport function far() { load(); }\n",
+            ),
+        ] {
+            std::fs::write(directory.path().join(path), text)?;
+        }
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let [leaf, load, run, far] = ["leaf#leaf", "lib#load", "app#run", "other#far"]
+            .map(|name| format!("rift://symbol/javascript/{name}"));
+        for (pattern, expected) in [
+            // One address names the project's function and the package's.
+            (format!("?found :calls <{load}>"), vec![&run, &far]),
+            (format!("?found :calls/:calls <{leaf}>"), vec![&run, &far]),
+            (format!("<{run}> :calls/:calls ?found"), vec![&leaf]),
+            (format!("<{far}> :calls/:calls ?found"), vec![&leaf]),
+        ] {
+            let result = server
+                .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
+                    query: format!("SELECT DISTINCT ?found {{ {pattern} }}"),
+                    language: QueryLanguage::Sparql,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|failure| format!("{pattern}: {failure:?}"))?
+                .0
+                .result;
+            let QueryReadResult::Results(result) = result else {
+                return Err(format!("{pattern}: {result:?}").into());
+            };
+            let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+                return Err(format!("{pattern}: expected bindings").into());
+            };
+            let found = bindings
+                .iter()
+                .filter_map(|row| match row.get("found") {
+                    Some(rift_protocol::query::RdfTerm::Iri { value }) => Some(value),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(found, expected.into_iter().collect(), "{pattern}");
+        }
+        Ok(())
     }
 
     pub(super) async fn static_endpoint(

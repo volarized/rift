@@ -16,7 +16,9 @@ mod source;
 mod status;
 mod working;
 mod worktrees;
-pub use source::{GitSourceFile, GitSourceSelection, GitSourceState, validate_saved_submodule};
+pub use source::{
+    GitSourceFile, GitSourceSelection, GitSourceState, PathState, validate_saved_submodule,
+};
 
 pub use commits::{ChangedBlob, ChangedBlobs, CommitFacts, TaggedCommit, WindowCommit};
 pub use git_index::{GitIndexSnapshot, GitIndexSource};

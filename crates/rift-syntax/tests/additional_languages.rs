@@ -298,7 +298,10 @@ fn embedded_signatures_restore_only_registered_host_languages() {
                 macro_invocations: original.macro_invocations().map(<[_]>::to_vec),
                 scope: original.scope().map(<[_]>::to_vec),
                 static_facts: original.static_facts().cloned(),
-                source_identity: original.source_identity().expect("captured digest").clone(),
+                source_identity: original
+                    .source_identity()
+                    .expect("captured file key")
+                    .clone(),
             },
         );
         assert_eq!(

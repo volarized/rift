@@ -1121,6 +1121,74 @@ fn semantic_inventory_requests_engine_types_and_heritage() {
 }
 
 #[test]
+fn constant_names_select_a_query_that_reads_no_other_symbol() {
+    let limits = GraphLimits::default();
+    for (text, expected) in [
+        (
+            "SELECT ?a { ?a :calls ?b . ?b :name 'load' }",
+            Some(vec!["load"]),
+        ),
+        (
+            "SELECT ?a { ?a a :Symbol; :name 'main'; :kind ?kind; :language ?language; :calls ?b OPTIONAL { ?b :references ?c . ?c :name 'load' } }",
+            Some(vec!["load", "main"]),
+        ),
+        (
+            "SELECT ?a { { ?a :calls ?b . ?b :name 'load' } UNION { ?a :extends ?b . ?a :name 'main' } MINUS { ?a :imports ?c; :name 'main' } FILTER (?a != ?b) } ORDER BY ?a LIMIT 2",
+            Some(vec!["load", "main"]),
+        ),
+        // The name belongs to another pattern than the edge.
+        (
+            "SELECT ?a { ?a :calls ?b OPTIONAL { ?b :references ?c; :name 'load' } }",
+            None,
+        ),
+        // The other end of an edge of a named symbol shows its facts, in both directions.
+        (
+            "SELECT ?n { ?a a :Symbol; :calls ?b; :name ?n; :kind ?k; :language ?l; :revision ?r . ?b :name 'load' }",
+            Some(vec!["load"]),
+        ),
+        (
+            "SELECT ?n { ?a :name 'main'; :calls ?b . ?b :name ?n }",
+            Some(vec!["main"]),
+        ),
+        // That end is reached in another pattern than the one that reads its name.
+        (
+            "SELECT ?n { ?a :calls ?b . ?b :name 'load' OPTIONAL { ?a :name ?n } }",
+            None,
+        ),
+        // One edge further.
+        (
+            "SELECT ?n { ?a :calls ?b . ?b :calls ?c; :name ?n . ?c :name 'load' }",
+            None,
+        ),
+        (
+            "SELECT ?a { ?a :calls ?b . ?b :name ?n FILTER (?n = 'load') }",
+            None,
+        ),
+        (
+            "SELECT ?c { ?a :name 'main'; :calls ?b . ?b :calls ?c }",
+            None,
+        ),
+        ("SELECT ?b { ?a :name 'main'; :calls+ ?b }", None),
+        ("SELECT ?u { ?a :name 'main'; :usages ?u }", None),
+        (
+            "SELECT ?a { ?a :calls ?b . ?b :name 'load' FILTER NOT EXISTS { ?a :references ?c . ?c :name 'main' } }",
+            None,
+        ),
+        (
+            "SELECT ?a FROM <urn:rift:graph:local> { ?a :calls ?b . ?b :name 'load' }",
+            None,
+        ),
+    ] {
+        let query = GraphQuery::parse(text, &limits).expect("query parses");
+        assert!(query.semantic_inventory().is_some(), "{text}");
+        let names = query
+            .constant_names()
+            .map(|names| names.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(names, expected, "{text}");
+    }
+}
+
+#[test]
 fn history_queries_select_their_symbols_and_revision_facts() {
     let limits = GraphLimits::default();
     let id = "rift://symbol/rust/app/beacon";

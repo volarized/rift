@@ -235,7 +235,7 @@ impl CapturedFacts {
             .map(|limit| usize::try_from(limit).expect("bounded limit"));
         let limits = SyntaxLimits::new(limits[0], limits[1], limits[2]).expect("recorded limits");
         let names = SyntaxNames::new(&self.language).expect("recorded provider");
-        let digest = self.source_identity;
+        let file_key = self.source_identity;
         let facts = SyntaxFacts::from_parts(
             SOURCE,
             limits,
@@ -291,14 +291,14 @@ impl CapturedFacts {
                         })
                         .collect()
                 }),
-                source_identity: digest.clone(),
+                source_identity: file_key.clone(),
                 static_facts: None,
             },
         )
         .expect("checked facts");
         PackageSyntax::new(
             rift_analysis::PackageSyntaxIdentity {
-                source_identity: digest,
+                source_identity: file_key,
                 language: self.language,
                 limits,
                 analyzer_revision: self.analyzer_revision,

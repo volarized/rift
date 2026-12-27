@@ -3,7 +3,8 @@
 //! A projection of a large file can serve documents an earlier projection of the same path
 //! wrote. It names them in runs of row ids, each with the bytes its documents moved in the
 //! file, and writes the changed documents alone. Which documents are unchanged is read from
-//! their stored values.
+//! their stored values. The documents of the file's text are written with every edit, over
+//! the pieces that hold their words.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -69,6 +70,7 @@ pub(super) struct Kept {
 
 impl Kept {
     /// The documents of the former projection that hold what `records` hold.
+    #[rift_tracing::timed("index.repository_kept_rows", component = "index")]
     pub(super) fn of(
         db: &Connection,
         records: &[LexicalDocumentRecord],
@@ -80,11 +82,7 @@ impl Kept {
         let mut stored = stored_documents(db, former.id)?;
         let documents = records
             .iter()
-            .map(|record| {
-                stored
-                    .remove(&record.identity)?
-                    .holds(record, file.source, &former.source)
-            })
+            .map(|record| stored.remove(&record.identity)?.holds(record))
             .collect::<Vec<_>>();
         let runs = runs(documents.iter().flatten().map(|(row, _)| *row).collect());
         let kept = |id| {
@@ -150,30 +148,18 @@ struct StoredDocument {
     kind: String,
     /// Its first byte in the text of the projection that wrote it.
     written_at: Option<i64>,
-    /// The bytes it moved from there to the text of the projection that serves it.
-    shift: i64,
     byte_length: i64,
     tokens: i64,
     fields: Option<String>,
 }
 
 impl StoredDocument {
-    /// This document as a run of one row, and its token count, when it holds what `record` of
-    /// the text `source` holds. `former` is the text of the projection that serves it.
-    fn holds(
-        self,
-        record: &LexicalDocumentRecord,
-        source: &str,
-        former: &[u8],
-    ) -> Option<(Run, i64)> {
+    /// This document as a run of one row, and its token count, when it holds what `record`
+    /// holds.
+    fn holds(self, record: &LexicalDocumentRecord) -> Option<(Run, i64)> {
         if self.kind != record.kind
             || self.byte_length != record.byte_length
-            || self.fields? != compared_fields(record, source)?
-        {
-            return None;
-        }
-        if let Some(content) = &record.file_content
-            && !holds_at(former, self.written_at?.checked_add(self.shift)?, content)
+            || self.fields? != compared_fields(record)?
         {
             return None;
         }
@@ -192,22 +178,10 @@ impl StoredDocument {
     }
 }
 
-/// Whether `text` holds `content` from the byte `offset` on.
-fn holds_at(text: &[u8], offset: i64, content: &str) -> bool {
-    usize::try_from(offset)
-        .ok()
-        .and_then(|first| text.get(first..first.checked_add(content.len())?))
-        == Some(content.as_bytes())
-}
-
-/// The searched fields of `record` as its document stores them for the comparison. The text
-/// of the file is not among them: the store holds it as the file's source, and the value
-/// says that the document has one. `None` for a document whose text is no part of `source`,
-/// as a notebook cell's, which is written with every edit.
-pub(super) fn compared_fields(record: &LexicalDocumentRecord, source: &str) -> Option<String> {
-    if let Some(content) = &record.file_content
-        && !holds_at(source.as_bytes(), record.byte_offset?, content)
-    {
+/// The searched fields of `record` as its document stores them for the comparison. `None` for
+/// a document of the file's text, which is written with every edit.
+pub(super) fn compared_fields(record: &LexicalDocumentRecord) -> Option<String> {
+    if record.file_content.is_some() {
         return None;
     }
     serde_json::to_string(&(
@@ -216,7 +190,6 @@ pub(super) fn compared_fields(record: &LexicalDocumentRecord, source: &str) -> O
         &record.identifier_terms,
         &record.signature,
         &record.documentation,
-        record.file_content.is_some(),
     ))
     .ok()
 }
@@ -227,12 +200,10 @@ fn stored_documents(
     projection: i64,
 ) -> rusqlite::Result<HashMap<String, StoredDocument>> {
     db.prepare_cached(
-        "SELECT d.identity,d.id,d.projection,d.kind,d.byte_offset,0,d.byte_length,d.tokens,
-            d.fields
+        "SELECT d.identity,d.id,d.projection,d.kind,d.byte_offset,d.byte_length,d.tokens,d.fields
          FROM repo_lexical_documents d WHERE d.projection=?1
          UNION ALL
-         SELECT d.identity,d.id,d.projection,d.kind,d.byte_offset,r.shift,d.byte_length,
-            d.tokens,d.fields
+         SELECT d.identity,d.id,d.projection,d.kind,d.byte_offset,d.byte_length,d.tokens,d.fields
          FROM repo_lexical_runs r CROSS JOIN repo_lexical_documents d
          WHERE r.projection=?1 AND d.id BETWEEN r.first AND r.last",
     )?
@@ -244,10 +215,9 @@ fn stored_documents(
                 origin: row.get(2)?,
                 kind: row.get(3)?,
                 written_at: row.get(4)?,
-                shift: row.get(5)?,
-                byte_length: row.get(6)?,
-                tokens: row.get(7)?,
-                fields: row.get(8)?,
+                byte_length: row.get(5)?,
+                tokens: row.get(6)?,
+                fields: row.get(7)?,
             },
         ))
     })?

@@ -126,8 +126,6 @@ impl GetSize for WorkspaceSymbolView {
         bytes = bytes.saturating_add(part);
         let (part, tracker) = arc(&self.documentation, tracker);
         bytes = bytes.saturating_add(part);
-        let (part, tracker) = rift_protocol::retained_arc_slice_material(&self.documents, tracker);
-        bytes = bytes.saturating_add(part);
         // Arc allocations are shared through the tracker; charging headers again is conservative.
         let headers = self
             .files

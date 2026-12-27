@@ -55,7 +55,11 @@ fn inline_template_aggregate_bound_refuses_partial_workspace_publication() {
     )
     .expect("bounded workspace index");
     assert!(index.file(&path).is_none());
-    assert!(index.text_file(&path).is_none());
+    assert_eq!(
+        index.text_file(&path).expect("held text").content(),
+        text,
+        "a file its framework syntax takes past the bound keeps its text"
+    );
     assert!(
         index
             .syntax(&path)

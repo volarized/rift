@@ -704,10 +704,12 @@ fn repository_compact_reports_completed_search_tables() -> TestResult {
     assert_eq!(
         tables,
         [
-            "0 of 3 tables",
-            "1 of 3 tables",
-            "2 of 3 tables",
-            "3 of 3 tables"
+            "0 of 5 tables",
+            "1 of 5 tables",
+            "2 of 5 tables",
+            "3 of 5 tables",
+            "4 of 5 tables",
+            "5 of 5 tables"
         ],
         "{stderr}"
     );

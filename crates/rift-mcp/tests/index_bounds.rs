@@ -8,9 +8,9 @@
 //! workspace fails the rebuild, and a read fails with indexing progress at its readiness
 //! deadline.
 //! A workspace holding one file past the syntax depth bound still answers
-//! `search` from its other file, with the deep file absent, and raising
-//! `[providers.syntax] max_depth` indexes it; a force-included file the
-//! Contribution contract refuses is left out the same way, and the answer names it. A
+//! `search` from its other file, and from the deep file's text alone; raising
+//! `[providers.syntax] max_depth` parses it. A force-included file the
+//! Contribution contract refuses is left out, and the answer names it. A
 //! `force_include` matching more files than its bound refuses naming the field, the bound,
 //! and the count.
 
@@ -74,6 +74,14 @@ fn hit_paths(answer: &Value) -> Vec<&str> {
         .flatten()
         .filter_map(|hit| hit["path"].as_str())
         .collect()
+}
+
+/// Whether a hit on one search page is the declaration `name` of the file at `path`.
+fn declares(answer: &Value, path: &str, name: &str) -> bool {
+    answer["results"].as_array().is_some_and(|hits| {
+        hits.iter()
+            .any(|hit| hit["path"] == path && hit["hit"]["symbol"]["name"] == name)
+    })
 }
 
 /// One search page for `query`, as the structured content the tool answers with.
@@ -162,7 +170,7 @@ async fn a_workspace_serves_all_lexical_files() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_file_past_a_syntax_bound_is_left_out_and_the_rest_serves() -> TestResult {
+async fn a_file_past_a_syntax_bound_answers_by_its_text_and_the_rest_serves() -> TestResult {
     let deep = deep_source();
     let (_directory, client, server_task) = served_workspace(
         &[
@@ -175,10 +183,16 @@ async fn a_file_past_a_syntax_bound_is_left_out_and_the_rest_serves() -> TestRes
 
     let kept = search_page(&client, "beacon").await?;
     assert!(hit_paths(&kept).contains(&"src/lib.rs"), "{kept:#}");
-    let absent = search_page(&client, "deep").await?;
+    let held = search_until(
+        &client,
+        "deep",
+        "the deep file's text never answered search",
+        |answer, _| hit_paths(answer).contains(&"src/deep.rs"),
+    )
+    .await?;
     assert!(
-        !hit_paths(&absent).contains(&"src/deep.rs"),
-        "the deep file answers no search: {absent:#}"
+        !declares(&held, "src/deep.rs", "deep"),
+        "no declaration of the deep file is extracted: {held:#}"
     );
 
     client.cancel().await?;
@@ -187,7 +201,7 @@ async fn a_file_past_a_syntax_bound_is_left_out_and_the_rest_serves() -> TestRes
 }
 
 #[tokio::test]
-async fn a_raised_providers_syntax_bound_indexes_the_file_the_default_leaves_out() -> TestResult {
+async fn a_raised_providers_syntax_bound_parses_the_file_the_default_refuses() -> TestResult {
     let deep = deep_source();
     let (_directory, client, server_task) = served_workspace(
         &[
@@ -201,13 +215,13 @@ async fn a_raised_providers_syntax_bound_indexes_the_file_the_default_leaves_out
     let answer = search_until(
         &client,
         "deep",
-        "the deep file never answered search",
-        |answer, _| hit_paths(answer).contains(&"src/deep.rs"),
+        "the deep file's declaration never answered search",
+        |answer, _| declares(answer, "src/deep.rs", "deep"),
     )
     .await?;
     assert!(
-        hit_paths(&answer).contains(&"src/deep.rs"),
-        "the raised depth bound indexes the deep file: {answer:#}"
+        declares(&answer, "src/deep.rs", "deep"),
+        "the raised depth bound parses the deep file: {answer:#}"
     );
 
     client.cancel().await?;

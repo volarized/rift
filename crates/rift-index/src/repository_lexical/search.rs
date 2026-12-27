@@ -97,6 +97,10 @@ impl RepositoryRead {
                 "{}, matching AS MATERIALIZED (
                     SELECT DISTINCT doc FROM repo_lexical_words
                     WHERE term=?2 AND col='file_content'
+                    UNION
+                    SELECT s.document FROM repo_lexical_piece_words w
+                    CROSS JOIN repo_lexical_pieces s
+                    WHERE w.term=?2 AND s.piece=w.doc
                 ) SELECT count(*) FROM matching
                 CROSS JOIN repo_lexical_documents d
                 {SERVED} AND d.id=matching.doc",
@@ -471,9 +475,13 @@ fn ranked(
     let stored: i64 = tx
         .prepare_cached("SELECT coalesce(sum(documents),0) FROM repo_lexical_projections")?
         .query_row([], |row| row.get(0))?;
-    if documents == stored {
+    let has_pieces = tx
+        .prepare_cached("SELECT 1 FROM repo_lexical_pieces LIMIT 1")?
+        .exists([])?;
+    if documents == stored && !has_pieces {
         // A stored projection serves every stored document, and only one projection is live
-        // per path. Equal document counts prove that the entire corpus is live.
+        // per path. Equal document counts prove that the entire corpus is live. The words of
+        // a document in pieces are in an index of their own, which this ranking never reads.
         return native_ranking(tx, live, query, phase, path);
     }
     let documents = u64::try_from(documents).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -643,11 +651,14 @@ fn metadata(row: &rusqlite::Row<'_>) -> rusqlite::Result<LexicalDocumentRecord> 
 
 // Match a phrase by intersecting its token postings on the same row, column, and starting
 // offset. This preserves overlapping phrases ("a a" in "a a a"). A prefix widens only the
-// final token of its member, exactly as SQLite's quoted-prefix syntax does.
+// final token of its member, exactly as SQLite's quoted-prefix syntax does. The words of a
+// piece count at their offset in the document, so a phrase may begin in one piece and end in
+// the next.
 fn occurrences(live: Live, terms: Vec<String>, prefix: bool) -> (String, Vec<Value>) {
     let count = terms.len();
     let mut values = vec![Value::Integer(live.key)];
     let mut postings = Vec::with_capacity(count);
+    let content = SearchableField::FileContent.column();
     for (position, term) in terms.into_iter().enumerate() {
         values.push(Value::Text(term));
         let param = values.len();
@@ -658,7 +669,11 @@ fn occurrences(live: Live, terms: Vec<String>, prefix: bool) -> (String, Vec<Val
             format!("term=?{param}")
         };
         postings.push(format!(
-            "SELECT doc,col,offset-{position} AS start FROM repo_lexical_words WHERE {predicate}"
+            "SELECT doc,col,offset-{position} AS start FROM repo_lexical_words WHERE {predicate}
+            UNION ALL
+            SELECT s.document,'{content}',s.first_token+w.offset-{position}
+            FROM repo_lexical_piece_words w CROSS JOIN repo_lexical_pieces s CROSS JOIN live
+            WHERE {predicate} AND s.piece=w.doc AND live.lexical=s.projection"
         ));
     }
     let mut sql = format!(

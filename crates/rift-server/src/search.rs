@@ -52,6 +52,7 @@ use rift_ranking::{
 use rift_syntax::{ByteRange, SyntaxSymbol};
 
 use crate::engine_read::EngineReferences;
+use crate::file_lines::FileLines;
 use crate::read::file_id;
 use crate::read::{
     CURRENT_TREE_ALONE, ReadService, RiftError, accepted_limit, excerpt, is_git_revision, page,
@@ -480,7 +481,12 @@ impl ReadService {
         payloads: HitPayloads,
     ) -> Result<Vec<ReadWarning>, RiftError> {
         let mut warnings = Vec::new();
-        populate_symbol_lines(results, self.index(), selected.force_include.as_ref())?;
+        populate_symbol_lines(
+            results,
+            self.index(),
+            selected.force_include.as_ref(),
+            &mut FileLines::default(),
+        )?;
         if payloads.source {
             warnings.extend(documentation::populate_sources(
                 results,
@@ -755,30 +761,18 @@ fn force_include_requested(params: &SearchParams) -> bool {
 
 /// Which extra payload `params.include` asked to attach to every hit, derived once per
 /// request: `source` attaches the excerpt, `score` attaches the fused ranking value.
-/// Project symbol lines wait for pagination when this is a search request.
+/// Neither carries a line: a search finds the lines of its page, a comparison those of its hits.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HitPayloads {
     source: bool,
     score: bool,
-    defer_line: bool,
 }
 
 impl HitPayloads {
-    /// The payloads one comparison attaches. Its hits come from the compared revisions'
-    /// own indexes rather than the published one, so the line is resolved where the hit is
-    /// built instead of being deferred to the page.
-    pub(crate) fn for_change(params: &SearchParams) -> Self {
-        Self {
-            defer_line: false,
-            ..Self::requested(params)
-        }
-    }
-
-    fn requested(params: &SearchParams) -> Self {
+    pub(crate) fn requested(params: &SearchParams) -> Self {
         Self {
             source: params.include.source,
             score: params.include.score,
-            defer_line: true,
         }
     }
 }
@@ -1589,8 +1583,6 @@ fn assembled_symbol_hit(
     matched_by: Vec<MatchedField>,
     payloads: HitPayloads,
 ) -> SearchHit {
-    let line = (!payloads.defer_line)
-        .then(|| line::line_number_at(matched.file.source(), matched.symbol.range.start));
     SearchHit {
         hit: SearchHitTarget::Symbol {
             symbol: Box::new(symbol),
@@ -1601,7 +1593,7 @@ fn assembled_symbol_hit(
             .source
             .then(|| excerpt(matched.file, matched.symbol.range)),
         range: Some(text_range(matched.symbol.range)),
-        line,
+        line: None,
         path: Some(path),
         unit: None,
         traversal_path: None,
@@ -1613,10 +1605,12 @@ fn assembled_symbol_hit(
 
 /// Resolves project symbol lines only for the returned page. Line numbers never take part
 /// in ordering or merging, and source comes from the same held index that supplied the hit.
+/// `lines` holds the line starts of the files placed so far, for one answer.
 fn populate_symbol_lines(
     results: &mut [SearchHit],
     index: &WorkspaceIndex,
     force_include: Option<&WorkspaceIndex>,
+    lines: &mut FileLines,
 ) -> Result<(), RiftError> {
     rift_tracing::traced!(component = "search", operation = "search.symbol_lines", {
         for hit in results {
@@ -1644,7 +1638,7 @@ fn populate_symbol_lines(
                 .file(&path)
                 .or_else(|| force_include.and_then(|extra| extra.file(&path)))
                 .ok_or_else(|| errors::server::read_not_found().path(path.as_str()).error())?;
-            hit.line = Some(line::line_number_at(file.source(), range.start));
+            hit.line = Some(lines.line(path.as_str(), file.source(), range.start));
         }
         Ok(())
     })
@@ -1848,6 +1842,7 @@ mod tests {
         ByteRange, CURRENT_TREE_ALONE, CandidateScreen, HitPayloads, IdentifierSources,
         ReadService, Resolution, SearchCriteria, SearchHit, SearchHitTarget, StoreAnswer,
     };
+    use crate::file_lines::FileLines;
     use crate::read::tests::{captured_rust_library, local_identity, project_fixture};
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -2248,7 +2243,12 @@ impl Tower {
         super::order_hits(&mut hits, ResultOrder::Identity);
         let (mut selected, _) = crate::read::page(hits, 2, 1);
         fs::write(directory.path().join("lib.rs"), "pub fn moved() {}\n")?;
-        super::populate_symbol_lines(&mut selected, service.index(), None)?;
+        super::populate_symbol_lines(
+            &mut selected,
+            service.index(),
+            None,
+            &mut FileLines::default(),
+        )?;
         assert_eq!(selected.len(), 1);
         assert_eq!(
             selected[0].line,
@@ -3878,13 +3878,13 @@ impl Tower {
         Ok(())
     }
 
-    /// A committed file the syntax provider refuses under its depth bound is absent from
-    /// the revision index, so a revision search still answers from the file beside it. A
-    /// bound left the file out, so the answer carries nothing for it (D37) and the revision
-    /// index keeps the omission.
+    /// A committed file the syntax provider refuses under its depth bound is held as text in
+    /// the revision index, so a revision search answers from the file beside it and from no
+    /// declaration of the refused one. A bound left those out, so the answer carries nothing
+    /// for them (D37) and the revision index keeps the omission.
     #[test]
-    fn search_at_a_revision_leaves_out_a_file_past_a_syntax_bound_and_serves_the_rest() -> TestResult
-    {
+    fn search_at_a_revision_holds_a_file_past_a_syntax_bound_as_text_and_serves_the_rest()
+    -> TestResult {
         let directory = tempfile::tempdir()?;
         rift_history::fixture::init(directory.path());
         let committed = "pub fn committed_probe() {}\n";
@@ -3929,6 +3929,7 @@ impl Tower {
                 .is_some_and(rift_index::WorkspaceIndexWarning::is_left_out_by_bound),
             "the revision index keeps the omission"
         );
+        assert!(service.index().text_file(&deep_path).is_some());
         let refused: SearchParams =
             serde_json::from_value(json!({"query": "deep_probe", "revision": "HEAD"}))?;
         let refused_answer = service.search(&refused, &StoreAnswer::identifier_only())?;

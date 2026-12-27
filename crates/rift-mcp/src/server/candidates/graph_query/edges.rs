@@ -50,6 +50,12 @@ pub(super) struct AcquiredAdjacency {
     /// Captured occurrence records a walk reached, with the relation each step read.
     records: Vec<(StoredOccurrence, SymbolRelation)>,
     captured_inventory: Option<rift_search::sparql::SemanticInventory>,
+    /// The captured occurrence records an inventory projects, once its acquisition read them:
+    /// every one, or those at the symbols with the constant names of the query.
+    captured_records: Option<Arc<Vec<StoredOccurrence>>>,
+    /// The only symbols whose facts a query reads that selects them by constant names: those
+    /// that carry the names and the other ends of their edges.
+    named_symbols: Option<BTreeSet<SymbolAddress>>,
     named_package_symbols: BTreeMap<SymbolAddress, (Symbol, RevisionIri)>,
     standard_targets: targets::StandardTargets,
     installed: BTreeMap<SymbolAddress, Arc<InstalledTarget>>,
@@ -143,14 +149,18 @@ impl AcquiredAdjacency {
         let Some(required) = self.captured_inventory else {
             return Ok(());
         };
-        for record in captured_records(reads)? {
+        let records = match &self.captured_records {
+            Some(records) => Arc::clone(records),
+            None => Arc::new(captured_records(reads)?),
+        };
+        for record in records.iter() {
             if cancellation.is_cancelled() {
                 return errors::search::query_cancelled().fail();
             }
             if std::time::Instant::now() >= deadline.at().into_std() {
                 return Err(super::deadline_failure(deadline.budget()));
             }
-            let record = self.standard_targets.apply(&record);
+            let record = self.standard_targets.apply(record);
             if required.edges.metadata {
                 dataset.insert_occurrence_row(&record)?;
             }
@@ -199,6 +209,10 @@ impl AcquiredAdjacency {
             }
         }
         Ok(())
+    }
+
+    pub(super) const fn named_symbols(&self) -> Option<&BTreeSet<SymbolAddress>> {
+        self.named_symbols.as_ref()
     }
 
     pub(super) const fn is_incomplete(&self) -> bool {
@@ -567,6 +581,44 @@ impl AcquiredAdjacency {
             .map(|owner| owner.address_namespace())
     }
 
+    /// Gives each of `addresses` without an owner the package or runtime the project names it
+    /// from, when it lies outside the project.
+    fn name_owners(
+        &mut self,
+        reads: &rift_server::ReadService,
+        addresses: impl IntoIterator<Item = SymbolAddress>,
+    ) -> Result<(), RiftError> {
+        for address in addresses {
+            if self.owner(&address).is_none()
+                && let Some(owner) = reads.external_target_owner(&address)
+            {
+                self.name_owner(reads, &address, owner)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `owner` for `address` unless a step recorded one before. A dependency can have
+    /// the address of a symbol the project declares: the project owns it then, so a walk reads
+    /// its captured edges whichever use it met first.
+    fn name_owner(
+        &mut self,
+        reads: &rift_server::ReadService,
+        address: &SymbolAddress,
+        owner: SymbolAddressNamespace,
+    ) -> Result<(), RiftError> {
+        if self.owners.contains_key(address) {
+            return Ok(());
+        }
+        let owner = if !owner.is_local() && reads.declares(address)? {
+            SymbolAddressNamespace::Local
+        } else {
+            owner
+        };
+        self.owners.insert(address.clone(), owner);
+        Ok(())
+    }
+
     fn remote_revision(&self, identity: &SymbolAddress) -> Result<&RemoteRevision, RiftError> {
         self.revisions
             .get(&self.owner(identity).ok_or_else(coverage_failure)?)
@@ -649,19 +701,12 @@ impl RiftMcp {
         walk.acquired
             .owners
             .insert(selected.seed.clone(), context.address_namespace());
-        for edge in resolved.published.reads.edges()?.edges() {
-            if let Some(owner) = edge.target_owner() {
-                walk.acquired
-                    .owners
-                    .entry(edge.to().clone())
-                    .or_insert(owner);
-            }
-        }
         let mut frontier = BTreeSet::from([selected.seed.clone()]);
         let mut visited = BTreeSet::new();
         let mut depth = 0u32;
         while !frontier.is_empty() && selected.depth.is_none_or(|maximum| depth < maximum) {
             walk.step = selected.step(depth);
+            walk.capture_step(&frontier).await?;
             let mut remote_seeds = Vec::new();
             for seed in std::mem::take(&mut frontier) {
                 let key = (seed.clone(), walk.step);
@@ -730,11 +775,17 @@ impl RiftMcp {
             walk.acquired.partial = true;
         }
         walk.verify_installed().await?;
+        let reads = &resolved.published.reads;
+        let endpoints = walk.acquired.local_endpoints();
+        let endpoints = endpoints.into_iter().cloned().collect::<Vec<_>>();
+        walk.acquired.name_owners(reads, endpoints)?;
+        let owners =
+            reads.external_target_owners_of(walk.acquired.records.iter().map(|(record, _)| record));
         walk.acquired.standard_targets = self
             .name_standard_targets(
                 resolved,
                 walk.acquired.records.iter().map(|(record, _)| record),
-                &resolved.published.reads.external_target_owners(),
+                &owners,
                 &mut walk.acquired.publication,
                 walk.deadline.graph_walk_end(resolved.capture_elapsed),
             )
@@ -758,8 +809,8 @@ struct AdjacencyWalk<'request> {
         rift_server::CalleeRoots,
     )>,
     neighbors: BTreeMap<(SymbolAddress, AdjacencyStep), Vec<SymbolAddress>>,
-    /// Every captured occurrence record of the snapshot, read at the first static step.
-    captured: Option<Vec<StoredOccurrence>>,
+    /// The captured uses of the seeds of this step, in its direction.
+    captured: BTreeMap<SymbolAddress, Arc<rift_server::AddressUses>>,
     local_reverse: Option<BTreeMap<SymbolAddress, BTreeSet<SymbolAddress>>>,
     /// Each local step has proved it used only its accepted capture after a readiness refusal.
     use_installed: Option<bool>,
@@ -788,7 +839,7 @@ impl<'request> AdjacencyWalk<'request> {
             remote: None,
             local: None,
             neighbors: BTreeMap::new(),
-            captured: None,
+            captured: BTreeMap::new(),
             local_reverse: None,
             use_installed: None,
             index_failed: false,
@@ -828,6 +879,44 @@ impl<'request> AdjacencyWalk<'request> {
                 && self.acquired.installed.contains_key(seed))
     }
 
+    /// Reads the captured uses this step needs, for all seeds of `frontier` together.
+    async fn capture_step(&mut self, frontier: &BTreeSet<SymbolAddress>) -> Result<(), RiftError> {
+        self.captured.clear();
+        self.acquired
+            .name_owners(&self.resolved.published.reads, frontier.iter().cloned())?;
+        let seeds = frontier
+            .iter()
+            .filter(|seed| {
+                !self
+                    .neighbors
+                    .contains_key(&(SymbolAddress::clone(seed), self.step))
+                    && self.steps_locally(seed)
+            })
+            .cloned()
+            .collect();
+        self.capture_uses(seeds).await
+    }
+
+    /// Reads the captured uses of `seeds` in the direction of this step, on the read lane:
+    /// the files that state them are read and bound, which no async worker waits for.
+    async fn capture_uses(&mut self, seeds: BTreeSet<SymbolAddress>) -> Result<(), RiftError> {
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        let direction = self.step.direction;
+        let reads = Arc::clone(&self.resolved.published.reads);
+        let uses = self
+            .server
+            .lanes
+            .read
+            .run("graph captured uses", move || {
+                reads.adjacent_uses(&seeds, direction)
+            })
+            .await?;
+        self.captured.extend(uses);
+        Ok(())
+    }
+
     async fn local_step(
         &mut self,
         seed: &SymbolAddress,
@@ -835,7 +924,8 @@ impl<'request> AdjacencyWalk<'request> {
     ) -> Result<(), RiftError> {
         self.ensure_local().await?;
         let direction = self.step.direction;
-        self.edge_static_step(seed, self.step.kind, frontier)?;
+        self.edge_static_step(seed, self.step.kind, frontier)
+            .await?;
         match (direction, self.step.kind) {
             (TraversalDirection::In, EdgeKind::References) => {
                 self.incoming_references(seed, frontier).await?;
@@ -1094,24 +1184,38 @@ impl<'request> AdjacencyWalk<'request> {
         Ok(())
     }
 
-    /// Reads one step of `kind` from the captured occurrence records, read once per walk.
-    fn edge_static_step(
+    /// Reads one step of `kind` from the captured uses of `seed`.
+    async fn edge_static_step(
         &mut self,
         seed: &SymbolAddress,
         kind: EdgeKind,
         frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
-        if self.captured.is_none() {
-            self.captured = Some(captured_records(&self.resolved.published.reads)?);
-        }
         let relation = relation(kind)?;
         let incoming = self.step.direction == TraversalDirection::In;
-        for record in self.captured.iter().flatten() {
+        if !self.captured.contains_key(seed) {
+            self.capture_uses(BTreeSet::from([seed.clone()])).await?;
+        }
+        let Some(uses) = self.captured.get(seed) else {
+            return Ok(());
+        };
+        for edge in uses.edges() {
+            if let Some(owner) = edge.target_owner() {
+                self.acquired
+                    .name_owner(&self.resolved.published.reads, edge.to(), owner)?;
+            }
+            // The owner of a captured use is a symbol or a file module of the project.
+            self.acquired
+                .owners
+                .entry(edge.from().clone())
+                .or_insert(SymbolAddressNamespace::Local);
+        }
+        for record in uses.records() {
             let Some(owner) = &record.owner else {
                 continue;
             };
             let (from, to) = (&owner.candidate.owner, &record.target.candidate.owner);
-            let (near, far) = if incoming { (to, from) } else { (from, to) };
+            let far = if incoming { from } else { to };
             let selected = record.kinds.contains(&kind)
                 || kind == EdgeKind::References
                     && record.kinds.iter().any(|kind| {
@@ -1127,7 +1231,7 @@ impl<'request> AdjacencyWalk<'request> {
                                 | EdgeKind::HasType
                         )
                     });
-            if near == seed && selected {
+            if selected {
                 frontier.insert(far.clone());
                 self.acquired.records.push((record.clone(), relation));
             }
@@ -1227,6 +1331,8 @@ impl<'request> AdjacencyWalk<'request> {
             .lanes
             .read
             .run("local reverse caller seeds", move || {
+                // The calls of every seed follow, so their captured edges are read together.
+                capture.edges()?;
                 capture.local_search_view_input()?.semantic_seeds()
             })
             .await?;
@@ -1251,6 +1357,8 @@ impl<'request> AdjacencyWalk<'request> {
             }
 
             self.acquired.edge_facts.extend(calls.edges);
+            let targets = calls.local.iter().map(|(target, _)| target.clone());
+            self.acquired.name_owners(reads, targets)?;
             for (target, _) in calls.local {
                 if self
                     .acquired

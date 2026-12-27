@@ -7,7 +7,7 @@ use super::super::{
 };
 
 #[test]
-fn captured_symbol_material_keeps_source_graph_ranking_and_binding_facts() {
+fn captured_symbol_material_keeps_source_graph_and_binding_facts() {
     let root = tempfile::tempdir().expect("workspace");
     fs::write(
         root.path().join("Cargo.toml"),
@@ -31,7 +31,6 @@ fn captured_symbol_material_keeps_source_graph_ranking_and_binding_facts() {
     let identity = object.identity().expect("established identity").clone();
     let view = index.symbol_view().expect("captured material");
     assert!(std::ptr::eq(view.normalized_graph(), index.own_graph()));
-    assert_eq!(view.index_documents().len(), index.index_documents().len());
     assert_eq!(
         view.object_by_identity(&identity)
             .expect("object")

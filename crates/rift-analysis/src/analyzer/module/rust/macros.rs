@@ -961,6 +961,17 @@ fn events<'a>(file: &'a SelectedFile<'a>) -> Vec<Event<'a>> {
     events
 }
 
+/// The scopes before and after each module file whose macros a file imports, by its path.
+type ImportedModules = BTreeMap<String, (Scope, Scope)>;
+
+/// One of the two passes over the items of a file. An item gives both the same scope, or
+/// refuses the file, so the second takes over what the first found in the modules below.
+/// Reading them again in it would double the work with each level.
+enum Pass<'modules> {
+    Proof(&'modules mut ImportedModules),
+    Result(ImportedModules),
+}
+
 struct Context<'a, 'configuration> {
     inventory: &'a Inventory<'a>,
     originals: &'a super::Originals<'a>,
@@ -1017,9 +1028,12 @@ impl Context<'_, '_> {
             let configuration = self.configurations.file(path);
             let mut tokens = scope::Tokens::new(file, Some(&configuration))?;
             let mut proof = scope.clone();
-            self.file_exports(path, directory, &mut proof, visiting, &tokens, false)?;
+            let mut modules = ImportedModules::new();
+            let pass = Pass::Proof(&mut modules);
+            self.file_exports((path, directory), &mut proof, visiting, &tokens, pass)?;
             tokens.complete &= proof.complete;
-            self.file_exports(path, directory, &mut scope, visiting, &tokens, true)
+            let pass = Pass::Result(modules);
+            self.file_exports((path, directory), &mut scope, visiting, &tokens, pass)
         })();
         visiting.remove(path);
         result.map(|()| scope)
@@ -1039,12 +1053,11 @@ impl Context<'_, '_> {
             visiting.insert(file.path.as_str().to_owned());
             let complete = self
                 .file_exports(
-                    file.path.as_str(),
-                    directory,
+                    (file.path.as_str(), directory),
                     &mut proof,
                     &mut visiting,
                     tokens,
-                    false,
+                    Pass::Proof(&mut ImportedModules::new()),
                 )
                 .is_some()
                 && proof.complete;
@@ -1196,14 +1209,14 @@ impl Context<'_, '_> {
 
     fn file_exports(
         &self,
-        path: &str,
-        directory: &str,
+        (path, directory): (&str, &str),
         scope: &mut Scope,
         visiting: &mut BTreeSet<String>,
         tokens: &scope::Tokens<'_>,
-        validate: bool,
+        mut pass: Pass<'_>,
     ) -> Option<()> {
         let file = self.read(path)?;
+        let validate = matches!(pass, Pass::Result(_));
         for event in events(file) {
             match event {
                 Event::Symbol(symbol) if symbol.kind == RustSymbolKind::MACRO => {
@@ -1222,8 +1235,25 @@ impl Context<'_, '_> {
                         return None;
                     }
                     let path = self.child_path(&symbol.name, directory)?;
-                    *scope =
-                        self.exports(&path, child_directory(&path), scope.clone(), visiting)?;
+                    *scope = match &mut pass {
+                        Pass::Proof(modules) => {
+                            // Two such items of one name are no valid Rust, and a file read
+                            // under two scopes on each level would take exponential time.
+                            if modules.contains_key(&path) {
+                                return None;
+                            }
+                            let before = scope.clone();
+                            let directory = child_directory(&path);
+                            let after = self.exports(&path, directory, before.clone(), visiting)?;
+                            modules.insert(path, (before, after.clone()));
+                            after
+                        }
+                        Pass::Result(modules) => {
+                            let (before, after) = modules.remove(&path)?;
+                            debug_assert_eq!(before, *scope, "both passes reach one scope");
+                            after
+                        }
+                    };
                 }
                 Event::Invocation((range, _, children)) => {
                     children.as_ref()?;

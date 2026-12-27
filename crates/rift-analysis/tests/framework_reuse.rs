@@ -147,14 +147,14 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
     ] {
         let path = ProjectPath::new(name).expect("source path");
         let limits = SyntaxLimits::default();
-        let digest = super::test_capture::static_digest(text);
+        let file_key = super::test_capture::static_key(text);
         let raw = rift_syntax::language::definition(shipped)
             .syntax_provider()
             .analyze(
                 SyntaxSource {
                     path: &path,
                     text,
-                    identity: Some(&digest),
+                    identity: Some(&file_key),
                 },
                 limits,
             )
@@ -167,7 +167,7 @@ fn raw_embedded_provider_facts_remain_reusable_after_checked_restoration() {
                 .iter()
                 .any(|symbol| symbol.name == "lamp")
         );
-        let sources = [PackageSource::new(&path, text).with_identity(&digest)];
+        let sources = [PackageSource::new(&path, text).with_identity(&file_key)];
         let language = ShippedLanguage::TypeScript.language();
         let input = ExactPackageInput::new(
             &owner,

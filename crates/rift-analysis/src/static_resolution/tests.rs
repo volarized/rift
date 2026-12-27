@@ -1668,7 +1668,7 @@ fn test_edge_python_imports_keep_relative_bindings_and_reject_dotted_module_shad
 }
 
 fn syntax(path: &str, text: &str) -> SyntaxDocument {
-    syntax_with_key(path, text, &crate::test_capture::digest(text))
+    syntax_with_key(path, text, &crate::test_capture::captured_key(text))
 }
 
 fn syntax_with_key(path: &str, text: &str, key: &rift_core::FileKey) -> SyntaxDocument {
@@ -1730,7 +1730,7 @@ type ParsedSource = (
 fn parse_sources(sources: &[(&str, &str)]) -> Vec<ParsedSource> {
     let keys = sources
         .iter()
-        .map(|(_, text)| crate::test_capture::static_digest(text))
+        .map(|(_, text)| crate::test_capture::static_key(text))
         .collect::<Vec<_>>();
     parse_sources_with_keys(sources, &keys)
 }
@@ -1819,13 +1819,14 @@ fn resolution_with_contents(
             crate::PackageSource::new(source.path, source.source).with_identity(&source.identity)
         })
         .collect::<Vec<_>>();
+    let files_max = u32::try_from(32 + sources.len()).expect("fixture files");
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
         &language,
         &package_sources,
         &context,
         &[],
-        ExactPackageLimits::new(32, 262_144),
+        ExactPackageLimits::new(files_max, 262_144),
     )
     .expect("fixture namespace");
     let mut namespaces = prepare_context(&input, &selected);
@@ -2721,6 +2722,46 @@ fn typescript_1738_esm_private_imports_substitute_the_written_extension() {
 }
 
 #[test]
+fn an_import_pattern_past_the_path_bound_names_no_file() {
+    let long = "a".repeat(100_000);
+    let stars = "*".repeat(100_000);
+    for (name, target_pattern, found) in [
+        ("tasks", "./lib/*.js", 1),
+        (long.as_str(), "./lib/*.js", 0),
+        ("tasks", format!("./{stars}.js").as_str(), 0),
+        (long.as_str(), format!("./{stars}.js").as_str(), 0),
+    ] {
+        let source = format!("import {{ run }} from '#{name}'; export function use() {{ run(); }}");
+        let manifest = format!(
+            r##"{{"name":"fixture","version":"1.0.0","type":"module","imports":{{"#*":"{target_pattern}"}}}}"##
+        );
+        let result = resolution(
+            "typescript",
+            &[
+                ("main.mts", &source),
+                ("lib/tasks.ts", "export function run() {}"),
+            ],
+            &[
+                (
+                    "tsconfig.json",
+                    r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+                ),
+                ("package.json", &manifest),
+            ],
+        );
+        let calls = calls(&result, "main.mts").map(target).collect::<Vec<_>>();
+        assert_eq!(
+            calls.len(),
+            found,
+            "{} and {} bytes",
+            name.len(),
+            target_pattern.len()
+        );
+        assert!(calls.iter().all(|call| call.ends_with("lib/tasks#run")));
+    }
+}
+
+#[test]
 fn javascript_1738_esm_reexports_keep_runtime_module_lookup() {
     let source = "import { run } from './bridge.js'; export function use() { run(); }";
     let result = resolution(
@@ -2985,6 +3026,77 @@ fn compare_replayed(
     (warm, replay)
 }
 
+/// Resolves `before` with a full budget in which the file at `settled` has no record, and
+/// then `after` over a graph that follows the first one. `named` are the files an overlay
+/// resolves again; without them the second pass equals one from nothing.
+fn resolve_after_settling(
+    (language, metadata): (&str, &[(&str, &str)]),
+    [before, after]: [&[(&str, &str)]; 2],
+    settled: &str,
+    named: Option<&std::collections::BTreeSet<ProjectPath>>,
+) -> StaticResolution {
+    let parsed = parse_sources(before);
+    // The files no edit reaches keep their facts, as the index keeps them.
+    let edited = after.iter().enumerate().map(|(at, source)| {
+        if before.get(at) == Some(source) {
+            parsed[at].clone()
+        } else {
+            parse_sources(&[*source]).remove(0)
+        }
+    });
+    let edited = edited.collect::<Vec<_>>();
+    let follow = |graph: &rift_provider::NormalizedGraph,
+                  previous: Option<&super::StaticReplay>,
+                  documents: &[StaticSource<'_>],
+                  namespace: &ModulePlacementInput<'_>| {
+        let placed = documents
+            .iter()
+            .map(|document| PlacedFacts {
+                facts: document.facts,
+                path: document.path,
+                placement: document.placement.clone(),
+            })
+            .collect::<Vec<_>>();
+        let next = WorkspaceSemantics::build_facts_placed(&placed, 8, Some(graph))
+            .expect("following graph")
+            .semantics;
+        let next = next.graph();
+        let origin = std::sync::Arc::downgrade(graph.publications());
+        let work = next.group_work();
+        assert!(next.carried_units_from(&origin).is_some(), "{work:?}");
+        let narrowed = (*namespace).with_resolution_paths(named);
+        let mut warm = super::resolve_reusing(next, documents, &[], &narrowed, previous);
+        if named.is_none() {
+            let cold = resolve_unshared(next, documents, namespace);
+            let replay = warm.replay.take();
+            assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
+            warm.replay = replay;
+        }
+        warm
+    };
+    resolution_from_parsed(
+        language,
+        before,
+        metadata,
+        &parsed,
+        &|graph, documents, namespace| {
+            let mut first = super::resolve_reusing(graph, documents, &[], namespace, None);
+            let held = first.replay.as_mut().expect("retained passes");
+            std::sync::Arc::get_mut(held)
+                .expect("unpublished replay")
+                .saturate_without(settled);
+            let previous = first.replay.as_deref();
+            resolution_from_parsed(
+                language,
+                after,
+                metadata,
+                &edited,
+                &|_, documents, namespace| follow(graph, previous, documents, namespace),
+            )
+        },
+    )
+}
+
 #[test]
 fn captured_static_replay_matches_the_complete_pass() {
     let parsed = parse_sources(&APART_SOURCES);
@@ -3001,15 +3113,10 @@ fn captured_static_replay_matches_the_complete_pass() {
 
 #[test]
 fn saturated_replay_resolves_an_unchanged_unretained_file_without_readmitting_it() {
-    let parsed = parse_sources(&APART_SOURCES);
-    let mut complete = resolve_replayed(&APART_SOURCES, &parsed, None);
-    let held = complete.replay.as_mut().expect("retained primary passes");
-    std::sync::Arc::get_mut(held)
-        .expect("unpublished cache")
-        .saturate_without("b.ts");
-
-    let (_, next) = compare_replayed(&APART_SOURCES, &parsed, Some(held.as_ref()));
-    assert!(!next.expect("warm pass keeps replay").holds_primary("b.ts"));
+    let next = resolve_after_settling(("typescript", &[]), [&APART_SOURCES; 2], "b.ts", None);
+    let next = next.replay.expect("warm pass keeps replay");
+    assert!(next.holds_primary("a.ts"));
+    assert!(!next.holds_primary("b.ts"));
 }
 
 #[test]
@@ -3087,15 +3194,53 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
     assert_eq!(format!("{recreated:?}"), format!("{cold:?}"));
 }
 
-/// The answers of the Rust tables count toward the budget. The ones an evicted pass asked for
-/// go with it, and when all of them leave no room those of single tables go instead of the
-/// passes, until there is room again.
-#[test]
-fn a_full_budget_evicts_passes_with_their_answers_or_gives_the_answers_up() {
+/// Resolves the Rust `sources` of one package after `previous`, with at most `maximum` bytes
+/// for what is kept. Returns the result written out, and what is kept.
+fn resolve_rust_within(
+    (sources, parsed): (&[(&str, &str)], &[ParsedSource]),
+    previous: Option<&super::StaticReplay>,
+    maximum: usize,
+) -> (String, std::sync::Arc<super::StaticReplay>) {
     const MANIFEST: (&str, &str) = (
         "Cargo.toml",
         "[package]\nname = 'budget'\nversion = '0.1.0'\n",
     );
+    let mut resolution = resolution_from_parsed(
+        "rust",
+        sources,
+        &[MANIFEST],
+        parsed,
+        &|graph, documents, namespace| {
+            super::resolve_by(
+                graph,
+                (documents, &[]),
+                namespace,
+                |index, work, resolution| {
+                    let succession = previous
+                        .map(|previous| previous.succession(index, &[]))
+                        .unwrap_or_default();
+                    let mut replay = super::replay::Replay::new(
+                        index,
+                        namespace,
+                        &[],
+                        previous,
+                        None,
+                        succession,
+                    );
+                    replay.set_retained_bytes_max(maximum);
+                    index.resolve_files_using(work, resolution, Some(replay));
+                },
+            )
+        },
+    );
+    let replay = resolution.replay.take().expect("a retained replay");
+    (format!("{resolution:?}"), replay)
+}
+
+/// The answers of the Rust tables count toward the budget, and the ones an evicted pass asked
+/// for go with it.
+#[test]
+fn a_full_budget_evicts_passes_with_their_answers() {
     let mut texts = vec![(
         "src/lib.rs".to_owned(),
         (0..24)
@@ -3117,62 +3262,90 @@ fn a_full_budget_evicts_passes_with_their_answers_or_gives_the_answers_up() {
         .collect::<Vec<(&str, &str)>>();
     let parsed = parse_sources(&sources);
     let run = |previous: Option<&super::StaticReplay>, maximum: usize| {
-        let mut resolution = resolution_from_parsed(
-            "rust",
-            &sources,
-            &[MANIFEST],
-            &parsed,
-            &|graph, documents, namespace| {
-                super::resolve_by(
-                    graph,
-                    (documents, &[]),
-                    namespace,
-                    |index, work, resolution| {
-                        let succession = previous
-                            .map(|previous| previous.succession(index, &[]))
-                            .unwrap_or_default();
-                        let mut replay = super::replay::Replay::new(
-                            index,
-                            namespace,
-                            &[],
-                            previous,
-                            None,
-                            succession,
-                        );
-                        replay.set_retained_bytes_max(maximum);
-                        index.resolve_files_using(work, resolution, Some(replay));
-                    },
-                )
-            },
-        );
-        let replay = resolution.replay.take().expect("a retained replay");
-        (format!("{resolution:?}"), replay)
+        resolve_rust_within((sources.as_slice(), parsed.as_slice()), previous, maximum)
     };
     let (cold, full) = run(None, usize::MAX);
     let (passes, answers, base) = full.charges();
     assert!(passes > 0 && answers > 0);
 
-    // More than a tenth of the passes fit, because the answers shrink with the passes.
-    let maximum = base + answers + passes / 10;
-    let (tight, held) = run(Some(&full), maximum);
-    assert_eq!(tight, cold);
-    let (held_passes, held_answers, held_base) = held.charges();
-    assert!(held.holds_rust_answers());
-    assert!(held_passes + held_answers + held_base <= maximum);
-    assert!(held_passes > passes / 10, "{held_passes} of {passes} bytes");
-    let (warm, _) = run(Some(&held), maximum);
-    assert_eq!(warm, cold);
+    // Beside the answers there is room for a part of the passes.
+    for room in [passes / 10, passes / 2] {
+        let maximum = base + answers + room;
+        let (tight, held) = run(Some(&full), maximum);
+        assert_eq!(tight, cold);
+        let (held_passes, held_answers, held_base) = held.charges();
+        assert!(held.holds_rust_answers());
+        assert!(held_passes + held_answers + held_base <= maximum);
+        assert!(held.settled_passes() > 0);
+        if room == passes / 2 {
+            // What is kept of a pass without a record is charged for what it adds, up to half
+            // of the room. A question it shared with a record stays when that record leaves,
+            // so the records can have less than the other half. A quarter is a margin for
+            // that, not a rule.
+            let records = held.record_bytes();
+            assert!(records > passes / 8, "{records} of {passes} bytes");
+        }
+        let (warm, _) = run(Some(&held), maximum);
+        assert_eq!(warm, cold);
+    }
+}
 
-    // The answers alone leave no room.
-    let maximum = base + answers - 1;
-    let (without, held) = run(Some(&full), maximum);
-    assert_eq!(without, cold);
-    assert!(!held.holds_rust_answers());
-    assert!(held.held_passes() > 0);
-    let (warm, held) = run(Some(&held), maximum);
-    assert_eq!(warm, cold);
-    assert!(!held.holds_rust_answers());
-    assert!(held.held_passes() > 0);
+/// When the answers alone leave no room, those of single tables go instead of the passes, until
+/// there is room again. Each file calls another one through a `pub use`, so that the answers
+/// about these take more than several passes.
+#[test]
+fn answers_that_leave_no_room_go_instead_of_the_passes() {
+    const FILES: usize = 128;
+    let lines = |line: fn(usize) -> String| (0..FILES).map(line).collect::<Vec<_>>().concat();
+    let modules = lines(|file| format!("pub mod f{file};\n"));
+    let mut texts = vec![
+        (
+            "src/face.rs".to_owned(),
+            lines(|file| format!("pub use crate::f{file}::run as r{file};\n")),
+        ),
+        ("src/lib.rs".to_owned(), format!("pub mod face;\n{modules}")),
+    ];
+    texts.extend((0..FILES).map(|file| {
+        let next = (file + 1) % FILES;
+        (
+            format!("src/f{file}.rs"),
+            format!("pub fn run() {{ crate::face::r{next}(); }}\n"),
+        )
+    }));
+    let sources = texts
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect::<Vec<(&str, &str)>>();
+    let parsed = parse_sources(&sources);
+    let run = |previous: Option<&super::StaticReplay>, maximum: usize| {
+        resolve_rust_within((sources.as_slice(), parsed.as_slice()), previous, maximum)
+    };
+    let (cold, full) = run(None, usize::MAX);
+    let (passes, answers, base) = full.charges();
+
+    // Less than the answers take. At least half of it goes to the passes, which is room for
+    // two of them at their average size.
+    let room = answers - answers / 4;
+    let average = passes / full.held_passes().max(1);
+    assert!(
+        room > 4 * average,
+        "{room} bytes are too few for passes of {average} bytes"
+    );
+    let maximum = base + room;
+    let mut held = full;
+    for _ in 0..2 {
+        let (tight, next) = run(Some(&held), maximum);
+        assert_eq!(tight, cold);
+        assert!(!next.holds_rust_answers());
+        let charges = next.charges();
+        assert!(charges.0 + charges.1 + charges.2 <= maximum, "{charges:?}");
+        let (records, settled) = (next.held_passes(), next.settled_passes());
+        assert!(
+            records > 0,
+            "{settled} passes in brief, {charges:?} of {maximum}"
+        );
+        held = next;
+    }
 
     let (warm, held) = run(Some(&held), usize::MAX);
     assert_eq!(warm, cold);
@@ -3186,17 +3359,11 @@ fn declined_file_memoizes_occurrence_targets_without_retaining_a_result() {
         "main.ts",
         "function leaf() {} export function run() { leaf(); leaf(); leaf(); }",
     )];
-    let parsed = parse_sources(&SOURCE);
-    let mut initial = resolve_replayed(&SOURCE, &parsed, None);
-    let held = initial.replay.as_mut().expect("retained file");
-    std::sync::Arc::get_mut(held)
-        .expect("unpublished cache")
-        .saturate_without("main.ts");
-
-    let (answer, replay) = compare_replayed(&SOURCE, &parsed, Some(held.as_ref()));
+    let answer = resolve_after_settling(("typescript", &[]), [&SOURCE; 2], "main.ts", None);
     assert_eq!(calls(&answer, SOURCE[0].0).count(), 3);
-    let replay = replay.expect("current file resolution");
+    let replay = answer.replay.expect("current file resolution");
     assert!(!replay.holds_primary("main.ts"));
+    assert_eq!(replay.settled_passes(), 1);
     assert!(replay.unrecorded_typescript_location_hits >= 2);
 }
 
@@ -3506,7 +3673,8 @@ fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
                 let cold = resolve_unshared(next.graph(), documents, namespace);
                 let replay = warm.replay.take().expect("updated primary passes");
                 assert!(replay.holds_primary("a.ts"));
-                assert!(!replay.holds_primary("b.ts"));
+                // The edit concerns the settled file, so it is resolved with a record.
+                assert!(replay.holds_primary("b.ts"));
                 assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
                 for (path, _) in &SOURCES[..2] {
                     assert_eq!(calls(&warm, path).count(), usize::from(!had_leaf));
@@ -3608,10 +3776,10 @@ fn a_deferred_rust_pass_names_the_file_it_reads_as_a_dependency() {
 }
 
 /// An overlay names the Rust files it resolves again. A file it does not name keeps its
-/// base's rows only while every recorded pass of it replays: a file without a record, and
-/// one whose passes asked for something that changed, is resolved all the same.
+/// base's rows only while nothing its passes asked has another answer, whether their records
+/// are held or gave way. Every other file is resolved all the same.
 #[test]
-fn a_rust_file_is_left_to_its_base_only_while_its_record_replays() {
+fn a_rust_file_is_left_to_its_base_only_while_its_rows_stand() {
     const RUST: [(&str, &str); 3] = [
         (
             "src/lib.rs",
@@ -3662,7 +3830,9 @@ fn a_rust_file_is_left_to_its_base_only_while_its_record_replays() {
             &["src/apart.rs", "src/leaf.rs", "src/lib.rs"][..],
         ),
         (
-            "a missing entry",
+            // No graph here follows that of the base, so nothing tells whether what the
+            // settled pass asked has another answer.
+            "a settled pass over a graph of its own",
             &RUST,
             &parsed,
             &partial,
@@ -3703,6 +3873,37 @@ fn a_rust_file_is_left_to_its_base_only_while_its_record_replays() {
             usize::from(!expected.contains(&"src/lib.rs")),
             "{case}: a file that is not left out states its call"
         );
+    }
+}
+
+/// The rows of a file without a record stand over a graph that follows, until a declaration
+/// it asked for is there.
+#[test]
+fn a_rust_file_with_a_settled_pass_is_left_to_its_base_until_an_edit_concerns_it() {
+    const NOW: [(&str, &str); 3] = [
+        (
+            "src/lib.rs",
+            "mod apart; mod leaf; pub fn root() { leaf::run(); }",
+        ),
+        ("src/leaf.rs", "pub fn more() {} pub fn run() {}"),
+        ("src/apart.rs", "pub fn other() {}"),
+    ];
+    const BEFORE: [(&str, &str); 3] = [NOW[0], ("src/leaf.rs", "pub fn more() {}"), NOW[2]];
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'replay'\nversion = '0.1.0'\n",
+    );
+    let named = std::collections::BTreeSet::new();
+    for (before, expected, found) in [
+        (&NOW, &["src/apart.rs", "src/leaf.rs", "src/lib.rs"][..], 0),
+        (&BEFORE, &["src/apart.rs"][..], 1),
+    ] {
+        let sources: [&[(&str, &str)]; 2] = [before, &NOW];
+        let resolved =
+            resolve_after_settling(("rust", &[MANIFEST]), sources, "src/lib.rs", Some(&named));
+        let left = resolved.left_to_base.iter().map(ProjectPath::as_str);
+        assert_eq!(left.collect::<Vec<_>>(), expected);
+        assert_eq!(calls(&resolved, "src/lib.rs").count(), found);
     }
 }
 
@@ -4236,7 +4437,7 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
 
     let with_leaf = [BASE[0], BASE[1], LEAF];
     let mut added_keys = keys.clone();
-    added_keys.push(crate::test_capture::digest(LEAF.1));
+    added_keys.push(crate::test_capture::captured_key(LEAF.1));
     let (current, replay) = resolve(
         &with_leaf,
         &parse_sources_with_keys(&with_leaf, &added_keys),

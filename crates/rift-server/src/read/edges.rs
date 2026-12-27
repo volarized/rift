@@ -299,28 +299,9 @@ fn edge_error(reason: SymbolUnavailableReason, request: &SymbolCandidatesParams)
     )
 }
 
-/// The target `row` names outside the project, with the package or runtime that owns it.
-fn external_target(
-    row: rift_analysis::StaticUse<'_>,
-) -> Option<(
-    rift_protocol::identity::SymbolAddress,
-    rift_protocol::identity::SymbolAddressNamespace,
-)> {
-    let owner = row.target_owner?;
-    let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
-        return None;
-    };
-    matches!(
-        owner,
-        rift_protocol::identity::SymbolNamespace::Runtime { .. }
-            | rift_protocol::identity::SymbolNamespace::Package { .. }
-    )
-    .then(|| (target, owner.address_namespace()))
-}
-
 impl ReadService {
-    /// The part of [`Self::external_target_owners`] that names a target of `records` without
-    /// a source, looked up by address.
+    /// The owner outside the project, a runtime or a package, of each target of `records`
+    /// without a source, looked up by address.
     #[must_use]
     pub fn external_target_owners_of<'record>(
         &self,
@@ -342,30 +323,16 @@ impl ReadService {
             .collect()
     }
 
-    /// The owner outside the project of each target address that analysis named by syntax:
-    /// a runtime or a package.
+    /// The runtime or package that owns `address`, when a use of the project names it there,
+    /// looked up by address.
     #[must_use]
-    pub fn external_target_owners(
-        &self,
-    ) -> BTreeMap<
-        rift_protocol::identity::SymbolAddress,
-        rift_protocol::identity::SymbolAddressNamespace,
-    > {
-        self.index
-            .static_uses()
-            .filter_map(external_target)
-            .collect()
-    }
-
-    /// The owner [`Self::external_target_owners`] holds for `address`.
-    pub(super) fn external_target_owner(
+    pub fn external_target_owner(
         &self,
         address: &rift_protocol::identity::SymbolAddress,
     ) -> Option<rift_protocol::identity::SymbolAddressNamespace> {
         self.index
-            .static_uses()
-            .filter_map(external_target)
-            .find_map(|(target, owner)| (&target == address).then_some(owner))
+            .external_target_owner(address)
+            .map(rift_protocol::identity::SymbolNamespace::address_namespace)
     }
 
     /// Sets the line of each occurrence, read from the served file that holds it: the line of

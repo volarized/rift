@@ -297,7 +297,7 @@ fn write_hold(
     let settings = ConfigurationState {
         accepted: rift_server::load_configuration_document(&authority_root, document)
             .map_err(std::sync::Arc::new),
-        fingerprint: crate::validation::configuration_fingerprint(&authority_root),
+        file_state: crate::validation::configuration_file_state(&authority_root),
     }
     .server_start_settings()
     .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;

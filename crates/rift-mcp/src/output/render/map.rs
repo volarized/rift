@@ -7,8 +7,9 @@ use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, MapWorktreeSta
 use rift_protocol::read::PathPattern;
 
 use super::facts::{quoted_value, wire_name};
-use super::layout::{Sections, counted};
-use crate::output::text::{TextError, TextWriter};
+use super::layout::{Sections, aligned_rows, counted};
+use super::symbol::indented;
+use crate::output::text::{TextError, TextWriter, visible};
 
 /// How many of the most used symbols the text names. The JSON body holds every symbol.
 const MOST_REFERENCED_SHOWN: usize = 20;
@@ -17,10 +18,7 @@ const MOST_REFERENCED_SHOWN: usize = 20;
 pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), TextError> {
     out.raw_line(0, "workspace map")?;
     let mut older = Vec::new();
-    {
-        let mut sections = Sections::new(out);
-        worktree_lines(&mut sections, &mut older, map)?;
-    }
+    worktree_lines(out, &mut older, map)?;
     worktree_note(out, &older, map.worktree_limit)?;
     let mut sections = Sections::new(out);
     if !map.languages.is_empty() {
@@ -124,8 +122,9 @@ fn most_referenced_lines(sections: &mut Sections<'_>, map: &WorkspaceMap) -> Res
     Ok(())
 }
 
+/// The worktree rows, with their columns lined up over the whole block.
 fn worktree_lines(
-    sections: &mut Sections<'_>,
+    out: &mut TextWriter,
     out_note: &mut Vec<String>,
     map: &WorkspaceMap,
 ) -> Result<(), TextError> {
@@ -147,7 +146,11 @@ fn worktree_lines(
     } else {
         String::new()
     };
-    sections.open(&format!("worktrees ({indexed}/{total} indexed{newest})"))?;
+    out.raw_line(
+        0,
+        &format!("worktrees ({indexed}/{total} indexed{newest}):"),
+    )?;
+    let mut rows = Vec::with_capacity(total);
     for (position, worktree) in map.worktrees.iter().enumerate() {
         let branch = worktree.branch.as_deref().unwrap_or("detached");
         let head = worktree.head.as_deref().unwrap_or("-");
@@ -162,13 +165,22 @@ fn worktree_lines(
             }
             MapWorktreeState::NotIndexed => "not indexed".to_owned(),
         };
-        sections.entry(
-            0,
-            &format!(
-                "context: {} | {} | {branch} | HEAD {head} | {state}",
-                worktree.context, worktree.folder,
-            ),
-        )?;
+        let cells = [
+            format!("context: {}", worktree.context),
+            worktree.folder.clone(),
+            branch.to_owned(),
+            format!("HEAD {head}"),
+            state,
+        ];
+        rows.push(
+            cells
+                .iter()
+                .map(|cell| Some(visible(cell).into_owned()))
+                .collect::<Vec<_>>(),
+        );
+    }
+    for line in aligned_rows(&rows) {
+        indented(out, 1, &line)?;
     }
     Ok(())
 }

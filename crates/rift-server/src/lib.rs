@@ -7,6 +7,7 @@ mod dependency;
 mod embedded;
 mod engine;
 mod engine_read;
+mod file_lines;
 mod history;
 mod history_fill;
 mod map;
@@ -41,10 +42,11 @@ pub use history_fill::{
     AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
 };
 pub use read::{
-    CandidateEdgeProjection, CapturedEdge, CapturedEdges, DependencyContextState,
-    DependencyHolders, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ProjectUse,
-    ReadService, ReadServiceBuild, RetainedViewLimits, SourceStateSelection, SymbolPresence,
-    accept_page, accepted_limit, accepted_max_results, page_candidate_edges,
+    AddressEdges, AddressUses, CandidateEdgeProjection, CapturedEdge, CapturedEdges,
+    DependencyContextState, DependencyHolders, InventoryCoverage, LocalSymbolViewInput,
+    LocalSymbolViews, NamedFacts, ProjectUse, ReadService, ReadServiceBuild, RetainedViewLimits,
+    SourceStateSelection, SymbolPresence, accept_page, accepted_limit, accepted_max_results,
+    page_candidate_edges,
 };
 
 pub use recommendations::{LspRecommendation, LspRecommendationInputs, LspRecommendationStatus};

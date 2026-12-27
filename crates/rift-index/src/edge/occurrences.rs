@@ -61,6 +61,15 @@ fn look(position: usize, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), Pu
     Ok(())
 }
 
+/// Reads the uses of one captured language: the language, the syntax provider, and the members
+/// the uses bind through.
+type ReadUses<'read> = dyn Fn(
+        rift_syntax::ShippedLanguage,
+        &ProviderId,
+        &mut reached::ReachedMembers<'_>,
+    ) -> Result<Vec<Use>, SymbolUnavailableReason>
+    + 'read;
+
 impl crate::WorkspaceIndex {
     /// Located contribution edges from the resolved overlay and its visible base files.
     fn occurrence_edges(&self) -> Box<dyn Iterator<Item = &rift_provider::NormalizedEdge> + '_> {
@@ -114,6 +123,78 @@ impl crate::WorkspaceIndex {
         context: &LocalContext,
         targets: &[SymbolAddress],
     ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        self.adjacent_records(context, targets, TraversalDirection::In)
+    }
+
+    /// The records of every captured use that one of `addresses` owns, or that reaches one of
+    /// them, by `direction`, as [`Self::occurrence_records`] holds them. It reads the files
+    /// that state those uses alone, each once for all `addresses`.
+    ///
+    /// # Errors
+    /// Refuses unreadable metadata of a declaration these uses bind through and a context of
+    /// another owner.
+    pub fn adjacent_records(
+        &self,
+        context: &LocalContext,
+        addresses: &[SymbolAddress],
+        direction: TraversalDirection,
+    ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let named = addresses.iter().cloned().collect::<BTreeSet<_>>();
+        let outgoing = direction == TraversalDirection::Out;
+        let mut records = self.read_records(context, &|language, syntax, members| {
+            let declared = self
+                .declared_candidates(language, named.clone())
+                .map_err(|_| SymbolUnavailableReason::ReadFailed)?
+                .in_local_context(context)
+                .map_err(|_| SymbolUnavailableReason::Selection)?;
+            let reach = reached::Reach::new(
+                members,
+                declared.contributions(),
+                named.iter().cloned(),
+                (outgoing, !outgoing),
+            )?;
+            let units = reach.units(self);
+            let mut rows = reached::ReachedUses::read(self, &units, syntax.clone());
+            rows.taken(&reach, members).map_err(PublicationEnd::reason)
+        })?;
+        records.retain(|record| {
+            if outgoing {
+                let owner = record.owner.as_ref();
+                owner.is_some_and(|owner| named.contains(&owner.candidate.owner))
+            } else {
+                named.contains(&record.target.candidate.owner)
+            }
+        });
+        Ok(records)
+    }
+
+    /// The records of every captured use the file `unit` states, as
+    /// [`Self::occurrence_records`] holds them, read from that file alone.
+    ///
+    /// # Errors
+    /// Refuses unreadable metadata of a declaration these uses bind through and a context of
+    /// another owner.
+    pub fn unit_records(
+        &self,
+        context: &LocalContext,
+        unit: &SourceUnitId,
+    ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
+        let units = BTreeSet::from([unit.clone()]);
+        self.read_records(context, &|_, syntax, members| {
+            let mut rows = reached::ReachedUses::read(self, &units, syntax.clone());
+            rows.every(members).map_err(PublicationEnd::reason)
+        })
+    }
+
+    /// The records of the uses `read` binds through the members of each captured language.
+    fn read_records(
+        &self,
+        context: &LocalContext,
+        read: &ReadUses<'_>,
+    ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
         accept_owner(self.namespace(), context)?;
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
             .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
@@ -123,31 +204,12 @@ impl crate::WorkspaceIndex {
         let revision = provider.revision().get();
         let mut records = Vec::new();
         for language in self.captured_languages().into_values() {
-            let mut members = reached::ReachedMembers::new(self, &language, context, true)?;
             let shipped = rift_syntax::ShippedLanguage::of(&language)
                 .ok_or(SymbolUnavailableReason::NoResultsFound)?;
-            let named = targets.iter().cloned().collect::<BTreeSet<_>>();
-            let declared = self
-                .declared_candidates(shipped, named.clone())
-                .map_err(|_| SymbolUnavailableReason::ReadFailed)?
-                .in_local_context(context)
-                .map_err(|_| SymbolUnavailableReason::Selection)?;
-            let reach =
-                reached::Reach::new(&mut members, declared.contributions(), named, (false, true))?;
-            let units = reach.units(self);
-            let mut rows = reached::ReachedUses::read(self, &units, syntax.clone());
-            for found in rows
-                .taken(&reach, &mut members)
-                .map_err(PublicationEnd::reason)?
-            {
+            let mut members = reached::ReachedMembers::new(self, &language, context)?;
+            for found in read(shipped, &syntax, &mut members)? {
                 if found.binds_member() {
-                    records.extend(
-                        members
-                            .members()
-                            .records(&found, revision)
-                            .into_iter()
-                            .filter(|record| targets.contains(&record.target.symbol)),
-                    );
+                    records.extend(members.members().records(&found, revision));
                 }
             }
         }
@@ -274,8 +336,8 @@ impl crate::WorkspaceIndex {
                     "the candidates of this language are unavailable, so the read is refused"
                 );
             })?;
-        // A local declaration is the target of its own uses here, where a candidate read
-        // reaches it through its callable.
+        // A local declaration is the target of its own uses here, where a flow reaches it
+        // through its callable.
         members.locals.clear();
         Ok(members)
     }
@@ -334,9 +396,8 @@ impl crate::WorkspaceIndex {
             contested: None,
             complete: calls_complete(self)?,
         };
-        let mut members =
-            reached::ReachedMembers::new(self, &request.fqdn.language(), context, false)?
-                .cancelled_by(cancelled);
+        let mut members = reached::ReachedMembers::new(self, &request.fqdn.language(), context)?
+            .cancelled_by(cancelled);
         let reach = reached::Reach::new(
             &mut members,
             selected.iter(),
@@ -383,7 +444,7 @@ impl crate::WorkspaceIndex {
 
 /// Admitted candidate members of one language in one read context: by coordinate, enclosing
 /// scope, logical owner and provider member. Publication and flow evidence bind every use
-/// through the same members.
+/// through the same members, except that a flow alone keeps `locals`.
 pub(crate) struct OccurrenceMembers {
     contributions: Vec<CandidateContribution>,
     coordinates: Vec<Coordinate>,
@@ -391,6 +452,8 @@ pub(crate) struct OccurrenceMembers {
     scopes: Owners,
     by_owner: BTreeMap<SymbolAddress, Vec<usize>>,
     by_reference: BTreeMap<ContributionReference, Vec<usize>>,
+    /// The outermost callable around each declaration inside one. While a declaration is held
+    /// here, its uses reach that callable at the scope of the declaration.
     locals: BTreeMap<Coordinate, Coordinate>,
 }
 
@@ -1413,8 +1476,9 @@ mod tests {
         directions: &[TraversalDirection],
     ) -> BTreeSet<String> {
         let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID).expect("provider");
-        let members =
-            OccurrenceMembers::new(index, &request.fqdn.language(), context).expect("members");
+        let members = index
+            .record_members(&request.fqdn.language(), context)
+            .expect("members");
         let mut uses = Vec::new();
         let mut repeats = BTreeMap::new();
         for row in index.static_uses() {
@@ -1529,6 +1593,28 @@ mod tests {
         let few = bound(2);
         assert!(few.0 > 0 && few.1 > 0, "{few:?}");
         assert_eq!(bound(40), few);
+    }
+
+    #[test]
+    fn records_at_an_address_bind_its_uses_and_no_other() {
+        for direction in [TraversalDirection::Out, TraversalDirection::In] {
+            let bound = |others| {
+                let (index, _root) = used_beside(others);
+                reached::BOUND.with(|bound| bound.set((0, 0)));
+                let read = index
+                    .adjacent_records(
+                        &context_of("lib.mjs"),
+                        &[asked("lib#target").fqdn, asked("lib#Held/run").fqdn],
+                        direction,
+                    )
+                    .expect("records");
+                assert!(!read.is_empty());
+                reached::BOUND.with(std::cell::Cell::get)
+            };
+            let few = bound(2);
+            assert!(few.0 > 0 && few.1 > 0, "{few:?}");
+            assert_eq!(bound(40), few, "{direction:?}");
+        }
     }
 
     #[test]

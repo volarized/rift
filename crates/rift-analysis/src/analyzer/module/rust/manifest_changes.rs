@@ -115,7 +115,7 @@ mod tests {
             .iter()
             .map(|(path, text)| {
                 let path = ProjectPath::new(*path).expect("manifest path");
-                (path, *text, crate::test_capture::digest(text))
+                (path, *text, crate::test_capture::captured_key(text))
             })
             .collect::<Vec<_>>();
         let sources = captured

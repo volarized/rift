@@ -20,7 +20,7 @@ use rift_protocol::documentation::{
     DocumentationWarningKind,
 };
 use rift_protocol::read::{
-    Language, ProjectPath, SourceKind, SourceLocationKind, SymbolAddress, SymbolOrigin, TextRange,
+    Language, ProjectPath, SourceKind, SourceLocationKind, SymbolOrigin, TextRange,
 };
 use rift_ranking::{
     DocumentFields, DocumentKind, IndexDocument, SearchableField as RankingField, identifier_terms,
@@ -384,10 +384,7 @@ impl ReadableIdentity {
         if owners.any(|other| other != identity_owner) {
             return None;
         }
-        let symbol = DocumentationSymbol::new(
-            SymbolAddress::parse(canonical.as_str()).expect("canonical symbol address"),
-            identity_owner,
-        );
+        let symbol = DocumentationSymbol::new(canonical.clone(), identity_owner);
         let (identity_owner, language) = symbol.scope();
         Some(Self {
             canonical: canonical.clone(),
@@ -766,10 +763,10 @@ fn decode_notebooks(
         selection.format(path.as_str()) == Some(DocumentationSourceFormat::Notebook)
     }) {
         let identity = project_namespace(path, None);
-        let digest = file.file_key();
+        let file_key = file.file_key();
         if let Some(previous) = previous
             .and_then(|notebooks| notebooks.get(path))
-            .filter(|notebook| &notebook.file_key == digest)
+            .filter(|notebook| &notebook.file_key == file_key)
         {
             notebooks.insert(path.clone(), previous.clone());
             if let NotebookOutcome::Omitted(kind) = previous.outcome.as_ref() {
@@ -782,7 +779,7 @@ fn decode_notebooks(
                 notebooks.insert(
                     path.clone(),
                     HeldNotebook {
-                        file_key: digest.clone(),
+                        file_key: file_key.clone(),
                         outcome: Arc::new(NotebookOutcome::Decoded(notebook)),
                     },
                 );
@@ -794,7 +791,7 @@ fn decode_notebooks(
                 notebooks.insert(
                     path.clone(),
                     HeldNotebook {
-                        file_key: digest.clone(),
+                        file_key: file_key.clone(),
                         outcome: Arc::new(NotebookOutcome::Omitted(kind)),
                     },
                 );
@@ -988,7 +985,7 @@ impl<'source> DeclarationFacts<'source> {
     fn new(
         file: &'source IndexedFile,
         symbol: &'source rift_syntax::SyntaxSymbol,
-        identity: SymbolAddress,
+        identity: rift_protocol::identity::SymbolAddress,
     ) -> Self {
         Self::from_source(
             file.path(),

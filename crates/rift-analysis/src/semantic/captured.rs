@@ -267,6 +267,9 @@ pub struct PreparedProjectSemantics<'source> {
     rust_module_cache: Option<Arc<RustModuleCache>>,
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
     python_module_cache: Option<Arc<PythonModuleCache>>,
+    placed_tree: Option<PlacedTree>,
+    #[cfg(test)]
+    placed_files: usize,
     held_definitions: Option<HeldDefinitions>,
 }
 
@@ -275,6 +278,18 @@ type HeldDefinitions = (
     Weak<rift_provider::PublicationSet>,
     Arc<super::owners::UnitDefinitions>,
 );
+
+/// What a build does with the uses its files state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StaticPass {
+    /// It resolves them.
+    Run,
+    /// It leaves them to the build that lays these files over the rest of their tree. The
+    /// result keeps what that build takes from it.
+    Beneath,
+    /// It leaves them to the publication that holds every source.
+    Deferred,
+}
 
 impl PreparedProjectSemantics<'_> {
     /// Removes contribution refusals before the caller retries admission.
@@ -288,7 +303,7 @@ impl PreparedProjectSemantics<'_> {
     ///
     /// Returns a typed error when graph validation fails.
     pub fn build(self, previous: Option<&NormalizedGraph>) -> Result<BuiltSemantics, RiftError> {
-        self.build_with(previous, true, None)
+        self.build_with(previous, StaticPass::Run, None)
     }
 
     /// Builds with reusable per-file facts from a durable repository generation.
@@ -302,7 +317,24 @@ impl PreparedProjectSemantics<'_> {
         previous: Option<&NormalizedGraph>,
         artifacts: &StaticReplaySource<'_>,
     ) -> Result<BuiltSemantics, RiftError> {
-        self.build_with(previous, true, Some(artifacts))
+        self.build_with(previous, StaticPass::Run, Some(artifacts))
+    }
+
+    /// Builds the declarations of the files that differ from a base, for the build that
+    /// resolves the uses of the whole tree with this one as its module preparation.
+    ///
+    /// These files alone cannot answer a use that reaches the rest of the tree, so the
+    /// result states no use. It holds the admitted sources, so that the next build takes
+    /// their rows without admitting them again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when graph validation fails.
+    pub fn build_declarations(
+        self,
+        previous: Option<&NormalizedGraph>,
+    ) -> Result<BuiltSemantics, RiftError> {
+        self.build_with(previous, StaticPass::Beneath, None)
     }
 
     /// Builds semantic adjacency for a source inventory that is still growing, leaving
@@ -320,13 +352,13 @@ impl PreparedProjectSemantics<'_> {
         self,
         previous: Option<&NormalizedGraph>,
     ) -> Result<BuiltSemantics, RiftError> {
-        self.build_with(previous, false, None)
+        self.build_with(previous, StaticPass::Deferred, None)
     }
 
     fn build_with(
         self,
         previous: Option<&NormalizedGraph>,
-        resolve_static: bool,
+        pass: StaticPass,
         artifacts: Option<&StaticReplaySource<'_>>,
     ) -> Result<BuiltSemantics, RiftError> {
         let admitted_all = self.admitted_all();
@@ -354,13 +386,13 @@ impl PreparedProjectSemantics<'_> {
         let cargo_manifests = self.cargo_manifests;
         let input = self.input.with_cargo_manifests(&cargo_manifests);
         let static_inputs =
-            resolve_static.then_some((sources.as_slice(), shared.as_slice(), &input));
+            (pass == StaticPass::Run).then_some((sources.as_slice(), shared.as_slice(), &input));
         let source_publication = self
             .held_definitions
             .as_ref()
             .map(|(held, _)| Weak::clone(held));
         let mut prepared = self.prepared;
-        if resolve_static && admitted_all {
+        if pass != StaticPass::Deferred && admitted_all {
             let known = self
                 .held_definitions
                 .and_then(|(publication, definitions)| {
@@ -392,7 +424,12 @@ impl PreparedProjectSemantics<'_> {
         built.semantics.rust_module_cache = self.rust_module_cache;
         built.semantics.typescript_module_cache = self.typescript_module_cache;
         built.semantics.python_module_cache = self.python_module_cache;
-        if !resolve_static && admitted_all {
+        built.semantics.placed_tree = self.placed_tree;
+        #[cfg(test)]
+        {
+            built.semantics.placed_files = self.placed_files;
+        }
+        if pass == StaticPass::Deferred && admitted_all {
             built.semantics.defer_static_resolution(&sources);
         }
         let graph = &built.semantics.graph;
@@ -400,30 +437,17 @@ impl PreparedProjectSemantics<'_> {
             .as_ref()
             .and_then(|held| graph.carried_units_from(held));
         trace_admission(graph, &self.admitted, moved.map_or(0, BTreeSet::len));
-        if resolve_static && admitted_all {
+        if pass != StaticPass::Deferred && admitted_all {
             built.semantics.captured_sources.owner = Some(self.input.namespace().clone());
             built.semantics.captured_sources.resolved_modules =
                 resolved_modules(&placements, &self.shared);
-            for (((document, placement), admission), generated) in self
-                .documents
-                .iter()
-                .zip(placements)
-                .zip(self.admitted)
-                .zip(self.generated)
-            {
-                built.semantics.captured_sources.files.insert(
-                    document.path().clone(),
-                    AdmittedSource {
-                        facts: Arc::downgrade(document.syntax_facts()),
-                        generated,
-                        carried: admission.held.is_some()
-                            && moved.is_some_and(|units| !units.contains(placement.unit())),
-                        placement,
-                        primary: admission.primary,
-                        rows: admission.rows,
-                    },
-                );
-            }
+            built.semantics.captured_sources.files = admitted_files(
+                &self.documents,
+                placements,
+                self.admitted,
+                self.generated,
+                moved,
+            );
         }
         Ok(built)
     }
@@ -606,6 +630,13 @@ impl WorkspaceSemantics {
         let prior_sources = placed_before
             .map(|previous| &previous.captured_sources)
             .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));
+        // A file the overlay holds has other facts than in the base. What was made for it is
+        // held by the build of the overlay's own files, this one's or the last one's.
+        let own_sources = input
+            .module_preparation()
+            .or(previous)
+            .map(|prior| &prior.captured_sources)
+            .filter(|sources| sources.owner.as_ref() == Some(input.namespace()));
         let rows = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.project_placements",
@@ -621,7 +652,7 @@ impl WorkspaceSemantics {
                             .and_then(|prior| prior.static_resolution.replay.as_deref()),
                         namespace: typescript.as_deref(),
                     },
-                    prior_sources,
+                    (prior_sources, own_sources),
                 )
             }
         )?;
@@ -658,12 +689,20 @@ impl WorkspaceSemantics {
                 .map(|prior| &prior.cargo_manifests),
             &input,
         );
-        let modules = Self::placed_modules(
-            &input.with_cargo_manifests(&cargo_manifests),
-            documents,
-            previous,
-            placed_before,
-        )?;
+        let placed_already = rift_tracing::traced!(
+            component = "analysis",
+            operation = "analysis.placed_tree",
+            { PlacedModules::of_same_tree(&input, documents) }
+        );
+        let modules = match placed_already {
+            Some(modules) => modules,
+            None => Self::placed_modules(
+                &input.with_cargo_manifests(&cargo_manifests),
+                documents,
+                previous,
+                placed_before,
+            )?,
+        };
         let rows = modules.rows;
         let placed = placed_facts(documents, &rows.generated, rows.placements, &rows.shared);
         let held = previous.and_then(Self::held_admission);
@@ -719,11 +758,14 @@ impl WorkspaceSemantics {
             outside_modules: rows.outside_modules,
             rust_crates: rows.rust_crates,
             apart: rows.apart,
+            #[cfg(test)]
+            placed_files: rows.placed_files,
             binding_dependents: modules.binding_dependents,
             cargo_manifests,
             rust_module_cache: modules.rust,
             typescript_module_cache: modules.typescript,
             python_module_cache: modules.python,
+            placed_tree: PlacedTree::of(&input),
             held_definitions: previous.map(Self::own_definitions),
         })
     }
@@ -739,6 +781,35 @@ fn held_placements(
         .into_iter()
         .zip(held)
         .map(|(placement, held)| held.map_or_else(|| Arc::new(placement), Arc::clone))
+        .collect()
+}
+
+/// Each document of a publication as the next build finds it. The units in `moved` have
+/// other rows than the publication the build followed; `None` when it followed none.
+fn admitted_files(
+    documents: &[&IndexedFile],
+    placements: Vec<Arc<DocumentPlacement>>,
+    admitted: Vec<SourceAdmission>,
+    generated: Vec<Option<Arc<rift_syntax::SyntaxFacts>>>,
+    moved: Option<&BTreeSet<rift_core::SourceUnitId>>,
+) -> BTreeMap<rift_core::ProjectPath, AdmittedSource> {
+    documents
+        .iter()
+        .zip(placements)
+        .zip(admitted)
+        .zip(generated)
+        .map(|(((document, placement), admission), generated)| {
+            let source = AdmittedSource {
+                facts: Arc::downgrade(document.syntax_facts()),
+                generated,
+                carried: admission.held.is_some()
+                    && moved.is_some_and(|units| !units.contains(placement.unit())),
+                placement,
+                primary: admission.primary,
+                rows: admission.rows,
+            };
+            (document.path().clone(), source)
+        })
         .collect()
 }
 
@@ -847,13 +918,16 @@ fn placed_facts<'a>(
 }
 
 /// Places `documents` with what `namespace` prepared over the `tree` they are a part of.
+///
+/// `previous` is what the tree was placed in before, the base for an overlay. `own` is the
+/// last build of these documents: a file neither changed keeps the facts made for it.
 fn project_placements(
     input: &ModulePlacementInput<'_>,
     (documents, tree): (&[&IndexedFile], &[&IndexedFile]),
     selected: &[SelectedFile<'_>],
     namespace: &mut crate::analyzer::module::PreparedModule,
     capture: crate::static_resolution::ReexportCapture<'_>,
-    previous: Option<&AdmittedSources>,
+    (previous, own): (Option<&AdmittedSources>, Option<&AdmittedSources>),
 ) -> Result<ProjectPlacements, RiftError> {
     let invalid = || errors::analysis::package_input_identity_invalid().error();
     let physical = tree
@@ -909,9 +983,9 @@ fn project_placements(
         let path = document.path().as_str();
         generated.push(namespace.rust_macro_items.remove(path).map(|items| {
             let facts = document.syntax().clone().with_rust_macro_items(items);
-            previous
-                .and_then(|prior| prior.files.get(document.path()))
-                .and_then(|held| held.generated_as(document, &facts))
+            let held = previous.into_iter().chain(own);
+            held.filter_map(|prior| prior.files.get(document.path()))
+                .find_map(|held| held.generated_as(document, &facts))
                 .map_or_else(|| Arc::new(facts), Arc::clone)
         }));
         shared.extend(
@@ -936,6 +1010,8 @@ fn project_placements(
         outside_modules,
         rust_crates,
         apart,
+        #[cfg(test)]
+        placed_files: tree.len(),
     })
 }
 
@@ -951,6 +1027,10 @@ pub(super) struct RowsApart {
 }
 
 impl RowsApart {
+    fn holds(&self, path: &rift_core::ProjectPath) -> bool {
+        self.placed.contains(path) || self.published.contains(path)
+    }
+
     /// Compares `placements`, those of the files of `tree`, with the ones `base` holds in
     /// `previous`.
     ///
@@ -995,6 +1075,110 @@ impl RowsApart {
     }
 }
 
+/// The tree in which a build placed its documents: what the preparation of the modules
+/// reads of it, and the base the placements were compared with. The limits, the import roots
+/// and the Rust target are read as well: both builds of an overlay get the same ones.
+#[derive(Debug)]
+pub(super) struct PlacedTree {
+    files: Vec<PlacedFile>,
+    context: Vec<(rift_core::ProjectPath, rift_core::FileKey)>,
+    /// `None` when nothing observed the build paths, which is not the same as no path.
+    build_paths:
+        Option<BTreeMap<rift_protocol::read::ProjectPath, Option<crate::ArchiveMemberKind>>>,
+    base: Weak<rift_provider::PublicationSet>,
+}
+
+/// One file of a placed tree: its path, its identity and its facts.
+type PlacedFile = (
+    rift_core::ProjectPath,
+    rift_core::FileKey,
+    Weak<rift_syntax::SyntaxFacts>,
+);
+
+impl PlacedTree {
+    /// The tree of `input`; `None` for a build whose documents are the whole of it, and
+    /// for one with a text no identity names.
+    fn of(input: &ModulePlacementInput<'_>) -> Option<Self> {
+        let tree = input.tree()?;
+        let context = input
+            .context_sources()
+            .iter()
+            .map(|source| Some((source.path().clone(), source.identity()?.clone())))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            files: tree
+                .documents
+                .iter()
+                .map(|document| {
+                    let facts = Arc::downgrade(document.syntax_facts());
+                    (document.path().clone(), document.file_key().clone(), facts)
+                })
+                .collect(),
+            context,
+            build_paths: input.build_paths().cloned(),
+            base: Arc::downgrade(tree.base.graph.publications()),
+        })
+    }
+
+    /// Whether `documents` with the texts and the build paths of `input` are this tree. A
+    /// file is the same one under the same identity and facts, a text under the same identity.
+    fn is_of(&self, input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -> bool {
+        let context = input.context_sources();
+        self.files.len() == documents.len()
+            && self.context.len() == context.len()
+            && self
+                .files
+                .iter()
+                .zip(documents)
+                .all(|((path, identity, facts), document)| {
+                    path == document.path()
+                        && identity == document.file_key()
+                        && std::ptr::eq(facts.as_ptr(), Arc::as_ptr(document.syntax_facts()))
+                })
+            && self
+                .context
+                .iter()
+                .zip(context)
+                .all(|((path, identity), source)| {
+                    path == source.path() && Some(identity) == source.identity()
+                })
+            && self.build_paths.as_ref() == input.build_paths()
+    }
+
+    pub(super) fn retained_size<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let lists = self
+            .files
+            .capacity()
+            .saturating_mul(std::mem::size_of::<PlacedFile>())
+            .saturating_add(self.context.capacity().saturating_mul(std::mem::size_of::<(
+                rift_core::ProjectPath,
+                rift_core::FileKey,
+            )>()))
+            .saturating_add(rift_protocol::btree_material_bytes::<
+                rift_protocol::read::ProjectPath,
+                Option<crate::ArchiveMemberKind>,
+            >(
+                self.build_paths.as_ref().map_or(0, BTreeMap::len)
+            ));
+        let mut tracker = tracker;
+        let mut bytes = lists;
+        let paths = self.files.iter().map(|(path, _, _)| path);
+        for path in paths.chain(self.context.iter().map(|(path, _)| path)) {
+            let (held, next) = path.get_heap_size_with_tracker(tracker);
+            bytes = bytes.saturating_add(held);
+            tracker = next;
+        }
+        let identities = self.files.iter().map(|(_, identity, _)| identity);
+        for identity in identities.chain(self.context.iter().map(|(_, identity)| identity)) {
+            let (held, next) = identity.get_heap_size_with_tracker(tracker);
+            bytes = bytes.saturating_add(held);
+            tracker = next;
+        }
+        (bytes, tracker)
+    }
+}
+
 /// The modules of a tree with the placement of each document in them.
 struct PlacedModules {
     rows: ProjectPlacements,
@@ -1002,6 +1186,92 @@ struct PlacedModules {
     rust: Option<Arc<RustModuleCache>>,
     typescript: Option<Arc<TypeScriptModuleCache>>,
     python: Option<Arc<PythonModuleCache>>,
+}
+
+impl PlacedModules {
+    /// The modules of the whole tree of an overlay, when the build of its own files placed
+    /// these very `documents`, texts and build paths over the same base.
+    ///
+    /// That build compared every file of the tree with the base. So a file it does not hold
+    /// and did not find apart lies where the base has it, publishes the same names, and
+    /// takes the same declarations from macros.
+    fn of_same_tree(input: &ModulePlacementInput<'_>, documents: &[&IndexedFile]) -> Option<Self> {
+        let own = input.module_preparation()?;
+        let base = input.overlaid()?.base;
+        let placed = own.placed_tree.as_ref()?;
+        // Without a Rust file no preparation is held, and there is nothing to take from it.
+        let rust = own.rust_module_cache.as_ref();
+        let is_rust = |document: &&IndexedFile| {
+            let language = rift_syntax::ShippedLanguage::of(document.syntax().language());
+            language == Some(rift_syntax::ShippedLanguage::Rust)
+        };
+        if input.tree().is_some()
+            || (rust.is_none() || base.rust_module_cache.is_none()) && documents.iter().any(is_rust)
+            || own.captured_sources.owner.as_ref() != Some(input.namespace())
+            || !std::ptr::eq(placed.base.as_ptr(), Arc::as_ptr(base.graph.publications()))
+            || !placed.is_of(input, documents)
+        {
+            return None;
+        }
+        let mut rows = ProjectPlacements {
+            placements: Vec::with_capacity(documents.len()),
+            shared: Vec::new(),
+            generated: Vec::with_capacity(documents.len()),
+            outside_modules: BTreeSet::new(),
+            rust_crates: BTreeMap::new(),
+            apart: RowsApart::default(),
+            #[cfg(test)]
+            placed_files: 0,
+        };
+        // Where `own` or the base holds each document placed.
+        let held = each_position(documents.len(), |at| {
+            let document = documents[at];
+            let path = document.path();
+            let (holder, source) = match own.captured_sources.files.get(path) {
+                Some(source) => (own, source),
+                None if own.apart.holds(path) => return None,
+                None => (base, base.captured_sources.files.get(path)?),
+            };
+            if !std::ptr::eq(source.facts.as_ptr(), Arc::as_ptr(document.syntax_facts())) {
+                return None;
+            }
+            let unit = source.placement.unit();
+            Some((
+                source.placement.as_ref().clone(),
+                source.generated.clone(),
+                holder.outside_modules.contains(unit),
+                holder.crate_of(unit),
+            ))
+        });
+        for row in held {
+            let (placement, generated, is_outside, name) = row?;
+            if is_outside {
+                rows.outside_modules.insert(placement.unit().clone());
+            }
+            if let Some(name) = name {
+                let name = name.to_owned();
+                rows.rust_crates.insert(placement.unit().clone(), name);
+            }
+            rows.placements.push(placement);
+            rows.generated.push(generated);
+        }
+        for (path, modules) in rust.into_iter().flat_map(|rust| rust.shared_modules()) {
+            let index = documents
+                .binary_search_by(|document| document.path().as_str().cmp(path))
+                .ok()?;
+            let placement = &rows.placements[index];
+            let shared = modules.iter().cloned();
+            rows.shared
+                .extend(shared.map(|module| (index, module.placement(placement))));
+        }
+        Some(Self {
+            rows,
+            binding_dependents: Arc::clone(&own.binding_dependents),
+            rust: rust.map(Arc::clone),
+            typescript: own.typescript_module_cache.clone(),
+            python: own.python_module_cache.clone(),
+        })
+    }
 }
 
 /// Where the namespaces of a tree place the documents of one build.
@@ -1018,6 +1288,9 @@ struct ProjectPlacements {
     rust_crates: BTreeMap<rift_core::SourceUnitId, String>,
     /// The files of the tree whose rows differ from its base's.
     apart: RowsApart,
+    /// How many files of the tree were placed for this build.
+    #[cfg(test)]
+    placed_files: usize,
 }
 
 /// The selected documents, each one an admitted source of the input named once.

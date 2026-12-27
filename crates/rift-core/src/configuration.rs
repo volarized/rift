@@ -8,6 +8,8 @@
 //! reason it passes on [`is_absolute_program`], the classifier acceptance
 //! refuses a configured program with, to the engine launch in `rift-lsp`.
 
+use std::path::{Path, PathBuf};
+
 #[cfg(test)]
 mod project_registration_tests;
 
@@ -33,6 +35,7 @@ pub struct SourceVisibility {
     exclude: Vec<String>,
     force_include: Vec<String>,
     respect_gitignore: bool,
+    pattern_root: Option<PathBuf>,
 }
 
 impl SourceVisibility {
@@ -45,6 +48,7 @@ impl SourceVisibility {
             exclude,
             force_include: Vec::new(),
             respect_gitignore,
+            pattern_root: None,
         }
     }
 
@@ -53,6 +57,27 @@ impl SourceVisibility {
     pub fn with_force_include(mut self, force_include: Vec<String>) -> Self {
         self.force_include = force_include;
         self
+    }
+
+    /// Replaces the patterns a file must match to stay visible.
+    #[must_use]
+    pub fn with_include(mut self, include: Vec<String>) -> Self {
+        self.include = include;
+        self
+    }
+
+    /// Reads every pattern as a path below `root`, a canonical folder at or above the scanned
+    /// one: the workspace whose submodule is scanned.
+    #[must_use]
+    pub fn with_pattern_root(mut self, root: PathBuf) -> Self {
+        self.pattern_root = Some(root);
+        self
+    }
+
+    /// The folder the patterns name paths below, when `scanned` is the scanned folder.
+    #[must_use]
+    pub fn pattern_root<'a>(&'a self, scanned: &'a Path) -> &'a Path {
+        self.pattern_root.as_deref().unwrap_or(scanned)
     }
 
     /// Patterns a file must match to stay visible; empty includes every file.

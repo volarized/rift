@@ -97,7 +97,7 @@ fn filesystem_verifies_status_change_time(_root: &Path) -> bool {
     false
 }
 
-/// Whether a capture of `root` on this platform can reuse recorded digests.
+/// Whether a capture of `root` on this platform can reuse recorded file keys.
 #[cfg(test)]
 pub(crate) fn supports_stat_reuse(root: &Path) -> bool {
     CaptureBoundary::create(root, StatusChangeTime::of(root)).is_some()
@@ -473,13 +473,19 @@ fn capture_path_with(
         ));
     }
     let compared = held.as_ref().map(|record| record.state.clone());
-    if let Some(captured) = last.reusable(
-        path,
-        stat,
-        compared.as_ref(),
-        limits,
-        (proof.boundary, proof.root_identity),
-    ) {
+    // A file that keeps its key under a later read differed from the read before it by its
+    // stat alone, so the earlier verdict tells nothing of a record that holds this stat.
+    let holds_stat = held.as_ref().is_some_and(|record| record.holds(stat));
+    if let Some(captured) = last
+        .reusable(
+            path,
+            stat,
+            compared.as_ref(),
+            limits,
+            (proof.boundary, proof.root_identity),
+        )
+        .filter(|captured| !holds_stat || captured.verdict() != Verdict::Differs)
+    {
         return Ok((captured, false));
     }
     before_open();

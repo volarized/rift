@@ -10,6 +10,7 @@ use super::{
     parsed_query, populate_symbol_lines, resolve_candidate, search_page_limit,
 };
 use crate::engine_read::EngineReferences;
+use crate::file_lines::FileLines;
 
 /// One projected candidate and its original ranking evidence.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -144,6 +145,7 @@ impl ReadService {
             target: params.target,
             payloads: HitPayloads::requested(params),
         };
+        let mut lines = FileLines::default();
         answer.precise = projected_inputs(
             &screen,
             &precise,
@@ -151,6 +153,7 @@ impl ReadService {
             QueryPhase::Precise,
             criteria,
             &mut answer.warnings,
+            &mut lines,
         )?;
         answer.broad = projected_inputs(
             &screen,
@@ -159,6 +162,7 @@ impl ReadService {
             QueryPhase::Broad,
             criteria,
             &mut answer.warnings,
+            &mut lines,
         )?;
         answer.history = projected_inputs(
             &screen,
@@ -167,6 +171,7 @@ impl ReadService {
             QueryPhase::Precise,
             criteria,
             &mut answer.warnings,
+            &mut lines,
         )?;
         if criteria.payloads.source {
             let page_end = usize::try_from(params.page)
@@ -251,6 +256,7 @@ fn projected_inputs(
     phase: QueryPhase,
     criteria: SearchCriteria<'_>,
     warnings: &mut Vec<ReadWarning>,
+    lines: &mut FileLines,
 ) -> Result<Vec<SearchCandidateInput>, RiftError> {
     let inputs = screen.projected(inputs, query, phase)?;
     let mut results = Vec::with_capacity(inputs.len());
@@ -275,7 +281,12 @@ fn projected_inputs(
                 }
             };
             let mut hit = vec![hit];
-            populate_symbol_lines(&mut hit, screen.index, screen.resolution.force_include)?;
+            populate_symbol_lines(
+                &mut hit,
+                screen.index,
+                screen.resolution.force_include,
+                lines,
+            )?;
             if criteria.payloads.source {
                 warnings.extend(super::documentation::populate_sources(
                     &mut hit,

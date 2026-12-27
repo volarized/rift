@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rift_core::ProjectPath;
 
 use super::{
-    Draws, assert_same_uses, project_with_metadata, rust_preparation, source_file, static_outputs,
+    Edits, assert_same_uses, project_with_metadata, rust_preparation, source_file, static_outputs,
 };
 use crate::{IndexedFile, PackageSource, WorkspaceSemantics};
 
@@ -387,7 +387,7 @@ const CHAIN_MANIFESTS: &[&str] = &[
 /// unchanged file keeps its rows from one publication to the next.
 #[test]
 fn a_chain_of_edits_keeps_the_rows_a_whole_preparation_reads() {
-    const LAST_REVISION: u64 = 161;
+    const REVISIONS_MAX: u64 = 129;
     let texts = CHAIN
         .iter()
         .map(|(path, texts)| {
@@ -397,42 +397,39 @@ fn a_chain_of_edits_keeps_the_rows_a_whole_preparation_reads() {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let publish =
-        |manifest: usize, chosen: &[usize], revision, previous: Option<&WorkspaceSemantics>| {
-            let files = texts
-                .iter()
-                .zip(chosen)
-                .filter_map(|(texts, &at)| texts[at].clone())
-                .collect::<Vec<_>>();
-            build(
-                &files,
-                &[("Cargo.toml", CHAIN_MANIFESTS[manifest])],
-                revision,
-                previous,
-            )
-        };
-    let (mut manifest, mut chosen) = (0_usize, vec![0_usize; CHAIN.len()]);
-    let mut draws = Draws(0x2545_F491_4F6C_DD1D);
-    let mut previous = publish(manifest, &chosen, 1, None);
+    let publish = |chosen: &[usize], revision, previous: Option<&WorkspaceSemantics>| {
+        let files = texts
+            .iter()
+            .zip(chosen)
+            .filter_map(|(texts, &at)| texts[at].clone())
+            .collect::<Vec<_>>();
+        let manifest = CHAIN_MANIFESTS[chosen[CHAIN.len()]];
+        build(&files, &[("Cargo.toml", manifest)], revision, previous)
+    };
+    // The text of the manifest stands behind those of the files.
+    let paths = CHAIN.iter().map(|(path, _)| *path);
+    let paths = paths.chain(["Cargo.toml"]).collect::<Vec<_>>();
+    let counts = CHAIN.iter().map(|(_, texts)| texts.len());
+    let mut chosen = vec![0_usize; paths.len()];
+    let mut edits = Edits::new(counts.chain([CHAIN_MANIFESTS.len()]).collect());
+    let mut previous = publish(&chosen, 1, None);
     let (mut kept, mut read) = (0_usize, 0_usize);
-    for revision in 2..=LAST_REVISION {
-        let at = draws.below(CHAIN.len());
-        let (path, texts) = CHAIN[at];
-        chosen[at] = (chosen[at] + 1 + draws.below(texts.len() - 1)) % texts.len();
-        let mut name = format!("revision {revision}: {path} takes text {}", chosen[at]);
-        if draws.below(8) == 0 {
-            manifest =
-                (manifest + 1 + draws.below(CHAIN_MANIFESTS.len() - 1)) % CHAIN_MANIFESTS.len();
-            name.push_str(" beside another manifest");
-        }
-        let warm = publish(manifest, &chosen, revision, Some(&previous));
-        let cold = publish(manifest, &chosen, revision, None);
+    for revision in 2..=REVISIONS_MAX {
+        // A second edit could have a file read again whose rows the first one kept wrongly.
+        let made = edits.make(1, &mut chosen);
+        let name = format!("revision {revision}: {}", Edits::named(&made, &paths));
+        let warm = publish(&chosen, revision, Some(&previous));
+        let cold = publish(&chosen, revision, None);
         assert_equals_cold(&warm, &cold, &name);
         let again = rust_preparation(&warm).read_again(rust_preparation(&previous));
         read += again.len();
         kept += usize::from(!again.contains(&"src/a.rs"));
         previous = warm;
+        if edits.are_all_made() {
+            break;
+        }
     }
+    assert!(edits.are_all_made(), "an edit was not made");
     assert!(read > 0 && kept > 0, "read {read}, kept {kept}");
 }
 

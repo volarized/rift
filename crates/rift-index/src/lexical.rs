@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::ops::Range;
 
+use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rift_core::ProjectPath;
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_protocol::configuration::{
@@ -574,7 +575,7 @@ pub(crate) fn naming_paths(sql: String, paths: &[ProjectPath]) -> toasty::sql::S
 }
 
 /// Deletes every unit filed under `paths`, from both FTS indexes and the typed table
-/// alike, and forgets the digest recorded for each path.
+/// alike, and forgets the file key recorded for each path.
 ///
 /// A write names its paths [`LEXICAL_DELETE_PATHS_MAX`] to a statement, so its statement
 /// count follows the batches it names and never its paths: every statement is one exchange
@@ -620,7 +621,7 @@ async fn delete_units_under(
     Ok(())
 }
 
-/// Deletes every unit, every index entry, and every recorded digest.
+/// Deletes every unit, every index entry, and every recorded file key.
 ///
 /// `'delete-all'` clears an external-content index without reading a typed row, which is
 /// what lets it run before the typed rows go: FTS5 offers it "only with external content
@@ -883,28 +884,47 @@ pub(crate) struct RepositoryLexicalRecord {
     pub(crate) declaration: Option<RepositoryDeclaration>,
 }
 
+/// The records the lexical store writes for `documents`, in their order.
+pub(crate) fn lexical_records(
+    documents: &[IndexDocument],
+) -> Result<Vec<LexicalDocumentRecord>, RiftError> {
+    documents
+        .par_iter()
+        .with_min_len(DOCUMENTS_PER_TASK)
+        .map(|document| Ok(projected_record(document, project_location(document)?)))
+        .collect()
+}
+
+/// Documents one task turns into records at least.
+const DOCUMENTS_PER_TASK: usize = 1024;
+
 /// The same bounded rows the lexical store writes, grouped at path granularity, each
 /// symbol row carrying the facts `declarations` holds for its identity.
 pub(crate) fn repository_lexical_projections(
     documents: &[IndexDocument],
     declarations: &HashMap<String, RepositoryDeclaration>,
 ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
-    let mut files: BTreeMap<ProjectPath, Vec<RepositoryLexicalRecord>> = BTreeMap::new();
-    for document in documents {
-        let path = project_location(document)?;
-        files
-            .entry(path.clone())
-            .or_default()
-            .push(RepositoryLexicalRecord {
+    let records = documents
+        .par_iter()
+        .with_min_len(DOCUMENTS_PER_TASK)
+        .map(|document| {
+            let path = project_location(document)?;
+            let record = RepositoryLexicalRecord {
                 record: projected_record(document, path),
                 declaration: declarations.get(document.identity().as_str()).cloned(),
-            });
+            };
+            Ok((path, record))
+        })
+        .collect::<Result<Vec<_>, RiftError>>()?;
+    let mut files: BTreeMap<&ProjectPath, Vec<RepositoryLexicalRecord>> = BTreeMap::new();
+    for (path, record) in records {
+        files.entry(path).or_default().push(record);
     }
     files
         .into_iter()
         .map(|(path, records)| {
             serde_json::to_vec(&records)
-                .map(|bytes| (path, bytes))
+                .map(|bytes| (path.clone(), bytes))
                 .map_err(|source| errors::index::lexical_storage().source(source).error())
         })
         .collect()
@@ -1236,7 +1256,7 @@ pub struct LexicalChange {
 
 impl LexicalChange {
     /// Builds one change from the paths whose units go and the units that replace them,
-    /// recording no digest.
+    /// recording no file key.
     #[must_use]
     pub fn new(replaced: Vec<ProjectPath>, inserted: Vec<IndexDocument>) -> Self {
         Self {
@@ -1280,7 +1300,7 @@ impl LexicalChange {
     /// This change as consecutive parts, each writing at most `units_max` units and
     /// `bytes_max` content bytes, in replaced-path order.
     ///
-    /// A path's deletion, its units, and its recorded digest always land in one part, so
+    /// A path's deletion, its units, and its recorded file key always land in one part, so
     /// applying the parts in order leaves exactly what applying the whole change leaves,
     /// and a store that stops between two parts holds whole paths alone. A path whose own
     /// units pass either bound takes a part of its own. A unit filed under a path the
@@ -1308,7 +1328,7 @@ impl LexicalChange {
                 unfiled.push(unit);
             }
         }
-        let mut digests: BTreeMap<ProjectPath, LexicalSource> = recorded.into_iter().collect();
+        let mut file_keys: BTreeMap<ProjectPath, LexicalSource> = recorded.into_iter().collect();
         let mut parts = vec![Self::default()];
         let mut room = PartRoom::new(units_max, bytes_max);
         for path in replaced {
@@ -1320,14 +1340,17 @@ impl LexicalChange {
             room.take(&units);
             let last = parts.len() - 1;
             let part = &mut parts[last];
-            part.recorded
-                .extend(digests.remove(&path).map(|digest| (path.clone(), digest)));
+            part.recorded.extend(
+                file_keys
+                    .remove(&path)
+                    .map(|file_key| (path.clone(), file_key)),
+            );
             part.replaced.push(path);
             part.inserted.extend(units);
         }
         let last = parts.len() - 1;
         parts[last].inserted.extend(unfiled);
-        parts[last].recorded.extend(digests);
+        parts[last].recorded.extend(file_keys);
         parts
     }
 
@@ -1444,10 +1467,10 @@ enum DocumentationWrite {
 /// Which stored units one write deletes before it inserts.
 #[derive(Clone, Copy)]
 enum StoredUnits<'a> {
-    /// Every stored unit and recorded digest goes, then these units land.
+    /// Every stored unit and recorded file key goes, then these units land.
     Every(&'a [IndexDocument]),
-    /// The units and digests under the change's replaced paths go, then its units and
-    /// digests land.
+    /// The units and file keys under the change's replaced paths go, then its units and
+    /// file keys land.
     Named(&'a LexicalChange),
 }
 
@@ -1527,7 +1550,7 @@ impl LexicalSearchIndex {
     /// two units share one identity: the previously indexed state stays
     /// fully intact in every refusal case.
     ///
-    /// The replacement records no file digest and stamps no derivation revision, so a
+    /// The replacement records no file key and stamps no derivation revision, so a
     /// later [`Self::recorded_files`] finds nothing it can keep and the next write that
     /// compares against the store replaces this set whole.
     ///
@@ -1576,7 +1599,7 @@ impl LexicalSearchIndex {
         .await
     }
 
-    /// Deletes every unit, every recorded digest, and the documentation metadata, and
+    /// Deletes every unit, every recorded file key, and the documentation metadata, and
     /// stamps no publication under `derivation_revision`.
     ///
     /// A write that finds the stored rows derived under another derivation revision
@@ -1598,11 +1621,11 @@ impl LexicalSearchIndex {
         .await
     }
 
-    /// Applies one change set's documents and digests and stamps `stamp`, in one
+    /// Applies one change set's documents and file keys and stamps `stamp`, in one
     /// transaction, leaving the documentation metadata as it is.
     ///
     /// The transaction deletes every unit filed under a replaced path, inserts the units the
-    /// change derived, records the digests it carries, and stamps the store. Deleting by
+    /// change derived, records the file keys it carries, and stamps the store. Deleting by
     /// path is what makes this incremental: a text file split into chunks files every chunk
     /// under its own path, so one delete reaches all of them.
     ///
@@ -1614,7 +1637,7 @@ impl LexicalSearchIndex {
     ///
     /// # Cancel safety
     ///
-    /// Cancellation before commit leaves the previously indexed units, digests, and stamp
+    /// Cancellation before commit leaves the previously indexed units, file keys, and stamp
     /// fully intact. Cancellation after commit has the same durable result as completion.
     pub async fn apply(
         &self,
@@ -1653,7 +1676,7 @@ impl LexicalSearchIndex {
     /// `None` means no stored row can be kept: the store holds no stamp, or rows another
     /// build, another configuration, or another corpus shape derived. A store whose last
     /// write stopped between its parts answers what those parts recorded, because each
-    /// part recorded its paths' digests in the transaction that wrote their rows.
+    /// part recorded its paths' file keys in the transaction that wrote their rows.
     ///
     /// # Errors
     ///
@@ -1984,6 +2007,16 @@ impl LexicalSearchIndex {
             }
         )
         .await
+    }
+
+    /// Carries the committed pages in the database's write-ahead log over into its file, once
+    /// enough of them wait. It blocks on the file, and neither a write nor a read waits for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the database cannot be opened or written.
+    pub fn carry_log_over(&self) -> Result<(), RiftError> {
+        crate::repository_content::carry_log_over(self.database.path())
     }
 
     /// Runs the full-text ranking as one fusion input, best first.
@@ -2757,7 +2790,7 @@ mod tests {
             assert_eq!(
                 recorded,
                 part.replaced().to_vec(),
-                "a digest travels with its path"
+                "a file key travels with its path"
             );
         }
     }
@@ -2777,7 +2810,7 @@ mod tests {
     fn test_a_split_preserves_replacement_order_and_empty_deletions() {
         let change = fixture_change(&[("z.rs", 2), ("a.rs", 2), ("empty.rs", 0)], 10);
         let expected_units = change.inserted().to_vec();
-        let expected_digests = change.recorded().to_vec();
+        let expected_file_keys = change.recorded().to_vec();
         let parts = change.into_parts_within(2, 1_000);
         assert_eq!(
             part_paths(&parts),
@@ -2795,7 +2828,7 @@ mod tests {
                 .iter()
                 .flat_map(LexicalChange::recorded)
                 .collect::<Vec<_>>(),
-            expected_digests.iter().collect::<Vec<_>>()
+            expected_file_keys.iter().collect::<Vec<_>>()
         );
     }
 
@@ -2807,11 +2840,11 @@ mod tests {
     }
 
     #[test]
-    fn test_units_and_digests_under_no_replaced_path_join_the_last_part() {
+    fn test_units_and_file_keys_under_no_replaced_path_join_the_last_part() {
         let fixture_file_key_1 = rift_core::FileKey::released(
             concat!(
                 module_path!(),
-                "::test_units_and_digests_under_no_replaced_path_join_the_last_part"
+                "::test_units_and_file_keys_under_no_replaced_path_join_the_last_part"
             )
             .to_owned(),
             "1".to_owned(),
@@ -3291,26 +3324,26 @@ mod tests {
     }
 
     #[test]
-    fn test_a_recorded_digest_reads_back_as_the_digest_written() {
+    fn test_a_recorded_file_key_reads_back_as_the_file_key_written() {
         let fixture_file_key_1 = rift_core::FileKey::released(
             concat!(
                 module_path!(),
-                "::test_a_recorded_digest_reads_back_as_the_digest_written"
+                "::test_a_recorded_file_key_reads_back_as_the_file_key_written"
             )
             .to_owned(),
             "1".to_owned(),
             "source".to_owned(),
         );
 
-        let digest = fixture_file_key_1.clone();
+        let file_key = fixture_file_key_1.clone();
         let record = LexicalFileRecord {
             project_path: "src/lib.rs".to_owned(),
-            file_key: serde_json::to_vec(&digest).expect("stored file key"),
+            file_key: serde_json::to_vec(&file_key).expect("stored file key"),
             lexical_context: "read as a page".to_owned(),
         };
         let (path, read) = decode_recorded(record).expect("a raw file identity decodes");
         assert_eq!(path.as_str(), "src/lib.rs");
-        assert_eq!(read, LexicalSource::new(digest, "read as a page"));
+        assert_eq!(read, LexicalSource::new(file_key, "read as a page"));
     }
 
     #[test]

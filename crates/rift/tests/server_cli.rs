@@ -608,12 +608,12 @@ fn tool_request_with_timeout(
     Ok(answer)
 }
 
-fn symbol_request(port: u16, token: &str, name: &str) -> TestResult<String> {
+fn symbol_request(port: u16, token: &str, name: &str, path: &str) -> TestResult<String> {
     mcp_request(
         port,
         token,
         "tools/call",
-        &serde_json::json!({"name": "search", "arguments": query::tool_params(&query::declaration(name, "lib.rs"))?}),
+        &serde_json::json!({"name": "search", "arguments": query::tool_params(&query::declaration(name, path))?}),
     )
 }
 
@@ -1182,7 +1182,7 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
     // Collection starts with the first read of the index, so a search begins the build. Its
     // answer is not read: the restart below ends it.
     let (port, token) = (first.port, first.token.clone());
-    let _search = std::thread::spawn(move || symbol_request(port, &token, "entry").ok());
+    let _search = std::thread::spawn(move || symbol_request(port, &token, "entry", "lib.rs").ok());
 
     // Discovery supplies the total used by the percentage line. Do not wait for a
     // particular percentage: preparation advances between status and config set.
@@ -1602,7 +1602,7 @@ fn direct_http_stays_all_with_text_content_structured_content_and_output_schemas
     );
 
     let result = wait_for(START_POLL_ATTEMPT_COUNT, "a completed symbol read", || {
-        let answer = symbol_request(serving.port, &serving.token, "beacon").ok()?;
+        let answer = symbol_request(serving.port, &serving.token, "beacon", "lib.rs").ok()?;
         let result = answer_body(&answer).ok()?["result"].clone();
         result["structuredContent"].is_object().then_some(result)
     })?;
@@ -3450,7 +3450,7 @@ fn background_start_keeps_listening_and_reads_report_source_file_limit() -> Test
     let deadline = std::time::Instant::now() + START_WAIT_MAX;
     let mut refusal = None;
     while std::time::Instant::now() < deadline {
-        let answer = symbol_request(lock.port, &lock.token, "beacon")?;
+        let answer = symbol_request(lock.port, &lock.token, "beacon", "lib.rs")?;
         let body = answer
             .split_once("\r\n\r\n")
             .ok_or("the MCP response must contain an HTTP body")?
@@ -3657,17 +3657,39 @@ fn status_reports_absent_stale_and_serving_states() -> TestResult {
 fn a_variable_overrides_rift_toml_in_the_started_server() -> TestResult {
     let directory = workspace()?;
     let root = directory.path();
-    fs::write(root.join("deep.rs"), deep_source())?;
+    // A declaration answers under the address its package gives it.
+    fs::write(root.join("Cargo.toml"), harness::RUST_PROJECT_MANIFEST)?;
+    fs::write(root.join("lib.rs"), deep_source())?;
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
 
-    let answer = started_answer_holding(
-        root,
-        &[("RIFT_PROVIDERS_SYNTAX_MAX_DEPTH", "2048")],
-        "deep",
-        "deep.rs",
+    let variables = [("RIFT_PROVIDERS_SYNTAX_MAX_DEPTH", "2048")];
+    require_success(
+        &rift_with_variables(root, &["server", "start"], &variables)?,
+        "start with variables",
     )?;
-    assert!(answer.contains("deep.rs"), "{answer}");
+    let serving = serving_document(root).ok_or("probe must report the started server")?;
+    let declared =
+        serde_json::to_value(query::tool_params(&query::declaration("deep", "lib.rs"))?)?;
+    // A debug build takes seconds to answer from a file nested this deep, so only a server
+    // that hangs reaches the limit of one request.
+    let answer_max = POLL_INTERVAL.saturating_mul(START_POLL_ATTEMPT_COUNT);
+    // The text of a file past the bound answers too; its declaration only once it is parsed.
+    wait_for(
+        START_POLL_ATTEMPT_COUNT,
+        "the declaration of the deep file",
+        || {
+            tool_request_with_timeout(
+                serving.port,
+                &serving.token,
+                "search",
+                &declared,
+                Some(answer_max),
+            )
+            .ok()
+            .filter(|answer| answer.contains("pub fn deep() -> i32"))
+        },
+    )?;
 
     require_success(&rift(root, &["server", "stop"])?, "stop")?;
     failure_window.passed();

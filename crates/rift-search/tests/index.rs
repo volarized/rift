@@ -30,7 +30,7 @@ fn symbol(identity: &str, path: &str, name: &str, signature: &str) -> Fallible<I
     ))
 }
 
-/// The digests an apply records are what the next build compares its files against, so
+/// The file keys an apply records are what the next build compares its files against, so
 /// the store answers them back unchanged, and a clear leaves none for any build to keep.
 #[tokio::test]
 async fn recorded_lexical_files_answer_what_an_apply_recorded_until_a_clear() -> TestResult {
