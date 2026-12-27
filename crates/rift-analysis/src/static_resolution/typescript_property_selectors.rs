@@ -12,86 +12,67 @@ use rift_syntax::{
 use super::javascript::{MemberMode, js_binding};
 use super::{File, Index, StaticOccurrence, StaticResolution, Target, Work, is_declaration_file};
 
-type KeyofMemberCache<'source> =
+/// The members one file has looked up, by the owner's file, its name and the selector.
+pub(super) type KeyofMemberCache<'source> =
     BTreeMap<(&'source str, ByteRange, &'source str), Option<Vec<Target<'source>>>>;
 
-type KeyofRequest<'index, 'source> = (&'index File<'source>, CheckedPropertySelector);
-
+/// The selectors through `keyof` in one file, by what bounds their key.
 #[derive(Default)]
-pub(super) struct KeyofRequests<'index, 'source> {
-    parameters: Vec<KeyofRequest<'index, 'source>>,
-    conditional: Vec<KeyofRequest<'index, 'source>>,
+pub(super) struct KeyofRequests {
+    pub(super) parameters: Vec<CheckedPropertySelector>,
+    pub(super) conditional: Vec<CheckedPropertySelector>,
 }
 
 impl<'source> Index<'source> {
-    pub(super) fn resolve_typescript_property_selectors(
+    /// Records the property selectors of a declaration file, and returns those through
+    /// `keyof` for their own stages.
+    pub(super) fn typescript_property_selectors(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
-    ) -> KeyofRequests<'_, 'source> {
-        let start = result.occurrences.len();
-        let provider = TypeScriptDialect::TypeScript.provider();
+    ) -> KeyofRequests {
         let mut keyof = KeyofRequests::default();
-        for file in self.files.values() {
-            let document = file.document;
-            let facts = document.facts;
-            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
-                || !is_declaration_file(document.path.as_str())
-                || !facts.declaration_syntax_complete()
-                || !document.source.contains(['[', '{'])
-            {
+        let document = file.document;
+        let facts = document.facts;
+        if !file.language.is_some_and(ShippedLanguage::is_typescript)
+            || !is_declaration_file(document.path.as_str())
+            || !facts.declaration_syntax_complete()
+            || !document.source.contains(['[', '{'])
+        {
+            return keyof;
+        }
+        work.charge();
+        let provider = TypeScriptDialect::TypeScript.provider();
+        let selectors = facts.syntax_limits().and_then(|limits| {
+            let source = document.syntax_source();
+            provider.checked_property_selectors(source, limits).ok()
+        });
+        for selector in selectors.into_iter().flatten() {
+            if let CheckedPropertySelector::KeyofIndexedAccess { proof, .. } = selector {
+                match proof {
+                    CheckedKeyofBound::Parameter => &mut keyof.parameters,
+                    CheckedKeyofBound::TrueBranch { .. } => &mut keyof.conditional,
+                }
+                .push(selector);
                 continue;
             }
             work.charge();
-            let Some(limits) = facts.syntax_limits() else {
-                continue;
-            };
-            let source = document.syntax_source();
-            let Ok(selectors) = provider.checked_property_selectors(source, limits) else {
-                continue;
-            };
-            for selector in selectors {
-                if let CheckedPropertySelector::KeyofIndexedAccess { proof, .. } = selector {
-                    match proof {
-                        CheckedKeyofBound::Parameter => &mut keyof.parameters,
-                        CheckedKeyofBound::TrueBranch { .. } => &mut keyof.conditional,
-                    }
-                    .push((file, selector));
-                    continue;
-                }
-                work.charge();
-                result.record(self.checked_property_selector(file, selector, work));
-            }
+            result.record(self.checked_property_selector(file, selector, work));
         }
-        result.typescript_property_selector_start =
-            (result.occurrences.len() != start).then_some(start);
         keyof
     }
 
-    pub(super) fn resolve_keyof_members(
+    /// Records the members that the `keyof` selectors `requests` of `using` can name.
+    pub(super) fn typescript_keyof_members(
         &self,
-        requests: KeyofRequests<'_, 'source>,
-        work: &mut Work,
-        result: &mut StaticResolution,
-    ) {
-        let start = result.occurrences.len();
-        let mut cache = KeyofMemberCache::new();
-        self.record_keyof_members(requests.parameters, &mut cache, work, result);
-        let conditional = result.occurrences.len();
-        self.record_keyof_members(requests.conditional, &mut cache, work, result);
-        result.typescript_keyof_member_start = (conditional != start).then_some(start);
-        result.typescript_conditional_keyof_member_start =
-            (result.occurrences.len() != conditional).then_some(conditional);
-    }
-
-    fn record_keyof_members(
-        &self,
-        requests: Vec<KeyofRequest<'_, 'source>>,
+        using: &File<'source>,
+        requests: Vec<CheckedPropertySelector>,
         cache: &mut KeyofMemberCache<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        for (using, selector) in requests {
+        for selector in requests {
             let CheckedPropertySelector::KeyofIndexedAccess {
                 owner,
                 bound,

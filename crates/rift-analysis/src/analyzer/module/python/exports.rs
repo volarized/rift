@@ -7,43 +7,61 @@ use rift_protocol::index::python_identifier_is_valid;
 use rift_syntax::{ShippedLanguage, SyntaxExportBinding, SyntaxExportKind};
 
 use super::super::{ExportBinding, PreparedModule, SelectedFile, typescript};
-use crate::{ModulePlacementInput, PackageImportRoot, PackageSource};
+use super::cache::FileModule;
+use crate::{ModulePlacementInput, PackageSource};
 
 type Target<'source> = (&'source [String], &'source str);
 type Definition = (SymbolAddress, String, String);
 
-struct PythonReexport<'source> {
-    path: &'source str,
-    binding: &'source SyntaxExportBinding,
-    module: Vec<String>,
+/// One name a file re-exports, with what the file itself decides about it.
+#[derive(Debug)]
+pub(in crate::analyzer::module) struct Reexport {
+    binding: SyntaxExportBinding,
     name: String,
     target_module: Vec<String>,
     target_name: String,
+    /// The address of the alias at the importing module, when one spells it.
+    identity: Option<SymbolAddress>,
 }
 
-fn established_module(
+impl Reexport {
+    pub(super) fn retained<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        use get_size2::GetSize as _;
+        let (binding, tracker) = self.binding.get_heap_size_with_tracker(tracker);
+        let (target, tracker) = self.target_module.get_heap_size_with_tracker(tracker);
+        let (identity, tracker) = self.identity.get_heap_size_with_tracker(tracker);
+        (
+            [
+                binding,
+                target,
+                identity,
+                self.name.capacity(),
+                self.target_name.capacity(),
+            ]
+            .into_iter()
+            .fold(0usize, usize::saturating_add),
+            tracker,
+        )
+    }
+}
+
+/// One re-export with the path and the module of its file.
+type Request<'files> = (&'files str, &'files [String], &'files Reexport);
+
+/// The module Python imports can name a captured file by, from its own `anchors`.
+pub(super) fn established_module(
     file: &SelectedFile<'_>,
-    captured: &BTreeMap<&str, PackageSource<'_>>,
-    prepared: &PreparedModule,
+    source: PackageSource<'_>,
+    anchors: &BTreeMap<String, SymbolAddress>,
 ) -> Option<Vec<String>> {
-    let syntax = file.syntax;
-    if syntax.language() != &ShippedLanguage::Python.language() {
-        return None;
-    }
-    // Selection proves the file is the captured one, and the index keys its facts by the
-    // file's identity: membership by path identifies the captured source.
-    if !captured.contains_key(file.path.as_str()) {
-        return None;
-    }
-    if captured
-        .get(file.path.as_str())?
-        .source_unit()
-        .is_some_and(|unit| unit.key().as_str() != file.path.as_str())
+    if file.syntax.language() != &ShippedLanguage::Python.language()
+        || source
+            .source_unit()
+            .is_some_and(|unit| unit.key().as_str() != file.path.as_str())
     {
         return None;
     }
-    let identity = prepared.anchors.get(file.path.as_str())?.get(".")?;
-    Some(importable_namespace(&identity.path())?.to_vec())
+    Some(importable_namespace(&anchors.get(".")?.path())?.to_vec())
 }
 
 /// The logical module components that Python imports can name.
@@ -96,11 +114,13 @@ pub(crate) fn python_import_target(
     (!target.is_empty()).then_some(target)
 }
 
-fn requests<'source>(
-    file: &SelectedFile<'source>,
+/// The re-exports `file` states as `module`.
+pub(super) fn requests(
+    input: &ModulePlacementInput<'_>,
+    file: &SelectedFile<'_>,
     module: &[String],
     unresolved: &mut bool,
-) -> Vec<PythonReexport<'source>> {
+) -> Vec<Reexport> {
     let is_package = is_package_file(file.path.as_str());
     let spelled = |range: Option<rift_syntax::ByteRange>| {
         let range = range?;
@@ -128,13 +148,12 @@ fn requests<'source>(
             *unresolved = true;
             continue;
         };
-        requests.push(PythonReexport {
-            path: file.path.as_str(),
-            binding,
-            module: module.to_vec(),
+        requests.push(Reexport {
+            binding: binding.clone(),
             name: name.to_owned(),
             target_module,
             target_name: target_name.to_owned(),
+            identity: alias_identity(input, module, name),
         });
     }
     requests
@@ -200,31 +219,36 @@ fn resolve<'source>(
     defined
 }
 
-fn export(
+/// The address `name` has as an alias of `module`.
+fn alias_identity(
     input: &ModulePlacementInput<'_>,
-    request: &PythonReexport<'_>,
-    defined: Definition,
-    anchors: &BTreeSet<&SymbolAddress>,
-) -> Option<ExportBinding> {
-    let (target, target_path, target_qualified_name) = defined;
-    let alias_path = rift_protocol::identity::SymbolPath::declaration(
-        request.module.clone(),
-        vec![request.name.clone()],
-    );
+    module: &[String],
+    name: &str,
+) -> Option<SymbolAddress> {
     let identity = crate::PackageAnalyzer::symbol_address(
-        &(input.namespace().clone()),
+        input.namespace(),
         &ShippedLanguage::Python.language(),
-        &alias_path,
+        &SymbolPath::declaration(module.to_vec(), vec![name.to_owned()]),
     )
     .ok()?;
-    let identity = SymbolAddress::parse(identity.as_str()).ok()?;
-    if identity == target || anchors.contains(&identity) {
+    SymbolAddress::parse(identity.as_str()).ok()
+}
+
+fn export(
+    input: &ModulePlacementInput<'_>,
+    (path, _, request): Request<'_>,
+    defined: Definition,
+    declared: &BTreeSet<&SymbolAddress>,
+) -> Option<ExportBinding> {
+    let (target, target_path, target_qualified_name) = defined;
+    let identity = request.identity.clone()?;
+    if identity == target || declared.contains(&identity) {
         return None;
     }
     Some(ExportBinding {
         target_owner: input.namespace().address_namespace(),
         target_range: None,
-        path: request.path.to_owned(),
+        path: path.to_owned(),
         binding: request.binding.clone(),
         identity,
         target,
@@ -236,30 +260,46 @@ fn export(
 }
 
 /// Places aliases at their importing module and retains their defining declaration.
+///
+/// `files` are the selected Python files the import roots place, in selection order. Only
+/// a package publishes the names its public classes `inherit`.
 pub(in crate::analyzer::module) fn prepare(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
-    captured: &BTreeMap<&str, PackageSource<'_>>,
-    _roots: &[PackageImportRoot],
+    files: &[(&str, std::sync::Arc<FileModule>)],
+    inherit: bool,
     prepared: &mut PreparedModule,
 ) {
     let mut modules = BTreeMap::new();
-    let mut imports = Vec::new();
-    let mut established = BTreeMap::new();
-    for file in selected {
-        let Some(module) = established_module(file, captured, prepared) else {
+    let mut imports = Vec::<Request<'_>>::new();
+    // An alias takes no address a file of its own module declares; no other module, and no
+    // other language, spells that address.
+    let mut declaring = BTreeMap::<&[String], Vec<&FileModule>>::new();
+    for (path, file) in files {
+        declaring.entry(file.module()).or_default().push(file);
+        let Some(module) = file.established() else {
             continue;
         };
-        imports.extend(requests(file, &module, &mut prepared.unresolved_exports));
-        established.insert(file.path.as_str(), module.clone());
-        modules.insert(module, file.path.as_str());
+        prepared.unresolved_exports |= file.unresolved();
+        imports.extend(
+            file.reexports()
+                .iter()
+                .map(|request| (*path, module, request)),
+        );
+        modules.insert(module.to_vec(), *path);
     }
-    super::inherited::publish(selected, &established, prepared);
+    if inherit {
+        let established = files
+            .iter()
+            .filter_map(|(path, file)| Some((*path, file.established()?.to_vec())))
+            .collect::<BTreeMap<_, _>>();
+        super::inherited::publish(selected, &established, prepared);
+    }
     let reexported = imports
         .iter()
-        .map(|request| {
+        .map(|(_, module, request)| {
             (
-                (request.module.as_slice(), request.name.as_str()),
+                (*module, request.name.as_str()),
                 (
                     request.target_module.as_slice(),
                     request.target_name.as_str(),
@@ -267,14 +307,10 @@ pub(in crate::analyzer::module) fn prepare(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let anchors = prepared
-        .anchors
-        .values()
-        .flat_map(|anchors| anchors.values())
-        .collect::<BTreeSet<_>>();
+    let mut declared = BTreeMap::<&[String], BTreeSet<&SymbolAddress>>::new();
     let mut resolved = BTreeMap::new();
     let mut exports = Vec::new();
-    for request in &imports {
+    for (path, module, request) in imports.iter().copied() {
         let target = (
             request.target_module.as_slice(),
             request.target_name.as_str(),
@@ -283,7 +319,15 @@ pub(in crate::analyzer::module) fn prepare(
             prepared.unresolved_exports = true;
             continue;
         };
-        exports.extend(export(input, request, defined, &anchors));
+        let declared = declared.entry(module).or_insert_with(|| {
+            declaring
+                .get(module)
+                .into_iter()
+                .flatten()
+                .flat_map(|file| file.anchors().values())
+                .collect()
+        });
+        exports.extend(export(input, (path, module, request), defined, declared));
     }
     let conflicts = typescript::conflicting_export_identities(&exports);
     prepared.unresolved_exports |= !conflicts.is_empty();

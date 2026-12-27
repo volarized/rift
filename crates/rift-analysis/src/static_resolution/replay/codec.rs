@@ -13,6 +13,7 @@ use rift_syntax::{SYNTAX_PROVIDER_ID, ShippedLanguage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use super::packages::PackageQuestion;
 use super::{Entry, File, Index, Source, StaticReplay};
 use crate::{StaticReplayArtifact, StaticReplayContext};
 
@@ -30,6 +31,8 @@ struct Artifact<E, K = Box<RawValue>> {
     path: String,
     source: K,
     paths: Vec<PathWitness<K>>,
+    /// What the pass asked the package manifests, when it asked no other table.
+    packages: Option<Vec<PackageQuestion>>,
     entry: E,
 }
 
@@ -90,10 +93,9 @@ impl StaticReplay {
         let source = self.sources.get(path)?.as_ref()?;
         let language = source.facts.upgrade()?;
         let context = self.portable_context(ShippedLanguage::of(language.language()))?;
-        let entry = self
-            .entries
-            .get(path)?
-            .portable(source.placement.unit(), self, graph)?;
+        let held = self.entries.get(path)?;
+        let packages = held.package_questions();
+        let entry = held.portable(source.placement.unit(), self, graph)?;
         let paths = entry
             .files
             .iter()
@@ -104,6 +106,7 @@ impl StaticReplay {
             path: path.as_str().to_owned(),
             source: source.portable()?,
             paths,
+            packages,
             entry: entry.as_ref(),
         };
         let mut bytes = ArtifactBytes(HEADER.to_vec());
@@ -136,9 +139,12 @@ impl StaticReplay {
                     let context = self.javascript.as_ref()?;
                     Some(Arc::new(StaticReplayContext {
                         language: ShippedLanguage::JavaScript,
-                        bytes: serde_json::to_vec(&(context.modules.witness(), &context.owners))
-                            .ok()?
-                            .into(),
+                        bytes: serde_json::to_vec(&(
+                            context.modules.witness(),
+                            context.packages.as_ref(),
+                        ))
+                        .ok()?
+                        .into(),
                     }))
                 })
                 .clone(),
@@ -235,6 +241,7 @@ pub(super) fn restore(
         path,
         source,
         paths,
+        packages,
         mut entry,
     } = serde_json::from_slice::<Artifact<Entry>>(payload).ok()?;
     let document = file.document;
@@ -271,7 +278,7 @@ pub(super) fn restore(
     {
         return None;
     }
-    entry.list_restored(file.language);
+    entry.list_restored(packages, file.language);
     entry.measure();
     (entry.bytes <= super::RETAINED_BYTES_MAX).then(|| Arc::new(entry))
 }

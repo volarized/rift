@@ -62,15 +62,20 @@ fn keyof_member_expansion_follows_earlier_declaration_selectors() {
                     .expect("complete test index");
                 let mut work = super::Work::new();
                 let mut result = super::StaticResolution::default();
-                let keyof = index.resolve_typescript_property_selectors(&mut work, &mut result);
-                index.resolve_keyof_members(keyof, &mut work, &mut result);
+                let file = index.files.get("index.d.ts").expect("the declaration file");
+                let keyof = index.typescript_property_selectors(file, &mut work, &mut result);
+                assert_eq!(result.occurrences.len(), 1, "the selector of a plain type");
+                let mut members = std::collections::BTreeMap::new();
+                let using = keyof.parameters;
+                index.typescript_keyof_members(file, using, &mut members, &mut work, &mut result);
+                assert_eq!(result.occurrences.len(), 3, "a bounded parameter");
+                let using = keyof.conditional;
+                index.typescript_keyof_members(file, using, &mut members, &mut work, &mut result);
                 result
             },
         )
     };
     let full = collect();
-    assert_eq!(full.typescript_keyof_member_start, Some(1));
-    assert_eq!(full.typescript_conditional_keyof_member_start, Some(3));
     assert_eq!(full.occurrences.len(), 5);
 }
 
@@ -3658,12 +3663,12 @@ fn a_rust_file_is_left_to_its_base_only_while_its_record_replays() {
             &[MANIFEST],
             parsed,
             &|graph, documents, namespace| {
-                let narrowed = (*namespace).with_rust_resolution_paths(Some(&named));
+                let narrowed = (*namespace).with_resolution_paths(Some(&named));
                 super::resolve_reusing(graph, documents, &[], &narrowed, Some(previous.as_ref()))
             },
         );
         let left = resolved
-            .rust_left_to_base
+            .left_to_base
             .iter()
             .map(rift_core::ProjectPath::as_str)
             .collect::<Vec<_>>();

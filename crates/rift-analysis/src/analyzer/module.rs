@@ -23,7 +23,10 @@ mod rust_cache;
 pub(crate) mod typescript;
 
 use self::errors::retain_valid_declarations;
-pub(crate) use rust_cache::{CapturedModules, RustModuleCache, prepare_captured_context};
+pub(crate) use python::cache::PythonModuleCache;
+pub(crate) use rust_cache::{
+    CapturedModules, HeldModules, RustModuleCache, prepare_captured_context,
+};
 pub(crate) use typescript::cache::TypeScriptModuleCache;
 
 /// One selected file with its retained, path-independent syntax facts.
@@ -239,7 +242,8 @@ pub(crate) fn placed_aliases(
                         &export.target_qualified_name,
                         0,
                     ),
-                    (export.target_qualified_name == ".").then(|| Box::<str>::from(path)),
+                    (export.target_qualified_name == ".")
+                        .then(|| Box::<str>::from(export.target_path.as_str())),
                     export
                         .target_range
                         .map(|range| rift_core::SourceRange::new(range.start, range.end))
@@ -305,7 +309,7 @@ pub(crate) fn prepare_context(
         || typescript::prepare(input, selected),
         || rust::prepare(input, selected),
     );
-    finish_context(input, selected, prepared, rust, &|_| None)
+    finish_context(input, selected, prepared, rust, None).0
 }
 
 fn prepare_partitions<T: Send, R: Send>(
@@ -325,13 +329,24 @@ fn prepare_partitions<T: Send, R: Send>(
 type HeldDocumentAnchors<'a> =
     dyn Fn(&SelectedFile<'_>) -> Option<Arc<BTreeMap<String, SymbolAddress>>> + 'a;
 
+/// The files of a captured workspace, and what an earlier capture of it prepared from them.
+struct CapturedWorkspace<'a> {
+    documents: &'a [&'a crate::IndexedFile],
+    python: Option<&'a PythonModuleCache>,
+    anchors: &'a HeldDocumentAnchors<'a>,
+}
+
+/// Joins the Rust and TypeScript namespaces, then places the Python and document files.
+///
+/// Without a `workspace` the preparation is one package's, whose projection also reads the
+/// names a public Python class inherits; a workspace build reads none.
 fn finish_context(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
     mut prepared: PreparedModule,
     rust: PreparedModule,
-    held_documents: &HeldDocumentAnchors<'_>,
-) -> PreparedModule {
+    workspace: Option<&CapturedWorkspace<'_>>,
+) -> (PreparedModule, Option<Arc<PythonModuleCache>>) {
     prepared.anchors.extend(rust.anchors);
     prepared.rust_package_root = rust.rust_package_root;
     prepared.rust_modules = rust.rust_modules;
@@ -356,6 +371,31 @@ fn finish_context(
                 .extend(dependents.iter().cloned());
         }
     }
+    let captured = input
+        .files()
+        .iter()
+        .map(|source| (source.path().as_str(), *source))
+        .collect::<BTreeMap<_, _>>();
+    let python = prepare_python(input, selected, &captured, workspace, &mut prepared);
+    prepare_documents(input, selected, &captured, &mut prepared, workspace);
+    (prepared, python)
+}
+
+/// Places the Python files at their modules, with their re-exports. A captured file whose
+/// facts and module are those `workspace` holds keeps what was prepared from them.
+fn prepare_python(
+    input: &ModulePlacementInput<'_>,
+    selected: &[SelectedFile<'_>],
+    captured: &BTreeMap<&str, crate::PackageSource<'_>>,
+    workspace: Option<&CapturedWorkspace<'_>>,
+    prepared: &mut PreparedModule,
+) -> Option<Arc<PythonModuleCache>> {
+    let is_python = |file: &SelectedFile<'_>| {
+        ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Python)
+    };
+    if !selected.iter().any(is_python) {
+        return None;
+    }
     let mut roots = input.import_roots().to_vec();
     for root in python::import_roots(input) {
         if !roots.iter().any(|accepted| {
@@ -379,11 +419,6 @@ fn finish_context(
             )
         })
         .is_ok();
-    let captured = input
-        .files()
-        .iter()
-        .map(|source| (source.path().as_str(), *source))
-        .collect::<BTreeMap<_, _>>();
     let mut ordinary_python_paths = BTreeSet::new();
     if roots_accepted
         && roots
@@ -397,34 +432,37 @@ fn finish_context(
             PythonExtension::split(path).map(|(base, _)| base)
         }));
     }
-    for file in selected {
-        if ShippedLanguage::of(file.syntax.language()) == Some(ShippedLanguage::Python) {
-            prepared.anchors.insert(
-                file.path.as_str().to_owned(),
-                captured
-                    .get(file.path.as_str())
-                    .filter(|source| {
-                        roots_accepted && input.source_identity(**source) == file.identity
-                    })
-                    .map_or_else(BTreeMap::new, |source| {
-                        identity_anchors_with_roots(
-                            input,
-                            file.syntax,
-                            file.path.as_str(),
-                            *source,
-                            &roots,
-                            &ordinary_python_paths,
-                        )
-                    })
-                    .into(),
-            );
+    let projects = python::project_directories(input);
+    let mut cache = python::cache::Preparation::new(input, workspace);
+    let mut files = Vec::new();
+    for (position, file) in selected.iter().enumerate() {
+        if !is_python(file) {
+            continue;
         }
+        let path = file.path.as_str();
+        let placed = captured
+            .get(path)
+            .filter(|_| roots_accepted)
+            .filter(|source| input.source_identity(**source) == file.identity)
+            .and_then(|source| {
+                let module = python_file_module(
+                    input,
+                    file.syntax,
+                    *source,
+                    &roots,
+                    &ordinary_python_paths,
+                    &projects,
+                )?;
+                Some(cache.file(input, (position, file), *source, module))
+            });
+        let anchors = placed
+            .as_ref()
+            .map_or_else(Arc::default, |file| Arc::clone(file.anchors()));
+        prepared.anchors.insert(path.to_owned(), anchors);
+        files.extend(placed.map(|file| (path, file)));
     }
-    if roots_accepted {
-        python::prepare_exports(input, selected, &captured, &roots, &mut prepared);
-    }
-    prepare_documents(input, selected, &captured, &mut prepared, held_documents);
-    prepared
+    python::prepare_exports(input, selected, &files, workspace.is_none(), prepared);
+    cache.finish()
 }
 
 fn prepare_documents(
@@ -432,7 +470,7 @@ fn prepare_documents(
     selected: &[SelectedFile<'_>],
     captured: &BTreeMap<&str, crate::PackageSource<'_>>,
     prepared: &mut PreparedModule,
-    held: &HeldDocumentAnchors<'_>,
+    workspace: Option<&CapturedWorkspace<'_>>,
 ) {
     let mut reused = 0usize;
     for file in selected {
@@ -460,7 +498,9 @@ fn prepare_documents(
         {
             continue;
         }
-        let anchors = if let Some(anchors) = held(file) {
+        let anchors = if let Some(anchors) =
+            workspace.and_then(|workspace| (workspace.anchors)(file))
+        {
             reused += 1;
             anchors
         } else {
@@ -494,33 +534,41 @@ fn prepare_documents(
     );
 }
 
-fn identity_anchors_with_roots(
+/// The module a selected Python file is imported as, or its script path when it has none.
+/// `None` when the facts are not those of the captured source, or nothing places the file.
+fn python_file_module(
     input: &ModulePlacementInput<'_>,
     syntax: &SyntaxFacts,
-    path: &str,
     source: crate::PackageSource<'_>,
     roots: &[PackageImportRoot],
     ordinary_python_paths: &BTreeSet<&str>,
-) -> BTreeMap<String, SymbolAddress> {
-    if ShippedLanguage::of(syntax.language()) != Some(ShippedLanguage::Python) {
-        return BTreeMap::new();
+    projects: &BTreeSet<&str>,
+) -> Option<Vec<String>> {
+    if ShippedLanguage::of(syntax.language()) != Some(ShippedLanguage::Python)
+        || syntax.source_identity() != Some(&input.source_identity(source))
+    {
+        return None;
     }
-    if syntax.source_identity() != Some(&input.source_identity(source)) {
-        return BTreeMap::new();
-    }
+    let path = source.path().as_str();
     let local_fallback = input.namespace().is_local() && input.import_roots().is_empty();
-    let Some(module) = python_script_origin(input, source)
+    python_script_origin(input, source)
         .map(|original| vec![format!("./{original}")])
         .or_else(|| python_module_with_inventory(path, roots, ordinary_python_paths))
         .or_else(|| selected_python_script(input, source, roots).then(|| vec![format!("./{path}")]))
         .or_else(|| {
             local_fallback
-                .then(|| python::local_module(input, path))
+                .then(|| python::local_module(projects, path))
                 .flatten()
         })
-    else {
-        return BTreeMap::new();
-    };
+}
+
+/// The addresses of the declarations one Python file makes as `module`.
+fn python_anchors(
+    input: &ModulePlacementInput<'_>,
+    syntax: &SyntaxFacts,
+    source: crate::PackageSource<'_>,
+    module: &[String],
+) -> BTreeMap<String, SymbolAddress> {
     let mut anchors = BTreeMap::new();
     for symbol in syntax.symbols() {
         if (symbol.is_python_parameter()
@@ -565,12 +613,12 @@ fn identity_anchors_with_roots(
             };
             names.into_iter().map(str::to_owned).collect()
         };
-        let path = if let [script] = module.as_slice()
+        let path = if let [script] = module
             && let Some(file) = script.strip_prefix("./")
         {
             SymbolPath::file(file, declarations)
         } else {
-            SymbolPath::declaration(module.clone(), declarations)
+            SymbolPath::declaration(module.to_vec(), declarations)
         };
         let Ok(identity) = crate::PackageAnalyzer::symbol_address(
             &(input.namespace().clone()),

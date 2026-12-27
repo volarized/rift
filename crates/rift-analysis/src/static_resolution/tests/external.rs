@@ -111,6 +111,7 @@ fn python_sites_name_distributions_builtins_and_standard_modules() {
             "rift://symbol/python/greeting/core#greet",
             "rift://symbol/python/builtins#len",
             "rift://symbol/python/json#dumps",
+            "rift://symbol/python/os/path#join",
         ])
     );
     let imports = targets(&result, ReferenceRole::Import);
@@ -446,6 +447,81 @@ fn python_dotted_and_repeated_imports_spell_one_root() {
     );
     assert!(targets(&result, ReferenceRole::Import).contains("rift://symbol/python/xml/dom"));
     assert_eq!(result.omitted.get(&EdgeKind::Calls), Some(&1));
+}
+
+/// The call targets of one module of a project that depends on `greeting`.
+fn python_calls(source: &str) -> Vec<String> {
+    let result = resolution(
+        "python",
+        &[("app.py", source)],
+        &[(
+            "pyproject.toml",
+            "[project]\nname='app'\nversion='1.0.0'\ndependencies=['greeting']\n",
+        )],
+    );
+    targets(&result, ReferenceRole::Call)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn python_members_below_a_standard_module_are_called() {
+    for (source, expected) in [
+        ("import os\nos.path.join('a')\n", "os/path#join"),
+        ("import os\nos.environ.get('a')\n", "os#environ/get"),
+        ("import sys\nsys.stdout.write('a')\n", "sys#stdout/write"),
+        (
+            "import sys\nsys.platform.startswith('a')\n",
+            "sys#platform/startswith",
+        ),
+        // The same member through its own import has the same address.
+        (
+            "from os import environ\nenviron.get('a')\n",
+            "os#environ/get",
+        ),
+        ("import os.path\nos.environ.get('a')\n", "os#environ/get"),
+        (
+            "import os as system\nsystem.path.join('a')\n",
+            "os/path#join",
+        ),
+        (
+            "try: import os\nexcept ImportError: import os\nos.environ.get('a')\n",
+            "os#environ/get",
+        ),
+        (
+            "import datetime\ndatetime.datetime.now()\n",
+            "datetime#datetime/now",
+        ),
+        (
+            "import sys\nsys.stdout.buffer.write(b'a')\n",
+            "sys#stdout/buffer/write",
+        ),
+    ] {
+        assert_eq!(
+            python_calls(source),
+            [format!("rift://symbol/python/{expected}")],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn python_names_below_a_package_need_an_import_of_the_module() {
+    for source in [
+        // A distribution and a standard package can hold a module of the name.
+        "import greeting\ngreeting.core.greet()\n",
+        "import xml\nxml.dom.parse()\n",
+        "import json\njson.decoder.JSONDecoder()\n",
+        // The parameter hides the module.
+        "import os\ndef run(os): os.path.join('a')\n",
+    ] {
+        assert_eq!(python_calls(source), Vec::<String>::new(), "{source}");
+    }
+    assert_eq!(
+        python_calls("import xml.dom\nxml.dom.parse()\n"),
+        ["rift://symbol/python/xml/dom#parse"]
+    );
 }
 
 #[test]

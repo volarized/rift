@@ -867,3 +867,44 @@ fn reexported_unselected_submodule_stays_unresolved() {
     ]);
     assert!(aliases.is_empty(), "{aliases:?}");
 }
+
+/// A name a module declares itself is no alias of what the module imports under it.
+#[test]
+fn a_declared_name_takes_no_alias_of_its_module() {
+    let aliases = published_aliases(&[
+        (
+            "pkg/__init__.py",
+            "from .core import Reader as Reader\nclass Reader:\n    pass\n",
+        ),
+        ("pkg/core.py", "class Reader:\n    pass\n"),
+    ]);
+    assert!(aliases.is_empty(), "{aliases:?}");
+}
+
+/// The nearest project above a file names its module, and only a project's `src`
+/// directory is left out of it.
+#[test]
+fn a_local_module_starts_at_the_nearest_project() {
+    let module = |projects: &[&str], path: &str| {
+        local_module(&projects.iter().copied().collect(), path).map(|module| module.join("."))
+    };
+    for (projects, path, expected) in [
+        (&[][..], "src/pkg/core.py", Some("src.pkg.core")),
+        (&[""][..], "src/pkg/core.py", Some("pkg.core")),
+        (&["", "lib"][..], "lib/src/pkg/core.py", Some("pkg.core")),
+        (
+            &["", "lib"][..],
+            "library/pkg/__init__.py",
+            Some("library.pkg"),
+        ),
+        (
+            &["lib"][..],
+            "library/pkg/core.py",
+            Some("library.pkg.core"),
+        ),
+        (&["lib/inner"][..], "lib/core.py", Some("lib.core")),
+        (&["lib"][..], "lib/__init__.py", None),
+    ] {
+        assert_eq!(module(projects, path).as_deref(), expected, "{path}");
+    }
+}

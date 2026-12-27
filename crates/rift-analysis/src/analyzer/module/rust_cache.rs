@@ -8,8 +8,8 @@ use rift_syntax::{EcmaScriptExtension, ShippedLanguage, SyntaxFacts};
 use crate::{ArchiveMemberKind, IndexedFile, ModulePlacementInput};
 
 use super::{
-    CargoManifests, PreparedModule, SelectedFile, finish_context, manifest_directory,
-    prepare_partitions, rust,
+    CapturedWorkspace, CargoManifests, PreparedModule, PythonModuleCache, SelectedFile,
+    TypeScriptModuleCache, finish_context, manifest_directory, prepare_partitions, rust,
 };
 
 #[derive(Debug)]
@@ -138,27 +138,28 @@ impl RustModuleCache {
 pub(crate) struct CapturedModules {
     pub(crate) prepared: PreparedModule,
     pub(crate) rust: Option<Arc<RustModuleCache>>,
-    pub(crate) typescript: Option<Arc<super::TypeScriptModuleCache>>,
+    pub(crate) typescript: Option<Arc<TypeScriptModuleCache>>,
+    pub(crate) python: Option<Arc<PythonModuleCache>>,
+}
+
+/// What earlier captures of the workspace prepared, by language.
+pub(crate) struct HeldModules<'a> {
+    pub(crate) rust: Option<&'a Arc<RustModuleCache>>,
+    pub(crate) typescript: Option<&'a TypeScriptModuleCache>,
+    pub(crate) python: Option<&'a PythonModuleCache>,
+    pub(crate) documents: &'a super::HeldDocumentAnchors<'a>,
 }
 
 pub(crate) fn prepare_captured_context(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
     documents: &[&IndexedFile],
-    previous: Option<&Arc<RustModuleCache>>,
-    previous_typescript: Option<&super::TypeScriptModuleCache>,
-    held_documents: &super::HeldDocumentAnchors<'_>,
+    held: &HeldModules<'_>,
 ) -> CapturedModules {
-    let ((prepared, typescript), (rust, held, outcome)) = prepare_partitions(
-        || {
-            super::typescript::cache::prepare_captured(
-                input,
-                selected,
-                documents,
-                previous_typescript,
-            )
-        },
-        || prepare_rust(input, selected, documents, previous),
+    let (held_rust, held_typescript) = (held.rust, held.typescript);
+    let ((prepared, typescript), (rust, rust_cache, outcome)) = prepare_partitions(
+        || super::typescript::cache::prepare_captured(input, selected, documents, held_typescript),
+        || prepare_rust(input, selected, documents, held_rust),
     );
     rift_tracing::info!(
         component = "analysis",
@@ -167,10 +168,17 @@ pub(crate) fn prepare_captured_context(
         outcome,
         "Prepared captured Rust namespaces"
     );
+    let workspace = CapturedWorkspace {
+        documents,
+        python: held.python,
+        anchors: held.documents,
+    };
+    let (prepared, python) = finish_context(input, selected, prepared, rust, Some(&workspace));
     CapturedModules {
-        prepared: finish_context(input, selected, prepared, rust, held_documents),
-        rust: held,
+        prepared,
+        rust: rust_cache,
         typescript,
+        python,
     }
 }
 

@@ -154,51 +154,25 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// Resolves the written first module segment of a checked type path.
-    pub(in crate::static_resolution) fn resolve_python_annotation_qualifiers(
+    /// Adds a module Read beside each legacy alias type occurrence of `file` among `known`,
+    /// once for a written range.
+    pub(super) fn python_legacy_annotation_reads(
         &self,
+        file: &File<'source>,
+        known: &[StaticOccurrence],
+        added: &mut BTreeSet<ByteRange>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        result.python_annotation_qualifier_start = Some(result.occurrences.len());
-        self.python_annotation_module_reads(work, result, AnnotationModule::Nested);
-    }
-
-    /// Resolves a checked module alias written directly beside a type name.
-    pub(in crate::static_resolution) fn resolve_python_direct_annotation_qualifiers(
-        &self,
-        work: &mut Work,
-        result: &mut StaticResolution,
-    ) {
-        result.python_direct_annotation_qualifier_start = Some(result.occurrences.len());
-        self.python_annotation_module_reads(work, result, AnnotationModule::Direct);
-    }
-
-    /// Adds a module Read beside a previously established legacy alias type occurrence.
-    pub(in crate::static_resolution) fn resolve_python_legacy_annotation_qualifiers(
-        &self,
-        work: &mut Work,
-        result: &mut StaticResolution,
-    ) {
-        let files = self
-            .python_files()
-            .map(|file| (file.document.placement.unit(), file))
-            .collect::<BTreeMap<_, _>>();
-        let mut added = BTreeSet::new();
-        let mut reads = Vec::new();
-        for known in &result.occurrences {
+        for known in known {
             if known.role != ReferenceRole::Type
                 || !matches!(known.target, NormalizedTarget::Symbol(_))
             {
                 continue;
             }
-            let Some(file) = files.get(known.binding.unit()) else {
-                continue;
-            };
             let range = known.callee_range;
             if known.binding.range().start() != range.start
                 || known.binding.range().end() != range.end
-                || file.document.facts.source_identity() != Some(&known.source_identity)
             {
                 continue;
             }
@@ -206,7 +180,7 @@ impl<'source> Index<'source> {
                 continue;
             };
             work.charge();
-            if !added.insert((known.binding.unit(), range)) {
+            if !added.insert(range) {
                 continue;
             }
             if let Some(target) = self.python_type(file, range, work)
@@ -219,40 +193,37 @@ impl<'source> Index<'source> {
                     })
                 && let Some(read) = self.python_member_module_qualifier(file, module, work)
             {
-                reads.push(read);
+                result.record(Some(read));
             }
-        }
-        if !reads.is_empty() {
-            result.python_legacy_annotation_qualifier_start = Some(result.occurrences.len());
-            result.occurrences.extend(reads);
         }
     }
 
-    fn python_annotation_module_reads(
+    /// Resolves the written module of each checked type path of `file`: its first segment, or
+    /// a module alias directly beside the type name.
+    pub(super) fn python_annotation_module_reads(
         &self,
+        file: &File<'source>,
+        path: AnnotationModule,
         work: &mut Work,
         result: &mut StaticResolution,
-        path: AnnotationModule,
     ) {
-        for file in self.python_files() {
-            for reference in file
-                .facts
-                .references()
-                .iter()
-                .filter(|reference| reference.role == ReferenceRole::Type)
+        for reference in file
+            .facts
+            .references()
+            .iter()
+            .filter(|reference| reference.role == ReferenceRole::Type)
+        {
+            let module = path.module_range(file, reference.target);
+            if path == AnnotationModule::Nested || module.is_some() {
+                work.charge();
+            }
+            if let Some(root) = module
+                && let Some(qualifier) = self.python_member_module_qualifier(file, root, work)
+                && let Some(target) = self.python_type(file, reference.target, work)
+                && (path == AnnotationModule::Nested
+                    || target.symbol.kinds.contains(&SymbolKind::Type))
             {
-                let module = path.module_range(file, reference.target);
-                if path == AnnotationModule::Nested || module.is_some() {
-                    work.charge();
-                }
-                if let Some(root) = module
-                    && let Some(qualifier) = self.python_member_module_qualifier(file, root, work)
-                    && let Some(target) = self.python_type(file, reference.target, work)
-                    && (path == AnnotationModule::Nested
-                        || target.symbol.kinds.contains(&SymbolKind::Type))
-                {
-                    result.record(Some(qualifier));
-                }
+                result.record(Some(qualifier));
             }
         }
     }
@@ -306,7 +277,7 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
-        let module = self.files.get(self.edge_python.path(&name)?)?;
+        let module = self.files.get(self.python.module_path(&name)?)?;
         let mut declaration: Option<Target<'source>> = None;
         for binding in module.by_name.get(member.trim())? {
             work.charge();
@@ -353,7 +324,7 @@ impl<'source> Index<'source> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AnnotationModule {
+pub(super) enum AnnotationModule {
     Direct,
     Nested,
 }

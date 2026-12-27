@@ -14,44 +14,39 @@ use super::javascript_exports::{Exports, ResolvedExport, is_declaration_file};
 use super::{File, Index, StaticOccurrence, StaticResolution, Work};
 
 impl<'source> Index<'source> {
-    pub(super) fn resolve_typescript_inline_import_types(
+    /// Records the types at the checked inline imports of a declaration file, and returns the
+    /// module references of the same sites for their own stage.
+    pub(super) fn typescript_inline_import_types(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) -> Vec<StaticOccurrence> {
-        let start = result.occurrences.len();
         let mut modules = Vec::new();
+        let document = file.document;
+        let facts = document.facts;
+        if !file.language.is_some_and(ShippedLanguage::is_typescript)
+            || !is_declaration_file(document.path.as_str())
+            || facts.left_out_declaration_count() != 0
+            || !document.source.contains(EcmaScriptKeyword::Import.as_str())
+        {
+            return modules;
+        }
+        work.charge();
         let provider = TypeScriptSyntaxProvider::new(TypeScriptDialect::TypeScript);
-        for file in self.files.values() {
-            let document = file.document;
-            let facts = document.facts;
-            if !ShippedLanguage::of(facts.language()).is_some_and(ShippedLanguage::is_typescript)
-                || !is_declaration_file(document.path.as_str())
-                || facts.left_out_declaration_count() != 0
-                || !document.source.contains(EcmaScriptKeyword::Import.as_str())
-            {
-                continue;
-            }
-            work.charge();
-            let Some(limits) = facts.syntax_limits() else {
-                continue;
-            };
+        let imports = facts.syntax_limits().and_then(|limits| {
             let source = document.syntax_source();
-            let Ok(imports) = provider.checked_inline_import_types(source, limits) else {
-                continue;
-            };
-            for import in imports {
-                work.charge();
-                if let Some((reference, module)) =
-                    self.typescript_inline_import_type(file, import, work)
-                {
-                    result.record(Some(reference));
-                    modules.extend(module);
-                }
+            provider.checked_inline_import_types(source, limits).ok()
+        });
+        for import in imports.into_iter().flatten() {
+            work.charge();
+            if let Some((reference, module)) =
+                self.typescript_inline_import_type(file, import, work)
+            {
+                result.record(Some(reference));
+                modules.extend(module);
             }
         }
-        result.typescript_inline_import_type_start =
-            (result.occurrences.len() != start).then_some(start);
         modules
     }
 

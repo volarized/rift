@@ -37,7 +37,7 @@ impl<'source> Index<'source> {
             work.charge();
             value = match value {
                 Value::Module(name) => {
-                    let file = self.files.get(self.edge_python.path(&name)?)?;
+                    let file = self.files.get(self.python.module_path(&name)?)?;
                     self.export_value(file, member, work)?
                 }
                 Value::Symbol(class) => Value::Symbol(self.python_own_member(class, member, work)?),
@@ -132,7 +132,7 @@ impl<'source> Index<'source> {
     }
 
     /// Resolves the written types inside compound string annotations.
-    pub(in crate::static_resolution) fn python_quoted_type_references(
+    pub(super) fn python_quoted_type_references(
         &self,
         file: &File<'source>,
         work: &mut Work,
@@ -278,10 +278,7 @@ fn exact_alias_arguments(arguments: &str, work: &mut Work) -> bool {
     false
 }
 
-pub(in crate::static_resolution) fn quoted_type_text<'file>(
-    file: &'file File<'_>,
-    range: ByteRange,
-) -> Option<&'file str> {
+fn quoted_type_text<'file>(file: &'file File<'_>, range: ByteRange) -> Option<&'file str> {
     let written = file.text(range)?;
     if !written.contains(['[', '|']) {
         return None;

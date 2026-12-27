@@ -10,7 +10,7 @@ use super::super::{
     ExternalOccurrence, File, Index, StaticOccurrence, StaticResolution, Target, Work,
 };
 use super::star_imports::StarName;
-use super::{EdgePythonModules, ModuleName, Scope, ScopeLookup};
+use super::{ModuleName, Scope, ScopeLookup, written_module};
 use crate::analyzer::module::python::is_scoped_alias;
 
 /// What one read or written name names.
@@ -42,7 +42,7 @@ impl Name<'_> {
 
 /// What the names of modules that one lookup passed through name. A name whose lookup has not
 /// ended is refused, so an import cycle ends.
-type ImportedNames<'source> = BTreeMap<ModuleName<'source>, Name<'source>>;
+type ImportedNames<'index, 'source> = BTreeMap<ModuleName<'index>, Name<'source>>;
 
 /// One earlier direct initialization whose scope has other bindings to verify.
 pub(in crate::static_resolution) struct ReassignedLocalRead<'source> {
@@ -57,7 +57,7 @@ enum LocalReadScope {
 }
 
 #[derive(Clone, Copy)]
-enum SupplementalLocalBinding {
+pub(super) enum SupplementalLocalBinding {
     Loop,
     AssignmentExpression,
     LambdaParameter,
@@ -167,43 +167,39 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// Resolves the new property receivers after the earlier work and edge stages.
-    pub(in crate::static_resolution) fn resolve_python_property_receivers(
+    /// Resolves the property receivers of `file` after the earlier work and edge stages.
+    pub(super) fn python_property_receiver_reads(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        for file in self
-            .python_files()
-            .filter(|file| file.has_python_property_receiver)
-        {
-            result
-                .python_property_receiver_start
-                .get_or_insert(result.occurrences.len());
-            for &(read, name) in file.facts.python_local_reads() {
-                if file.python_loop_bindings.contains_key(&name)
-                    || file.python_lambda_parameters.contains_key(&name)
-                    || file.python_scoped_aliases.contains_key(&name)
-                    || file
-                        .python_assignment_expression_bindings
-                        .contains_key(&name)
-                {
-                    continue;
-                }
-                work.charge();
-                if file.is_python_property_receiver(name)
-                    && let Some(target) = file.python_parameter_read_target(read, name, work)
-                {
-                    self.record_python_local_read(file, read, target, result);
-                }
+        if !file.has_python_property_receiver {
+            return;
+        }
+        for &(read, name) in file.facts.python_local_reads() {
+            if file.python_loop_bindings.contains_key(&name)
+                || file.python_lambda_parameters.contains_key(&name)
+                || file.python_scoped_aliases.contains_key(&name)
+                || file
+                    .python_assignment_expression_bindings
+                    .contains_key(&name)
+            {
+                continue;
             }
-            for &(read, name) in file.facts.python_receiver_reads() {
-                work.charge();
-                if file.is_python_property_receiver(name)
-                    && let Some(target) = file.python_receiver_read_target(read, name, work)
-                {
-                    self.record_python_local_read(file, read, target, result);
-                }
+            work.charge();
+            if file.is_python_property_receiver(name)
+                && let Some(target) = file.python_parameter_read_target(read, name, work)
+            {
+                self.record_python_local_read(file, read, target, result);
+            }
+        }
+        for &(read, name) in file.facts.python_receiver_reads() {
+            work.charge();
+            if file.is_python_property_receiver(name)
+                && let Some(target) = file.python_receiver_read_target(read, name, work)
+            {
+                self.record_python_local_read(file, read, target, result);
             }
         }
     }
@@ -256,119 +252,63 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// Resolves scoped comprehension reads after established reference work.
-    pub(in crate::static_resolution) fn resolve_python_comprehension_reads(
+    /// Resolves the scoped comprehension reads of `file` after established reference work.
+    pub(super) fn python_comprehension_reads(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        result.python_comprehension_start = Some(result.occurrences.len());
-        for file in self
-            .files
-            .values()
-            .filter(|file| !file.python_comprehension_bindings.is_empty())
-        {
-            for &read in file.facts.python_comprehension_reads() {
-                work.charge();
-                if let Some(target) = file.python_comprehension_read_target(read, work) {
-                    result.record(self.python_access(file, read, ReferenceRole::Read, target));
-                }
+        if file.python_comprehension_bindings.is_empty() {
+            return;
+        }
+        for &read in file.facts.python_comprehension_reads() {
+            work.charge();
+            if let Some(target) = file.python_comprehension_read_target(read, work) {
+                result.record(self.python_access(file, read, ReferenceRole::Read, target));
             }
         }
     }
 
-    /// Resolves exact, admitted loop target reads after all established edge work.
-    pub(in crate::static_resolution) fn resolve_python_loop_reads(
+    /// Resolves the reads of one kind of local binding after all established edge work.
+    pub(super) fn python_supplemental_local_reads(
         &self,
-        work: &mut Work,
-        result: &mut StaticResolution,
-    ) {
-        result.python_loop_read_start = Some(result.occurrences.len());
-        self.resolve_python_supplemental_local_reads(SupplementalLocalBinding::Loop, work, result);
-    }
-
-    /// Resolves file-local reads of an established assignment expression.
-    pub(in crate::static_resolution) fn resolve_python_assignment_expression_reads(
-        &self,
-        work: &mut Work,
-        result: &mut StaticResolution,
-    ) {
-        result.python_assignment_expression_start = Some(result.occurrences.len());
-        self.resolve_python_supplemental_local_reads(
-            SupplementalLocalBinding::AssignmentExpression,
-            work,
-            result,
-        );
-    }
-
-    /// Resolves source-backed Python lambda parameters after the established edge work.
-    pub(in crate::static_resolution) fn resolve_python_lambda_parameter_reads(
-        &self,
-        work: &mut Work,
-        result: &mut StaticResolution,
-    ) {
-        result.python_lambda_parameter_start = Some(result.occurrences.len());
-        self.resolve_python_supplemental_local_reads(
-            SupplementalLocalBinding::LambdaParameter,
-            work,
-            result,
-        );
-    }
-
-    fn resolve_python_supplemental_local_reads(
-        &self,
+        file: &File<'source>,
         kind: SupplementalLocalBinding,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        for file in self.python_files() {
-            let bindings = match kind {
-                SupplementalLocalBinding::Loop => &file.python_loop_bindings,
-                SupplementalLocalBinding::AssignmentExpression => {
-                    &file.python_assignment_expression_bindings
-                }
-                SupplementalLocalBinding::LambdaParameter => &file.python_lambda_parameters,
-                SupplementalLocalBinding::ScopedAlias => &file.python_scoped_aliases,
-            };
-            if bindings.is_empty() {
-                continue;
+        let bindings = match kind {
+            SupplementalLocalBinding::Loop => &file.python_loop_bindings,
+            SupplementalLocalBinding::AssignmentExpression => {
+                &file.python_assignment_expression_bindings
             }
-            for &(read, name) in file.facts.python_local_reads() {
-                let Some(&Some(symbol)) = bindings.get(&name) else {
-                    continue;
-                };
-                work.charge();
-                let target = Target {
-                    file: file.document,
-                    symbol,
-                };
-                if matches!(kind, SupplementalLocalBinding::LambdaParameter) {
-                    if file.python_lambda_read_selects(read, name, work) {
-                        result.record(self.python_access(file, read, ReferenceRole::Read, target));
-                    }
-                } else if matches!(
-                    file.python_local_read_scope(read, name, target, work),
-                    Some(LocalReadScope::Single)
-                ) {
-                    self.record_python_local_read(file, read, target, result);
+            SupplementalLocalBinding::LambdaParameter => &file.python_lambda_parameters,
+            SupplementalLocalBinding::ScopedAlias => &file.python_scoped_aliases,
+        };
+        if bindings.is_empty() {
+            return;
+        }
+        for &(read, name) in file.facts.python_local_reads() {
+            let Some(&Some(symbol)) = bindings.get(&name) else {
+                continue;
+            };
+            work.charge();
+            let target = Target {
+                file: file.document,
+                symbol,
+            };
+            if matches!(kind, SupplementalLocalBinding::LambdaParameter) {
+                if file.python_lambda_read_selects(read, name, work) {
+                    result.record(self.python_access(file, read, ReferenceRole::Read, target));
                 }
+            } else if matches!(
+                file.python_local_read_scope(read, name, target, work),
+                Some(LocalReadScope::Single)
+            ) {
+                self.record_python_local_read(file, read, target, result);
             }
         }
-    }
-
-    /// Resolves local Reads of an already admitted context or exception alias.
-    pub(in crate::static_resolution) fn resolve_python_scoped_alias_reads(
-        &self,
-        work: &mut Work,
-        result: &mut StaticResolution,
-    ) {
-        let start = result.occurrences.len();
-        self.resolve_python_supplemental_local_reads(
-            SupplementalLocalBinding::ScopedAlias,
-            work,
-            result,
-        );
-        result.python_scoped_alias_start = (result.occurrences.len() > start).then_some(start);
     }
 
     fn record_python_local_read(
@@ -639,11 +579,11 @@ impl<'source> Index<'source> {
 
     /// The one declaration `bindings` name. Bindings of one scope bind one name, so the ones
     /// that import nothing name the declaration of that name.
-    fn python_agreed_name(
-        &self,
+    fn python_agreed_name<'index>(
+        &'index self,
         file: &File<'source>,
         bindings: &[&'source StaticBinding],
-        followed: &mut ImportedNames<'source>,
+        followed: &mut ImportedNames<'index, 'source>,
         work: &mut Work,
     ) -> Name<'source> {
         let mut agreed = Name::Local;
@@ -678,11 +618,11 @@ impl<'source> Index<'source> {
     }
 
     /// What one import binds: the declaration its chain ends at.
-    fn python_imported_name(
-        &self,
+    fn python_imported_name<'index>(
+        &'index self,
         file: &File<'source>,
         binding: &StaticBinding,
-        followed: &mut ImportedNames<'source>,
+        followed: &mut ImportedNames<'index, 'source>,
         work: &mut Work,
     ) -> Name<'source> {
         let local = match binding.kind {
@@ -690,14 +630,12 @@ impl<'source> Index<'source> {
                 module,
                 export: Some(export),
             } => (|| {
-                let module = EdgePythonModules::name(file, file.text(module)?)?;
+                let module = written_module(file, file.text(module)?)?;
                 let exported = file.text(export)?;
-                match self.edge_python.path(&module) {
+                match self.python.module_path(&module) {
                     // A package importing a name from itself binds its submodule.
                     Some(path)
-                        if !self
-                            .edge_python
-                            .same_module(path, file.document.path.as_str())
+                        if !self.python.same_module(path, file.document.path.as_str())
                             || Some(exported) != file.text(binding.name) =>
                     {
                         let selected =
@@ -716,7 +654,7 @@ impl<'source> Index<'source> {
                 export: None,
             } => file
                 .text(module)
-                .and_then(|module| EdgePythonModules::name(file, module))
+                .and_then(|module| written_module(file, module))
                 .and_then(|module| self.python_module_target(&module)),
             // Importing a dotted path binds its first component.
             StaticBindingKind::PythonModule { module } => file
@@ -736,17 +674,15 @@ impl<'source> Index<'source> {
     }
 
     /// What every binding of `name` in a module of the selection names.
-    fn python_exported_name(
-        &self,
-        mut name: ModuleName<'source>,
-        followed: &mut ImportedNames<'source>,
+    fn python_exported_name<'index>(
+        &'index self,
+        (path, name): ModuleName<'index>,
+        followed: &mut ImportedNames<'index, 'source>,
         work: &mut Work,
     ) -> Name<'source> {
-        match self.python_imports.0.get(&name) {
-            Some(Some(last)) => name = *last,
-            Some(None) => return Name::Refused,
-            None => {}
-        }
+        let Some(name) = self.python.follow(path, name) else {
+            return Name::Refused;
+        };
         if let Some(known) = followed.get(&name) {
             return known.clone();
         }
@@ -758,10 +694,10 @@ impl<'source> Index<'source> {
         named
     }
 
-    fn python_module_export(
-        &self,
-        (path, name): ModuleName<'source>,
-        followed: &mut ImportedNames<'source>,
+    fn python_module_export<'index>(
+        &'index self,
+        (path, name): ModuleName<'index>,
+        followed: &mut ImportedNames<'index, 'source>,
         work: &mut Work,
     ) -> Option<Name<'source>> {
         let file = self.files.get(path)?;

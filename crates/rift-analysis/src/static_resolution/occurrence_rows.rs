@@ -98,6 +98,11 @@ impl OccurrenceRows {
         &self.open
     }
 
+    pub(super) fn into_unsealed(self) -> Vec<StaticOccurrence> {
+        assert!(self.chunks.is_empty(), "local pass has no sealed rows");
+        self.open
+    }
+
     pub(super) fn append(&mut self, rows: &mut Vec<StaticOccurrence>) {
         if self.open.is_empty() {
             std::mem::swap(&mut self.open, rows);

@@ -1064,23 +1064,35 @@ fn attach_unanchored_components<'a>(
         }
     }
 
-    let mut conflicting = BTreeSet::new();
+    let mut conflicting = BTreeMap::<usize, Vec<(usize, usize)>>::new();
     for (root, targets) in neighbors {
         if targets.len() == 1 {
             let target = *targets.values().next().expect("one target");
             groups.union(root, target);
         } else {
-            conflicting.insert(root);
-            for &(left, right) in edges {
-                let left_root = groups.find(left);
-                let right_root = groups.find(right);
-                if left_root == root || right_root == root {
-                    candidates.retain_conflict(left, right, contributions);
-                }
-            }
+            conflicting.insert(root, Vec::new());
         }
     }
-    conflicting
+    if conflicting.is_empty() {
+        return BTreeSet::new();
+    }
+    // A conflicting component joins no other, so the unions above left its root as it was.
+    for &(left, right) in edges {
+        let left_root = groups.find(left);
+        let right_root = groups.find(right);
+        if let Some(touching) = conflicting.get_mut(&left_root) {
+            touching.push((left, right));
+        }
+        if left_root != right_root
+            && let Some(touching) = conflicting.get_mut(&right_root)
+        {
+            touching.push((left, right));
+        }
+    }
+    for &(left, right) in conflicting.values().flatten() {
+        candidates.retain_conflict(left, right, contributions);
+    }
+    conflicting.into_keys().collect()
 }
 
 struct GraphBuild<'a> {
@@ -2194,6 +2206,40 @@ mod tests {
         );
         assert_eq!(graph.candidates().len(), 1);
         assert_eq!(graph.candidates()[0].state(), AssociationState::Candidate);
+    }
+
+    #[test]
+    fn declarations_between_two_addresses_state_their_conflicts_one_after_another() {
+        let anchored = |symbol: &str, start: u64| {
+            let identity = format!("rift://symbol/rust/app#{symbol}");
+            let source = binding("src/lib.rs", start);
+            exact("syntax", 1, symbol, 1, source, Some(&identity), vec![])
+        };
+        let between = |symbol: &str| {
+            let targets = ["One", "Two"].map(|target| reference("syntax", target));
+            let equivalence = targets.map(EquivalenceEvidence::Explicit).to_vec();
+            independent("docs", 1, symbol, equivalence)
+        };
+        let set = publications(vec![
+            publication("syntax", 1, vec![anchored("One", 0), anchored("Two", 10)]),
+            publication("docs", 1, vec![between("First"), between("Second")]),
+        ]);
+        let graph = normalize(&set, 1, None);
+        assert_eq!(graph.records().len(), 4);
+        let named = |reference: &ContributionReference| reference.symbol().as_str().to_owned();
+        let pairs = graph.candidates().iter().map(|candidate| {
+            assert_eq!(candidate.state(), AssociationState::Conflicting);
+            let mut pair = [named(candidate.source()), named(candidate.target())];
+            pair.sort();
+            pair
+        });
+        let expected = [
+            ["First", "One"],
+            ["First", "Two"],
+            ["One", "Second"],
+            ["Second", "Two"],
+        ];
+        assert_eq!(pairs.collect::<Vec<_>>(), expected);
     }
 
     #[test]

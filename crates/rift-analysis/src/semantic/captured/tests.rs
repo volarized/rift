@@ -11,6 +11,8 @@ use crate::{
 
 use crate::source::tests::captured_source;
 
+mod python_replay;
+
 fn assert_same_uses(left: &WorkspaceSemantics, right: &WorkspaceSemantics) {
     assert_eq!(left.modules, right.modules);
     assert_eq!(
@@ -254,6 +256,58 @@ fn rust_namespace_reuses_checked_inputs_across_ecmascript_edits() {
     ));
     assert_eq!(renamed.graph().records(), cold_renamed.graph().records());
     assert_same_uses(&renamed, &cold_renamed);
+}
+
+fn shares_python_file(
+    first: &WorkspaceSemantics,
+    second: &WorkspaceSemantics,
+    file: &IndexedFile,
+) -> bool {
+    let held = |view: &WorkspaceSemantics| {
+        Arc::clone(view.python_module_cache.as_ref().expect("Python modules"))
+    };
+    held(first).shares_file(&held(second), file.path())
+}
+
+#[test]
+fn a_python_edit_prepares_the_edited_file_alone() {
+    let package = source_file("pkg/__init__.py", "from .core import Reader as Reader\n");
+    let other = source_file("pkg/other.py", "def other():\n    return 1\n");
+    let before = source_file("pkg/core.py", "class Reader:\n    pass\n");
+    let first = static_project(&[&package, &before, &other], 1, None);
+    // The class moves, then goes: the alias of the unchanged package file follows both.
+    for (revision, text) in [
+        (2, "class Writer:\n    pass\n\n\nclass Reader:\n    pass\n"),
+        (3, "class Writer:\n    pass\n"),
+    ] {
+        let edited = source_file("pkg/core.py", text);
+        let files = [&package, &edited, &other];
+        let warm = static_project(&files, revision, Some(&first));
+        let cold = static_project(&files, revision, None);
+        assert!(shares_python_file(&first, &warm, &package));
+        assert!(shares_python_file(&first, &warm, &other));
+        assert!(!shares_python_file(&first, &warm, &edited));
+        assert_eq!(warm.graph().records(), cold.graph().records());
+        assert_eq!(warm.graph().edges(), cold.graph().edges());
+        assert_same_uses(&warm, &cold);
+    }
+}
+
+#[test]
+fn a_python_project_file_prepares_the_modules_below_it() {
+    let below = source_file("lib/src/pkg/core.py", "def core():\n    return 1\n");
+    let beside = source_file("tool.py", "def tool():\n    return 1\n");
+    let files = [&below, &beside];
+    let manifest = ProjectPath::new("lib/pyproject.toml").expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, "[project]\nname = 'lib'\n")];
+    let first = static_project(&files, 1, None);
+    let warm = project_with_metadata(&files, &metadata, 2, Some(&first));
+    let cold = project_with_metadata(&files, &metadata, 2, None);
+    assert!(!shares_python_file(&first, &warm, &below));
+    assert!(shares_python_file(&first, &warm, &beside));
+    assert_eq!(warm.graph().records(), cold.graph().records());
+    assert_eq!(warm.graph().edges(), cold.graph().edges());
+    assert_same_uses(&warm, &cold);
 }
 
 #[test]
@@ -2161,6 +2215,42 @@ const RUST_EDITS: &[RustEdit] = &[
             "pub fn ready() {}\npub fn late() {}\n",
         )],
     },
+    // Every address of both files goes to the other one. `two` is found where it was not.
+    RustEdit {
+        name: "two module files that change places",
+        manifests: &[APP],
+        kept: &[
+            DEEP,
+            LEAF,
+            ("src/a.rs", "pub fn item() {}\npub fn one() {}\n"),
+            ("src/b.rs", "pub fn item() {}\npub fn two() {}\n"),
+            (
+                "src/user.rs",
+                "pub fn run() { crate::a::item(); crate::b::item(); crate::a::one(); crate::a::two(); }\n",
+            ),
+        ],
+        before: &[APP_LIB],
+        after: &[(
+            "src/lib.rs",
+            "#[path = \"b.rs\"]\npub mod a;\n#[path = \"a.rs\"]\npub mod b;\npub mod deep;\npub mod user;\n",
+        )],
+    },
+    RustEdit {
+        name: "a module file that moves into a folder",
+        manifests: &[APP],
+        kept: &[
+            APP_LIB,
+            DEEP,
+            LEAF,
+            ("src/a.rs", "pub use crate::b::item;\n"),
+            (
+                "src/user.rs",
+                "pub fn run() { crate::a::item(); crate::b::item(); }\n",
+            ),
+        ],
+        before: &[("src/b.rs", "pub fn item() {}\n")],
+        after: &[("src/b/mod.rs", "pub fn item() {}\n")],
+    },
 ];
 
 /// An edit that adds or removes declarations resolves the files again that asked for them,
@@ -2320,6 +2410,22 @@ const MANIFEST_EDITS: &[ManifestEdit] = &[
         added: None,
         recomputed_max: 1,
     },
+    // The files of the renamed package and the file with calls into it.
+    ManifestEdit {
+        name: "the name of a package",
+        app: [
+            APP_MANIFEST,
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+             [dependencies]\nkit = { path = '../kit', package = 'tools' }\n",
+        ],
+        kit: [
+            KIT_MANIFEST,
+            "[package]\nname = 'tools'\nversion = '0.1.0'\nedition = '2021'\n\
+             [features]\nextra = []\n",
+        ],
+        added: None,
+        recomputed_max: 4,
+    },
     // Every file of the package may read its paths otherwise.
     ManifestEdit {
         name: "an edition",
@@ -2422,29 +2528,35 @@ fn a_manifest_edit_equals_a_cold_build_and_resolves_only_who_asked() {
     }
 }
 
-/// An edit of the crate root that changes a body, or the place, the admission or the file of
-/// a module, gives what a build from nothing gives.
+/// An edit of the crate root resolves a module file again only when what the pass reads of
+/// its `mod` item changed: its admission, its file or its declaration, not its place.
 #[test]
-fn an_edit_of_the_crate_root_equals_a_cold_build() {
+fn an_edit_of_the_crate_root_resolves_the_modules_it_changes() {
     const BEFORE: &str = "pub mod a;\npub mod b;\npub mod macros;\npub mod user;\n\
                           pub fn entry() { a::apart(); }\n";
-    const EDITS: [(&str, &str, &str); 5] = [
-        ("a body", "a::apart();", "a::apart(); b::item();"),
-        ("a line above", "pub mod a;", "\npub mod a;"),
+    // How many files each edit resolves at most, the crate root itself included.
+    const EDITS: [(&str, &str, &str, usize); 5] = [
+        ("a body", "a::apart();", "a::apart(); b::item();", 1),
+        ("a line above", "pub mod a;", "\npub mod a;", 1),
         (
             "macros in scope",
             "pub mod macros;",
             "#[macro_use]\npub mod macros;",
+            1,
         ),
+        // `src/b.rs` and the caller of its function.
         (
             "a condition",
             "pub mod b;",
             "#[cfg(feature = \"extra\")]\npub mod b;",
+            3,
         ),
+        // Both files that can be the module, and the caller.
         (
             "another file",
             "pub mod b;",
             "#[path = \"c.rs\"]\npub mod b;",
+            4,
         ),
     ];
     let manifest = ProjectPath::new(APP.0).expect("manifest path");
@@ -2457,7 +2569,7 @@ fn an_edit_of_the_crate_root_equals_a_cold_build() {
         ("src/user.rs", "pub fn run() { crate::b::item(); }\n"),
     ]
     .map(|(path, text)| source_file(path, text));
-    for (name, written, edited) in EDITS {
+    for (name, written, edited, resolved) in EDITS {
         assert!(BEFORE.contains(written), "{name}");
         let roots = [BEFORE.to_owned(), BEFORE.replacen(written, edited, 1)]
             .map(|text| source_file(APP_LIB.0, &text));
@@ -2480,6 +2592,15 @@ fn an_edit_of_the_crate_root_equals_a_cold_build() {
             assert_eq!(warm.graph().records(), cold.graph().records(), "{name}");
             assert_same_uses(warm, &cold);
             assert_eq!(static_outputs(warm), static_outputs(&cold), "{name}");
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            let counts = (replay.recomputed_rust, replay.reused_rust);
+            assert!(counts.0 <= resolved, "{name}: {counts:?}");
+            assert_eq!(counts.0 + counts.1, 6, "{name}");
+            let late = replay.recomputed_rust_late;
+            assert!(
+                late <= resolved,
+                "{name}: the late passes of {late} files ran again"
+            );
         }
     }
 }
@@ -2773,6 +2894,504 @@ fn a_late_rust_pass_runs_again_only_for_who_asked() {
                 "{name}, {step}: the late passes of {late} files ran again"
             );
         }
+    }
+}
+
+/// One edit of a `package.json` or a `tsconfig.json`.
+struct PackageEdit {
+    name: &'static str,
+    path: &'static str,
+    /// The text of the file before and after.
+    texts: [&'static str; 2],
+    /// How many files at most are resolved again.
+    recomputed_max: usize,
+}
+
+const ROOT_PACKAGE: &str = r##"{"name":"app","workspaces":["packages/*"],
+            "imports":{"#plain":"./src/plain.ts"},
+            "dependencies":{"zod":"^4","left":"^1","@app/tool":"workspace:*"}}"##;
+const TOOL_PACKAGE: &str = r#"{"name":"@app/tool","exports":"./index.ts","main":"./index.ts"}"#;
+const PACKAGE_CONFIG: &str = r#"{"compilerOptions":{"module":"esnext"}}"#;
+
+const PACKAGE_FILES: &[(&str, &str)] = &[
+    (
+        "lib/format.js",
+        "const made = require('./made');\nmade.run();\n",
+    ),
+    ("lib/made.js", "exports.run = function run() {};\n"),
+    ("packages/tool/index.ts", "export function tool() {}\n"),
+    ("packages/tool/second.ts", "export function tool() {}\n"),
+    (
+        "src/alias.ts",
+        "import { plain } from '#plain';\nexport function alias() { plain(); }\n",
+    ),
+    (
+        "src/calls.ts",
+        "import { plain } from './plain';\nexport function run() { plain(); }\n",
+    ),
+    (
+        "src/external.ts",
+        "import { z } from 'zod';\nexport function read() { z.string(); }\n",
+    ),
+    (
+        "src/folder.ts",
+        "import { tool } from '../packages/tool';\nexport function folder() { tool(); }\n",
+    ),
+    (
+        "src/member.ts",
+        "import { tool } from '@app/tool';\nexport function member() { tool(); }\n",
+    ),
+    (
+        "src/other.ts",
+        "import { pad } from 'left';\nexport function other() { pad(); }\n",
+    ),
+    ("src/plain.ts", "export function plain() {}\n"),
+];
+
+const PACKAGE_EDITS: &[PackageEdit] = &[
+    PackageEdit {
+        name: "the version and the scripts",
+        path: "package.json",
+        texts: [
+            ROOT_PACKAGE,
+            r##"{"name":"app","version":"2.0.0","scripts":{"build":"tsc"},"workspaces":["packages/*"],
+            "imports":{"#plain":"./src/plain.ts"},
+            "dependencies":{"zod":"^4","left":"^2","@app/tool":"workspace:*"}}"##,
+        ],
+        recomputed_max: 0,
+    },
+    PackageEdit {
+        name: "the name",
+        path: "package.json",
+        texts: [
+            ROOT_PACKAGE,
+            r##"{"name":"renamed","workspaces":["packages/*"],
+            "imports":{"#plain":"./src/plain.ts"},
+            "dependencies":{"zod":"^4","left":"^1","@app/tool":"workspace:*"}}"##,
+        ],
+        recomputed_max: 0,
+    },
+    // The two JavaScript files. The extension decides the format of the others.
+    PackageEdit {
+        name: "the module format",
+        path: "package.json",
+        texts: [
+            ROOT_PACKAGE,
+            r##"{"name":"app","type":"module","workspaces":["packages/*"],
+            "imports":{"#plain":"./src/plain.ts"},
+            "dependencies":{"zod":"^4","left":"^1","@app/tool":"workspace:*"}}"##,
+        ],
+        recomputed_max: 2,
+    },
+    PackageEdit {
+        name: "a dependency no file names",
+        path: "package.json",
+        texts: [
+            ROOT_PACKAGE,
+            r##"{"name":"app","workspaces":["packages/*"],
+            "imports":{"#plain":"./src/plain.ts"},
+            "dependencies":{"zod":"^4","left":"^1","new":"^1","@app/tool":"workspace:*"}}"##,
+        ],
+        recomputed_max: 0,
+    },
+    // The file that names it.
+    PackageEdit {
+        name: "a removed dependency",
+        path: "package.json",
+        texts: [
+            ROOT_PACKAGE,
+            r##"{"name":"app","workspaces":["packages/*"],
+            "imports":{"#plain":"./src/plain.ts"},
+            "dependencies":{"zod":"^4","@app/tool":"workspace:*"}}"##,
+        ],
+        recomputed_max: 1,
+    },
+    PackageEdit {
+        name: "an alias of a dependency",
+        path: "package.json",
+        texts: [
+            ROOT_PACKAGE,
+            r##"{"name":"app","workspaces":["packages/*"],
+            "imports":{"#plain":"./src/plain.ts"},
+            "dependencies":{"zod":"npm:zod-next@^4","left":"^1","@app/tool":"workspace:*"}}"##,
+        ],
+        recomputed_max: 1,
+    },
+    PackageEdit {
+        name: "another target of a private import",
+        path: "package.json",
+        texts: [
+            ROOT_PACKAGE,
+            r##"{"name":"app","workspaces":["packages/*"],
+            "imports":{"#plain":"./src/other.ts"},
+            "dependencies":{"zod":"^4","left":"^1","@app/tool":"workspace:*"}}"##,
+        ],
+        recomputed_max: 1,
+    },
+    PackageEdit {
+        name: "no workspaces",
+        path: "package.json",
+        texts: [
+            ROOT_PACKAGE,
+            r##"{"name":"app",
+            "imports":{"#plain":"./src/plain.ts"},
+            "dependencies":{"zod":"^4","left":"^1","@app/tool":"workspace:*"}}"##,
+        ],
+        recomputed_max: 1,
+    },
+    // The file that names the package, and the one that names its folder.
+    PackageEdit {
+        name: "the entry of a workspace package",
+        path: "packages/tool/package.json",
+        texts: [
+            TOOL_PACKAGE,
+            r#"{"name":"@app/tool","exports":"./second.ts","main":"./second.ts"}"#,
+        ],
+        recomputed_max: 2,
+    },
+    PackageEdit {
+        name: "the name of a workspace package",
+        path: "packages/tool/package.json",
+        texts: [
+            TOOL_PACKAGE,
+            r#"{"name":"@app/kit","exports":"./index.ts","main":"./index.ts"}"#,
+        ],
+        recomputed_max: 1,
+    },
+    PackageEdit {
+        name: "compiler options that load no module otherwise",
+        path: "tsconfig.json",
+        texts: [
+            PACKAGE_CONFIG,
+            r#"{"compilerOptions":{"module":"es2022","strict":true,"paths":{"~/*":["./src/*"]}}}"#,
+        ],
+        recomputed_max: 0,
+    },
+];
+
+/// After an edit of a package manifest or of the compiler options only the files that asked
+/// for what it changes are resolved again, and the result equals a build from nothing.
+#[test]
+fn a_package_edit_equals_a_cold_build_and_resolves_only_who_asked() {
+    let kept = PACKAGE_FILES
+        .iter()
+        .map(|&(path, text)| source_file(path, text))
+        .collect::<Vec<_>>();
+    let files = kept.iter().collect::<Vec<_>>();
+    let manifests = [
+        ("package.json", ROOT_PACKAGE),
+        ("packages/tool/package.json", TOOL_PACKAGE),
+        ("tsconfig.json", PACKAGE_CONFIG),
+    ]
+    .map(|(path, text)| (ProjectPath::new(path).expect("manifest path"), text));
+    for edit in PACKAGE_EDITS {
+        let name = edit.name;
+        let build = |tree: usize, revision, previous: Option<&WorkspaceSemantics>| {
+            let metadata = manifests
+                .iter()
+                .map(|(path, text)| {
+                    let edited = path.as_str() == edit.path;
+                    PackageSource::new(path, if edited { edit.texts[tree] } else { text })
+                })
+                .collect::<Vec<_>>();
+            project_with_metadata(&files, &metadata, revision, previous)
+        };
+        let first = build(0, 1, None);
+        let edited = build(1, 2, Some(&first));
+        let reverted = build(0, 3, Some(&edited));
+        for (warm, cold, step) in [
+            (&edited, build(1, 2, None), "edited"),
+            (&reverted, build(0, 3, None), "reverted"),
+        ] {
+            assert_eq!(
+                warm.graph().records(),
+                cold.graph().records(),
+                "{name}, {step}"
+            );
+            assert_same_uses(warm, &cold);
+            assert_eq!(
+                static_outputs(warm),
+                static_outputs(&cold),
+                "{name}, {step}"
+            );
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            let recomputed = files.len() - replay.reused;
+            assert!(
+                recomputed <= edit.recomputed_max,
+                "{name}, {step}: {recomputed} files resolved again"
+            );
+        }
+    }
+}
+
+/// The private imports of a project hold without a name, a version or an entry in its manifest,
+/// as they do when it runs.
+#[test]
+fn private_imports_hold_in_a_manifest_that_states_nothing_else() {
+    let kept = [
+        ("src/plain.ts", "export function plain() {}\n"),
+        (
+            "src/alias.ts",
+            "import { plain } from '#plain';\nexport function alias() { plain(); }\n",
+        ),
+    ]
+    .map(|(path, text)| source_file(path, text));
+    let path = ProjectPath::new("package.json").expect("manifest path");
+    let outputs = |manifest: &str| {
+        let files = kept.iter().collect::<Vec<_>>();
+        let metadata = [PackageSource::new(&path, manifest)];
+        static_outputs(&project_with_metadata(&files, &metadata, 1, None))
+    };
+    let stated =
+        outputs(r##"{"name":"app","version":"1.0.0","imports":{"#plain":"./src/plain.ts"}}"##);
+    assert_ne!(stated, outputs(r#"{"name":"app","version":"1.0.0"}"#));
+    for manifest in [
+        r##"{"name":"app","imports":{"#plain":"./src/plain.ts"}}"##,
+        r##"{"version":"1.0.0","imports":{"#plain":"./src/plain.ts"}}"##,
+        r##"{"imports":{"#plain":"./src/plain.ts"}}"##,
+        r##"{"main":false,"imports":{"#plain":"./src/plain.ts"}}"##,
+    ] {
+        assert_eq!(outputs(manifest), stated, "{manifest}");
+    }
+}
+
+/// One edit of a source file. `None` stands for no file.
+struct SourceEdit {
+    name: &'static str,
+    path: &'static str,
+    texts: [Option<&'static str>; 2],
+    /// How many files at most are resolved again.
+    recomputed_max: usize,
+}
+
+const LEAF_TEXT: &str = "export function leaf() { return 1; }\nexport function extra() {}\n";
+const APART: &str = "export function apart(first) { return first; }\napart(1);\n";
+const ALIASED: &str = "function task() {}\nconst first = task;\nconst second = first;\n\
+    export function run() { second(); }\n";
+const BASE_TYPES: &str = "export interface Base { size: number; }\n";
+const PYTHON: &str = "def work():\n    return 1\n";
+
+/// `src/direct.ts` and `src/barrel.ts` name `src/leaf.ts`, `src/through.ts` reaches it by the
+/// second. `types/shapes.d.ts` names `types/base.d.ts`. No file names the others.
+const SOURCE_FILES: &[(&str, &str)] = &[
+    ("lib/aliased.mjs", ALIASED),
+    ("src/apart.mjs", APART),
+    ("src/barrel.ts", "export { leaf } from './leaf';\n"),
+    (
+        "src/direct.ts",
+        "import { leaf } from './leaf';\nexport function direct(first: number) { leaf(); first; }\n",
+    ),
+    ("src/leaf.ts", LEAF_TEXT),
+    (
+        "src/through.ts",
+        "import { leaf } from './barrel';\nexport function through() { leaf(); }\n",
+    ),
+    (
+        "src/waits.ts",
+        "import { late } from './late';\nexport function waits() { late(); }\n",
+    ),
+    ("tool.py", PYTHON),
+    ("types/base.d.ts", BASE_TYPES),
+    (
+        "types/shapes.d.ts",
+        "export interface Plain { safe: number; }\n\
+         export type Earlier = Plain[\"safe\"];\n\
+         export interface Routes { one: { response: number }; two: { response: string }; }\n\
+         export type Guard<R> = R extends keyof Routes ? Routes[R][\"response\"] : never;\n\
+         export type Result<R extends keyof Routes> = Routes[R][\"response\"];\n\
+         export type Sized = import('./base').Base;\n",
+    ),
+];
+
+const SOURCE_EDITS: &[SourceEdit] = &[
+    SourceEdit {
+        name: "a body no other file reads",
+        path: "src/apart.mjs",
+        texts: [
+            Some(APART),
+            Some("export function apart(first) { const next = first; return next; }\napart(1);\n"),
+        ],
+        recomputed_max: 1,
+    },
+    SourceEdit {
+        name: "a body beside an alias chain",
+        path: "lib/aliased.mjs",
+        texts: [
+            Some(ALIASED),
+            Some(
+                "function task() { return 2; }\nconst first = task;\nconst second = first;\n\
+                 export function run() { second(); }\n",
+            ),
+        ],
+        recomputed_max: 1,
+    },
+    SourceEdit {
+        name: "a file of another language",
+        path: "tool.py",
+        texts: [
+            Some(PYTHON),
+            Some("def work():\n    first = 2\n    return first\n"),
+        ],
+        recomputed_max: 1,
+    },
+    // The file and the three that reach it.
+    SourceEdit {
+        name: "a body other files read",
+        path: "src/leaf.ts",
+        texts: [
+            Some(LEAF_TEXT),
+            Some("export function leaf() { return 1 + 1; }\nexport function extra() {}\n"),
+        ],
+        recomputed_max: 4,
+    },
+    SourceEdit {
+        name: "a new export",
+        path: "src/leaf.ts",
+        texts: [
+            Some(LEAF_TEXT),
+            Some(
+                "export function leaf() { return 1; }\nexport function extra() {}\n\
+                 export function more() {}\n",
+            ),
+        ],
+        recomputed_max: 4,
+    },
+    SourceEdit {
+        name: "a removed export",
+        path: "src/leaf.ts",
+        texts: [
+            Some(LEAF_TEXT),
+            Some("export function leaf() { return 1; }\n"),
+        ],
+        recomputed_max: 4,
+    },
+    SourceEdit {
+        name: "a renamed export",
+        path: "src/leaf.ts",
+        texts: [
+            Some(LEAF_TEXT),
+            Some("export function branch() { return 1; }\nexport function extra() {}\n"),
+        ],
+        recomputed_max: 4,
+    },
+    SourceEdit {
+        name: "a new file no other file names",
+        path: "src/added.ts",
+        texts: [None, Some("export function added() {}\n")],
+        recomputed_max: 1,
+    },
+    // The new file and the one whose import found nothing.
+    SourceEdit {
+        name: "a new file an import waits for",
+        path: "src/late.ts",
+        texts: [None, Some("export function late() {}\n")],
+        recomputed_max: 2,
+    },
+    SourceEdit {
+        name: "a member of a declaration file",
+        path: "types/base.d.ts",
+        texts: [
+            Some(BASE_TYPES),
+            Some("export interface Base { size: number; name: string; }\n"),
+        ],
+        recomputed_max: 2,
+    },
+];
+
+/// After an edit of a source file only that file and those that read it are resolved again,
+/// with every later stage of their rows, and the result equals a build from nothing.
+#[test]
+fn a_source_edit_equals_a_cold_build_and_resolves_only_its_readers() {
+    let kept = SOURCE_FILES
+        .iter()
+        .map(|&(path, text)| source_file(path, text))
+        .collect::<Vec<_>>();
+    for edit in SOURCE_EDITS {
+        let name = edit.name;
+        let states = edit
+            .texts
+            .map(|text| text.map(|text| source_file(edit.path, text)));
+        let trees = [0, 1].map(|state: usize| {
+            let mut files = kept
+                .iter()
+                .filter(|file| file.path().as_str() != edit.path)
+                .chain(&states[state])
+                .collect::<Vec<_>>();
+            files.sort_unstable_by(|left, right| left.path().cmp(right.path()));
+            files
+        });
+        let first = static_project(&trees[0], 1, None);
+        let resolution = &first.static_resolution;
+        for (stage, start) in [
+            (
+                "alias calls",
+                resolution.javascript_lexical_alias_call_start,
+            ),
+            (
+                "inline imports",
+                resolution.typescript_inline_import_type_start,
+            ),
+            ("selectors", resolution.typescript_property_selector_start),
+            ("keyof members", resolution.typescript_keyof_member_start),
+        ] {
+            assert!(start.is_some(), "{name}: the files have {stage}");
+        }
+        let edited = static_project(&trees[1], 2, Some(&first));
+        let reverted = static_project(&trees[0], 3, Some(&edited));
+        for (warm, state, step) in [(&edited, 1, "edited"), (&reverted, 0, "reverted")] {
+            let files = &trees[state];
+            let cold = static_project(files, if state == 1 { 2 } else { 3 }, None);
+            assert_eq!(
+                warm.graph().records(),
+                cold.graph().records(),
+                "{name}, {step}"
+            );
+            assert_same_uses(warm, &cold);
+            assert_eq!(
+                static_outputs(warm),
+                static_outputs(&cold),
+                "{name}, {step}"
+            );
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            let recomputed = files.len() - replay.reused;
+            assert!(
+                recomputed <= edit.recomputed_max,
+                "{name}, {step}: {recomputed} files resolved again"
+            );
+        }
+    }
+}
+
+/// A file that exports another module under a name reads only that module, so an edit of a
+/// file it does not name keeps its rows.
+#[test]
+fn a_module_exported_under_a_name_is_resolved_again_only_after_its_own_edit() {
+    let barrel = source_file("index.ts", "export * as jobs from './jobs.js';\n");
+    let jobs = source_file("jobs.ts", "export function leaf() { return 1; }\n");
+    let other = source_file("other.ts", "export function other() { return 1; }\n");
+    let first = static_project(&[&barrel, &jobs, &other], 1, None);
+    let edited_other = source_file("other.ts", "export function other() { return 2; }\n");
+    let edited_jobs = source_file("jobs.ts", "export function leaf() { return 2; }\n");
+    for (files, recomputed_max) in [
+        ([&barrel, &jobs, &edited_other], 1),
+        ([&barrel, &edited_jobs, &other], 2),
+    ] {
+        let warm = static_project(&files, 2, Some(&first));
+        let cold = static_project(&files, 2, None);
+        assert_eq!(warm.graph().records(), cold.graph().records());
+        assert_same_uses(&warm, &cold);
+        assert!(warm.static_uses().any(|used| {
+            used.kind == rift_protocol::read::EdgeKind::Aliases
+                && warm
+                    .use_owner(&used)
+                    .is_some_and(|owner| owner.as_str().ends_with("index#jobs"))
+        }));
+        let replay = warm.static_resolution.replay.as_deref().expect("a record");
+        let recomputed = files.len() - replay.reused;
+        assert!(
+            recomputed <= recomputed_max,
+            "{recomputed} files resolved again"
+        );
     }
 }
 
@@ -3157,6 +3776,43 @@ fn a_chain_of_module_edits_equals_a_cold_build_at_every_step() {
         previous = warm;
     }
     assert!(changed_answers > 0, "no edit changed an answer");
+}
+
+/// The binary alone reaches `src/other.rs`, so each of its module paths declares the items of
+/// the file beside the rows of the file itself, which have no address once there are two.
+#[test]
+fn a_file_that_comes_to_a_second_module_path_keeps_its_module_and_owners() {
+    const ONE_PATH: &str = "pub fn depth() {}\n";
+    const TWO_PATHS: &str = "pub fn depth() {}\n#[path = \"other.rs\"]\npub mod inner;\n";
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, MODULE_MANIFESTS[3])];
+    let library = source_file("src/lib.rs", "pub fn start() {}\n");
+    let main = source_file(
+        "src/main.rs",
+        "mod deep;\n#[path = \"other.rs\"]\nmod shapes;\nfn main() { shapes::run(); }\n",
+    );
+    let other = "pub fn run() { help(); }\nfn help() {}\n";
+    let edited = "fn help() {}\npub fn more() { run(); }\npub fn run() { help(); }\n";
+    let mut previous = None;
+    for (revision, (deep, other)) in (1..).zip([
+        (ONE_PATH, other),
+        (TWO_PATHS, other),
+        // The file itself changes while both paths reach it.
+        (TWO_PATHS, edited),
+        (TWO_PATHS, other),
+        (ONE_PATH, other),
+    ]) {
+        let deep = source_file("src/deep.rs", deep);
+        let other = source_file("src/other.rs", other);
+        let files = [&deep, &library, &main, &other];
+        let warm = project_with_metadata(&files, &metadata, revision, previous.as_ref());
+        let cold = project_with_metadata(&files, &metadata, revision, None);
+        assert_eq!(warm.graph().records(), cold.graph().records());
+        assert_same_uses(&warm, &cold);
+        let unit = layer_unit("src/other.rs");
+        assert!(warm.modules.contains_key(&unit), "revision {revision}");
+        previous = Some(warm);
+    }
 }
 
 #[test]

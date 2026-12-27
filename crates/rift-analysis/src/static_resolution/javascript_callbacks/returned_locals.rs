@@ -6,7 +6,6 @@ use rift_syntax::EcmaScriptWellKnownName;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ReferenceRole;
-use rift_protocol::read::EdgeKind;
 use rift_provider::NormalizedTarget;
 use rift_syntax::{
     ByteRange, StaticBinding, StaticBindingKind, StaticCall, StaticCallee, SyntaxElement, registry,
@@ -21,9 +20,7 @@ struct ReturnedObject<'index, 'source> {
     range: ByteRange,
 }
 
-type SourceTrees<'source> = BTreeMap<&'source str, Option<SourceTree>>;
-
-struct SourceTree {
+pub(super) struct SourceTree {
     nodes: Vec<SyntaxElement>,
     children: Vec<Vec<usize>>,
     locations: BTreeMap<(ByteRange, &'static str), usize>,
@@ -31,7 +28,7 @@ struct SourceTree {
 }
 
 impl SourceTree {
-    fn capture(file: &File<'_>, work: &mut Work) -> Option<Self> {
+    fn capture(file: &File<'_>) -> Option<Self> {
         if !file.document.facts.declaration_syntax_complete() {
             return None;
         }
@@ -50,7 +47,6 @@ impl SourceTree {
         let mut locations = BTreeMap::new();
         let mut unchecked_bindings = BTreeSet::new();
         for (index, node) in nodes.iter().enumerate() {
-            work.charge();
             locations.insert((node.range, node.kind), index);
             if node.kind == EcmaScriptNodeKind::WithStatement.as_str()
                 || (binding_token(node.kind)
@@ -220,15 +216,13 @@ fn binding_token(kind: &str) -> bool {
     )
 }
 
-fn tree<'cache, 'source>(
-    cache: &'cache mut SourceTrees<'source>,
-    file: &File<'source>,
-    work: &mut Work,
-) -> Option<&'cache SourceTree> {
-    cache
-        .entry(file.document.path.as_str())
-        .or_insert_with(|| SourceTree::capture(file, work))
-        .as_ref()
+/// The syntax elements of `file`, read once for every pass of the publication.
+fn tree<'file>(file: &'file File<'_>) -> Option<&'file SourceTree> {
+    let held = file
+        .callbacks
+        .source_tree
+        .get_or_init(|| SourceTree::capture(file).map(Box::new));
+    held.as_deref()
 }
 
 fn plain_function(file: &File<'_>, target: Target<'_>) -> bool {
@@ -244,59 +238,39 @@ fn plain_function(file: &File<'_>, target: Target<'_>) -> bool {
 
 impl<'source> Index<'source> {
     /// Recovers only Calls that the earlier resolution passes left without a target.
-    pub(in crate::static_resolution) fn resolve_javascript_returned_local_calls(
+    pub(in crate::static_resolution) fn javascript_returned_local_calls(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
-        let mut syntax = BTreeMap::new();
-        for file in self.files.values() {
-            if ShippedLanguage::of(file.document.facts.language())
-                != Some(ShippedLanguage::JavaScript)
+        let unit = file.document.placement.unit();
+        let Some(coverage) = result.edge_calls.get(unit).filter(|coverage| {
+            file.language == Some(ShippedLanguage::JavaScript) && !coverage.unavailable
+        }) else {
+            return;
+        };
+        let mut recovered = BTreeSet::new();
+        for range in &coverage.unresolved {
+            work.charge();
+            if recovered.contains(range) {
+                continue;
+            }
+            if let Some(call) = file.callbacks.calls.get(range)
+                && let Some(found) = self.returned_local_call(file, call, work)
             {
-                continue;
-            }
-            let Some(coverage) = result.edge_calls.get_mut(file.document.placement.unit()) else {
-                continue;
-            };
-            if coverage.unavailable {
-                continue;
-            }
-            let mut recovered = BTreeSet::new();
-            for range in &coverage.unresolved {
-                work.charge();
-                if recovered.contains(range) {
-                    continue;
-                }
-                if let Some(call) = file.callbacks.calls.get(range)
-                    && let Some(found) = self.returned_local_call(file, call, &mut syntax, work)
-                {
-                    result.occurrences.push(found);
-                    recovered.insert(*range);
-                }
-            }
-            coverage
-                .unresolved
-                .retain(|range| !recovered.contains(range));
-            coverage.recover(EdgeKind::Calls, recovered.len());
-        }
-        let resolved = result.occurrences.len() - start;
-        result.javascript_returned_local_call_start = (resolved > 0).then_some(start);
-        result.unresolved_sites = result.unresolved_sites.saturating_sub(resolved);
-        if let Some(count) = result.omitted.get_mut(&EdgeKind::Calls) {
-            *count = count.saturating_sub(u64::try_from(resolved).unwrap_or(u64::MAX));
-            if *count == 0 {
-                result.omitted.remove(&EdgeKind::Calls);
+                result.occurrences.push(found);
+                recovered.insert(*range);
             }
         }
+        result.unresolved_sites = result.unresolved_sites.saturating_sub(recovered.len());
+        result.recover_calls(unit, &recovered);
     }
 
     fn returned_local_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,
-        syntax: &mut SourceTrees<'source>,
         work: &mut Work,
     ) -> Option<StaticOccurrence> {
         let StaticCallee::Member { receiver, member } = call.callee else {
@@ -323,8 +297,8 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let object = self.checked_returned_object(file, initial_call, syntax, work)?;
-        let tree = tree(syntax, file, work)?;
+        let object = self.checked_returned_object(file, initial_call, work)?;
+        let tree = tree(file)?;
         tree.locate(receiver, EcmaScriptNodeKind::Identifier.as_str())?;
         let block = tree.local_statement_block(declared)?;
         if !tree.nodes[block].range.encloses(call.range) {
@@ -335,7 +309,7 @@ impl<'source> Index<'source> {
         }
         let member =
             Self::javascript_literal_member(object.file, object.range, file.text(member)?, work)?;
-        let target = self.checked_returned_member(object.file, member, syntax, work)?;
+        let target = self.checked_returned_member(object.file, member, work)?;
         let mut occurrence = self.occurrence(
             file,
             call.range,
@@ -354,7 +328,6 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         member: Target<'source>,
-        syntax: &mut SourceTrees<'source>,
         work: &mut Work,
     ) -> Option<Target<'source>> {
         if let Some(target) = member.callable() {
@@ -362,7 +335,7 @@ impl<'source> Index<'source> {
         }
         if let Some(target) = self.javascript_local_pair_callable(file, member, work) {
             return self
-                .checked_function_binding(file, target, syntax, work)
+                .checked_function_binding(file, target, work)
                 .then_some(target);
         }
         if member.symbol.syntax_element_kind
@@ -370,10 +343,10 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        self.checked_lexical_binding(file, member.symbol.name_range?, syntax, work)?;
+        self.checked_lexical_binding(file, member.symbol.name_range?, work)?;
         let target = self.javascript_shorthand_target(member, work)?;
         let origin = self.files.get(target.file.path.as_str())?;
-        self.checked_function_binding(origin, target, syntax, work)
+        self.checked_function_binding(origin, target, work)
             .then_some(member)
     }
 
@@ -381,7 +354,6 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         site: ByteRange,
-        syntax: &mut SourceTrees<'source>,
         work: &mut Work,
     ) -> Option<&'source StaticBinding> {
         let binding = js_binding(
@@ -393,7 +365,7 @@ impl<'source> Index<'source> {
             work,
         )?;
         (!file.javascript_binding_reassigned(binding)
-            && tree(syntax, file, work)?.checks_binding_scope(binding.scope))
+            && tree(file)?.checks_binding_scope(binding.scope))
         .then_some(binding)
     }
 
@@ -401,11 +373,10 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         target: Target<'source>,
-        syntax: &mut SourceTrees<'source>,
         work: &mut Work,
     ) -> bool {
         target.symbol.name_range.is_some_and(|name| {
-            self.checked_lexical_binding(file, name, syntax, work)
+            self.checked_lexical_binding(file, name, work)
                 .is_some_and(|binding| binding.name == name)
         })
     }
@@ -437,7 +408,6 @@ impl<'source> Index<'source> {
         &'index self,
         file: &File<'source>,
         call: &StaticCall,
-        syntax: &mut SourceTrees<'source>,
         work: &mut Work,
     ) -> Option<ReturnedObject<'index, 'source>> {
         work.javascript_lookup(|work| {
@@ -452,11 +422,11 @@ impl<'source> Index<'source> {
             let [None] = objects else {
                 return None;
             };
-            self.checked_lexical_binding(file, call.callee_range, syntax, work)?;
-            if !self.checked_function_binding(declared, function, syntax, work) {
+            self.checked_lexical_binding(file, call.callee_range, work)?;
+            if !self.checked_function_binding(declared, function, work) {
                 return None;
             }
-            self.checked_named_return(declared, function, syntax, work)
+            self.checked_named_return(declared, function, work)
         })
     }
 
@@ -464,10 +434,9 @@ impl<'source> Index<'source> {
         &'index self,
         file: &'index File<'source>,
         function: Target<'source>,
-        syntax: &mut SourceTrees<'source>,
         work: &mut Work,
     ) -> Option<ReturnedObject<'index, 'source>> {
-        let parsed = tree(syntax, file, work)?;
+        let parsed = tree(file)?;
         let (body, statement, name) = parsed.final_return(function)?;
         let (binding, local) = self.returned_local_binding(file, name, work)?;
         if parsed.local_statement_block(local)? != body {
@@ -504,13 +473,12 @@ impl<'source> Index<'source> {
         if !only_intervening_calls(file, declaration_end, statement.start, &allowed_calls) {
             return None;
         }
-        let object = self.checked_returned_object(file, call, syntax, work)?;
+        let object = self.checked_returned_object(file, call, work)?;
         for method in methods {
             let pair = Self::javascript_literal_member(object.file, object.range, method, work)?;
             let implementation = self.javascript_local_pair_callable(object.file, pair, work)?;
-            if !self.checked_function_binding(object.file, implementation, syntax, work)
-                || !tree(syntax, object.file, work)?
-                    .receiver_free_function(object.file, implementation)
+            if !self.checked_function_binding(object.file, implementation, work)
+                || !tree(object.file)?.receiver_free_function(object.file, implementation)
             {
                 return None;
             }

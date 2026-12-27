@@ -7203,7 +7203,7 @@ fn captured_project_semantics(
         ),
     )?
     .with_build_paths(&contents.build_paths)?
-    .with_rust_resolution_paths(resolution.paths)
+    .with_resolution_paths(resolution.paths)
     .with_module_preparation_of(resolution.preparation);
     let mut prepared = WorkspaceSemantics::prepare_captured_project_facts_after(
         input, &documents, revision, previous,

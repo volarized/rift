@@ -18,12 +18,13 @@ use super::GraphRead;
 // The high bit marks an ordinal into the owning entry's ordered probe list.
 const PROBE_TARGET: u32 = 1 << 31;
 
-/// Primary occurrence groups share their source unit and checked graph targets.
+/// The primary rows of a file and those of its later passes, which share their source unit
+/// and checked graph targets.
 /// Other targets use a private dictionary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Occurrences {
-    rows: [Box<[Occurrence]>; 4],
+    rows: [Box<[Occurrence]>; 2],
     targets: Box<[Target]>,
 }
 
@@ -98,7 +99,7 @@ fn target_index(ordinal: usize) -> Option<u32> {
 
 impl Occurrences {
     pub(super) fn capture(
-        groups: [&[StaticOccurrence]; 4],
+        groups: [&[StaticOccurrence]; 2],
         unit: &SourceUnitId,
         digest: &FileKey,
         probes: &[Arc<GraphRead>],
@@ -149,11 +150,14 @@ impl Occurrences {
         self.rows[0].len()
     }
 
+    pub(super) fn later_len(&self) -> usize {
+        self.rows[1].len()
+    }
+
     pub(super) fn tail_probes(&self, count: usize) -> Vec<bool> {
         let mut kept = vec![false; count];
-        for row in self.rows[1..]
+        for row in self.rows[1]
             .iter()
-            .flatten()
             .filter(|row| row.target & PROBE_TARGET != 0)
         {
             kept[(row.target & !PROBE_TARGET) as usize] = true;
@@ -162,9 +166,8 @@ impl Occurrences {
     }
 
     pub(super) fn remap_tail_probes(&mut self, translated: &[usize]) {
-        for row in self.rows[1..]
+        for row in self.rows[1]
             .iter_mut()
-            .flatten()
             .filter(|row| row.target & PROBE_TARGET != 0)
         {
             let old = (row.target & !PROBE_TARGET) as usize;
@@ -211,7 +214,7 @@ impl Occurrences {
         unit: &SourceUnitId,
         digest: &FileKey,
         probes: &[Arc<GraphRead>],
-        output: [Option<&mut Vec<StaticOccurrence>>; 4],
+        output: [Option<&mut Vec<StaticOccurrence>>; 2],
     ) {
         for (rows, output) in self.rows.iter().zip(output) {
             let Some(output) = output else {
@@ -354,7 +357,7 @@ mod tests {
                     edge_kind: None,
                 }
             });
-        let mut rows = Occurrences::capture([&expected, &[], &[], &[]], &unit, &digest, &probes)
+        let mut rows = Occurrences::capture([&expected, &[]], &unit, &digest, &probes)
             .expect("occurrences with mixed targets");
         assert_eq!(rows.targets.len(), 2);
         assert_eq!(rows.rows[0][0].target, PROBE_TARGET);
@@ -375,18 +378,12 @@ mod tests {
         let mut decoded: Occurrences =
             serde_json::from_slice(&encoded).expect("read tagged ordinals");
         assert!(decoded.valid(source, &probes));
-        let [mut restored, mut literals, mut lexical, mut union] =
-            std::array::from_fn(|_| Vec::new());
+        let [mut restored, mut later] = std::array::from_fn(|_| Vec::new());
         decoded.append(
             &unit,
             &digest,
             &probes,
-            [
-                Some(&mut restored),
-                Some(&mut literals),
-                Some(&mut lexical),
-                Some(&mut union),
-            ],
+            [Some(&mut restored), Some(&mut later)],
         );
         assert_eq!(format!("{restored:?}"), format!("{expected:?}"));
         for invalid in [PROBE_TARGET | 2, PROBE_TARGET | 3, 2] {
@@ -415,9 +412,8 @@ mod tests {
         probes: &[Arc<GraphRead>],
     ) {
         let supplemental = std::slice::from_ref(&expected[1]);
-        let mut mixed =
-            Occurrences::capture([expected, supplemental, &[], &[]], unit, digest, probes)
-                .expect("tail target");
+        let mut mixed = Occurrences::capture([expected, supplemental], unit, digest, probes)
+            .expect("tail target");
         let original = serde_json::to_vec(&mixed).expect("original probe order");
         assert_eq!(mixed.tail_probes(probes.len()), [false, false, true]);
         let _ = mixed.omit_primary();

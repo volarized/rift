@@ -11,17 +11,14 @@ mod rebinding;
 mod receiver_guards;
 mod references;
 mod slots;
+mod stages;
 mod star_imports;
 
-pub(super) use aliases::{ClassAliases, ModuleAliases};
-pub(super) use annotations::quoted_type_text;
-pub(super) use classes::{ClassOrders, MemberOwners};
-pub(super) use initializers::{InitializerCalls, InitializerLibrary};
-pub(super) use names::ReassignedLocalRead;
-pub(super) use references::PythonNameSites;
+pub(super) use classes::ClassOrders;
+pub(super) use stages::{PythonPasses, PythonStage, PythonStep};
 
-use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
@@ -31,6 +28,7 @@ use rift_syntax::{
 
 pub(super) use self::star_imports::Read;
 use self::star_imports::StarName;
+use super::replay::python::{FileRows, Link, ModuleFile};
 use super::{Binding, File, Index, StaticOccurrence, Target, Work};
 use crate::analyzer::module::python::{importable_namespace, python_import_target};
 
@@ -62,157 +60,147 @@ impl<'source> PythonImportQualifier<'source> {
     }
 }
 
-pub(super) struct EdgePythonModules {
-    paths: BTreeMap<String, Option<String>>,
-    stubs: BTreeMap<String, String>,
-}
-
-impl EdgePythonModules {
-    pub(super) fn build_edge(files: &BTreeMap<&str, File<'_>>, work: &mut Work) -> Self {
-        let mut found = BTreeMap::<String, BTreeMap<&str, RootFiles<'_>>>::new();
-        for file in files
-            .values()
-            .filter(|file| file.document.facts.shipped_language() == Some(ShippedLanguage::Python))
+/// What a file states for the Python tables without reading another file.
+pub(super) fn file_rows(file: &File<'_>) -> FileRows {
+    let mut writes = Vec::new();
+    let mut instance_writes = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut work = Work::new();
+    for binding in file.facts.bindings() {
+        if let StaticBindingKind::PythonMemberWrite { receiver } = binding.kind
+            && let Some(name) = file.text(binding.name)
         {
-            work.charge();
-            if file.document.placement.unit().key().as_str() != file.document.path.as_str() {
-                continue;
+            match written_instance(file, receiver, &mut work) {
+                Some(class) => {
+                    instance_writes.entry(class).or_default().insert(name);
+                }
+                None => writes.push((Box::from(name), receiver)),
             }
-            let Some(identity) = file.document.placement.logical_identity(".") else {
-                continue;
-            };
-            let logical_path = identity.path();
-            let Some(module) = importable_namespace(&logical_path) else {
-                continue;
-            };
-            let path = file.document.path.as_str();
-            let Some((stem, extension)) = PythonExtension::split(path) else {
-                continue;
-            };
-            let (directory, package) = match stem.rsplit_once('/') {
-                Some((directory, name)) if PythonName::DunderInit.matches(name) => {
-                    (directory, true)
-                }
-                None if PythonName::DunderInit.matches(stem) => ("", true),
-                _ => (stem, false),
-            };
-            let relative = module.join("/");
-            // A file whose directory does not end in its module path forms its own root.
-            let root = directory
-                .strip_suffix(relative.as_str())
-                .filter(|root| root.is_empty() || root.ends_with('/'))
-                .unwrap_or(directory);
-            found
-                .entry(module.join("."))
-                .or_default()
-                .entry(root)
-                .or_default()
-                .insert(path, package, extension);
         }
-        let mut paths = BTreeMap::new();
-        let mut stubs = BTreeMap::new();
-        for (name, roots) in found {
-            // The order of several import roots is unknown here, so their module stays unselected.
-            let selected = match roots.into_values().collect::<Vec<_>>().as_slice() {
-                [files] => files.select(),
-                _ => (None, None),
-            };
-            let path = match selected {
-                (Some(runtime), Some(checked)) => {
-                    if checked != runtime {
-                        stubs.insert(runtime.to_owned(), checked.to_owned());
-                    }
-                    Some(runtime)
-                }
-                (runtime, checked) => runtime.or(checked),
-            };
-            paths.insert(name, path.map(str::to_owned));
+    }
+    // The order is stable, so the writes to one member stay as the file has them.
+    writes.sort_by(|(left, _), (right, _): &(Box<str>, _)| left.cmp(right));
+    let mut classes = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for symbol in file.document.facts.symbols() {
+        if let Some(class) = symbol.container.as_deref() {
+            classes.entry(class).or_default().insert(&symbol.name);
         }
-        Self { paths, stubs }
     }
-
-    fn path(&self, name: &str) -> Option<&str> {
-        self.paths.get(name)?.as_deref()
-    }
-
-    fn same_module(&self, left: &str, right: &str) -> bool {
-        left == right
-            || self.stubs.get(left).is_some_and(|stub| stub == right)
-            || self.stubs.get(right).is_some_and(|stub| stub == left)
-    }
-
-    /// Whether a selected module is named `root` or lies in a package named `root`.
-    pub(super) fn declares_root(&self, root: &str) -> bool {
-        let package = format!("{root}.");
-        self.paths.contains_key(root)
-            || self
-                .paths
-                .range(package.clone()..)
-                .next()
-                .is_some_and(|(name, _)| name.starts_with(&package))
-    }
-
-    fn name(from: &File<'_>, module: &str) -> Option<String> {
-        let identity = from.qualified_target(".")?.admitted_identity()?;
-        let logical_path = identity.path();
-        let anchor = importable_namespace(&logical_path).unwrap_or_default();
-        let package = from
-            .document
-            .path
-            .as_str()
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| matches!(name, "__init__.py" | "__init__.pyi"));
-        Some(python_import_target(anchor, package, module)?.join("."))
+    FileRows {
+        module: module_file(file),
+        writes,
+        instance_writes: class_rows(instance_writes),
+        members: class_rows(classes),
     }
 }
 
-/// The files one import root holds for a module name.
-#[derive(Default)]
-struct RootFiles<'path> {
-    package_py: Option<&'path str>,
-    package_pyi: Option<&'path str>,
-    module_py: Option<&'path str>,
-    module_pyi: Option<&'path str>,
+/// Each class with each of its names, in order.
+fn class_rows(classes: BTreeMap<&str, BTreeSet<&str>>) -> Vec<(Arc<str>, Box<str>)> {
+    classes
+        .into_iter()
+        .flat_map(|(class, names)| {
+            let class = Arc::<str>::from(class);
+            names
+                .into_iter()
+                .map(move |name| (Arc::clone(&class), Box::from(name)))
+        })
+        .collect()
 }
 
-impl<'path> RootFiles<'path> {
-    fn insert(&mut self, path: &'path str, package: bool, extension: PythonExtension) {
-        let slot = match (package, extension) {
-            (true, PythonExtension::Py) => &mut self.package_py,
-            (true, PythonExtension::Pyi) => &mut self.package_pyi,
-            (false, PythonExtension::Py) => &mut self.module_py,
-            (false, PythonExtension::Pyi) => &mut self.module_pyi,
-        };
-        *slot = Some(path);
+/// The class whose instance the written `receiver` holds, where the file alone tells: the
+/// receiver of a method that is not static, with no other binding, `global` or `nonlocal` of
+/// the name in that method and no deletion before the write. Any other receiver has to be
+/// looked up.
+fn written_instance<'source>(
+    file: &File<'source>,
+    receiver: ByteRange,
+    work: &mut Work,
+) -> Option<&'source str> {
+    let name = file.text(receiver)?;
+    let position = receiver.start;
+    if file.blocked(position) {
+        return None;
     }
+    let around = ByteRange {
+        start: position,
+        end: position.checked_add(1)?,
+    };
+    let bindings = file.bindings_around(name, around).collect::<Vec<_>>();
+    let ScopeLookup::Found(selected) = file.python_scope(&bindings, position, work) else {
+        return None;
+    };
+    let scope = selected.scope;
+    let mut bound = bindings
+        .iter()
+        .filter(|binding| Scope::of(file, binding) == scope);
+    let (Some(binding), None) = (bound.next(), bound.next()) else {
+        return None;
+    };
+    let StaticBindingKind::PythonReceiver { class_name } = binding.kind else {
+        return None;
+    };
+    if scope.module
+        || selected.redirected.is_some()
+        || selected.rebound
+        || binding.available_from > position
+        || file
+            .python_deletion_before(name, scope, position, work)
+            .is_some()
+    {
+        return None;
+    }
+    let method = file.enclosing_callable(binding.name)?;
+    if method.symbol.kinds.contains(&SymbolKind::Static) {
+        return None;
+    }
+    let class = file.target_at(class_name)?;
+    Some(class.symbol.qualified_name.as_str())
+}
 
-    /// The file the runtime path finder imports and the one a type checker reads. Both take a
-    /// regular package before a module file of the same name; the checker takes a stub first
-    /// in each place, so it differs from the runtime file only where it reads a stub.
-    fn select(&self) -> (Option<&'path str>, Option<&'path str>) {
-        let runtime = self.package_py.or(self.module_py);
-        let checked = self
-            .package_pyi
-            .or(self.package_py)
-            .or(self.module_pyi)
-            .or(self.module_py);
-        (runtime, checked)
+/// The module a file is, when its path is one Python imports.
+fn module_file(file: &File<'_>) -> Option<ModuleFile> {
+    if file.document.placement.unit().key().as_str() != file.document.path.as_str() {
+        return None;
     }
+    let identity = file.document.placement.logical_identity(".")?;
+    let logical_path = identity.path();
+    let module = importable_namespace(&logical_path)?;
+    let (stem, extension) = PythonExtension::split(file.document.path.as_str())?;
+    let (directory, package) = match stem.rsplit_once('/') {
+        Some((directory, name)) if PythonName::DunderInit.matches(name) => (directory, true),
+        None if PythonName::DunderInit.matches(stem) => ("", true),
+        _ => (stem, false),
+    };
+    let relative = module.join("/");
+    // A file whose directory does not end in its module path forms its own root.
+    let root = directory
+        .strip_suffix(relative.as_str())
+        .filter(|root| root.is_empty() || root.ends_with('/'))
+        .unwrap_or(directory);
+    Some(ModuleFile {
+        name: module.join(".").into(),
+        root: root.into(),
+        package,
+        stub: extension.is_stub(),
+    })
+}
+
+/// The name of the module that `module` names as `from` writes it.
+fn written_module(from: &File<'_>, module: &str) -> Option<String> {
+    let identity = from.qualified_target(".")?.admitted_identity()?;
+    let logical_path = identity.path();
+    let anchor = importable_namespace(&logical_path).unwrap_or_default();
+    let package = from
+        .document
+        .path
+        .as_str()
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| matches!(name, "__init__.py" | "__init__.pyi"));
+    Some(python_import_target(anchor, package, module)?.join("."))
 }
 
 /// A name a module binds, by the module's path.
-type ModuleName<'source> = (&'source str, &'source str);
-
-/// Where the imports of each name lead: the last name a chain of imports reaches, or `None`
-/// where the chain is a cycle.
-///
-/// A name another file writes to is no link: whether its slot is available depends on the
-/// writer.
-#[derive(Default)]
-pub(super) struct ImportTargets<'source>(
-    BTreeMap<ModuleName<'source>, Option<ModuleName<'source>>>,
-);
+type ModuleName<'name> = (&'name str, &'name str);
 
 /// What covers a Python file beside its module.
 #[derive(Clone, Copy)]
@@ -392,7 +380,7 @@ impl<'source> Index<'source> {
             if !visited.insert((target.file.path.as_str(), name.start)) {
                 return None;
             }
-            if let Some(class) = self.python_aliases.target(target) {
+            if let Some(class) = self.python_alias_class(target) {
                 return work.python_lookup(|_| Some(class));
             }
             let file = self.files.get(target.file.path.as_str())?;
@@ -477,8 +465,8 @@ impl<'source> Index<'source> {
             work.charge();
             value = match value {
                 Value::Module(name) => match self
-                    .edge_python
-                    .path(&name)
+                    .python
+                    .module_path(&name)
                     .and_then(|path| self.files.get(path))
                 {
                     Some(file) => self.export_value(file, member, work)?,
@@ -534,7 +522,7 @@ impl<'source> Index<'source> {
         let module = match binding.kind {
             StaticBindingKind::PythonModule { module } => file.text(module)?.to_owned(),
             StaticBindingKind::PythonImport { module, .. } => {
-                EdgePythonModules::name(file, file.text(module)?)?
+                written_module(file, file.text(module)?)?
             }
             _ => return self.value_target(self.binding_value(file, binding, work)?),
         };
@@ -560,10 +548,10 @@ impl<'source> Index<'source> {
         if terminal.symbol.kind == "module" {
             return None;
         }
-        let name = EdgePythonModules::name(file, file.text(module)?)?;
-        let written = self.files.get(self.edge_python.path(&name)?)?;
+        let name = written_module(file, file.text(module)?)?;
+        let written = self.files.get(self.python.module_path(&name)?)?;
         if self
-            .edge_python
+            .python
             .same_module(terminal.file.path.as_str(), written.document.path.as_str())
         {
             return None;
@@ -579,50 +567,48 @@ impl<'source> Index<'source> {
         Some(occurrence)
     }
 
-    /// Resolves the module token that precedes an established wildcard import.
-    pub(super) fn resolve_python_wildcard_modules(
+    /// Resolves the module token that precedes each established wildcard import of `file`.
+    fn python_wildcard_modules(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut super::StaticResolution,
     ) {
-        result.python_wildcard_module_start = Some(result.occurrences.len());
-        for file in self.python_files() {
-            for binding in file.facts.bindings() {
-                let StaticBindingKind::PythonImport {
+        for binding in file.facts.bindings() {
+            let StaticBindingKind::PythonImport {
+                module,
+                export: None,
+            } = binding.kind
+            else {
+                continue;
+            };
+            if file
+                .text(binding.name)
+                .is_none_or(|text| !PythonKeyword::Star.matches(text))
+                || file
+                    .text(module)
+                    .is_none_or(|name| name.bytes().all(|byte| byte == b'.'))
+            {
+                continue;
+            }
+            work.charge();
+            if file.inactive(binding.name) {
+                continue;
+            }
+            if let Some((_, Some(target))) = self.import_target(file, binding, work)
+                && target.symbol.kind == "module"
+                && let Some(mut site) = self.occurrence(
+                    file,
                     module,
-                    export: None,
-                } = binding.kind
-                else {
-                    continue;
-                };
-                if file
-                    .text(binding.name)
-                    .is_none_or(|text| !PythonKeyword::Star.matches(text))
-                    || file
-                        .text(module)
-                        .is_none_or(|name| name.bytes().all(|byte| byte == b'.'))
-                {
-                    continue;
-                }
-                work.charge();
-                if file.inactive(binding.name) {
-                    continue;
-                }
-                if let Some((_, Some(target))) = self.import_target(file, binding, work)
-                    && target.symbol.kind == "module"
-                    && let Some(mut site) = self.occurrence(
-                        file,
-                        module,
-                        module,
-                        rift_core::ReferenceRole::Import,
-                        target,
-                    )
-                    && let Some(source) = file.qualified_target(".")
-                    && let Some(from) = self.python_identity(file, module, source)
-                {
-                    site.edge_from = Some(from);
-                    result.record(Some(site));
-                }
+                    module,
+                    rift_core::ReferenceRole::Import,
+                    target,
+                )
+                && let Some(source) = file.qualified_target(".")
+                && let Some(from) = self.python_identity(file, module, source)
+            {
+                site.edge_from = Some(from);
+                result.record(Some(site));
             }
         }
     }
@@ -636,8 +622,8 @@ impl<'source> Index<'source> {
         if text.bytes().all(|byte| byte == b'.') {
             return None;
         }
-        let name = EdgePythonModules::name(file, text)?;
-        let written = self.files.get(self.edge_python.path(&name)?)?;
+        let name = written_module(file, text)?;
+        let written = self.files.get(self.python.module_path(&name)?)?;
         let target = written.qualified_target(".")?;
         if site.terminal.symbol.kind == "module" && site.terminal.file.path == target.file.path {
             return None;
@@ -663,7 +649,7 @@ impl<'source> Index<'source> {
             Value::Instance(_) => None,
             Value::Module(name) => self
                 .files
-                .get(self.edge_python.path(&name)?)?
+                .get(self.python.module_path(&name)?)?
                 .qualified_target("."),
         }
     }
@@ -737,10 +723,10 @@ impl<'source> Index<'source> {
                 })
             }
             StaticBindingKind::PythonImport { module, export } => {
-                let name = EdgePythonModules::name(file, file.text(module)?)?;
+                let name = written_module(file, file.text(module)?)?;
                 if let Some(export) = export {
                     let exported = file.text(export)?;
-                    if let Some(path) = self.edge_python.path(&name) {
+                    if let Some(path) = self.python.module_path(&name) {
                         self.export_value(self.files.get(path)?, exported, work)
                     } else {
                         self.module_value(&format!("{name}.{exported}"))
@@ -758,61 +744,34 @@ impl<'source> Index<'source> {
         }
     }
 
-    /// Follows every import of every Python module once.
-    pub(super) fn python_import_targets(
-        &self,
-        work: &mut Work,
-    ) -> Option<(ImportTargets<'source>, ModuleAliases<'source>)> {
-        let mut targets = ImportTargets::default();
-        let mut aliases = Vec::new();
-
-        for file in self.python_files() {
-            for binding in file.facts.bindings() {
-                work.charge();
-                if matches!(
-                    binding.kind,
-                    StaticBindingKind::PythonImport {
-                        export: Some(_),
-                        ..
-                    }
-                ) {
-                    let name = (file.document.path.as_str(), file.text(binding.name)?);
-                    self.follow_imports(name, &mut targets, work);
-                } else if matches!(binding.kind, StaticBindingKind::PythonAlias { .. })
-                    && file.python_module_binding(binding)
-                {
-                    aliases.push((file.document.path.as_str(), binding));
+    /// Where each name `file` imports leads. A name another file writes to is no link:
+    /// whether its slot is available depends on the writer.
+    pub(super) fn python_links(&self, file: &File<'source>, work: &mut Work) -> Vec<Link> {
+        let mut names = BTreeSet::new();
+        for binding in file.facts.bindings() {
+            work.charge();
+            if matches!(
+                binding.kind,
+                StaticBindingKind::PythonImport {
+                    export: Some(_),
+                    ..
                 }
+            ) {
+                names.extend(file.text(binding.name));
             }
         }
-        Some((targets, aliases))
-    }
-
-    /// Follows the imports of `name` up to a name already followed, the end of the chain, or
-    /// a name of the chain itself.
-    fn follow_imports(
-        &self,
-        mut name: ModuleName<'source>,
-        targets: &mut ImportTargets<'source>,
-        work: &mut Work,
-    ) {
-        let mut chain = BTreeSet::new();
-        let target = loop {
-            work.charge();
-            if let Some(known) = targets.0.get(&name) {
-                break *known;
-            }
-            if !chain.insert(name) {
-                break None;
-            }
-            match self.imported_name(name, work) {
-                Some(next) => name = next,
-                None => break Some(name),
-            }
-        };
-        targets
-            .0
-            .extend(chain.into_iter().map(|name| (name, target)));
+        let path = file.document.path.as_str();
+        names
+            .into_iter()
+            .map(|name| {
+                work.charge();
+                let target = self.imported_name((path, name), work);
+                Link {
+                    name: name.into(),
+                    target: target.map(|(path, name)| (path.into(), name.into())),
+                }
+            })
+            .collect()
     }
 
     /// The name of a selected module that the one binding of `name` imports.
@@ -821,7 +780,7 @@ impl<'source> Index<'source> {
         (path, name): ModuleName<'source>,
         work: &mut Work,
     ) -> Option<ModuleName<'source>> {
-        if self.python_writes.contains_key(name) {
+        if self.python.writes_to(name) {
             return None;
         }
         let file = self.files.get(path)?;
@@ -835,11 +794,11 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
-        let module = EdgePythonModules::name(file, file.text(module)?)?;
+        let module = written_module(file, file.text(module)?)?;
         let exported = file.text(export)?;
-        let target = self.edge_python.path(&module)?;
+        let target = self.python.module_path(&module)?;
         // A package importing a name from itself binds its submodule.
-        if self.edge_python.same_module(target, path) && exported == name {
+        if self.python.same_module(target, path) && exported == name {
             return None;
         }
         let target = self.python_export_file(self.files.get(target)?, exported, work)?;
@@ -847,15 +806,8 @@ impl<'source> Index<'source> {
     }
 
     fn module_value(&self, name: &str) -> Option<Value<'source>> {
-        let prefix = format!("{name}.");
-        (self.edge_python.path(name).is_some()
-            || self
-                .edge_python
-                .paths
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|(module, _)| module.starts_with(&prefix)))
-        .then(|| Value::Module(name.to_owned()))
+        (self.python.module_path(name).is_some() || self.python.names_package(name))
+            .then(|| Value::Module(name.to_owned()))
     }
 
     /// Selects the physical file declaring a name of a module with an adjacent stub.
@@ -866,7 +818,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<&'index File<'source>> {
         let path = implementation.document.path.as_str();
-        let Some(stub) = self.edge_python.stubs.get(path) else {
+        let Some(stub) = self.python.stub(path) else {
             return Some(implementation);
         };
         if implementation.document.facts.has_errors()
@@ -887,7 +839,7 @@ impl<'source> Index<'source> {
                 return Some(implementation);
             }
         }
-        self.files.get(stub.as_str())
+        self.files.get(stub)
     }
 
     fn export_value<'index>(
@@ -897,15 +849,9 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Value<'source>> {
         file = self.python_export_file(file, name, work)?;
-        if let Some(target) = self
-            .python_imports
-            .0
-            .get(&(file.document.path.as_str(), name))
-        {
-            let (path, imported) = (*target)?;
-            file = self.files.get(path)?;
-            name = imported;
-        }
+        let (path, imported) = self.python.follow(file.document.path.as_str(), name)?;
+        file = self.files.get(path)?;
+        name = imported;
         let mut visited = BTreeSet::new();
         loop {
             if !visited.insert((file.document.path.as_str(), name)) {
@@ -947,17 +893,15 @@ impl<'source> Index<'source> {
                     return file.target_at(binding.name).map(Value::Symbol);
                 }
                 StaticBindingKind::PythonImport { module, export } => {
-                    let module = EdgePythonModules::name(file, file.text(module)?)?;
+                    let module = written_module(file, file.text(module)?)?;
                     let Some(export) = export else {
                         return self.module_value(&module);
                     };
                     let exported = file.text(export)?;
-                    let Some(path) = self.edge_python.path(&module) else {
+                    let Some(path) = self.python.module_path(&module) else {
                         return self.module_value(&format!("{module}.{exported}"));
                     };
-                    if self
-                        .edge_python
-                        .same_module(path, file.document.path.as_str())
+                    if self.python.same_module(path, file.document.path.as_str())
                         && exported == name
                     {
                         // A package importing a name from itself binds its submodule.

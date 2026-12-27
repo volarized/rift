@@ -16,6 +16,7 @@ use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptNodeKind};
 
 use super::javascript_scopes::Scopes;
 use super::javascript_workspaces::WorkspacePackages;
+use super::replay::packages::{PackageQuestion, record_package};
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
@@ -24,7 +25,7 @@ use crate::analyzer::module::typescript::{
 };
 
 /// A member site awaiting proof of its receiver's call-result assignment.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum AssignedMemberSite {
     /// A written member invocation.
     Call(StaticCall),
@@ -51,27 +52,23 @@ pub(super) enum ImportKind {
 impl ImportKind {
     /// TypeScript preserves import calls as ESM only under Node module resolution modes.
     pub(super) fn is_esm_dynamic(self, modes: &PackageModes<'_>, from: &str) -> bool {
-        self == Self::Dynamic && modes.typescript.dynamic_import_mode(from) == Loader::Module
+        self == Self::Dynamic && modes.dynamic_import_mode(from) == Loader::Module
     }
 
     pub(super) fn loader(self, modes: &PackageModes<'_>, from: &str) -> Loader {
         match self {
             Self::Static => modes.typescript_loader(from),
             Self::Require => Loader::CommonJs,
-            Self::Dynamic => modes.typescript.dynamic_import_mode(from),
+            Self::Dynamic => modes.dynamic_import_mode(from),
         }
     }
 }
 
-/// Module-mode declarations captured from the nearest package manifest.
+/// The package manifests of one selection as the passes read them, with the scopes of its
+/// files. Each lookup records what the running step asked.
 pub(super) struct PackageModes<'source> {
-    modes: BTreeMap<String, ModuleMode>,
-    typescript: ResolutionModes,
-    /// What the manifest of each folder names for a specifier of the folder.
-    folders: BTreeMap<String, Folder>,
+    context: Arc<ModuleContext>,
     module_syntax: std::collections::BTreeSet<&'source str>,
-    imports: Option<PackageImports>,
-    workspace: WorkspacePackages,
     pub(super) owner: rift_protocol::identity::SymbolNamespace,
     pub(super) scopes: BTreeMap<&'source str, Arc<Scopes>>,
     pub(super) reused_scopes: usize,
@@ -95,10 +92,12 @@ pub(super) struct Folder {
 }
 
 /// Captured manifest decisions used by the static resolver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct ModuleContext {
+    /// The module format each manifest states for its folder.
     modes: BTreeMap<String, ModuleMode>,
     typescript: ResolutionModes,
+    /// What the manifest of each folder names for a specifier of the folder.
     folders: BTreeMap<String, Folder>,
     imports: Option<PackageImports>,
     workspace: WorkspacePackages,
@@ -106,6 +105,83 @@ pub(super) struct ModuleContext {
 }
 
 impl ModuleContext {
+    pub(super) fn has_owner_of(&self, other: &Self) -> bool {
+        self.owner == other.owner
+    }
+
+    /// The module format the nearest manifest states for the files of `directory`.
+    pub(super) fn format(&self, directory: &str, work: &mut Work) -> Option<ModuleMode> {
+        directories(directory).find_map(|directory| {
+            work.charge();
+            self.modes.get(directory).copied()
+        })
+    }
+
+    pub(super) fn loaders(&self, directory: &str) -> (Loader, Loader) {
+        self.typescript.loaders(directory)
+    }
+
+    pub(super) fn folder(&self, directory: &str) -> Option<&Folder> {
+        self.folders.get(directory)
+    }
+
+    /// The directories up to the root without the root itself.
+    fn nested(directory: &str) -> impl Iterator<Item = &str> {
+        directories(directory).take_while(|directory| !directory.is_empty())
+    }
+
+    pub(super) fn workspace_entry(
+        &self,
+        directory: &str,
+        package: &str,
+        work: &mut Work,
+    ) -> Option<&rift_core::ProjectPath> {
+        let entry = self.workspace.entry(package)?;
+        let owner = Self::nested(directory)
+            .find(|directory| {
+                work.charge();
+                self.folders.contains_key(*directory)
+            })
+            .unwrap_or("");
+        self.workspace.depends_on(owner, package).then_some(entry)
+    }
+
+    /// `consumer` tells whether TypeScript reads the specifier and whether a `require` does.
+    pub(super) fn import_alias(
+        &self,
+        directory: &str,
+        specifier: &str,
+        (typescript, require): (bool, bool),
+        work: &mut Work,
+    ) -> Option<rift_core::ProjectPath> {
+        let imports = self.imports.as_ref()?;
+        if Self::nested(directory).any(|directory| self.folders.contains_key(directory)) {
+            return None;
+        }
+        imports.destination(specifier, typescript, require, || work.charge())
+    }
+
+    pub(super) fn exact_import(&self, specifier: &str) -> bool {
+        self.imports
+            .as_ref()
+            .is_some_and(|imports| imports.has_exact(specifier))
+    }
+
+    pub(super) fn exact_nested_import(
+        &self,
+        directory: &str,
+        specifier: &str,
+        work: &mut Work,
+    ) -> bool {
+        self.exact_import(specifier)
+            && Self::nested(directory)
+                .find_map(|directory| {
+                    work.charge();
+                    self.folder(directory)
+                })
+                .is_some_and(|folder| folder.known)
+    }
+
     pub(super) fn witness(&self) -> impl serde::Serialize + '_ {
         let folders = self
             .folders
@@ -245,43 +321,51 @@ impl<'source> PackageModes<'source> {
             };
             scopes.insert(file.document.path.as_str(), scope);
         }
+        let owner = namespace.namespace().clone();
         Self {
-            typescript: ResolutionModes::captured(
-                namespace
-                    .files()
-                    .iter()
-                    .chain(namespace.context_sources())
-                    .copied(),
-            ),
-            modes,
-            folders,
+            context: Arc::new(ModuleContext {
+                typescript: ResolutionModes::captured(
+                    namespace
+                        .files()
+                        .iter()
+                        .chain(namespace.context_sources())
+                        .copied(),
+                ),
+                modes,
+                folders,
+                imports: PackageImports::captured(namespace),
+                workspace,
+                owner: owner.local_scope().unwrap_or_default(),
+            }),
             module_syntax,
-            imports: PackageImports::captured(namespace),
-            workspace,
-            owner: namespace.namespace().clone(),
+            owner,
             scopes,
             reused_scopes,
         }
     }
 
-    pub(super) fn context(&self) -> ModuleContext {
-        ModuleContext {
-            modes: self.modes.clone(),
-            typescript: self.typescript.clone(),
-            folders: self.folders.clone(),
-            imports: self.imports.clone(),
-            workspace: self.workspace.clone(),
-            owner: self.owner.local_scope().unwrap_or_default(),
-        }
+    pub(super) fn context(&self) -> Arc<ModuleContext> {
+        Arc::clone(&self.context)
     }
 
     pub(super) fn typescript_loader(&self, from: &str) -> Loader {
-        self.typescript.mode(from)
+        Self::record_loaders(from);
+        self.context.typescript.mode(from)
+    }
+
+    fn dynamic_import_mode(&self, from: &str) -> Loader {
+        Self::record_loaders(from);
+        self.context.typescript.dynamic_import_mode(from)
+    }
+
+    fn record_loaders(from: &str) {
+        record_package(|| PackageQuestion::Loaders(directory_of(from).into()));
     }
 
     /// What the manifest of a folder names, or `None` for a folder without one.
     pub(super) fn folder(&self, directory: &str) -> Option<&Folder> {
-        self.folders.get(directory)
+        record_package(|| PackageQuestion::Folder(directory.into()));
+        self.context.folder(directory)
     }
 
     pub(super) fn workspace_entry(
@@ -290,18 +374,13 @@ impl<'source> PackageModes<'source> {
         package: &str,
         work: &mut Work,
     ) -> Option<&rift_core::ProjectPath> {
-        let entry = self.workspace.entry(package)?;
-        for (end, _) in from.rmatch_indices('/') {
-            work.charge();
-            let directory = &from[..end];
-            if self.folders.contains_key(directory) {
-                return self
-                    .workspace
-                    .depends_on(directory, package)
-                    .then_some(entry);
-            }
+        // No package has such a name.
+        if package.starts_with(['.', '/', '#']) {
+            return None;
         }
-        self.workspace.depends_on("", package).then_some(entry)
+        let directory = directory_of(from);
+        record_package(|| PackageQuestion::WorkspaceEntry(directory.into(), package.into()));
+        self.context.workspace_entry(directory, package, work)
     }
 
     /// The root imports map applies only to sources within the root manifest's own scope.
@@ -313,33 +392,34 @@ impl<'source> PackageModes<'source> {
         require: bool,
         work: &mut Work,
     ) -> Option<rift_core::ProjectPath> {
-        let imports = self.imports.as_ref()?;
-        for (end, _) in from.rmatch_indices('/') {
-            if self.folders.contains_key(&from[..end]) {
-                return None;
-            }
-        }
-        imports.destination(specifier, typescript, require, || work.charge())
+        let directory = directory_of(from);
+        record_package(|| PackageQuestion::ImportAlias {
+            directory: directory.into(),
+            specifier: specifier.into(),
+            typescript,
+            require,
+        });
+        self.context
+            .import_alias(directory, specifier, (typescript, require), work)
     }
 
     pub(super) fn exact_import(&self, specifier: &str) -> bool {
-        self.imports
-            .as_ref()
-            .is_some_and(|imports| imports.has_exact(specifier))
+        // Every key of the map starts so.
+        if !specifier.starts_with('#') {
+            return false;
+        }
+        record_package(|| PackageQuestion::ExactImport(specifier.into()));
+        self.context.exact_import(specifier)
     }
 
     /// Whether the exact root import points inside a checked nested package scope.
     pub(super) fn exact_nested_import(&self, specifier: &str, path: &str, work: &mut Work) -> bool {
-        if !self.exact_import(specifier) {
+        if !specifier.starts_with('#') {
             return false;
         }
-        for (end, _) in path.rmatch_indices('/') {
-            work.charge();
-            if let Some(folder) = self.folder(&path[..end]) {
-                return folder.known;
-            }
-        }
-        false
+        let directory = directory_of(path);
+        record_package(|| PackageQuestion::NestedImport(directory.into(), specifier.into()));
+        self.context.exact_nested_import(directory, specifier, work)
     }
 
     pub(super) fn mode(&self, path: &str, work: &mut Work) -> ModuleMode {
@@ -358,26 +438,32 @@ impl<'source> PackageModes<'source> {
             Some(EcmaScriptExtension::Js) => {}
             _ => return ModuleMode::Unknown,
         }
-        let mut directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
-        loop {
-            work.charge();
-            if let Some(&mode) = self.modes.get(directory) {
-                if mode == ModuleMode::NodeDefault {
-                    super::replay::record_file(path);
-                    return if self.module_syntax.contains(path) {
-                        ModuleMode::Esm
-                    } else {
-                        ModuleMode::CommonJs
-                    };
+        let directory = directory_of(path);
+        record_package(|| PackageQuestion::Format(directory.into()));
+        match self.context.format(directory, work) {
+            Some(ModuleMode::NodeDefault) => {
+                super::replay::record_file(path);
+                if self.module_syntax.contains(path) {
+                    ModuleMode::Esm
+                } else {
+                    ModuleMode::CommonJs
                 }
-                return mode;
             }
-            if directory.is_empty() {
-                return ModuleMode::Unknown;
-            }
-            directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+            Some(mode) => mode,
+            None => ModuleMode::Unknown,
         }
     }
+}
+
+fn directory_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
+}
+
+/// `directory` and every directory above it, up to the root.
+pub(super) fn directories(directory: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(directory), |&directory| {
+        (!directory.is_empty()).then(|| directory_of(directory))
+    })
 }
 
 /// Whether the file is JavaScript source, whose types documentation comments write.
@@ -649,52 +735,26 @@ impl<'source> Index<'source> {
     }
 
     /// Follows an unchanged local alias for an authored direct invocation after earlier facts.
-    pub(super) fn resolve_javascript_lexical_alias_calls(
+    pub(super) fn javascript_lexical_alias_calls(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        let start = result.occurrences.len();
         let candidates = std::mem::take(&mut result.javascript_lexical_alias_candidates);
-        if candidates.is_empty() {
+        if !result.answers_late_calls(file) {
             return;
         }
-        for file in self.files.values().filter(|file| {
-            let facts = file.document.facts;
-            javascript_or_typescript(facts.language())
-                && !facts.has_errors()
-                && facts.left_out_declaration_count() == 0
-        }) {
-            let unit = file.document.placement.unit();
-            let Some((calls, coverage)) = candidates.get(unit).zip(result.edge_calls.get_mut(unit))
-            else {
-                continue;
-            };
-            if coverage.unavailable {
-                continue;
-            }
-            let mut resolved = BTreeSet::new();
-            for call in calls {
-                work.charge();
-                if let Some(found) = self.javascript_lexical_alias_call(file, call, work) {
-                    result.occurrences.push(found);
-                    resolved.insert(call.range);
-                }
-            }
-            coverage
-                .unresolved
-                .retain(|range| !resolved.contains(range));
-            coverage.recover(EdgeKind::Calls, resolved.len());
-        }
-        let resolved = result.occurrences.len() - start;
-        result.javascript_lexical_alias_call_start = (resolved > 0).then_some(start);
-        result.unresolved_sites = result.unresolved_sites.saturating_sub(resolved);
-        if let Some(count) = result.omitted.get_mut(&EdgeKind::Calls) {
-            *count = count.saturating_sub(u64::try_from(resolved).unwrap_or(u64::MAX));
-            if *count == 0 {
-                result.omitted.remove(&EdgeKind::Calls);
+        let mut resolved = BTreeSet::new();
+        for call in &candidates {
+            work.charge();
+            if let Some(found) = self.javascript_lexical_alias_call(file, call, work) {
+                result.occurrences.push(found);
+                resolved.insert(call.range);
             }
         }
+        result.unresolved_sites = result.unresolved_sites.saturating_sub(resolved.len());
+        result.recover_calls(file.document.placement.unit(), &resolved);
     }
 
     fn javascript_lexical_alias_call(
@@ -772,57 +832,30 @@ impl<'source> Index<'source> {
     }
 
     /// Adds the checked member facts after the previously resolved package edges.
-    pub(super) fn resolve_javascript_assigned_members(
+    pub(super) fn javascript_assigned_members(
         &self,
+        file: &File<'source>,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
         let candidates = std::mem::take(&mut result.javascript_assigned_members);
-        if candidates.is_empty() {
+        if !result.answers_late_calls(file) {
             return;
         }
-        let start = result.occurrences.len();
-        let mut resolved_calls = 0_usize;
-        for file in self.files.values() {
-            let unit = file.document.placement.unit();
-            let Some((sites, coverage)) = candidates.get(unit).zip(result.edge_calls.get_mut(unit))
-            else {
-                continue;
-            };
-            if coverage.unavailable
-                || file.document.facts.has_errors()
-                || file.document.facts.left_out_declaration_count() != 0
+        let mut resolved = BTreeSet::new();
+        let mut assignments = BTreeMap::new();
+        for site in &candidates {
+            work.charge();
+            if let Some(found) = self.javascript_assigned_member(file, site, &mut assignments, work)
             {
-                continue;
-            }
-            let mut resolved = BTreeSet::new();
-            let mut assignments = BTreeMap::new();
-            for site in sites {
-                work.charge();
-                if let Some(found) =
-                    self.javascript_assigned_member(file, site, &mut assignments, work)
-                {
-                    if let AssignedMemberSite::Call(call) = site {
-                        resolved.insert(call.range);
-                    }
-                    result.occurrences.push(found);
+                if let AssignedMemberSite::Call(call) = site {
+                    resolved.insert(call.range);
                 }
-            }
-            resolved_calls += resolved.len();
-            coverage
-                .unresolved
-                .retain(|range| !resolved.contains(range));
-            coverage.recover(EdgeKind::Calls, resolved.len());
-        }
-        let resolved = result.occurrences.len() - start;
-        result.javascript_assigned_member_start = (resolved > 0).then_some(start);
-        result.unresolved_sites = result.unresolved_sites.saturating_sub(resolved);
-        if let Some(count) = result.omitted.get_mut(&EdgeKind::Calls) {
-            *count = count.saturating_sub(u64::try_from(resolved_calls).unwrap_or(u64::MAX));
-            if *count == 0 {
-                result.omitted.remove(&EdgeKind::Calls);
+                result.occurrences.push(found);
+                result.unresolved_sites = result.unresolved_sites.saturating_sub(1);
             }
         }
+        result.recover_calls(file.document.placement.unit(), &resolved);
     }
 
     fn javascript_assigned_member(

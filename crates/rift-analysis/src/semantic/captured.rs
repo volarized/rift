@@ -7,8 +7,8 @@ use rift_provider::NormalizedGraph;
 use rift_syntax::DocumentPlacement;
 
 use crate::analyzer::module::{
-    CapturedModules, CargoManifests, RustModuleCache, SelectedFile, TypeScriptModuleCache,
-    placed_aliases, prepare_captured_context,
+    CapturedModules, CargoManifests, HeldModules, PythonModuleCache, RustModuleCache, SelectedFile,
+    TypeScriptModuleCache, placed_aliases, prepare_captured_context,
 };
 use crate::static_resolution::{
     CapturedRows, ProjectSymbolOrdinals, StaticReplaySource, StaticSource,
@@ -195,6 +195,8 @@ pub struct PreparedProjectSemantics<'source> {
     /// The placements of each Rust source several crates or module paths reach, each
     /// with the index of its document.
     shared: Vec<(usize, DocumentPlacement)>,
+    /// The rows of each placement in `shared`.
+    shared_rows: Vec<Range<usize>>,
     admitted: Vec<SourceAdmission>,
     outside_modules: BTreeSet<rift_core::SourceUnitId>,
     rust_crates: BTreeMap<rift_core::SourceUnitId, String>,
@@ -202,6 +204,7 @@ pub struct PreparedProjectSemantics<'source> {
     cargo_manifests: Arc<CargoManifests>,
     rust_module_cache: Option<Arc<RustModuleCache>>,
     typescript_module_cache: Option<Arc<TypeScriptModuleCache>>,
+    python_module_cache: Option<Arc<PythonModuleCache>>,
     held_definitions: Option<(
         Weak<rift_provider::PublicationSet>,
         Arc<super::owners::UnitDefinitions>,
@@ -262,17 +265,7 @@ impl PreparedProjectSemantics<'_> {
         artifacts: Option<&StaticReplaySource<'_>>,
     ) -> Result<BuiltSemantics, RiftError> {
         let admitted_all = self.admitted_all();
-        let placements = self
-            .placements
-            .into_iter()
-            .zip(&self.admitted)
-            .map(|(placement, admission)| {
-                admission
-                    .held
-                    .as_ref()
-                    .map_or_else(|| Arc::new(placement), Arc::clone)
-            })
-            .collect::<Vec<_>>();
+        let placements = held_placements(self.placements, &self.admitted);
         let publications = Arc::clone(&self.prepared.publications);
         let sources = if admitted_all {
             self.documents
@@ -322,6 +315,7 @@ impl PreparedProjectSemantics<'_> {
                         )
                     })
                     .collect(),
+                elsewhere: rows_elsewhere(&placements, &self.shared, self.shared_rows),
             });
         }
         let mut built = prepared.build_with_external(previous, None, static_inputs, artifacts)?;
@@ -331,6 +325,7 @@ impl PreparedProjectSemantics<'_> {
         built.semantics.cargo_manifests = Arc::clone(&cargo_manifests);
         built.semantics.rust_module_cache = self.rust_module_cache;
         built.semantics.typescript_module_cache = self.typescript_module_cache;
+        built.semantics.python_module_cache = self.python_module_cache;
         if !resolve_static && admitted_all {
             built.semantics.defer_static_resolution(&sources);
         }
@@ -447,7 +442,8 @@ impl WorkspaceSemantics {
     }
 
     /// Prepares the module namespaces of one captured workspace, from the Rust preparation
-    /// the input names, or else `previous` holds, and the TypeScript one `previous` holds.
+    /// the input names, or else `previous` holds, and the TypeScript and Python ones
+    /// `previous` holds.
     fn prepared_namespaces(
         input: &ModulePlacementInput<'_>,
         selected: &[SelectedFile<'_>],
@@ -459,15 +455,18 @@ impl WorkspaceSemantics {
                 input,
                 selected,
                 documents,
-                input
-                    .module_preparation()
-                    .or(previous)
-                    .and_then(|prior| prior.rust_module_cache.as_ref()),
-                previous.and_then(|prior| prior.typescript_module_cache.as_deref()),
-                &|file| {
-                    previous?
-                        .captured_sources
-                        .document_anchors(input.namespace(), file)
+                &HeldModules {
+                    rust: input
+                        .module_preparation()
+                        .or(previous)
+                        .and_then(|prior| prior.rust_module_cache.as_ref()),
+                    typescript: previous.and_then(|prior| prior.typescript_module_cache.as_deref()),
+                    python: previous.and_then(|prior| prior.python_module_cache.as_deref()),
+                    documents: &|file| {
+                        previous?
+                            .captured_sources
+                            .document_anchors(input.namespace(), file)
+                    },
                 },
             )
         })
@@ -500,6 +499,7 @@ impl WorkspaceSemantics {
             prepared: mut namespace,
             rust: rust_module_cache,
             typescript: typescript_module_cache,
+            python: python_module_cache,
         } = Self::prepared_namespaces(&placed_by, &selected, documents, previous);
         let prior_sources = previous
             .map(|previous| &previous.captured_sources)
@@ -526,6 +526,7 @@ impl WorkspaceSemantics {
         let placed = placed_facts(documents, &generated, placements, &shared);
         let held = previous.and_then(Self::held_admission);
         let mut admitted = Vec::with_capacity(documents.len());
+        let mut shared_rows = Vec::with_capacity(shared.len());
         let mut prepared = rift_tracing::traced!(
             component = "analysis",
             operation = "analysis.prepare_captured_publication",
@@ -539,7 +540,10 @@ impl WorkspaceSemantics {
                         // The placements past the documents are the other module paths
                         // of shared Rust sources: declarations without an admission.
                         let Some(document) = documents.get(index) else {
-                            return builder.add_facts_placed(placed.facts, &placed.placement);
+                            let start = builder.admitted_len();
+                            builder.add_facts_placed(placed.facts, &placed.placement)?;
+                            shared_rows.push(start..builder.admitted_len());
+                            return Ok(());
                         };
                         admitted.push(SourceAdmission::prepare(placed, document, held, builder)?);
                         Ok(())
@@ -562,6 +566,7 @@ impl WorkspaceSemantics {
             placements,
             generated,
             shared,
+            shared_rows,
             admitted,
             outside_modules,
             rust_crates,
@@ -569,6 +574,7 @@ impl WorkspaceSemantics {
             cargo_manifests,
             rust_module_cache,
             typescript_module_cache,
+            python_module_cache,
             held_definitions: previous.map(|prior| {
                 (
                     Arc::downgrade(prior.graph.publications()),
@@ -577,6 +583,33 @@ impl WorkspaceSemantics {
             }),
         })
     }
+}
+
+/// The placement of each document: the one held before when it is as it was.
+fn held_placements(
+    placements: Vec<DocumentPlacement>,
+    admitted: &[SourceAdmission],
+) -> Vec<Arc<DocumentPlacement>> {
+    let held = admitted.iter().map(|admission| admission.held.as_ref());
+    placements
+        .into_iter()
+        .zip(held)
+        .map(|(placement, held)| held.map_or_else(|| Arc::new(placement), Arc::clone))
+        .collect()
+}
+
+/// The rows of each shared Rust unit at its other placements.
+fn rows_elsewhere(
+    placements: &[Arc<DocumentPlacement>],
+    shared: &[(usize, DocumentPlacement)],
+    rows: Vec<Range<usize>>,
+) -> BTreeMap<rift_core::SourceUnitId, Vec<Range<usize>>> {
+    let mut elsewhere = BTreeMap::<_, Vec<_>>::new();
+    for ((index, _), rows) in shared.iter().zip(rows) {
+        let unit = placements[*index].unit().clone();
+        elsewhere.entry(unit).or_default().push(rows);
+    }
+    elsewhere
 }
 
 /// The module of each shared Rust unit at the placement of its document, where its own

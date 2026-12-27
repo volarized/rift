@@ -77,6 +77,7 @@ pub struct WorkspaceSemantics {
     cargo_manifests: Arc<crate::analyzer::module::CargoManifests>,
     rust_module_cache: Option<Arc<crate::analyzer::module::RustModuleCache>>,
     typescript_module_cache: Option<Arc<crate::analyzer::module::TypeScriptModuleCache>>,
+    python_module_cache: Option<Arc<crate::analyzer::module::PythonModuleCache>>,
     definitions: Arc<owners::UnitDefinitions>,
     /// The files whose rows an overlay read takes from this publication; `None` for a
     /// publication that answers for every file it states.
@@ -432,6 +433,7 @@ impl PreparedSemantics {
             cargo_manifests: Arc::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
+            python_module_cache: None,
             definitions,
             answered: None,
         };
@@ -601,7 +603,7 @@ impl WorkspaceSemantics {
     /// The project files this publication resolved whose static rows are not those `base`
     /// states: an overlay answers for them, and every other file reads from `base`.
     ///
-    /// `base` is the publication this one was built after. The Rust files left to it are
+    /// `base` is the publication this one was built after. The files left to it are
     /// not compared: their recorded passes replay, so their rows are the base's.
     #[must_use]
     pub fn files_stating_other_uses(
@@ -618,7 +620,7 @@ impl WorkspaceSemantics {
             .filter(|unit| unit.resolver().as_str() == "project")
             .filter_map(|unit| {
                 let path = rift_core::ProjectPath::new(unit.key().as_str()).ok()?;
-                (!(self.static_resolution.rust_left_to_base.contains(&path)
+                (!(self.static_resolution.left_to_base.contains(&path)
                     || same_rows(self.internal_rows(unit), base.internal_rows(unit))
                         && same_rows(self.external_rows(unit), base.external_rows(unit))))
                 .then_some(path)
@@ -1170,11 +1172,12 @@ impl WorkspaceSemantics {
     /// the files the overlay resolved again. Every other file reads from the base.
     ///
     /// The publication then holds what that read takes and nothing else: the rows and edges
-    /// of those files, the owners of their rows, and no replay, TypeScript module cache or
-    /// record of the rest of the tree. A later build never reads it as its predecessor. It
-    /// keeps the prepared Rust modules of the whole tree, which a later build of the same
-    /// overlay takes through `ModulePlacementInput::with_module_preparation_of` when every
-    /// input the preparation read is as it was.
+    /// of those files, the owners of their rows, and no replay, TypeScript or Python module
+    /// cache, or record of the rest of the tree. A later build never reads it as its
+    /// predecessor. It keeps the prepared Rust modules of the whole tree, which a later
+    /// build of the same overlay takes through
+    /// `ModulePlacementInput::with_module_preparation_of` when every input the preparation
+    /// read is as it was.
     #[must_use]
     pub fn answering(mut self, paths: &std::collections::BTreeSet<rift_core::ProjectPath>) -> Self {
         let answered: std::collections::BTreeSet<String> =
@@ -1188,10 +1191,11 @@ impl WorkspaceSemantics {
         };
         let mut resolution = std::mem::take(&mut self.static_resolution);
         resolution.replay = None;
-        resolution.rust_left_to_base = std::collections::BTreeSet::new();
+        resolution.left_to_base = std::collections::BTreeSet::new();
         resolution.retain_units(answers);
         self.hold_static_resolution(resolution, None);
         self.typescript_module_cache = None;
+        self.python_module_cache = None;
         // The uses of a source several crates compile name their owner through its module.
         let mut resolved_modules = std::mem::take(&mut self.captured_sources.resolved_modules);
         resolved_modules.retain(|unit, _| answers(unit));
@@ -1654,6 +1658,7 @@ impl WorkspaceSemantics {
             cargo_manifests: Arc::default(),
             rust_module_cache: None,
             typescript_module_cache: None,
+            python_module_cache: None,
             definitions,
             answered: None,
         }
@@ -1781,6 +1786,40 @@ impl WorkspaceSemantics {
     }
 }
 
+impl WorkspaceSemantics {
+    /// The memory the held modules of each language take.
+    fn retained_module_caches<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (rust, tracker) = match &self.rust_module_cache {
+            Some(namespace) => rift_protocol::retained_arc_material(
+                namespace,
+                tracker,
+                crate::analyzer::module::RustModuleCache::retained_size,
+            ),
+            None => (0, tracker),
+        };
+        let (typescript, tracker) = match &self.typescript_module_cache {
+            Some(namespace) => rift_protocol::retained_arc_material(
+                namespace,
+                tracker,
+                crate::analyzer::module::TypeScriptModuleCache::retained_size,
+            ),
+            None => (0, tracker),
+        };
+        let (python, tracker) = match &self.python_module_cache {
+            Some(namespace) => rift_protocol::retained_arc_material(
+                namespace,
+                tracker,
+                crate::analyzer::module::PythonModuleCache::retained_size,
+            ),
+            None => (0, tracker),
+        };
+        (
+            rust.saturating_add(typescript).saturating_add(python),
+            tracker,
+        )
+    }
+}
+
 impl get_size2::GetSize for WorkspaceSemantics {
     fn get_size(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
@@ -1825,24 +1864,8 @@ impl get_size2::GetSize for WorkspaceSemantics {
             crate::analyzer::module::CargoManifests::retained_size,
         );
         bytes = bytes.saturating_add(manifests);
-        let (namespace, tracker) = match &self.rust_module_cache {
-            Some(namespace) => rift_protocol::retained_arc_material(
-                namespace,
-                tracker,
-                crate::analyzer::module::RustModuleCache::retained_size,
-            ),
-            None => (0, tracker),
-        };
-        bytes = bytes.saturating_add(namespace);
-        let (typescript, tracker) = match &self.typescript_module_cache {
-            Some(namespace) => rift_protocol::retained_arc_material(
-                namespace,
-                tracker,
-                crate::analyzer::module::TypeScriptModuleCache::retained_size,
-            ),
-            None => (0, tracker),
-        };
-        bytes = bytes.saturating_add(typescript);
+        let (modules, tracker) = self.retained_module_caches(tracker);
+        bytes = bytes.saturating_add(modules);
         let (definitions, tracker) = rift_protocol::retained_arc_material(
             &self.definitions,
             tracker,

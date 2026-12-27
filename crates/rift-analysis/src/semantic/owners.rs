@@ -31,6 +31,17 @@ pub(crate) struct DefinitionSpans(BTreeMap<SourceUnitId, Arc<EnclosingDefinition
 pub(crate) struct DefinitionReuse {
     pub(crate) previous: Option<Arc<UnitDefinitions>>,
     pub(crate) current: BTreeMap<SourceUnitId, (Range<usize>, bool)>,
+    /// The rows of each unit at its other placements: a Rust source several crates or
+    /// module paths reach declares its items at each of them.
+    pub(crate) elsewhere: BTreeMap<SourceUnitId, Vec<Range<usize>>>,
+}
+
+impl DefinitionReuse {
+    /// Every syntax row of `unit`: `rows` of its own placement, then those of the others.
+    fn rows(&self, unit: &SourceUnitId, rows: &Range<usize>) -> impl Iterator<Item = usize> {
+        let elsewhere = self.elsewhere.get(unit).into_iter().flatten();
+        rows.clone().chain(elsewhere.cloned().flatten())
+    }
 }
 
 #[cfg(test)]
@@ -137,7 +148,7 @@ impl UnitDefinitions {
                 continue;
             }
             dirty.insert(unit.clone());
-            for ordinal in rows.clone() {
+            for ordinal in input.rows(unit, rows) {
                 let record = graph.syntax_record_position(ordinal)?;
                 // A changed contribution can alter the module classification of the
                 // whole record, including its other physical declarations.
@@ -155,7 +166,7 @@ impl UnitDefinitions {
             let Some((rows, _)) = input.current.get(unit) else {
                 continue;
             };
-            for ordinal in rows.clone() {
+            for ordinal in input.rows(unit, rows) {
                 positions.insert(graph.syntax_record_position(ordinal)?);
             }
         }
@@ -453,6 +464,7 @@ mod tests {
                     (source_unit("shared.rs"), (2..3, true)),
                     (source_unit("stable.rs"), (3..4, true)),
                 ]),
+                elsewhere: BTreeMap::new(),
             },
         )
         .expect("unaffected ranges carry");

@@ -1,5 +1,7 @@
 //! Records the sites resolution against the selected sources left without a target.
 
+use std::collections::BTreeSet;
+
 use rift_core::ReferenceRole;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
@@ -9,6 +11,7 @@ use rift_syntax::{
     SyntaxExportBinding,
 };
 
+use super::super::python_edges::PythonStage;
 use super::super::{Binding, File, Index, StaticOccurrence, StaticResolution, Work};
 use super::ExternalOccurrence;
 use crate::static_resolution::role_kind;
@@ -44,21 +47,40 @@ impl<'source> Index<'source> {
         result.record(occurrence);
     }
 
+    /// Resolves what the established passes left without an answer, file by file. The passes
+    /// of a Python, JavaScript or TypeScript file have done so already.
     pub(in crate::static_resolution) fn resolve_external_references(
         &self,
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
         let start = result.external.len();
-        for (path, references) in std::mem::take(&mut result.external_references) {
+        let mut references = std::mem::take(&mut result.external_references);
+        let mut python = std::mem::take(&mut result.python_passes);
+        let mut ecmascript = std::mem::take(&mut result.ecmascript_passes);
+        let paths = references
+            .keys()
+            .chain(python.keys())
+            .chain(ecmascript.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        for path in paths {
+            if let Some(passes) = python.get_mut(&path) {
+                result.append_python_step(passes, PythonStage::ExternalReferences);
+            }
+            if let Some(passes) = ecmascript.get_mut(&path) {
+                result.append_ecmascript_external(passes);
+            }
             let Some(file) = self.files.get(path.as_str()) else {
                 continue;
             };
-            for reference in references {
+            for reference in references.remove(&path).into_iter().flatten() {
                 work.charge();
                 self.resolve_external_reference(file, &reference, work, result);
             }
         }
+        result.python_passes = python;
+        result.ecmascript_passes = ecmascript;
         if result.external.len() > start {
             result.late_external_start = Some(start);
         }
@@ -278,7 +300,7 @@ impl<'source> Index<'source> {
                 .text(module)
                 .filter(|module| *module != spelling)
                 .and_then(|module| module.split('.').next())
-                .is_some_and(|root| !root.is_empty() && !self.edge_python.declares_root(root)),
+                .is_some_and(|root| !root.is_empty() && !self.python.declares_root(root)),
             StaticBindingKind::JavaScriptImport { module, .. }
             | StaticBindingKind::JavaScriptEdgeNamespace { module }
             | StaticBindingKind::JavaScriptRequire { module, .. }

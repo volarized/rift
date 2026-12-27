@@ -5,83 +5,45 @@ use std::collections::BTreeMap;
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, StaticBinding, StaticBindingKind};
 
+use super::super::replay::python::{Alias, AliasTarget};
 use super::super::{File, Index, Target, Work};
 use super::Value;
 
-pub(in crate::static_resolution) type ModuleAliases<'source> =
-    Vec<(&'source str, &'source StaticBinding)>;
-
-type Alias<'source> = (&'source str, ByteRange);
-type Links<'source> = BTreeMap<Alias<'source>, Target<'source>>;
-
-#[derive(Default)]
-pub(in crate::static_resolution) struct ClassAliases<'source>(Links<'source>);
-
-impl<'source> ClassAliases<'source> {
-    pub(super) fn target(&self, alias: Target<'source>) -> Option<Target<'source>> {
-        self.0.get(&key(alias)?).copied()
-    }
-
-    /// Follow each link once. An already removed link with no known class is unresolved,
-    /// including links already visited on the current path.
-    fn compress(mut links: Links<'source>, work: &mut Work) -> Self {
-        let mut classes = Self::default();
-        while let Some((alias, mut target)) = links.pop_first() {
-            let mut path = vec![alias];
-            let class = loop {
-                work.charge();
-                if target.symbol.kinds.contains(&SymbolKind::Constructible) {
-                    break Some(target);
-                }
-                if target.symbol.kinds.contains(&SymbolKind::Callable)
-                    || target.symbol.kinds.contains(&SymbolKind::Module)
-                {
-                    break None;
-                }
-                if let Some(class) = classes.target(target) {
-                    break Some(class);
-                }
-                let Some(alias) = key(target) else { break None };
-                let Some(next) = links.remove(&alias) else {
-                    break None;
-                };
-                path.push(alias);
-                target = next;
-            };
-            if let Some(class) = class {
-                classes
-                    .0
-                    .extend(path.into_iter().map(|alias| (alias, class)));
-            }
-        }
-        classes
-    }
-}
-
 impl<'source> Index<'source> {
-    pub(in crate::static_resolution) fn python_class_alias_targets(
+    /// What each name of the module that `file` assigns another name to is assigned.
+    pub(in crate::static_resolution) fn python_alias_links(
         &self,
-        candidates: ModuleAliases<'source>,
+        file: &File<'source>,
         work: &mut Work,
-    ) -> ClassAliases<'source> {
-        if candidates.len() < 2 {
-            return ClassAliases::default();
-        }
-        let mut preparation = Work::new();
-        let mut links = Links::new();
-        for (path, binding) in candidates {
-            preparation.charge();
-            let Some(file) = self.files.get(path) else {
-                continue;
-            };
-            if let Some(target) = self.python_one_alias_link(file, binding, &mut preparation) {
-                links.insert((path, binding.name), target);
+    ) -> Vec<Alias> {
+        let mut links = BTreeMap::<ByteRange, Option<AliasTarget>>::new();
+        for binding in file.facts.bindings() {
+            work.charge();
+            if matches!(binding.kind, StaticBindingKind::PythonAlias { .. })
+                && file.python_module_binding(binding)
+            {
+                let target = self.python_one_alias_link(file, binding, work);
+                links.insert(binding.name, target.and_then(alias_target));
             }
         }
-        let classes = ClassAliases::compress(links, &mut preparation);
-        let used = preparation.used;
-        work.used = work.used.saturating_add(used);
-        classes
+        links
+            .into_iter()
+            .map(|(name, target)| Alias { name, target })
+            .collect()
+    }
+
+    /// The class an unchanged module alias holds, through any further aliases.
+    pub(super) fn python_alias_class(&self, alias: Target<'source>) -> Option<Target<'source>> {
+        let path = alias.file.path.as_str();
+        let class = self.python.alias_class(path, alias.symbol.name_range?)?;
+        let file = self.files.get(&class.path)?;
+        let symbol = file
+            .named(&class.qualified_name)
+            .find(|symbol| symbol.declaration_ordinal == class.ordinal)?;
+        Some(Target {
+            file: file.document,
+            symbol,
+        })
     }
 
     fn python_one_alias_link(
@@ -103,11 +65,7 @@ impl<'source> Index<'source> {
             StaticBindingKind::PythonImport {
                 export: Some(_), ..
             } => {
-                let (path, name) = self
-                    .python_imports
-                    .0
-                    .get(&(file.document.path.as_str(), name))?
-                    .as_ref()?;
+                let (path, name) = self.python.follow(file.document.path.as_str(), name)?;
                 self.python_unchanged_module_binding(self.files.get(path)?, name)?;
             }
             _ => return None,
@@ -128,11 +86,26 @@ impl<'source> Index<'source> {
         };
         (file.python_module_binding(binding)
             && !file.python_globals.contains_key(name)
-            && !self.python_writes.contains_key(name))
+            && !self.python.writes_to(name))
         .then_some(*binding)
     }
 }
 
-fn key(target: Target<'_>) -> Option<Alias<'_>> {
-    Some((target.file.path.as_str(), target.symbol.name_range?))
+/// How a module alias states what it is assigned. A callable or a module holds no class and
+/// leads no further.
+fn alias_target(target: Target<'_>) -> Option<AliasTarget> {
+    let kinds = &target.symbol.kinds;
+    let alias = if kinds.contains(&SymbolKind::Constructible) {
+        None
+    } else if kinds.contains(&SymbolKind::Callable) || kinds.contains(&SymbolKind::Module) {
+        return None;
+    } else {
+        Some(target.symbol.name_range?)
+    };
+    Some(AliasTarget {
+        path: target.file.path.as_str().into(),
+        qualified_name: target.symbol.qualified_name.as_str().into(),
+        ordinal: target.symbol.declaration_ordinal,
+        alias,
+    })
 }

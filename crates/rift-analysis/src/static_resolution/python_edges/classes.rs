@@ -1,10 +1,11 @@
 //! Captured Python class order and member lookup.
 
-use rift_syntax::ShippedLanguage;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use rift_protocol::read::SymbolKind;
 
+use super::super::replay::python::{Base, ClassBases};
 use super::super::{Binding, File, Index, Target, Work};
 use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
@@ -146,11 +147,72 @@ impl ClassKey<'_> {
     }
 }
 
-/// The order of every class of the selected sources, and whether the bound on reading them
-/// ended before the last one.
+/// Workers share the class orders of one publication through this many locks.
+const SHARDS: usize = 16;
+
+/// The class orders one publication derived, by the address of the row that holds the bases
+/// of the class. The rows keep their place while the publication resolves its files.
 #[derive(Default)]
-pub(in crate::static_resolution) struct ClassOrders<'source> {
-    orders: Orders<'source>,
+pub(in crate::static_resolution) struct ClassOrders {
+    held: [RwLock<HashMap<usize, Arc<HeldOrder>>>; SHARDS],
+}
+
+impl ClassOrders {
+    fn shard(&self, address: usize) -> &RwLock<HashMap<usize, Arc<HeldOrder>>> {
+        &self.held[(address >> 4) % SHARDS]
+    }
+
+    fn get(&self, address: usize) -> Option<Arc<HeldOrder>> {
+        let shard = self.shard(address).read();
+        let held = shard.unwrap_or_else(PoisonError::into_inner);
+        held.get(&address).map(Arc::clone)
+    }
+
+    fn insert(&self, address: usize, order: &Arc<HeldOrder>) {
+        let shard = self.shard(address).write();
+        let mut held = shard.unwrap_or_else(PoisonError::into_inner);
+        held.insert(address, Arc::clone(order));
+    }
+}
+
+/// The order of one class.
+struct HeldOrder {
+    /// The classes of the order, the class itself first.
+    classes: Vec<HeldClass>,
+    complete: bool,
+    /// The file and the name of every class whose bases decide the order. A step that reads
+    /// the order asks for each of them.
+    ancestry: Vec<(Box<str>, Box<str>)>,
+}
+
+impl HeldOrder {
+    fn classes(&self) -> impl Iterator<Item = ClassKey<'_>> {
+        self.classes.iter().map(|class| match class {
+            HeldClass::Declared(path, name) => ClassKey::Declaration(path, name),
+            HeldClass::Object => ClassKey::Object,
+            HeldClass::Generic => ClassKey::Generic,
+            HeldClass::External(path, start) => ClassKey::External(path, *start),
+        })
+    }
+}
+
+/// A class key that outlives the tables it was read from.
+enum HeldClass {
+    Declared(Box<str>, Box<str>),
+    Object,
+    Generic,
+    External(Box<str>, u64),
+}
+
+impl From<ClassKey<'_>> for HeldClass {
+    fn from(class: ClassKey<'_>) -> Self {
+        match class {
+            ClassKey::Declaration(path, name) => Self::Declared(path.into(), name.into()),
+            ClassKey::Object => Self::Object,
+            ClassKey::Generic => Self::Generic,
+            ClassKey::External(path, start) => Self::External(path.into(), start),
+        }
+    }
 }
 
 type Orders<'source> = BTreeMap<ClassKey<'source>, ClassOrder<'source>>;
@@ -167,6 +229,30 @@ enum OrderedClasses<'source> {
     /// The class, then the order of its only base.
     Inherited(ClassKey<'source>),
     Merged(Vec<ClassKey<'source>>),
+}
+
+impl Base {
+    /// The class this base of a class in the file at `path` names.
+    fn key<'rows>(&'rows self, path: &'rows str) -> ClassKey<'rows> {
+        match self {
+            Self::Declared(path, name) => ClassKey::Declaration(path, name),
+            Self::Object => ClassKey::Object,
+            Self::Generic => ClassKey::Generic,
+            Self::External(start) => ClassKey::External(path, *start),
+        }
+    }
+}
+
+impl From<ClassKey<'_>> for Base {
+    /// An external base is written in the file of the class that names it.
+    fn from(class: ClassKey<'_>) -> Self {
+        match class {
+            ClassKey::Declaration(path, name) => Self::Declared(path.into(), name.into()),
+            ClassKey::Object => Self::Object,
+            ClassKey::Generic => Self::Generic,
+            ClassKey::External(_, start) => Self::External(start),
+        }
+    }
 }
 
 impl<'source> ClassOrder<'source> {
@@ -196,12 +282,12 @@ impl<'source> ClassOrder<'source> {
     }
 }
 
-/// The classes of the order of `class`. An order inherits only orders established before it,
-/// so the walk ends.
-fn ordered<'orders, 'source>(
-    orders: &'orders Orders<'source>,
+/// The classes of the order of `class`, reading the order of a declared class with
+/// `order_of`. An order inherits only orders established before it, so the walk ends.
+fn ordered<'orders, 'source: 'orders>(
+    order_of: impl Fn(&'source str, &'source str) -> Option<&'orders ClassOrder<'source>>,
     class: ClassKey<'source>,
-) -> impl Iterator<Item = ClassKey<'source>> + 'orders {
+) -> impl Iterator<Item = ClassKey<'source>> {
     let mut inherited = Some(class);
     let mut merged: &[ClassKey<'source>] = &[];
     std::iter::from_fn(move || {
@@ -210,7 +296,15 @@ fn ordered<'orders, 'source>(
             return Some(*class);
         }
         let class = inherited.take()?;
-        match &orders.get(&class)?.classes {
+        let (path, name) = match class {
+            ClassKey::Declaration(path, name) => (path, name),
+            ClassKey::Object => return Some(class),
+            ClassKey::Generic | ClassKey::External(..) => {
+                inherited = Some(ClassKey::Object);
+                return Some(class);
+            }
+        };
+        match &order_of(path, name)?.classes {
             OrderedClasses::Invalid => Some(class),
             OrderedClasses::Inherited(base) => {
                 inherited = Some(*base);
@@ -223,20 +317,6 @@ fn ordered<'orders, 'source>(
             }
         }
     })
-}
-
-/// The classes that declare a member, by the member's name.
-#[derive(Default)]
-pub(in crate::static_resolution) struct MemberOwners<'source>(
-    BTreeMap<&'source str, BTreeSet<ClassKey<'source>>>,
-);
-
-impl<'source> MemberOwners<'source> {
-    /// The classes other than `class` that declare `name`.
-    fn others(&self, class: ClassKey<'source>, name: &str) -> Option<&BTreeSet<ClassKey<'source>>> {
-        let owners = self.0.get(name)?;
-        owners.iter().any(|owner| *owner != class).then_some(owners)
-    }
 }
 
 fn key(target: Target<'_>) -> ClassKey<'_> {
@@ -255,30 +335,37 @@ enum ExternalBinding<'index, 'source> {
 }
 
 impl<'source> Index<'source> {
-    /// Reads which classes of the Python files declare each member name.
-    pub(in crate::static_resolution) fn python_member_owners(
-        &self,
-        work: &mut Work,
-    ) -> MemberOwners<'source> {
-        let mut owners = MemberOwners::default();
-        for file in self.python_files() {
-            for symbol in file.document.facts.symbols() {
-                work.charge();
-                if let Some(container) = symbol.container.as_deref() {
-                    let class = ClassKey::Declaration(file.document.path.as_str(), container);
-                    owners.0.entry(&symbol.name).or_default().insert(class);
+    /// The order of `class`, derived from the bases that the class and its ancestors name.
+    /// Every step asks for those bases, whether or not another one derived the order before.
+    fn python_class_order(&self, class: Target<'source>) -> Option<Arc<HeldOrder>> {
+        let path = class.file.path.as_str();
+        let name = class.symbol.qualified_name.as_str();
+        let address = std::ptr::from_ref(self.python.class_bases(path, name)?).addr();
+        if let Some(held) = self.python_orders.get(address) {
+            for (path, name) in &held.ancestry {
+                self.python.class_bases(path, name);
+            }
+            return Some(held);
+        }
+        let mut pending = Bases::new();
+        let mut ancestry = BTreeSet::new();
+        let mut reached = vec![(path, name)];
+        while let Some((path, name)) = reached.pop() {
+            if !ancestry.insert((path, name)) {
+                continue;
+            }
+            let Some(row) = self.python.class_bases(path, name) else {
+                continue;
+            };
+            let bases = row.bases.iter().map(|base| Some(base.as_ref()?.key(path)));
+            let bases = bases.collect::<Vec<_>>();
+            for base in bases.iter().flatten() {
+                if let ClassKey::Declaration(path, name) = *base {
+                    reached.push((path, name));
                 }
             }
+            pending.insert(ClassKey::Declaration(path, name), bases);
         }
-        owners
-    }
-
-    /// Reads the order of every Python class, under the shares of the files that declare
-    /// them. A class past that bound has no order, and the others keep theirs.
-    pub(in crate::static_resolution) fn python_class_orders(
-        &self,
-        work: &mut Work,
-    ) -> ClassOrders<'source> {
         let mut orders = BTreeMap::from([
             (
                 ClassKey::Object,
@@ -289,41 +376,51 @@ impl<'source> Index<'source> {
                 ClassOrder::inherited(ClassKey::Object, true),
             ),
         ]);
-        let bases = self.python_bases(work);
-        order_classes(bases, &mut orders, work);
-        ClassOrders { orders }
+        // Which step derives a shared order depends on the workers, so none is charged.
+        order_classes(pending, &mut orders, &mut Work::new());
+        let order_of = |path, name| orders.get(&ClassKey::Declaration(path, name));
+        let held = Arc::new(HeldOrder {
+            classes: ordered(order_of, ClassKey::Declaration(path, name))
+                .map(HeldClass::from)
+                .collect(),
+            complete: order_of(path, name)?.complete,
+            ancestry: ancestry
+                .into_iter()
+                .map(|(path, name)| (path.into(), name.into()))
+                .collect(),
+        });
+        self.python_orders.insert(address, &held);
+        Some(held)
     }
 
-    pub(super) fn python_files(&self) -> impl Iterator<Item = &File<'source>> {
-        self.files
-            .values()
-            .filter(|file| file.language == Some(ShippedLanguage::Python))
-    }
-
-    /// The bases each class of the selected sources names, up to the bound.
-    fn python_bases(&self, work: &mut Work) -> Bases<'source> {
-        let mut pending = BTreeMap::new();
-        for file in self.python_files() {
-            let mut heritage = BTreeMap::<ByteRange, Vec<ByteRange>>::new();
-            for edge in file.facts.heritage_edges() {
-                work.charge();
-                heritage.entry(edge.from).or_default().push(edge.target);
-            }
-            for symbol in file.document.facts.symbols() {
-                work.charge();
-                if !symbol.kinds.contains(&SymbolKind::Constructible) {
-                    continue;
-                }
-                let target = Target {
-                    file: file.document,
-                    symbol,
-                };
-                let written = symbol.name_range.and_then(|name| heritage.get(&name));
-                let bases = self.python_class_bases(file, written, work);
-                pending.insert(key(target), bases);
-            }
+    /// The bases each class of `file` names. The last contribution of a class states them.
+    pub(in crate::static_resolution) fn python_bases(
+        &self,
+        file: &File<'source>,
+        work: &mut Work,
+    ) -> Vec<ClassBases> {
+        let mut heritage = BTreeMap::<ByteRange, Vec<ByteRange>>::new();
+        for edge in file.facts.heritage_edges() {
+            work.charge();
+            heritage.entry(edge.from).or_default().push(edge.target);
         }
-        pending
+        let mut classes = BTreeMap::new();
+        for symbol in file.document.facts.symbols() {
+            work.charge();
+            if !symbol.kinds.contains(&SymbolKind::Constructible) {
+                continue;
+            }
+            let written = symbol.name_range.and_then(|name| heritage.get(&name));
+            let bases = self.python_class_bases(file, written, work);
+            classes.insert(symbol.qualified_name.as_str(), bases);
+        }
+        classes
+            .into_iter()
+            .map(|(class, bases)| ClassBases {
+                class: class.into(),
+                bases: bases.into_iter().map(|base| base.map(Base::from)).collect(),
+            })
+            .collect()
     }
 
     fn python_class_bases(
@@ -463,11 +560,11 @@ impl<'source> Index<'source> {
                 outside(file.text(module)?.split('.').next()?)
             }
             StaticBindingKind::PythonImport { module, export } => {
-                let module = super::EdgePythonModules::name(file, file.text(module)?)?;
+                let module = super::written_module(file, file.text(module)?)?;
                 let Some(export) = export.and_then(|export| file.text(export)) else {
                     return outside(&module);
                 };
-                let Some(path) = self.edge_python.path(&module) else {
+                let Some(path) = self.python.module_path(&module) else {
                     outside(&module)?;
                     return outside(&format!("{module}.{export}"));
                 };
@@ -525,7 +622,7 @@ impl<'source> Index<'source> {
         let local = std::iter::successors(Some(module), |module| {
             module.rsplit_once('.').map(|(parent, _)| parent)
         })
-        .any(|module| self.edge_python.paths.contains_key(module));
+        .any(|module| self.python.names_module(module));
         (!local && !qualified.starts_with('.')).then_some(qualified)
     }
 
@@ -610,9 +707,9 @@ impl<'source> Index<'source> {
         instance: bool,
         work: &mut Work,
     ) -> Option<bool> {
-        let complete = self.edge_python_classes.orders.get(&key(class))?.complete;
+        let order = self.python_class_order(class)?;
         let owner = declaration.symbol.container.as_deref()?;
-        for ancestor in ordered(&self.edge_python_classes.orders, key(class)) {
+        for ancestor in order.classes() {
             work.charge();
             if ancestor == key(written) {
                 return Some(true);
@@ -622,7 +719,30 @@ impl<'source> Index<'source> {
                 return Some(false);
             }
         }
-        complete.then_some(false)
+        order.complete.then_some(false)
+    }
+
+    /// Whether no method writes `name` to an instance of `class` through its own receiver.
+    /// While the ancestors of `class` are not all known, any such write can be one.
+    pub(super) fn python_instance_slot_available(
+        &self,
+        class: Target<'source>,
+        name: &str,
+        declaration: Target<'source>,
+        work: &mut Work,
+    ) -> bool {
+        let order = self.python_class_order(class);
+        let order = order.filter(|order| order.complete && declaration.symbol.container.is_some());
+        let Some(order) = order else {
+            return !self.python.names_instance_write(name);
+        };
+        order.classes().all(|ancestor| {
+            work.charge();
+            let ClassKey::Declaration(path, qualified) = ancestor else {
+                return true;
+            };
+            !self.python.writes_instance(path, qualified, name)
+        })
     }
 
     /// The member the class body of the nearest ancestor declares. An attribute a method
@@ -633,18 +753,21 @@ impl<'source> Index<'source> {
         name: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let owners = self.python_members.others(key(class), name)?;
-        for ancestor in ordered(&self.edge_python_classes.orders, key(class)).skip(1) {
+        if !self.python.names_member(name) {
+            return None;
+        }
+        let order = self.python_class_order(class)?;
+        for ancestor in order.classes().skip(1) {
             work.charge();
             if ancestor.blocks_member(name) {
                 return None;
             }
-            if !owners.contains(&ancestor) {
-                continue;
-            }
             let ClassKey::Declaration(path, qualified) = ancestor else {
                 continue;
             };
+            if !self.python.declares(path, qualified, name) {
+                continue;
+            }
             let base = self.files.get(path)?.qualified_target(qualified)?;
             let Some(target) = self.python_own_member(base, name, work) else {
                 continue;
@@ -746,7 +869,7 @@ impl<'source> Index<'source> {
         loop {
             work.charge();
             if let Value::Symbol(target) = value
-                && let Some(class) = self.python_aliases.target(target)
+                && let Some(class) = self.python_alias_class(target)
             {
                 return work.python_lookup(|_| Some(Value::Symbol(class)));
             }
@@ -815,7 +938,7 @@ impl<'source> Index<'source> {
                 return None;
             }
             let file = self.files.get(target.file.path.as_str())?;
-            if let Some(class) = self.python_aliases.target(target) {
+            if let Some(class) = self.python_alias_class(target) {
                 return work.python_lookup(|_| Some(class));
             }
             let value = match *file.python_values.get(&target.symbol.name_range?.end)? {
@@ -984,18 +1107,21 @@ impl<'source> Index<'source> {
         name: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let owners = self.python_members.others(key(class), name)?;
-        for ancestor in ordered(&self.edge_python_classes.orders, key(class)).skip(1) {
+        if !self.python.names_member(name) {
+            return None;
+        }
+        let order = self.python_class_order(class)?;
+        for ancestor in order.classes().skip(1) {
             work.charge();
             if ancestor.blocks_member(name) {
                 return None;
             }
-            if !owners.contains(&ancestor) {
-                continue;
-            }
             let ClassKey::Declaration(path, qualified) = ancestor else {
                 continue;
             };
+            if !self.python.declares(path, qualified, name) {
+                continue;
+            }
             let base = self.files.get(path)?.qualified_target(qualified)?;
             if let Some(target) = self.python_own_member(base, name, work) {
                 return Some(target);
@@ -1181,7 +1307,8 @@ fn merge_order<'source>(
     let mut sequences = Vec::with_capacity(direct.len() + 1);
     for base in &direct {
         let mut sequence = VecDeque::new();
-        for class in ordered(orders, *base) {
+        let order_of = |path, name| orders.get(&ClassKey::Declaration(path, name));
+        for class in ordered(order_of, *base) {
             work.charge();
             sequence.push_back(class);
         }

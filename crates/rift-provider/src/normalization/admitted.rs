@@ -68,6 +68,8 @@ struct Layout {
     added: Vec<usize>,
     removed: Vec<usize>,
     moved_units: BTreeSet<SourceUnitId>,
+    /// Whether a row that stays has another address, so its unit can belong to other groups.
+    readdressed: bool,
 }
 
 impl Layout {
@@ -110,7 +112,8 @@ impl Layout {
                 if a.identity_anchor() != b.identity_anchor()
                     || a.candidate_binding() != b.candidate_binding()
                 {
-                    return None;
+                    layout.moved_units.insert(a.source()?.unit().clone());
+                    layout.readdressed = true;
                 }
                 if a.source() != b.source() {
                     let (a, b) = (a.source()?, b.source()?);
@@ -148,6 +151,9 @@ impl Layout {
         old: &ProviderPublication,
         now: &ProviderPublication,
     ) -> Result<(), &'static str> {
+        if self.readdressed {
+            return Err("regrouped_address");
+        }
         let mut additions = BTreeSet::new();
         let mut removals = BTreeSet::new();
         let mut changed_anchors = BTreeSet::new();
@@ -241,7 +247,7 @@ fn checked_layout(
     if !old.exact_sources(previous) || !now.exact_sources(current) {
         return Err("scope_or_equivalence");
     }
-    let layout = Layout::align(old, now).ok_or("declaration_order_or_anchor")?;
+    let layout = Layout::align(old, now).ok_or("declaration_order")?;
     Ok(layout)
 }
 

@@ -13,20 +13,16 @@ use rift_syntax::{
 use super::super::{File, Index, StaticResolution, Target, Work};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::static_resolution) enum InitializerLibrary {
+pub(super) enum InitializerLibrary {
     Attrs,
     Dataclasses,
 }
 
 /// Primary Call targets retained for the later keyword pass.
-#[derive(Debug, Default)]
-pub(crate) struct InitializerCalls(BTreeMap<ByteRange, (SymbolAddress, DeclarationBinding)>);
+pub(super) struct InitializerCalls(BTreeMap<ByteRange, (SymbolAddress, DeclarationBinding)>);
 
 impl InitializerCalls {
-    pub(in crate::static_resolution) fn capture(
-        file: &File<'_>,
-        result: &StaticResolution,
-    ) -> Option<Self> {
+    pub(super) fn capture(file: &File<'_>, result: &StaticResolution) -> Option<Self> {
         if file.facts.python_keyword_arguments().is_empty() {
             return None;
         }
@@ -56,37 +52,8 @@ impl InitializerCalls {
 }
 
 impl<'source> Index<'source> {
-    pub(in crate::static_resolution) fn resolve_python_dataclass_keywords(
-        &self,
-        work: &mut Work,
-        resolution: &mut StaticResolution,
-    ) {
-        let pending = std::mem::take(&mut resolution.pending_dataclass_calls);
-        if pending.is_empty() {
-            return;
-        }
-        #[cfg(test)]
-        let initial_work = work.used;
-        resolution.python_dataclass_initializer_start = Some(resolution.occurrences.len());
-        for (path, calls) in pending {
-            if let Some(file) = self.files.get(path.as_str()) {
-                self.python_initializer_keywords(
-                    file,
-                    &calls,
-                    InitializerLibrary::Dataclasses,
-                    work,
-                    resolution,
-                );
-            }
-        }
-        #[cfg(test)]
-        self.performed.fetch_add(
-            work.used.saturating_sub(initial_work),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
-    pub(in crate::static_resolution) fn python_initializer_keywords(
+    /// Resolves the keywords of calls whose initializer `library` generates.
+    pub(super) fn python_initializer_keywords(
         &self,
         file: &File<'source>,
         observed: &InitializerCalls,
@@ -122,6 +89,10 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let (symbol, declaration) = observed.0.get(&call.range)?;
+        let declaring = self.files.get(declaration.unit().key().as_str());
+        if declaring.is_some_and(|file| file.facts.python_initializers().is_empty()) {
+            return None;
+        }
         let class = self.call_target(file, call, work)?;
         if !class.symbol.kinds.contains(&SymbolKind::Constructible) {
             return None;
@@ -218,8 +189,7 @@ impl<'source> Index<'source> {
                         .all(|slot| self.python_generated_slot_available(class, slot, work))
                 }
             };
-            return (generated && self.python_writes.get(generator).is_none_or(Vec::is_empty))
-                .then_some(initializer);
+            return (generated && !self.python.writes_to(generator)).then_some(initializer);
         }
         None
     }
