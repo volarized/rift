@@ -14,16 +14,16 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use rift_core::{FileKey, ProjectPath};
-use rift_error::RiftError;
+use rift_core::{FileKey, PortableSymbolFacts, ProjectPath};
+use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 
 use rift_analysis::WorkspaceSemantics;
 
 use super::widen::Structure;
 use super::{
-    IndexContents, IndexedFile, ReadRecord, ReadableSymbol, Resolution, SharedFiles,
-    SymbolDeclarations, TextSourceFile, WorkspaceIndex, WorkspaceIndexWarning,
+    IndexContents, IndexedFile, ReadRecord, ReadableSymbol, ReadableSymbolMissing, Resolution,
+    SharedFiles, SymbolDeclarations, TextSourceFile, WorkspaceIndex, WorkspaceIndexWarning,
     built_contents_resolving,
 };
 
@@ -1614,10 +1614,138 @@ enum Held<'held> {
 }
 
 type Binding = (ProjectPath, usize);
-type HeldObject<'held> = (
-    &'held SymbolAddress,
-    &'held Result<ReadableSymbol, RiftError>,
-);
+type HeldObject<'held> = (&'held SymbolAddress, Object<'held>);
+
+/// The objects of one graph's records, each assembled when it is first read and then held.
+///
+/// The graph is the one the directory was built over, which no edit changes, so an object
+/// first read long after that still states the directory's own tree.
+#[derive(Debug)]
+pub(super) struct RecordObjects {
+    semantics: Arc<WorkspaceSemantics>,
+    /// Read once, by the first object with a declaration that states a reference or an edge.
+    sources: OnceLock<rift_provider::AssemblySources>,
+    rows: Vec<RecordObject>,
+}
+
+#[derive(Debug)]
+pub(super) struct RecordObject {
+    /// Whether the record assembles to an object with facts.
+    readable: bool,
+    object: OnceLock<Box<Result<ReadableSymbol, RiftError>>>,
+}
+
+impl RecordObjects {
+    pub(super) fn of(semantics: &Arc<WorkspaceSemantics>) -> Self {
+        let graph = semantics.graph();
+        Self {
+            semantics: Arc::clone(semantics),
+            sources: OnceLock::new(),
+            rows: (0..graph.record_count())
+                .map(|position| RecordObject {
+                    readable: graph.record_assembles_facts(position),
+                    object: OnceLock::new(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn readable(&self, position: usize) -> bool {
+        self.rows.get(position).is_some_and(|row| row.readable)
+    }
+
+    fn assemble(
+        &self,
+        identity: &SymbolAddress,
+        position: usize,
+    ) -> Result<ReadableSymbol, RiftError> {
+        #[cfg(any(test, feature = "fixtures"))]
+        OBJECTS_ASSEMBLED.set(OBJECTS_ASSEMBLED.get() + 1);
+        let semantics = &self.semantics;
+        let related = semantics
+            .graph()
+            .record_contributions(position)
+            .any(|held| !held.references().is_empty() || !held.edges().is_empty());
+        semantics
+            .graph()
+            .record_at(position)
+            .and_then(|record| {
+                if related {
+                    let sources = self.sources.get_or_init(|| semantics.assembly_sources());
+                    semantics.assembled_record_from(sources, &record)
+                } else {
+                    semantics.assembled_record(&record)
+                }
+            })
+            .and_then(ReadableSymbol::new)
+            .ok_or_else(|| {
+                errors::index::workspace_provider()
+                    .source(ReadableSymbolMissing {
+                        identity: identity.as_str().to_owned(),
+                    })
+                    .error()
+            })
+    }
+}
+
+/// The object one symbol has.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Object<'held> {
+    /// The one of a record of a layer's graph.
+    Record {
+        records: &'held RecordObjects,
+        row: &'held RecordObject,
+        position: usize,
+    },
+    /// The one of a [`Selected::Recovered`] symbol.
+    Recovered(&'held Result<ReadableSymbol, RiftError>),
+}
+
+impl<'held> Object<'held> {
+    /// The object of `identity`, the symbol the directory holds it under.
+    pub(super) fn read(self, identity: &SymbolAddress) -> &'held Result<ReadableSymbol, RiftError> {
+        match self {
+            Self::Record {
+                records,
+                row,
+                position,
+            } => row
+                .object
+                .get_or_init(|| Box::new(records.assemble(identity, position))),
+            Self::Recovered(object) => object,
+        }
+    }
+
+    /// Whether a declaration of the object can have facts `select` accepts, decided without
+    /// assembling it. An object that cannot be read is accepted, for its failure, and so is
+    /// one that is assembled from declarations of both layers.
+    pub(super) fn may_state(self, select: impl Fn(&PortableSymbolFacts) -> bool) -> bool {
+        match self {
+            Self::Record {
+                records,
+                row,
+                position,
+            } => {
+                let mut members = records.semantics.graph().record_member_facts(position);
+                !row.readable || members.any(|(_, facts)| facts.is_some_and(&select))
+            }
+            Self::Recovered(_) => true,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+thread_local! {
+    static OBJECTS_ASSEMBLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many objects of a declaration directory this thread assembled so far. A test uses it
+/// to tell which symbols a read touched.
+#[cfg(any(test, feature = "fixtures"))]
+#[must_use]
+pub fn objects_assembled() -> usize {
+    OBJECTS_ASSEMBLED.get()
+}
 
 impl SymbolDeclarations {
     /// The declarations of `identity` in rank order. An overlay that declares the symbol
@@ -1686,15 +1814,24 @@ impl SymbolDeclarations {
         }
     }
 
+    /// The object of one record of the graph this directory was built over.
+    fn record(&self, position: usize) -> Option<Object<'_>> {
+        let records = self.records.as_ref()?;
+        Some(Object::Record {
+            records,
+            row: records.rows.get(position)?,
+            position,
+        })
+    }
+
     /// The answer for `identity` from the visible records of both layers.
     fn held(&self, identity: &SymbolAddress) -> Held<'_> {
-        let own = || match self.objects.get(identity) {
+        let own = || match self.objects.get_key_value(identity) {
             None => Held::Absent,
-            Some(None) => Held::Ambiguous,
-            Some(Some(_)) => self
-                .assembled
-                .get_key_value(identity)
-                .map_or(Held::Absent, Held::Object),
+            Some((_, None)) => Held::Ambiguous,
+            Some((identity, Some(position))) => self
+                .record(*position)
+                .map_or(Held::Absent, |object| Held::Object((identity, object))),
         };
         let Some(under) = &self.under else {
             return own();
@@ -1705,7 +1842,7 @@ impl SymbolDeclarations {
             Some((_, Selected::Ambiguous)) => Held::Ambiguous,
             Some((_, Selected::Own)) => own(),
             Some((identity, Selected::Recovered(object))) => {
-                Held::Object((identity, object.as_ref()))
+                Held::Object((identity, Object::Recovered(object.as_ref())))
             }
         }
     }
@@ -1726,7 +1863,7 @@ impl SymbolDeclarations {
         matches!(self.held(identity), Held::Ambiguous)
     }
 
-    /// The assembled object of `identity` with the key the directory holds it under.
+    /// The object of `identity` with the key the directory holds it under.
     pub(super) fn object(&self, identity: &SymbolAddress) -> Option<HeldObject<'_>> {
         match self.held(identity) {
             Held::Object(object) => Some(object),
@@ -1774,22 +1911,30 @@ impl SymbolDeclarations {
         }
     }
 
-    /// The assembled objects of both layers in address order.
-    pub(super) fn assembled_objects(&self) -> Box<dyn Iterator<Item = HeldObject<'_>> + '_> {
-        let Some(under) = &self.under else {
-            return Box::new(self.assembled.iter());
+    /// The objects of both layers in address order, none of them assembled yet.
+    pub(super) fn held_objects<'held>(
+        &'held self,
+    ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
+        let own = move |(identity, position): (&'held SymbolAddress, &'held Option<usize>)| {
+            Some((identity, self.record((*position)?)?))
         };
-        let decided = under
-            .selected
-            .iter()
-            .filter_map(|(identity, selected)| match selected {
-                Selected::Own => self.assembled.get_key_value(identity),
-                Selected::Recovered(object) => Some((identity, object.as_ref())),
-                Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
-            });
+        let Some(under) = &self.under else {
+            return Box::new(self.objects.iter().filter_map(own));
+        };
+        let decided =
+            under
+                .selected
+                .iter()
+                .filter_map(move |(identity, selected)| match selected {
+                    Selected::Own => own(self.objects.get_key_value(identity)?),
+                    Selected::Recovered(object) => {
+                        Some((identity, Object::Recovered(object.as_ref())))
+                    }
+                    Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
+                });
         Box::new(Ascending::new(
             decided,
-            under.base.assembled_objects().filter(|(identity, _)| {
+            under.base.held_objects().filter(|(identity, _)| {
                 under
                     .selected
                     .get(*identity)
@@ -2265,6 +2410,76 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(view.objects_complete(), whole_view.objects_complete());
+    }
+
+    #[test]
+    fn objects_over_a_base_equal_a_whole_builds_and_are_assembled_when_read() {
+        let (index, whole, _roots) = symbol_layers();
+        let whole_view = whole.symbol_view().expect("whole view");
+        let before = objects_assembled();
+        let view = index.symbol_view().expect("view");
+        let identities = view.established_identities().collect::<Vec<_>>();
+        assert_eq!(objects_assembled(), before);
+        assert!(
+            whole_view
+                .established_identities()
+                .eq(identities.iter().copied())
+        );
+
+        let facts = |view: &crate::WorkspaceSymbolView| {
+            view.objects()
+                .map(|(identity, object)| {
+                    let object = object.expect("readable");
+                    (identity.clone(), format!("{:?}", object.facts()))
+                })
+                .collect::<Vec<_>>()
+        };
+        for name in ["added", "removed", "shared", "stays"] {
+            let named = |view: &crate::WorkspaceSymbolView| {
+                view.objects_matching(|_, facts| facts.name() == name)
+                    .map(|(identity, object)| (identity.clone(), object.expect("readable")))
+                    .filter(|(_, object)| object.facts().name() == name)
+                    .map(|(identity, _)| identity)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(named(&view), named(&whole_view), "{name}");
+        }
+        let objects = facts(&view);
+        assert_eq!(objects, facts(&whole_view));
+        assert_eq!(objects.len(), identities.len());
+    }
+
+    /// An edit reads the objects of the files it leaves alone from the base, where the reads
+    /// of the state before it left them.
+    #[test]
+    fn an_edit_assembles_no_object_of_its_base_again() {
+        let (index, _whole, _roots) = symbol_layers();
+        let base = Arc::clone(index.base().expect("an overlay has a base").index());
+        let base_view = base.symbol_view().expect("base view");
+        let held = base_view.objects().count();
+        assert!(held > 0);
+
+        let view = index.symbol_view().expect("view");
+        let before = objects_assembled();
+        let objects = view
+            .objects()
+            .map(|(identity, object)| (identity, object.expect("readable")))
+            .collect::<Vec<_>>();
+        let assembled = objects_assembled() - before;
+        let shared = objects
+            .iter()
+            .filter(|(identity, object)| {
+                let below = base_view.objects().find(|(below, _)| below == identity);
+                below.is_some_and(|(_, below)| std::ptr::eq(below.expect("readable"), *object))
+            })
+            .count();
+        assert!(shared > 0, "the unchanged file's objects are the base's");
+        assert!(assembled > 0, "the edited files' objects are new");
+        assert!(assembled + shared <= objects.len(), "{assembled} {shared}");
+
+        let before = objects_assembled();
+        assert_eq!(view.objects().count(), objects.len());
+        assert_eq!(objects_assembled(), before, "each is assembled once");
     }
 
     #[test]
@@ -3023,7 +3238,9 @@ mod tests {
         let view = index.symbol_view().expect("view");
         let below = base.symbol_view().expect("base view");
 
-        assert!(view.retained_material_bytes() < below.retained_material_bytes());
+        let own = view.own_files();
+        assert!(!own.is_empty());
+        assert!(own.len() < below.own_files().len());
     }
 
     #[test]
@@ -4572,6 +4789,33 @@ mod tests {
         assert_eq!(Some(invalidated), first.invalidated());
     }
 
+    /// A read by symbol asks each layer for a directory of its uses. That of a prepared base
+    /// serves the overlays over it, so the first read of one builds the overlay's alone, and
+    /// the read of a worktree without a prepared base builds both.
+    #[test]
+    fn an_overlay_reads_its_uses_with_the_directory_of_its_base() {
+        let main_root = tempfile::tempdir().expect("main root");
+        let root = tempfile::tempdir().expect("worktree root");
+        let main = Arc::new(indexed(main_root.path(), RUST_MAIN));
+        let delta = indexed(
+            root.path(),
+            &[("src/a.rs", "pub fn renamed() -> u8 {\n    1\n}\n")],
+        );
+        let index = delta
+            .over(WorkspaceBase::new(None, Arc::clone(&main)), BTreeSet::new())
+            .resolve_edges()
+            .expect("resolved edges");
+        assert!(!main.uses_prepared() && !index.uses_prepared());
+
+        main.prepare_uses();
+        assert!(main.uses_prepared());
+        assert!(!index.uses_prepared(), "the overlay states uses of its own");
+        let held = std::ptr::from_ref(main.semantics.use_units());
+        index.prepare_uses();
+        assert!(index.uses_prepared());
+        assert!(std::ptr::eq(held, main.semantics.use_units()));
+    }
+
     /// Two test crates compile `tests/common/mod.rs`, whose uses in the second one come
     /// from a pass without a record.
     #[test]
@@ -4896,5 +5140,80 @@ mod tests {
                 .all(|(path, kind)| index.build_paths.get(path) == Some(kind)),
             "every observation of the whole build is held"
         );
+    }
+
+    /// A name of the runtime has many uses, and an edit replaces every file that states one:
+    /// the overlay of main after the edit and a worktree both find its owner with a question
+    /// for each file, not one for each use.
+    #[test]
+    fn the_owner_of_a_widely_used_name_is_found_by_file_when_every_file_is_replaced() {
+        const USES: usize = 200;
+        let body = |edit: &str| {
+            let uses = "describe('runs');\n".repeat(USES);
+            format!("import {{ describe }} from 'node:test';\n{uses}{edit}")
+        };
+        let target = SymbolAddress::parse("rift://symbol/javascript/test#describe").expect("name");
+        for count in [1, 4] {
+            let paths = (0..count)
+                .map(|file| format!("f{file}.mjs"))
+                .collect::<Vec<_>>();
+            let (before, after) = (body(""), body("describe('edited');\n"));
+            let mut files = vec![("package.json", r#"{ "name": "app" }"#)];
+            files.extend(paths.iter().map(|path| (path.as_str(), before.as_str())));
+            let main_root = tempfile::tempdir().expect("main checkout");
+            let main = Arc::new(indexed(main_root.path(), &files));
+            let replaced = paths
+                .iter()
+                .map(|path| (path.as_str(), after.as_str()))
+                .collect::<Vec<_>>();
+            let worktree_root = tempfile::tempdir().expect("worktree");
+            let base = WorkspaceBase::new(Some(7), Arc::clone(&main));
+            let worktree = indexed(worktree_root.path(), &replaced)
+                .over(base, BTreeSet::new())
+                .resolve_edges()
+                .expect("resolved edges");
+            for path in &paths {
+                fs::write(main_root.path().join(path), &after).expect("edited file");
+            }
+            let changes = crate::capture_changes(
+                main_root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &main,
+            )
+            .expect("capture")
+            .into_changes();
+            let edited = main
+                .edited_cancellable(&changes, &|| false)
+                .expect("the edit must land");
+            for (checkout, index) in [("main", &edited), ("worktree", &worktree)] {
+                let base = index.base().expect("an overlay").index();
+                let named = rift_provider::NormalizedTarget::Symbol(target.clone());
+                let mut uses = 0;
+                for row in base.static_uses().filter(|row| row.target == named) {
+                    assert!(index.hides_base_uses(row.source.unit()), "{checkout}");
+                    uses += 1;
+                }
+                assert!(uses >= count * USES, "{checkout}: {uses}");
+
+                let asked = std::cell::Cell::new(0);
+                let owner = index.external_target_owner_within(&target, &|_| {
+                    asked.set(asked.get() + 1);
+                    true
+                });
+                assert!(owner.is_some(), "{checkout}");
+                assert_eq!(
+                    owner,
+                    index.external_target_owners().get(&target).copied(),
+                    "{checkout}"
+                );
+                // A file states its uses in a few runs, one for each pass that resolves them.
+                assert!(
+                    asked.get() <= 6 * (count + 1),
+                    "{checkout}: {} questions for {uses} uses in {count} files",
+                    asked.get()
+                );
+            }
+        }
     }
 }

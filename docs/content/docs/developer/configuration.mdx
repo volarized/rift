@@ -110,7 +110,12 @@ readiness_timeout = "10s"
 
 - `num_workers` caps concurrent blocking operations and sizes the worker pool of each of two
   lanes, 1 to 64: reads run on one lane and index collection on the other, so a read never waits
-  for a worker that collection holds
+  for a worker that collection holds. Graph queries run beside the read workers, one fewer at once
+  than there are read workers and at least one, so the short steps of other requests keep every
+  read worker while long queries run. A search that only lists its hits is such a short step too,
+  as long as there are at most 1,000 and no two describe the same symbol. With 1, one
+  graph query and one short step can run at the same time, builds run one at a time, and an edit
+  can wait while the whole index of another worktree is built
 - `worker_queue_timeout` bounds one request's wait for a free worker, 1ms to 1h - when it
   expires, the request fails with `temporarily_unavailable` and the client can retry without
   stacking another waiter
@@ -145,10 +150,9 @@ workspaces = 16
 ```
 
 - `validation_interval` sets the deadline of each background filesystem check, 1s to 1h.
-  Requests and filesystem events do not reset the deadline. A due check waits behind the rebuild
-  that follows a superseded one, so it starts at most one interval after its deadline, plus the
-  rebuild running when that interval ends. An unchanged check without a recorded failure queues
-  no rebuild.
+  Requests and filesystem events do not reset the deadline. A due check runs beside the
+  indexing of edits, and an edited file never waits for it. An unchanged check without a recorded
+  failure queues no rebuild.
 - `version_control_timeout` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
   An edited file is indexed without that wait.
   A lock retained past the bound is passed and named in the log. The server leaves the lock in place.
@@ -1152,13 +1156,24 @@ strips the `v`. A matched tag whose rest is no semantic version, such as `0.10`,
 the server records it under `rift server logs --component history`.
 
 A fill waits a bounded time for the server to run no request before each batch, then parses at
-`cpu_share`, pausing after each commit. The server reads this table at startup;
+`cpu_share`, pausing after each commit. While a read waits for the history, the fill does neither.
+The server reads this table at startup;
 [Applying changes](#applying-changes) says when it restarts. The store keeps the revisions of each
 server build and strategy apart, so changing `strategy` or `releases` fills it again.
+
+A commit the server cannot analyze holds up no other. When it exceeds a limit of
+[`[source]`](#source), or Git lacks one of its objects as in a clone made with `--filter=blob:none`,
+the server logs the commit and the reason under `rift server logs --component history` and goes on
+with the older commits. It tries a commit with missing objects again after a fetch that adds a
+pack, and otherwise at least once an hour while it runs; it fetches nothing itself. A history query
+at such a commit fails with the reason.
 
 The commit a live worktree has checked out stays in the store even when `max_revisions` is too low
 to reach it. `rift index sync --max-revisions 10` indexes at most 10 revisions in total instead,
 for that sync only: a server that runs later fills the store up to `max_revisions`.
+
+A history query with an older commit as its `revision` fails when the store does not keep that
+commit; the error names `max_revisions` and its value. Raise it to read the history further back.
 
 <VersionBadge version="v0.0.44" />
 
@@ -1219,7 +1234,8 @@ lives in the index database at `.rift/index`. `pool_slots`, `busy_timeout`, and
 
 `[search.query] local_symbol_inventory` defaults to `true`. Set it to `false` when the server
 offers package facts and does not serve a local symbol inventory. A graph query that needs the
-local inventory returns `no_results_found`. Use `SERVICE :search` to select package facts.
+local inventory then fails with `capability_unavailable`, and the error names this setting. Use
+`SERVICE :search` to select package facts.
 
 <VersionBadge version="v0.0.73" />
 
@@ -1240,15 +1256,14 @@ retained_size = "8gb"
 ```
 
 - `retained_views` caps the views one server retains, 1 to 4096, default `256`.
-- `retained_size` caps the bytes kept alive by retained views, 1mb to 64gb, default `8gb`.
-  The charge includes encoded query results and capture metadata. A workspace server
-  counts shared index allocations once when retained views keep them alive beyond the
-  current publication.
+- `retained_size` caps the bytes of the encoded query results the retained views hold, 1mb to
+  64gb, default `8gb`.
 
 A new capture or publication that passes a bound releases the least recently used views first.
 An answer and each later page from its view count as a use. A later page of a released view
-evaluates the query again. A new view whose own charge exceeds `retained_size` is refused with
-`temporarily_unavailable`.
+fails with `invalid_request` and asks for page 1 again. A new view whose own result exceeds
+`retained_size` is refused with `temporarily_unavailable`. A query over several projects fails
+with `invalid_request` when its answer has several pages and exceeds `retained_size`.
 
 A symbol with several independent definitions makes a graph query evaluate once per combination of them.
 `resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`. A query
@@ -1340,10 +1355,13 @@ A lockfile search leaves out answers no search and no symbol lookup, while
 A regex [`pattern`](/docs/mcp#search-pattern) search limits the compiled matcher with
 `[search] pattern_compiled_size`, 64kb to 64mb, default `"1mb"`. A pattern whose compiled
 matcher exceeds this guard is refused. Every matching file and range reaches the result set;
-`page` and `max_results` select the displayed page.
+`page` and `max_results` select the displayed page. One query holds at most 200,000 file and
+range matches of a pattern. A pattern with more fails with `invalid_request`: narrow it, or
+select fewer files with `paths`.
 
 A pattern read waits for pending trigram batches within `[server] readiness_timeout`.
-If the deadline expires first, the read fails with indexing progress.
+If the deadline expires first, the read fails with indexing progress. While the search rows of
+the whole tree are being written, it reads the file text in memory instead and doesn't wait.
 
 <VersionBadge
   version="v0.0.16"

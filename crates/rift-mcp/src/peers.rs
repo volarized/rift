@@ -440,9 +440,16 @@ impl PeerIndexes {
                         if !gives_way() {
                             folded.prepare_reads();
                         }
-                        // The checkout's next edit lies over the fold.
+                        // The checkout's next edit lies over the fold, and so do the reads
+                        // after it.
                         if !gives_way() {
                             folded.prepare_edits();
+                        }
+                        if !gives_way() {
+                            folded.prepare_uses();
+                        }
+                        if !gives_way() {
+                            let _ = folded.static_use_count();
                         }
                         Arc::new(folded)
                     })
@@ -1434,6 +1441,7 @@ mod tests {
         let folded = held(&main).await;
         assert!(folded.base().is_none());
         assert!(folded.edits_prepared(), "the next edit builds no table");
+        assert!(folded.uses_prepared(), "the next edge read builds no table");
         assert_eq!(folded.tree_revision(), edited.tree_revision());
         assert!(!folded.symbols("maple")?.is_empty());
         assert!(lies_over(held(&linked).await.as_ref(), &first));

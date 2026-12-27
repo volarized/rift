@@ -263,7 +263,8 @@ fn projected_inputs(
     for input in inputs {
         let projected = RankedCandidates::input(&input, phase);
         let projected = screen.with_body_matches(projected);
-        let mut order = Vec::with_capacity(projected.len());
+        let mut ranked = Vec::with_capacity(projected.len());
+        let mut hits = Vec::with_capacity(projected.len());
         for candidate in projected.candidates() {
             let hit = if let Some(hit) = screen
                 .documentation
@@ -280,28 +281,28 @@ fn projected_inputs(
                     },
                 }
             };
-            let mut hit = vec![hit];
-            populate_symbol_lines(
-                &mut hit,
-                screen.index,
-                screen.resolution.force_include,
-                lines,
-            )?;
-            if criteria.payloads.source {
-                warnings.extend(super::documentation::populate_sources(
-                    &mut hit,
-                    screen.index,
-                    screen.resolution,
-                ));
-            }
-            if let Some(mut hit) = hit.pop() {
-                hit.score = None;
-                order.push(SearchCandidateItem {
-                    ranked: candidate.ranked_identity(),
-                    hit,
-                });
-            }
+            ranked.push(candidate.ranked_identity());
+            hits.push(SearchHit { score: None, ..hit });
         }
+        // Once for all hits: each call records a span, and an input can hold thousands of hits.
+        populate_symbol_lines(
+            &mut hits,
+            screen.index,
+            screen.resolution.force_include,
+            lines,
+        )?;
+        if criteria.payloads.source {
+            warnings.extend(super::documentation::populate_sources(
+                &mut hits,
+                screen.index,
+                screen.resolution,
+            ));
+        }
+        let order = ranked
+            .into_iter()
+            .zip(hits)
+            .map(|(ranked, hit)| SearchCandidateItem { ranked, hit })
+            .collect();
         results.push(SearchCandidateInput {
             kind: input.kind(),
             order,

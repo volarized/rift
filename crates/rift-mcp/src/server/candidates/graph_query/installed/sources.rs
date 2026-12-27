@@ -264,6 +264,17 @@ impl Sources {
             && self.origin == other.origin
     }
 
+    /// Whether a file both captures hold has another text in `other`.
+    pub(super) fn differs_in_a_file(&self, other: &Self) -> bool {
+        let differs = |(path, text): (&ProjectPath, &Arc<String>)| {
+            other.files.get(path).is_some_and(|theirs| theirs != text)
+        };
+        let context_differs = |(path, text): (&ProjectPath, &String)| {
+            other.context.get(path).is_some_and(|theirs| theirs != text)
+        };
+        self.files.iter().any(differs) || self.context.iter().any(context_differs)
+    }
+
     pub(super) fn verify(
         &self,
         callee: &PackageCallee,

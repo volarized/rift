@@ -120,6 +120,24 @@ error_namespace! {
         },
     }
 
+    read_history_outside_selection {
+        message = "commit {revision} lies outside the kept history: {kept}",
+        action = "read the history at a commit it keeps, or select more commits under `providers.history` in rift.toml",
+        fields = {
+            kept: required(string),
+            revision: required(string),
+        },
+    }
+
+    read_history_unanalyzed {
+        message = "the history of commit {revision} could not be analyzed: {reason}",
+        action = "remove the reported cause, or read the history at another commit",
+        fields = {
+            reason: required(string),
+            revision: required(string),
+        },
+    }
+
     read_incomplete_analysis {
         message = "{fqdn} has no candidate, but some declarations of its language could not be analyzed, so its absence is not established during {operation}",
         action = "fix the source files the language analysis could not read, then resend the request",

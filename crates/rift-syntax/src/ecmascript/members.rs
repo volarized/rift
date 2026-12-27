@@ -368,18 +368,30 @@ const MEMBER_OWNERS: [EcmaScriptSymbolKind; 3] = [
     EcmaScriptSymbolKind::Variable,
 ];
 
-pub(super) fn record<'tree>(
+/// Whether an assignment under `root` can write a member by name. Only then [`record`] reads the
+/// links of the tree. Without a syntax error such a target holds the `.` before the name.
+pub(super) fn written(root: Node<'_>, source: &str, facts: &StaticFacts) -> bool {
+    let named = |target| {
+        text(source, target).is_none_or(|target| target.contains(EcmaScriptNodeKind::Dot.as_str()))
+    };
+    let errors = root.has_error();
+    facts
+        .assignments()
+        .iter()
+        .any(|&target| errors || named(target))
+}
+
+pub(super) fn record(
     rules: &EcmaScriptRules<'_>,
     source: &str,
     language: &Language,
     facts: &StaticFacts,
-    visits: &Visits<'tree>,
-    assignments: &[Node<'tree>],
+    visits: &Visits<'_>,
     symbols: &mut Vec<SyntaxSymbol>,
 ) -> Result<Vec<StaticMemberAlias>, RiftError> {
-    let functions = assignments
-        .iter()
-        .filter_map(|&assignment| {
+    let functions = visits
+        .of_kind(rules.kinds.assignment_expression)
+        .filter_map(|assignment| {
             let visited = visits.containing(extract::byte_range(assignment).ok()?)?;
             (visited.syntax_element() == assignment)
                 .then(|| member_function(rules, visited, source))

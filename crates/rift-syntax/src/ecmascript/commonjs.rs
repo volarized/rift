@@ -263,8 +263,6 @@ fn placeholder_marker(call: Node<'_>, root: Node<'_>, source: &str) -> bool {
 /// What the module body assigns to its exports, beside the recorded bindings.
 #[derive(Default)]
 pub(super) struct CommonJsExports<'tree> {
-    /// Every assignment of the source, in walk order.
-    pub(super) assignments: Vec<Node<'tree>>,
     pub(super) closed_export: Option<StaticCommonJsExport>,
     /// A single root wrapper assignment with a written callable expression.
     pub(super) expression_export: bool,
@@ -341,7 +339,37 @@ impl CommonJsExports<'_> {
     }
 }
 
+/// Whether a text without a syntax error can write a `CommonJS` export: each form spells
+/// `exports` or a helper named `__export` or `__exportStar`.
+pub(super) fn names_exports(text: &str) -> bool {
+    [
+        EcmaScriptWellKnownName::Exports,
+        EcmaScriptWellKnownName::Export,
+    ]
+    .iter()
+    .any(|name| text.contains(name.as_str()))
+}
+
+/// Records what the `CommonJS` writes of the source export.
+///
+/// A source that names no export is not walked here. The walk that extracts its rows holds it
+/// to the same bounds.
 pub(super) fn record<'tree>(
+    root: Node<'tree>,
+    source: SyntaxSource<'_>,
+    limits: SyntaxLimits,
+    kinds: &EcmaScriptKinds,
+    allow_literal: bool,
+    bindings: &mut BTreeMap<usize, SyntaxExportBinding>,
+) -> Result<CommonJsExports<'tree>, RiftError> {
+    if !root.has_error() && !names_exports(source.text) {
+        return Ok(CommonJsExports::default());
+    }
+    record_writes(root, source, limits, kinds, allow_literal, bindings)
+}
+
+/// Records the exports from a walk of the whole tree.
+pub(super) fn record_writes<'tree>(
     root: Node<'tree>,
     source: SyntaxSource<'_>,
     limits: SyntaxLimits,
@@ -442,7 +470,6 @@ pub(super) fn record<'tree>(
             || body.is_closed_callable(&captured, closed_export.is_some()));
     exports.closed_export = closed_export.or(direct_callable).or(direct_arrow);
     exports.shadowing = shadowing;
-    exports.assignments = captured.assignments;
     Ok(exports)
 }
 

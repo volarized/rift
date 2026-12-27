@@ -109,7 +109,14 @@ pub(super) fn prepare(
             commonjs,
         );
         let ambient_public = script || reached.contains(file.path);
-        if prepare_anchors(input, file, &module, anchors, class_members, prepared) {
+        if prepare_anchors(
+            input,
+            file,
+            &module,
+            anchors.into(),
+            class_members,
+            prepared,
+        ) {
             if !physical.is_empty() {
                 let anchors = prepared.scoped_anchors.entry(path.to_owned()).or_default();
                 std::sync::Arc::make_mut(anchors).extend(physical);

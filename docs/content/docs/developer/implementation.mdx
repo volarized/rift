@@ -190,11 +190,24 @@ unchecked. The server still mints its token and writes it into `.rift/server.jso
 
 <VersionBadge version="v0.0.47" />
 
-Filesystem and parser work runs on two lanes, each with its own named Rayon pool: reads and
+Filesystem and parser work of reads and builds runs on two lanes, each with its own named Rayon pool: reads and
 the control steps of a request on the read lane (`rift-read-N` threads), index collection and
 publication on the collection lane (`rift-index-N` threads). Each lane admits `num_workers`
 operations before a Tokio blocking task enters its pool, so collection that holds every
-collection worker leaves every read worker free. Cancellation is checked between files. This behavior is configurable via the
+collection worker leaves every read worker free. A graph query runs on a thread of its own,
+outside the pool and with a pool thread's stack: a step that waits in the pool for its
+parallel parts would otherwise take the query over and end after it. Graph queries hold no read
+permit: they have places of their own, one fewer than `num_workers` and at least one, and a query
+stops when its request ends or reaches its deadline. A query that only turns the hits of one
+search into rows runs under a read permit instead of in such a
+place while there are at most 1,000 hits and no two of one symbol: its patterns start at the hit, no
+two of them lead to the same variable, and at most one reads a field of several values, so its time
+grows with the hits. While a read waits for a worker, two
+sorts of builds start, one of each at a time: the rebuild of an edit, a commit or a moved folder
+included, and a build of a worktree that a request asked for. An edit that needs a whole new
+index, such as one of a table that decides what a file holds, starts then only when a request
+asked for its worktree. The background check of a whole workspace runs on one thread of its own
+(`rift-validate-0`), one workspace at a time. Cancellation is checked between files. This behavior is configurable via the
 `num_workers` and `worker_queue_timeout` keys in the
 [`[server]` section](/docs/developer/configuration#server).
 
@@ -302,6 +315,7 @@ marks them `→`, `✓`, and `✗`:
 | `lexical commit settled` | `search.commit` | `tree_revision`, `outcome` |
 | `history fill started` | `history.fill` | `pending`, `phase` |
 | `history fill finished` | `history.fill` | `written`, `outcome` |
+| `history fill finished without some commits` | `history.fill` | `written`, `unanalyzed`, `outcome` |
 | `Git index lock wait ended` | `index.lock` | `path`, `elapsed_ms`, `outcome` |
 | `index watch stopped` | `index.supervisor` | |
 | `stop stage ended` | `server.stop` | `stage`, `remaining`, `outcome` |
@@ -382,6 +396,11 @@ again. It answers only from a publication that matches its capture. While files 
 read keeps waiting. When `[server] readiness_timeout` ends first, the read fails with
 `temporarily_unavailable` and reports the indexing progress the CLI shows.
 
+A query that runs searches or asks a language engine compares the tree again after them. If a file
+or `rift.toml` moved meanwhile, the query starts over on the next publication, within the same
+`readiness_timeout`. If the tree keeps moving until that time ends, the query fails with
+`temporarily_unavailable`.
+
 The watcher can report that `.gitignore` write after the read's capture already found it. The
 report asks for the whole workspace, so it supersedes the rebuild the read asked for. The read
 captures again and waits for the next rebuild.
@@ -440,11 +459,16 @@ events. Its deadline follows `[server] validation_interval`, and requests and fi
 do not move it. An unchanged check without a recorded failure queues no rebuild. Changed paths use the existing
 incremental comparison, while a changed configuration or ignore policy requires a complete pass.
 
-A due check runs on the supervisor's next turn, before the rebuild that turn owes. The turn after
-a superseded rebuild is the exception: the owed rebuild runs first, because the reads waiting on
-it already waited for a rebuild that published nothing, and the check takes the following turn.
-A check that is one interval late runs before the rebuild, so a check starts at most one interval
-after its deadline, plus the rebuild running when that interval ends.
+A due check runs beside the supervisor's turns, on a worker of its own, so the rebuild of an
+edit waits for no check. The check publishes nothing. It names the files that moved, as an event
+of the watcher does, and the rebuild that follows reads them. What a publication made during the
+check changed is dropped from its result, and the rest stays owed. The next check is due one
+interval after this one ended.
+
+A check pauses while a rebuild runs or waits and while a request compares the tree, before it
+starts and between two files. It goes on once neither ran for 200 ms. Its pauses end after 10 s in
+all, so it also finishes under constant edits. The history fill pauses for a rebuild and until the
+requests after it compared the tree, for 10 s per commit in all. Requests alone do not pause it.
 
 A recorded rebuild failure is retried even after the tree returns to the publication's exact
 bytes. An empty incremental recovery reuses the read service and clears the failure without
@@ -936,13 +960,20 @@ task holds an exclusive std file lock beside the file, and every server holds a 
 revision it reads. Each batch commits in one `BEGIN IMMEDIATE` transaction after its parses finish,
 under the write turn that lexical writes take too.
 
+`unanalyzed_commits` names each selected commit whose analysis failed, with its base, the reason,
+and whether the reason lasts. Such a commit has a commit row only when Git answers its message and
+changed paths. A fill that left commits out ends its log record with `outcome` `partial` and their
+number in `unanalyzed`.
+
 Commit messages sit in an FTS5 table with external content over the commit rows, under the corpus
 tokenizer the lexical store uses. Deleting a commit issues FTS5's `'delete'` command while the row
 still holds the message the entry was indexed from.
 
 The history task runs on the runtime's blocking threads, outside the `[server] num_workers` pool.
-Its spans time each wait for an idle server (`history.idle_wait`), each
+Its spans time each wait for an idle server (`history.idle_wait`), each pause for the rebuild of
+an edited worktree and the requests that compare the tree after it (`history.build_wait`), each
 batch (`history.batch`, `history.analyze`, `history.write`), and each plan (`history.plan`).
+A pause inside a commit's analysis counts in its `history.analyze` span too.
 The shared comparison times state selection (`change.select`), selected-source reads
 (`change.read`), selected-source analysis (`change.index`), contribution extraction
 (`change.rows`), and contribution pairing (`change.compare`).
@@ -1453,9 +1484,12 @@ APIs never leave the syntax crate.
 A rebuild parses an edited source of 256 KiB or more through the tree of the file's last edit
 (`HeldTree`), for Rust, JavaScript, TypeScript, Python, Java, and Kotlin. The edit is the region
 between the common prefix and suffix of the two texts. Trees are held in memory for the files
-edited last, up to 4 MiB of source together, and are not stored, so the first edit after a start
-parses the file whole. A text with a syntax error is parsed whole too, because the parser's
-repairs depend on the tree it started from.
+edited last, up to 4 MiB of source together, and are not stored. Once the first index is published,
+the server parses the Rust files from 256 KiB to 1 MiB again in the background, the largest first,
+and holds their trees in the room that is left. It pauses while a rebuild runs or a request
+compares the tree, and an edited file takes the room of these trees first. The first edit of any
+other file after a start parses the file whole. A text with a syntax error is parsed whole too,
+because the parser's repairs depend on the tree it started from.
 
 For Rust, JavaScript, TypeScript, and Python, the passes after the parse walk the part of the file
 the edit changed and take the other rows from the text before it. These rows are held beside the

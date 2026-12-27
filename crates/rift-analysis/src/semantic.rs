@@ -70,8 +70,8 @@ pub struct WorkspaceSemantics {
     /// The files that state the uses of each declaration file, address and owner, made on
     /// the first read by symbol.
     use_units: std::sync::OnceLock<UseUnits>,
-    /// The files that state the uses of each project file, made by the first edit over this
-    /// publication.
+    /// The files that state the uses of each project file, made behind the publication or by
+    /// the first edit over it.
     file_users: std::sync::OnceLock<use_units::FileUsers>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
@@ -609,18 +609,27 @@ impl WorkspaceSemantics {
         paths.iter().flat_map(|path| users.of_file(path)).collect()
     }
 
-    /// Builds what the first edit over this publication asks for: the users of every file and
-    /// the counts of the uses each file states. Each reads every row once and is held, so the
-    /// edit reads those of the files it answers for alone.
+    /// Builds what the first edit over this publication asks for: the users of every file, and
+    /// the places of the uses each file states, which [`Self::files_stating_other_uses`]
+    /// compares. Each reads every row once and is held, so the edit reads those of the files it
+    /// answers for alone. The counts of the uses are left out: they take many times longer, and
+    /// no build of an edit asks for them.
     pub fn prepare_edits(&self) {
         let _ = self.file_users();
-        let _ = self.static_use_file_counts();
+        let _ = self.static_use_files();
     }
 
     /// Whether everything [`Self::prepare_edits`] builds is held.
     #[must_use]
     pub fn edits_prepared(&self) -> bool {
-        self.file_users.get().is_some() && self.static_use_file_counts.get().is_some()
+        self.file_users.get().is_some() && self.static_use_files.get().is_some()
+    }
+
+    /// Whether the count of the uses each file states is held, which
+    /// [`Self::static_use_count`] makes.
+    #[must_use]
+    pub fn counts_prepared(&self) -> bool {
+        self.static_use_file_counts.get().is_some()
     }
 
     /// The users of every project file. It reads every row of this publication once and is
@@ -1538,48 +1547,89 @@ impl WorkspaceSemantics {
     /// out, because their base's directory names them.
     pub fn use_units(&self) -> &UseUnits {
         self.use_units.get_or_init(|| {
-            let resolved_modules = &self.captured_sources.resolved_modules;
-            let uses = self
-                .static_resolution
-                .batches()
-                .into_iter()
-                .flat_map(|rows| {
-                    let internal = rows
-                        .internal
-                        .iter()
-                        .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
-                        .map(move |row| internal_use(row, rows.mode, resolved_modules));
-                    internal.chain(rows.external.iter().map(external_use))
-                })
-                .filter(|row| self.answers(row.source.unit()));
-            UseUnits::of(uses, self.graph.edges().iter())
+            rift_tracing::traced!(component = "analysis", operation = "analysis.use_units", {
+                let resolved_modules = &self.captured_sources.resolved_modules;
+                let uses = self
+                    .static_resolution
+                    .batches()
+                    .into_iter()
+                    .flat_map(|rows| {
+                        let internal = rows
+                            .internal
+                            .iter()
+                            .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
+                            .map(move |row| internal_use(row, rows.mode, resolved_modules));
+                        internal.chain(rows.external.iter().map(external_use))
+                    })
+                    .filter(|row| self.answers(row.source.unit()));
+                UseUnits::of(uses, self.graph.edges().iter())
+            })
         })
+    }
+
+    /// Builds what the first read of the edges of a symbol asks for: the places of the edges
+    /// each file states, and the directory of [`Self::use_units`]. Each reads every row once
+    /// and is held.
+    pub fn prepare_uses(&self) {
+        let _ = self.graph.edge_files();
+        let _ = self.use_units();
+    }
+
+    /// Whether the directory [`Self::use_units`] answers with is held.
+    #[must_use]
+    pub fn uses_prepared(&self) -> bool {
+        self.use_units.get().is_some()
     }
 
     /// The package or runtime that owns `target` for the external uses in files `within`
     /// accepts. Uses can name one address in a package and in a runtime, as `test` and
     /// `node:test` do: the greatest owner counts, whatever the order of the uses.
+    ///
+    /// `within` is asked once for a run of uses in one file: a name can have thousands of
+    /// uses in files another layer answers for.
     pub fn external_target_owner(
         &self,
         target: &rift_protocol::identity::SymbolAddress,
         within: &dyn Fn(&rift_core::SourceUnitId) -> bool,
     ) -> Option<&rift_protocol::identity::SymbolNamespace> {
         use rift_protocol::identity::SymbolNamespace;
+        let mut asked: Option<(&rift_core::SourceUnitId, bool)> = None;
         // The uses of one address stand in the order of their owners.
         self.external_occurrence_order
             .for_target(&self.static_resolution.external, target)
             .rev()
-            .find(|row| {
-                matches!(
+            .find(|&row| {
+                if !matches!(
                     row.target_owner,
                     SymbolNamespace::Runtime { .. } | SymbolNamespace::Package { .. }
-                ) && within(row.binding.unit())
+                ) {
+                    return false;
+                }
+                let unit = row.binding.unit();
+                if let Some((held, accepted)) = asked
+                    && held == unit
+                {
+                    return accepted;
+                }
+                let accepted = within(unit);
+                asked = Some((unit, accepted));
+                accepted
             })
             .map(|row| &row.target_owner)
     }
 
     /// Static uses in resolution batch order, with repeated rows retained in their first batch.
     pub fn static_uses(&self) -> impl Iterator<Item = StaticUse<'_>> {
+        self.static_uses_of(None)
+    }
+
+    /// The uses of [`Self::static_uses`] whose kind is one of `kinds`, in its order, and all
+    /// of them without `kinds`. Two uses are the same only when their kinds are, so a use left
+    /// out here changes nothing about the others.
+    pub fn static_uses_of<'a>(
+        &'a self,
+        kinds: Option<&'a [rift_protocol::read::EdgeKind]>,
+    ) -> impl Iterator<Item = StaticUse<'a>> + 'a {
         let resolved_modules = &self.captured_sources.resolved_modules;
         self.retained_uses(
             self.static_resolution
@@ -1593,14 +1643,16 @@ impl WorkspaceSemantics {
                         .filter(|row| row.edge_kind.is_none() || row.edge_from.is_some())
                         .map(move |row| internal_use(row, rows.mode, resolved_modules));
                     let external = rows.external.iter().map(external_use);
-                    internal.chain(external).map(move |row| (batch, row))
+                    internal
+                        .chain(external)
+                        .filter(move |row| kinds.is_none_or(|kinds| kinds.contains(&row.kind)))
+                        .map(move |row| (batch, row))
                 }),
         )
     }
 
     /// How many static uses this publication retains: the length of [`Self::static_uses`].
-    /// It adds up the held counts of the files, so the first edit over this publication,
-    /// which asks for the counts of the files it answers for, finds them made.
+    /// It adds up the held counts of the files, which the first read of any count makes.
     pub fn static_use_count(&self) -> usize {
         self.static_use_file_counts().values().sum()
     }
@@ -1919,7 +1971,7 @@ impl WorkspaceSemantics {
     /// The references and edges of the captured graph by the Contribution that supplies
     /// them, for a caller that assembles every record.
     #[must_use]
-    pub fn assembly_sources(&self) -> rift_provider::AssemblySources<'_> {
+    pub fn assembly_sources(&self) -> rift_provider::AssemblySources {
         rift_provider::AssemblySources::new(&self.graph)
     }
 
@@ -1928,7 +1980,7 @@ impl WorkspaceSemantics {
     #[must_use]
     pub fn assembled_record_from(
         &self,
-        sources: &rift_provider::AssemblySources<'_>,
+        sources: &rift_provider::AssemblySources,
         record: &rift_core::SymbolRecord,
     ) -> Option<AssembledSymbol> {
         SymbolAssembler::assemble_from(

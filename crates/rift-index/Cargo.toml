@@ -16,7 +16,6 @@ workspace = true
 fixtures = []
 
 [dependencies]
-get-size2.workspace = true
 async-trait.workspace = true
 ignore.workspace = true
 tempfile.workspace = true

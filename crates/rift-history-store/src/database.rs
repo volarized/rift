@@ -20,7 +20,7 @@ use rusqlite::{
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::namespace::Namespace;
-use crate::record::CommitRecord;
+use crate::record::{AnalysisFailure, CommitRecord, UnanalyzedCommit};
 
 /// How long one connection waits for another process's write lock before `SQLite`
 /// reports the database busy. Writers in this process queue on the file's
@@ -55,6 +55,13 @@ fn schema() -> String {
              ON @contribution_changes(commit_row, position);
          CREATE INDEX IF NOT EXISTS @contribution_changes_owner
              ON @contribution_changes(commit_row, owner, path, position);
+         CREATE TABLE IF NOT EXISTS @unanalyzed_commits(
+             id TEXT PRIMARY KEY NOT NULL,
+             base TEXT,
+             boundary INTEGER NOT NULL,
+             reason TEXT NOT NULL,
+             lasting INTEGER NOT NULL
+         );
          CREATE VIRTUAL TABLE IF NOT EXISTS @commit_text USING fts5(
              message, content='@commits', content_rowid='row', tokenize='{tokenizer}'
          );",
@@ -224,6 +231,10 @@ pub(crate) fn current_schema(db: &Connection, scope: Namespace) -> rusqlite::Res
             "contribution_changes",
             &["commit_row", "position", "owner", "path", "record"][..],
         ),
+        (
+            "unanalyzed_commits",
+            &["id", "base", "boundary", "reason", "lasting"][..],
+        ),
     ] {
         let actual = db
             .prepare_cached("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
@@ -291,14 +302,16 @@ fn scope_reader(database: &Path) -> Result<Connection, RiftError> {
     )
 }
 
-/// What the store holds for one commit: what it was compared with, and
-/// whether history past it is out of reach.
+/// What the store holds for one commit: what it was compared with, whether
+/// history past it is out of reach, and why its analysis failed, if it did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldCommit {
     /// The commit it was compared with.
     pub base: Option<String>,
     /// Whether history past it is out of the store's reach.
     pub boundary: bool,
+    /// Why the store holds no comparison; absent for an analyzed commit.
+    pub failure: Option<AnalysisFailure>,
 }
 
 /// The one writer of a store: the fill lock, a write connection, and the database
@@ -353,7 +366,7 @@ impl StoreFiller {
     }
 
     /// Writes one batch in one `BEGIN IMMEDIATE` transaction. A commit the
-    /// store already holds under another base is replaced whole.
+    /// store already holds under another base, or as unanalyzed, is replaced whole.
     ///
     /// # Errors
     ///
@@ -368,23 +381,55 @@ impl StoreFiller {
             ["begin batch", "commit batch"],
             |transaction| {
                 for commit in batch {
-                    let held: Option<i64> = transaction
-                        .prepare("SELECT row FROM @commits WHERE id = ?1")
+                    delete_held(transaction, &commit.id)?;
+                    write_commit(transaction, commit)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Records commits whose analysis failed, in one `BEGIN IMMEDIATE` transaction, each in
+    /// place of what the store held for it. A commit the store holds analyzed under the same
+    /// base stays as it is: a later failure takes nothing from that comparison.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when `SQLite` refuses a statement; the call then
+    /// writes nothing.
+    pub fn write_unanalyzed(&mut self, commits: &[UnanalyzedCommit]) -> Result<(), RiftError> {
+        in_write_transaction(
+            &mut self.connection,
+            &self.turn,
+            self.scope,
+            INSERT_OPERATION,
+            ["begin batch", "commit batch"],
+            |transaction| {
+                for commit in commits {
+                    if holds_analyzed(transaction, commit)? {
+                        continue;
+                    }
+                    delete_held(transaction, &commit.id)?;
+                    if let Some(facts) = &commit.facts {
+                        write_commit(transaction, facts)?;
+                    }
+                    transaction
+                        .prepare("INSERT INTO @unanalyzed_commits VALUES (?1, ?2, ?3, ?4, ?5)")
                         .and_then(|mut statement| {
-                            statement
-                                .query_row([&commit.id], |row| row.get(0))
-                                .optional()
+                            statement.execute(params![
+                                commit.id,
+                                commit.base,
+                                commit.boundary,
+                                commit.failure.reason,
+                                commit.failure.lasting
+                            ])
                         })
                         .map_err(|source| {
                             errors::history_store::database()
-                                .operation("read held commit")
+                                .operation("write unanalyzed commit")
                                 .detail(source)
                                 .error()
                         })?;
-                    if let Some(row) = held {
-                        delete_commit(transaction, row)?;
-                    }
-                    write_commit(transaction, commit)?;
                 }
                 Ok(())
             },
@@ -410,8 +455,8 @@ impl StoreFiller {
             })
     }
 
-    /// Deletes every commit outside `keep`, index entries first. Returns how
-    /// many commits went.
+    /// Deletes every commit outside `keep`, index entries first, and each failure recorded
+    /// for one. Returns how many commits went.
     ///
     /// # Errors
     ///
@@ -443,6 +488,7 @@ impl StoreFiller {
                     delete_commit(transaction, *row)?;
                     deleted += 1;
                 }
+                trim_unanalyzed(transaction, keep)?;
                 Ok(deleted)
             },
         )
@@ -732,18 +778,15 @@ fn held_commits(
 ) -> Result<HashMap<String, HeldCommit>, RiftError> {
     timed(QUERY_OPERATION, || {
         scope
-            .prepare(connection, "SELECT id, base, boundary FROM @commits")
+            .prepare(
+                connection,
+                "SELECT id, base, boundary, reason, lasting FROM @unanalyzed_commits UNION ALL \
+                 SELECT id, base, boundary, NULL, NULL FROM @commits \
+                 WHERE id NOT IN (SELECT id FROM @unanalyzed_commits)",
+            )
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            HeldCommit {
-                                base: row.get(1)?,
-                                boundary: row.get(2)?,
-                            },
-                        ))
-                    })?
+                    .query_map([], |row| Ok((row.get::<_, String>(0)?, held_commit(row)?)))?
                     .collect::<Result<_, _>>()
             })
             .map_err(|source| {
@@ -753,6 +796,96 @@ fn held_commits(
                     .error()
             })
     })
+}
+
+/// The held commit of one row: its id, base, boundary, and failure reason and whether the
+/// failure lasts, both `NULL` for an analyzed commit.
+fn held_commit(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldCommit> {
+    let reason: Option<String> = row.get(3)?;
+    Ok(HeldCommit {
+        base: row.get(1)?,
+        boundary: row.get(2)?,
+        failure: reason
+            .map(|reason| {
+                Ok::<_, rusqlite::Error>(AnalysisFailure {
+                    reason,
+                    lasting: row.get(4)?,
+                })
+            })
+            .transpose()?,
+    })
+}
+
+/// Whether the store holds `commit` analyzed, compared with the same base.
+fn holds_analyzed(
+    transaction: &CountedTransaction<'_>,
+    commit: &UnanalyzedCommit,
+) -> Result<bool, RiftError> {
+    transaction
+        .prepare(
+            "SELECT 1 FROM @commits WHERE id = ?1 AND base IS ?2 AND boundary = ?3 \
+             AND id NOT IN (SELECT id FROM @unanalyzed_commits)",
+        )
+        .and_then(|mut statement| {
+            statement.exists(params![commit.id, commit.base, commit.boundary])
+        })
+        .map_err(|source| {
+            errors::history_store::database()
+                .operation("read held commit")
+                .detail(source)
+                .error()
+        })
+}
+
+/// Deletes what the store holds for the commit `id`: its rows and its recorded failure.
+fn delete_held(transaction: &CountedTransaction<'_>, id: &str) -> Result<(), RiftError> {
+    let held: Option<i64> = transaction
+        .prepare("SELECT row FROM @commits WHERE id = ?1")
+        .and_then(|mut statement| statement.query_row([id], |row| row.get(0)).optional())
+        .map_err(|source| {
+            errors::history_store::database()
+                .operation("read held commit")
+                .detail(source)
+                .error()
+        })?;
+    if let Some(row) = held {
+        delete_commit(transaction, row)?;
+    }
+    delete_failure(transaction, id)
+}
+
+/// Deletes the failure recorded for the commit `id`, if there is one.
+fn delete_failure(transaction: &CountedTransaction<'_>, id: &str) -> Result<(), RiftError> {
+    transaction
+        .prepare("DELETE FROM @unanalyzed_commits WHERE id = ?1")
+        .and_then(|mut statement| statement.execute([id]))
+        .map(|_| ())
+        .map_err(|source| {
+            errors::history_store::database()
+                .operation("delete unanalyzed commit")
+                .detail(source)
+                .error()
+        })
+}
+
+/// Deletes each failure recorded for a commit outside `keep`.
+fn trim_unanalyzed(
+    transaction: &CountedTransaction<'_>,
+    keep: &BTreeSet<String>,
+) -> Result<(), RiftError> {
+    let failed: Vec<String> = transaction
+        .prepare("SELECT id FROM @unanalyzed_commits")
+        .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+        .map_err(|source| {
+            errors::history_store::database()
+                .operation("read unanalyzed commits")
+                .detail(source)
+                .error()
+        })?;
+    for id in failed.iter().filter(|id| !keep.contains(*id)) {
+        delete_failure(transaction, id)?;
+    }
+    Ok(())
 }
 
 /// Writes one commit's rows, the message index entry after the commit row.
@@ -1026,6 +1159,29 @@ impl StoreReads {
         })
     }
 
+    /// What the store holds for the commit `id` names when its analysis failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when `SQLite` refuses the read.
+    pub fn unanalyzed(&self, id: &str) -> Result<Option<HeldCommit>, RiftError> {
+        timed(QUERY_OPERATION, || {
+            self.scope
+                .prepare(
+                    &self.connection,
+                    "SELECT id, base, boundary, reason, lasting FROM @unanalyzed_commits \
+                     WHERE id = ?1",
+                )
+                .and_then(|mut statement| statement.query_row([id], held_commit).optional())
+                .map_err(|source| {
+                    errors::history_store::database()
+                        .operation("read unanalyzed commit")
+                        .detail(source)
+                        .error()
+                })
+        })
+    }
+
     /// Reads only the captured changes for one owner at one source path.
     ///
     /// # Errors
@@ -1039,6 +1195,21 @@ impl StoreReads {
         self.read_contribution_records(
             "SELECT record FROM @contribution_changes WHERE commit_row=?1 AND owner=?2 AND path=?3 ORDER BY position",
             params![commit.row, owner.to_string(), path],
+        )
+    }
+
+    /// Reads the captured changes for one owner at every source path.
+    ///
+    /// # Errors
+    /// Refuses unreadable rows or invalid captured records.
+    pub fn contribution_changes_of(
+        &self,
+        commit: &StoredCommit,
+        owner: &rift_protocol::identity::SymbolAddress,
+    ) -> Result<Vec<crate::ContributionRecord>, RiftError> {
+        self.read_contribution_records(
+            "SELECT record FROM @contribution_changes WHERE commit_row=?1 AND owner=?2 ORDER BY position",
+            params![commit.row, owner.to_string()],
         )
     }
 
@@ -1187,7 +1358,7 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// One commit with no changed path, rename, move, or declaration: writing it new runs
-    /// three statements, the held read and the two inserts.
+    /// four statements, the held read, the delete of a recorded failure, and the two inserts.
     fn bare_commit(id: &str) -> CommitRecord {
         CommitRecord {
             id: id.to_owned(),
@@ -1249,17 +1420,21 @@ mod tests {
         store.reader().connect()?.held()?;
         let read = recorder.metrics();
 
-        assert_eq!(counted(&written), (1, 3.0), "a held read and two inserts");
+        assert_eq!(
+            counted(&written),
+            (1, 4.0),
+            "a held read, a delete, and two inserts"
+        );
         assert_eq!(
             counted(&replaced),
-            (2, 10.0),
-            "a held read, four deletes, and two inserts more"
+            (2, 12.0),
+            "a held read, five deletes, and two inserts more"
         );
         assert_eq!(trimmed_count, 1);
         assert_eq!(
             counted(&trimmed),
-            (3, 15.0),
-            "a read of the held and four deletes more"
+            (3, 18.0),
+            "a read of the held, four deletes, and a read of the failures more"
         );
         assert_eq!(
             operations(&read, "connect"),

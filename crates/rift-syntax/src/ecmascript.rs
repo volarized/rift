@@ -1314,6 +1314,10 @@ impl<'text> ModuleExports<'text> {
             program: program.id(),
             ..Self::default()
         };
+        // Every statement read below spells `export` or `exports`.
+        if !program.has_error() && !text.contains(EcmaScriptKeyword::Export.as_str()) {
+            return Ok(exports);
+        }
         for statement in named_children(program) {
             exports.record_default(statement, kinds);
             for exported in kinds.statement_exports(statement, text) {
@@ -2728,9 +2732,8 @@ fn analyze_ranges(
         language,
         rules: &rules,
     };
-    let assigns = !commonjs.assignments.is_empty();
     let ((syntax_elements, mut symbols, export_bindings), mut capture, visits) =
-        collect(walk, ranges.is_empty(), assigns, held)?;
+        collect(walk, ranges.is_empty(), held)?;
     if let Some(capture) = &mut capture
         && !recovered
         && !tree.root_node().has_error()
@@ -2740,15 +2743,7 @@ fn analyze_ranges(
     let parameters = take_parameters(&mut symbols);
     let mut static_facts = capture.map(crate::static_analysis::Capture::finish);
     if let Some(facts) = &mut static_facts {
-        let aliases = members::record(
-            &rules,
-            source.text,
-            language,
-            facts,
-            &visits,
-            &commonjs.assignments,
-            &mut symbols,
-        )?;
+        let aliases = members::record(&rules, source.text, language, facts, &visits, &mut symbols)?;
         facts.set_member_aliases(aliases);
         if !recovered {
             append_package_declarations(walk, &mut symbols, parameters, facts, &visits)?;
@@ -2764,7 +2759,7 @@ fn analyze_ranges(
         &mut symbols,
     );
     symbols.sort_by_key(|symbol| symbol.range.start);
-    Ok(SyntaxDocument::new(
+    let document = SyntaxDocument::new(
         language.clone(),
         source.path.clone(),
         syntax_elements,
@@ -2776,7 +2771,13 @@ fn analyze_ranges(
     .with_variance_errors_only(variance_errors_only)
     .with_export_bindings(export_bindings)
     .with_static_facts(static_facts)
-    .with_syntax_limits(limits))
+    .with_syntax_limits(limits);
+    // Validation reads a whole source. Ranges of a host file are only a part of it.
+    Ok(if ranges.is_empty() {
+        document.with_invalid_declarations(tree.root_node(), source, limits)
+    } else {
+        document
+    })
 }
 
 /// Parses one source. Returns the tree and whether recovery left bodies out of it.
@@ -2803,7 +2804,6 @@ fn parse(
 fn collect<'source, 'tree>(
     walk: extract::Walk<'source, 'tree>,
     whole: bool,
-    assigns: bool,
     held: Option<&mut crate::HeldTree>,
 ) -> Result<
     (
@@ -2830,7 +2830,11 @@ fn collect<'source, 'tree>(
     let visits = match visits {
         Some(visits) => visits,
         // TypeScript reads the links of member assignments only.
-        None if !assigns && !is_javascript(language) => extract::Visits::default(),
+        None if !is_javascript(language)
+            && !members::written(root, source.text, capture.facts()) =>
+        {
+            extract::Visits::default()
+        }
         None => extract::Visits::of(root),
     };
     Ok((extraction, Some(capture), visits))

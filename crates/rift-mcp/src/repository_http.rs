@@ -105,7 +105,7 @@ const CONFIGURATION_SETTLE_WAITS_MAX: usize = 10;
 /// The lock a workspace build's turn at the repository's build gate is recorded under.
 const REPOSITORY_BUILD_GATE_LOCK: &str = "repository.build_gate";
 
-/// Serves one repository's workspaces through the process's two worker lanes.
+/// Serves one repository's workspaces through the process's worker lanes.
 ///
 /// Each admitted workspace retains its own server and mutable stores.
 pub(crate) async fn serve_repository_http(

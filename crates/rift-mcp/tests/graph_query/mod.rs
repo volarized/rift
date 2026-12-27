@@ -5,8 +5,10 @@ use std::fmt::Write as _;
 
 use crate::global_api::{FixtureOptions, GlobalFixture};
 use crate::workspace_client::{
-    TestResult, populated_answer, query, query_after_population, served_workspace,
+    TestResult, failed_call, populated_answer, query, query_after_population, served_workspace,
+    tool_request,
 };
+use rift_protocol::error::ErrorCode;
 use rift_protocol::query::{QueryLanguage, QueryParams};
 use serde_json::{Value, json};
 
@@ -859,7 +861,7 @@ const SYMBOL_PAGE: &str = "SELECT ?s ?name { ?s a :Symbol; :name ?name } LIMIT 5
 const SYMBOL_EXISTS: &str = "ASK { ?s a :Symbol }";
 
 #[tokio::test]
-async fn disabled_local_symbol_inventory_refuses_absence_and_keeps_package_reads() -> TestResult {
+async fn disabled_local_symbol_inventory_is_named_and_keeps_package_reads() -> TestResult {
     let global = GlobalFixture::start_with(FixtureOptions {
         ..FixtureOptions::default()
     })
@@ -881,13 +883,20 @@ async fn disabled_local_symbol_inventory_refuses_absence_and_keeps_package_reads
         "SELECT ?element { ?element a :SyntaxElement; :of ?s . ?s :name 'beacon' }",
         "SELECT ?revision { ?s :introducedIn ?revision . ?revision a :Commit }",
     ] {
-        let (answer, diagnostics) = statement_with_diagnostics(&client, text).await?;
-        assert_eq!(answer["outcome"], "unavailable", "{text}: {answer}");
-        assert_eq!(answer["reason"], "no_results_found", "{text}: {answer}");
-        assert_logged_warning(&answer, &diagnostics, "local_symbol_inventory_unavailable");
-        assert!(answer.get("answer").is_none(), "{text}: {answer}");
-        assert!(answer.get("pagination").is_none(), "{text}: {answer}");
-        assert!(answer.get("view").is_none(), "{text}: {answer}");
+        let failure = failed_call(
+            client
+                .call_tool(tool_request("search", &json!({"query": text})))
+                .await,
+        )?;
+        assert_eq!(
+            failure.code,
+            ErrorCode::CapabilityUnavailable,
+            "{text}: {failure:?}"
+        );
+        assert!(
+            failure.message.contains("local_symbol_inventory is false"),
+            "{text}: {failure:?}"
+        );
     }
     assert_eq!(global.requests().await.len(), requests_before);
     let package = statement(

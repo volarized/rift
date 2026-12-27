@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_error::errors;
 use rift_history::{Repository, ResolvedRevision};
-use rift_history_store::{CommitRecord, HeldCommit};
+use rift_history_store::{AnalysisFailure, CommitRecord, HeldCommit, UnanalyzedCommit};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
 use rift_protocol::read::CommitAuthor;
@@ -22,12 +22,14 @@ use crate::read::RiftError;
 const WILDCARD_OPENERS: [char; 4] = ['*', '?', '[', '{'];
 
 /// One commit a fill still owes the store: the commit, the commit it is
-/// compared with, and whether history past it is out of the store's reach.
+/// compared with, whether history past it is out of the store's reach, and why its last
+/// analysis failed, when a fill tries it again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingCommit {
     revision: ResolvedRevision,
     base: Option<ResolvedRevision>,
     boundary: bool,
+    failure: Option<AnalysisFailure>,
 }
 
 impl PendingCommit {
@@ -37,12 +39,33 @@ impl PendingCommit {
         &self.revision
     }
 
+    /// Why the last analysis of the commit failed, as the store holds it.
+    #[must_use]
+    pub const fn failure(&self) -> Option<&AnalysisFailure> {
+        self.failure.as_ref()
+    }
+
     /// What the store holds for this commit once it is analyzed.
     fn held(&self) -> HeldCommit {
         HeldCommit {
             base: self.base.as_ref().map(ResolvedRevision::commit_id),
             boundary: self.boundary,
+            failure: None,
         }
+    }
+
+    /// Whether `held` settles this commit: analyzed against the same base, or failed for a
+    /// reason that lasts. A failure that can pass keeps the commit pending, and its reason
+    /// with it.
+    fn settled_by(&mut self, held: Option<&HeldCommit>) -> bool {
+        let expected = self.held();
+        let Some(held) =
+            held.filter(|held| (&held.base, held.boundary) == (&expected.base, expected.boundary))
+        else {
+            return false;
+        };
+        self.failure.clone_from(&held.failure);
+        held.failure.as_ref().is_none_or(|failure| failure.lasting)
     }
 }
 
@@ -61,6 +84,7 @@ pub struct UnversionedTag {
 pub struct FillPlan {
     keep: BTreeSet<String>,
     pending: Vec<PendingCommit>,
+    left_failed: usize,
     needs_trim: bool,
     unversioned: Vec<UnversionedTag>,
     releases_past_bound: usize,
@@ -75,10 +99,35 @@ impl FillPlan {
     }
 
     /// The selected commits the store lacks, or holds compared with another
-    /// commit, newest first.
+    /// commit, newest first. The commits whose last analysis failed for a reason that can
+    /// pass follow them, newest first too: trying one again holds up no other commit.
     #[must_use]
     pub fn pending(&self) -> &[PendingCommit] {
         &self.pending
+    }
+
+    /// The pending commits no fill has tried yet, which the first ones are. A read waits for
+    /// these alone.
+    #[must_use]
+    pub fn owed(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|pending| pending.failure.is_none())
+            .count()
+    }
+
+    /// Leaves the commits whose last analysis failed to a later fill: this one tries the
+    /// owed commits alone.
+    pub fn leave_failed(&mut self) {
+        let owed = self.owed();
+        self.left_failed += self.pending.len() - owed;
+        self.pending.truncate(owed);
+    }
+
+    /// How many failed commits [`Self::leave_failed`] took out of the pending ones.
+    #[must_use]
+    pub const fn left_failed(&self) -> usize {
+        self.left_failed
     }
 
     /// Whether the store holds a commit outside the selected window.
@@ -108,6 +157,7 @@ impl FillPlan {
                     revision: commit.revision().clone(),
                     base: commit.parent().cloned(),
                     boundary: commit.is_boundary(),
+                    failure: None,
                 });
             }
         }
@@ -334,7 +384,9 @@ impl HistoryAnalysis {
         }
         plan.needs_trim = held.keys().any(|id| !plan.keep.contains(id));
         plan.pending
-            .retain(|pending| held.get(&pending.revision.commit_id()) != Some(&pending.held()));
+            .retain_mut(|pending| !pending.settled_by(held.get(&pending.revision.commit_id())));
+        plan.pending
+            .sort_by_key(|pending| pending.failure.is_some());
         Ok(plan)
     }
 
@@ -391,6 +443,7 @@ impl HistoryAnalysis {
                 revision: revision.clone(),
                 base: base.cloned(),
                 boundary: base.is_none(),
+                failure: None,
             });
             base = Some(revision);
         }
@@ -399,7 +452,8 @@ impl HistoryAnalysis {
     }
 
     /// Analyzes one pending commit into the rows it writes. `cancelled` is
-    /// asked before and after the comparison; cancellation publishes no record.
+    /// asked before the comparison, before each file it reads, and after it, on the calling
+    /// thread, so a caller can also pause there; cancellation publishes no record.
     ///
     /// A history boundary records its commit facts without inventing prior evidence.
     ///
@@ -412,22 +466,7 @@ impl HistoryAnalysis {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<AnalyzedCommit>, RiftError> {
         let repository = self.repository()?;
-        let facts = repository.commit_facts(&pending.revision)?;
-        let mut record = CommitRecord {
-            id: pending.revision.commit_id(),
-            base: pending.base.as_ref().map(ResolvedRevision::commit_id),
-            boundary: pending.boundary,
-            complete: true,
-            author: CommitAuthor {
-                name: facts.author_name().to_owned(),
-                email: facts.author_email().to_owned(),
-            },
-            committed_at: facts.committed_at().to_owned(),
-            time: facts.committed_seconds(),
-            message: facts.message().to_owned(),
-            paths: Vec::new(),
-            contributions: Vec::new(),
-        };
+        let mut record = commit_record(&repository, pending)?;
         let compared_with_nothing = pending.base.is_none() && pending.boundary;
         if compared_with_nothing {
             return Ok(Some(AnalyzedCommit {
@@ -438,25 +477,26 @@ impl HistoryAnalysis {
         if cancelled() {
             return Ok(None);
         }
-        let changed =
-            repository.changed_blobs(pending.base.as_ref(), &pending.revision, &|path| {
-                self.visible.includes(path) && !self.language.excludes_lockfile(Path::new(path))
-            })?;
-        let (contributions, complete, parsed_bytes) = crate::change::committed_changes(
+        let changed = self.changed_blobs(&repository, pending)?;
+        let compared = crate::change::committed_changes(
             &self.root,
             (pending.base.as_ref(), &pending.revision, changed.blobs()),
             self.limits,
             (&self.visibility, &self.inclusion, &self.languages),
             &self.cache,
-        )?;
+            cancelled,
+        );
+        let (contributions, complete, parsed_bytes) = match compared {
+            Ok(compared) => compared,
+            Err(error) if error.slug() == errors::index::workspace_cancelled::SLUG => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         if cancelled() {
             return Ok(None);
         }
-        record.paths = changed
-            .blobs()
-            .iter()
-            .map(|file| file.path().to_owned())
-            .collect();
+        record.paths = changed_paths(&changed);
         record.complete = complete;
         record.contributions = contributions;
         Ok(Some(AnalyzedCommit {
@@ -464,6 +504,108 @@ impl HistoryAnalysis {
             parsed_bytes,
         }))
     }
+
+    /// What the store records for `pending`, whose analysis ended with `error`, or with a
+    /// panic when that is absent. The commit's facts and changed paths come with it where
+    /// Git still answers both, so a commit search finds the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the repository cannot be opened: then the failure says
+    /// nothing about this commit.
+    pub fn unanalyzed(
+        &self,
+        pending: &PendingCommit,
+        error: Option<&RiftError>,
+    ) -> Result<UnanalyzedCommit, RiftError> {
+        let repository = self.repository()?;
+        let facts = commit_record(&repository, pending).and_then(|record| {
+            let paths = changed_paths(&self.changed_blobs(&repository, pending)?);
+            Ok(CommitRecord {
+                paths,
+                complete: false,
+                ..record
+            })
+        });
+        let HeldCommit { base, boundary, .. } = pending.held();
+        Ok(UnanalyzedCommit {
+            id: pending.revision.commit_id(),
+            base,
+            boundary,
+            failure: AnalysisFailure {
+                reason: error.map_or_else(|| "the analysis panicked".to_owned(), RiftError::detail),
+                lasting: error.is_some_and(refuses_the_files),
+            },
+            facts: facts.ok(),
+        })
+    }
+
+    /// The visible files `pending` changes against its base.
+    fn changed_blobs(
+        &self,
+        repository: &Repository,
+        pending: &PendingCommit,
+    ) -> Result<rift_history::ChangedBlobs, RiftError> {
+        repository.changed_blobs(pending.base.as_ref(), &pending.revision, &|path| {
+            self.visible.includes(path) && !self.language.excludes_lockfile(Path::new(path))
+        })
+    }
+}
+
+/// The rows of `pending` before its comparison: the facts the commit itself names.
+fn commit_record(
+    repository: &Repository,
+    pending: &PendingCommit,
+) -> Result<CommitRecord, RiftError> {
+    let facts = repository.commit_facts(&pending.revision)?;
+    Ok(CommitRecord {
+        id: pending.revision.commit_id(),
+        base: pending.base.as_ref().map(ResolvedRevision::commit_id),
+        boundary: pending.boundary,
+        complete: true,
+        author: CommitAuthor {
+            name: facts.author_name().to_owned(),
+            email: facts.author_email().to_owned(),
+        },
+        committed_at: facts.committed_at().to_owned(),
+        time: facts.committed_seconds(),
+        message: facts.message().to_owned(),
+        paths: Vec::new(),
+        contributions: Vec::new(),
+    })
+}
+
+/// The path of each file `changed` names, in its order.
+fn changed_paths(changed: &rift_history::ChangedBlobs) -> Vec<String> {
+    changed
+        .blobs()
+        .iter()
+        .map(|file| file.path().to_owned())
+        .collect()
+}
+
+/// Whether `error`, or an error it wraps, refuses the files of a commit themselves: too
+/// many, too large together, nested too deep, or named by an invalid path. Neither the
+/// commit nor the limits one store is filled under change, so the refusal lasts. Every
+/// other error can pass.
+fn refuses_the_files(error: &RiftError) -> bool {
+    use errors::index::{
+        workspace_invalid_path, workspace_too_deep, workspace_too_many_files,
+        workspace_workspace_too_large,
+    };
+    std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |error| {
+        error.source()
+    })
+    .filter_map(|error| error.downcast_ref::<RiftError>())
+    .any(|error| {
+        matches!(
+            error.slug(),
+            workspace_invalid_path::SLUG
+                | workspace_too_deep::SLUG
+                | workspace_too_many_files::SLUG
+                | workspace_workspace_too_large::SLUG
+        )
+    })
 }
 
 #[cfg(test)]

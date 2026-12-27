@@ -1,9 +1,11 @@
 //! Background filesystem validation and bounded Git index-lock waits.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rift_core::ProjectPath;
 use rift_error::errors;
 #[cfg(test)]
 use rift_index::capture_visible_keys_with_languages_cancellable;
@@ -14,10 +16,18 @@ use rift_index::{
 use rift_protocol::configuration::ServerConfiguration;
 use rift_server::RiftError;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{INDEX_DEBOUNCE, IndexSupervisorContext, configuration_file_state};
+use crate::collection_gate::CollectionGate;
+
+use super::{INDEX_DEBOUNCE, IndexSupervisorContext, PublishedWorkspace, configuration_file_state};
+
+/// How long one check pauses for rebuilds of edited working trees and for requests that
+/// compare a tree, over all its pauses. Past it the check runs beside them, so a change no
+/// event named is found under edits and reads that never stop.
+const CHECK_PAUSE_MAX: Duration = Duration::from_secs(10);
 
 /// The reason the supervisor next checks its pending work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,19 +67,248 @@ pub(super) async fn start(
     Ok(Some((BackgroundValidation::new(&configuration), hold)))
 }
 
-/// A deadline that filesystem events and requests never move.
+/// The check of the whole workspace for changes no event named, on a deadline that
+/// filesystem events and requests never move.
 ///
-/// The validation that deadline makes due runs on the supervisor's next turn, with one
-/// exception: on the turn after a superseded rebuild the owed rebuild runs first, until
-/// the validation is one interval late. See [`Self::rebuild_runs_first`].
+/// A due check runs on a task beside the supervisor's turns, on a lane of its own: an
+/// edit's rebuild waits neither for the check nor for a worker or a turn it holds. One check
+/// runs at a time, and the next is due one interval after it ended. Before it starts and
+/// between two files it gives way to rebuilds and to requests that compare the tree, for
+/// [`CHECK_PAUSE_MAX`] in all.
 pub(super) struct BackgroundValidation {
     interval: Duration,
-    /// How long without a read leaves a workspace unread, which is the server's idle
-    /// timeout.
-    unread_after: Duration,
     deadline: Instant,
+    comparison: Comparison,
+    /// The check that runs now.
+    running: Option<JoinHandle<()>>,
+    /// Whether the trees for the first edits of large sources were asked for.
+    holds_ahead: bool,
+}
+
+/// What one check leaves for the next.
+#[derive(Clone)]
+struct Comparison {
     last: Arc<Mutex<LastCapture>>,
-    observed_input: Option<ValidatedInput>,
+    observed_input: Arc<Mutex<Option<ValidatedInput>>>,
+    pause_max: Duration,
+}
+
+impl Default for Comparison {
+    fn default() -> Self {
+        Self {
+            last: Arc::default(),
+            observed_input: Arc::default(),
+            pause_max: CHECK_PAUSE_MAX,
+        }
+    }
+}
+
+/// What a running check gives way to, and what is left of its pauses.
+struct CheckPause {
+    gate: CollectionGate,
+    left: Mutex<Duration>,
+    cancellation: CancellationToken,
+}
+
+impl CheckPause {
+    /// Pauses while the gate names urgent work. The threads of one check pause together.
+    fn give_way(&self) {
+        if !self.gate.is_urgent() {
+            return;
+        }
+        let mut left = self
+            .left
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.gate.is_urgent() {
+            *left = self.gate.blocking_calm(*left, &self.cancellation);
+        }
+    }
+
+    /// Whether the check ends, asked between two of its steps: it pauses here first.
+    fn is_cancelled(&self) -> bool {
+        self.give_way();
+        self.cancellation.is_cancelled()
+    }
+}
+
+/// Why one check failed.
+struct CheckFailure {
+    /// The observed epoch the check started at, when the publication already held it.
+    settled: Option<u64>,
+    error: Box<RiftError>,
+}
+
+impl CheckFailure {
+    fn new(settled: Option<u64>, error: RiftError) -> Self {
+        Self {
+            settled,
+            error: Box::new(error),
+        }
+    }
+
+    /// Records the failure as the one of the index, unless an edit was owed when the check
+    /// started or was observed since: the rebuild of that edit answers for the newer state.
+    ///
+    /// The record is made on the check's own lane, so it waits for no build.
+    async fn publish(self, context: &IndexSupervisorContext) {
+        let Self { settled, error } = self;
+        if context.validation.cancellation.is_cancelled() {
+            return;
+        }
+        rift_tracing::warn!(
+            component = "index",
+            operation = "index.validate",
+            error.slug = error.slug().as_str(),
+            error = %error,
+            "background filesystem validation failed"
+        );
+        let Some(epoch) = settled else {
+            return;
+        };
+        let published = Arc::clone(&context.published);
+        let validation = Arc::clone(&context.validation);
+        let recorded = context
+            .lanes
+            .validation
+            .run_unawaited(
+                "check failure publication",
+                context.validation.cancellation.clone(),
+                move |_| {
+                    Ok(super::record_rebuild_failure(
+                        &published,
+                        &validation,
+                        epoch,
+                        *error,
+                    ))
+                },
+            )
+            .await;
+        if matches!(recorded, Ok(true)) {
+            context.validation.changed.notify_waiters();
+        }
+    }
+}
+
+/// What one check found moved against `compared`, the publication in force when it started.
+struct Found {
+    compared: Arc<PublishedWorkspace>,
+    paths: BTreeSet<ProjectPath>,
+    /// Whether a rebuild naming `paths` leaves one of them as it is.
+    unreached: bool,
+    build_paths_moved: bool,
+    /// Whether the whole workspace is owed whatever `paths` names.
+    whole: bool,
+    input: Option<ValidatedInput>,
+}
+
+impl Found {
+    /// Captures using the same inclusion and racy-stat rules as current-tree reads.
+    fn capture(
+        (root, limits): (&Path, rift_index::WorkspaceIndexLimits),
+        last: &Mutex<LastCapture>,
+        current: Arc<PublishedWorkspace>,
+        pause: &CheckPause,
+    ) -> Result<Self, RiftError> {
+        if configuration_file_state(root) != current.configuration.file_state {
+            return Ok(Self {
+                compared: current,
+                paths: BTreeSet::new(),
+                unreached: false,
+                build_paths_moved: false,
+                whole: true,
+                input: None,
+            });
+        }
+        let mut last = last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (indexed, visible) = capture_visible_file_states_retaining_with_languages_cancellable(
+            root,
+            current.configuration.index_limits(limits)?,
+            &current.configuration.source_visibility(),
+            (
+                &current.configuration.text_inclusion(),
+                &current.configuration.language_file_selections(),
+            ),
+            (current.reads.workspace_index(), &mut last),
+            &|| pause.is_cancelled(),
+        )?;
+        rift_tracing::debug!(
+            component = "index",
+            operation = "index.validate",
+            read_paths = last.read_paths(),
+            "background filesystem validation captured"
+        );
+        let (changes, known_path_removed) = compared_changes(root, &current, &indexed);
+        let visible_changes = if current.preparation.is_none() {
+            PathChanges::between(&current.visible_keys, &visible)
+        } else {
+            PathChanges::default()
+        };
+        let visible_moved = visible_changes
+            .paths()
+            .map(|path| (path.clone(), visible.get(path)))
+            .collect();
+        let paths: BTreeSet<_> = changes
+            .paths()
+            .chain(visible_changes.paths())
+            .cloned()
+            .collect();
+        let build_paths_moved =
+            !super::captured_build_paths_match(root, &current.reads, &|| pause.is_cancelled())?;
+        let configuration = configuration_file_state(root);
+        let whole = (current.preparation.is_some() && !changes.is_empty())
+            || known_path_removed
+            || configuration != current.configuration.file_state;
+        // Naming a file does not reach one an ignore file decides, nor one rewritten under
+        // the stat it was read with: where no status change time tells the two apart, the
+        // capture compared its bytes.
+        let unreached = !whole && !paths.is_empty() && !current.rebuild_moves_every(root, &paths);
+        let input = ValidatedInput {
+            revision: current.revision,
+            indexed,
+            visible: visible_moved,
+            configuration,
+        };
+        Ok(Self {
+            compared: current,
+            paths,
+            unreached,
+            build_paths_moved,
+            whole,
+            input: Some(input),
+        })
+    }
+
+    /// What this check still owes once `current` is published: the paths to name, and
+    /// whether to read the whole workspace instead.
+    ///
+    /// A publication made while the check ran may have read a file later than the check.
+    /// What it changed is thrown away here, and what it left as `compared` held it is still
+    /// owed, so a missed change is found under constant edits too. Nothing is owed when the
+    /// configuration or the preparation the check compared under is replaced.
+    fn owed(self, current: &Arc<PublishedWorkspace>) -> Option<(BTreeSet<ProjectPath>, bool)> {
+        let Self {
+            compared,
+            mut paths,
+            unreached,
+            build_paths_moved,
+            whole,
+            ..
+        } = self;
+        if !Arc::ptr_eq(&compared, current)
+            && (compared.preparation.is_some()
+                || compared.configuration.file_state != current.configuration.file_state)
+        {
+            return None;
+        }
+        paths.retain(|path| compared.file_record(path) == current.file_record(path));
+        let build_paths_moved =
+            build_paths_moved && compared.reads.build_paths() == current.reads.build_paths();
+        let whole = whole || build_paths_moved || (unreached && !paths.is_empty());
+        Some((paths, whole))
+    }
 }
 
 /// Complete captured input used to decide whether a retained refusal can change: the
@@ -78,7 +317,7 @@ pub(super) struct BackgroundValidation {
 struct ValidatedInput {
     revision: rift_index::WorkspaceRevision,
     indexed: rift_index::TreeCapture,
-    visible: Vec<(rift_core::ProjectPath, Option<rift_core::FileState>)>,
+    visible: Vec<(ProjectPath, Option<rift_core::FileState>)>,
     configuration: super::ConfigurationFileState,
 }
 
@@ -87,17 +326,38 @@ impl BackgroundValidation {
         let interval = Duration::from_millis(configuration.validation_interval.milliseconds());
         Self {
             interval,
-            unread_after: crate::server_settings::idle_timeout(configuration),
             deadline: Instant::now() + interval,
-            last: Arc::new(Mutex::new(LastCapture::default())),
-            observed_input: None,
+            comparison: Comparison::default(),
+            running: None,
+            holds_ahead: false,
         }
     }
 
-    /// Takes over the spans of the configuration published last. Another interval counts
+    /// Starts to parse the large sources ahead of their first edit, once, when the first
+    /// complete publication is in force.
+    pub(super) async fn hold_large_sources(&mut self, context: &IndexSupervisorContext) {
+        if self.holds_ahead {
+            return;
+        }
+        let (current, _) = super::read_published(&context.published).await.snapshot();
+        if current.preparation.is_some() || current.reads.workspace_index().file_count() == 0 {
+            return;
+        }
+        self.holds_ahead = true;
+        let context = context.for_check();
+        tokio::spawn(async move {
+            let cancellation = &context.validation.cancellation;
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {}
+                () = hold_ahead(&context) => {}
+            }
+        });
+    }
+
+    /// Takes over the interval of the configuration published last. Another interval counts
     /// from now.
     pub(super) fn follow(&mut self, configuration: &ServerConfiguration) {
-        self.unread_after = crate::server_settings::idle_timeout(configuration);
         let interval = Duration::from_millis(configuration.validation_interval.milliseconds());
         if interval != self.interval {
             self.interval = interval;
@@ -105,176 +365,166 @@ impl BackgroundValidation {
         }
     }
 
-    /// Cancellation wins, then an elapsed validation deadline, then an event.
+    /// Cancellation wins, then a due check, then an event.
     pub(super) async fn next(
-        &self,
+        &mut self,
         invalidations: &mut mpsc::Receiver<()>,
         cancellation: &CancellationToken,
     ) -> Option<Trigger> {
         tokio::select! {
             biased;
             () = cancellation.cancelled() => None,
-            () = tokio::time::sleep_until(self.deadline) => Some(Trigger::Validation),
+            () = self.due() => Some(Trigger::Validation),
             received = invalidations.recv() => received.map(|()| Trigger::Filesystem),
         }
     }
 
-    /// The trigger of a turn that starts without waiting for an event: a due validation is
-    /// one.
+    /// Waits until the next check is due. A caller that stops waiting loses nothing: the
+    /// check that runs goes on.
+    async fn due(&mut self) {
+        if let Some(running) = self.running.as_mut() {
+            let ended = running.await;
+            self.running = None;
+            self.deadline = Instant::now() + self.interval;
+            if let Err(error) = ended
+                && error.is_panic()
+            {
+                std::panic::resume_unwind(error.into_panic());
+            }
+        }
+        tokio::time::sleep_until(self.deadline).await;
+    }
+
+    /// The trigger of a turn that starts without waiting for an event: a due check is one.
     pub(super) fn trigger_now(&self) -> Trigger {
-        if Instant::now() >= self.deadline {
+        if self.running.is_none() && Instant::now() >= self.deadline {
             Trigger::Validation
         } else {
             Trigger::Filesystem
         }
     }
 
-    /// Whether the rebuild a superseded turn left owed runs before this due validation.
-    ///
-    /// The reads waiting on that rebuild already waited for a capture that published
-    /// nothing, and a validation ahead of it adds one whole-tree capture to their wait.
-    /// Each of those reads captured the tree itself, so the validation tells them nothing.
-    /// The rebuild runs first while the validation is less than one interval late. From
-    /// then on the validation runs first, so rebuilds superseded back to back delay a
-    /// check by one interval at most, plus the rebuild running when that interval ends.
-    pub(super) fn rebuild_runs_first(&self, now: Instant) -> bool {
-        now < self.deadline + self.interval
+    /// Starts one check beside the supervisor's turns. The supervisor's cancellation ends it.
+    pub(super) fn begin(&mut self, context: &IndexSupervisorContext) {
+        let comparison = self.comparison.clone();
+        let context = context.for_check();
+        self.running = Some(tokio::spawn(async move {
+            if let Err(failure) = comparison.check(&context).await {
+                failure.publish(&context).await;
+            }
+        }));
     }
+}
 
-    /// Whether this turn's validation waits for the owed rebuild, recording that it does.
-    ///
-    /// It waits when `trigger` made it due, the last rebuild turn ended superseded, and
-    /// [`Self::rebuild_runs_first`] still holds. The deadline stays elapsed, so the
-    /// validation takes the turn after that rebuild.
-    pub(super) fn defers(
-        &self,
-        trigger: Trigger,
-        after_superseded: bool,
-        observed_epoch: u64,
-    ) -> bool {
-        let deferred = after_superseded
-            && trigger == Trigger::Validation
-            && self.rebuild_runs_first(Instant::now());
-        if deferred {
+/// Parses one large source after another on the lane of the checks. Each waits until no edit
+/// is rebuilt and no request compares the tree, and holds neither a thread nor a publication
+/// meanwhile.
+async fn hold_ahead(context: &IndexSupervisorContext) {
+    let (current, _) = super::read_published(&context.published).await.snapshot();
+    let large = current.reads.workspace_index().large_sources();
+    drop(current);
+    for path in large {
+        context.lanes.gate.calm().await;
+        let published = Arc::clone(&context.published);
+        let held = context
+            .lanes
+            .validation
+            .run_unawaited(
+                "parse ahead of a first edit",
+                context.validation.cancellation.clone(),
+                move |_| {
+                    let (current, _) = published.blocking_read().snapshot();
+                    Ok(current.reads.workspace_index().hold_ahead(&path))
+                },
+            )
+            .await;
+        if let Err(error) = held {
             rift_tracing::debug!(
                 component = "index",
-                operation = "index.validate",
-                observed_epoch,
-                "background filesystem validation deferred"
+                operation = "index.hold_ahead",
+                error.slug = error.slug().as_str(),
+                error = %error,
+                "no more large sources are parsed ahead of their first edit"
             );
+            return;
         }
-        deferred
+    }
+}
+
+impl Comparison {
+    /// Compares the tree with the publication in force and observes what moved. It
+    /// publishes nothing: the rebuild that follows reads the named files itself.
+    async fn check(&self, context: &IndexSupervisorContext) -> Result<(), CheckFailure> {
+        let found = self.compare(context).await?;
+        self.report(context, found)
+            .await
+            .map_err(|error| CheckFailure::new(None, error))
     }
 
-    /// The tick's turn: a workspace held but unread waits at background priority.
-    async fn turn(
+    /// Captures the tree beside the publication in force once the lane has room and nothing
+    /// urgent runs: a check that waits for either holds no publication.
+    async fn compare(&self, context: &IndexSupervisorContext) -> Result<Found, CheckFailure> {
+        let root = context.root.clone();
+        let limits = context.limits;
+        let last = Arc::clone(&self.last);
+        let published = Arc::clone(&context.published);
+        let validation = Arc::clone(&context.validation);
+        let gate = context.lanes.gate.clone();
+        let left = Mutex::new(self.pause_max);
+        let compared = context
+            .lanes
+            .validation
+            .run_unawaited(
+                "background workspace validation",
+                context.validation.cancellation.clone(),
+                move |cancellation| {
+                    let pause = CheckPause {
+                        gate,
+                        left,
+                        cancellation: cancellation.clone(),
+                    };
+                    pause.give_way();
+                    let observed = validation.observed_epoch();
+                    let current = published.blocking_read().snapshot().0;
+                    let settled = (current.epoch == observed).then_some(observed);
+                    Ok(Found::capture((&root, limits), &last, current, &pause)
+                        .map_err(|error| CheckFailure::new(settled, error)))
+                },
+            )
+            .await;
+        compared.unwrap_or_else(|error| Err(CheckFailure::new(None, error)))
+    }
+
+    /// Observes what `found` still owes the publication in force. An unchanged capture
+    /// queues no observation and derives no syntax or documentation.
+    async fn report(
         &self,
         context: &IndexSupervisorContext,
-    ) -> Option<crate::collection_gate::CollectionTurn> {
-        if context.validation.unread_for(self.unread_after) {
-            context.background_collection_turn().await
-        } else {
-            context.collection_turn().await
-        }
-    }
-
-    /// Captures using the same inclusion and racy-stat rules as current-tree reads.
-    /// An unchanged capture queues no observation and derives no syntax or documentation.
-    pub(super) async fn validate(
-        &mut self,
-        context: &IndexSupervisorContext,
+        mut found: Found,
     ) -> Result<(), RiftError> {
         let state = super::read_published(&context.published).await;
         let retained = state.retains_source_limit_failure(context.validation.observed_epoch());
         let (current, failure) = state.snapshot();
         drop(state);
-        let recovering = failure.is_some();
-        let root = context.root.clone();
-        let limits = context.limits;
-        let last = Arc::clone(&self.last);
-        // One turn covers the tick's capture.
-        let Some(turn) = self.turn(context).await else {
-            return Ok(());
+        let input = found.input.take();
+        let unchanged = {
+            let mut observed = self
+                .observed_input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let unchanged = input.is_some() && *observed == input;
+            *observed = input;
+            unchanged
         };
-        let observation = context
-            .lanes
-            .collection
-            .run_with_cancellation(
-                "background workspace validation",
-                context.validation.cancellation.clone(),
-                move |cancellation| {
-                    // The turn ends with the capture, not with a caller that stops
-                    // waiting on it.
-                    let _turn = turn;
-                    if configuration_file_state(&root) != current.configuration.file_state {
-                        return Ok((std::collections::BTreeSet::new(), true, None));
-                    }
-                    let mut last = last
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let (indexed, visible) =
-                        capture_visible_file_states_retaining_with_languages_cancellable(
-                            &root,
-                            current.configuration.index_limits(limits)?,
-                            &current.configuration.source_visibility(),
-                            (
-                                &current.configuration.text_inclusion(),
-                                &current.configuration.language_file_selections(),
-                            ),
-                            (current.reads.workspace_index(), &mut last),
-                            &|| cancellation.is_cancelled(),
-                        )?;
-                    rift_tracing::debug!(
-                        component = "index",
-                        operation = "index.validate",
-                        read_paths = last.read_paths(),
-                        "background filesystem validation captured"
-                    );
-                    let (changes, known_path_removed) = compared_changes(&root, &current, &indexed);
-                    let visible_changes = if current.preparation.is_none() {
-                        PathChanges::between(&current.visible_keys, &visible)
-                    } else {
-                        PathChanges::default()
-                    };
-                    let visible_moved = visible_changes
-                        .paths()
-                        .map(|path| (path.clone(), visible.get(path)))
-                        .collect();
-                    let paths: std::collections::BTreeSet<_> = changes
-                        .paths()
-                        .chain(visible_changes.paths())
-                        .cloned()
-                        .collect();
-                    let full = (current.preparation.is_some() && !changes.is_empty())
-                        || !super::captured_build_paths_match(&root, &current.reads, &|| {
-                            cancellation.is_cancelled()
-                        })?
-                        || known_path_removed
-                        || configuration_file_state(&root) != current.configuration.file_state
-                        // Naming a file does not reach one an ignore file decides, nor one
-                        // rewritten under the stat it was read with: where no status change
-                        // time tells the two apart, the capture compared its bytes.
-                        || (!paths.is_empty() && !current.rebuild_moves_every(&root, &paths));
-                    let input = ValidatedInput {
-                        revision: current.revision,
-                        indexed,
-                        visible: visible_moved,
-                        configuration: configuration_file_state(&root),
-                    };
-                    Ok((paths, full, Some(input)))
-                },
-            )
-            .await;
-        self.deadline = Instant::now() + self.interval;
-        let (paths, full, input) = observation?;
-        let unchanged = input.is_some() && self.observed_input.as_ref() == input.as_ref();
-        self.observed_input = input;
         if retained && unchanged {
             return Ok(());
         }
-        if full {
+        let Some((paths, whole)) = found.owed(&current) else {
+            return Ok(());
+        };
+        if whole {
             context.validation.observe_whole_workspace()?;
-        } else if !paths.is_empty() || recovering {
+        } else if !paths.is_empty() || failure.is_some() {
             context.validation.observe_paths(paths)?;
         }
         Ok(())
@@ -297,7 +547,7 @@ fn compared_changes(
     let Some(preparation) = &current.preparation else {
         return (changes, false);
     };
-    let known: std::collections::BTreeSet<_> = preparation.discovered_paths.iter().collect();
+    let known: BTreeSet<_> = preparation.discovered_paths.iter().collect();
     let known_path_removed = known.iter().any(|path| {
         !std::fs::symlink_metadata(root.join(path.as_str()))
             .is_ok_and(|metadata| metadata.is_file())
@@ -596,6 +846,25 @@ mod tests {
         Ok(())
     }
 
+    impl BackgroundValidation {
+        /// Runs one check to its end.
+        async fn validate(&mut self, context: &IndexSupervisorContext) -> Result<(), RiftError> {
+            self.comparison
+                .check(context)
+                .await
+                .map_err(|failure| *failure.error)
+        }
+    }
+
+    impl Comparison {
+        /// What one comparison found.
+        async fn found(&self, context: &IndexSupervisorContext) -> Result<Found, RiftError> {
+            self.compare(context)
+                .await
+                .map_err(|failure| *failure.error)
+        }
+    }
+
     fn stable_context(
         root: &std::path::Path,
     ) -> Result<(IndexSupervisorContext, mpsc::Receiver<()>), Box<dyn std::error::Error>> {
@@ -633,7 +902,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn missing_events_reach_validation_deadline() {
         let configuration = ServerConfiguration::default();
-        let background = BackgroundValidation::new(&configuration);
+        let mut background = BackgroundValidation::new(&configuration);
         let (_sender, mut receiver) = mpsc::channel(1);
         assert_eq!(
             background
@@ -645,7 +914,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn continuous_events_cannot_postpone_validation_and_cancellation_wins() {
-        let background = BackgroundValidation::new(&ServerConfiguration::default());
+        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
         let (sender, mut receiver) = mpsc::channel(1);
         let cancellation = CancellationToken::new();
         for _ in 0..30 {
@@ -683,44 +952,39 @@ mod tests {
 
         let edited = ServerConfiguration {
             validation_interval: rift_protocol::configuration::Duration::from_millis(1_000),
-            idle_timeout: rift_protocol::configuration::Duration::from_millis(2_000),
             ..started
         };
         background.follow(&edited);
         assert_eq!(background.deadline, Instant::now() + Duration::from_secs(1));
-        assert_eq!(background.unread_after, Duration::from_secs(2));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn rebuild_runs_first_until_the_validation_is_one_interval_late() {
-        let background = BackgroundValidation::new(&ServerConfiguration::default());
-        let interval = background.interval;
-        tokio::time::advance(interval).await;
-        assert!(
-            background.rebuild_runs_first(Instant::now()),
-            "a validation that just came due lets the owed rebuild run"
-        );
-        tokio::time::advance(interval.saturating_sub(Duration::from_millis(1))).await;
-        assert!(background.rebuild_runs_first(Instant::now()));
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(
-            !background.rebuild_runs_first(Instant::now()),
-            "a validation one interval late runs before the rebuild"
-        );
+    /// Waits until the publication in force declares `name`.
+    async fn declares(
+        published: &tokio::sync::RwLock<super::super::IndexState>,
+        validation: &super::super::IndexValidation,
+        name: &str,
+    ) -> Result<Arc<PublishedWorkspace>, Box<dyn std::error::Error>> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let changed = validation.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let current = published.read().await.snapshot().0;
+                if !current.reads.workspace_index().symbols(name)?.is_empty() {
+                    return Ok(current);
+                }
+                changed.await;
+            }
+        })
+        .await?
     }
 
-    /// Runs the supervisor over one edit whose rebuild publishes behind a later edit, with
-    /// a second file created without an observation, and answers the paths each capture
-    /// was asked for, in order, with the records the supervisor wrote.
-    ///
-    /// The first capture reads the edit and then waits. While it waits the test moves the
-    /// clock `late` past the supervisor's start, rewrites the edited file, observes it,
-    /// and creates the second file. Only a validation finds that file, so the paths the
-    /// second capture names say whether the validation ran before it.
-    async fn captures_after_a_superseded_rebuild(
-        late: Duration,
-    ) -> Result<(Vec<Vec<String>>, Vec<String>), Box<dyn std::error::Error>> {
-        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    /// A check that holds its worker keeps no edit waiting, also in a process with one
+    /// collection worker. The file no event named is published once the check goes on, and
+    /// the edit published meanwhile is not named again.
+    #[tokio::test]
+    async fn an_edit_during_a_check_publishes_before_the_check_ends()
+    -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         std::fs::write(
@@ -731,16 +995,23 @@ mod tests {
         let (context, invalidations) = stable_context(root)?;
         let published = Arc::clone(&context.published);
         let validation = Arc::clone(&context.validation);
-        let (started, mut started_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let (release, release_receiver) = std::sync::mpsc::sync_channel::<()>(0);
-        let release_receiver = Mutex::new(Some(release_receiver));
-        let captures = Arc::new(Mutex::new(Vec::new()));
-        let asked = Arc::clone(&captures);
-        let capture = Arc::new(
+        let lane = context.lanes.validation.clone();
+        // The one thread of the lane waits here, and the check behind it.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        lane.rayon_pool.spawn(move || {
+            let _ = held.recv();
+        });
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let captures = Arc::clone(&asked);
+        let watcher = super::super::unwatched(root, &validation)?;
+        let supervisor = tokio::spawn(super::super::run_index_supervisor_with(
+            watcher,
+            invalidations,
+            context,
             move |root: &std::path::Path,
                   limits: rift_index::WorkspaceIndexLimits,
                   request: &super::super::RebuildRequest| {
-                asked
+                captures
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(
@@ -750,110 +1021,305 @@ mod tests {
                             .map(ToString::to_string)
                             .collect::<Vec<_>>(),
                     );
-                let candidate = super::super::build_workspace_candidate(root, limits, request);
-                let held = release_receiver
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(held) = held {
-                    let _ = started.send(());
-                    held.recv().expect("the test releases the first capture");
-                }
-                candidate
-            },
-        );
-        let watcher = super::super::unwatched(root, &validation)?;
-        let supervisor = tokio::spawn(super::super::run_index_supervisor_with(
-            watcher,
-            invalidations,
-            context,
-            move |root: &std::path::Path,
-                  limits: rift_index::WorkspaceIndexLimits,
-                  request: &super::super::RebuildRequest| {
-                capture(root, limits, request)
+                super::super::build_workspace_candidate(root, limits, request)
             },
         ));
-        let edited = rift_core::ProjectPath::new("lib.rs")?;
-        std::fs::write(root.join("lib.rs"), "pub fn first() {}\n")?;
-        validation.observe_paths([edited.clone()])?;
-        started_receiver
-            .recv()
-            .await
-            .ok_or("the supervisor must start the first capture")?;
-        tokio::time::advance(late).await;
-        std::fs::write(root.join("lib.rs"), "pub fn second() {}\n")?;
-        validation.observe_paths([edited])?;
-        std::fs::write(root.join("unreported.rs"), "pub fn unreported() {}\n")?;
-        release
-            .send(())
-            .map_err(|_| "the first capture must still wait when the test releases it")?;
-        let unreported = rift_core::ProjectPath::new("unreported.rs")?;
-        let settled = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let changed = validation.changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                let (current, failure) = published.read().await.snapshot();
-                if failure.is_none() && current.reads.workspace_states().get(&unreported).is_some()
-                {
-                    return;
-                }
-                changed.await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while lane.operations.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
-        .await;
+        .await?;
+
+        std::fs::write(root.join("missed.rs"), "pub fn missed() {}\n")?;
+        std::fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
+        validation.observe_paths([ProjectPath::new("lib.rs")?])?;
+        let current = declares(&published, &validation, "edited").await?;
+        assert_eq!(
+            lane.operations.available_permits(),
+            0,
+            "the edit is published while the check runs"
+        );
+        assert!(
+            current
+                .reads
+                .workspace_index()
+                .symbols("missed")?
+                .is_empty(),
+            "no event named the second file"
+        );
+
+        drop(release);
+        declares(&published, &validation, "missed").await?;
         validation.cancellation.cancel();
         supervisor.await?;
-        settled.map_err(|_| "the unreported file must publish")?;
-        let messages = drain
-            .queued_records()
-            .iter()
-            .map(|record| record.message().to_owned())
-            .collect();
-        let captures = captures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        Ok((captures, messages))
-    }
-
-    const VALIDATION_DEFERRED: &str = "background filesystem validation deferred";
-
-    #[tokio::test(start_paused = true)]
-    async fn supervisor_runs_the_owed_rebuild_before_a_due_validation_after_a_superseded_rebuild()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (captures, messages) =
-            captures_after_a_superseded_rebuild(Duration::from_secs(1)).await?;
         assert_eq!(
-            captures,
-            [["lib.rs"], ["lib.rs"], ["unreported.rs"]],
-            "the rebuild the superseded one left owed runs before the due validation"
+            *asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [["lib.rs"], ["missed.rs"]]
         );
-        let deferred = messages
-            .iter()
-            .filter(|message| *message == VALIDATION_DEFERRED)
-            .count();
-        assert_eq!(deferred, 1, "one record for the one deferred validation");
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn supervisor_runs_a_validation_one_interval_late_before_the_owed_rebuild()
+    /// A check waits for a rebuild and for a request that compares the tree, and reads the
+    /// tree once they ended.
+    #[tokio::test]
+    async fn a_check_waits_for_an_edit_and_for_a_request_that_compares_the_tree()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (captures, messages) =
-            captures_after_a_superseded_rebuild(Duration::from_secs(2)).await?;
-        assert_eq!(captures.len(), 2, "{captures:?}");
-        assert_eq!(captures[0], ["lib.rs"]);
-        assert_eq!(
-            captures[1],
-            ["lib.rs", "unreported.rs"],
-            "a validation one interval late runs first, and one rebuild reads both files"
-        );
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        let (context, _invalidations) = stable_context(root)?;
+        let gate = context.lanes.gate.clone();
+        let comparison = Comparison {
+            pause_max: Duration::from_secs(60),
+            ..Comparison::default()
+        };
+        for name in ["edited.rs", "read.rs"] {
+            let urgent = if name == "edited.rs" {
+                gate.rebuilding()
+            } else {
+                gate.comparing()
+            };
+            let mut found = std::pin::pin!(comparison.found(&context));
+            tokio::select! {
+                _ = &mut found => return Err("the check must wait".into()),
+                () = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+            // Written while the check waits, so only a check that reads the tree later finds it.
+            std::fs::write(root.join(name), "pub fn missed() {}\n")?;
+            drop(urgent);
+            let found = tokio::time::timeout(Duration::from_secs(10), found).await??;
+            assert!(found.paths.contains(&ProjectPath::new(name)?));
+        }
+        Ok(())
+    }
+
+    /// The trees of large sources are made once, after the first complete publication, and not
+    /// while an edit is rebuilt.
+    #[tokio::test]
+    async fn large_sources_are_parsed_ahead_once_no_edit_is_rebuilt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        let line = "// A long line of light, seen from the shore.\n";
+        std::fs::write(root.join("large.rs"), line.repeat((300 << 10) / line.len()))?;
+        let (context, _invalidations) = stable_context(root)?;
+        let (current, _) = context.published.read().await.snapshot();
+        let path = ProjectPath::new("large.rs")?;
+        let large = current.reads.workspace_index().large_sources();
+        assert_eq!(large, std::slice::from_ref(&path));
+        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+
+        let edit = context.lanes.gate.rebuilding();
+        background.hold_large_sources(&context).await;
+        assert!(background.holds_ahead);
+        let mut held = std::pin::pin!(hold_ahead(&context));
+        tokio::select! {
+            () = &mut held => return Err("the parse must wait".into()),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        drop(edit);
+        tokio::time::timeout(Duration::from_secs(10), held).await?;
         assert!(
-            !messages
+            !current.reads.workspace_index().hold_ahead(&path),
+            "its tree is held"
+        );
+        Ok(())
+    }
+
+    /// One rebuild that never ends stands for edits that follow each other without a gap.
+    #[tokio::test]
+    async fn a_check_ends_during_an_endless_series_of_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        let (context, _invalidations) = stable_context(root)?;
+        std::fs::write(root.join("missed.rs"), "pub fn missed() {}\n")?;
+        let mut comparison = Comparison::default();
+        assert_eq!(comparison.pause_max, Duration::from_secs(10));
+        comparison.pause_max = Duration::from_millis(100);
+        let _edit = context.lanes.gate.rebuilding();
+
+        let started = std::time::Instant::now();
+        let found =
+            tokio::time::timeout(Duration::from_secs(10), comparison.found(&context)).await??;
+
+        assert!(found.paths.contains(&ProjectPath::new("missed.rs")?));
+        assert!(
+            started.elapsed() >= comparison.pause_max,
+            "the check gives way first"
+        );
+        Ok(())
+    }
+
+    /// A failed check is recorded as the failure of the index. It is only logged when an edit
+    /// was owed as the check started, or was observed before the failure could be recorded.
+    #[tokio::test]
+    async fn a_failed_check_is_recorded_only_while_no_edit_is_owed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::write(root.join("rift.toml"), "[source]\nfiles = 1000\n")?;
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        let (context, _invalidations) = stable_context(root)?;
+        // More files than the configuration accepts refuse every check.
+        let excess: Vec<_> = (0..1000)
+            .map(|index| root.join(format!("added-{index}.rs")))
+            .collect();
+        let exceed = || {
+            excess
                 .iter()
-                .any(|message| message == VALIDATION_DEFERRED),
-            "nothing was deferred"
+                .try_for_each(|path| std::fs::write(path, "pub fn added() {}\n"))
+        };
+        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+
+        exceed()?;
+        background.begin(&context);
+        background.running.take().ok_or("a check runs")?.await?;
+        let recorded = context.published.write().await.failure.take();
+        let (epoch, error) = recorded.ok_or("the failure is recorded")?;
+        assert_eq!(epoch, 0);
+        assert_eq!(error.slug(), errors::index::workspace_too_many_files::SLUG);
+
+        let failure = background
+            .comparison
+            .check(&context)
+            .await
+            .expect_err("excess source must refuse the check");
+        for path in &excess {
+            std::fs::remove_file(path)?;
+        }
+        std::fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
+        publish_edit(&context, "lib.rs").await?;
+        failure.publish(&context).await;
+        assert!(
+            context.published.read().await.failure.is_none(),
+            "an edit was published after the check started"
+        );
+
+        exceed()?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new("lib.rs")?])?;
+        background.begin(&context);
+        background.running.take().ok_or("a check runs")?.await?;
+        assert!(
+            context.published.read().await.failure.is_none(),
+            "the rebuild of the owed edit answers"
+        );
+        Ok(())
+    }
+
+    /// What a check found under a configuration replaced meanwhile is not owed.
+    #[tokio::test]
+    async fn a_check_owes_nothing_once_its_configuration_is_replaced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        let (context, _invalidations) = stable_context(root)?;
+        std::fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
+        let found = Comparison::default().found(&context).await?;
+
+        let mut configuration = std::fs::read_to_string(root.join("rift.toml"))?;
+        configuration.push_str("files = 2000\n");
+        std::fs::write(root.join("rift.toml"), configuration)?;
+        context.validation.observe_whole_workspace()?;
+        publish_owed(&context).await?;
+        let current = context.published.read().await.snapshot().0;
+        assert!(found.owed(&current).is_none());
+        Ok(())
+    }
+
+    /// Publishes `path` as the rebuild of its event does.
+    async fn publish_edit(
+        context: &IndexSupervisorContext,
+        path: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        context
+            .validation
+            .observe_paths([ProjectPath::new(path)?])?;
+        publish_owed(context).await
+    }
+
+    /// Publishes the rebuild the observations so far owe.
+    async fn publish_owed(
+        context: &IndexSupervisorContext,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let request = context.validation.take_pending();
+        let outcome =
+            super::super::rebuild_workspace(context, request, super::super::workspace_capture())
+                .await?;
+        assert_eq!(outcome, super::super::RebuildOutcome::Published);
+        Ok(())
+    }
+
+    /// What a publication made during the check already holds is thrown away; a change it
+    /// did not read stays owed.
+    #[tokio::test]
+    async fn a_check_owes_only_what_no_later_publication_holds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        let (context, _invalidations) = stable_context(root)?;
+        let comparison = Comparison::default();
+        std::fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
+        std::fs::write(root.join("missed.rs"), "pub fn missed() {}\n")?;
+        let found = comparison.found(&context).await?;
+        let outdated = comparison.found(&context).await?;
+
+        publish_edit(&context, "lib.rs").await?;
+        comparison.report(&context, found).await?;
+        let pending = context.validation.take_pending();
+        assert!(!pending.work.covers_whole_workspace());
+        assert_eq!(
+            pending
+                .work
+                .paths()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["missed.rs"]
+        );
+
+        publish_edit(&context, "missed.rs").await?;
+        let epoch = context.validation.observed_epoch();
+        comparison.report(&context, outdated).await?;
+        assert_eq!(
+            context.validation.observed_epoch(),
+            epoch,
+            "every file the check found is published"
+        );
+        Ok(())
+    }
+
+    /// A file an ignore file no longer hides is reached by no rebuild that names it. The
+    /// check still asks for the whole workspace after an edit of another file was published.
+    #[tokio::test]
+    async fn a_check_owes_the_whole_workspace_past_an_edit_of_another_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        std::fs::write(root.join(".gitignore"), "hidden.rs\n")?;
+        std::fs::write(root.join("hidden.rs"), "pub fn hidden() {}\n")?;
+        std::fs::write(root.join("lib.rs"), "pub fn old() {}\n")?;
+        let (context, _invalidations) = stable_context(root)?;
+        let comparison = Comparison::default();
+        std::fs::write(root.join(".gitignore"), "other.rs\n")?;
+        let found = comparison.found(&context).await?;
+
+        std::fs::write(root.join("lib.rs"), "pub fn edited() {}\n")?;
+        publish_edit(&context, "lib.rs").await?;
+        comparison.report(&context, found).await?;
+        assert!(
+            context
+                .validation
+                .take_pending()
+                .work
+                .covers_whole_workspace()
         );
         Ok(())
     }

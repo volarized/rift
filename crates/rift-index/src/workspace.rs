@@ -7,7 +7,9 @@ mod walk;
 mod widen;
 pub use layers::GraphLayer;
 pub use overlay::WorkspaceBase;
-use overlay::{DeclarationsUnder, IndexLayer, LayeredMap};
+#[cfg(any(test, feature = "fixtures"))]
+pub use overlay::objects_assembled;
+use overlay::{DeclarationsUnder, IndexLayer, LayeredMap, RecordObjects};
 pub use revision::WorkspaceRevision;
 use revision::read_in_turn;
 pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
@@ -46,6 +48,7 @@ use rift_protocol::documentation::{
 };
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
+use rift_protocol::language::ShippedLanguage;
 use rift_protocol::read::Language;
 use rift_protocol::search::FORCE_INCLUDE_FIELD;
 use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
@@ -81,6 +84,7 @@ use crate::content_cache::WorkspaceContentCache;
 use crate::documentation::{
     AcceptedDeclarations, AttachmentSelection, DeclarationFiles, HeldNotebook, NotebookFiles,
 };
+use crate::held_trees::{HELD_AHEAD_FILE_BYTES_MAX, HELD_FILE_BYTES_MIN};
 use crate::language::{ClassifiedPath, WorkspaceLanguagePolicy};
 use crate::lexical::LexicalSource;
 use crate::semantic::{BuiltSemantics, WorkspaceSemantics};
@@ -3453,8 +3457,13 @@ struct SymbolDeclarations {
     incomplete: BTreeMap<String, BTreeMap<Option<String>, BTreeSet<Option<ProjectPath>>>>,
     canonical: BTreeMap<SymbolAddress, Vec<(ProjectPath, usize)>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
+    /// The record each symbol has in the graph of this directory's own files; `None` when
+    /// independent records share it.
     objects: BTreeMap<SymbolAddress, Option<usize>>,
-    assembled: BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
+    /// The object of each of those records, assembled when it is first read. An overlay
+    /// reads the ones of its base from the base's directory, so an edit assembles none of
+    /// them again.
+    records: Option<RecordObjects>,
     addresses: BTreeMap<(ProjectPath, usize), SymbolAddress>,
     /// The base's directory an overlay reads for every path it does not shadow. The maps
     /// above then hold the overlay's own files alone.
@@ -3511,13 +3520,13 @@ impl SymbolDeclarations {
     }
 }
 
-/// The assembled record one declaration belongs to, as the directory build already holds it.
-enum HeldRecordObject<'a> {
-    /// The record's identity has this readable object.
-    Assembled(&'a ReadableSymbol),
+/// The symbol of the record one declaration belongs to, as the directory build knows it.
+enum DeclaredRecord<'a> {
+    /// The record has this identity and assembles to its one object.
+    Identified(&'a SymbolAddress),
     /// The record assembles with portable facts and has no identity.
     Unidentified,
-    /// The held objects do not answer; the declaration is assembled on its own.
+    /// The records do not answer; the declaration is assembled on its own.
     Unknown,
 }
 
@@ -4474,6 +4483,50 @@ impl WorkspaceIndex {
         Ok(())
     }
 
+    /// The large Rust sources whose first edit gains from a tree made ahead, the largest first.
+    ///
+    /// Rust files parse slowest per byte, and large sources of the other languages are mostly
+    /// tests and generated text.
+    #[must_use]
+    pub fn large_sources(&self) -> Vec<ProjectPath> {
+        let bounds = HELD_FILE_BYTES_MIN..=HELD_AHEAD_FILE_BYTES_MAX;
+        let mut large = self
+            .files
+            .iter()
+            .filter(|(_, file)| bounds.contains(&file.source().len()))
+            .filter(|(_, file)| {
+                ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+            })
+            .map(|(path, file)| (std::cmp::Reverse(file.source().len()), path))
+            .collect::<Vec<_>>();
+        large.sort_unstable();
+        large.into_iter().map(|(_, path)| path.clone()).collect()
+    }
+
+    /// Parses the source at `path` and holds its tree for the first edit, unless one is held or
+    /// the room for trees is taken. Answers whether it is held now.
+    #[must_use]
+    pub fn hold_ahead(&self, path: &ProjectPath) -> bool {
+        let Some(file) = self.files.get(path) else {
+            return false;
+        };
+        let Ok(Some(ClassifiedPath::Source(provider))) =
+            self.language.classifies(&self.root.join(path.as_str()))
+        else {
+            return false;
+        };
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.hold_ahead",
+            bytes = file.source().len(),
+            {
+                let source = file.syntax_source();
+                self.content_cache
+                    .hold_ahead(source, provider, self.limits.syntax())
+            }
+        )
+    }
+
     /// Reads a changed path on the worker pool. The caller admits the results in path order.
     fn read_changed_path(
         &self,
@@ -4860,18 +4913,44 @@ impl WorkspaceIndex {
     /// is published, so its first `search` or `symbols` finds them built. The symbol
     /// view and the documentation layer both read the declaration inventory, so it is
     /// built first and the two then build side by side on the calling pool.
+    ///
+    /// An index that holds every file assembles its objects here too. The edits laid over it
+    /// share them, so neither they nor a read that follows assemble one of them again.
     pub fn prepare_reads(&self) {
         let _ = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new));
         rayon::join(
             || {
-                let _ = self.symbol_view();
+                if let Ok(view) = self.symbol_view()
+                    && self.base().is_none()
+                {
+                    view.objects().for_each(drop);
+                }
             },
             || {
                 let _ = self.documentation_layer();
             },
         );
+    }
+
+    /// Builds the symbol view behind the publication of an edit, so the first query over it
+    /// finds the view built or waits for the build that runs.
+    ///
+    /// The declaration inventory comes first. `is_replaced` is asked before each of the two:
+    /// nothing more is built for an index that a later one replaces. Both are built on the
+    /// calling thread.
+    pub fn prepare_view(&self, is_replaced: &dyn Fn() -> bool) {
+        if is_replaced() || self.declarations().is_err() || is_replaced() {
+            return;
+        }
+        let _ = self.symbol_view();
+    }
+
+    /// Whether the symbol view of this index is built.
+    #[must_use]
+    pub fn view_prepared(&self) -> bool {
+        self.symbol_view.get().is_some()
     }
 
     /// Whether the declaration inventory, the symbol view, and the documentation layer of
@@ -4896,6 +4975,35 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn edits_prepared(&self) -> bool {
         self.semantics.edits_prepared() && self.candidate_reads.is_prepared()
+    }
+
+    /// Whether the counts of the uses in this index, which holds every file, are made.
+    #[must_use]
+    pub fn counts_prepared(&self) -> bool {
+        self.semantics.counts_prepared()
+    }
+
+    /// Builds what the first read of the edges of a symbol asks for, as
+    /// [`WorkspaceSemantics::prepare_uses`] names it, in this index and in the one it lies
+    /// over. Each layer holds its own, so every overlay of a base finds that of the base
+    /// built.
+    pub fn prepare_uses(&self) {
+        self.stated_uses().prepare_uses();
+        if let Some(base) = self.base() {
+            base.index().prepare_uses();
+        }
+    }
+
+    /// Whether everything [`Self::prepare_uses`] builds is held.
+    #[must_use]
+    pub fn uses_prepared(&self) -> bool {
+        self.stated_uses().uses_prepared()
+            && self.base().is_none_or(|base| base.index().uses_prepared())
+    }
+
+    /// The publication that states the uses this layer answers for.
+    fn stated_uses(&self) -> &Arc<WorkspaceSemantics> {
+        self.resolved_edges().unwrap_or(&self.semantics)
     }
 
     /// The documentation layer over this snapshot's collection.
@@ -6244,22 +6352,31 @@ impl WorkspaceIndex {
     /// Original use evidence of every kind from the captured static pass, before graph
     /// projection.
     pub fn static_uses(&self) -> impl Iterator<Item = rift_analysis::StaticUse<'_>> {
+        self.static_uses_of(None)
+    }
+
+    /// The uses of [`Self::static_uses`] whose kind is one of `kinds`, in its order, and all
+    /// of them without `kinds`.
+    pub(crate) fn static_uses_of<'a>(
+        &'a self,
+        kinds: Option<&'a [rift_protocol::read::EdgeKind]>,
+    ) -> Box<dyn Iterator<Item = rift_analysis::StaticUse<'a>> + 'a> {
         let own = self.resolved_edges().unwrap_or(&self.semantics);
         let resolved = self.resolved_edges().is_some();
-        let own = own.static_uses().filter(move |row| {
+        let own = own.static_uses_of(kinds).filter(move |row| {
             !resolved
                 || self
                     .invalidated()
                     .is_some_and(|paths| paths.contains(row.source.unit().key().as_str()))
         });
         let base = self.base().into_iter().flat_map(move |base| {
-            base.index().static_uses().filter(move |row| {
+            base.index().static_uses_of(kinds).filter(move |row| {
                 !self
                     .invalidated()
                     .is_some_and(|paths| paths.contains(row.source.unit().key().as_str()))
             })
         });
-        Box::new(own.chain(base)) as Box<dyn Iterator<Item = rift_analysis::StaticUse<'_>> + '_>
+        Box::new(own.chain(base))
     }
 
     /// The uses of [`Self::static_uses`] that the file `unit` states, in its order.
@@ -6314,10 +6431,9 @@ impl WorkspaceIndex {
         &self,
         select: &dyn Fn(&rift_analysis::UseUnits, &mut BTreeSet<rift_core::SourceUnitId>),
     ) -> BTreeSet<rift_core::SourceUnitId> {
-        let resolved = self.resolved_edges();
         let mut units = BTreeSet::new();
-        select(resolved.unwrap_or(&self.semantics).use_units(), &mut units);
-        if resolved.is_some() {
+        select(self.stated_uses().use_units(), &mut units);
+        if self.resolved_edges().is_some() {
             units.retain(|unit| self.hides_base_uses(unit));
         }
         if let Some(base) = self.base() {
@@ -6470,63 +6586,51 @@ impl WorkspaceIndex {
         })
     }
 
-    /// What [`Self::assembled_symbol`] answers for the declaration `provider` names, read from
-    /// the record objects the directory already assembled.
+    /// The identity [`Self::assembled_symbol`] answers with for the declaration `provider`
+    /// names, read from its record without assembling it.
     ///
-    /// Declarations merged into one record share its assembly. Assembling it again per
-    /// declaration cost the record's Contribution count once per declaration, quadratic in
-    /// a record's size: on Bun (511,604 declarations in 270,153 identified records) that pass
-    /// took 28 s, against 0.8 s for one assembly per record. A record with no identity is
-    /// decided from its Contributions alone. Any other case answers
-    /// [`HeldRecordObject::Unknown`], and the caller assembles it as before.
-    fn held_record_object<'a>(
+    /// Any case the records do not decide answers [`DeclaredRecord::Unknown`], and the caller
+    /// assembles the declaration.
+    fn declared_record(
         &self,
         objects: &BTreeMap<SymbolAddress, Option<usize>>,
-        assembled: &'a BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
+        records: &RecordObjects,
         provider: &str,
-    ) -> HeldRecordObject<'a> {
+    ) -> DeclaredRecord<'_> {
         let graph = self.semantics.graph();
-        let Some(position) = self.semantics.record_position(provider) else {
-            return HeldRecordObject::Unknown;
+        let Some(position) = self
+            .semantics
+            .record_position(provider)
+            .filter(|position| records.readable(*position))
+        else {
+            return DeclaredRecord::Unknown;
         };
-        let Some((_, identity)) = graph.record_state(position) else {
-            return HeldRecordObject::Unknown;
-        };
-        let Some(identity) = identity else {
-            return if graph.record_assembles_facts(position) {
-                HeldRecordObject::Unidentified
-            } else {
-                HeldRecordObject::Unknown
-            };
-        };
-        if objects.get(identity).copied().flatten() != Some(position) {
-            return HeldRecordObject::Unknown;
-        }
-        match assembled.get(identity) {
-            Some(Ok(object)) => HeldRecordObject::Assembled(object),
-            _ => HeldRecordObject::Unknown,
+        match graph.record_state(position) {
+            Some((_, None)) => DeclaredRecord::Unidentified,
+            Some((_, Some(identity)))
+                if objects.get(identity).copied().flatten() == Some(position) =>
+            {
+                DeclaredRecord::Identified(identity)
+            }
+            _ => DeclaredRecord::Unknown,
         }
     }
 
-    /// The readable symbol one declaration binds while the directory is built: the held
-    /// record object when [`Self::held_record_object`] answers, `None` for a record with no
-    /// identity, and the assembly of its record otherwise.
-    fn declaration_object<'a>(
+    /// The symbol one declaration binds while the directory is built: the one
+    /// [`Self::declared_record`] answers with, and the one its assembled record has otherwise.
+    fn declaration_identity(
         &self,
         provider: &str,
         objects: &BTreeMap<SymbolAddress, Option<usize>>,
-        assembled: &'a BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
-    ) -> Result<Option<Cow<'a, ReadableSymbol>>, RiftError> {
-        Ok(
-            match self.held_record_object(objects, assembled, provider) {
-                HeldRecordObject::Assembled(object) => Some(Cow::Borrowed(object)),
-                HeldRecordObject::Unidentified => None,
-                HeldRecordObject::Unknown => Some(Cow::Owned(Self::layer_symbol(
-                    &self.semantics,
-                    provider.to_owned(),
-                )?)),
-            },
-        )
+        records: &RecordObjects,
+    ) -> Result<Option<SymbolAddress>, RiftError> {
+        Ok(match self.declared_record(objects, records, provider) {
+            DeclaredRecord::Identified(identity) => Some(identity.clone()),
+            DeclaredRecord::Unidentified => None,
+            DeclaredRecord::Unknown => Self::layer_symbol(&self.semantics, provider.to_owned())?
+                .identity()
+                .cloned(),
+        })
     }
 
     /// Files the build left out of the index, whole or in part, in project-path order.
@@ -6682,7 +6786,7 @@ impl WorkspaceIndex {
         }
         declarations
             .object(identity)
-            .map(|(_, object)| object.as_ref().cloned().map_err(Clone::clone))
+            .map(|(identity, object)| object.read(identity).clone())
             .transpose()
     }
 
@@ -6827,35 +6931,6 @@ impl WorkspaceIndex {
         Ok(!self.inventory_partial() && declarations.exact_complete(identity))
     }
 
-    /// The readable object of every identified record, each record assembled once. The
-    /// graph's references and edges are read once for all of them.
-    fn assembled_objects(
-        &self,
-        objects: &BTreeMap<SymbolAddress, Option<usize>>,
-    ) -> BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>> {
-        let sources = self.semantics.assembly_sources();
-        objects
-            .iter()
-            .filter_map(|(identity, position)| {
-                let position = (*position)?;
-                let object = self
-                    .semantics
-                    .graph()
-                    .record_at(position)
-                    .and_then(|record| self.semantics.assembled_record_from(&sources, &record))
-                    .and_then(ReadableSymbol::new)
-                    .ok_or_else(|| {
-                        errors::index::workspace_provider()
-                            .source(ReadableSymbolMissing {
-                                identity: identity.as_str().to_owned(),
-                            })
-                            .error()
-                    });
-                Some((identity.clone(), object))
-            })
-            .collect()
-    }
-
     /// Records every declaration without identity against its package or language.
     fn record_unidentified(&self, declarations: &mut SymbolDeclarations) {
         let graph = self.semantics.graph();
@@ -6902,6 +6977,9 @@ impl WorkspaceIndex {
 
     /// Builds the directory over the files this index holds itself; an overlay then reads
     /// every other path from its base's directory.
+    ///
+    /// It assembles none of the objects: a file of 80,000 declarations has as many, and the
+    /// reads after an edit of it ask for a few.
     #[rift_tracing::timed("index.symbol_declarations", component = "index")]
     fn build_symbol_declarations(&self) -> Result<SymbolDeclarations, RiftError> {
         let graph = self.semantics.graph();
@@ -6912,7 +6990,7 @@ impl WorkspaceIndex {
                     .record_state(position)
                     .and_then(|(_, identity)| identity)
             }));
-        declarations.assembled = self.assembled_objects(&declarations.objects);
+        let records = RecordObjects::of(&self.semantics);
         for file in self.files.own().values() {
             let segment = file.syntax().language().identity_segment();
             for (index, symbol) in file.syntax().symbols().iter().enumerate() {
@@ -6922,18 +7000,12 @@ impl WorkspaceIndex {
                     .entry(provider.clone())
                     .or_default()
                     .push((file.path().clone(), index));
-                let Some(assembled) = self.declaration_object(
-                    &provider,
-                    &declarations.objects,
-                    &declarations.assembled,
-                )?
-                else {
-                    continue;
-                };
-                if let Some(identity) = assembled.identity() {
+                if let Some(identity) =
+                    self.declaration_identity(&provider, &declarations.objects, &records)?
+                {
                     declarations
                         .canonical
-                        .entry(identity.clone())
+                        .entry(identity)
                         .or_default()
                         .push((file.path().clone(), index));
                 }
@@ -6954,6 +7026,7 @@ impl WorkspaceIndex {
                     .insert(binding.clone(), identity.clone());
             }
         }
+        declarations.records = Some(records);
         self.lay_declarations_over_base(&mut declarations)?;
         Ok(declarations)
     }
@@ -11448,7 +11521,7 @@ mod tests {
         };
         let lazy = build();
         assert!(!lazy.reads_prepared());
-        let lazy_view = lazy.symbol_view().expect("symbol view");
+        lazy.symbol_view().expect("symbol view");
         assert!(!lazy.reads_prepared(), "one read builds what it asks for");
 
         let prepared = build();
@@ -11459,10 +11532,6 @@ mod tests {
             &view,
             &prepared.symbol_view().expect("the same view")
         ));
-        assert_eq!(
-            view.retained_material_bytes(),
-            lazy_view.retained_material_bytes()
-        );
         assert!(prepared.documentation_layer().is_ok());
         let leaf = "rift://symbol/typescript/a#leaf";
         assert_eq!(
@@ -16254,6 +16323,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_edited_file_keeps_the_documentation_identities_of_its_names() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let root = directory.path();
+        let path = project("many.py");
+        let mut names = (0..40)
+            .map(|number| format!("name_{number}"))
+            .collect::<Vec<_>>();
+        let write = |names: &[String]| {
+            let source = names
+                .iter()
+                .map(|name| format!("def {name}():\n    pass\n"))
+                .collect::<Vec<_>>()
+                .concat();
+            fs::write(root.join(path.as_str()), source).expect("source");
+        };
+        write(&names);
+        let mut index = indexed(root, &TextFileInclusion::default());
+        for (edit, made) in [
+            ("a renamed function", 1),
+            ("a new first function", 1),
+            ("a removed function", 0),
+            ("two functions in each other's place", 2),
+        ] {
+            match edit {
+                "a renamed function" => names[20] = "renamed_function".to_owned(),
+                "a new first function" => names.insert(0, "first".to_owned()),
+                "a removed function" => {
+                    names.remove(10);
+                }
+                _ => names.swap(5, 30),
+            }
+            write(&names);
+            let next = index
+                .rebuilt(&resolved(&index, root, &["many.py"]))
+                .expect("the rebuild must land");
+            let fresh = indexed(root, &TextFileInclusion::default());
+            let (stated, kept) = next
+                .documentation_declarations
+                .kept_from(&index.documentation_declarations, &path);
+            let (expected, shared) = fresh
+                .documentation_declarations
+                .kept_from(&index.documentation_declarations, &path);
+            assert_eq!(stated, expected, "{edit}");
+            assert_eq!(shared, 0, "{edit}: a fresh index makes its own");
+            let readable = stated.iter().flatten().count();
+            assert!(readable >= names.len(), "{edit}: {readable}");
+            assert_eq!(kept, readable - made, "{edit}");
+            index = next;
+        }
+    }
+
     /// A large file reaches the store without its rows being encoded. The store then holds
     /// what it holds for the encoded rows, for a new file and for an edit of it.
     #[test]
@@ -18505,7 +18626,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_reads_each_declaration_from_its_record_assembly() {
+    fn directory_reads_each_declaration_from_its_record() {
         let root = tempfile::tempdir().expect("workspace");
         fs::write(
             root.path().join("package.json"),
@@ -18530,6 +18651,7 @@ mod tests {
         )
         .expect("captured index");
         let declarations = index.build_symbol_declarations().expect("directory");
+        let records = RecordObjects::of(&index.semantics);
         let mut held = 0;
         for file in index.files() {
             for position in 0..file.syntax().symbols().len() {
@@ -18541,19 +18663,18 @@ mod tests {
                     file.path().as_str(),
                 );
                 let assembled = index.assembled_symbol(matched).expect("readable symbol");
-                match index.held_record_object(
-                    &declarations.objects,
-                    &declarations.assembled,
-                    &provider,
-                ) {
-                    HeldRecordObject::Assembled(object) => {
+                match index.declared_record(&declarations.objects, &records, &provider) {
+                    DeclaredRecord::Identified(identity) => {
+                        let (identity, object) =
+                            declarations.object(identity).expect("the held object");
+                        let object = object.read(identity).as_ref().expect("readable object");
                         assert_eq!(object, &assembled, "{provider}");
                         held += 1;
                     }
-                    HeldRecordObject::Unidentified => {
+                    DeclaredRecord::Unidentified => {
                         assert!(assembled.identity().is_none(), "{provider}");
                     }
-                    HeldRecordObject::Unknown => panic!("{provider} has no held record"),
+                    DeclaredRecord::Unknown => panic!("{provider} has no held record"),
                 }
             }
         }
@@ -22566,6 +22687,49 @@ mod tests {
         );
         assert_publishes_as_cold(&next, root, case);
         next
+    }
+
+    /// Trees are made ahead for the large Rust sources alone. The first edit of one with such a
+    /// tree is parsed through it, and publishes what a cold index holds.
+    #[test]
+    fn the_first_edit_of_a_large_source_is_parsed_through_the_tree_made_ahead() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let line = "// A long line of light, seen from the shore.\n";
+        let text = |bytes: usize| line.repeat(bytes / line.len() + 1) + "pub fn beacon() {}\n";
+        for (name, bytes) in [
+            ("large.rs", HELD_FILE_BYTES_MIN),
+            ("larger.rs", 2 * HELD_FILE_BYTES_MIN),
+            ("small.rs", 1),
+            ("huge.rs", HELD_AHEAD_FILE_BYTES_MAX),
+        ] {
+            fs::write(root.join(name), text(bytes)).expect("source");
+        }
+        let python = line
+            .replace("//", "#")
+            .repeat(2 * HELD_FILE_BYTES_MIN / line.len());
+        fs::write(root.join("large.py"), python).expect("source");
+        let published = indexed(root, &TextFileInclusion::default());
+        let large = published.large_sources();
+        assert_eq!(large, [project("larger.rs"), project("large.rs")]);
+
+        assert!(published.hold_ahead(&large[0]));
+        assert!(!published.hold_ahead(&large[0]), "one tree per file");
+        assert!(!published.hold_ahead(&project("absent.rs")));
+        for (path, bytes) in large
+            .iter()
+            .zip([2 * HELD_FILE_BYTES_MIN, HELD_FILE_BYTES_MIN])
+        {
+            let edited = text(bytes) + "pub fn lantern() {}\n";
+            fs::write(root.join(path.as_str()), edited).expect("edited source");
+        }
+        published_after(&published, root, "the first edits of large sources");
+        let through_a_tree = &published.content_cache.edits_through_a_tree;
+        assert_eq!(
+            through_a_tree.load(Ordering::Relaxed),
+            1,
+            "one of the two edited files had a tree"
+        );
     }
 
     /// A publication that read other bytes under a file's current stat, as a same-length

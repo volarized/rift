@@ -1,18 +1,36 @@
 //! Retains every producer page before graph evaluation.
 
-use rift_error::RiftError;
+use std::pin::Pin;
+
+use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
-use rift_protocol::read::{PAGE_LIMIT_MAX, SearchParams, SearchResult};
+use rift_protocol::read::{PAGE_LIMIT_MAX, SearchParams, SearchParamsTarget, SearchResult};
 use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
 use rift_protocol::symbol_read::SymbolUnavailableReason;
 use rift_search::sparql::RetrievalSelection;
+use rift_server::SearchRows;
 
 use super::{RiftMcp, ToolFailure, edges::coverage_failure, read_failure};
+use crate::server::ResolvedWorkspace;
+use crate::validation::INDEX_CAPTURE_ATTEMPTS_MAX;
+
+/// One page of a search a query runs, while it is read.
+type RetrievalPage<'read> = Pin<
+    Box<
+        dyn Future<Output = Result<(SearchReadResult, PublicationAgreement), ToolFailure>>
+            + Send
+            + 'read,
+    >,
+>;
 
 impl RiftMcp {
+    /// Runs one search of a query. `compared` is the publication the query compared with
+    /// the tree and compares again once its searches are done; see
+    /// [`RiftMcp::current_search_inputs`].
     pub(super) async fn query_retrieval(
         &self,
         selection: &RetrievalSelection,
+        compared: Option<&ResolvedWorkspace>,
     ) -> Result<Result<(Box<SearchResult>, PublicationAgreement), SearchUnavailable>, ToolFailure>
     {
         let mut request = selection.request.clone();
@@ -31,14 +49,25 @@ impl RiftMcp {
                 };
             }
         }
-        Box::pin(collect_retrieval(request, read_failure, |request| {
-            self.graph_search(request)
-        }))
-        .await
+        // The named type splits the compiler's check for `Send`: a query down to the engine
+        // reads of its search nests deeper than the compiler follows.
+        let read = |request| -> RetrievalPage<'_> {
+            Box::pin(self.graph_search_over(request, SearchRows::Every, compared))
+        };
+        Box::pin(collect_retrieval(request, read_failure, read)).await
     }
 }
 
+/// Most matches of a pattern one query holds as rows. A search that answers one page has no
+/// such bound.
+const PATTERN_MATCHES_MAX: u64 = 200_000;
+
 /// Acquires every page selected by a producer, preserving its retained view and publication.
+///
+/// The pages of an answer without a view must name one revision and one count of hits. When
+/// the tree moves between two of them, the pages are read again from the first, at most
+/// [`INDEX_CAPTURE_ATTEMPTS_MAX`] times in all. More than [`PATTERN_MATCHES_MAX`] matches of
+/// a pattern are refused at the first page.
 pub(crate) async fn collect_retrieval<E, F>(
     mut request: SearchParams,
     map_error: impl Fn(RiftError) -> E,
@@ -51,6 +80,7 @@ where
     request.page = 1;
     let mut held: Option<Box<SearchResult>> = None;
     let mut publication = PublicationAgreement::default();
+    let mut attempts = 1;
     loop {
         let (result, observed) = Box::pin(read(request.clone())).await?;
         if let Err(reason) = publication.join(&observed) {
@@ -65,15 +95,33 @@ where
             SearchReadResult::Unavailable(reason) => return Ok(Err(reason)),
         };
         crate::output::record_warnings(&mut page.warnings);
+        if held.as_deref().is_some_and(|held| tree_moved(held, &page)) {
+            if attempts == INDEX_CAPTURE_ATTEMPTS_MAX {
+                return Err(map_error(moved_failure()));
+            }
+            attempts += 1;
+            held = None;
+            publication = PublicationAgreement::default();
+            request.page = 1;
+            continue;
+        }
         if let Some(reason) = page_failure(&request, &page, held.as_deref()) {
             return Ok(Err(unavailable(reason, page)));
+        }
+        if let Some(failure) = matches_failure(&request, page.pagination.total) {
+            return Err(map_error(failure));
         }
         let next = request
             .page
             .checked_add(1)
             .ok_or_else(|| map_error(coverage_failure()))?;
         let more = next <= page.pagination.pages;
-        if more && (page.view.is_none() || page.results.is_empty()) {
+        let pinned =
+            page.view.is_some() || page.revision.is_some() || publication.evidence().is_some();
+        if more && !pinned {
+            return Err(map_error(unpinned_failure(page.pagination.total)));
+        }
+        if more && page.results.is_empty() {
             return Ok(Err(unavailable(
                 SymbolUnavailableReason::NoResultsFound,
                 page,
@@ -87,6 +135,48 @@ where
         }
         request.page = next;
     }
+}
+
+/// The refusal of a pattern whose `total` matches pass what one query holds. A declaration
+/// answers once however many matches it holds, so a search for symbols has no such bound.
+fn matches_failure(request: &SearchParams, total: u64) -> Option<RiftError> {
+    let bounded = request.pattern.is_some() && request.target != SearchParamsTarget::Symbol;
+    (bounded && total > PATTERN_MATCHES_MAX).then(|| {
+        errors::server::read_invalid()
+            .field("pattern")
+            .violation(format!(
+                "it matches {total} times and one query holds at most {PATTERN_MATCHES_MAX} \
+                 matches; narrow the pattern, or select fewer files with `paths`"
+            ))
+            .error()
+    })
+}
+
+/// Whether `page`, of an answer without a view, was read from another tree than `held`.
+fn tree_moved(held: &SearchResult, page: &SearchResult) -> bool {
+    held.view.is_none()
+        && page.view.is_none()
+        && (page.revision != held.revision || page.pagination.total != held.pagination.total)
+}
+
+/// The failure of a search whose project changed between its pages on every attempt.
+fn moved_failure() -> RiftError {
+    errors::server::read_unavailable()
+        .operation("search")
+        .detail("the project kept changing while the pages of the search were read")
+        .error()
+}
+
+/// The refusal of a comparison whose `total` hits fill several pages: they name no tree
+/// that would show all pages come from the same one.
+fn unpinned_failure(total: u64) -> RiftError {
+    errors::server::read_invalid()
+        .field("change")
+        .violation(format!(
+            "it finds {total} hits and this read holds at most {PAGE_LIMIT_MAX}; select fewer \
+             files with `paths`"
+        ))
+        .error()
 }
 
 /// Why one acquired page cannot join the held ones: it answers another page or another
@@ -215,6 +305,115 @@ mod tests {
             );
         }
     }
+    /// The tree revision of the fixture's `serial`-th state.
+    fn tree(serial: usize) -> String {
+        format!("0123456789abcdef.{serial}")
+    }
+
+    /// What two pages collect when they carry no view and the `read`-th read, from 1, names
+    /// the revision `revision_of` gives it, beside the pages read.
+    async fn collected_without_view(
+        revision_of: impl Fn(usize) -> Option<String>,
+    ) -> (Result<Box<super::SearchResult>, super::RiftError>, Vec<u64>) {
+        let mut pages = Vec::new();
+        let collected = super::collect_retrieval(
+            serde_json::from_value(serde_json::json!({"pattern": "load"})).expect("selection"),
+            |error| error,
+            |request| {
+                pages.push(request.page);
+                let mut page = page_of(3, request.page, 2);
+                page.view = None;
+                page.revision = revision_of(pages.len())
+                    .map(|revision| serde_json::from_value(revision.into()).expect("revision"));
+                std::future::ready(Ok((
+                    super::SearchReadResult::Results(Box::new(page)),
+                    super::PublicationAgreement::Unread,
+                )))
+            },
+        )
+        .await;
+        let answer = collected.map(|held| held.expect("pages without a view answer or fail").0);
+        (answer, pages)
+    }
+
+    /// Pages that name one revision are one answer. A page of another revision starts the
+    /// read again from page 1, and a tree that moves on every attempt fails as a read the
+    /// caller can repeat, never as a search without results.
+    #[tokio::test]
+    async fn pages_without_a_view_answer_from_one_revision() {
+        let moved_once = |read| Some(tree(if read == 1 { 1 } else { 2 }));
+        let (still, still_pages) = collected_without_view(|_| Some(tree(1))).await;
+        let (moved, moved_pages) = collected_without_view(moved_once).await;
+        for (held, revision) in [(still, tree(1)), (moved, tree(2))] {
+            let held = held.expect("an answer from one revision");
+            assert_eq!(held.revision.map(|held| held.to_string()), Some(revision));
+            assert_eq!(held.results.len(), 6);
+        }
+        assert_eq!(still_pages, [1, 2]);
+        assert_eq!(moved_pages, [1, 2, 1, 2]);
+
+        let (answer, pages) = collected_without_view(|read| Some(tree(read))).await;
+        let failure = answer.expect_err("the tree never stood still");
+        assert_eq!(
+            failure.slug(),
+            super::errors::server::read_unavailable::SLUG
+        );
+        assert_eq!(pages, [1, 2, 1, 2, 1, 2]);
+    }
+
+    /// Several pages that name no tree at all are refused with the way to get fewer hits.
+    #[tokio::test]
+    async fn several_pages_naming_no_tree_are_refused() {
+        let (answer, pages) = collected_without_view(|_| None).await;
+        let failure = answer.expect_err("nothing shows the pages belong together");
+        assert_eq!(failure.slug(), super::errors::server::read_invalid::SLUG);
+        assert!(failure.to_string().contains("`paths`"), "{failure}");
+        assert_eq!(pages, [1]);
+    }
+
+    /// What a query collects from a search that answers `total` hits in one page.
+    async fn collected_total(
+        selection: serde_json::Value,
+        total: u64,
+    ) -> Result<Box<super::SearchResult>, super::RiftError> {
+        super::collect_retrieval(
+            serde_json::from_value(selection).expect("selection"),
+            |error| error,
+            |_request| {
+                let mut page = page_of(3, 1, 1);
+                page.pagination.total = total;
+                std::future::ready(Ok((
+                    super::SearchReadResult::Results(Box::new(page)),
+                    super::PublicationAgreement::Unread,
+                )))
+            },
+        )
+        .await
+        .map(|held| held.expect("the search answers or fails").0)
+    }
+
+    /// More matches of a pattern than one query holds are refused with their count and how to
+    /// get fewer. The bound itself still answers, and so does a search for symbols.
+    #[tokio::test]
+    async fn more_matches_than_one_query_holds_are_refused_by_name() {
+        let past = super::PATTERN_MATCHES_MAX + 1;
+        let files = serde_json::json!({"pattern": "load", "target": "file"});
+        let symbols = serde_json::json!({"pattern": "load", "target": "symbol"});
+
+        let failure = collected_total(files.clone(), past)
+            .await
+            .expect_err("the matches pass the bound");
+        assert_eq!(failure.slug(), super::errors::server::read_invalid::SLUG);
+        let message = failure.to_string();
+        for named in ["pattern", &past.to_string(), "narrow the pattern"] {
+            assert!(message.contains(named), "{named}: {message}");
+        }
+        for (selection, total) in [(files, super::PATTERN_MATCHES_MAX), (symbols, past)] {
+            let held = collected_total(selection, total).await.expect("an answer");
+            assert_eq!(held.results.len(), 3);
+        }
+    }
+
     #[tokio::test]
     async fn collection_reads_every_published_page() {
         for (pages, rows) in [(2_u64, 1001_usize), (65, 1), (256, 1)] {

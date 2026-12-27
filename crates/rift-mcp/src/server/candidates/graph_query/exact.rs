@@ -1,6 +1,6 @@
 //! Candidate facts and selected source syntax for remote graph reads.
 use super::super::super::ResolvedWorkspace;
-use super::{RequestDeadline, RiftMcp, edges::coverage_failure, unavailable};
+use super::{RequestDeadline, RiftMcp, edges::coverage_failure, not_served, unavailable};
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolsRequest;
@@ -99,19 +99,32 @@ impl RiftMcp {
             Ok(release) => release,
             Err(reason) => return Ok(Err(unavailable(reason.reason()))),
         };
-        let Some((revision, registry)) = release
-            .filter(|_| configuration.enabled && !query.names_local_graph())
-            .filter(|_| {
-                crate::global::served_release(
-                    context,
-                    &selected_owner.address_namespace(),
-                    registry.as_ref(),
-                    requested_revision,
-                    &configuration.registries,
-                )
-                .is_ok()
-            })
-        else {
+        if !configuration.enabled {
+            return Err(not_served(
+                "facts of released packages and runtimes ([global] enabled is false)",
+            ));
+        }
+        if query.names_local_graph() {
+            return Err(not_served(
+                "facts of a released package or runtime in a query that selects its graph with \
+                 FROM or GRAPH",
+            ));
+        }
+        if crate::global::served_release(
+            context,
+            &selected_owner.address_namespace(),
+            registry.as_ref(),
+            requested_revision,
+            &configuration.registries,
+        )
+        .is_err()
+        {
+            return Err(not_served(
+                "facts of a package that does not come from the registry [global.registries] names \
+                 for its manager",
+            ));
+        }
+        let Some((revision, registry)) = release else {
             return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         };
         let request = candidate_request(&identity, &revision, registry.as_ref());

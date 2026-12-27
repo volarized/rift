@@ -39,11 +39,8 @@ fn cuts(text: &str) -> Vec<usize> {
         .filter(|start| *start < bytes.len())
         .collect::<Vec<_>>();
     let before = |line: usize| &bytes[line.saturating_sub(CUT_KEY_BYTES)..line - 1];
-    let sorts_before = |held: usize, line: usize| {
-        let (held, line) = (before(held), before(line));
-        // Files of equal lines compare all of it at each line, which is fast for equal bytes.
-        held != line && held.iter().rev().lt(line.iter().rev())
-    };
+    let sorts_before =
+        |held: usize, line: usize| sorts_before_backwards(before(held), before(line));
     let mut chosen = Vec::new();
     // The lines no later one sorts after yet, each with whether no earlier line within reach
     // sorts after it or equal to it.
@@ -91,6 +88,21 @@ fn cuts(text: &str) -> Vec<usize> {
         }
     }
     cuts
+}
+
+/// Whether `held`, read backwards, sorts before `line` read backwards.
+///
+/// The bytes before two lines of a repeating text differ far from their ends, if at all, so
+/// blocks that are equal are passed over whole.
+fn sorts_before_backwards(mut held: &[u8], mut line: &[u8]) -> bool {
+    const BLOCK_BYTES: usize = 64;
+    while let Some((held_rest, held_block)) = held.split_last_chunk::<BLOCK_BYTES>()
+        && let Some((line_rest, line_block)) = line.split_last_chunk::<BLOCK_BYTES>()
+        && held_block == line_block
+    {
+        (held, line) = (held_rest, line_rest);
+    }
+    held.iter().rev().lt(line.iter().rev())
 }
 
 /// One stored piece, and how many words it holds.

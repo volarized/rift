@@ -10,7 +10,7 @@ use rift_core::{FileKey, ProjectPath};
 use rift_error::{RiftError, errors};
 use rift_protocol::file_identity::FileIdentity;
 use rift_syntax::{
-    SyntaxDocument, SyntaxFacts, SyntaxLimits, SyntaxProvider, SyntaxSource, registry,
+    HeldTree, SyntaxDocument, SyntaxFacts, SyntaxLimits, SyntaxProvider, SyntaxSource, registry,
 };
 
 use crate::held_trees::{HELD_FILE_BYTES_MIN, HeldSizeReading, HeldTrees};
@@ -77,6 +77,9 @@ pub struct WorkspaceContentCache {
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     held_trees: Arc<Mutex<HeldTrees>>,
     held_size: HeldSizeReading,
+    /// Edited files that were parsed with a tree at hand.
+    #[cfg(test)]
+    pub(crate) edits_through_a_tree: Arc<AtomicU64>,
     build_path_requests: Arc<Mutex<BuildPathRequests>>,
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
@@ -106,6 +109,8 @@ impl Default for WorkspaceContentCache {
             object_bytes: Arc::default(),
             held_trees: Arc::default(),
             held_size: HeldSizeReading::default(),
+            #[cfg(test)]
+            edits_through_a_tree: Arc::default(),
             build_path_requests: Arc::default(),
             entry_count,
             _entry_count_reading: entry_count_reading,
@@ -428,6 +433,10 @@ impl WorkspaceContentCache {
             return provider.analyze(source, limits);
         }
         let mut held = self.held_trees().take(source.path, provider);
+        #[cfg(test)]
+        if !held.is_empty() {
+            self.edits_through_a_tree.fetch_add(1, Ordering::Relaxed);
+        }
         // A file refused under a bound of its facts has a tree too, and the next edit of it
         // parses only what it changes.
         let document = rift_tracing::traced!(
@@ -441,6 +450,29 @@ impl WorkspaceContentCache {
         self.held_size.record(&trees);
         drop(trees);
         document
+    }
+
+    /// Parses a large file nobody edited yet and leaves its tree for the first edit, when no
+    /// tree of it is held and there is room without dropping another. Answers whether it is held.
+    pub(crate) fn hold_ahead(
+        &self,
+        source: SyntaxSource<'_>,
+        provider: &dyn SyntaxProvider,
+        limits: SyntaxLimits,
+    ) -> bool {
+        let bytes = source.text.len();
+        if !is_registered_provider(provider)
+            || !self.held_trees().has_room(source.path, provider, bytes)
+        {
+            return false;
+        }
+        let mut held = HeldTree::default();
+        // The index holds the facts of this text already, and named a refusal.
+        let _ = provider.analyze_held(source, limits, &mut held);
+        let mut trees = self.held_trees();
+        let is_held = trees.hold_ahead(source.path, provider, bytes, held);
+        self.held_size.record(&trees);
+        is_held
     }
 
     fn held_trees(&self) -> MutexGuard<'_, HeldTrees> {

@@ -247,8 +247,10 @@ impl RiftMcp {
     /// symbol has a file before those without, then address.
     ///
     /// The lookups are bounded, not only the output: at most [`EDGES_EXAMINED_MAX`] edges are
-    /// placed by a lookup, in batches of one list each. A lookup in the current tree reads the
-    /// publication of the answer and is always made; any other one ends with `deadline`.
+    /// placed by a lookup, in batches of one list each. In the current tree the edges
+    /// still to show are looked up before the rest of the first list, because most have a
+    /// file. A lookup there reads the publication of the answer and is always made; any other
+    /// one ends with `deadline`.
     /// The edges past that stay listed without a place. Also gives how many edges were
     /// looked up.
     pub(super) async fn edge_group(
@@ -270,7 +272,14 @@ impl RiftMcp {
                 break;
             }
             let mut ordered = PlacedFirst::default();
-            for batch in kind.chunks(SYMBOL_FQDNS_MAX) {
+            // One symbol can fail the lookup of its whole list, so only the first list splits.
+            let (list, later) = kind.split_at(kind.len().min(SYMBOL_FQDNS_MAX));
+            let (first, rest) = list.split_at(if at_hand { wanted.min(list.len()) } else { 0 });
+            let batches = first
+                .chunks(SYMBOL_FQDNS_MAX)
+                .chain(rest.chunks(SYMBOL_FQDNS_MAX))
+                .chain(later.chunks(SYMBOL_FQDNS_MAX));
+            for batch in batches {
                 // The cap decides before any lookup. The publication holds the places in the
                 // current tree; a library waits for the global index, and a Git revision for
                 // an index of its own.

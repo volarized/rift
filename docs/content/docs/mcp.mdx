@@ -237,8 +237,10 @@ tool reads the same comparison without a query.
 
 `:introducedIn`, `:changedIn`, and `:removedIn` name the commits in a local symbol's history.
 `:coChanges` names each symbol changed in the same first-parent commits, and its
-`:commitCount` annotation counts those commits. This query lists the symbols that most
-often change with `load_config`:
+`:commitCount` annotation counts those commits. With a `revision` in `context` they answer the
+history up to that commit, which must be among those
+[`max_revisions`](/docs/developer/configuration#providers) keeps. This query lists the symbols
+that most often change with `load_config`:
 
 ```sparql
 SELECT ?other ?count {
@@ -257,8 +259,11 @@ author, timestamp, revision, and ordered paths. SPARQL chooses which fields to p
 
 `page` starts at 1 and defaults to 1. `max_results` defaults to 10. The response carries
 `total`, `page` and `pages`. A page past the last returns an empty list.
-Keep the same context on later pages. Live files can change between pages, so an entry can
-repeat or be missed. SPARQL `LIMIT` and `OFFSET` bound the result set before paging.
+Read page 1 first, and keep the same query and context on later pages: they continue the answer
+of the latest page 1 of that query. After an indexed file changes, and at the latest 15 minutes
+after page 1, a later page fails with `invalid_request`; read page 1 again. SPARQL `LIMIT` and
+`OFFSET` bound the result set before paging. When several clients page the same query at once,
+add an `ORDER BY` that leaves no two rows equal, so that their pages fit together.
 `ASK` returns a boolean without pagination.
 
 <McpTool name="search" />
@@ -530,7 +535,12 @@ RDF triples for a graph query. `page` and `max_results` select answer rows. `sym
 reads select sources with the same pair at the selected context.
 
 A query answers from the facts the selected analyses established. A read that finds no answer
-reports `no_results_found`.
+reports `no_results_found`. A request that rift doesn't serve, such as one that needs a setting
+that is off, fails with an error that names the reason.
+
+When files change while a query runs, it answers from the changed files. When they keep changing
+until [`readiness_timeout`](/docs/developer/configuration#server) ends, the read fails with
+`temporarily_unavailable`, and the agent can send the same request again.
 
 The proxy returns text by default. Start `rift mcp --output=all` for structured
 results and output schemas. The map then carries both compact text and JSON.
@@ -552,6 +562,10 @@ The server resolves `main` to its commit, and the answer reports that commit, su
 `1f2080e49da12fee4431e6872630509355cd62d1`, so a later read can name the
 same point. Git's `~` ancestry suffix works too, so `revision=HEAD~1` reads the commit
 below `HEAD`. Revision reads use committed source and require a Git repository.
+
+Edges at a revision come from static analysis of the committed files, whatever the worktree
+holds now. They include calls from the project into a dependency or standard library, but not
+the calls inside it.
 
 Use a commit ID to keep later reads at the same committed source. A context that names only
 a worktree follows its live files as they change.

@@ -325,6 +325,171 @@ async fn seeded_call_walk_reads_the_installed_source_of_a_dependency_target() ->
     Ok(())
 }
 
+/// The folder [`recorded_rust_workspace`] installs its dependency in.
+#[cfg(unix)]
+pub(in crate::server::candidates::graph_query) fn recorded_rust_package(
+    cache: &Path,
+) -> std::path::PathBuf {
+    cache.join("registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-1.0.0")
+}
+
+/// An installed file that changes while a query reads it costs the query no row of the
+/// project. It reads again once. When the file then changes again, the query logs that and
+/// leaves out the call between two symbols of the dependency, whose position may be of the
+/// earlier text.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dependency_file_that_changes_under_a_query_costs_no_row() -> TestResult {
+    for (edits, kept) in [(1, 0), (1000, 1)] {
+        let directory = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        recorded_rust_workspace(&root, cache.path(), false)?;
+        std::fs::write(
+            recorded_rust_package(cache.path()).join("edits"),
+            edits.to_string(),
+        )?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+
+        // Half of the time is enough for the first read on a slow machine too.
+        let deadline =
+            crate::server::RequestDeadline::starting(std::time::Duration::from_secs(120));
+        let statement =
+            "SELECT DISTINCT ?target { <rift://symbol/rust/fixture#encode> :calls+ ?target }";
+        let result = crate::server::LIST_DEADLINE
+            .scope(deadline, query(&server, statement.to_owned()))
+            .await?;
+
+        let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+            return Err("bindings".into());
+        };
+        for (target, found) in [
+            ("rift://symbol/rust/fixture#local", true),
+            ("rift://symbol/rust/serde_json/ser#to_string", true),
+            ("rift://symbol/rust/serde_json/ser#helper", kept == 0),
+        ] {
+            let reached = bindings.iter().any(|row| {
+                matches!(
+                    &row["target"],
+                    rift_protocol::query::RdfTerm::Iri { value } if value == target
+                )
+            });
+            assert_eq!(reached, found, "{edits}: {target} in {bindings:?}");
+        }
+        let logged = drain
+            .queued_records()
+            .into_iter()
+            .filter(|record| {
+                record
+                    .message()
+                    .starts_with("installed dependency files changed")
+            })
+            .map(|record| record.fields().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(logged.len(), kept, "{edits}: {logged:?}");
+        assert!(
+            logged
+                .iter()
+                .all(|fields| fields.contains("cargo/serde_json@1.0.0")),
+            "{logged:?}"
+        );
+        server.engine_pool().await.shutdown().await;
+    }
+    Ok(())
+}
+
+/// A walk that reads the source of what it reaches keeps the rows whose source is at hand when
+/// a dependency symbol beside them has none: the re-exported path is no declaration.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dependency_symbol_without_a_source_costs_no_other_row() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    recorded_rust_workspace(&root, cache.path(), false)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let params = QueryParams {
+        context: SymbolNamespace::Local,
+        query: "SELECT DISTINCT ?target ?source { <rift://symbol/rust/fixture#encode> :calls \
+                ?target . ?element :of ?target ; :index 0 ; :source ?source }"
+            .to_owned(),
+        max_results: 100,
+        ..Default::default()
+    };
+    let limits = GraphLimits::default();
+    let deadline = server.request_deadline().await;
+    let (resolved, queries) =
+        Box::pin(server.resolved_graph_queries(&params, None, limits, deadline))
+            .await
+            .map_err(|failure| format!("{failure:?}"))?
+            .map_err(|reason| format!("{reason:?}"))?;
+    let key = query_key(
+        &queries[0],
+        QueryLanguage::Sparql,
+        &resolved.published.reads.served_revision()?,
+        resolved.published.epoch,
+        &params.context,
+    )?;
+    let graphs = Box::pin(server.prepare_graphs(&resolved, queries, limits, deadline, &params))
+        .await
+        .map_err(|failure| format!("{failure:?}"))?
+        .map_err(|reason| format!("{reason:?}"))?;
+    // A recorder hears its own thread alone, and a request evaluates on a worker thread.
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let output = AcquiredGraph::evaluate(
+        graphs,
+        deadline,
+        &QueryCancellation::new(),
+        &server.local_views,
+        (params.page, params.max_results, params.include.clone()),
+        key,
+    )?;
+    let QueryReadResult::Results(result) = output.result else {
+        return Err(format!("expected rows: {:?}", output.result).into());
+    };
+    let logged = drain
+        .queued_records()
+        .into_iter()
+        .filter(|record| {
+            record
+                .message()
+                .starts_with("dependency symbols of a query have no source")
+        })
+        .map(|record| serde_json::from_str::<Value>(record.fields()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0]["symbols"], "1", "{logged:?}");
+    assert_eq!(
+        logged[0]["first"],
+        "rift://symbol/rust/serde_json#to_string"
+    );
+    let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+        return Err("bindings".into());
+    };
+    let rows = bindings
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (target, source) in [
+        ("rift://symbol/rust/fixture#local", "pub fn local() {}"),
+        (
+            "rift://symbol/rust/serde_json/ser#to_string",
+            "pub fn to_string(value: &i32) -> String { helper() }",
+        ),
+    ] {
+        assert!(
+            rows.iter().any(|row| {
+                row["target"]["value"] == target && row["source"]["value"] == source
+            }),
+            "{target}: {rows:?}"
+        );
+    }
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
 /// A Python workspace whose engine places standard-library targets in the bundled stubs,
 /// with no observed runtime to name their release.
 fn unobserved_python_workspace(root: &Path, source: &str) -> TestResult {

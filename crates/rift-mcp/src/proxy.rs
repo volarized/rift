@@ -3629,6 +3629,45 @@ mod tests {
         Ok(())
     }
 
+    /// An answer that runs past its deadline cancels the request it forwarded on the server.
+    #[tokio::test]
+    async fn a_request_forwarded_past_its_deadline_is_cancelled_on_the_server() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+        let (running, upstream_silent) = direct_upstream();
+        {
+            let mut slot = proxy.upstream.lock().await;
+            slot.connected = Some(Upstream {
+                running,
+                generation: 0,
+            });
+            slot.generation_next = 1;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let forward = Box::pin(crate::blocking::answering_until(
+            deadline,
+            proxy.forward(super::list_tools_request(None), |_answer| {
+                None::<ListToolsResult>
+            }),
+        ));
+
+        let answered = tokio::time::timeout(Duration::from_secs(10), forward).await?;
+
+        assert!(answered.is_none(), "the deadline ended the answer");
+        let mut received = tokio::io::BufReader::new(upstream_silent).lines();
+        let request = received.next_line().await?.ok_or("the request")?;
+        let request: serde_json::Value = serde_json::from_str(&request)?;
+        let cancellation = tokio::time::timeout(Duration::from_secs(10), received.next_line());
+        let cancellation = cancellation.await??.ok_or("the cancellation")?;
+        let cancellation: serde_json::Value = serde_json::from_str(&cancellation)?;
+        assert_eq!(cancellation["method"], json!("notifications/cancelled"));
+        assert_eq!(
+            cancellation["params"]["requestId"], request["id"],
+            "{cancellation}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn mirror_skips_an_upstream_without_negotiated_info() {
         let directory = tempfile::tempdir().expect("temporary directory");

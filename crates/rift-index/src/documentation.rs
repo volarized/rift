@@ -39,8 +39,6 @@ pub(crate) struct HeldNotebook {
     outcome: Arc<NotebookOutcome>,
 }
 
-mod retained_size;
-
 #[derive(Clone, Debug)]
 enum NotebookOutcome {
     Decoded(NotebookContent),
@@ -88,6 +86,28 @@ impl DeclarationFiles {
         self.0
             .get(path)
             .map_or(&[], |file| file.examples.as_slice())
+    }
+
+    /// The identity of every declaration of the file at `path`, and how many of them
+    /// `previous` already held.
+    #[cfg(test)]
+    pub(crate) fn kept_from(
+        &self,
+        previous: &Self,
+        path: &CoreProjectPath,
+    ) -> (Vec<Option<rift_protocol::identity::SymbolAddress>>, usize) {
+        let before = &previous.0[path].rows;
+        let rows = &self.0[path].rows;
+        let kept = rows
+            .iter()
+            .flatten()
+            .filter(|row| before.iter().flatten().any(|prior| Arc::ptr_eq(prior, row)))
+            .count();
+        let stated = rows
+            .iter()
+            .map(|row| row.as_ref().map(|row| row.canonical.clone()))
+            .collect();
+        (stated, kept)
     }
 }
 
@@ -199,6 +219,7 @@ pub(crate) fn declarations<'source>(
     // Each record's readable identity is answered once and reused.
     let mut records = Vec::new();
     records.resize_with(semantics.graph().record_count(), || None);
+    let namespace = owner.address_namespace();
     let collect_attachments = matches!(selection, AttachmentSelection::DuringAdmission);
     let mut attachment_sources = collect_attachments.then(Vec::new);
     let mut attachment_candidate_rows = 0_usize;
@@ -206,9 +227,9 @@ pub(crate) fn declarations<'source>(
     let mut carried_files = 0_usize;
     for (path, file) in files {
         let symbols = file.syntax().symbols();
-        let retained = previous
+        let prior = previous.and_then(|previous| previous.0.get(path));
+        let retained = prior
             .filter(|_| semantics.carries_declaration_identities(path))
-            .and_then(|previous| previous.0.get(path))
             .filter(|prior| prior.rows.len() == symbols.len());
         let cached = if let Some(prior) = retained {
             carried_files += 1;
@@ -217,13 +238,17 @@ pub(crate) fn declarations<'source>(
             let language = file.syntax().language().identity_segment();
             let rows = symbols
                 .iter()
-                .map(|symbol| {
+                .enumerate()
+                .map(|(row, symbol)| {
                     let identity = symbol.provider_address(&language, path.as_str());
                     let position = semantics.record_position(&identity)?;
                     records
                         .get_mut(position)?
                         .get_or_insert_with(|| {
-                            ReadableIdentity::at(semantics, position, owner).map(Arc::new)
+                            let prior = prior
+                                .into_iter()
+                                .flat_map(|prior| prior.identities_near(row, symbols.len()));
+                            ReadableIdentity::at(semantics, position, &namespace, prior)
                         })
                         .clone()
                 })
@@ -271,6 +296,25 @@ pub(crate) fn declarations<'source>(
 }
 
 impl FileDeclarations {
+    /// The identities this file had where row `row` of its next `rows` is, counted from the
+    /// start and from the end: the names before an edit keep the one place, and the names
+    /// after it the other.
+    fn identities_near(
+        &self,
+        row: usize,
+        rows: usize,
+    ) -> impl Iterator<Item = &Arc<ReadableIdentity>> {
+        let from_end = self
+            .rows
+            .len()
+            .checked_add(row)
+            .and_then(|place| place.checked_sub(rows));
+        [Some(row), from_end]
+            .into_iter()
+            .flatten()
+            .filter_map(move |place| self.rows.get(place)?.as_ref())
+    }
+
     fn new(
         path: &CoreProjectPath,
         symbols: &[rift_syntax::SyntaxSymbol],
@@ -364,34 +408,43 @@ struct ReadableIdentity {
 }
 
 impl ReadableIdentity {
-    fn at(
+    /// The identity of the record at `position`, in a workspace of `owner`: the one of
+    /// `prior` that states the same, and a new one otherwise.
+    fn at<'prior>(
         semantics: &WorkspaceSemantics,
         position: usize,
-        owner: &rift_protocol::identity::SymbolNamespace,
-    ) -> Option<Self> {
+        owner: &rift_protocol::identity::SymbolAddressNamespace,
+        mut prior: impl Iterator<Item = &'prior Arc<Self>>,
+    ) -> Option<Arc<Self>> {
         let canonical = semantics.readable_identity_at(position)?;
-        let mut owners =
+        let mut member_owners =
             semantics
                 .graph()
                 .record_member_facts(position)
                 .filter_map(|(binding, _)| {
-                    binding.map(|binding| match binding.unit().source_owner() {
-                        Some(owner) => owner.clone(),
-                        None => owner.address_namespace(),
-                    })
+                    binding.map(|binding| binding.unit().source_owner().unwrap_or(owner))
                 });
-        let identity_owner = owners.next()?;
-        if owners.any(|other| other != identity_owner) {
+        let identity_owner = member_owners.next()?;
+        if member_owners.any(|other| other != identity_owner) {
             return None;
         }
-        let symbol = DocumentationSymbol::new(canonical.clone(), identity_owner);
-        let (identity_owner, language) = symbol.scope();
-        Some(Self {
+        let in_workspace = identity_owner == owner;
+        // The language follows from the canonical identity.
+        if let Some(prior) = prior.find(|prior| {
+            prior.canonical == *canonical
+                && prior.owned == in_workspace
+                && prior.symbol.scope().0 == identity_owner
+        }) {
+            return Some(Arc::clone(prior));
+        }
+        let symbol = DocumentationSymbol::new(canonical.clone(), identity_owner.clone());
+        let (_, language) = symbol.scope();
+        Some(Arc::new(Self {
             canonical: canonical.clone(),
             language: Arc::new(language.clone()),
-            owned: *identity_owner == owner.address_namespace(),
+            owned: in_workspace,
             symbol: Arc::new(symbol),
-        })
+        }))
     }
 }
 

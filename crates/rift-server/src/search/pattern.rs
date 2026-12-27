@@ -4,7 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError, TryLockResult};
 
+use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
 use rift_core::ProjectPath;
 use rift_core::line::{line_of, line_starts, without_ending};
 use rift_error::{ErrorContext, ErrorValue, errors};
@@ -19,7 +22,7 @@ use rift_protocol::read::{
 use rift_ranking::{IdentifierMatchClass, Pattern};
 
 use super::{
-    HitPayloads, SelectedPaths, StoreAnswer, build_symbol_hit, includes, order_hits,
+    HitPayloads, SearchRows, SelectedPaths, StoreAnswer, build_symbol_hit, includes, order_hits,
     populate_symbol_lines, text_file_hit_target,
 };
 use crate::file_lines::FileLines;
@@ -195,16 +198,15 @@ impl Verification {
         }
     }
 
-    /// Verifies every selected span of one candidate.
-    fn verify(&mut self, candidate: &Candidate<'_>, pattern: &Pattern) -> Result<(), RiftError> {
-        let spans = candidate.spans();
-        let text = candidate.file.content();
-        let found = spans
-            .into_iter()
-            .flat_map(|span| pattern.matches(text, span));
+    /// Records the matches `found` in one candidate, in their order.
+    fn verified(
+        &mut self,
+        candidate: &Candidate<'_>,
+        found: &[Range<usize>],
+    ) -> Result<(), RiftError> {
         let mut file = FileMatches::new(candidate);
         for matched in found {
-            self.record(&mut file, &matched)?;
+            self.record(&mut file, matched)?;
         }
         Ok(())
     }
@@ -228,6 +230,77 @@ impl Verification {
         }
         Ok(())
     }
+}
+
+/// One candidate's position and the byte ranges of its matches.
+type CandidateMatches = (usize, Vec<Range<usize>>);
+
+/// Held by the one search of the process that matches on several threads.
+static SEVERAL_THREADS: Mutex<()> = Mutex::new(());
+
+/// How many threads of the calling pool match one search's `candidates`, beside its hold on
+/// `several`, which it keeps until they are done: half of them, one at least, and one alone
+/// while another search holds `several`.
+pub(super) fn matching_threads(
+    several: &Mutex<()>,
+    candidates: usize,
+) -> (usize, TryLockResult<MutexGuard<'_, ()>>) {
+    let held = several.try_lock();
+    let threads = if matches!(held, Err(TryLockError::WouldBlock)) {
+        1
+    } else {
+        (rayon::current_num_threads() / 2).clamp(1, candidates.max(1))
+    };
+    (threads, held)
+}
+
+/// The byte ranges of the matches in each candidate that holds one, beside the candidate's
+/// position, in candidate order.
+///
+/// Half of the calling pool's threads look for them, one at least. While another search has
+/// several, one thread does, so two searches leave threads for the reads beside them. Each
+/// thread takes the next candidate when it is done with one.
+/// They read held text alone: the hits, which read values the index builds once and shares,
+/// are built after it by the caller's thread.
+///
+/// # Errors
+///
+/// Returns `read_cancelled` once `stopped` answers true, which is asked before each candidate.
+fn matches_in(
+    candidates: &[Candidate<'_>],
+    pattern: &Pattern,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<CandidateMatches>, RiftError> {
+    let next = AtomicUsize::new(0);
+    let (threads, several) = matching_threads(&SEVERAL_THREADS, candidates.len());
+    let found = (0..threads)
+        .into_par_iter()
+        .map(|_| {
+            let mut found = Vec::new();
+            loop {
+                let position = next.fetch_add(1, Ordering::Relaxed);
+                let Some(candidate) = candidates.get(position) else {
+                    return Ok(found);
+                };
+                if stopped() {
+                    return errors::server::read_cancelled().fail();
+                }
+                let text = candidate.file.content();
+                let matches = candidate
+                    .spans()
+                    .into_iter()
+                    .flat_map(|span| pattern.matches(text, span))
+                    .collect::<Vec<_>>();
+                if !matches.is_empty() {
+                    found.push((position, matches));
+                }
+            }
+        })
+        .collect::<Result<Vec<_>, RiftError>>()?;
+    drop(several);
+    let mut found = found.into_iter().flatten().collect::<Vec<_>>();
+    found.sort_unstable_by_key(|(position, _)| *position);
+    Ok(found)
 }
 
 /// The declaration one `pattern` symbol hit answers for: the file holding it, a project
@@ -387,15 +460,20 @@ impl ReadService {
     /// its first match. A `global` scope verifies no project file: its matches come from
     /// the packages alone, which the caller adds.
     ///
-    /// The caller waits for trigram readiness before selecting the store's rows.
+    /// The caller waits for trigram readiness before selecting the store's rows. An answer
+    /// that carries no selection verifies every held file whole too, and gives the same hits.
+    ///
+    /// The search ends with `read_cancelled` once `stopped` answers true, which it asks
+    /// before each file.
     pub(super) fn search_pattern(
         &self,
-        params: &SearchParams,
+        (params, rows): (&SearchParams, SearchRows),
         pattern: &Pattern,
         store: &StoreAnswer,
+        stopped: &(dyn Fn() -> bool + Sync),
     ) -> Result<SearchResult, RiftError> {
         self.accept_search_revision(params)?;
-        let limit = super::search_page_limit(params)?;
+        let limit = rows.limit(params)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
         let candidates = if params.scope == SearchScope::Global {
             Vec::new()
@@ -403,8 +481,11 @@ impl ReadService {
             self.pattern_candidates(pattern, store.pattern_candidates(), &selected)?
         };
         let mut verification = Verification::new(params.target, HitPayloads::requested(params));
-        for candidate in &candidates {
-            verification.verify(candidate, pattern)?;
+        for (position, found) in matches_in(&candidates, pattern, stopped)? {
+            if stopped() {
+                return errors::server::read_cancelled().fail();
+            }
+            verification.verified(&candidates[position], &found)?;
         }
         let mut results = verification.results;
         let mut warnings = self.warnings();

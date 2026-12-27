@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_history::fixture::{commit_all, git, init};
-use rift_history_store::HeldCommit;
+use rift_history_store::{AnalysisFailure, HeldCommit};
 use rift_index::WorkspaceIndexLimits;
 use rift_protocol::change::ChangeKind;
 use rift_protocol::configuration::{HistoryConfiguration, HistoryStrategy};
@@ -149,11 +149,57 @@ fn a_plan_selects_the_window_newest_first_with_each_first_parent() -> TestResult
         plan.pending()[1].held(),
         HeldCommit {
             base: Some(rev(root, "HEAD~2")?),
-            boundary: false
+            boundary: false,
+            failure: None,
         },
         "the oldest windowed commit is still compared with its parent"
     );
     assert_eq!(plan.keep().len(), 3);
+    Ok(())
+}
+
+/// A commit that failed for a reason that can pass is tried after the ones no fill tried;
+/// one that failed for a lasting reason is not tried again.
+#[test]
+fn a_plan_tries_a_failed_commit_again_only_when_the_reason_can_pass() -> TestResult {
+    let directory = three_commits()?;
+    let root = directory.path();
+    let analysis = analysis(root, &everything())?;
+    let [newest, middle, oldest] = [
+        rev(root, "HEAD")?,
+        rev(root, "HEAD~1")?,
+        rev(root, "HEAD~2")?,
+    ];
+    for (lasting, expected) in [
+        (false, vec![middle.clone(), oldest.clone(), newest.clone()]),
+        (true, vec![middle.clone(), oldest.clone()]),
+    ] {
+        let failure = AnalysisFailure {
+            reason: "an object is missing".to_owned(),
+            lasting,
+        };
+        let held = HeldCommit {
+            base: Some(middle.clone()),
+            boundary: false,
+            failure: Some(failure.clone()),
+        };
+
+        let plan = analysis.plan(&HashMap::from([(newest.clone(), held)]))?;
+
+        let pending: Vec<_> = plan
+            .pending()
+            .iter()
+            .map(|pending| pending.revision().commit_id())
+            .collect();
+        assert_eq!(pending, expected);
+        assert_eq!(plan.owed(), 2);
+        assert_eq!(
+            plan.pending()
+                .get(2)
+                .and_then(super::PendingCommit::failure),
+            (!lasting).then_some(&failure)
+        );
+    }
     Ok(())
 }
 
@@ -177,6 +223,7 @@ fn a_plan_owes_nothing_for_a_commit_held_under_the_same_base() -> TestResult {
         HeldCommit {
             base: None,
             boundary: true,
+            failure: None,
         },
     );
     let replanned = analysis.plan(&stored)?;
@@ -372,10 +419,12 @@ fn a_release_bound_keeps_the_newest_and_counts_the_rest() -> TestResult {
     let compared = HeldCommit {
         base: Some(oldest.clone()),
         boundary: false,
+        failure: None,
     };
     let alone = HeldCommit {
         base: None,
         boundary: true,
+        failure: None,
     };
     assert_eq!(pending, [(newest, compared), (oldest, alone)]);
     assert_eq!(plan.releases_past_bound(), 1);
@@ -440,21 +489,24 @@ fn a_selective_plan_keeps_the_newest_releases_in_version_order() -> TestResult {
                 rev(root, "HEAD")?,
                 HeldCommit {
                     base: Some(rev(root, "HEAD~1")?),
-                    boundary: false
+                    boundary: false,
+                    failure: None,
                 }
             ),
             (
                 rev(root, "HEAD~1")?,
                 HeldCommit {
                     base: Some(rev(root, "HEAD~2")?),
-                    boundary: false
+                    boundary: false,
+                    failure: None,
                 }
             ),
             (
                 rev(root, "HEAD~2")?,
                 HeldCommit {
                     base: None,
-                    boundary: true
+                    boundary: true,
+                    failure: None,
                 }
             ),
         ],
@@ -623,6 +675,33 @@ fn an_analysis_asked_to_stop_answers_nothing() -> TestResult {
 }
 
 #[test]
+fn an_analysis_asks_before_each_file_whether_it_stops() -> TestResult {
+    let directory = three_commits()?;
+    let analysis = analysis(directory.path(), &everything())?;
+    let plan = analysis.plan(&HashMap::new())?;
+    // The second commit edits `src/lib.rs` alone, which each side reads once at least.
+    let pending = &plan.pending()[1];
+    let asked = std::cell::Cell::new(0);
+    let ask = |stop_at: usize| {
+        asked.set(asked.get() + 1);
+        asked.get() == stop_at
+    };
+
+    assert!(analysis.analyze(pending, &|| ask(usize::MAX))?.is_some());
+    let asks = asked.replace(0);
+    assert!(
+        asks >= 4,
+        "before the comparison, before a file of each side, and after it: {asks}"
+    );
+    assert!(
+        analysis.analyze(pending, &|| ask(2))?.is_none(),
+        "a stop before the first file ends the analysis"
+    );
+    assert_eq!(asked.get(), 2, "nothing is read after the stop");
+    Ok(())
+}
+
+#[test]
 fn a_release_compared_with_nothing_writes_its_facts_alone() -> TestResult {
     let directory = three_commits()?;
     git(directory.path(), &["tag", "v1.0.0", "HEAD"]);
@@ -756,7 +835,7 @@ fn a_declaration_moved_unchanged_into_a_new_file_pairs_one_to_one() -> TestResul
 }
 
 #[test]
-fn an_ambiguous_move_keeps_each_unpaired_contribution_incomplete() -> TestResult {
+fn a_move_into_several_files_records_each_declaration_apart() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     init(root);
@@ -776,8 +855,29 @@ fn an_ambiguous_move_keeps_each_unpaired_contribution_incomplete() -> TestResult
         3 * "pub fn travelled() {}\n".len() as u64
     );
     let record = analyzed.record();
-    assert!(record.contributions.is_empty());
-    assert!(!record.complete);
+    let side = |identity: &Option<rift_protocol::change::ChangeIdentity>| {
+        identity.as_ref().map(|identity| path(identity).to_owned())
+    };
+    let rows = record
+        .contributions
+        .iter()
+        .map(|row| {
+            (
+                row.change.kind,
+                side(&row.change.before),
+                side(&row.change.after),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            (ChangeKind::Removed, Some("before.rs".to_owned()), None),
+            (ChangeKind::Added, None, Some("one.rs".to_owned())),
+            (ChangeKind::Added, None, Some("two.rs".to_owned())),
+        ]
+    );
+    assert!(record.complete);
     Ok(())
 }
 

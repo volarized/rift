@@ -250,9 +250,9 @@ fn skill_markdown(form: SkillForm) -> String {
          :max_results 2; :steps ?step . ?step :index ?index; :value ?symbol}} ORDER BY ?flow ?index`\n\
          - Regex: `SELECT ?p {SERVICE :search {?h :pattern \"TODO|FIXME\"; :target \"file\"; :path ?p}}`\n\
          - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-address> :usages ?u}`\n\n\
-         Pass `page` and `max_results` to read another page with the same `context`. Live files can \
-         change between pages, so an entry can repeat or be missed. Use `revision` inside `context` \
-         for committed source.\n\n\
+         Read page 1 first, then pass `page` with the same `query` and `context`: later pages \
+         continue the answer of page 1. When one is refused, read page 1 again. Use `revision` \
+         inside `context` for committed source.\n\n\
          `symbols` shows documentation, up to 5 edges per direction and the \
          first 100 lines of each source by default. Use `sources` for code and `edges` for all edges.\n\n",
     );

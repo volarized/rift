@@ -788,3 +788,45 @@ fn test_python_indentation_past_the_scanner_state_is_too_deep() {
         );
     }
 }
+
+/// The suites the walk for attribute documentation meets are all suites of the tree, and it
+/// enters no expression on its way.
+#[test]
+fn every_suite_is_met_without_entering_expressions() {
+    fn suites(node: Node<'_>, kind: u16, found: &mut Vec<usize>) {
+        if node.kind_id() == kind {
+            found.push(node.id());
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            suites(child, kind, found);
+        }
+    }
+    let kinds = python_kinds();
+    let healthy = "@wrap(lambda one: one)\nclass Shape(Base):\n    size = 1\n    \"\"\"The size.\"\"\"\n    @property\n    def area(self, by=lambda one: one):\n        if self.a and self.b or call(1):\n            return [one for one in self.sizes if one]\n        elif self.size > 1:\n            pass\n        else:\n            self.size = 2\ntry:\n    with open(name) as file:\n        for line in file:\n            while line: line = None\nexcept* OSError as error:\n    raise\nfinally:\n    pass\nmatch shape:\n    case [one, *rest] if one:\n        async def late(): await one\n";
+    let broken = format!("{healthy}call(\nif late:\n    size = 1\n    \"\"\"The size.\"\"\"\n");
+    for source in [healthy, broken.as_str()] {
+        let mut parser = python_parser().expect("the Python grammar");
+        let tree = parser.parse(source, None).expect("a parse");
+        assert_eq!(tree.root_node().has_error(), source != healthy);
+        let mut every = Vec::new();
+        suites(tree.root_node(), kinds.block, &mut every);
+        assert!(!every.is_empty());
+        let mut met = Vec::new();
+        let mut cursor = tree.root_node().walk();
+        loop {
+            let node = cursor.node();
+            if node.kind_id() == kinds.block {
+                met.push(node.id());
+            }
+            let inside = node.parent().is_some_and(|parent| {
+                parent.kind_id() == kinds.expression_statement && !parent.has_error()
+            });
+            assert!(!inside, "{:?} in {source}", node.kind());
+            if !next_around_suites(kinds, &mut cursor) {
+                break;
+            }
+        }
+        assert_eq!(met, every, "{source}");
+    }
+}

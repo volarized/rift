@@ -6,7 +6,10 @@ use rift_error::errors;
 use rift_protocol::read::CommitAuthor;
 
 use crate::lock::{LIVE_LOCK_ATTEMPTS_MAX, lock_live_checked};
-use crate::{CommitRecord, ContributionRecord, HistoryStore, STORE_FOLDER_NAME, StoreLocation};
+use crate::{
+    AnalysisFailure, CommitRecord, ContributionRecord, HeldCommit, HistoryStore, STORE_FOLDER_NAME,
+    StoreLocation, UnanalyzedCommit,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -137,6 +140,83 @@ fn stored_row_counts(connection: &rusqlite::Connection) -> rusqlite::Result<Vec<
             })
         })
         .collect()
+}
+
+/// The commit `id` on `c3`, whose analysis failed for a reason that can pass.
+fn unanalyzed(id: &str, facts: Option<CommitRecord>) -> UnanalyzedCommit {
+    UnanalyzedCommit {
+        id: id.to_owned(),
+        base: Some("c3".to_owned()),
+        boundary: false,
+        failure: AnalysisFailure {
+            reason: "an object is missing".to_owned(),
+            lasting: false,
+        },
+        facts,
+    }
+}
+
+/// The store names an unanalyzed commit with its reason, finds it by message where its facts
+/// are known, and forgets the reason once the commit is analyzed or trimmed.
+#[test]
+fn an_unanalyzed_commit_holds_its_reason_until_it_is_analyzed_or_trimmed() -> TestResult {
+    let folder = tempfile::tempdir()?;
+    let store = filled(folder.path(), "aa")?;
+    let mut filler = store.filler()?.ok_or("no other filler runs")?;
+    let facts = CommitRecord {
+        complete: false,
+        contributions: Vec::new(),
+        ..commit("c4", Some("c3"), 40, "Unreadable parser")
+    };
+    let failed = [unanalyzed("c4", Some(facts)), unanalyzed("c5", None)];
+    let expected = HeldCommit {
+        base: Some("c3".to_owned()),
+        boundary: false,
+        failure: Some(failed[0].failure.clone()),
+    };
+
+    filler.write_unanalyzed(&failed)?;
+
+    let reads = store.reader().connect()?;
+    let held = reads.held()?;
+    assert_eq!(held.len(), 5);
+    assert_eq!(held["c3"].failure, None);
+    for id in ["c4", "c5"] {
+        assert_eq!(held[id], expected);
+        assert_eq!(reads.unanalyzed(id)?.as_ref(), Some(&expected));
+    }
+    assert_eq!(reads.unanalyzed("c3")?, None);
+    assert_eq!(reads.search_messages("Unreadable")?, ["c4"]);
+    assert!(!reads.commit("c4")?.ok_or("c4 has its facts")?.complete);
+    assert!(reads.commit("c5")?.is_none(), "no fact is known of c5");
+
+    filler.write_batch(&[commit("c4", Some("c3"), 40, "Readable parser")])?;
+    assert_eq!(reads.unanalyzed("c4")?, None);
+    assert_eq!(reads.held()?["c4"].failure, None);
+    assert!(reads.search_messages("Unreadable")?.is_empty());
+
+    filler.trim(&["c3".to_owned()].into_iter().collect())?;
+    assert_eq!(reads.held()?.into_keys().collect::<Vec<_>>(), ["c3"]);
+    Ok(())
+}
+
+/// A sync that analyzes every commit again and finds an object gone takes nothing from the
+/// comparison the store holds.
+#[test]
+fn a_later_failure_keeps_the_comparison_the_store_holds() -> TestResult {
+    let folder = tempfile::tempdir()?;
+    let store = filled(folder.path(), "aa")?;
+    let mut filler = store.filler()?.ok_or("no other filler runs")?;
+    let analyzed = commit("c4", Some("c3"), 40, "Readable parser");
+    filler.write_batch(std::slice::from_ref(&analyzed))?;
+
+    filler.write_unanalyzed(&[unanalyzed("c4", None)])?;
+
+    let reads = store.reader().connect()?;
+    assert_eq!(reads.unanalyzed("c4")?, None);
+    let held = reads.commit("c4")?.ok_or("c4 stays")?;
+    assert_captured(&reads, &held, &analyzed.contributions)?;
+    Ok(())
 }
 
 #[test]
@@ -409,6 +489,14 @@ fn changed_declarations_are_selected_by_owner_and_path() -> TestResult {
         "src/lib.rs",
     )?;
     assert_eq!(records, vec![changed("src/lib.rs", Some("a"), Some("b"))]);
+    let everywhere = reads.contribution_changes_of(
+        &commit,
+        &rift_protocol::identity::SymbolAddress::parse("rift://symbol/rust/app/parse")?,
+    )?;
+    assert_eq!(
+        everywhere,
+        ["src/lib.rs", "a.rs", "b.rs"].map(|path| changed(path, Some("a"), Some("b")))
+    );
     Ok(())
 }
 

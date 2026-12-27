@@ -56,6 +56,8 @@ pub use rift_analysis::{
 };
 pub use rift_error::RiftError;
 pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, UnindexedRows};
+#[cfg(any(test, feature = "fixtures"))]
+pub use workspace::objects_assembled;
 pub use workspace::{
     GraphLayer, IndexedFile, PreparationProgress, ReadableSymbol, SnapshotDocumentation,
     SymbolMatch, TextSourceFile, TreeCapture, WorkspaceBase, WorkspaceIndex, WorkspaceIndexLimits,

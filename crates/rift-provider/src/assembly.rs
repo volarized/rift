@@ -54,7 +54,7 @@ impl PresentationDisagreement {
 }
 
 /// Readable symbol assembled from one normalized record.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AssembledSymbol {
     index_revision: IndexRevision,
     identity: Option<SymbolAddress>,
@@ -66,24 +66,7 @@ pub struct AssembledSymbol {
     references: Vec<crate::NormalizedReference>,
     edges: Vec<crate::NormalizedEdge>,
     namespaced: Vec<(ProviderId, Extensions)>,
-    namespaced_material_bytes: usize,
     disagreements: Vec<PresentationDisagreement>,
-}
-
-impl PartialEq for AssembledSymbol {
-    fn eq(&self, other: &Self) -> bool {
-        self.index_revision == other.index_revision
-            && self.identity == other.identity
-            && self.resolution == other.resolution
-            && self.contributions == other.contributions
-            && self.facts == other.facts
-            && self.origin == other.origin
-            && self.container == other.container
-            && self.references == other.references
-            && self.edges == other.edges
-            && self.namespaced == other.namespaced
-            && self.disagreements == other.disagreements
-    }
 }
 
 impl AssembledSymbol {
@@ -239,32 +222,35 @@ fn wire_symbol_origin(origin: &ContributionOrigin) -> SymbolOrigin {
 /// [`SymbolAssembler::assemble_from`] then reads the references and edges of the record's
 /// own Contributions.
 #[derive(Debug)]
-pub struct AssemblySources<'graph> {
-    references: BTreeMap<&'graph ContributionKey, Vec<usize>>,
-    edges: BTreeMap<&'graph ContributionKey, Vec<usize>>,
+pub struct AssemblySources {
+    references: BTreeMap<ContributionKey, Vec<usize>>,
+    edges: BTreeMap<ContributionKey, Vec<usize>>,
 }
 
-impl<'graph> AssemblySources<'graph> {
+impl AssemblySources {
     /// Reads every reference and edge of `graph` once.
     #[must_use]
-    pub fn new(graph: &'graph NormalizedGraph) -> Self {
+    pub fn new(graph: &NormalizedGraph) -> Self {
         let mut references: BTreeMap<_, Vec<usize>> = BTreeMap::new();
         for (position, reference) in graph.references().iter().enumerate() {
             references
-                .entry(reference.source())
+                .entry(reference.source().clone())
                 .or_default()
                 .push(position);
         }
         let mut edges: BTreeMap<_, Vec<usize>> = BTreeMap::new();
         for (position, edge) in graph.edges().iter().enumerate() {
-            edges.entry(edge.source()).or_default().push(position);
+            edges
+                .entry(edge.source().clone())
+                .or_default()
+                .push(position);
         }
         Self { references, edges }
     }
 
     /// Positions the Contributions of `record` supply, in graph order.
     fn positions(
-        by_source: &BTreeMap<&'graph ContributionKey, Vec<usize>>,
+        by_source: &BTreeMap<ContributionKey, Vec<usize>>,
         record: &SymbolRecord,
     ) -> Vec<usize> {
         let mut positions: Vec<usize> = record
@@ -329,9 +315,9 @@ impl RankedMember<'_> {
 pub struct SymbolAssembler;
 
 #[derive(Clone, Copy)]
-enum AssemblyRelationships<'graph, 'sources> {
+enum AssemblyRelationships<'sources> {
     Scan,
-    Indexed(&'sources AssemblySources<'graph>),
+    Indexed(&'sources AssemblySources),
     Omit,
 }
 
@@ -360,7 +346,7 @@ impl SymbolAssembler {
     #[must_use]
     pub fn assemble_from(
         graph: &NormalizedGraph,
-        sources: &AssemblySources<'_>,
+        sources: &AssemblySources,
         record: &SymbolRecord,
         precedence: &[ProviderId],
     ) -> Option<AssembledSymbol> {
@@ -449,7 +435,7 @@ impl SymbolAssembler {
         graph: &NormalizedGraph,
         record: &SymbolRecord,
         precedence: &[ProviderId],
-        relationships_to_read: AssemblyRelationships<'_, '_>,
+        relationships_to_read: AssemblyRelationships<'_>,
     ) -> Option<AssembledSymbol> {
         if record.index_revision() != graph.index_revision() {
             return None;
@@ -561,9 +547,6 @@ fn presented(
             selected_container,
         )
     });
-    let namespaced_material_bytes = contributions.iter().fold(0usize, |bytes, (_, value)| {
-        bytes.saturating_add(value.namespaced_material_bytes())
-    });
     let namespaced = contributions
         .iter()
         .map(|(key, contribution)| {
@@ -584,7 +567,6 @@ fn presented(
         references,
         edges,
         namespaced,
-        namespaced_material_bytes,
         disagreements,
     })
 }
@@ -592,7 +574,7 @@ fn presented(
 fn relationships(
     graph: &NormalizedGraph,
     record: &SymbolRecord,
-    relationships_to_read: AssemblyRelationships<'_, '_>,
+    relationships_to_read: AssemblyRelationships<'_>,
     contributions: &[(u8, &Contribution)],
 ) -> (Vec<crate::NormalizedReference>, Vec<crate::NormalizedEdge>) {
     match relationships_to_read {
@@ -798,88 +780,6 @@ fn retain_difference(
 ) {
     if differs {
         disagreements.insert((key.clone(), field));
-    }
-}
-
-impl get_size2::GetSize for PresentationDisagreement {
-    fn get_size(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
-    }
-
-    fn get_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (heap, tracker) = get_size2::GetSize::get_heap_size_with_tracker(self, tracker);
-        (std::mem::size_of::<Self>().saturating_add(heap), tracker)
-    }
-
-    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(
-        &self,
-        mut tracker: T,
-    ) -> (usize, T) {
-        let mut bytes: usize = 0;
-        let (field, next) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.contribution, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        (bytes, tracker)
-    }
-}
-
-impl get_size2::GetSize for AssembledSymbol {
-    fn get_size(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
-    }
-
-    fn get_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (heap, tracker) = get_size2::GetSize::get_heap_size_with_tracker(self, tracker);
-        (std::mem::size_of::<Self>().saturating_add(heap), tracker)
-    }
-
-    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(
-        &self,
-        mut tracker: T,
-    ) -> (usize, T) {
-        let mut bytes: usize = 0;
-        let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.identity, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.contributions, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.facts, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.origin, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.container, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.references, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(&self.edges, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        bytes = bytes
-            .saturating_add(self.namespaced_material_bytes)
-            .saturating_add(
-                self.namespaced
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(ProviderId, Extensions)>()),
-            );
-        for (provider, _) in &self.namespaced {
-            let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(provider, tracker);
-            bytes = bytes.saturating_add(field);
-            tracker = next;
-        }
-        let (field, next) =
-            get_size2::GetSize::get_heap_size_with_tracker(&self.disagreements, tracker);
-        bytes = bytes.saturating_add(field);
-        tracker = next;
-        (bytes, tracker)
     }
 }
 
@@ -1544,36 +1444,7 @@ mod tests {
         assert!(assembled.facts().is_none());
         assert!(!graph.record_assembles_facts(0));
         assert_eq!(assembled.namespaced(), &[(provider("git"), namespaced)]);
-        let bytes = get_size2::GetSize::get_heap_size(&assembled);
-        assert!(bytes > 0 && bytes < usize::MAX);
         assert_eq!(assembled.clone(), assembled);
-    }
-
-    /// A retained disagreement owns only its contribution key: the field it names holds no
-    /// heap, so the disagreement and its key measure the same.
-    #[test]
-    fn a_presentation_disagreement_measures_its_contribution_key() {
-        use get_size2::GetSize as _;
-
-        let graph = graph();
-        let record = graph
-            .records()
-            .iter()
-            .find(|record| record.identity().is_some())
-            .expect("established record");
-        let assembled =
-            SymbolAssembler::assemble(&graph, record, &[provider("lsp")]).expect("symbol");
-        let disagreements = assembled.disagreements();
-        assert!(!disagreements.is_empty());
-        for disagreement in disagreements {
-            let key = disagreement.contribution().get_heap_size();
-            assert!(key > 0);
-            assert_eq!(disagreement.get_heap_size(), key);
-            assert_eq!(
-                disagreement.get_size(),
-                std::mem::size_of_val(disagreement) + key
-            );
-        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ use rift_protocol::read::{
 };
 use rift_ranking::{ParsedQuery, QueryPhase};
 
-use super::{parsed_query, required_query, search_page_limit};
+use super::{SearchRows, parsed_query, required_query};
 use crate::history::StoredHistory;
 use crate::read::{ReadService, RiftError, page};
 
@@ -87,12 +87,25 @@ impl ReadService {
     /// parser; `unsupported` when `[providers.history]` is disabled or no history store is
     /// attached; and the store fault when the store cannot be read.
     pub fn search_commits(&self, params: &SearchParams) -> Result<SearchResult, RiftError> {
+        self.search_commit_rows(params, SearchRows::Page)
+    }
+
+    /// Searches as [`Self::search_commits`] does, and answers with the hits `rows` selects.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusals of [`Self::search_commits`].
+    pub fn search_commit_rows(
+        &self,
+        params: &SearchParams,
+        rows: SearchRows,
+    ) -> Result<SearchResult, RiftError> {
         if let Some(conflict) = commit_conflict(params) {
             return conflict.fail();
         }
         self.accept_revision(params.revision.as_ref())?;
         let query = required_query(params)?;
-        let limit = search_page_limit(params)?;
+        let limit = rows.limit(params)?;
         let parsed = parsed_query(query)?;
         let stored = self.commit_store()?;
         let reads = stored.connect()?;

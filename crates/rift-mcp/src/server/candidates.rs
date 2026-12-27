@@ -1,6 +1,8 @@
 mod graph_query;
 pub(crate) use graph_query::EngineInventoryCache;
-pub(crate) use graph_query::{QueryPageOptions, query_page, retrieval::collect_retrieval};
+pub(crate) use graph_query::{
+    QueryPageOptions, page_not_kept, query_page, retrieval::collect_retrieval,
+};
 mod symbol;
 
 use std::sync::{Arc, Mutex};
@@ -10,7 +12,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::{ReadWarning, SearchParams};
 use rift_protocol::symbol_read::CapturedView;
-use rift_server::SearchCandidateInputs;
+use rift_server::{SearchCandidateInputs, SearchRows};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, MetaObject};
 
@@ -143,19 +145,37 @@ fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
 }
 
 impl RiftMcp {
+    /// Answers a ranked text search from the candidates it captures or the view it names,
+    /// with the package publication those candidates were read at; `None` for any other
+    /// search. The publication comes from the answer itself: another search may release the
+    /// retained rows before this one returns. `compared` is the publication the query of this
+    /// search compared with the tree and compares again after its searches.
     pub(in crate::server) async fn captured_query(
         &self,
         params: &SearchParams,
-    ) -> Result<Option<rift_protocol::search_read::SearchReadResult>, ToolFailure> {
+        rows: SearchRows,
+        compared: Option<&super::ResolvedWorkspace>,
+    ) -> Result<
+        Option<(
+            rift_protocol::search_read::SearchReadResult,
+            PublicationAgreement,
+        )>,
+        ToolFailure,
+    > {
+        use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
         use rift_protocol::symbol_read::SymbolUnavailableReason;
-        let unavailable = |reason, view| {
-            rift_protocol::search_read::SearchReadResult::Unavailable(
-                rift_protocol::search_read::SearchUnavailable::Unavailable {
-                    reason,
-                    view,
-                    warnings: Vec::new(),
-                },
+        let unread = |answer| {
+            (
+                SearchReadResult::Unavailable(answer),
+                PublicationAgreement::Unread,
             )
+        };
+        let unavailable = |reason, view| {
+            unread(SearchUnavailable::Unavailable {
+                reason,
+                view,
+                warnings: Vec::new(),
+            })
         };
         if params.traversal.is_some()
             || params.pattern.is_some()
@@ -205,17 +225,14 @@ impl RiftMcp {
         .cloned()
         .ok_or_else(|| super::candidates::unavailable("candidate request is not an object"))?;
         let captured = self
-            .search_candidates_request(
+            .search_candidates_over(
                 CallToolRequestParams::new("search_candidates").with_arguments(arguments),
+                compared,
             )
             .await?;
         let captured = match captured {
             SearchCandidateResult::Captured(answer) => *answer,
-            SearchCandidateResult::Unavailable(answer) => {
-                return Ok(Some(
-                    rift_protocol::search_read::SearchReadResult::Unavailable(answer),
-                ));
-            }
+            SearchCandidateResult::Unavailable(answer) => return Ok(Some(unread(answer))),
         };
         let mut pools = vec![crate::global::candidates::SearchCandidatePool {
             backend: "local".to_owned(),
@@ -227,11 +244,16 @@ impl RiftMcp {
             inputs: captured.inputs,
         }];
         pools.extend(captured.global);
-        Self::merge_captured_query(params, &captured.ranking, captured.view, &pools).map(Some)
+        let answer =
+            Self::merge_captured_query(params, rows, &captured.ranking, captured.view, &pools)?;
+        let publication =
+            crate::global::candidates::captured_publication(&pools).map_err(read_failure)?;
+        Ok(Some((answer, publication)))
     }
 
     fn merge_captured_query(
         params: &SearchParams,
+        rows: SearchRows,
         ranking: &rift_protocol::configuration::RankingConfiguration,
         view: CapturedView,
         pools: &[crate::global::candidates::SearchCandidatePool],
@@ -242,40 +264,13 @@ impl RiftMcp {
             ranking.history_weight,
         )
         .map_err(read_failure)?;
-        let mut result = crate::global::candidates::merge_candidate_pools(params, pools, weights)
-            .map_err(read_failure)?;
+        let mut result =
+            crate::global::candidates::merge_candidate_rows(params, rows, pools, weights)
+                .map_err(read_failure)?;
         result.view = Some(view);
         Ok(rift_protocol::search_read::SearchReadResult::Results(
             Box::new(result),
         ))
-    }
-
-    pub(super) fn retrieval_publication(
-        &self,
-        result: &rift_protocol::read::SearchResult,
-    ) -> Result<PublicationAgreement, ToolFailure> {
-        let Some(view) = &result.view else {
-            return Ok(PublicationAgreement::Unread);
-        };
-        let Some(saved) = self.candidate_responses.read_used(view.id.as_str(), |row| {
-            serde_json::from_slice::<SavedResponse>(&row.bytes)
-        }) else {
-            return Err(read_failure(crate::global::publication_failure(
-                rift_protocol::context::SelectionUnavailable::NoResultsFound,
-            )));
-        };
-        let saved = saved.map_err(transport_failure)?;
-        let Some(global) = saved.response.global else {
-            return Ok(PublicationAgreement::Unread);
-        };
-        global
-            .publication
-            .map(PublicationAgreement::Read)
-            .ok_or_else(|| {
-                read_failure(crate::global::publication_failure(
-                    rift_protocol::context::SelectionUnavailable::NoResultsFound,
-                ))
-            })
     }
 
     async fn current_captured_read<Answer>(
@@ -356,6 +351,18 @@ impl RiftMcp {
         &self,
         request: CallToolRequestParams,
     ) -> Result<SearchCandidateResult, ToolFailure> {
+        Box::pin(self.search_candidates_over(request, None)).await
+    }
+
+    /// [`Self::search_candidates_request`] over the publication `compared`; see
+    /// [`RiftMcp::current_search_inputs`].
+    ///
+    /// A search that can ask the global index compares the tree itself before it asks.
+    async fn search_candidates_over(
+        &self,
+        request: CallToolRequestParams,
+        compared: Option<&super::ResolvedWorkspace>,
+    ) -> Result<SearchCandidateResult, ToolFailure> {
         let arguments = request.arguments.unwrap_or_default();
         crate::proxy::encode_bounded(&arguments, BYTES_MAX).map_err(transport_failure)?;
         let requested: SearchCandidateRequest =
@@ -375,8 +382,10 @@ impl RiftMcp {
             return self.held_candidates(views, &requested.params, view, SystemTime::now());
         }
         validate_candidate_query(&requested.params)?;
-        let (resolved, ranking, references, deadline) =
-            self.current_search_inputs(&requested.params).await?;
+        let compared = compared.filter(|_| requested.params.scope.is_project());
+        let (resolved, ranking, references, deadline) = self
+            .current_search_inputs(&requested.params, compared)
+            .await?;
         let answer = ranking.answer;
         let warnings = ranking.warnings;
         let params = requested.params.clone();
@@ -753,6 +762,96 @@ mod captured_search_startup_tests {
                 }
             )
         ));
+        Ok(())
+    }
+
+    /// The store holds the rows of one search, so the second search releases those of the
+    /// first before its caller has the answer.
+    #[tokio::test]
+    async fn a_search_answers_when_another_one_releases_its_rows()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rift_protocol::context::PublicationAgreement;
+        use rift_protocol::search_read::SearchReadResult;
+        use rift_protocol::symbol_read::SymbolUnavailableReason;
+
+        let directory = tempfile::tempdir()?;
+        super::super::hermetic_workspace(directory.path(), "[search.query]\nretained_views = 1\n")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='captured_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon() {}\npub fn lantern() {}\n",
+        )?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, super::super::WorkspaceIndexLimits::default()).await?;
+        let mut answers = Vec::new();
+        for query in ["beacon", "lantern"] {
+            let params: SearchParams =
+                serde_json::from_value(serde_json::json!({"query": query, "scope": "local"}))?;
+            let answer = server
+                .captured_query(&params, rift_server::SearchRows::Page, None)
+                .await
+                .map_err(|failure| format!("{failure:?}"))?
+                .ok_or("ranked text is captured")?;
+            answers.push(answer);
+        }
+        let mut views = Vec::new();
+        for (answer, publication) in answers {
+            let SearchReadResult::Results(page) = answer else {
+                return Err("each search must answer its hits".into());
+            };
+            assert!(!page.results.is_empty());
+            assert!(matches!(publication, PublicationAgreement::Unread));
+            views.push(page.view.ok_or("a captured search names its view")?);
+        }
+        assert_eq!(
+            server
+                .candidate_responses
+                .missing_reason(views[0].id.as_str()),
+            SymbolUnavailableReason::ViewExpired,
+            "the second search released the rows of the first"
+        );
+        Ok(())
+    }
+
+    /// A query reads every hit of a ranked search at once, so no later page has to come from
+    /// the retained rows.
+    #[tokio::test]
+    async fn a_query_reads_every_hit_of_a_ranked_search_at_once()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rift_protocol::search_read::SearchReadResult;
+        use rift_server::SearchRows;
+
+        let directory = tempfile::tempdir()?;
+        super::super::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='captured_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon_first() {}\npub fn beacon_second() {}\n",
+        )?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, super::super::WorkspaceIndexLimits::default()).await?;
+        let params: SearchParams = serde_json::from_value(serde_json::json!({
+            "query": "beacon", "scope": "local", "target": "symbol", "max_results": 1
+        }))?;
+        for (rows, held, pages) in [(SearchRows::Page, 1, 2), (SearchRows::Every, 2, 1)] {
+            let (answer, _) = server
+                .graph_search_over(params.clone(), rows, None)
+                .await
+                .map_err(|failure| format!("{failure:?}"))?;
+            let SearchReadResult::Results(page) = answer else {
+                return Err("the search must answer its hits".into());
+            };
+            assert_eq!(page.results.len(), held, "{rows:?}");
+            assert_eq!(page.pagination.pages, pages, "{rows:?}");
+        }
         Ok(())
     }
 

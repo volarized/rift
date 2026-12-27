@@ -31,6 +31,9 @@ pub(crate) struct RevisionFiles;
 type CommittedBytes<'read> =
     dyn FnMut(&TreeFile, usize) -> Result<Option<Vec<u8>>, RiftError> + 'read;
 
+/// Whether a build reads the listed path as one of its sources.
+type PathSelection<'read> = dyn Fn(&str) -> bool + 'read;
+
 type TreeLookup<'read> = dyn Fn(&str) -> Option<TreeFile> + 'read;
 
 /// How a build that lists only a part of a tree reads its other files and folders.
@@ -336,7 +339,7 @@ impl WorkspaceIndex {
             (&listed, None, None, false),
             limits,
             (text_inclusion, languages),
-            selection,
+            (selection, &|| false),
             read,
             (cache, documentation),
         )
@@ -356,6 +359,7 @@ impl WorkspaceIndex {
         ),
         cache: crate::WorkspaceContentCache,
         selection: &dyn Fn(&str) -> bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RiftError> {
         let repository = selected.repository();
         let visible = RevisionPaths::build(repository.root(), visibility)?;
@@ -377,7 +381,7 @@ impl WorkspaceIndex {
             ),
             limits,
             (text_inclusion, languages),
-            selection,
+            (selection, cancelled),
             &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
             (cache, crate::SnapshotDocumentation::Collected),
         )
@@ -396,7 +400,7 @@ impl WorkspaceIndex {
             &rift_core::TextFileInclusion,
             &rift_core::LanguageFileSelections,
         ),
-        selection: &dyn Fn(&str) -> bool,
+        (selection, cancelled): (&PathSelection<'_>, &dyn Fn() -> bool),
         read: &mut CommittedBytes<'_>,
         (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
     ) -> Result<Self, RiftError> {
@@ -443,6 +447,7 @@ impl WorkspaceIndex {
                 if !attempted.insert(tree_file.path().to_owned()) {
                     continue;
                 }
+                refuse_cancelled(cancelled)?;
                 hold_revision_file(
                     &mut contents,
                     (&mut catalog_bytes, 0),
@@ -459,10 +464,15 @@ impl WorkspaceIndex {
                     },
                 )?;
             }
+            refuse_cancelled(cancelled)?;
             let requested = contents.module_source_paths(
                 &owner,
                 limits,
-                (&|path| lookup(path).is_some(), &names),
+                // The walk asks for one path or folder after another on this thread, so a
+                // caller that pauses its build pauses here too.
+                (&|path| !cancelled() && lookup(path).is_some(), &|folder| {
+                    refuse_cancelled(cancelled).and_then(|()| names(folder))
+                }),
                 &selected,
             )?;
             pending.extend(requested.iter().filter_map(|path| {
@@ -474,6 +484,7 @@ impl WorkspaceIndex {
                 break;
             }
         }
+        refuse_cancelled(cancelled)?;
         if let Some(states) = states {
             contents.capture_committed_build_paths(&root, limits, &cache, states)?;
         }
@@ -493,6 +504,16 @@ impl WorkspaceIndex {
             ),
             (None, documentation, &|| false),
         )
+    }
+}
+
+/// Ends a build its caller cancelled. A caller that gives way to other work pauses inside
+/// `cancelled`.
+fn refuse_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), RiftError> {
+    if cancelled() {
+        errors::index::workspace_cancelled().fail()
+    } else {
+        Ok(())
     }
 }
 
@@ -1051,6 +1072,54 @@ path = "src/lib.rs"
             "capture selected declaration and module context",
         );
         directory
+    }
+
+    /// A build of one selected file asks its caller before each file of its context and in
+    /// the walk over the modules too, and ends once an answer cancels it.
+    #[test]
+    fn a_selected_build_asks_between_the_files_of_its_context() {
+        let directory = committed_module_workspace();
+        let (repository, head) = open_head(directory.path());
+        let selected = repository
+            .select_source(rift_history::GitSourceState::Commit(head), None)
+            .expect("selected commit");
+        let listed = selected
+            .files(&|path| path == "src/from.rs")
+            .expect("one changed file");
+        let build = |cancelled: &dyn Fn() -> bool| {
+            WorkspaceIndex::at_source_selection(
+                &selected,
+                WorkspaceIndexLimits::default(),
+                (&listed, &SourceVisibility::default()),
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                crate::WorkspaceContentCache::default(),
+                &|path| path == "src/from.rs",
+                cancelled,
+            )
+        };
+        let asked = std::cell::Cell::new(0_usize);
+        build(&|| {
+            asked.set(asked.get() + 1);
+            false
+        })
+        .expect("a build nobody cancels");
+        let steps = asked.get();
+        assert!(
+            steps > 3,
+            "a selected file, its context and a walk: {steps}"
+        );
+        for last in 1..steps {
+            asked.set(0);
+            let error = build(&|| {
+                asked.set(asked.get() + 1);
+                asked.get() > last
+            })
+            .expect_err("a cancelled build");
+            assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
+        }
     }
 
     #[test]

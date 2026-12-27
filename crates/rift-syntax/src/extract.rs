@@ -168,6 +168,12 @@ impl<'tree> Visits<'tree> {
         }
     }
 
+    /// The visited syntax elements of one grammar kind, in source order.
+    pub(crate) fn of_kind(&self, kind: u16) -> impl Iterator<Item = Node<'tree>> {
+        let elements = self.syntax_elements.iter().copied();
+        elements.filter(move |element| element.kind_id() == kind)
+    }
+
     /// The visited syntax element at `index`.
     fn visited(&self, index: usize) -> Visited<'_, 'tree> {
         Visited {

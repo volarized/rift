@@ -1,10 +1,7 @@
-use std::{collections::BTreeMap, fs, sync::Arc};
+use std::{collections::BTreeMap, fs};
 
-use get_size2::{GetSize, StandardTracker};
-
-use super::super::{
-    SourceVisibility, SymbolDeclarations, TextFileInclusion, WorkspaceIndex, WorkspaceIndexLimits,
-};
+use super::super::overlay::objects_assembled;
+use super::super::{SourceVisibility, TextFileInclusion, WorkspaceIndex, WorkspaceIndexLimits};
 
 #[test]
 fn captured_symbol_material_keeps_source_graph_and_binding_facts() {
@@ -44,8 +41,6 @@ fn captured_symbol_material_keeps_source_graph_and_binding_facts() {
     assert_eq!(total, 1);
     assert_eq!(bindings[0].symbol.item_range, matched.symbol.item_range);
     let path = matched.file.path().clone();
-    assert!(view.retained_material_bytes() > matched.file.source().len());
-    assert_ne!(view.retained_material_bytes(), usize::MAX);
     drop(index);
     fs::remove_file(root.path().join("lib.rs")).expect("remove live source");
     assert_eq!(
@@ -57,62 +52,6 @@ fn captured_symbol_material_keeps_source_graph_and_binding_facts() {
             .expect("retained object")
             .is_some()
     );
-}
-
-#[test]
-fn captured_symbol_material_charges_shared_generation_once() {
-    let root = tempfile::tempdir().expect("workspace");
-    let index = WorkspaceIndex::build(
-        root.path(),
-        WorkspaceIndexLimits::default(),
-        &SourceVisibility::default(),
-        &TextFileInclusion::default(),
-    )
-    .expect("empty index");
-    let before = super::retained_size::MEASUREMENTS.get();
-    let view = index.symbol_view().expect("captured material");
-    assert_eq!(super::retained_size::MEASUREMENTS.get(), before + 1);
-    let charge = view.retained_material_bytes();
-    for _ in 0..256 {
-        assert_eq!(view.retained_material_bytes(), charge);
-        assert!(Arc::ptr_eq(
-            &view,
-            &index.symbol_view().expect("same captured material")
-        ));
-    }
-    assert_eq!(super::retained_size::MEASUREMENTS.get(), before + 1);
-    assert!(Arc::ptr_eq(
-        &view,
-        &index.symbol_view().expect("same publication")
-    ));
-    let (one, _) = view.get_heap_size_with_tracker(StandardTracker::default());
-    let pair = (Arc::clone(&view), Arc::clone(&view));
-    let (two, _) = pair.get_heap_size_with_tracker(StandardTracker::default());
-    assert!(one > 0);
-    assert_eq!(one, two);
-    assert_ne!(view.retained_material_bytes(), usize::MAX);
-}
-
-#[test]
-#[ignore = "manual retained material measurement"]
-fn captured_symbol_material_measures_existing_workspace() {
-    let root = std::env::var_os("RIFT_RETAINED_MATERIAL_ROOT").expect("measurement root");
-    let root = std::path::PathBuf::from(root);
-    let index = WorkspaceIndex::build(
-        &root,
-        WorkspaceIndexLimits::default(),
-        &SourceVisibility::default(),
-        &TextFileInclusion::default(),
-    )
-    .expect("captured workspace");
-    let view = index.symbol_view().expect("captured material");
-    let bytes = view.retained_material_bytes();
-    assert_ne!(
-        bytes,
-        usize::MAX,
-        "ordinary workspace material must be measured"
-    );
-    println!("retained_material_bytes={bytes} root={}", root.display());
 }
 
 #[test]
@@ -150,7 +89,6 @@ fn captured_syntax_elements_keep_inline_framework_source_after_current_context_c
     );
     let view = index.symbol_view().expect("captured material");
     assert_eq!(view.frameworks[&path].templates.len(), 1);
-    let charge = view.retained_material_bytes();
     drop(index);
     fs::write(root.path().join("component.ts"), "export class Changed {}").expect("new source");
     fs::write(root.path().join("package.json"), "{\"name\":\"changed\"}")
@@ -166,7 +104,6 @@ fn captured_syntax_elements_keep_inline_framework_source_after_current_context_c
         Some(original)
     );
     assert_eq!(view.file(&path).expect("captured source").source(), text);
-    assert_eq!(view.retained_material_bytes(), charge);
     assert_eq!(
         view.syntax(&path)
             .map(|document| document.map(|document| document
@@ -190,7 +127,7 @@ fn captured_syntax_elements_keep_inline_framework_source_after_current_context_c
 }
 
 #[test]
-fn captured_framework_charge_counts_template_capacity_and_checked_source() {
+fn a_framework_answers_for_the_source_it_checked_alone() {
     let path = rift_core::ProjectPath::new("component.ts").expect("path");
     let text = "import {Component} from '@angular/core'; @Component({template:`<p>{{ title }}</p>`}) class Beacon {}";
     let blob = |byte| {
@@ -215,60 +152,155 @@ fn captured_framework_charge_counts_template_capacity_and_checked_source() {
         .for_source(&path, Some(&identity))
         .expect("checked source");
     assert_eq!(retained.templates.len(), 1);
-    let (heap, _) = retained.get_heap_size_with_tracker(StandardTracker::default());
-    assert_eq!(
-        heap,
-        retained.templates.capacity() * std::mem::size_of::<rift_syntax::ByteRange>()
-    );
     assert!(context.for_source(&path, Some(&blob(1))).is_none());
-    let empty = rift_analysis::ResolvedFramework::default();
-    assert_eq!(
-        empty
-            .get_heap_size_with_tracker(StandardTracker::default())
-            .0,
-        0
-    );
 }
 
-#[test]
-fn captured_symbol_material_refuses_unmeasured_portable_facts_without_overflow() {
-    let root = tempfile::tempdir().expect("workspace");
-    fs::write(
-        root.path().join("Cargo.toml"),
-        "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
-    )
-    .expect("captured metadata");
-    fs::write(root.path().join("lib.rs"), "pub fn kept() {}\n").expect("source");
-    let index = WorkspaceIndex::build(
-        root.path(),
+fn built(root: &std::path::Path) -> WorkspaceIndex {
+    WorkspaceIndex::build(
+        root,
         WorkspaceIndexLimits::default(),
         &SourceVisibility::default(),
         &TextFileInclusion::default(),
     )
-    .expect("index");
-    let matched = index.symbols("kept").expect("physical declaration")[0];
-    let mut object = index.assembled_symbol(matched).expect("canonical facts");
-    let identity = object.identity().expect("established identity").clone();
-    let mut signatures = object.facts.signatures_slice().to_vec();
-    signatures[0].extensions = rift_protocol::read::Extensions(BTreeMap::from([(
-        rift_protocol::read::ExtensionKey("example.org.fact".to_owned()),
-        rift_protocol::read::ExtensionValue {
-            data: serde_json::json!({"held": "value"}),
-        },
-    )]));
-    object.facts = object.facts.clone().signatures(signatures);
-    let mut view = index.build_symbol_view().expect("immutable view");
-    view.declarations = Arc::new(SymbolDeclarations {
-        assembled: BTreeMap::from([(identity, Ok(object))]),
-        ..SymbolDeclarations::default()
-    });
-    assert_eq!(super::retained_size::measure(&view), usize::MAX);
+    .expect("index")
+}
+
+/// How many objects of a directory `read` assembles on this thread.
+fn assembled<T>(read: impl FnOnce() -> T) -> (T, usize) {
+    let before = objects_assembled();
+    let answer = read();
+    (answer, objects_assembled() - before)
+}
+
+#[test]
+fn a_view_assembles_the_objects_that_are_read() {
+    let root = tempfile::tempdir().expect("workspace");
+    let source = (0..40)
+        .map(|number| format!("def name_{number}():\n    pass\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    fs::write(root.path().join("many.py"), source).expect("source");
+    let index = built(root.path());
+
+    let (view, count) = assembled(|| index.symbol_view().expect("view"));
+    assert_eq!(count, 0, "the directory and the view need no object");
+    let (identities, count) = assembled(|| view.established_identities().collect::<Vec<_>>());
+    assert!(identities.len() >= 40, "{}", identities.len());
+    assert_eq!(count, 0);
+
+    let matched = index.symbols("name_7").expect("declaration")[0];
+    let expected = index.assembled_symbol(matched).expect("readable");
+    let identity = expected.identity().expect("established").clone();
+    let named = || {
+        view.objects_matching(|_, facts| facts.name() == "name_7")
+            .map(|(identity, object)| (identity.clone(), object.expect("readable").clone()))
+            .collect::<Vec<_>>()
+    };
+    let (objects, count) = assembled(named);
     assert_eq!(
-        view.declarations.assembled.len(),
-        1,
-        "refusal retains object facts"
+        (objects, count),
+        (vec![(identity.clone(), expected.clone())], 1)
     );
-    assert!(!view.normalized_graph().records().is_empty());
+    let (_, count) = assembled(named);
+    assert_eq!(count, 0, "an object is assembled once");
+    let (object, count) = assembled(|| view.object_by_identity(&identity).expect("read"));
+    assert_eq!((object, count), (Some(expected), 0));
+    let (known, count) = assembled(|| view.established_identity(&identity));
+    assert_eq!((known, count), (Some(&identity), 0));
+
+    let (objects, count) = assembled(|| {
+        view.objects()
+            .map(|(identity, object)| (identity, object.expect("readable")))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(count, identities.len() - 1);
+    assert!(objects.iter().map(|(identity, _)| *identity).eq(identities));
+    for (identity, object) in objects {
+        assert_eq!(object.identity(), Some(identity));
+    }
+}
+
+#[test]
+fn a_prepared_index_of_every_file_holds_its_objects() {
+    let root = tempfile::tempdir().expect("workspace");
+    fs::write(root.path().join("one.py"), "def kept():\n    pass\n").expect("source");
+    let index = built(root.path());
+    index.prepare_reads();
+    let view = index.symbol_view().expect("view");
+    let (read, count) = assembled(|| view.objects().filter(|(_, object)| object.is_ok()).count());
+    assert!(read > 0);
+    assert_eq!(count, 0, "the preparation assembled every object");
+}
+
+#[test]
+fn the_view_of_a_replaced_index_is_built_no_further() {
+    let root = tempfile::tempdir().expect("workspace");
+    fs::write(root.path().join("one.py"), "def kept():\n    pass\n").expect("source");
+    let index = built(root.path());
+    index.prepare_view(&|| true);
+    assert!(index.symbol_declarations.get().is_none());
+
+    // The next edit arrives while the declarations are built.
+    let asked = std::cell::Cell::new(0);
+    index.prepare_view(&|| asked.replace(asked.get() + 1) > 0);
+    assert_eq!(asked.get(), 2);
+    assert!(index.symbol_declarations.get().is_some());
+    assert!(!index.view_prepared());
+
+    index.prepare_view(&|| false);
+    assert!(index.view_prepared());
+}
+
+/// A query that comes while the view is built behind the publication gets the same view.
+#[test]
+fn a_query_shares_the_view_built_behind_the_publication() {
+    let root = tempfile::tempdir().expect("workspace");
+    fs::write(root.path().join("one.py"), "def kept():\n    pass\n").expect("source");
+    let index = built(root.path());
+    let both = std::sync::Barrier::new(2);
+    let asked = std::thread::scope(|scope| {
+        let query = scope.spawn(|| {
+            both.wait();
+            index.symbol_view().expect("view")
+        });
+        let checks = std::cell::Cell::new(0);
+        index.prepare_view(&|| {
+            checks.set(checks.get() + 1);
+            // The declarations are built and the view is next.
+            if checks.get() == 2 {
+                both.wait();
+            }
+            false
+        });
+        query.join().expect("the query's thread")
+    });
+    let kept = index.symbol_view().expect("view");
+    assert!(std::sync::Arc::ptr_eq(&asked, &kept));
+}
+
+#[test]
+fn an_object_read_after_an_edit_states_the_views_own_tree() {
+    let root = tempfile::tempdir().expect("workspace");
+    let file = root.path().join("one.py");
+    fs::write(&file, "def kept(first):\n    \"\"\"Before.\"\"\"\n").expect("source");
+    let index = built(root.path());
+    let matched = index.symbols("kept").expect("declaration")[0];
+    let expected = index.assembled_symbol(matched).expect("readable");
+    let identity = expected.identity().expect("established").clone();
+    let (view, count) = assembled(|| index.symbol_view().expect("view"));
+    assert_eq!(count, 0);
+
+    fs::write(&file, "def kept(second):\n    \"\"\"After.\"\"\"\n").expect("edit");
+    let edited = built(root.path());
+    drop(index);
+    let after = edited.symbol_view().expect("view");
+    let after = after.object_by_identity(&identity).expect("read");
+    let before = view.object_by_identity(&identity).expect("read");
+    assert_eq!(before, Some(expected));
+    assert_ne!(
+        after.expect("the edited object").facts(),
+        before.expect("the captured object").facts()
+    );
 }
 
 /// A framework whose context is unresolved keeps every declaration its files hold, so it

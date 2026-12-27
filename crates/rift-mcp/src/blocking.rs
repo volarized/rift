@@ -1,5 +1,6 @@
-//! The two worker lanes of a process: reads and request control steps on one, collection on
-//! the other, so a read never waits behind an index build.
+//! The worker lanes of a process: reads and request control steps on one, collection on
+//! another, so a read never waits behind an index build, and background checks on a third, so
+//! an index build never waits behind a check.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use rift_error::{RiftError, errors};
 use rift_index::repository_generation::WorkCapacity;
 use rift_protocol::configuration::{SERVER_NUM_WORKERS_MAX, ServerConfiguration};
+use rift_search::sparql::QueryCancellation;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +31,25 @@ pub(crate) type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePer
 enum WorkerAdmission {
     Closed(tokio::sync::AcquireError),
     TimedOut,
+}
+
+impl WorkerAdmission {
+    /// What the caller reads: a spent queue timeout names its `queue_timeout_ms`.
+    fn refusal(self, operation: &'static str, queue_timeout_ms: u64) -> RiftError {
+        match self {
+            Self::Closed(closed) => errors::server::read_task()
+                .operation(operation)
+                .detail(closed.to_string())
+                .error(),
+            Self::TimedOut => {
+                rift_tracing::publish_in_flight("worker_queue_timeout");
+                errors::server::read_capacity_timeout()
+                    .operation(operation)
+                    .timeout_ms(queue_timeout_ms)
+                    .error()
+            }
+        }
+    }
 }
 
 /// `worker_pool.permit.count`: each lane's worker permits, by `worker_pool.lane` = `read`
@@ -77,6 +98,29 @@ pub(crate) async fn answering<Output>(
     REQUEST_ENDED.scope(ended, answer).await
 }
 
+/// Longest wait for an answer that ran past its deadline to cancel what it forwarded.
+const CANCELLATION_MAX: Duration = Duration::from_secs(1);
+
+/// Runs `answer` until `deadline`, and answers `None` past it. The answer then ends as if its
+/// client had stopped waiting: each request it forwarded is cancelled on its server, which a
+/// dropped future would not do, and its own reads stop.
+pub(crate) async fn answering_until<Output>(
+    deadline: tokio::time::Instant,
+    answer: impl Future<Output = Output>,
+) -> Option<Output> {
+    let ended = REQUEST_ENDED
+        .try_with(CancellationToken::child_token)
+        .unwrap_or_default();
+    let mut answer = std::pin::pin!(answering(ended.clone(), answer));
+    tokio::select! {
+        biased;
+        output = &mut answer => return Some(output),
+        () = tokio::time::sleep_until(deadline) => ended.cancel(),
+    }
+    let _ = tokio::time::timeout(CANCELLATION_MAX, answer).await;
+    None
+}
+
 /// Waits until the client stops waiting for the request this task answers, see
 /// [`answering`]. Outside a request it waits for ever.
 pub(crate) async fn request_ended() {
@@ -94,6 +138,10 @@ pub(crate) enum Read {}
 #[derive(Debug)]
 pub(crate) enum Collection {}
 
+/// Background checks of a whole workspace.
+#[derive(Debug)]
+pub(crate) enum Validation {}
+
 impl LaneKind for Read {
     const LABEL: &'static str = "read";
     const LOCK: &'static str = "worker.read";
@@ -108,17 +156,27 @@ impl LaneKind for Collection {
     const POOL: &'static str = "index worker pool";
 }
 
+impl LaneKind for Validation {
+    const LABEL: &'static str = "validation";
+    const LOCK: &'static str = "worker.validation";
+    const THREAD: &'static str = "rift-validate";
+    const POOL: &'static str = "validation worker pool";
+}
+
 /// The lane reads and request control steps run on.
 pub(crate) type ReadLane = Lane<Read>;
 
 /// The lane index collection runs on.
 pub(crate) type CollectionLane = Lane<Collection>;
 
+/// The lane background checks run on.
+pub(crate) type ValidationLane = Lane<Validation>;
+
 /// Bounded Tokio acceptance for one kind of blocking work: `num_workers` permits and a
 /// pool of as many threads, apart from every other lane's.
 pub(crate) struct Lane<Kind> {
     pub(crate) operations: Arc<Semaphore>,
-    /// The bound of one wait for a permit, shared by both lanes: a running server takes
+    /// The bound of one wait for a permit, shared by every lane: a running server takes
     /// over another value.
     queue_timeout_ms: Arc<AtomicU64>,
     pub(crate) rayon_pool: Arc<ThreadPool>,
@@ -209,11 +267,36 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
+        self.run_prepared_while_awaited(operation, || {}, work)
+            .await
+    }
+
+    /// As [`Self::run_while_awaited`], with `prepare` ahead of `work`: it fills the values
+    /// `work` shares with other callers, and can take long the first time.
+    ///
+    /// `prepare` runs under the operation's permit on a thread outside the lane's pool. A
+    /// thread of the pool that waits for a part of its own work, as a capture does, takes
+    /// on whole operations meanwhile and goes on once they end. So a long one there holds up
+    /// reads that ask for nothing it builds.
+    pub(crate) async fn run_prepared_while_awaited<Output>(
+        &self,
+        operation: &'static str,
+        prepare: impl FnOnce() + Send + 'static,
+        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
         let awaited = REQUEST_ENDED
             .try_with(CancellationToken::child_token)
             .unwrap_or_default();
         let _ends_with_the_caller = awaited.clone().drop_guard();
-        self.run_with_cancellation(operation, awaited, work).await
+        self.run_on_blocking_thread(operation, awaited, move |token, pool| {
+            prepare();
+            let parent = rift_tracing::Span::current();
+            pool.install(move || parent.in_scope(|| work(token)))
+        })
+        .await
     }
 
     /// Waits for one of the lane's permits for `operation`, by the queue timeout, or until
@@ -247,35 +330,17 @@ impl<Kind: LaneKind> Lane<Kind> {
             );
         });
         let operations = Arc::clone(&self.operations);
-        // Held until the wait ends either way: collection takes no turn meanwhile.
+        // Held until the wait ends either way: meanwhile collection takes a turn only for an
+        // edit and for a build somebody asked for.
         let _withheld = self.withholds.as_ref().map(CollectionGate::read_waiting);
-        let waiting = rift_tracing::lock(Kind::LOCK).acquire_fallible(async move {
-            match tokio::time::timeout(
-                Duration::from_millis(queue_timeout_ms),
-                queue.instrument(operations.acquire_owned()),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => Ok(permit),
-                Ok(Err(closed)) => Err(rift_tracing::Refusal::Refused(WorkerAdmission::Closed(
-                    closed,
-                ))),
-                Err(_) => Err(rift_tracing::Refusal::Timeout(WorkerAdmission::TimedOut)),
-            }
-        });
+        let waiting = rift_tracing::lock(Kind::LOCK)
+            .acquire_fallible(queue.instrument(permit_within(operations, queue_timeout_ms)));
         let permit = tokio::select! {
             biased;
             () = cancellation.cancelled() => return errors::server::read_cancelled().fail(),
-            waited = waiting => waited.map_err(|admission| match admission {
-                WorkerAdmission::Closed(error) => errors::server::read_task()
-                    .operation(operation)
-                    .detail(error.to_string())
-                    .error(),
-                WorkerAdmission::TimedOut => {
-                    rift_tracing::publish_in_flight("worker_queue_timeout");
-                    errors::server::read_capacity_timeout().operation(operation).timeout_ms(queue_timeout_ms).error()
-                }
-            })?,
+            waited = waiting => {
+                waited.map_err(|admission| admission.refusal(operation, queue_timeout_ms))?
+            }
         };
         Ok(permit)
     }
@@ -292,6 +357,25 @@ impl<Kind: LaneKind> Lane<Kind> {
         Output: Send + 'static,
     {
         self.run_on_blocking_thread(operation, cancellation, move |token, pool| {
+            let parent = rift_tracing::Span::current();
+            pool.install(move || parent.in_scope(|| work(token)))
+        })
+        .await
+    }
+
+    /// As [`Self::run_with_cancellation`], for work no request waits on: it waits for its
+    /// permit until `cancellation`, however long the operations ahead of it run.
+    pub(crate) async fn run_unawaited<Output>(
+        &self,
+        operation: &'static str,
+        cancellation: CancellationToken,
+        work: impl FnOnce(&CancellationToken) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
+        let permit = Box::pin(self.readmitted(operation, &cancellation)).await?;
+        self.run_admitted(permit, operation, cancellation, move |token, pool| {
             let parent = rift_tracing::Span::current();
             pool.install(move || parent.in_scope(|| work(token)))
         })
@@ -360,9 +444,10 @@ impl<Kind: LaneKind> Lane<Kind> {
         Box::pin(self.admitted(operation, cancellation)).await
     }
 
-    /// Waits for a permit an operation gave back, until `cancellation`. The queue timeout
-    /// bounds the admission of new work; an operation admitted before keeps what it has
-    /// done and waits its turn behind the permits' holders.
+    /// Waits for a permit an operation gave back, or one no request waits on, until
+    /// `cancellation`. The queue timeout bounds the admission of a request's work; an
+    /// operation admitted before keeps what it has done and waits its turn behind the
+    /// permits' holders.
     async fn readmitted(
         &self,
         operation: &'static str,
@@ -507,20 +592,75 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
     }
 }
 
-/// The process's two worker lanes and the one content cache they share.
+/// Waits for a permit of `operations`, `queue_timeout_ms` at most.
+async fn permit_within(
+    operations: Arc<Semaphore>,
+    queue_timeout_ms: u64,
+) -> Result<tokio::sync::OwnedSemaphorePermit, rift_tracing::Refusal<WorkerAdmission>> {
+    let budget = Duration::from_millis(queue_timeout_ms);
+    match tokio::time::timeout(budget, operations.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(closed)) => Err(rift_tracing::Refusal::Refused(WorkerAdmission::Closed(
+            closed,
+        ))),
+        Err(_) => Err(rift_tracing::Refusal::Timeout(WorkerAdmission::TimedOut)),
+    }
+}
+
+/// Runs `work` on a scoped thread with [`WORKER_STACK_BYTES`] of stack, whichever runtime the
+/// caller's blocking thread belongs to, and returns its result. A panic resumes on the caller.
+fn on_worker_stack<Output: Send>(
+    operation: &'static str,
+    work: impl FnOnce() -> Result<Output, RiftError> + Send,
+) -> Result<Output, RiftError> {
+    let parent = rift_tracing::Span::current();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("rift-query".to_owned())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn_scoped(scope, move || parent.in_scope(work))
+            .map_err(|error| {
+                errors::server::read_task()
+                    .operation(operation)
+                    .detail(error.to_string())
+                    .error()
+            })?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// Cancels a graph query once its caller stops waiting for it.
+struct EndsWithItsCaller(QueryCancellation);
+
+impl Drop for EndsWithItsCaller {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// The lock a graph query's place is recorded under.
+const GRAPH_QUERY_PLACE: &str = "worker.graph_query";
+
+/// The process's worker lanes and the one content cache they share.
 ///
-/// Each lane has `[server] num_workers` permits and its own pool of as many threads, and
-/// `[server] worker_queue_timeout` bounds a wait on either, so collection holding every
-/// one of its permits leaves every read permit free.
+/// The read and the collection lane each have `[server] num_workers` permits and their own
+/// pool of as many threads, and `[server] worker_queue_timeout` bounds a wait on either, so
+/// collection holding every one of its permits leaves every read permit free. The validation
+/// lane has one permit and one thread: one workspace is checked at a time.
 #[derive(Clone)]
 pub(crate) struct WorkerLanes {
     pub(crate) read: ReadLane,
     pub(crate) collection: CollectionLane,
+    pub(crate) validation: ValidationLane,
     /// The order the process's builds take their collection turns in; a read waiting on
-    /// the read lane withholds them.
+    /// the read lane withholds those nobody asked for, edits excepted.
     pub(crate) gate: CollectionGate,
+    /// The graph queries that may run at once, beside the read permits: one fewer than those,
+    /// and one at least.
+    graph_queries: Arc<Semaphore>,
     pub(crate) content_cache: rift_index::WorkspaceContentCache,
-    /// Keeps both lanes' permit counts reported while a clone of the lanes lives.
+    /// Keeps the read and collection permit counts reported while a clone of the lanes lives.
     _permit_readings: Option<Arc<rift_tracing::ObservationGuard>>,
 }
 
@@ -530,12 +670,13 @@ impl std::fmt::Debug for WorkerLanes {
             .debug_struct("WorkerLanes")
             .field("read", &self.read)
             .field("collection", &self.collection)
+            .field("validation", &self.validation)
             .finish_non_exhaustive()
     }
 }
 
 impl WorkerLanes {
-    /// Sizes both lanes and their queue wait from one accepted `[server]` table. `main`
+    /// Sizes the lanes and their queue wait from one accepted `[server]` table. `main`
     /// names the main worktree the gate puts ahead of the others; with none, every
     /// workspace collects as the main one.
     pub(crate) fn for_configuration(
@@ -562,17 +703,95 @@ impl WorkerLanes {
         let gate = gate.beside_with(workers);
         let queue_timeout_ms = Arc::new(AtomicU64::new(queue_timeout_ms));
         let read = ReadLane::new(workers, Arc::clone(&queue_timeout_ms), Some(gate.clone()))?;
-        let collection = CollectionLane::new(workers, queue_timeout_ms, None)?;
+        let collection = CollectionLane::new(workers, Arc::clone(&queue_timeout_ms), None)?;
+        let validation = ValidationLane::new(1, queue_timeout_ms, None)?;
         Ok(Self {
             _permit_readings: permit_readings(&read, &collection, workers),
             read,
             collection,
+            validation,
             gate,
+            graph_queries: Arc::new(Semaphore::new(workers.saturating_sub(1).max(1))),
             content_cache: rift_index::WorkspaceContentCache::default(),
         })
     }
 
-    /// Bounds the waits for a permit that start from now on, on both lanes.
+    /// Runs one graph query for its caller alone, in one of the places graph queries have to
+    /// themselves. It can compute for seconds, so it takes no read permit: the short steps of
+    /// all requests keep every one of them while queries run.
+    ///
+    /// `work` runs on a thread of its own with a pool thread's stack, and not in the lane's
+    /// pool: a step that waits there for its parallel parts would take the query over, and end
+    /// after it.
+    ///
+    /// The cancellation `work` receives and the end of the wait for a place are those of
+    /// [`Self::run_short_query`]. The place is free once `work` returns.
+    pub(crate) async fn run_graph_query<Output>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce(&QueryCancellation) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
+        let places = Arc::clone(&self.graph_queries);
+        let queue_timeout_ms = self.read.queue_timeout_ms();
+        // Boxed for `clippy::large_futures`, as in `Lane::admit`.
+        let place = Box::pin(async move {
+            rift_tracing::lock(GRAPH_QUERY_PLACE)
+                .acquire_fallible(permit_within(places, queue_timeout_ms))
+                .await
+                .map_err(|admission| admission.refusal(operation, queue_timeout_ms))
+        });
+        self.run_query(operation, place, work).await
+    }
+
+    /// Runs one query over a bounded number of facts for its caller alone, as
+    /// [`Self::run_graph_query`] does but under a read permit: it is one of the short steps.
+    ///
+    /// The cancellation `work` receives fires when the caller drops this future or its request
+    /// ends, see [`answering`].
+    pub(crate) async fn run_short_query<Output>(
+        &self,
+        operation: &'static str,
+        work: impl FnOnce(&QueryCancellation) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
+        let unended = CancellationToken::new();
+        self.run_query(operation, self.read.admit(operation, &unended), work)
+            .await
+    }
+
+    /// Runs one query on a thread of its own once `admission` gave its permit.
+    async fn run_query<Output>(
+        &self,
+        operation: &'static str,
+        admission: impl Future<Output = Result<WorkerPermit, RiftError>> + Send,
+        work: impl FnOnce(&QueryCancellation) -> Result<Output, RiftError> + Send + 'static,
+    ) -> Result<Output, RiftError>
+    where
+        Output: Send + 'static,
+    {
+        let cancellation = QueryCancellation::new();
+        let _ends_with_the_caller = EndsWithItsCaller(cancellation.clone());
+        let answer = async {
+            let permit = admission.await?;
+            self.read
+                .run_admitted(permit, operation, CancellationToken::new(), move |_, _| {
+                    on_worker_stack(operation, || work(&cancellation))
+                })
+                .await
+        };
+        tokio::select! {
+            biased;
+            () = request_ended() => errors::server::read_cancelled().fail(),
+            answer = answer => answer,
+        }
+    }
+
+    /// Bounds the waits for a permit that start from now on, on every lane.
     pub(crate) fn set_queue_timeout(&self, timeout: Duration) {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self.read
@@ -600,7 +819,7 @@ impl WorkerLanes {
     }
 }
 
-/// Reports [`WORKER_PERMIT_COUNT`] of both lanes, each a semaphore of `permits` permits,
+/// Reports [`WORKER_PERMIT_COUNT`] of `read` and `collection`, each a semaphore of `permits`,
 /// while the lanes that hold the returned guard live: one atomic load of each semaphore
 /// per collection. The read holds the semaphores weakly.
 fn permit_readings(
@@ -664,6 +883,16 @@ mod tests {
             .run("deep collection", || Ok(descend(LEVELS)))
             .await?;
         assert_eq!((read, collection), (LEVELS + 1, LEVELS + 1));
+        Ok(())
+    }
+
+    /// A graph query runs outside the pools with the same room.
+    #[tokio::test]
+    async fn a_graph_query_has_the_stack_of_deep_lookups() -> TestResult {
+        const LEVELS: usize = 700;
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let query = lanes.run_graph_query("deep query", |_| Ok(descend(LEVELS)));
+        assert_eq!(query.await?, LEVELS + 1);
         Ok(())
     }
 
@@ -846,6 +1075,187 @@ mod tests {
         Ok(())
     }
 
+    /// A graph query held at a known point: it reports its start, waits for the release, and
+    /// then answers whether its caller still waited.
+    async fn held_query(
+        lanes: WorkerLanes,
+        started: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        seen: tokio::sync::oneshot::Sender<bool>,
+    ) -> Result<(), rift_error::RiftError> {
+        lanes
+            .run_graph_query("held query", move |cancellation| {
+                let _ = started.send(());
+                let _ = release.recv();
+                let _ = seen.send(cancellation.is_cancelled());
+                Ok(())
+            })
+            .await
+    }
+
+    /// Two graph queries fill the places beside three read workers and a third one waits: three
+    /// short steps still run at once, and the third query starts once a place is free.
+    #[tokio::test]
+    async fn a_short_step_runs_while_graph_queries_fill_their_places() -> TestResult {
+        let lanes = WorkerLanes::isolated(3, 60_000);
+        let mut queries = Vec::new();
+        for _ in 0..3 {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let (seen, _) = tokio::sync::oneshot::channel();
+            let running = tokio::spawn(held_query(lanes.clone(), started, held, seen));
+            queries.push((ready, release, running));
+        }
+        let (mut third, third_release, third_running) = queries.pop().ok_or("three queries")?;
+        for (ready, _, _) in &mut queries {
+            tokio::time::timeout(STEP_MAX, ready).await??;
+        }
+
+        let together = Arc::new(tokio::sync::Barrier::new(3));
+        let step = || {
+            let (together, runtime) = (Arc::clone(&together), tokio::runtime::Handle::current());
+            lanes.read.run("short step", move || {
+                runtime.block_on(together.wait());
+                Ok(())
+            })
+        };
+        let steps = async { tokio::try_join!(step(), step(), step()) };
+        tokio::time::timeout(STEP_MAX, steps).await??;
+        let short_query = lanes.run_short_query("short query", |_| Ok(8_u8));
+        assert_eq!(tokio::time::timeout(STEP_MAX, short_query).await??, 8);
+        assert!(
+            third.try_recv().is_err(),
+            "the third query has no place yet"
+        );
+
+        for (_, release, running) in queries {
+            release.send(())?;
+            tokio::time::timeout(STEP_MAX, running).await???;
+        }
+        tokio::time::timeout(STEP_MAX, third).await??;
+        third_release.send(())?;
+        tokio::time::timeout(STEP_MAX, third_running).await???;
+        Ok(())
+    }
+
+    /// With one worker a short step runs beside the running query, and the next query has no
+    /// place until the first one ends.
+    #[tokio::test]
+    async fn with_one_worker_a_short_step_runs_beside_the_only_graph_query() -> TestResult {
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (seen, _) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn(held_query(lanes.clone(), started, held, seen));
+        tokio::time::timeout(STEP_MAX, ready).await??;
+
+        let next = lanes.run_graph_query("next query", |_| Ok(()));
+        tokio::pin!(next);
+        let step = lanes.read.run("short step", || Ok(7_u8));
+        let step = tokio::time::timeout(STEP_MAX, async {
+            tokio::select! {
+                biased;
+                ended = &mut next => Err(format!("the only place is taken: {ended:?}")),
+                step = step => Ok(step),
+            }
+        });
+        assert_eq!(step.await???, 7);
+
+        release.send(())?;
+        tokio::time::timeout(STEP_MAX, first).await???;
+        tokio::time::timeout(STEP_MAX, next).await??;
+        Ok(())
+    }
+
+    /// A step waits for its parallel part while a graph query starts and is held: the step
+    /// ends all the same, as the thread that waits can't take the query over.
+    #[tokio::test]
+    async fn a_step_with_parallel_parts_ends_while_a_graph_query_runs() -> TestResult {
+        let lanes = WorkerLanes::isolated(2, 60_000);
+        let (split, both_threads) = tokio::sync::oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let step_lane = lanes.read.clone();
+        let step = tokio::spawn(async move {
+            step_lane
+                .run("step with parts", move || {
+                    let (taken, other_thread) = std::sync::mpsc::channel();
+                    rayon::join(
+                        // Ends once the other thread has the second part, and then waits for it.
+                        move || other_thread.recv().is_ok(),
+                        move || {
+                            let _ = taken.send(());
+                            let _ = split.send(());
+                            finished.recv().is_ok()
+                        },
+                    );
+                    Ok(())
+                })
+                .await
+        });
+        tokio::time::timeout(STEP_MAX, both_threads).await??;
+
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (seen, _) = tokio::sync::oneshot::channel();
+        let query = tokio::spawn(held_query(lanes.clone(), started, held, seen));
+        tokio::time::timeout(STEP_MAX, ready).await??;
+
+        finish.send(())?;
+        let ended = tokio::time::timeout(STEP_MAX, step).await;
+        release.send(())?;
+        ended???;
+        tokio::time::timeout(STEP_MAX, query).await???;
+        Ok(())
+    }
+
+    /// The MCP library leaves the answering task running when its request ends: the graph
+    /// query sees the end all the same, and its worker serves the next one.
+    #[tokio::test]
+    async fn a_graph_query_whose_request_ended_frees_its_worker() -> TestResult {
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (seen, saw) = tokio::sync::oneshot::channel();
+        let ended = tokio_util::sync::CancellationToken::new();
+        let caller = tokio::spawn(super::answering(
+            ended.clone(),
+            held_query(lanes.clone(), started, held, seen),
+        ));
+        tokio::time::timeout(STEP_MAX, ready).await??;
+
+        ended.cancel();
+        let answer = tokio::time::timeout(STEP_MAX, caller).await??;
+        let error = answer.expect_err("nobody waits for the query");
+        assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
+
+        release.send(())?;
+        assert!(tokio::time::timeout(STEP_MAX, saw).await??);
+        let next = lanes.run_graph_query("next query", |_| Ok(()));
+        tokio::time::timeout(STEP_MAX, next).await??;
+        Ok(())
+    }
+
+    /// A graph query waits for its place no longer than any read waits for a worker.
+    #[tokio::test]
+    async fn a_graph_query_waits_for_its_place_within_the_queue_timeout() -> TestResult {
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let (seen, _) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn(held_query(lanes.clone(), started, held, seen));
+        tokio::time::timeout(STEP_MAX, ready).await??;
+
+        lanes.set_queue_timeout(Duration::from_millis(1));
+        let next = lanes.run_graph_query("next query", |_| Ok(()));
+        let refused = tokio::time::timeout(STEP_MAX, next).await?;
+        let error = refused.expect_err("the first query holds the only place");
+        assert_eq!(error.slug(), errors::server::read_capacity_timeout::SLUG);
+
+        release.send(())?;
+        tokio::time::timeout(STEP_MAX, first).await???;
+        Ok(())
+    }
+
     /// A value two reads share is filled to its end when the caller that began it is dropped.
     #[tokio::test]
     async fn a_dropped_caller_leaves_the_value_it_fills_to_the_other_reads() -> TestResult {
@@ -873,6 +1283,55 @@ mod tests {
         release.send(())?;
         let read = lane.run_while_awaited("other read", move |_| Ok(*shared.get_or_init(|| 2_u8)));
         assert_eq!(tokio::time::timeout(STEP_MAX, read).await??, 1);
+        Ok(())
+    }
+
+    /// A read that split its work and waits for the other part ends once that part does,
+    /// while another read still fills a value it shares. In the pool, the waiting thread would
+    /// have taken on the filling and held its own read until the end of it.
+    #[tokio::test]
+    async fn a_split_read_ends_while_another_read_prepares() -> TestResult {
+        let lane = WorkerLanes::isolated(2, 60_000).read;
+        let (split, parted) = tokio::sync::oneshot::channel();
+        let (finish, unfinished) = std::sync::mpsc::channel::<()>();
+        let capturing = lane.clone();
+        let capture = tokio::spawn(async move {
+            capturing
+                .run("workspace capture", move || {
+                    let (taken, on_other_thread) = std::sync::mpsc::channel::<()>();
+                    rayon::join(
+                        move || {
+                            let _ = on_other_thread.recv();
+                        },
+                        move || {
+                            let _ = taken.send(());
+                            let _ = split.send(());
+                            let _ = unfinished.recv();
+                        },
+                    );
+                    Ok(())
+                })
+                .await
+        });
+        tokio::time::timeout(STEP_MAX, parted).await??;
+
+        let (started, preparing) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let edges = tokio::spawn(async move {
+            let prepare = move || {
+                let _ = started.send(());
+                let _ = held.recv();
+            };
+            lane.run_prepared_while_awaited("edge publications", prepare, |_| Ok(1_u8))
+                .await
+        });
+        tokio::time::timeout(STEP_MAX, preparing).await??;
+        finish.send(())?;
+        tokio::time::timeout(STEP_MAX, capture).await???;
+
+        assert!(!edges.is_finished(), "the other read still prepares");
+        release.send(())?;
+        assert_eq!(tokio::time::timeout(STEP_MAX, edges).await???, 1);
         Ok(())
     }
 

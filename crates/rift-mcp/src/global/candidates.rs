@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use rift_error::{RiftError, errors};
+use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::{SearchHit, SearchHitTarget, SearchParams, SearchResult};
 use rift_protocol::symbol_read::CapturedView;
 use rift_ranking::{
@@ -92,9 +93,19 @@ pub(crate) fn merge_candidate_pools(
     pools: &[SearchCandidatePool],
     weights: RankingWeights,
 ) -> Result<SearchResult, RiftError> {
+    merge_candidate_rows(params, rift_server::SearchRows::Page, pools, weights)
+}
+
+/// Combines every captured input order, then selects the hits `rows` names.
+pub(crate) fn merge_candidate_rows(
+    params: &SearchParams,
+    rows: rift_server::SearchRows,
+    pools: &[SearchCandidatePool],
+    weights: RankingWeights,
+) -> Result<SearchResult, RiftError> {
     crate::proxy::encode_bounded(&pools, CANDIDATE_BYTES_MAX)
         .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-    let limit = rift_server::search_page_limit(params)?;
+    let limit = rows.limit(params)?;
     accept_publications(pools)?;
     let mut payloads = BTreeMap::new();
     let mut precise = Vec::new();
@@ -148,6 +159,25 @@ pub(crate) fn merge_candidate_pools(
         pagination,
         warnings,
     })
+}
+
+/// The package publication the captured `pools` were read at.
+///
+/// # Errors
+/// Refuses package candidates without publication evidence, and two publications.
+pub(crate) fn captured_publication(
+    pools: &[SearchCandidatePool],
+) -> Result<PublicationAgreement, RiftError> {
+    let mut publication = PublicationAgreement::default();
+    for pool in pools.iter().filter(|pool| pool.backend == "global") {
+        let evidence = pool.publication.as_ref().ok_or_else(|| {
+            super::publication_failure(rift_protocol::context::SelectionUnavailable::NoResultsFound)
+        })?;
+        publication
+            .observe(evidence)
+            .map_err(super::publication_failure)?;
+    }
+    Ok(publication)
 }
 
 fn accept_publications(pools: &[SearchCandidatePool]) -> Result<(), RiftError> {
