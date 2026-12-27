@@ -185,6 +185,24 @@ impl WorkspaceIndex {
         std::iter::once(own).chain(base)
     }
 
+    /// Whether this index and `other` read the parsed file at `path` from one index, itself or
+    /// a base: its declarations and their addresses are then the same ones in both. An index
+    /// that holds no such file shares none.
+    #[must_use]
+    pub fn shares_file(&self, other: &Self, path: &ProjectPath) -> bool {
+        match (self.holder_of(path), other.holder_of(path)) {
+            (Some(own), Some(others)) => std::ptr::eq(own, others),
+            _ => false,
+        }
+    }
+
+    /// The index that holds the parsed file this index reads at `path`: itself or its base.
+    fn holder_of(&self, path: &ProjectPath) -> Option<&Self> {
+        self.graph_layers()
+            .find(|layer| layer.holds(path))
+            .map(GraphLayer::index)
+    }
+
     /// Whether a record this index reads, of its own files or of its base's, has the address
     /// `identity`. A file can lie in another layer than the one that declares its module.
     pub(super) fn declares(&self, identity: &SymbolAddress) -> bool {

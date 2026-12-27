@@ -19,7 +19,9 @@ LOAD_WORKFLOW = REPOSITORY / ".github/workflows/load-test.yml"
 # The groups that share the tests of each package more than one of them holds.
 OVERLAY_GROUPS = (TestGroup.SERVER, *suites.OVERLAY_FILTERS)
 ANALYSIS_GROUPS = (TestGroup.ANALYSIS, *suites.ANALYSIS_FILTERS)
+MCP_GROUPS = (TestGroup.MCP, *suites.MCP_FILTERS)
 SHARING_GROUPS = {
+    suites.MCP_PACKAGE: MCP_GROUPS,
     suites.OVERLAY_PACKAGE: OVERLAY_GROUPS,
     "rift-analysis": ANALYSIS_GROUPS,
     "rift-syntax": (TestGroup.ANALYSIS, TestGroup.ANALYSIS_EDITS),
@@ -33,7 +35,8 @@ RUST_ANGULAR_GROUPS = (
 COMPARISON_GROUPS = {
     "rust": RUST_ANGULAR_GROUPS,
     "angular": RUST_ANGULAR_GROUPS,
-    "python": (TestGroup.OVERLAY_PYTHON,),
+    "python": (TestGroup.OVERLAY_PYTHON, TestGroup.OVERLAY_PYTHON_LARGE_FILES),
+    "large_files": (TestGroup.OVERLAY_PYTHON_LARGE_FILES,),
     "typescript": (TestGroup.OVERLAY_TYPESCRIPT,),
 }
 
@@ -51,8 +54,10 @@ def workspace_packages() -> list[str]:
     ]
 
 
-def shared_package_tests(package: str) -> list[str]:
+def shared_package_tests(package: str) -> list[tuple[str, str]]:
     """The tests the sources of `package` declare, each under its file's module.
+
+    With each comes the kind of its test program, `lib` or `test`.
 
     A name leaves out the modules declared inside a file, which no filter reads. A test
     `in_parts!` declares is there once for each of its parts.
@@ -61,7 +66,9 @@ def shared_package_tests(package: str) -> list[str]:
     names = []
     for path in sorted([*crate.glob("src/**/*.rs"), *crate.glob("tests/**/*.rs")]):
         source = path.read_text(encoding="utf-8")
-        module = "::".join(path.relative_to(crate).with_suffix("").parts[1:])
+        folder, *modules = path.relative_to(crate).with_suffix("").parts
+        kind = "test" if folder == "tests" else "lib"
+        module = "::".join(modules)
         tests = re.findall(
             r"^ *#\[(?:tokio::)?test\b.*\]\n(?: *#\[.*\]\n)* *(?:async )?fn (\w+)",
             source,
@@ -74,12 +81,15 @@ def shared_package_tests(package: str) -> list[str]:
                 r"(\w+):\s*\w+\(&\w+\) in ([\w\s]+);", block
             ):
                 tests += [f"{comparison}::{part}" for part in parts.split()]
-        names += [f"{module}::{test}" for test in tests]
+        names += [(kind, f"{module}::{test}") for test in tests]
     return names
 
 
-def runs(group: TestGroup, package: str, test: str) -> bool:
-    """Whether the nextest filter of `group` selects `test` of the shared `package`."""
+def runs(group: TestGroup, package: str, test: str, kind: str = "lib") -> bool:
+    """Whether the nextest filter of `group` selects `test` of the shared `package`.
+
+    `kind` is the kind of the test program that holds the test.
+    """
     _, expression = suites.group_filter(group)
     condition = re.sub(
         r"package\(=([\w-]+)\)",
@@ -91,8 +101,11 @@ def runs(group: TestGroup, package: str, test: str) -> bool:
         lambda pattern: str(re.search(pattern[1], test) is not None),
         condition,
     )
+    condition = re.sub(r"kind\((\w+)\)", lambda named: str(named[1] == kind), condition)
     if not re.fullmatch(r"(?:True|False|and|or|not|[ ()])+", condition):
-        raise ValueError(f"the filter holds more than packages and tests: {condition}")
+        raise ValueError(
+            f"the filter holds more than packages, kinds, and tests: {condition}"
+        )
     return bool(eval(condition))
 
 
@@ -135,8 +148,10 @@ class TestGroupTests(unittest.TestCase):
     def test_every_test_of_a_shared_package_runs_in_one_group(self) -> None:
         for package, groups in SHARING_GROUPS.items():
             held = {group: 0 for group in groups}
-            for test in shared_package_tests(package):
-                holders = [group for group in groups if runs(group, package, test)]
+            for kind, test in shared_package_tests(package):
+                holders = [
+                    group for group in groups if runs(group, package, test, kind)
+                ]
                 with self.subTest(package=package, test=test):
                     self.assertEqual(len(holders), 1, holders)
                 for group in holders:
@@ -147,16 +162,21 @@ class TestGroupTests(unittest.TestCase):
 
     def test_a_comparison_runs_in_a_group_of_its_language(self) -> None:
         package = suites.OVERLAY_PACKAGE
-        for test in shared_package_tests(package):
+        for kind, test in shared_package_tests(package):
             if any(
-                runs(group, package, test)
-                for group in (TestGroup.SERVER, TestGroup.OVERLAY_MANIFESTS)
+                runs(group, package, test, kind)
+                for group in (
+                    TestGroup.SERVER,
+                    TestGroup.OVERLAY_MANIFESTS,
+                    TestGroup.OVERLAY_CARGO_MANIFESTS,
+                    TestGroup.OVERLAY_COMMITS,
+                )
             ):
                 continue
             for language, groups in COMPARISON_GROUPS.items():
                 if language in test:
                     with self.subTest(test=test):
-                        held = [runs(group, package, test) for group in groups]
+                        held = [runs(group, package, test, kind) for group in groups]
                         self.assertIn(True, held, groups)
 
     def test_a_test_added_to_an_edit_module_runs_in_the_group_of_the_module(
@@ -190,6 +210,22 @@ class TestGroupTests(unittest.TestCase):
             with self.subTest(test=test):
                 holders = [
                     group for group in ANALYSIS_GROUPS if runs(group, package, test)
+                ]
+                self.assertEqual(holders, [holder])
+
+    def test_a_test_of_mcp_runs_in_the_group_of_its_program_and_module(self) -> None:
+        for kind, test, holder in (
+            ("test", "a_module::a_test", TestGroup.MCP_INTEGRATION),
+            ("test", "a_test_of_its_own_program", TestGroup.MCP_INTEGRATION),
+            ("test", "repository_http::a_test", TestGroup.MCP_INTEGRATION),
+            ("lib", "repository_http::tests::a_test", TestGroup.MCP_WORKTREES),
+            ("lib", "server::tests::a_test", TestGroup.MCP),
+        ):
+            with self.subTest(kind=kind, test=test):
+                holders = [
+                    group
+                    for group in MCP_GROUPS
+                    if runs(group, suites.MCP_PACKAGE, test, kind)
                 ]
                 self.assertEqual(holders, [holder])
 
@@ -241,9 +277,19 @@ class TestGroupTests(unittest.TestCase):
                 list(suites.OVERLAY_FILTERS),
             )
             for job in TestJob:
-                # `test group-live` receives the name of the job, which names its group.
+                # `test group-live` receives the name of the job, and the group of that name
+                # has the packages of every group of the job.
                 if job != skipped and job not in compared:
-                    self.assertEqual(JOB_GROUPS[job], (TestGroup(job),))
+                    self.assertIn(TestGroup(job), JOB_GROUPS[job])
+                    workspace = workspace_packages()
+                    self.assertEqual(
+                        set(suites.group_packages(TestGroup(job), workspace)),
+                        {
+                            package
+                            for group in JOB_GROUPS[job]
+                            for package in suites.group_packages(group, workspace)
+                        },
+                    )
 
     def test_the_coverage_job_uploads_the_results_of_every_group(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")

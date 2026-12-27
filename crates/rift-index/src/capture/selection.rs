@@ -92,6 +92,16 @@ impl DiscoveryInputs {
         }
     }
 
+    /// Observes the `.git` file that keeps a walk out of the linked worktree at `path`. One
+    /// that is no file any more can't be compared with what the walk read.
+    pub(crate) fn linked_worktree(&self, path: &Path) {
+        let marker = path.join(".git");
+        self.policy(&marker);
+        if !marker.is_file() {
+            self.valid.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// The observed parent directory detects an absent entry appearing. Existing links
     /// still record missing targets, since a target can appear outside that directory.
     fn present_policy(&self, path: &Path) -> bool {
@@ -159,42 +169,121 @@ impl DiscoveryInputs {
         paths.insert(path.to_path_buf(), (kind, stat));
     }
 
-    pub(crate) fn finish(self) -> Option<Arc<SelectionInputs>> {
+    /// Ends the discovery: hands on what it observed, unless an observation failed.
+    pub(crate) fn finish(&self) -> Option<Arc<SelectionInputs>> {
         if !self.valid.load(Ordering::Relaxed) {
             return None;
         }
-        let paths = self
+        let mut paths = self
             .paths
-            .into_inner()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let paths = std::mem::take(&mut *paths);
         Some(Arc::new(SelectionInputs {
             paths: paths.into_iter().collect(),
         }))
     }
 }
 
-/// Directory and ignore-file metadata captured by one complete discovery.
-#[derive(Debug)]
+/// Directory and ignore-file metadata captured by one complete discovery, sorted by path.
+#[derive(Clone, Debug)]
 pub(crate) struct SelectionInputs {
     paths: Vec<(PathBuf, (InputKind, ObservedValue))>,
 }
 
+/// One observed folder an entry may have appeared in or left, with its metadata now.
+#[derive(Debug)]
+pub(crate) struct MovedFolder {
+    path: PathBuf,
+    observed: ObservedValue,
+}
+
+impl MovedFolder {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl SelectionInputs {
-    pub(crate) fn unchanged(
+    /// The folders whose metadata moved since the discovery that began at `boundary`.
+    ///
+    /// Answers `None` when a policy file moved, a folder is gone, no boundary proves the
+    /// other inputs, or `cancelled` fired.
+    pub(crate) fn moved_folders(
         &self,
         boundary: Option<CaptureBoundary>,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> bool {
-        let Some(boundary) = boundary else {
-            return false;
-        };
-        self.paths.par_iter().all(|(path, (kind, stat))| {
-            let old = match stat {
+    ) -> Option<Vec<MovedFolder>> {
+        let boundary = boundary?;
+        let moved = Mutex::new(Vec::new());
+        let comparable = self.paths.par_iter().all(|(path, (kind, held))| {
+            if cancelled() {
+                return false;
+            }
+            let old = match held {
                 ObservedValue::Metadata(stat) => boundary.proves_old_file(*stat),
                 ObservedValue::Missing | ObservedValue::Directory => true,
             };
-            !cancelled() && old && kind.read(path) == Some(*stat)
+            let observed = kind.read(path);
+            if old && observed == Some(*held) {
+                return true;
+            }
+            let (InputKind::Directory, Some(observed)) = (*kind, observed) else {
+                return false;
+            };
+            moved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(MovedFolder {
+                    path: path.clone(),
+                    observed,
+                });
+            true
+        });
+        comparable.then(|| {
+            moved
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         })
+    }
+
+    /// These inputs with each folder of `moved` as it is now.
+    pub(crate) fn with_folders(&self, moved: &[MovedFolder]) -> Self {
+        let mut inputs = self.clone();
+        for folder in moved {
+            if let Ok(position) = inputs.position(&folder.path)
+                && let Some((_, (_, held))) = inputs.paths.get_mut(position)
+            {
+                *held = folder.observed;
+            }
+        }
+        inputs
+    }
+
+    /// Whether the discovery observed `path`, as a folder or as a policy file.
+    pub(crate) fn observes(&self, path: &Path) -> bool {
+        self.position(path).is_ok()
+    }
+
+    /// Whether the discovery walked the folder `path`.
+    pub(crate) fn walked(&self, path: &Path) -> bool {
+        self.position(path)
+            .ok()
+            .and_then(|position| self.paths.get(position))
+            .is_some_and(|(_, (kind, _))| *kind == InputKind::Directory)
+    }
+
+    /// The folders the discovery walked.
+    pub(crate) fn folders(&self) -> impl Iterator<Item = &Path> {
+        self.paths
+            .iter()
+            .filter(|(_, (kind, _))| *kind == InputKind::Directory)
+            .map(|(path, _)| path.as_path())
+    }
+
+    fn position(&self, path: &Path) -> Result<usize, usize> {
+        self.paths
+            .binary_search_by(|(held, _)| held.as_path().cmp(path))
     }
 }
 

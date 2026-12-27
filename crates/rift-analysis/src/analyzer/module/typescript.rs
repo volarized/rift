@@ -33,7 +33,7 @@ pub(crate) use entry::{
     Manifest, PACKAGE_MANIFEST, PackageFileField, PackageFileFields, PackageFiles, folder_path,
     manifest_directory, nested_runtime_candidates, package_file_candidates,
 };
-pub(crate) use resolution::{ResolutionModes, configuration_sources};
+pub(crate) use resolution::{ResolutionModes, configuration_sources, states_no_configuration};
 
 /// The shipped ECMAScript entry language of a physical module.
 fn module_language(language: &rift_protocol::read::Language) -> Option<ShippedLanguage> {
@@ -45,6 +45,28 @@ fn module_language(language: &rift_protocol::read::Language) -> Option<ShippedLa
         } else {
             ShippedLanguage::JavaScript
         })
+}
+
+/// The dependents of the package manifest among the ECMAScript files of `documents`, which are
+/// all that the preparation of these files states in `dependents`.
+pub(crate) fn manifest_dependents(
+    dependents: &BTreeMap<String, BTreeSet<String>>,
+    documents: &[&crate::IndexedFile],
+) -> Arc<BTreeMap<String, BTreeSet<String>>> {
+    let is_ecmascript = |path: &str| {
+        documents
+            .binary_search_by(|document| document.path().as_str().cmp(path))
+            .is_ok_and(|at| module_language(documents[at].syntax().language()).is_some())
+    };
+    let files = dependents
+        .get(PACKAGE_MANIFEST)
+        .into_iter()
+        .flatten()
+        .filter(|path| is_ecmascript(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let stated = (!files.is_empty()).then(|| (PACKAGE_MANIFEST.to_owned(), files));
+    Arc::new(stated.into_iter().collect())
 }
 
 pub(super) fn manifest_path(directory: &str) -> String {

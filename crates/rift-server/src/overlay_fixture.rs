@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileInclusion};
-use rift_history::fixture::{commit_settled, git, init};
+use rift_history::fixture::{commit_all, commit_settled, git, init};
+use rift_history::{GitSourceSelection, GitSourceState, Repository, TreeFile};
 use rift_index::{
-    WorkspaceBase, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation,
+    EarlierTree, WorkspaceBase, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation,
     WorkspaceSourcePolicy,
 };
 use rift_protocol::configuration::HistoryConfiguration;
@@ -134,6 +135,84 @@ impl LinkedWorktree {
     /// Makes `edits` to the main checkout's files.
     pub(crate) fn edit_main(&self, edits: &[Edit]) -> TestResult {
         make(self.main.path(), edits)
+    }
+
+    /// Commits what the main checkout holds.
+    pub(crate) fn commit_main(&self, message: &str) {
+        commit_all(self.main.path(), message);
+    }
+
+    /// The commit the main checkout stands on, laid over `base`, an index of that checkout.
+    pub(crate) fn commit_over(&self, base: Arc<WorkspaceIndex>) -> TestResult<ReadService> {
+        self.commit_after(base, &[])
+    }
+
+    /// The commit `revision` names, and its files.
+    pub(crate) fn committed(
+        &self,
+        revision: &str,
+    ) -> TestResult<(GitSourceSelection, Vec<TreeFile>)> {
+        let root = self.main.path();
+        let repository = Repository::open(root)?;
+        let commit = GitSourceState::Commit(repository.resolve(revision)?);
+        let selected = repository.select_source(commit, None)?;
+        let visible = rift_index::RevisionPaths::build(root, &SourceVisibility::default())?;
+        let files = selected.files(&|path| visible.includes(path))?;
+        Ok((selected, files))
+    }
+
+    /// As [`Self::commit_over`], after the trees of `earlier`.
+    pub(crate) fn commit_after(
+        &self,
+        base: Arc<WorkspaceIndex>,
+        earlier: &[EarlierTree<'_>],
+    ) -> TestResult<ReadService> {
+        self.revision_after("HEAD", base, earlier)
+    }
+
+    /// The commit `revision` names, laid over `base`, an index of the main checkout.
+    pub(crate) fn revision_over(
+        &self,
+        revision: &str,
+        base: Arc<WorkspaceIndex>,
+    ) -> TestResult<ReadService> {
+        self.revision_after(revision, base, &[])
+    }
+
+    fn revision_after(
+        &self,
+        revision: &str,
+        base: Arc<WorkspaceIndex>,
+        earlier: &[EarlierTree<'_>],
+    ) -> TestResult<ReadService> {
+        let limits = WorkspaceIndexLimits::default();
+        let index = self.index_after(revision, base, earlier, limits)?;
+        serve(self.main.path(), index)
+    }
+
+    /// The index of the commit `revision` names over `base`, both built under `limits`.
+    pub(crate) fn index_after(
+        &self,
+        revision: &str,
+        base: Arc<WorkspaceIndex>,
+        earlier: &[EarlierTree<'_>],
+        limits: WorkspaceIndexLimits,
+    ) -> TestResult<WorkspaceIndex> {
+        let (selected, files) = self.committed(revision)?;
+        let index = WorkspaceIndex::of_commit_over(
+            (self.main.path(), &WorkspaceBase::new(None, base)),
+            earlier,
+            &selected,
+            &files,
+            limits,
+            (
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+            ),
+            &|| false,
+        )?
+        .ok_or("the base was built under the same rules")?;
+        Ok(index)
     }
 
     /// Takes `edits` of the main checkout back: `files` holds the text the commit gives each
@@ -318,10 +397,18 @@ fn make(root: &Path, edits: &[Edit]) -> TestResult {
     Ok(())
 }
 
-fn whole_index(root: &Path) -> TestResult<WorkspaceIndex> {
+pub(crate) fn whole_index(root: &Path) -> TestResult<WorkspaceIndex> {
+    whole_index_within(root, WorkspaceIndexLimits::default())
+}
+
+/// As [`whole_index`], under `limits`.
+pub(crate) fn whole_index_within(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+) -> TestResult<WorkspaceIndex> {
     Ok(WorkspaceIndex::build_with_languages(
         root,
-        WorkspaceIndexLimits::default(),
+        limits,
         &SourceVisibility::default(),
         &TextFileInclusion::default(),
         &LanguageFileSelections::default(),

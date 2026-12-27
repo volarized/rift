@@ -4432,6 +4432,7 @@ dependencies = [
 name = "rift-index"
 version = "0.0.126"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "ignore",
  "nix",

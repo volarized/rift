@@ -54,10 +54,6 @@ pub struct WorkspaceSemantics {
     static_occurrence_order: Arc<crate::static_resolution::UsageOrder>,
     /// External occurrences by target, then position.
     external_occurrence_order: ExternalOrder,
-    /// Static occurrences by the file that states them, made on the first read by file.
-    static_occurrence_files: std::sync::OnceLock<rift_provider::FileRuns>,
-    /// External occurrences by the file that states them, made on the first read by file.
-    external_occurrence_files: std::sync::OnceLock<rift_provider::FileRuns>,
     /// Static-use rows by the file that states them, made on the first read by file.
     static_use_files:
         std::sync::OnceLock<std::collections::BTreeMap<rift_core::SourceUnitId, Vec<UseRun>>>,
@@ -87,6 +83,8 @@ pub struct WorkspaceSemantics {
     /// The tree the build of an overlay's own files placed them in; the build of the whole
     /// tree takes the placements over.
     placed_tree: Option<captured::PlacedTree>,
+    /// What the modules were prepared from beside the files, for the next publication.
+    placed_context: Option<Arc<captured::PlacedContext>>,
     /// How many files the build of this publication placed.
     #[cfg(test)]
     placed_files: usize,
@@ -432,8 +430,6 @@ impl PreparedSemantics {
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Arc::default(),
-            static_occurrence_files: std::sync::OnceLock::new(),
-            external_occurrence_files: std::sync::OnceLock::new(),
             static_use_files: std::sync::OnceLock::new(),
             static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
@@ -449,6 +445,7 @@ impl PreparedSemantics {
             typescript_module_cache: None,
             python_module_cache: None,
             placed_tree: None,
+            placed_context: None,
             #[cfg(test)]
             placed_files: 0,
             definitions,
@@ -692,13 +689,12 @@ impl WorkspaceSemantics {
         places: &crate::static_resolution::Places,
     ) -> bool {
         let resolution = &self.static_resolution;
-        let internal = self.static_occurrence_files().file(unit).iter();
-        let external = self.external_occurrence_files().file(unit).iter();
-        internal
-            .flat_map(|rows| resolution.occurrences.range(rows.clone()).iter())
+        self.use_rows(unit, false)
+            .flat_map(|rows| resolution.occurrences.range(rows).iter())
             .all(|row| places.places(row))
-            && external
-                .flat_map(|rows| resolution.external.range(rows.clone()).iter())
+            && self
+                .use_rows(unit, true)
+                .flat_map(|rows| resolution.external.range(rows).iter())
                 .filter_map(|row| row.target_binding.as_ref())
                 .all(|binding| !places.covers(binding.unit()))
     }
@@ -742,29 +738,57 @@ impl WorkspaceSemantics {
             .map_or(&[][..], Vec::as_slice)
     }
 
-    /// The files and manifests whose module placement is declared by `path`'s parent: the
-    /// manifest of the package and every source file that declares `path` as a module.
-    pub fn declared_by(&self, path: &str) -> impl Iterator<Item = &str> {
+    /// The positions of the static rows one file states, or of its `external` ones, run by
+    /// run. The runs of one batch are in row order.
+    fn use_rows<'a>(
+        &'a self,
+        unit: &rift_core::SourceUnitId,
+        external: bool,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + use<'a> {
+        let runs = self.use_runs(unit).iter();
+        runs.filter(move |run| run.external == external)
+            .map(|run| run.rows.clone())
+    }
+
+    /// The files and manifests that declare one of `paths` as a module: the manifest of its
+    /// package and every source file that names it. The declarations are read once for all
+    /// of `paths`.
+    pub fn declared_by(
+        &self,
+        paths: &std::collections::BTreeSet<&str>,
+    ) -> impl Iterator<Item = &str> {
         self.binding_dependents
             .iter()
-            .filter(move |(_, declared)| declared.contains(path))
+            .filter(move |(_, declared)| {
+                if paths.len() < declared.len() {
+                    paths.iter().any(|path| declared.contains(*path))
+                } else {
+                    declared.iter().any(|path| paths.contains(path.as_str()))
+                }
+            })
             .map(|(declaring, _)| declaring.as_str())
     }
 
-    /// `path` and every module file below it: the files `path` declares, and the files
-    /// those declare in turn.
+    /// The files of `paths` and every module file below them: the files each declares, and
+    /// the files those declare in turn. A file below several of them is read once.
     #[must_use]
-    pub fn module_subtree<'a>(&'a self, path: &'a str) -> std::collections::BTreeSet<&'a str> {
-        let mut subtree = std::collections::BTreeSet::from([path]);
-        let mut pending = vec![path];
+    pub fn module_subtrees<'a>(
+        &'a self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> std::collections::BTreeSet<&'a str> {
+        let mut pending = paths.into_iter().collect::<Vec<_>>();
+        let mut subtrees = pending
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
         while let Some(declaring) = pending.pop() {
             for declared in self.binding_dependents(declaring) {
-                if subtree.insert(declared) {
+                if subtrees.insert(declared) {
                     pending.push(declared);
                 }
             }
         }
-        subtree
+        subtrees
     }
 
     /// The files that state a use this publication left without a target: a reference that
@@ -1164,8 +1188,6 @@ impl WorkspaceSemantics {
     }
 
     fn forget_occurrence_files(&mut self) {
-        self.static_occurrence_files = std::sync::OnceLock::new();
-        self.external_occurrence_files = std::sync::OnceLock::new();
         self.static_use_files = std::sync::OnceLock::new();
         self.static_call_gaps = std::sync::OnceLock::new();
         self.static_use_file_counts = std::sync::OnceLock::new();
@@ -1197,33 +1219,6 @@ impl WorkspaceSemantics {
             .occurrences
             .iter()
             .filter(|row| row.is_usage())
-    }
-
-    /// Positions of the static occurrences by the file that states each one. A file's
-    /// primary rows are one run; rows of later passes add runs in pass order.
-    #[must_use]
-    pub fn static_occurrence_files(&self) -> &rift_provider::FileRuns {
-        self.static_occurrence_files.get_or_init(|| {
-            rift_provider::FileRuns::of(
-                self.static_resolution
-                    .occurrences
-                    .iter()
-                    .map(|row| Some(row.binding.unit())),
-            )
-        })
-    }
-
-    /// Positions of the external occurrences by the file that states each one.
-    #[must_use]
-    pub fn external_occurrence_files(&self) -> &rift_provider::FileRuns {
-        self.external_occurrence_files.get_or_init(|| {
-            rift_provider::FileRuns::of(
-                self.static_resolution
-                    .external
-                    .iter()
-                    .map(|row| Some(row.binding.unit())),
-            )
-        })
     }
 
     fn usages_at(
@@ -1270,16 +1265,13 @@ impl WorkspaceSemantics {
         &self,
         unit: &rift_core::SourceUnitId,
     ) -> impl Iterator<Item = StaticUsage<'_>> + use<'_> {
-        let internal = self
-            .static_occurrence_files()
-            .file(unit)
-            .iter()
-            .flat_map(|rows| self.usages_at(rows.clone()));
-        let external = self
-            .external_occurrence_files()
-            .file(unit)
-            .iter()
-            .flat_map(|rows| self.external_usages_at(rows.clone()));
+        let in_row_order = |external| {
+            let mut runs = self.use_rows(unit, external).collect::<Vec<_>>();
+            runs.sort_unstable_by_key(|rows| rows.start);
+            runs.into_iter()
+        };
+        let internal = in_row_order(false).flat_map(|rows| self.usages_at(rows));
+        let external = in_row_order(true).flat_map(|rows| self.external_usages_at(rows));
         internal.chain(external)
     }
 
@@ -1323,12 +1315,11 @@ impl WorkspaceSemantics {
             .filter_map(|path| rift_core::SourceUnitId::for_project(path).ok())
             .collect::<Vec<_>>();
         if !left.is_empty() {
-            let rows = |files: &rift_provider::FileRuns| {
-                let rows = left.iter().flat_map(|unit| files.file(unit));
-                rows.cloned().collect::<Vec<_>>()
+            let rows = |external| {
+                let rows = left.iter().flat_map(|unit| base.use_rows(unit, external));
+                rows.collect::<Vec<_>>()
             };
-            let internal = rows(base.static_occurrence_files());
-            let external = rows(base.external_occurrence_files());
+            let (internal, external) = (rows(false), rows(true));
             let taken = (internal.as_slice(), external.as_slice());
             resolution.state_rows_of(&base.static_resolution, &left, taken);
         }
@@ -1336,6 +1327,7 @@ impl WorkspaceSemantics {
         self.hold_static_resolution(resolution, None);
         self.typescript_module_cache = None;
         self.python_module_cache = None;
+        self.placed_context = None;
         // The uses of a source several crates compile name their owner through its module.
         let mut resolved_modules = std::mem::take(&mut self.captured_sources.resolved_modules);
         resolved_modules.retain(|unit, _| answers(unit));
@@ -1368,16 +1360,12 @@ impl WorkspaceSemantics {
     /// Whether this publication states a static or external occurrence in `unit`.
     #[must_use]
     pub fn states_occurrences(&self, unit: &rift_core::SourceUnitId) -> bool {
-        self.answers(unit)
-            && (!self.static_occurrence_files().file(unit).is_empty()
-                || !self.external_occurrence_files().file(unit).is_empty())
+        self.answers(unit) && !self.use_runs(unit).is_empty()
     }
 
     fn occurrence_units(&self) -> std::collections::BTreeSet<&rift_core::SourceUnitId> {
-        self.static_occurrence_files()
-            .files()
-            .chain(self.external_occurrence_files().files())
-            .map(|(unit, _)| unit)
+        self.static_use_files()
+            .keys()
             .filter(|unit| self.answers(unit))
             .collect()
     }
@@ -1506,6 +1494,25 @@ impl WorkspaceSemantics {
             .chain(external.into_iter().flatten())
     }
 
+    /// The rows one file states with the batch of each, in batch order, repeats included.
+    fn batched_uses(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> impl Iterator<Item = (usize, StaticUse<'_>)> + use<'_> {
+        self.use_runs(unit)
+            .iter()
+            .flat_map(move |run| self.run_uses(run).map(move |row| (run.batch, row)))
+    }
+
+    /// Every static use one file states, the repeated rows [`Self::file_static_uses`] drops
+    /// included. It compares no row with another one.
+    pub fn file_stated_uses(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> impl Iterator<Item = StaticUse<'_>> + use<'_> {
+        self.batched_uses(unit).map(|(_, row)| row)
+    }
+
     /// The static uses one file states, as [`Self::static_uses`] retains them: batch
     /// order, a repeated row kept in its first batch. Rows are borrowed from this
     /// publication. Every file's uses together are the uses of the whole build.
@@ -1513,14 +1520,20 @@ impl WorkspaceSemantics {
         &self,
         unit: &rift_core::SourceUnitId,
     ) -> impl Iterator<Item = StaticUse<'_>> + use<'_> {
-        let runs = self
-            .static_use_files()
-            .get(unit)
-            .map_or(&[][..], Vec::as_slice);
-        self.retained_uses(
-            runs.iter()
-                .flat_map(move |run| self.run_uses(run).map(move |row| (run.batch, row))),
-        )
+        self.retained_uses(self.batched_uses(unit))
+    }
+
+    /// The uses of [`Self::file_static_uses`] whose expression has one of `ranges`, in its
+    /// order. A row repeats only rows of its own range, so no other row is compared.
+    pub fn file_static_uses_at(
+        &self,
+        unit: &rift_core::SourceUnitId,
+        ranges: std::collections::BTreeSet<(u64, u64)>,
+    ) -> impl Iterator<Item = StaticUse<'_>> + use<'_> {
+        self.retained_uses(self.batched_uses(unit).filter(move |(_, row)| {
+            let range = row.source.range();
+            ranges.contains(&(range.start(), range.end()))
+        }))
     }
 
     /// Static uses of this publication read as an overlay over `base`, one file after
@@ -1769,13 +1782,8 @@ impl WorkspaceSemantics {
         unit: &rift_core::SourceUnitId,
     ) -> std::collections::BTreeMap<&rift_protocol::identity::SymbolAddress, u64> {
         let mut places = std::collections::BTreeSet::new();
-        for rows in self.static_occurrence_files().file(unit) {
-            for row in self
-                .static_resolution
-                .occurrences
-                .range(rows.clone())
-                .iter()
-            {
+        for rows in self.use_rows(unit, false) {
+            for row in self.static_resolution.occurrences.range(rows).iter() {
                 if let rift_provider::NormalizedTarget::Symbol(target) = &row.target
                     && row.is_usage()
                 {
@@ -1862,8 +1870,6 @@ impl WorkspaceSemantics {
             static_resolution: StaticResolution::default(),
             static_occurrence_order: Arc::default(),
             external_occurrence_order: Arc::default(),
-            static_occurrence_files: std::sync::OnceLock::new(),
-            external_occurrence_files: std::sync::OnceLock::new(),
             static_use_files: std::sync::OnceLock::new(),
             static_call_gaps: std::sync::OnceLock::new(),
             static_use_file_counts: std::sync::OnceLock::new(),
@@ -1879,6 +1885,7 @@ impl WorkspaceSemantics {
             typescript_module_cache: None,
             python_module_cache: None,
             placed_tree: None,
+            placed_context: None,
             #[cfg(test)]
             placed_files: 0,
             definitions,
@@ -2040,6 +2047,23 @@ impl WorkspaceSemantics {
             tracker,
         )
     }
+
+    /// The memory of the tree the files were placed in and of the texts read beside it.
+    fn retained_placed_tree<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (tree, tracker) = match &self.placed_tree {
+            Some(tree) => tree.retained_size(tracker),
+            None => (0, tracker),
+        };
+        let (context, tracker) = match &self.placed_context {
+            Some(context) => rift_protocol::retained_arc_material(
+                context,
+                tracker,
+                captured::PlacedContext::retained_size,
+            ),
+            None => (0, tracker),
+        };
+        (tree.saturating_add(context), tracker)
+    }
 }
 
 impl get_size2::GetSize for WorkspaceSemantics {
@@ -2093,11 +2117,8 @@ impl get_size2::GetSize for WorkspaceSemantics {
         bytes = bytes.saturating_add(manifests);
         let (modules, tracker) = self.retained_module_caches(tracker);
         bytes = bytes.saturating_add(modules);
-        let (tree, tracker) = match &self.placed_tree {
-            Some(tree) => tree.retained_size(tracker),
-            None => (0, tracker),
-        };
-        bytes = bytes.saturating_add(tree);
+        let (placed, tracker) = self.retained_placed_tree(tracker);
+        bytes = bytes.saturating_add(placed);
         let (definitions, tracker) = rift_protocol::retained_arc_material(
             &self.definitions,
             tracker,
@@ -2115,26 +2136,17 @@ impl get_size2::GetSize for WorkspaceSemantics {
             tracker,
             crate::static_resolution::UsageOrder::retained_size,
         );
-        let files = [
-            &self.static_occurrence_files,
-            &self.external_occurrence_files,
-        ]
-        .into_iter()
-        .filter_map(std::sync::OnceLock::get)
-        .map(rift_provider::FileRuns::retained_bytes)
-        .sum::<usize>();
-        let files = self.static_use_files.get().map_or(files, |runs| {
+        let files = self.static_use_files.get().map_or(0, |runs| {
             let directory = rift_protocol::btree_material_bytes::<
                 rift_core::SourceUnitId,
                 Vec<UseRun>,
             >(runs.len());
-            runs.values()
-                .fold(files.saturating_add(directory), |bytes, runs| {
-                    bytes.saturating_add(
-                        runs.capacity()
-                            .saturating_mul(std::mem::size_of::<UseRun>()),
-                    )
-                })
+            runs.values().fold(directory, |bytes, runs| {
+                bytes.saturating_add(
+                    runs.capacity()
+                        .saturating_mul(std::mem::size_of::<UseRun>()),
+                )
+            })
         });
         let files = self
             .use_units

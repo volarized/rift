@@ -92,11 +92,32 @@ impl ReadService {
     /// local source context accepted by the owning router.
     ///
     /// Full bindings and sources select contributions before grouping and source paging.
+    /// An address without a candidate names its library, else the closest served symbols.
     ///
     /// # Errors
     /// Returns the captured provider failure when source metadata cannot be assembled, and
     /// `read_revision_unserved` for a `revision` this service does not serve.
     pub fn symbol_candidates(
+        &self,
+        request: &rift_protocol::symbol_read::SymbolCandidatesParams,
+        context: &rift_protocol::context::LocalContext,
+    ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
+        let mut answer = self.held_symbol_candidates(request, context)?;
+        if answer.pagination.total == 0 {
+            answer.library = self.unread_library(&request.fqdn)?;
+            if answer.library.is_none() {
+                answer.closest = self.closest_to_missing(&request.fqdn)?;
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Reads candidates like [`Self::symbol_candidates`], and leaves an address without one
+    /// unexplained: its library and closest symbols take a pass over every served symbol.
+    ///
+    /// # Errors
+    /// Returns the failures of [`Self::symbol_candidates`].
+    pub fn held_symbol_candidates(
         &self,
         request: &rift_protocol::symbol_read::SymbolCandidatesParams,
         context: &rift_protocol::context::LocalContext,
@@ -120,9 +141,6 @@ impl ReadService {
             .read(request)
             .map_err(|reason| symbol_read_error(reason, request))?;
         if !catalog.is_complete() {
-            if answer.pagination.total == 0 {
-                return Err(incomplete_analysis("symbols", &request.fqdn));
-            }
             rift_tracing::warn!(
                 component = "server",
                 operation = "symbols",
@@ -131,12 +149,6 @@ impl ReadService {
             );
         }
         self.place_sources(&mut answer);
-        if answer.pagination.total == 0 {
-            answer.library = self.unread_library(&request.fqdn)?;
-            if answer.library.is_none() {
-                answer.closest = self.closest_to_missing(&request.fqdn)?;
-            }
-        }
         Ok(answer)
     }
 
@@ -548,12 +560,3 @@ fn symbol_name(id: &rift_protocol::identity::SymbolAddress) -> String {
 
 #[cfg(test)]
 mod tests;
-
-/// The refusal of a read that found no candidate while its language's analysis is incomplete,
-/// so the symbol's absence is not established.
-pub(crate) fn incomplete_analysis(operation: &str, fqdn: &SymbolAddress) -> RiftError {
-    rift_error::errors::server::read_incomplete_analysis()
-        .operation(operation)
-        .fqdn(fqdn.as_str())
-        .error()
-}

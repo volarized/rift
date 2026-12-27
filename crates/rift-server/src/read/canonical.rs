@@ -356,10 +356,11 @@ impl LocalSymbolViewInput {
 
     /// Projects captured symbol facts for a query whose algebra requires only symbols.
     ///
-    /// An identified symbol answers exactly or refuses: its absence is a claim only complete
-    /// coverage of its language makes. A named or whole inventory projects every captured
-    /// object and reports [`InventoryCoverage::Partial`] when some selected source is left
-    /// out of the index.
+    /// An identified symbol without a declaration here projects no facts, also where the
+    /// coverage of its language leaves its absence open. A walk asks for every symbol it
+    /// reaches, those of libraries too, so that is a debug record and no warning. A named or
+    /// whole inventory projects every captured object and reports
+    /// [`InventoryCoverage::Partial`] when some selected source is left out of the index.
     ///
     /// # Errors
     /// Returns the captured publication failure or a graph admission refusal.
@@ -415,9 +416,12 @@ impl LocalSymbolViewInput {
             if let Some(symbol) = index.object_by_identity(&identity)? {
                 write(&symbol, SymbolNode::Established(&identity))?;
             } else if !index.exact_coverage_complete(&identity) {
-                return errors::server::search_coverage_unavailable()
-                    .operation("graph symbol acquisition")
-                    .fail();
+                rift_tracing::debug!(
+                    component = "server",
+                    operation = "graph symbols",
+                    fqdn = identity.as_str(),
+                    "no declaration found, and declarations of this language lack identity"
+                );
             }
             check()?;
             return Ok(InventoryCoverage::Complete);
@@ -476,10 +480,7 @@ impl LocalSymbolViewInput {
         for id in &symbols {
             check_graph_projection(cancellation, deadline)?;
             let catalog = symbol_contributions(reads, id)?;
-            if !catalog.is_complete() {
-                if catalog.contributions().next().is_none() {
-                    return Err(super::symbol::incomplete_analysis("source syntax", id));
-                }
+            if !catalog.is_complete() && catalog.contributions().next().is_some() {
                 rift_tracing::warn!(
                     component = "server",
                     operation = "source syntax",

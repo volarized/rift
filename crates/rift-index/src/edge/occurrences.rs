@@ -157,7 +157,13 @@ impl crate::WorkspaceIndex {
                 (outgoing, !outgoing),
             )?;
             let units = reach.units(self);
-            let mut rows = reached::ReachedUses::read(self, &units, syntax.clone());
+            let mut rows = reached::ReachedUses::read_reached(
+                self,
+                &units,
+                syntax.clone(),
+                &reach,
+                &BTreeMap::new(),
+            );
             rows.taken(&reach, members).map_err(PublicationEnd::reason)
         })?;
         records.retain(|record| {
@@ -442,7 +448,8 @@ impl crate::WorkspaceIndex {
             (publication.outgoing, publication.incoming),
         )?;
         let units = reach.units(self);
-        let mut rows = reached::ReachedUses::read(self, &units, syntax);
+        let claimed = reached::claimed_places(&claims.rows, context);
+        let mut rows = reached::ReachedUses::read_reached(self, &units, syntax, &reach, &claimed);
         let mut uses = rows.taken(&reach, &mut members)?;
         uses.extend(reached::claimed_uses(&claims.rows, &mut members)?);
         for (position, found) in uses.iter().enumerate() {
@@ -1238,8 +1245,9 @@ fn accept_language(
 }
 
 /// Whether static analysis of `language` emits call evidence and forms public addresses for
-/// its symbols.
-fn produces_calls(language: &rift_protocol::read::Language) -> bool {
+/// its symbols. No edges are made for any other language.
+#[must_use]
+pub fn produces_calls(language: &rift_protocol::read::Language) -> bool {
     use rift_syntax::ShippedLanguage;
     ShippedLanguage::of(language).is_some_and(|shipped| {
         matches!(
@@ -1758,6 +1766,33 @@ mod tests {
         let few = bound(2);
         assert!(few.0 > 0 && few.1 > 0, "{few:?}");
         assert_eq!(bound(40), few);
+    }
+
+    /// The files that use a symbol state uses of other symbols too, often thousands.
+    #[test]
+    fn a_publication_holds_the_uses_beside_its_symbol_and_no_other() {
+        let held = |others: usize| {
+            let user = format!(
+                "import {{ target, other }} from './lib.mjs';\ntarget();\n{}",
+                "other();\n".repeat(others)
+            );
+            let lib = "export function target() {}\nexport function other() {}\n";
+            let (index, _root) = build(&[("lib.mjs", lib.to_owned()), ("user.mjs", user)]);
+            reached::HELD.with(|held| held.set(0));
+            let read = index
+                .occurrence_publication(
+                    &context_of("lib.mjs"),
+                    &asked("lib#target"),
+                    &[TraversalDirection::In, TraversalDirection::Out],
+                    &crate::ProviderClaims::default(),
+                )
+                .expect("publication");
+            assert!(!read.records().is_empty());
+            reached::HELD.with(std::cell::Cell::get)
+        };
+        let few = held(1);
+        assert!(few > 0);
+        assert_eq!(held(40), few);
     }
 
     #[test]

@@ -32,6 +32,7 @@ use crate::history::{StoredHistory, SymbolTimelines};
 mod adjacent;
 mod canonical;
 mod captured;
+mod committed;
 mod edges;
 mod flows;
 mod holders;
@@ -44,9 +45,13 @@ pub use canonical::{
     InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, RetainedViewLimits,
 };
 pub use captured::{CapturedEdge, CapturedEdges};
+pub(crate) use committed::CommitRules;
+use committed::CommitTrees;
+pub use committed::{CommitPreparation, ComparisonInProgress};
 pub use edges::{CandidateEdgeProjection, page_candidate_edges};
 pub use holders::DependencyHolders;
 pub use named::NamedFacts;
+pub use source_bytes::SourceFiles;
 pub use symbol::{ProjectUse, SymbolPresence};
 
 /// Inputs for one cancellable current-tree read-service build.
@@ -131,6 +136,9 @@ pub struct ReadService {
     /// The captured uses this snapshot read as edges: at the addresses reads asked for, and
     /// all of them once a read needs every one.
     captured_edges: HeldEdges,
+    /// The commits this checkout and its main checkout stand on, held over the index this
+    /// snapshot reads the unchanged files from. The snapshots of one such index share them.
+    commit_trees: Arc<CommitTrees>,
 }
 
 impl ReadService {
@@ -313,6 +321,7 @@ impl ReadService {
                 dependency_configuration: dependencies,
                 stored_history: OnceLock::new(),
                 captured_edges: HeldEdges::default(),
+                commit_trees: Arc::default(),
             })
         })
     }
@@ -343,6 +352,7 @@ impl ReadService {
             dependency_configuration: dependencies,
             stored_history: OnceLock::new(),
             captured_edges: HeldEdges::default(),
+            commit_trees: Arc::default(),
         }
     }
 
@@ -370,6 +380,7 @@ impl ReadService {
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            commit_trees: Arc::clone(&self.commit_trees),
         }
     }
 
@@ -809,6 +820,7 @@ impl ReadService {
             // this path: a version probe that hangs must hold no rescan.
             let awaited_context = Some(AwaitedContextRead::fresh());
             let context = Arc::clone(&self.context);
+            let commit_trees = self.commit_trees.after(&self.index, &index);
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
@@ -824,6 +836,7 @@ impl ReadService {
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
                 captured_edges: HeldEdges::default(),
+                commit_trees,
             }))
         })
     }
@@ -912,6 +925,7 @@ impl ReadService {
             dependency_configuration: dependencies,
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            commit_trees: Arc::clone(&self.commit_trees),
         }
     }
 
@@ -963,6 +977,7 @@ impl ReadService {
                 None => return Ok(None),
             }
         };
+        let commit_trees = self.commit_trees.after(&self.index, &index);
         Ok(Some(Self {
             revisions: captured_revisions(&index),
             index,
@@ -975,6 +990,7 @@ impl ReadService {
             dependency_configuration: self.dependency_configuration.clone(),
             stored_history: self.carried_history(),
             captured_edges: HeldEdges::default(),
+            commit_trees,
         }))
     }
 
@@ -1003,6 +1019,7 @@ impl ReadService {
             })?;
             let revisions = captured_revisions(&index);
             let (context, awaited_context) = self.context_after(source_policy, changes, &index);
+            let commit_trees = self.commit_trees.after(&self.index, &index);
             span.record("files_count", index.file_count());
             span.record("tree_revision", revisions.wire_tree_revision());
             span.record("outcome", "ok");
@@ -1018,6 +1035,7 @@ impl ReadService {
                 dependency_configuration: self.dependency_configuration.clone(),
                 stored_history: self.carried_history(),
                 captured_edges: HeldEdges::default(),
+                commit_trees,
             })
         })
     }
@@ -1151,33 +1169,19 @@ impl ReadService {
         {
             return false;
         }
-        let libraries_of = |wanted: PathChange| -> BTreeSet<StandardLibrary> {
-            changes
-                .iter()
-                .filter(|(_, change)| *change == wanted)
-                .filter_map(|(path, _)| path_library(source_policy, path.as_str()))
-                .collect()
-        };
-        let present_in = |libraries: BTreeSet<StandardLibrary>, index: &WorkspaceIndex| {
-            let mut missing = libraries;
-            for file in index.files() {
-                if missing.is_empty() {
-                    break;
-                }
-                if let Some(library) = path_library(source_policy, file.path().as_str()) {
-                    missing.remove(&library);
-                }
-            }
-            missing.is_empty()
-        };
-        present_in(libraries_of(PathChange::Added), &self.index)
-            && present_in(libraries_of(PathChange::Removed), rebuilt)
+        let added = changed_libraries(source_policy, changes, PathChange::Added);
+        let removed = changed_libraries(source_policy, changes, PathChange::Removed);
+        rely_on_all(source_policy, added, indexed_paths(&self.index))
+            && rely_on_all(source_policy, removed, indexed_paths(rebuilt))
     }
 
     /// Whether `changes` adds the first visible path of a language whose standard
     /// library the standing context does not name, or removes the last path of one it
     /// does. A Rust workspace gaining `scripts/tool.py` then names `stdlib/python` on
     /// the next read.
+    ///
+    /// The removed paths are looked up by library, in one walk of `index`: a branch change
+    /// or a deleted folder removes thousands of them.
     fn changes_standard_libraries(
         &self,
         source_policy: &WorkspaceSourcePolicy,
@@ -1185,21 +1189,12 @@ impl ReadService {
         index: &WorkspaceIndex,
     ) -> bool {
         let named = self.context.standard_libraries();
-        changes.iter().any(|(path, change)| {
-            let Some(library) = path_library(source_policy, path.as_str()) else {
-                return false;
-            };
-            match change {
-                PathChange::Added => !named.contains(&library),
-                PathChange::Removed => {
-                    named.contains(&library)
-                        && !index.files().any(|file| {
-                            path_library(source_policy, file.path().as_str()) == Some(library)
-                        })
-                }
-                PathChange::Modified => false,
-            }
-        })
+        if !changed_libraries(source_policy, changes, PathChange::Added).is_subset(named) {
+            return true;
+        }
+        let mut removed = changed_libraries(source_policy, changes, PathChange::Removed);
+        removed.retain(|library| named.contains(library));
+        !rely_on_all(source_policy, removed, indexed_paths(index))
     }
 
     /// Builds one in-memory snapshot of the workspace at a version-control
@@ -1429,6 +1424,7 @@ impl ReadService {
             dependency_configuration: DependenciesConfiguration::default(),
             stored_history: OnceLock::new(),
             captured_edges: HeldEdges::default(),
+            commit_trees: Arc::default(),
         })
     }
 
@@ -2361,6 +2357,42 @@ fn standard_libraries(
     libraries
 }
 
+/// The standard libraries the paths `changes` classifies as `wanted` rely on.
+fn changed_libraries(
+    source_policy: &WorkspaceSourcePolicy,
+    changes: &PathChanges,
+    wanted: PathChange,
+) -> BTreeSet<StandardLibrary> {
+    changes
+        .iter()
+        .filter(|(_, change)| *change == wanted)
+        .filter_map(|(path, _)| path_library(source_policy, path.as_str()))
+        .collect()
+}
+
+/// Whether each of `libraries` has one of `paths` that relies on it. The one walk of `paths`
+/// ends at the path that names the last of them, and takes no path when there is none to find.
+fn rely_on_all<'paths>(
+    source_policy: &WorkspaceSourcePolicy,
+    mut libraries: BTreeSet<StandardLibrary>,
+    mut paths: impl Iterator<Item = &'paths str>,
+) -> bool {
+    while !libraries.is_empty() {
+        let Some(path) = paths.next() else {
+            return false;
+        };
+        if let Some(library) = path_library(source_policy, path) {
+            libraries.remove(&library);
+        }
+    }
+    true
+}
+
+/// The paths of the source files `index` holds, in project-path order.
+fn indexed_paths(index: &WorkspaceIndex) -> impl Iterator<Item = &str> {
+    index.files().map(|file| file.path().as_str())
+}
+
 /// The standard library the language `[languages]` selects, enabled and with its
 /// `stdlib` key on, for one path relies on; `None` for a path of no such language.
 fn path_library(source_policy: &WorkspaceSourcePolicy, path: &str) -> Option<StandardLibrary> {
@@ -2973,6 +3005,104 @@ pub(crate) mod tests {
             !python(&with_read_context(&lost)?),
             "the context read after the last Python path went names no Python library"
         );
+        Ok(())
+    }
+
+    /// A rebuild that removes files of several languages at once keeps the context while each
+    /// of them has a file left, and awaits a new read when one of them has none, whichever
+    /// other languages stay.
+    #[test]
+    fn the_context_is_reread_when_one_of_several_removed_languages_has_no_file_left() -> TestResult
+    {
+        let directory = TempDir::new()?;
+        for folder in ["src", "web"] {
+            fs::create_dir(directory.path().join(folder))?;
+        }
+        let files = [
+            ("a.py", "A = 1\n"),
+            ("b.py", "B = 1\n"),
+            ("src/extra.rs", "pub fn extra() {}\n"),
+            ("src/lib.rs", "pub fn beacon() {}\n"),
+            ("web/app.ts", "export const app = 1;\n"),
+            ("web/more.ts", "export const more = 1;\n"),
+        ];
+        for (path, text) in files {
+            fs::write(directory.path().join(path), text)?;
+        }
+        let service = reads_with(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )?;
+        let state_without = |removed: &[&str]| -> TestResult<DependencyContextState> {
+            let mut changes = rift_index::PathChanges::default();
+            for path in removed {
+                fs::remove_file(directory.path().join(path))?;
+                changes.record(
+                    rift_core::ProjectPath::new(*path)?,
+                    rift_index::PathChange::Removed,
+                );
+            }
+            let state = service.rebuilt(&changes)?.dependency_context_state();
+            for (path, text) in files {
+                fs::write(directory.path().join(path), text)?;
+            }
+            Ok(state)
+        };
+
+        for (removed, expected) in [
+            (
+                &["b.py", "src/extra.rs", "web/more.ts"][..],
+                DependencyContextState::Known,
+            ),
+            (
+                &["web/app.ts", "web/more.ts"][..],
+                DependencyContextState::Pending,
+            ),
+            (
+                &["b.py", "src/extra.rs", "web/app.ts", "web/more.ts"][..],
+                DependencyContextState::Pending,
+            ),
+            (
+                &["a.py", "b.py", "web/app.ts", "web/more.ts"][..],
+                DependencyContextState::Pending,
+            ),
+        ] {
+            assert_eq!(state_without(removed)?, expected, "without {removed:?}");
+        }
+        Ok(())
+    }
+
+    /// Many removed files of one language are one library to look for, and the walk that looks
+    /// for it takes each path once, up to the first that relies on it.
+    #[test]
+    fn many_removed_files_are_looked_up_in_one_walk() -> TestResult {
+        let directory = TempDir::new()?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let service = reads_with(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        )?;
+        let source_policy = service.filesystem_policy("look libraries up")?;
+        let mut changes = rift_index::PathChanges::default();
+        for file in 0..100 {
+            changes.record(
+                rift_core::ProjectPath::new(format!("web/gone{file}.ts"))?,
+                rift_index::PathChange::Removed,
+            );
+        }
+        let removed =
+            super::changed_libraries(source_policy, &changes, rift_index::PathChange::Removed);
+        let held = ["a.py", "b.py", "src/lib.rs", "web/app.ts", "web/more.ts"];
+        for (paths, expected) in [(&held[..], (true, 4)), (&held[..3], (false, 3))] {
+            let mut taken = 0;
+            let walked = paths.iter().copied().inspect(|_| taken += 1);
+            let found = super::rely_on_all(source_policy, removed.clone(), walked);
+            assert_eq!((found, taken), expected, "{paths:?}");
+        }
         Ok(())
     }
 

@@ -277,10 +277,8 @@ impl RiftMcp {
                 let missing = unlocated(batch, &located);
                 if !missing.is_empty() {
                     within(deadline)?;
-                    located.extend(
-                        self.local_sources_of(request.revision.as_ref(), &missing)
-                            .await,
-                    );
+                    let state = (request.revision.as_ref(), request.source.as_ref());
+                    located.extend(self.local_sources_of(state, &missing).await);
                 }
                 for item in batch {
                     let mut item = item.clone();

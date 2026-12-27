@@ -1,10 +1,13 @@
 use rift_core::FileState;
+mod committed;
 mod layers;
 mod overlay;
+mod release;
 mod revision;
 mod symbol_view;
 mod walk;
 mod widen;
+pub use committed::EarlierTree;
 pub use layers::GraphLayer;
 pub use overlay::WorkspaceBase;
 #[cfg(any(test, feature = "fixtures"))]
@@ -24,9 +27,11 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use rayon::prelude::{IntoParallelRefIterator, ParallelIterator, ParallelSlice};
+use rayon::prelude::{
+    IntoParallelIterator, IntoParallelRefIterator, ParallelIterator, ParallelSlice,
+};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, Match, Walk, WalkBuilder};
@@ -73,9 +78,10 @@ use crate::capture::StatusChangeTime;
 use crate::capture::recheck_denied_capture;
 use crate::capture::{
     CaptureBoundary, CaptureProof, CaptureSelection, CapturedPath, DiscoveryInputs, HeldRecord,
-    LastCapture, RootIdentity, SelectionInputs, Verdict, WalkedFolders, after_catalog_read,
-    capture_io_error, capture_path, closed_folder, closed_on_disk, in_closed_folder,
-    open_capture_file, path_was_removed, read_denied, rewritten_path, root_identity,
+    LastCapture, MovedFolder, RootIdentity, SelectionInputs, Verdict, WalkedFolders,
+    after_catalog_read, capture_io_error, capture_path, closed_folder, closed_on_disk,
+    in_closed_folder, open_capture_file, path_was_removed, read_denied, rewritten_path,
+    root_identity,
 };
 
 use crate::change_set::{FileKey, FileRecord, PathChange, PathChanges, WorkspaceFileKeys};
@@ -673,11 +679,23 @@ impl WorkspaceSourcePolicy {
         text_inclusion: &TextFileInclusion,
         path: &str,
     ) -> Result<Self, RiftError> {
-        if !rift_protocol::identity::source_unit_path_is_valid(path)
-            || path.matches('/').count() > limits.directory_depth_max()
-        {
-            return errors::server::read_source_unavailable().path(path).fail();
-        }
+        let mut policy = Self::for_sources(root, limits, visibility, text_inclusion)?;
+        policy.select_source(path)?;
+        Ok(policy)
+    }
+
+    /// Compiles access for source paths named one after another by [`Self::select_source`],
+    /// without walking directories. No source is visible before the first is selected.
+    ///
+    /// # Errors
+    /// Refuses an invalid root or configuration, and unreadable repository exclusions or an
+    /// unreadable ignore file of the root.
+    pub fn for_sources(
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        text_inclusion: &TextFileInclusion,
+    ) -> Result<Self, RiftError> {
         let selection = SourceVisibility::new(
             visibility.include().to_vec(),
             visibility.exclude().to_vec(),
@@ -685,16 +703,34 @@ impl WorkspaceSourcePolicy {
         )
         .with_force_include(visibility.force_include().to_vec());
         let mut policy = Self::build(root, limits, &selection, text_inclusion)?;
-        let selected = policy.root.join(path);
-        if !hard_floor_includes_path(&policy.root, &selected) {
-            return errors::server::read_source_unavailable().path(path).fail();
-        }
         policy.gitignore = visibility
             .respect_gitignore()
-            .then(|| GitignoreChain::for_path(&policy.root, limits, &selected))
+            .then(|| GitignoreChain::for_root(&policy.root, limits))
             .transpose()?;
-        policy.selected_source = Some(selected);
+        policy.selected_source = Some(policy.root.clone());
         Ok(policy)
+    }
+
+    /// Makes `path` the one visible path of a policy that [`Self::for_sources`] compiled. Of the
+    /// ignore files of its ancestors, those no earlier path needed are read. After an error no
+    /// path is visible.
+    ///
+    /// # Errors
+    /// Refuses an invalid path, depth overflow and unreadable ignore files.
+    pub fn select_source(&mut self, path: &str) -> Result<(), RiftError> {
+        self.selected_source = Some(self.root.clone());
+        let selected = self.root.join(path);
+        if !rift_protocol::identity::source_unit_path_is_valid(path)
+            || path.matches('/').count() > self.limits.directory_depth_max()
+            || !hard_floor_includes_path(&self.root, &selected)
+        {
+            return errors::server::read_source_unavailable().path(path).fail();
+        }
+        if let Some(gitignore) = &mut self.gitignore {
+            gitignore.read_ancestors(&selected, self.limits)?;
+        }
+        self.selected_source = Some(selected);
+        Ok(())
     }
 
     /// Compiles path policy with configured language entries.
@@ -824,6 +860,7 @@ impl WorkspaceSourcePolicy {
             self.limits.directory_depth_max,
             GitignorePolicy::Ignore,
             Some(Arc::clone(&self.matcher)),
+            None,
         );
         let selected = projected_walk(
             &self.root,
@@ -1030,14 +1067,7 @@ impl WorkspaceSourcePolicy {
 
     /// Applies source selection to a path whose traversal already checked the hard floor.
     fn visible_selection(&self, path: &Path) -> bool {
-        match self.matcher.verdict(path) {
-            PathVerdict::Excluded | PathVerdict::NotIncluded => false,
-            PathVerdict::ForceIncluded => true,
-            PathVerdict::Included => self
-                .gitignore
-                .as_ref()
-                .is_none_or(|gitignore| !gitignore.excludes(path, false)),
-        }
+        selection_includes(&self.matcher, self.gitignore.as_ref(), path)
     }
 
     /// Returns whether one directory can contain visible Rust source.
@@ -2461,6 +2491,7 @@ impl WorkspaceIndexPreparation {
             && last.selection_for(self.limits).is_some()
             && let Some(boundary) = last.recorded_boundary()
             && let Some(inputs) = current.inputs
+            && let Some((matcher, ignore_chain)) = current.policy
             && let Some(selection) = &mut last.selection
             && selection.root == self.root
             && selection
@@ -2474,6 +2505,11 @@ impl WorkspaceIndexPreparation {
         {
             let selection = Arc::make_mut(selection);
             selection.inputs = Some(inputs);
+            selection.rules = Some(Arc::new(SelectionRules {
+                matcher,
+                ignore_chain,
+                language: Arc::clone(&self.language),
+            }));
             selection.boundary = Some(boundary);
         }
         Ok(true)
@@ -2799,7 +2835,11 @@ impl IndexContents {
     /// The previous index's contents, less every path `changes` names: a rebuild reads
     /// those again, and a warning the previous index carried for one of them goes with it.
     fn carried_from(index: &WorkspaceIndex, changes: &PathChanges) -> Self {
-        let touched: BTreeSet<&ProjectPath> = changes.paths().collect();
+        Self::without(index, &changes.paths().collect())
+    }
+
+    /// The contents of `index` less every path of `touched`, and less the warnings of these.
+    fn without(index: &WorkspaceIndex, touched: &BTreeSet<&ProjectPath>) -> Self {
         let mut contents = Self {
             files: index.files.flattened().into_owned(),
             text_files: index.text_files.flattened().into_owned(),
@@ -2817,12 +2857,12 @@ impl IndexContents {
             partial: false,
             shared: SharedFiles::default(),
         };
-        for path in changes.paths() {
-            contents.files.remove(path);
-            contents.text_files.remove(path);
-            contents.framework_sources.remove(path);
-            contents.raw_syntax.remove(path);
-            contents.left_out.remove(path);
+        for path in touched {
+            contents.files.remove(*path);
+            contents.text_files.remove(*path);
+            contents.framework_sources.remove(*path);
+            contents.raw_syntax.remove(*path);
+            contents.left_out.remove(*path);
         }
         contents
     }
@@ -2941,34 +2981,52 @@ impl IndexContents {
         provider: &dyn SyntaxProvider,
         syntax: SyntaxLimits,
     ) -> Result<(), RiftError> {
-        self.hold_source_file_with_cache(
-            text_file,
-            context_path,
-            provider,
-            syntax,
-            &WorkspaceContentCache::default(),
-            WORKSPACE_FILES_MAX_DEFAULT,
-        )
-    }
-
-    pub(crate) fn hold_source_file_with_cache(
-        &mut self,
-        text_file: TextSourceFile,
-        context_path: &Path,
-        provider: &dyn SyntaxProvider,
-        syntax_limits: SyntaxLimits,
-        cache: &WorkspaceContentCache,
-        entries_max: usize,
-    ) -> Result<(), RiftError> {
         let parsed = ParsedSource::parse(
             text_file,
             context_path,
             provider,
-            (syntax_limits, entries_max),
+            (syntax, WORKSPACE_FILES_MAX_DEFAULT),
             None,
-            cache,
+            &WorkspaceContentCache::default(),
         );
         self.hold_parsed_source(parsed.text_file, parsed.parsed?);
+        Ok(())
+    }
+
+    /// Parses `sources` and holds them in the order given, on [`source_parsers`] workers. Of
+    /// several files that do not parse, the first one's failure is the answer.
+    pub(crate) fn hold_unparsed_sources(
+        &mut self,
+        sources: Vec<UnparsedSource>,
+        limits: WorkspaceIndexLimits,
+        cache: &WorkspaceContentCache,
+    ) -> Result<(), RiftError> {
+        let context = (limits.syntax(), limits.files_max());
+        let parse = |(at, (text_file, path, provider)): (usize, UnparsedSource)| {
+            let parsed = ParsedSource::parse(text_file, &path, provider, context, None, cache);
+            (at, parsed)
+        };
+        let parsers = source_parsers().min(sources.len());
+        let sources = sources.into_iter().enumerate();
+        let mut parsed: Vec<_> = if parsers > 1 {
+            let waiting = Mutex::new(sources);
+            let next = || {
+                waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .next()
+            };
+            let parsers = (0..parsers).into_par_iter();
+            parsers
+                .flat_map_iter(|_| std::iter::from_fn(&next).map(&parse))
+                .collect()
+        } else {
+            sources.map(parse).collect()
+        };
+        parsed.sort_unstable_by_key(|(at, _)| *at);
+        for (_, ParsedSource { text_file, parsed }) in parsed {
+            self.hold_parsed_source(text_file, parsed?);
+        }
         Ok(())
     }
 
@@ -3445,6 +3503,9 @@ pub struct WorkspaceIndex {
     /// The held notebooks: this index's own, over its base's unshadowed ones.
     notebooks: LayeredMap<HeldNotebook>,
     warnings: Vec<WorkspaceIndexWarning>,
+    /// What this index hands on as it ends. The last field: the ones before it are dropped
+    /// first.
+    leftover: release::Leftover,
 }
 
 pub(crate) const CANONICAL_EXAMPLES_MAX: usize = 2;
@@ -3910,6 +3971,7 @@ impl WorkspaceIndex {
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
             warnings,
+            leftover: release::Leftover::default(),
         })
     }
 
@@ -4189,6 +4251,7 @@ impl WorkspaceIndex {
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
             warnings,
+            leftover: release::Leftover::default(),
         })
     }
 
@@ -4261,9 +4324,9 @@ impl WorkspaceIndex {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<Self>, RiftError> {
         let laid = self.edited_over_cancellable(base, &PathChanges::default(), cancelled)?;
-        Ok(laid.map(|laid| Self {
-            revision: self.revision,
-            ..laid
+        Ok(laid.map(|mut laid| {
+            laid.revision = self.revision;
+            laid
         }))
     }
 
@@ -4290,6 +4353,7 @@ impl WorkspaceIndex {
             near: same_base.then(|| self.paths_near(&touched)),
             read_again: &touched,
             reads: self.shared_reads(),
+            resolved: None,
         };
         rift_tracing::traced!(
             component = "index",
@@ -4548,6 +4612,7 @@ impl WorkspaceIndex {
             return Ok(None);
         };
         if closed {
+            after_catalog_read(&absolute);
             return Ok(Some(IndexRead::left_out(
                 WorkspaceIndexWarning::UnreadableSource(path.clone()),
             )));
@@ -4801,6 +4866,7 @@ impl WorkspaceIndex {
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
             warnings,
+            leftover: release::Leftover::default(),
         })
     }
 
@@ -6383,22 +6449,50 @@ impl WorkspaceIndex {
     pub(crate) fn unit_static_uses<'a>(
         &'a self,
         unit: &'a rift_core::SourceUnitId,
-    ) -> Box<dyn Iterator<Item = rift_analysis::StaticUse<'a>> + 'a> {
+    ) -> impl Iterator<Item = rift_analysis::StaticUse<'a>> + 'a {
+        self.stating_uses(unit)
+            .into_iter()
+            .flat_map(move |semantics| semantics.file_static_uses(unit))
+    }
+
+    /// Every use the file `unit` states, the repeated rows [`Self::unit_static_uses`] drops
+    /// included.
+    pub(crate) fn unit_stated_uses<'a>(
+        &'a self,
+        unit: &'a rift_core::SourceUnitId,
+    ) -> impl Iterator<Item = rift_analysis::StaticUse<'a>> + 'a {
+        self.stating_uses(unit)
+            .into_iter()
+            .flat_map(move |semantics| semantics.file_stated_uses(unit))
+    }
+
+    /// The uses of [`Self::unit_static_uses`] whose expression has one of `ranges`, in its
+    /// order.
+    pub(crate) fn unit_static_uses_at<'a>(
+        &'a self,
+        unit: &'a rift_core::SourceUnitId,
+        ranges: BTreeSet<(u64, u64)>,
+    ) -> impl Iterator<Item = rift_analysis::StaticUse<'a>> + 'a {
+        self.stating_uses(unit)
+            .into_iter()
+            .flat_map(move |semantics| semantics.file_static_uses_at(unit, ranges.clone()))
+    }
+
+    /// The publications that state the uses of the file `unit`, this layer's before its
+    /// base's.
+    fn stating_uses(&self, unit: &rift_core::SourceUnitId) -> Vec<&Arc<WorkspaceSemantics>> {
         let hidden = self.hides_base_uses(unit);
         let own = match self.resolved_edges() {
             Some(edges) => hidden.then_some(edges),
             None => Some(&self.semantics),
         };
-        let own = own
-            .into_iter()
-            .flat_map(move |semantics| semantics.file_static_uses(unit));
         let base = self.base().filter(|_| !hidden);
-        Box::new(
-            own.chain(
+        own.into_iter()
+            .chain(
                 base.into_iter()
-                    .flat_map(move |base| base.index().unit_static_uses(unit)),
-            ),
-        )
+                    .flat_map(|base| base.index().stating_uses(unit)),
+            )
+            .collect()
     }
 
     /// The located contribution edges the file `unit` states, from the layer that answers
@@ -8025,6 +8119,8 @@ fn leave_out_refused_contributions(
 #[derive(Debug, Default)]
 struct DiscoveredPaths {
     inputs: Option<Arc<SelectionInputs>>,
+    /// The `[source]` globs and the ignore files that selected the paths.
+    policy: Option<(Arc<PathMatcher>, Option<GitignoreChain>)>,
     /// Each source path with the provider that claimed it, so the caller
     /// never asks the language table the same question twice.
     source: Vec<(PathBuf, &'static dyn SyntaxProvider)>,
@@ -8148,14 +8244,18 @@ fn discover_counted(
         .respect_gitignore()
         .then(|| GitignoreChain::build_cancellable(root, limits, Arc::clone(&matcher), cancelled))
         .transpose()?;
-    let directory_inputs =
-        DiscoveryInputs::new(limits.files_max.saturating_add(limits.directory_depth_max));
+    let directory_inputs = Arc::new(DiscoveryInputs::new(
+        limits.files_max.saturating_add(limits.directory_depth_max),
+    ));
     let mut discovered = DiscoveredPaths::default();
     let builder = source_walk_builder(
         root,
         limits.directory_depth_max,
         gitignore,
         Some(Arc::clone(&matcher)),
+        ignore_chain
+            .is_none()
+            .then(|| Arc::clone(&directory_inputs)),
     );
     let select = |entry: &DirEntry| {
         if ignore_chain.is_none() && entry.file_type().is_some_and(|kind| kind.is_dir()) {
@@ -8164,11 +8264,7 @@ fn discover_counted(
         let Some(path) = walked_file(entry, limits.directory_depth_max)? else {
             return Ok(None);
         };
-        if !matcher.includes(path)
-            || ignore_chain
-                .as_ref()
-                .is_some_and(|chain| chain.excludes(path, false))
-        {
+        if !selection_includes(&matcher, ignore_chain.as_ref(), path) {
             return Ok(None);
         }
         let class = language.classifies(path);
@@ -8198,6 +8294,7 @@ fn discover_counted(
         Some(chain) => chain.observations.as_ref().map(Arc::clone),
         None => directory_inputs.finish(),
     };
+    discovered.policy = Some((matcher, ignore_chain));
     discovered
         .source
         .sort_by(|left, right| left.0.cmp(&right.0));
@@ -8304,7 +8401,8 @@ pub(crate) struct GitignoreChain {
 }
 
 impl GitignoreChain {
-    fn for_path(root: &Path, limits: WorkspaceIndexLimits, path: &Path) -> Result<Self, RiftError> {
+    /// The repository exclusions and the ignore file of `root`, without those below it.
+    fn for_root(root: &Path, limits: WorkspaceIndexLimits) -> Result<Self, RiftError> {
         let mut chain = Self {
             observations: None,
             layers: BTreeMap::new(),
@@ -8318,23 +8416,32 @@ impl GitignoreChain {
                 chain.insert_source_layer(&exclude, repository.worktree_root(), limits)?;
             }
         }
+        chain.source_layer(&root.join(VCS_IGNORE_FILE), root, limits)?;
+        Ok(chain)
+    }
+
+    /// Reads the ignore files between the root and `path` that this chain does not hold yet.
+    fn read_ancestors(
+        &mut self,
+        path: &Path,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<(), RiftError> {
         let relative = path
-            .strip_prefix(root)
+            .strip_prefix(&self.root)
             .map_err(|error| capture_io_error(path, std::io::Error::other(error)))?;
-        let mut directory = root.to_path_buf();
-        chain.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
+        let mut directory = self.root.clone();
         for component in relative.parent().into_iter().flat_map(Path::components) {
             directory.push(component);
             match fs::symlink_metadata(&directory) {
                 Ok(metadata) if metadata.is_dir() => {
-                    chain.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
+                    self.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
                 }
                 Ok(_) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => return Err(capture_io_error(&directory, error)),
             }
         }
-        Ok(chain)
+        Ok(())
     }
 
     fn source_layer(
@@ -8343,6 +8450,9 @@ impl GitignoreChain {
         directory: &Path,
         limits: WorkspaceIndexLimits,
     ) -> Result<(), RiftError> {
+        if self.inputs.contains_key(path) {
+            return Ok(());
+        }
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => self.insert_source_layer(path, directory, limits),
             Ok(_) => Ok(()),
@@ -8375,8 +8485,9 @@ impl GitignoreChain {
         matcher: Arc<PathMatcher>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        let observations =
-            DiscoveryInputs::new(limits.files_max.saturating_add(limits.directory_depth_max));
+        let observations = Arc::new(DiscoveryInputs::new(
+            limits.files_max.saturating_add(limits.directory_depth_max),
+        ));
         let mut layers: BTreeMap<PathBuf, Vec<Gitignore>> = BTreeMap::new();
         let mut inputs = BTreeMap::new();
         if let Ok(repository) = rift_history::Repository::open(root) {
@@ -8398,6 +8509,7 @@ impl GitignoreChain {
             limits.directory_depth_max,
             GitignorePolicy::Ignore,
             Some(matcher),
+            Some(Arc::clone(&observations)),
         );
         let ignore_files = projected_walk(
             root,
@@ -8981,6 +9093,7 @@ fn recorded_capture_path_lists(
                 source: source.to_vec(),
                 other: other.to_vec(),
                 inputs: None,
+                rules: None,
                 boundary: None,
             })
         },
@@ -9348,13 +9461,144 @@ fn recorded_capture_visible_attempt(
     Ok(RecordedCapture { answer, last: next })
 }
 
+/// What one discovery selected its paths by. It holds for a retained selection while no
+/// policy file moved.
+#[derive(Debug)]
+pub(crate) struct SelectionRules {
+    matcher: Arc<PathMatcher>,
+    ignore_chain: Option<GitignoreChain>,
+    language: Arc<WorkspaceLanguagePolicy>,
+}
+
+impl SelectionRules {
+    /// Whether a discovery now finds in `folder` what the retained one found: `known` of its
+    /// entries, each a path of `selected` or a folder `inputs` walked. An entry that no
+    /// discovery takes, such as the file an editor stages a save in, changes nothing.
+    fn lists_the_same(
+        &self,
+        folder: &Path,
+        inputs: &SelectionInputs,
+        (selected, known): (&HashSet<&Path>, usize),
+    ) -> bool {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return false;
+        };
+        let mut met = 0;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(kind) = entry.file_type() else {
+                return false;
+            };
+            let (name, path) = (entry.file_name(), entry.path());
+            let policy = name == VCS_IGNORE_FILE || name == ".git";
+            if policy && self.ignore_chain.is_some() && !inputs.observes(&path) {
+                return false;
+            }
+            let retained = if kind.is_dir() {
+                inputs.walked(&path)
+            } else {
+                kind.is_file() && selected.contains(path.as_path())
+            };
+            if retained {
+                met += 1;
+            } else if self.admits(&path, &name, kind, inputs) {
+                return false;
+            }
+        }
+        met == known
+    }
+
+    /// Whether a discovery takes the entry at `path`, or leaves it by a file that `inputs`
+    /// does not observe. A path two languages claim counts as taken: the discovery reports it.
+    fn admits(
+        &self,
+        path: &Path,
+        name: &OsStr,
+        kind: fs::FileType,
+        inputs: &SelectionInputs,
+    ) -> bool {
+        match EntryReach::of(path, name, Some(kind), Some(&self.matcher)) {
+            EntryReach::LeftOut => false,
+            EntryReach::LinkedWorktree => !inputs.observes(&path.join(".git")),
+            EntryReach::Taken if kind.is_dir() => true,
+            EntryReach::Taken => {
+                kind.is_file()
+                    && selection_includes(&self.matcher, self.ignore_chain.as_ref(), path)
+                    && !matches!(self.language.classifies(path), Ok(None))
+            }
+        }
+    }
+}
+
+/// Whether the `[source]` globs and the ignore files keep the file at `path`.
+fn selection_includes(
+    matcher: &PathMatcher,
+    ignore_chain: Option<&GitignoreChain>,
+    path: &Path,
+) -> bool {
+    match matcher.verdict(path) {
+        PathVerdict::Excluded | PathVerdict::NotIncluded => false,
+        PathVerdict::ForceIncluded => true,
+        PathVerdict::Included => ignore_chain.is_none_or(|chain| !chain.excludes(path, false)),
+    }
+}
+
+/// Most folders one capture lists again before it walks the workspace instead.
+const RELISTED_FOLDERS_MAX: usize = 256;
+
+/// The inputs of `selection` with the `moved` folders as they are now, when each still names
+/// the selected files and the folders the discovery found there. `boundary` precedes the
+/// observation of `moved`.
+fn relisted_inputs(
+    selection: &CaptureSelection,
+    moved: &[MovedFolder],
+    boundary: Option<CaptureBoundary>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Arc<SelectionInputs>> {
+    let (inputs, rules) = (selection.inputs.as_ref()?, selection.rules.as_ref()?);
+    if moved.len() > RELISTED_FOLDERS_MAX || !boundary?.is_not_before(selection.boundary?) {
+        return None;
+    }
+    let mut known: HashMap<&Path, usize> = moved.iter().map(|folder| (folder.path(), 0)).collect();
+    let mut selected = HashSet::new();
+    for path in selection.source.iter().chain(&selection.other) {
+        if let Some(folder) = path.parent()
+            && let Some(entries) = known.get_mut(folder)
+        {
+            *entries += 1;
+            selected.insert(path.as_path());
+        }
+    }
+    for path in inputs.folders() {
+        if let Some(folder) = path.parent()
+            && let Some(entries) = known.get_mut(folder)
+        {
+            *entries += 1;
+        }
+    }
+    known
+        .iter()
+        .all(|(folder, entries)| {
+            // No discovery enters a folder that became the checkout of another worktree.
+            let entered = *folder == selection.root.as_path()
+                || !rift_history::Repository::is_linked_worktree(folder);
+            !cancelled() && entered && rules.lists_the_same(folder, inputs, (&selected, *entries))
+        })
+        .then(|| Arc::new(inputs.with_folders(moved)))
+}
+
 impl LastCapture {
     /// Rechecks selected file metadata without walking while the caller retains its visibility policy.
     ///
     /// The caller must retain a healthy watch and the accepted source policy. Events for
-    /// unknown paths, policy files, directories, or rescans invalidate this selection.
-    /// Directory and ignore-file metadata also detect changes before watch delivery.
-    /// Changed inputs, missing paths, or changed entry kinds ask for discovery via `None`.
+    /// policy files, directories, or rescans invalidate this selection, and so do events for
+    /// files in folders the discovery did not enter. Directory and ignore-file metadata show
+    /// every other path that appeared or left, before and without its event: a folder whose
+    /// metadata moved, as a save by renaming moves it, is listed again. Changed ignore
+    /// files, another selected file or folder, missing paths, or changed entry kinds ask for
+    /// discovery via `None`.
     /// Work is linear in selected files and bounded discovery inputs, with metadata calls
     /// across the worker pool; unchanged inputs require neither a walk nor content reads.
     ///
@@ -9379,25 +9623,43 @@ impl LastCapture {
         if identity.is_none() || identity != self.root_identity() {
             return Ok(None);
         }
-        let same_inputs = selection
+        let boundary = self.boundary_at(&root);
+        let moved = selection
             .inputs
             .as_ref()
-            .is_some_and(|inputs| inputs.unchanged(selection.boundary, cancelled));
+            .and_then(|inputs| inputs.moved_folders(selection.boundary, cancelled));
         check_cancelled(cancelled)?;
-        if !same_inputs {
+        let Some(moved) = moved else {
             return Ok(None);
-        }
+        };
+        let relisted = if moved.is_empty() {
+            None
+        } else {
+            let Some(inputs) = relisted_inputs(selection, &moved, boundary, cancelled) else {
+                return Ok(None);
+            };
+            Some(inputs)
+        };
         let paths = CapturePathLists {
             source: &selection.source,
             other: &selection.other,
             published,
             last: self,
-            boundary: self.boundary_at(&root),
+            boundary,
             root_identity: identity,
             cancelled,
         };
         match capture_path_lists_with_boundary(&root, limits, &paths) {
-            Ok(captured) => Ok(Some(captured)),
+            Ok((tree, mut next)) => {
+                if let Some(inputs) = relisted
+                    && let Some(selection) = &mut next.selection
+                {
+                    let selection = Arc::make_mut(selection);
+                    selection.inputs = Some(inputs);
+                    selection.boundary = boundary;
+                }
+                Ok(Some((tree, next)))
+            }
             Err(error) if error.slug() == errors::index::workspace_changed_during_capture::SLUG => {
                 Ok(None)
             }
@@ -9484,7 +9746,7 @@ fn recorded_capture_attempt(
     })?;
     let source = classified.source.len();
     let text = classified.text.len() + classified.lockfiles.len();
-    let next;
+    let mut next;
     let answer = rift_tracing::traced!(
         component = "index",
         operation = "capture.read",
@@ -9503,6 +9765,15 @@ fn recorded_capture_attempt(
             recorded.answer
         }
     );
+    if let Some((matcher, ignore_chain)) = classified.policy
+        && let Some(selection) = &mut next.selection
+    {
+        Arc::make_mut(selection).rules = Some(Arc::new(SelectionRules {
+            matcher,
+            ignore_chain,
+            language: Arc::new(language),
+        }));
+    }
     Ok(RecordedCapture { answer, last: next })
 }
 
@@ -9642,14 +9913,16 @@ fn source_walk(
     gitignore: GitignorePolicy,
     matcher: Option<Arc<PathMatcher>>,
 ) -> Walk {
-    source_walk_builder(root, directory_depth_max, gitignore, matcher).build()
+    source_walk_builder(root, directory_depth_max, gitignore, matcher, None).build()
 }
 
+/// The builder of [`source_walk`]. `inputs` observes what keeps the walk out of a folder.
 fn source_walk_builder(
     root: &Path,
     directory_depth_max: usize,
     gitignore: GitignorePolicy,
     matcher: Option<Arc<PathMatcher>>,
+    inputs: Option<Arc<DiscoveryInputs>>,
 ) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
@@ -9658,18 +9931,31 @@ fn source_walk_builder(
         .follow_links(false)
         .max_depth(Some(directory_depth_max.saturating_add(1)))
         .sort_by_file_name(OsStr::cmp)
-        .filter_entry(move |entry| source_walk_includes(entry, matcher.as_deref()))
+        .filter_entry(move |entry| {
+            source_walk_includes(entry, matcher.as_deref(), inputs.as_deref())
+        })
         .git_ignore(gitignore == GitignorePolicy::Respect)
         .git_exclude(gitignore == GitignorePolicy::Respect);
     builder
 }
 
 /// Applies the hard floor and prunes only directories the source policy proves excluded.
-fn source_walk_includes(entry: &DirEntry, matcher: Option<&PathMatcher>) -> bool {
-    hard_floor_includes(entry)
-        && (entry.depth() == 0
-            || !entry.file_type().is_some_and(|kind| kind.is_dir())
-            || matcher.is_none_or(|matcher| !matcher.excludes_descendants(entry.path())))
+/// The `.git` file of a linked worktree it leaves out becomes one of `inputs`.
+fn source_walk_includes(
+    entry: &DirEntry,
+    matcher: Option<&PathMatcher>,
+    inputs: Option<&DiscoveryInputs>,
+) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    let reach = EntryReach::of(entry.path(), entry.file_name(), entry.file_type(), matcher);
+    if reach == EntryReach::LinkedWorktree
+        && let Some(inputs) = inputs
+    {
+        inputs.linked_worktree(entry.path());
+    }
+    reach == EntryReach::Taken
 }
 
 /// One walk over the subtrees `force_include` reaches, with `.gitignore` not consulted. The
@@ -9690,32 +9976,55 @@ fn forced_walk(
         .max_depth(Some(directory_depth_max.saturating_add(1)))
         .sort_by_file_name(OsStr::cmp)
         .filter_entry(move |entry| {
-            source_walk_includes(entry, Some(matcher.as_ref())) && reach.reaches(entry.path())
+            source_walk_includes(entry, Some(matcher.as_ref()), None) && reach.reaches(entry.path())
         })
         .git_ignore(false);
     builder
 }
 
-/// The hard floor every workspace applies before `.gitignore` or `[source]` are consulted:
-/// `.git`, `.rift`, and `target` are never descended into or indexed - whether the name
-/// resolves to a directory (the ordinary case, pruning the whole subtree) or, unusually, a
-/// file (a `.git` file in a worktree checkout, a stray `.rift` marker) - and a symlink is
-/// never followed or indexed. Excluding a file by this same name matters once an
-/// extensionless candidate can join the text lane on its own: `ProjectPath` refuses any path
-/// starting with `.rift`, so a `.rift` file left unfiltered here would abort the whole build
-/// instead of simply staying invisible.
-fn hard_floor_includes(entry: &DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return true;
+/// What a walk does with one entry below its root, before the ignore files decide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryReach {
+    /// The walk enters the folder, or looks at the file.
+    Taken,
+    /// The folder is the checkout of another worktree, as its `.git` file says.
+    LinkedWorktree,
+    /// Its name, its kind, or a `[source]` pattern keeps the walk out.
+    LeftOut,
+}
+
+impl EntryReach {
+    /// Applies the hard floor, which holds before `.gitignore` or `[source]` are consulted,
+    /// and prunes the folders `matcher` proves excluded.
+    ///
+    /// `.git`, `.rift`, and `target` are never descended into or indexed - whether the name
+    /// resolves to a directory (the ordinary case, pruning the whole subtree) or, unusually,
+    /// a file (a `.git` file in a worktree checkout, a stray `.rift` marker) - and a symlink
+    /// is never followed or indexed. Excluding a file by this same name matters once an
+    /// extensionless candidate can join the text lane on its own: `ProjectPath` refuses any
+    /// path starting with `.rift`, so a `.rift` file left unfiltered here would abort the
+    /// whole build instead of simply staying invisible.
+    fn of(
+        path: &Path,
+        name: &OsStr,
+        kind: Option<fs::FileType>,
+        matcher: Option<&PathMatcher>,
+    ) -> Self {
+        let linked = kind.is_some_and(|kind| kind.is_symlink());
+        if linked || rift_core::is_ignored_workspace_name(name) {
+            return Self::LeftOut;
+        }
+        if !kind.is_some_and(|kind| kind.is_dir()) {
+            return Self::Taken;
+        }
+        if matcher.is_some_and(|matcher| matcher.excludes_descendants(path)) {
+            return Self::LeftOut;
+        }
+        if rift_history::Repository::is_linked_worktree(path) {
+            return Self::LinkedWorktree;
+        }
+        Self::Taken
     }
-    if entry.path_is_symlink() {
-        return false;
-    }
-    let allowed_name = !rift_core::is_ignored_workspace_name(entry.file_name());
-    let linked_worktree = allowed_name
-        && entry.file_type().is_some_and(|kind| kind.is_dir())
-        && rift_history::Repository::is_linked_worktree(entry.path());
-    allowed_name && !linked_worktree
 }
 
 /// Applies the hard floor to one absolute event path.
@@ -10049,6 +10358,15 @@ fn count_workspace_bytes(
     Ok(())
 }
 
+/// How many source files a build of a commit parses at once: on a pool, half of its workers,
+/// so that another read finds a free one. Elsewhere, as in the background, one.
+pub(crate) fn source_parsers() -> usize {
+    rayon::current_thread_index().map_or(1, |_| (rayon::current_num_threads() / 2).max(1))
+}
+
+/// One cataloged source file the build has not parsed yet, with its path and its parser.
+pub(crate) type UnparsedSource = (TextSourceFile, PathBuf, &'static dyn SyntaxProvider);
+
 /// One source file read on a pool worker, with its parse outcome kept for the in-order
 /// fold: a parse failure is reported only after the file's bytes were counted.
 struct ParsedSource {
@@ -10279,6 +10597,7 @@ fn catalog_file(
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
     let mut handle = match open_capture_file(path) {
         Err(error) if read_denied(&error) => {
+            after_catalog_read(path);
             return Ok(IndexRead::left_out(
                 WorkspaceIndexWarning::UnreadableSource(project_path_below(root, path)?),
             ));
@@ -14790,6 +15109,7 @@ mod tests {
         .expect("the shipped Rust provider");
         DiscoveredPaths {
             inputs: None,
+            policy: None,
             source: source.into_iter().map(|path| (path, provider)).collect(),
             text: Vec::new(),
             lockfiles: Vec::new(),
@@ -15048,6 +15368,7 @@ mod tests {
         fs::write(&big_text, b"much larger than four bytes").expect("big text file");
         let paths = DiscoveredPaths {
             inputs: None,
+            policy: None,
             source: Vec::new(),
             text: vec![big_text],
             lockfiles: Vec::new(),
@@ -15062,6 +15383,7 @@ mod tests {
         fs::write(&over_workspace, b"still more than ten bytes total").expect("oversized text");
         let paths = DiscoveredPaths {
             inputs: None,
+            policy: None,
             source: Vec::new(),
             text: vec![over_workspace],
             lockfiles: Vec::new(),
@@ -15081,6 +15403,7 @@ mod tests {
         fs::write(&invalid, [0xff, 0xfe]).expect("invalid text bytes");
         let paths = DiscoveredPaths {
             inputs: None,
+            policy: None,
             source: Vec::new(),
             text: vec![invalid],
             lockfiles: Vec::new(),
@@ -19233,6 +19556,96 @@ mod tests {
                 .expect("new limits request discovery")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_folder_that_names_the_same_files_keeps_the_selection() {
+        let (directory, _) = two_file_workspace();
+        let root = directory.path().canonicalize().expect("workspace");
+        let source = root.join("src/lib.rs");
+        let ignore = root.join(".gitignore");
+        rift_history::fixture::init(&root);
+        fs::write(&ignore, "*.staged\n").expect("ignore policy");
+        fs::create_dir(root.join("src/inner")).expect("inner folder");
+        fs::write(root.join("src/inner/mod.rs"), "pub fn inner() {}\n").expect("inner source");
+        let folders = [root.clone(), root.join("src"), root.join("src/inner")];
+        advance_capture_clock(&root, &folders);
+        advance_capture_clock(&root, &[ignore, source.clone()]);
+        let (_, last) = captured_after(&root, &LastCapture::default());
+        if selection_needs_discovery(&root, &last) {
+            return;
+        }
+        let limits = WorkspaceIndexLimits::default();
+        let recaptured = |last: &LastCapture| {
+            last.recapture_selected_cancellable(&root, limits, empty_publication(), &|| false)
+                .expect("metadata capture")
+        };
+        let cold = || captured_after(&root, &LastCapture::default()).0;
+
+        for saved in [&source, &root.join("notes.txt")] {
+            let staged = saved.with_extension("staged");
+            fs::write(&staged, "pub fn renamed() {}\n").expect("staged save");
+            fs::rename(&staged, saved).expect("renamed save");
+            let (renamed, _) = recaptured(&last).expect("each folder names the same files");
+            assert_eq!(renamed, cold(), "{}", saved.display());
+        }
+        // A file no discovery takes changes the folder and not the selection.
+        fs::write(root.join("src/left.staged"), "").expect("ignored file");
+        let (ignored, next) = recaptured(&last).expect("an ignored file is not selected");
+        assert_eq!(ignored, cold());
+
+        let added = root.join("src/added.rs");
+        fs::write(&added, "pub fn added() {}\n").expect("added source");
+        assert!(recaptured(&next).is_none(), "a new file");
+        fs::remove_file(&added).expect("remove the new file");
+        assert!(recaptured(&next).is_some(), "the same files again");
+        fs::rename(&source, &added).expect("another name");
+        assert!(recaptured(&next).is_none(), "another name");
+        fs::rename(&added, &source).expect("the old name");
+        fs::create_dir(root.join("src/new")).expect("new folder");
+        assert!(recaptured(&next).is_none(), "a new folder");
+        fs::remove_dir(root.join("src/new")).expect("remove the new folder");
+        fs::write(root.join("src/.gitignore"), "lib.rs\n").expect("new ignore file");
+        assert!(recaptured(&next).is_none(), "a new ignore file");
+    }
+
+    /// The `.git` file of a linked worktree keeps the discovery out of its folder, so the
+    /// selection holds only while that file stays as it was observed.
+    #[test]
+    fn a_linked_worktree_keeps_the_selection_while_its_git_file_stays() {
+        let (directory, _) = two_file_workspace();
+        let root = directory.path().canonicalize().expect("workspace");
+        rift_history::fixture::init(&root);
+        rift_history::fixture::commit_all(&root, "introduce sources");
+        let folders = [root.clone(), root.join("src")];
+        advance_capture_clock(&root, &folders);
+        let (_, before) = captured_after(&root, &LastCapture::default());
+        if selection_needs_discovery(&root, &before) {
+            return;
+        }
+        let limits = WorkspaceIndexLimits::default();
+        let recaptured = |last: &LastCapture| {
+            last.recapture_selected_cancellable(&root, limits, empty_publication(), &|| false)
+                .expect("metadata capture")
+        };
+
+        let linked = root.join("linked");
+        let folder = linked.to_str().expect("the fixture path is UTF-8");
+        let arguments = ["worktree", "add", "-q", "--detach", folder, "HEAD"];
+        rift_history::fixture::git(&root, &arguments);
+        assert!(recaptured(&before).is_none(), "a `.git` file nobody saw");
+        let marker = linked.join(".git");
+        let source = linked.join("src/lib.rs");
+        advance_capture_clock(&root, &[root.clone(), marker.clone(), source]);
+        let found = ProjectPath::new("linked/src/lib.rs").expect("project path");
+        let (skipped, last) = captured_after(&root, &before);
+        assert!(skipped.get(&found).is_none(), "{skipped:?}");
+        assert!(recaptured(&last).is_some(), "the same `.git` file");
+
+        fs::remove_file(&marker).expect("remove the `.git` file");
+        assert!(recaptured(&last).is_none(), "the `.git` file is gone");
+        let (entered, _) = captured_after(&root, &last);
+        assert!(entered.get(&found).is_some(), "{entered:?}");
     }
 
     fn completed_capture_seed(root: &Path) -> (WorkspaceIndex, LastCapture) {

@@ -19,7 +19,8 @@ use rift_provider::ProviderComposition;
 
 use crate::language::ClassifiedPath;
 use crate::workspace::{
-    IndexContents, ReadIndex, RustFacts, WorkspaceIndex, WorkspaceIndexLimits, component,
+    IndexContents, ReadIndex, RustFacts, UnparsedSource, WorkspaceIndex, WorkspaceIndexLimits,
+    component, source_parsers,
 };
 use rift_analysis::PathMatcher;
 
@@ -50,6 +51,10 @@ pub(crate) type BuildPathStates<'read> = dyn Fn(
     + 'read;
 
 const SEED_BATCH_FILES: usize = 32;
+
+/// Files one batch reads before several workers parse them. After a batch the workers are free
+/// for other reads, and the build asks whether it stops.
+const PARSE_BATCH_FILES: usize = 32;
 
 mod generations;
 
@@ -117,7 +122,7 @@ impl WorkspaceIndex {
                     {
                         continue;
                     }
-                    hold_revision_file(
+                    let source = read_revision_file(
                         &mut batch,
                         (&mut workspace_bytes, previous_files),
                         file,
@@ -126,6 +131,7 @@ impl WorkspaceIndex {
                         (cache, true),
                         &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
                     )?;
+                    batch.hold_unparsed_sources(source.into_iter().collect(), bounds, cache)?;
                 }
                 // A batch's facts are written by one flush, so its files count together.
                 cache.flush_repository()?;
@@ -443,27 +449,23 @@ impl WorkspaceIndex {
         let mut catalog_bytes = 0_usize;
         let mut contents = IndexContents::default();
         loop {
-            for tree_file in pending.drain(..) {
-                if !attempted.insert(tree_file.path().to_owned()) {
-                    continue;
-                }
-                refuse_cancelled(cancelled)?;
-                hold_revision_file(
-                    &mut contents,
-                    (&mut catalog_bytes, 0),
-                    &tree_file,
-                    &language,
-                    limits,
-                    (&cache, false),
-                    &mut |file, bytes_max| {
-                        if selected_names.contains(file.path()) {
-                            read(file, bytes_max)
-                        } else {
-                            repository.blob_bytes(file, bytes_max).map(Some)
-                        }
-                    },
-                )?;
-            }
+            let files = pending
+                .drain(..)
+                .filter(|file| attempted.insert(file.path().to_owned()));
+            hold_revision_files(
+                &mut contents,
+                &mut catalog_bytes,
+                files,
+                (language.as_ref(), limits, &cache),
+                &mut |file, bytes_max| {
+                    if selected_names.contains(file.path()) {
+                        read(file, bytes_max)
+                    } else {
+                        repository.blob_bytes(file, bytes_max).map(Some)
+                    }
+                },
+                cancelled,
+            )?;
             refuse_cancelled(cancelled)?;
             let requested = contents.module_source_paths(
                 &owner,
@@ -560,7 +562,7 @@ fn module_context(selected: &BTreeSet<&str>) -> BTreeSet<String> {
 ///
 /// A path is absent where the tree holds the folder around it. A folder the tree does not
 /// hold can be one that a build writes and Git ignores, so what lies in it stays unknown.
-fn selected_path_states(
+pub(crate) fn selected_path_states(
     selected: &GitSourceSelection,
     paths: &BTreeSet<rift_protocol::read::ProjectPath>,
 ) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>> {
@@ -659,7 +661,7 @@ fn directory_depth(path: &str) -> usize {
 
 /// The revision read recipe: the history source resolver supplies committed
 /// bytes to the same syntax and index steps the workspace scan uses.
-fn revision_composition() -> Result<ProviderComposition, RiftError> {
+pub(crate) fn revision_composition() -> Result<ProviderComposition, RiftError> {
     let source = component::<(), RevisionFiles>("git-history-source")?;
     let syntax = component::<RevisionFiles, RustFacts>("rust-tree-sitter")?;
     let index = component::<RustFacts, ReadIndex>("memory-index")?;
@@ -699,7 +701,76 @@ fn stored_facts(
     )
 }
 
-fn hold_revision_file(
+/// Holds `files` as reading and parsing one after another does. The Git objects are read here,
+/// for a repository belongs to its thread; the source files are parsed in batches where the
+/// build runs on a pool that has workers to spare.
+pub(crate) fn hold_revision_files(
+    contents: &mut IndexContents,
+    catalog_bytes: &mut usize,
+    files: impl Iterator<Item = TreeFile>,
+    (language, limits, cache): (
+        &crate::WorkspaceLanguagePolicy,
+        WorkspaceIndexLimits,
+        &crate::WorkspaceContentCache,
+    ),
+    read: &mut CommittedBytes<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), RiftError> {
+    let batch_files = if source_parsers() > 1 {
+        PARSE_BATCH_FILES
+    } else {
+        1
+    };
+    let mut unparsed = Vec::new();
+    for file in files {
+        refuse_cancelled(cancelled)?;
+        let held = read_revision_file(
+            contents,
+            (catalog_bytes, unparsed.len()),
+            &file,
+            language,
+            limits,
+            (cache, false),
+            read,
+        );
+        match held {
+            Ok(source) => unparsed.extend(source),
+            Err(error) => {
+                // A file before this one that does not parse fails the build first.
+                contents.hold_unparsed_sources(unparsed, limits, cache)?;
+                return Err(error);
+            }
+        }
+        // A source file refused by its parser can leave its place under the limit free, so
+        // the limit is asked of parsed files.
+        let is_full = contents.held_count().saturating_add(unparsed.len()) >= limits.files_max();
+        if unparsed.len() >= batch_files || is_full {
+            contents.hold_unparsed_sources(std::mem::take(&mut unparsed), limits, cache)?;
+        }
+    }
+    contents.hold_unparsed_sources(unparsed, limits, cache)
+}
+
+/// Refuses the file at `path` when the `held_count` files held before it reach the limit.
+pub(crate) fn refuse_beyond_files(
+    path: &Path,
+    held_count: usize,
+    limits: WorkspaceIndexLimits,
+) -> Result<(), RiftError> {
+    if held_count < limits.files_max() {
+        return Ok(());
+    }
+    errors::index::workspace_too_many_files()
+        .path(path)
+        .field(SOURCE_FILES_FIELD)
+        .observed(held_count.saturating_add(1))
+        .maximum(limits.files_max())
+        .fail()
+}
+
+/// Reads one committed file and holds it, unless it is a source file: that one is the
+/// caller's to parse and hold.
+fn read_revision_file(
     contents: &mut IndexContents,
     (catalog_bytes, previous_files): (&mut usize, usize),
     tree_file: &TreeFile,
@@ -707,7 +778,7 @@ fn hold_revision_file(
     limits: WorkspaceIndexLimits,
     (cache, skip_stored): (&crate::WorkspaceContentCache, bool),
     read: &mut CommittedBytes<'_>,
-) -> Result<(), RiftError> {
+) -> Result<Option<UnparsedSource>, RiftError> {
     let context_path = PathBuf::from(tree_file.path());
     if directory_depth(tree_file.path()) > limits.directory_depth_max() {
         return errors::index::workspace_too_deep()
@@ -719,13 +790,13 @@ fn hold_revision_file(
     }
     let bytes = match read(tree_file, limits.file_bytes_max()) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(None),
         Err(error) if error.slug() == rift_error::errors::history::blob_too_large::SLUG => {
             contents.leave_out(crate::WorkspaceIndexWarning::FileTooLarge {
                 path: ProjectPath::new(tree_file.path().to_owned())?,
                 error: std::sync::Arc::new(error),
             });
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return error.fail(),
     };
@@ -733,7 +804,7 @@ fn hold_revision_file(
         contents.leave_out(crate::WorkspaceIndexWarning::BinarySource(
             ProjectPath::new(tree_file.path().to_owned())?,
         ));
-        return Ok(());
+        return Ok(None);
     }
     if let Err(source) = std::str::from_utf8(&bytes) {
         contents.leave_out(crate::WorkspaceIndexWarning::InvalidUtf8Source {
@@ -745,16 +816,16 @@ fn hold_revision_file(
                     .error(),
             ),
         });
-        return Ok(());
+        return Ok(None);
     }
     let Some(class) = language.classifies(&context_path)?.or_else(|| {
         (tree_file.path() == "Cargo.toml" || tree_file.path().ends_with("/Cargo.toml"))
             .then_some(ClassifiedPath::Text)
     }) else {
-        return Ok(());
+        return Ok(None);
     };
     if language.excludes_lockfile(&context_path) {
-        return Ok(());
+        return Ok(None);
     }
     let project_path = ProjectPath::new(tree_file.path().to_owned()).map_err(|error| {
         errors::index::workspace_invalid_path()
@@ -775,17 +846,10 @@ fn hold_revision_file(
             limits,
         )
     {
-        return Ok(());
+        return Ok(None);
     }
     let held_count = previous_files.saturating_add(contents.held_count());
-    if held_count >= limits.files_max() {
-        return errors::index::workspace_too_many_files()
-            .path(&context_path)
-            .field(SOURCE_FILES_FIELD)
-            .observed(held_count.saturating_add(1))
-            .maximum(limits.files_max())
-            .fail();
-    }
+    refuse_beyond_files(&context_path, held_count, limits)?;
     let text_file = super::workspace::included_text_file(
         project_path,
         bytes,
@@ -795,19 +859,12 @@ fn hold_revision_file(
         (identity, tree_file.executable()),
     )?;
     match class {
-        ClassifiedPath::Source(provider) => {
-            contents.hold_source_file_with_cache(
-                text_file,
-                &context_path,
-                provider,
-                limits.syntax(),
-                cache,
-                limits.files_max(),
-            )?;
+        ClassifiedPath::Source(provider) => Ok(Some((text_file, context_path, provider))),
+        ClassifiedPath::Text => {
+            contents.hold_text_file(text_file);
+            Ok(None)
         }
-        ClassifiedPath::Text => contents.hold_text_file(text_file),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1119,6 +1176,102 @@ path = "src/lib.rs"
             })
             .expect_err("a cancelled build");
             assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
+        }
+    }
+
+    /// Runs `build` on a pool where a build parses two files at once.
+    fn on_workers<Output: Send>(build: impl FnOnce() -> Output + Send) -> Output {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+        pool.expect("worker pool").install(|| {
+            assert_eq!(source_parsers(), 2);
+            build()
+        })
+    }
+
+    /// Two batches of source files, with one past a syntax bound and one that is no text.
+    fn committed_batches() -> tempfile::TempDir {
+        let directory = committed_workspace();
+        let source = |name: String, text: &[u8]| {
+            fs::write(directory.path().join("src").join(name), text).expect("source");
+        };
+        for number in 0..2 * PARSE_BATCH_FILES {
+            let text = format!("pub fn beacon{number}() {{}}\n");
+            source(format!("f{number:02}.rs"), text.as_bytes());
+        }
+        let deep = format!(
+            "pub fn deep() {{ {}1{}; }}\n",
+            "(".repeat(600),
+            ")".repeat(600)
+        );
+        source("f07_deep.rs".to_owned(), deep.as_bytes());
+        source("f08_bytes.rs".to_owned(), &[0xff, 0xfe]);
+        commit_all(directory.path(), "commit two batches of sources");
+        directory
+    }
+
+    #[test]
+    fn a_commit_parsed_by_several_workers_holds_what_one_thread_holds() {
+        let directory = committed_batches();
+        let build = |limits| {
+            let index = revision_index(directory.path(), limits, &SourceVisibility::default());
+            let index = index.map_err(|error| error.to_string())?;
+            let files = index
+                .files()
+                .map(|file| format!("{} {:?}", file.path(), file.syntax().symbols()));
+            let texts = index.text_files().map(|file| file.path().clone());
+            let warnings = format!("{:?}", index.warnings());
+            Ok::<_, String>((
+                files.collect::<Vec<_>>(),
+                texts.collect::<Vec<_>>(),
+                warnings,
+            ))
+        };
+        let limits = WorkspaceIndexLimits::default();
+        let one = build(limits).expect("a build on one thread");
+        let held = one.1.len();
+        assert!(one.2.contains("f07_deep.rs") && one.2.contains("f08_bytes.rs"));
+        assert_eq!(on_workers(|| build(limits)), Ok(one));
+        for (files_max, is_built) in [(held, true), (held - 1, false)] {
+            let limits = WorkspaceIndexLimits::new(files_max, 4096, 1 << 20, 8).expect("limits");
+            let one = build(limits);
+            assert_eq!(one.is_ok(), is_built, "{one:?}");
+            assert_eq!(on_workers(|| build(limits)), one);
+        }
+    }
+
+    #[test]
+    fn a_build_on_several_workers_ends_once_it_is_cancelled() {
+        let directory = committed_batches();
+        // How often the build asked, and the failure it ended with.
+        let build = |last: usize| {
+            let (repository, head) = open_head(directory.path());
+            let state = rift_history::GitSourceState::Commit(head);
+            let selected = repository.select_source(state, None).expect("commit");
+            let listed = selected.files(&|_| true).expect("every file");
+            let asked = std::cell::Cell::new(0_usize);
+            let built = WorkspaceIndex::at_source_selection(
+                &selected,
+                WorkspaceIndexLimits::default(),
+                (&listed, &SourceVisibility::default()),
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                crate::WorkspaceContentCache::default(),
+                &|_| true,
+                &|| {
+                    asked.set(asked.get() + 1);
+                    asked.get() > last
+                },
+            );
+            (asked.get(), built.err().map(|error| error.slug()))
+        };
+        let one = build(usize::MAX);
+        assert_eq!(one.1, None);
+        assert_eq!(on_workers(|| build(usize::MAX)), one);
+        for last in [0, 1, PARSE_BATCH_FILES, PARSE_BATCH_FILES + 1, one.0 - 1] {
+            let (_, failure) = on_workers(|| build(last));
+            assert_eq!(failure, Some(errors::index::workspace_cancelled::SLUG));
         }
     }
 

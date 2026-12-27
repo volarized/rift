@@ -210,6 +210,34 @@ async fn malformed_python_source_leaves_the_valid_declarations_readable() -> Tes
             .is_some_and(|text| text.contains("python_beacon"))),
         "{elements:?}"
     );
+    let absent = id.replace("python_beacon", "python_becon");
+    let mut request = workspace_client::symbol_request(&absent)?;
+    let missing = client.call_tool(tool_request("symbols", &request)).await?;
+    assert_eq!(missing.is_error, Some(false), "{missing:?}");
+    let text = missing
+        .content
+        .first()
+        .and_then(rmcp::model::ContentBlock::as_text)
+        .ok_or("symbols text")?;
+    let sentence = format!("{absent} does not exist. Closest:");
+    assert!(text.text.starts_with(&sentence), "{}", text.text);
+    assert!(text.text.lines().any(|line| line == id), "{}", text.text);
+    request["symbol"] = json!([absent, id]);
+    let both = call_retrying_acceptance(&client, tool_request("symbols", &request)).await?;
+    assert_eq!(both["symbols"][0]["symbol"], absent, "{both}");
+    assert_eq!(both["symbols"][0]["sources"], json!([]), "{both}");
+    assert_eq!(both["symbols"][1]["name"], "python_beacon", "{both}");
+    assert_eq!(both["symbols"][1]["sources"][0]["path"], path, "{both}");
+    let query = rift_protocol::query::QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        query: format!("SELECT ?element {{ ?element a :SyntaxElement; :of <{absent}> }}"),
+        ..Default::default()
+    };
+    let rows = workspace_client::query_after_population(&client, &query).await?;
+    assert_eq!(
+        rows,
+        json!({"outcome": "unavailable", "reason": "no_results_found"})
+    );
     client.cancel().await?;
     task.await?;
     Ok(())

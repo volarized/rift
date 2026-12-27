@@ -16,6 +16,7 @@ workspace = true
 fixtures = []
 
 [dependencies]
+aho-corasick.workspace = true
 async-trait.workspace = true
 ignore.workspace = true
 tempfile.workspace = true

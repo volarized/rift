@@ -118,15 +118,20 @@ readiness_timeout = "10s"
   can wait while the whole index of another worktree is built
 - `worker_queue_timeout` bounds one request's wait for a free worker, 1ms to 1h - when it
   expires, the request fails with `temporarily_unavailable` and the client can retry without
-  stacking another waiter
+  stacking another waiter. The edges of a `symbols` answer, and the files and lines of the
+  symbols that edges reach, are read once the answer has begun: these reads wait for a worker
+  until their turn or until the client stops waiting. Through `rift mcp` a request ends at the
+  latest after `readiness_timeout`, `worker_queue_timeout` and 10 more seconds, and then fails
+  with `temporarily_unavailable`
 - `idle_timeout` stops the server once no request remains active and that span has passed after
   the last response completed, 1s to 1d. The next `rift mcp` or `rift server start` brings it back
 - `readiness_timeout` bounds one request's waiting, 1s to 1h, and defaults to 10s. A read takes
-  the deadline once, where it enters. While the index is still being prepared, a read waits for
-  it; when the wait ends first, the read fails with `temporarily_unavailable` and reports the
+  the deadline once, where it enters. While the index is still being prepared, a read of it
+  waits; when the wait ends first, the read fails with `temporarily_unavailable` and reports the
   indexing progress that `rift index info` shows. Workspace index validation and language-engine
   reference waits, lexical commits, trigram batches and selected history fills spend
-  what is left of that one budget.
+  what is left of that one budget. Once the files are indexed, a `symbols` answer reads their
+  edges to the end, also after the deadline; only language engines and the global index stop there.
 - `port` pins the exact loopback port, 1024 or above. When `port` is omitted, the server picks
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
   The two keys exclude each other.
@@ -137,8 +142,9 @@ A change to `num_workers`, `port` or `port_range` applies through the restart de
 
 <VersionBadge version="v0.0.47" />
 
-Initial source preparation runs in the background. Every read waits for it within
+Initial source preparation runs in the background. Every read of the index waits for it within
 `readiness_timeout`, then answers from the complete index or fails with the indexing progress.
+[`sources`](/docs/mcp#tool-sources) reads project files from disk and doesn't wait.
 
 Three additional keys bound background validation and repository serving:
 
@@ -154,7 +160,8 @@ workspaces = 16
   indexing of edits, and an edited file never waits for it. An unchanged check without a recorded
   failure queues no rebuild.
 - `version_control_timeout` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
-  An edited file is indexed without that wait.
+  An edited file is indexed without that wait. The first index of a worktree waits past the bound
+  for as long as Git writes files of the worktree.
   A lock retained past the bound is passed and named in the log. The server leaves the lock in place.
 - `workspaces` caps the worktrees one repository's server retains, 1 to 64, with a default of 16.
   The main worktree counts toward the limit and stays indexed. The server indexes the newest

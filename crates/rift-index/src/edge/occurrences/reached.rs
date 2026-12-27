@@ -23,6 +23,8 @@ use super::{
 thread_local! {
     /// Uses this thread bound to members, and contributions it read for them.
     pub(super) static BOUND: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Static uses this thread held for a read.
+    pub(super) static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Files and addresses whose declarations a set of uses binds through.
@@ -31,6 +33,9 @@ struct Wanted {
     units: BTreeSet<SourceUnitId>,
     addresses: BTreeSet<SymbolAddress>,
 }
+
+/// Places of uses by file: the callee of a call, the expression of any other use.
+type Places = BTreeMap<SourceUnitId, BTreeSet<(u64, u64)>>;
 
 /// The members of one language read so far. A file is read whole and an address with every
 /// declaration of it, so a use whose file, owner and target are read binds as it does
@@ -163,24 +168,20 @@ impl CapturedRow<'_> {
         }
     }
 
+    /// Where the row stands in its file, as its key names it.
+    fn place(&self) -> (u64, u64) {
+        match self {
+            Self::Static(row, _) => key_range(row),
+            Self::Edge(_, occurrence) => (occurrence.range().start(), occurrence.range().end()),
+        }
+    }
+
     /// The key [`OccurrenceMembers::static_use`] and [`OccurrenceMembers::edge_use`] give.
     fn key(&self) -> String {
+        let (start, end) = self.place();
         match self {
-            Self::Static(row, repeat) => {
-                let (start, end) = key_range(row);
-                if *repeat > 0 {
-                    format!("{start}-{end}#{repeat}")
-                } else {
-                    format!("{start}-{end}")
-                }
-            }
-            Self::Edge(_, occurrence) => {
-                format!(
-                    "{}-{}",
-                    occurrence.range().start(),
-                    occurrence.range().end()
-                )
-            }
+            Self::Static(_, repeat) if *repeat > 0 => format!("{start}-{end}#{repeat}"),
+            _ => format!("{start}-{end}"),
         }
     }
 }
@@ -320,24 +321,83 @@ impl<'index> ReachedUses<'index> {
         units: &'index BTreeSet<SourceUnitId>,
         syntax: ProviderId,
     ) -> Self {
-        let mut rows = Vec::new();
+        let mut read = Self {
+            rows: Vec::new(),
+            syntax,
+        };
         for unit in units {
-            let mut repeats = BTreeMap::<(u64, u64, (u64, u64), EdgeKind), usize>::new();
-            for row in index.unit_static_uses(unit) {
-                let range = row.source.range();
-                let repeat = repeats
-                    .entry((range.start(), range.end(), key_range(&row), row.kind))
-                    .or_default();
-                rows.push((CapturedRow::Static(row, *repeat), false));
-                *repeat += 1;
-            }
-            rows.extend(
-                index
-                    .unit_edges(unit)
-                    .filter_map(|edge| Some((CapturedRow::Edge(edge, edge.occurrence()?), false))),
-            );
+            read.hold(index.unit_static_uses(unit), located_edges(index, unit));
         }
-        Self { rows, syntax }
+        read
+    }
+
+    /// Reads the rows of the files in `units`, which [`Reach::units`] named, that stand where
+    /// `reach` takes a use, or at one of the `claimed` places. [`Self::taken`] binds the uses
+    /// of [`Self::read`], and [`Self::competing`] finds every row beside them: a place keeps
+    /// all its rows, with the numbers of its repeats. The other uses of a file, which can be
+    /// thousands, are looked at once and not held.
+    pub(super) fn read_reached(
+        index: &'index crate::WorkspaceIndex,
+        units: &'index BTreeSet<SourceUnitId>,
+        syntax: ProviderId,
+        reach: &Reach,
+        claimed: &Places,
+    ) -> Self {
+        let mut read = Self {
+            rows: Vec::new(),
+            syntax,
+        };
+        for unit in units {
+            let edges = located_edges(index, unit);
+            let mut places = claimed.get(unit).cloned().unwrap_or_default();
+            places.extend(
+                edges
+                    .iter()
+                    .filter(|row| reach.takes(row))
+                    .map(CapturedRow::place),
+            );
+            places.extend(
+                index
+                    .unit_stated_uses(unit)
+                    .map(|row| CapturedRow::Static(row, 0))
+                    .filter(|row| reach.takes(row))
+                    .map(|row| row.place()),
+            );
+            if places.is_empty() {
+                read.hold(std::iter::empty(), edges);
+                continue;
+            }
+            // Calls of one callee can have several expression ranges, and repeats are dropped
+            // by the latter.
+            let ranges = index
+                .unit_stated_uses(unit)
+                .filter(|row| places.contains(&key_range(row)))
+                .map(|row| (row.source.range().start(), row.source.range().end()))
+                .collect();
+            read.hold(index.unit_static_uses_at(unit, ranges), edges);
+        }
+        read
+    }
+
+    /// Holds the `uses` of one file, each with how many equal expansions precede it, and its
+    /// located `edges`.
+    fn hold(
+        &mut self,
+        uses: impl Iterator<Item = StaticUse<'index>>,
+        edges: Vec<CapturedRow<'index>>,
+    ) {
+        let mut repeats = BTreeMap::<(u64, u64, (u64, u64), EdgeKind), usize>::new();
+        for row in uses {
+            let range = row.source.range();
+            let repeat = repeats
+                .entry((range.start(), range.end(), key_range(&row), row.kind))
+                .or_default();
+            self.rows.push((CapturedRow::Static(row, *repeat), false));
+            *repeat += 1;
+            #[cfg(test)]
+            HELD.with(|held| held.set(held.get() + 1));
+        }
+        self.rows.extend(edges.into_iter().map(|row| (row, false)));
     }
 
     pub(super) const fn syntax(&self) -> &ProviderId {
@@ -431,6 +491,31 @@ impl<'index> ReachedUses<'index> {
         }
         Ok(uses)
     }
+}
+
+/// The located contribution edges of the file `unit`.
+fn located_edges<'index>(
+    index: &'index crate::WorkspaceIndex,
+    unit: &'index SourceUnitId,
+) -> Vec<CapturedRow<'index>> {
+    index
+        .unit_edges(unit)
+        .filter_map(|edge| Some(CapturedRow::Edge(edge, edge.occurrence()?)))
+        .collect()
+}
+
+/// Where the engine and server `claims` stand, by file.
+pub(super) fn claimed_places(claims: &[StoredEdge], context: &LocalContext) -> Places {
+    let mut places = Places::new();
+    for row in claims {
+        if row.provider != EdgeProvider::Static
+            && let Some(span) = &row.occurrence
+            && let Some((unit, start, end)) = span_coordinate(span, context)
+        {
+            places.entry(unit).or_default().insert((start, end));
+        }
+    }
+    places
 }
 
 /// Binds the engine and server `claims` through the declarations they name.

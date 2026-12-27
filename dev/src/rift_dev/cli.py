@@ -401,7 +401,7 @@ def group_live_tests(
         typer.Option(help="Reuse the instrumented build `group --lcov` made."),
     ] = False,
 ) -> None:
-    """Run one test group's live suites from its unit tests' build."""
+    """Run the live suites of one test group's packages from its unit tests' build."""
     suites.group_live(group, coverage=coverage)
 
 

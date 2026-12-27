@@ -86,6 +86,8 @@ pub(crate) trait LaneKind: Send + Sync + 'static {
 tokio::task_local! {
     /// Fires when the client stops waiting for the request this task answers.
     static REQUEST_ENDED: CancellationToken;
+    /// Set while this task adds to an answer it has begun, see [`completing_answer`].
+    static ANSWER_BEGUN: ();
 }
 
 /// Runs `answer`, the answer to one request whose client stops waiting when `ended` fires.
@@ -96,6 +98,18 @@ pub(crate) async fn answering<Output>(
     answer: impl Future<Output = Output>,
 ) -> Output {
     REQUEST_ENDED.scope(ended, answer).await
+}
+
+/// Runs `reads`, which add to an answer that has begun and would lack what they find. Each of
+/// them waits for its worker until its turn or until the client stops waiting, however long
+/// that takes: the queue timeout bounds the admission of a request alone.
+pub(crate) async fn completing_answer<Output>(reads: impl Future<Output = Output>) -> Output {
+    ANSWER_BEGUN.scope((), reads).await
+}
+
+/// Whether this task adds to an answer it has begun, see [`completing_answer`].
+fn completes_answer() -> bool {
+    ANSWER_BEGUN.try_with(|()| ()).is_ok()
 }
 
 /// Longest wait for an answer that ran past its deadline to cancel what it forwarded.
@@ -180,8 +194,9 @@ pub(crate) struct Lane<Kind> {
     /// over another value.
     queue_timeout_ms: Arc<AtomicU64>,
     pub(crate) rayon_pool: Arc<ThreadPool>,
-    /// The collection gate a wait for one of the lane's permits withholds turns from:
-    /// the read lane's, none on the collection lane.
+    /// The collection gate a wait for one of the lane's permits withholds turns from, and
+    /// which counts the runs that answer a request: the read lane's, none on the collection
+    /// lane.
     withholds: Option<CollectionGate>,
     kind: PhantomData<fn() -> Kind>,
 }
@@ -300,7 +315,8 @@ impl<Kind: LaneKind> Lane<Kind> {
     }
 
     /// Waits for one of the lane's permits for `operation`, by the queue timeout, or until
-    /// `cancellation`.
+    /// `cancellation`. A read that adds to a begun answer waits until its turn or the end of
+    /// its request instead of the queue timeout, see [`completing_answer`].
     ///
     /// The wait is recorded as the lane's lock, so a contended wait names that operation
     /// and the operation of the same lane that holds the oldest permit, and a held permit
@@ -338,6 +354,9 @@ impl<Kind: LaneKind> Lane<Kind> {
         let permit = tokio::select! {
             biased;
             () = cancellation.cancelled() => return errors::server::read_cancelled().fail(),
+            () = request_ended(), if completes_answer() => {
+                return errors::server::read_cancelled().fail();
+            }
             waited = waiting => {
                 waited.map_err(|admission| admission.refusal(operation, queue_timeout_ms))?
             }
@@ -375,7 +394,7 @@ impl<Kind: LaneKind> Lane<Kind> {
         Output: Send + 'static,
     {
         let permit = Box::pin(self.readmitted(operation, &cancellation)).await?;
-        self.run_admitted(permit, operation, cancellation, move |token, pool| {
+        self.run_guarded(permit, operation, cancellation, move |token, pool| {
             let parent = rift_tracing::Span::current();
             pool.install(move || parent.in_scope(|| work(token)))
         })
@@ -484,7 +503,9 @@ impl<Kind: LaneKind> Lane<Kind> {
     where
         Output: Send + 'static,
     {
-        self.run_guarded(permit, operation, cancellation, work)
+        // Counted until the work ends, which can be after its caller stopped waiting.
+        let reading = self.withholds.as_ref().map(CollectionGate::reading);
+        self.run_guarded((reading, permit), operation, cancellation, work)
             .await
     }
 
@@ -592,13 +613,20 @@ impl<Kind: LaneKind> WorkCapacity for LentPermit<Kind> {
     }
 }
 
-/// Waits for a permit of `operations`, `queue_timeout_ms` at most.
+/// Waits for a permit of `operations`, `queue_timeout_ms` at most. A read that adds to a begun
+/// answer waits until its turn, see [`completing_answer`].
 async fn permit_within(
     operations: Arc<Semaphore>,
     queue_timeout_ms: u64,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, rift_tracing::Refusal<WorkerAdmission>> {
     let budget = Duration::from_millis(queue_timeout_ms);
-    match tokio::time::timeout(budget, operations.acquire_owned()).await {
+    let turn = operations.acquire_owned();
+    let waited = if completes_answer() {
+        Ok(turn.await)
+    } else {
+        tokio::time::timeout(budget, turn).await
+    };
+    match waited {
         Ok(Ok(permit)) => Ok(permit),
         Ok(Err(closed)) => Err(rift_tracing::Refusal::Refused(WorkerAdmission::Closed(
             closed,
@@ -872,6 +900,27 @@ mod tests {
         below + usize::from(std::hint::black_box(held)[levels % held.len()])
     }
 
+    /// A run that answers a request counts as a read, and one that no request waits for does
+    /// not.
+    #[tokio::test]
+    async fn the_gate_counts_the_runs_that_answer_a_request() -> TestResult {
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let gate = lanes.gate.clone();
+        let unawaited = lanes
+            .read
+            .run_unawaited(
+                "background step",
+                tokio_util::sync::CancellationToken::new(),
+                move |_| Ok(gate.reads_run()),
+            )
+            .await?;
+        assert!(!unawaited);
+        let gate = lanes.gate.clone();
+        let answering = lanes.read.run("short step", move || Ok(gate.reads_run()));
+        assert!(answering.await?);
+        Ok(())
+    }
+
     /// Both lanes run work on threads with room for more than the default 2 MiB of stack.
     #[tokio::test]
     async fn pool_threads_have_the_stack_of_deep_lookups() -> TestResult {
@@ -1071,6 +1120,50 @@ mod tests {
 
         assert!(tokio::time::timeout(STEP_MAX, saw).await??);
         let error = caller.await?.expect_err("the ended request's read stops");
+        assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
+        Ok(())
+    }
+
+    /// The only read permit and the only place of a graph query stay taken for far longer than
+    /// the queue timeout: the reads that complete an answer run once each is free.
+    #[tokio::test(start_paused = true)]
+    async fn the_reads_that_complete_an_answer_wait_past_the_queue_timeout() -> TestResult {
+        const TAKEN: Duration = Duration::from_secs(60);
+        let lanes = WorkerLanes::isolated(1, 25);
+
+        let permit = Arc::clone(&lanes.read.operations).acquire_owned().await?;
+        let step = lanes.read.run("edge step", || Ok(()));
+        let mut step = Box::pin(super::completing_answer(step));
+        assert!(tokio::time::timeout(TAKEN, &mut step).await.is_err());
+        drop(permit);
+        step.await?;
+
+        let place = Arc::clone(&lanes.graph_queries).acquire_owned().await?;
+        let query = lanes.run_graph_query("edge query", |_| Ok(()));
+        let mut query = Box::pin(super::completing_answer(query));
+        assert!(tokio::time::timeout(TAKEN, &mut query).await.is_err());
+        drop(place);
+        query.await?;
+        Ok(())
+    }
+
+    /// The client stops waiting while a read that completes its answer waits for the only
+    /// permit: the wait ends, though the permit stays taken.
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_request_ends_the_wait_of_a_read_that_completes_its_answer() -> TestResult {
+        const TAKEN: Duration = Duration::from_secs(60);
+        let lane = WorkerLanes::isolated(1, 25).read;
+        let _permit = Arc::clone(&lane.operations).acquire_owned().await?;
+        let ended = tokio_util::sync::CancellationToken::new();
+        let step = super::completing_answer(lane.run("edge step", || Ok(())));
+        let mut step = Box::pin(super::answering(ended.clone(), step));
+        assert!(tokio::time::timeout(TAKEN, &mut step).await.is_err());
+
+        ended.cancel();
+
+        let error = tokio::time::timeout(STEP_MAX, step)
+            .await?
+            .expect_err("the wait ends with the request");
         assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
         Ok(())
     }

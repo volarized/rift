@@ -34,7 +34,9 @@ pub use content_cache::WorkspaceContentCache;
 pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, WorkspaceDatabase,
 };
-pub use edge::{AddressChoices, OccurrenceFlowEvidence, ProviderClaims, PublicationEnd};
+pub use edge::{
+    AddressChoices, OccurrenceFlowEvidence, ProviderClaims, PublicationEnd, produces_calls,
+};
 pub use file_progress::{FileProgress, WriteStep};
 pub use language::{EffectiveLanguage, WorkspaceLanguagePolicy};
 pub use lexical::{
@@ -59,11 +61,11 @@ pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, Unind
 #[cfg(any(test, feature = "fixtures"))]
 pub use workspace::objects_assembled;
 pub use workspace::{
-    GraphLayer, IndexedFile, PreparationProgress, ReadableSymbol, SnapshotDocumentation,
-    SymbolMatch, TextSourceFile, TreeCapture, WorkspaceBase, WorkspaceIndex, WorkspaceIndexLimits,
-    WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision, WorkspaceSourcePolicy,
-    capture_changes, capture_changes_with_languages, capture_changes_with_languages_cancellable,
-    capture_selected_paths_cancellable,
+    EarlierTree, GraphLayer, IndexedFile, PreparationProgress, ReadableSymbol,
+    SnapshotDocumentation, SymbolMatch, TextSourceFile, TreeCapture, WorkspaceBase, WorkspaceIndex,
+    WorkspaceIndexLimits, WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision,
+    WorkspaceSourcePolicy, capture_changes, capture_changes_with_languages,
+    capture_changes_with_languages_cancellable, capture_selected_paths_cancellable,
     capture_visible_file_states_retaining_with_languages_cancellable,
     capture_visible_keys_with_languages_cancellable, declaration_identity, relative_path,
     source_line_matches, symbol_matches, text_line_matches, validate_project_owner,

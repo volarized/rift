@@ -284,7 +284,6 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Retry::OperatorAction,
             &[
                 "rift.server.read_history_unanalyzed",
-                "rift.server.read_incomplete_analysis",
                 "rift.server.search_coverage_unavailable",
             ],
         ),
@@ -591,6 +590,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.mcp.spawn_no_output",
                 "rift.mcp.start_building",
                 "rift.server.read_capacity_timeout",
+                "rift.server.read_source_changing",
                 "rift.server.read_unavailable",
             ],
         ),
@@ -874,6 +874,10 @@ mod tests {
             (
                 "rift.core.configuration_unreadable",
                 (Code::StorageFailure, Retry::SameRequest),
+            ),
+            (
+                "rift.server.read_source_changing",
+                (Code::TemporarilyUnavailable, Retry::SameRequest),
             ),
             // Repeating the request cannot move a serial that is at its end.
             (

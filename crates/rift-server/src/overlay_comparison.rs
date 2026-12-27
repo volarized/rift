@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use rift_core::{ProjectPath, SourceVisibility};
 use rift_index::repository_generation::RepositoryLexicalBounds;
-use rift_index::{LexicalIndexLimits, LexicalStamp, ProviderClaims, WorkspaceRevision};
+use rift_index::{
+    LexicalIndexLimits, LexicalStamp, ProviderClaims, WorkspaceIndex, WorkspaceRevision,
+};
 use rift_protocol::configuration::RankingConfiguration;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::mcp_edges::EdgesInclude;
@@ -47,6 +49,7 @@ macro_rules! in_parts {
     };
 }
 
+mod commits;
 mod lost_names;
 mod manifests;
 mod parted_types;
@@ -2051,6 +2054,27 @@ fn tree_of(language: &Language) -> Vec<(&'static str, &'static str)> {
 /// What one tree answers, by the name of the read: each answer as rows two builds of one
 /// tree agree on.
 fn answers(service: &ReadService, flow: (&str, &str)) -> TestResult<Answers> {
+    let mut answers = tree_answers(service, flow)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let change = local_change(
+        service.index().root(),
+        &selection,
+        service,
+        service.workspace_limits(),
+    )?;
+    let change = match serde_json::to_value(change)? {
+        Value::Object(members) => members
+            .into_iter()
+            .map(|(member, value)| format!("{member}: {value}"))
+            .collect(),
+        other => vec![other.to_string()],
+    };
+    answers.push(("change", change));
+    Ok(answers)
+}
+
+/// What one tree answers without another one to compare it with, as [`answers`] states it.
+fn tree_answers(service: &ReadService, flow: (&str, &str)) -> TestResult<Answers> {
     let index = service.index();
     let mut declarations = Vec::new();
     let mut addresses = BTreeSet::new();
@@ -2124,22 +2148,10 @@ fn answers(service: &ReadService, flow: (&str, &str)) -> TestResult<Answers> {
         (Some(from), Some(to)) => vec![flow_row(service, &from, &to)?],
         ends => vec![format!("{ends:?}")],
     };
-    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
-    let change = local_change(
-        index.root(),
-        &selection,
-        service,
-        service.workspace_limits(),
-    )?;
-    let change = match serde_json::to_value(change)? {
-        Value::Object(members) => members
-            .into_iter()
-            .map(|(member, value)| format!("{member}: {value}"))
-            .collect(),
-        other => vec![other.to_string()],
-    };
     Ok(vec![
         ("symbol_count", count),
+        ("files read under another key", foreign_syntax(index)),
+        ("modules", module_rows(index)?),
         ("map", map),
         ("declarations", declarations),
         ("symbols", symbols),
@@ -2147,8 +2159,34 @@ fn answers(service: &ReadService, flow: (&str, &str)) -> TestResult<Answers> {
         ("edges out", outgoing),
         ("uses", use_rows(service)?),
         ("flows", flows),
-        ("change", change),
     ])
+}
+
+/// The files whose syntax `index` read under another file key than the one it holds them
+/// under. Such a file loses its modules, references and documentation without a failure.
+fn foreign_syntax(index: &WorkspaceIndex) -> Vec<String> {
+    let files = index.files();
+    files
+        .filter(|file| file.syntax().source_identity() != Some(file.file_key()))
+        .map(|file| file.path().as_str().to_owned())
+        .collect()
+}
+
+/// Where each file is placed: the address of every declaration in it, or that it has none,
+/// and the files whose module follows from it.
+fn module_rows(index: &WorkspaceIndex) -> TestResult<Vec<String>> {
+    let mut rows = Vec::new();
+    for file in index.files() {
+        let path = file.path();
+        let mut addresses = Vec::new();
+        for position in 0..file.syntax().symbols().len() {
+            addresses.push(index.symbol_fqdn_at(path, position)?);
+        }
+        let dependents = index.binding_dependents(path.as_str());
+        let dependents = dependents.collect::<BTreeSet<_>>();
+        rows.push(json!([path.as_str(), addresses, dependents]).to_string());
+    }
+    Ok(rows)
 }
 
 fn candidates_of(address: &SymbolAddress) -> TestResult<SymbolCandidatesParams> {

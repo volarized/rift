@@ -260,6 +260,94 @@ async fn test_typescript_edges_name_packages_and_node_modules() -> TestResult {
     Ok(())
 }
 
+/// Requires `run` in `path` to call the project's `helper`, declared at `line` of the same file,
+/// and `library`. The edge to `helper` names its place, and a walk that asks for names answers
+/// with the project's symbols: `helper` from `run`, and `run` back from `library`.
+async fn assert_named_callees(
+    files: &[(&str, &str)],
+    path: &str,
+    line: u64,
+    library: &str,
+) -> TestResult {
+    let (_directory, client, task) = served_workspace(files, None).await?;
+    let run = captured_seed(&client, "run", path).await?;
+    let helper = captured_seed(&client, "helper", path).await?;
+    assert_edges(&client, &run, "calls", &[&helper, library]).await?;
+    let request = json!({ "symbol": run, "direction": "out" });
+    let edges = workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("edges", &request),
+    )
+    .await?;
+    let items = edges["symbols"][0]["edges"]["out"]["items"].as_array();
+    let row = items
+        .and_then(|items| items.iter().find(|item| item["symbol"] == helper))
+        .ok_or("the edge to helper")?;
+    assert_eq!(row["path"], path, "{edges}");
+    assert_eq!(row["line"], line, "{edges}");
+    let from_run = format!("<{run}> :calls ?symbol");
+    let to_library = format!("?symbol :calls <{library}>");
+    for (walk, expected) in [(from_run, "helper"), (to_library, "run")] {
+        let query = format!("SELECT ?name {{ {walk} . ?symbol :name ?name }}");
+        let named = answer(&client, &query).await?;
+        let rows = workspace_client::query::rows(&named)?;
+        assert_eq!(rows.len(), 1, "{query}: {named}");
+        let name = workspace_client::query::literal(&rows[0], "name")?;
+        assert_eq!(name, expected, "{query}: {named}");
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_python_walk_names_its_project_callees_beside_a_broken_file() -> TestResult {
+    let main = "import os\n\ndef helper():\n    pass\n\n\
+                def run():\n    helper()\n    os.path.join('a', 'b')\n";
+    let broken = "def valid():\n    pass\ndef broken(: pass\n";
+    let files = [("broken.py", broken), ("main.py", main)];
+    assert_named_callees(&files, "main.py", 3, "rift://symbol/python/os/path#join").await
+}
+
+#[tokio::test]
+async fn a_typescript_walk_names_its_project_callees_beside_a_broken_file() -> TestResult {
+    let files = [
+        (
+            "package.json",
+            "{\"name\":\"app\",\"version\":\"1.0.0\",\"dependencies\":{\"zod\":\"4.6.7\"}}",
+        ),
+        (
+            "src/broken.ts",
+            "export function stray() {}\n\
+             export const broken = { value: (globalThis as any)?.value ?? }\n",
+        ),
+        (
+            "src/app.ts",
+            "import { parse } from \"zod\";\nexport function helper() {}\n\
+             export function run() { helper(); parse(1); }\n",
+        ),
+    ];
+    let library = "rift://symbol/typescript/zod#parse";
+    assert_named_callees(&files, "src/app.ts", 2, library).await
+}
+
+#[tokio::test]
+async fn a_rust_walk_names_its_project_callees_beside_a_broken_file() -> TestResult {
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("stray/broken.rs", "pub fn broken( {}\n"),
+        (
+            "src/lib.rs",
+            "pub fn helper() {}\n\
+             pub fn run() { helper(); let _ = std::fs::read_to_string(\"a\"); }\n",
+        ),
+    ];
+    assert_named_callees(&files, "src/lib.rs", 1, STD_READ).await
+}
+
 const TASK_FILES: [(&str, &str); 3] = [
     (
         "Cargo.toml",

@@ -523,9 +523,10 @@ declarations and syntax elements from the files the workspace's source policy in
 <VersionBadge version="v0.0.47" />
 
 The server starts with an empty publication, then publishes discovered paths and the complete
-index. A read waits for the complete index within
+index. A read of the index waits until it is complete, within
 `[server] readiness_timeout`; when the wait ends first, it fails with `temporarily_unavailable`
-and the indexing progress, through the same gate for every read. A `search` that ranks text or
+and the indexing progress, through the same gate for every such read. `sources` reads project
+files from disk and doesn't wait. A `search` that ranks text or
 matches a pattern also waits for the search rows of that index. While the rows of the whole tree are
 being written, a pattern matches the file text in memory instead. The other reads answer from the
 index in memory, while its search rows are still being written.

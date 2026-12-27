@@ -1,4 +1,5 @@
 use super::{CANDIDATE_BYTES_MAX, RiftProxy, invalid};
+use crate::context::ListedCheckouts;
 use crate::failure::{McpErrorExt as _, WireFailure as _};
 use rift_error::{RiftError, errors};
 use rift_protocol::context::{ReadContext, Worktree};
@@ -98,13 +99,13 @@ impl RiftProxy {
             Some(key) => self.project_backend(request, &key)?,
             None => self.source_selected_backend(request, source)?,
         };
-        backend.accept_checkout(request, source)?;
+        backend.accept_checkout(request, source, &mut ListedCheckouts::default())?;
         Ok(backend)
     }
 
     /// Accepts `source` in a read this connection forwards. The forwarded address names no
     /// worktree, so the one `source` names is compared with the checkout this connection reads
-    /// for the call.
+    /// for the call. The addresses of one call share `checkouts`.
     ///
     /// # Errors
     /// Returns the refusal of [`crate::context::accept_address`].
@@ -112,11 +113,12 @@ impl RiftProxy {
         &self,
         request: &CallToolRequestParams,
         source: Option<&rift_protocol::identity::SourceAddress>,
+        checkouts: &mut ListedCheckouts,
     ) -> Result<(), RiftError> {
         let root = self.call_root();
         let root = root.as_deref().unwrap_or(&self.root);
         source.map_or(Ok(()), |source| {
-            crate::context::accept_address(root, request.arguments.as_ref(), source)
+            crate::context::accept_address(checkouts, root, request.arguments.as_ref(), source)
         })
     }
 
@@ -162,6 +164,9 @@ impl RiftProxy {
             .map(|key| self.project_backend(request, &key))
             .transpose()?;
         let mut groups: Vec<(&Self, Vec<usize>)> = Vec::new();
+        let mut checkouts = ListedCheckouts::default();
+        // These selectors alone choose the project, and no refusal of them names the address.
+        let mut selections: Vec<(_, Result<&Self, RiftError>)> = Vec::new();
         for (position, address) in params.source.as_slice().iter().enumerate() {
             let selected = match from_context {
                 Some(selected)
@@ -170,10 +175,21 @@ impl RiftProxy {
                 {
                     Ok(selected)
                 }
-                _ => self.source_selected_backend(request, Some(address)),
+                _ => {
+                    let selectors = ["project", "profile", "worktree"];
+                    let selectors = selectors.map(|key| address.selector(key));
+                    let key = (address.namespace(), selectors);
+                    let known = selections.iter().position(|(known, _)| *known == key);
+                    let position = known.unwrap_or_else(|| {
+                        let selected = self.source_selected_backend(request, Some(address));
+                        selections.push((key, selected));
+                        selections.len() - 1
+                    });
+                    selections[position].1.clone()
+                }
             };
             let accepted = selected.and_then(|backend| {
-                backend.accept_checkout(request, Some(address))?;
+                backend.accept_checkout(request, Some(address), &mut checkouts)?;
                 Ok(backend)
             });
             let backend = match accepted {
@@ -327,8 +343,9 @@ impl RiftProxy {
             Some(backend) => backend,
             None => self.source_selected_backend(request, None)?,
         };
+        let mut checkouts = ListedCheckouts::default();
         for source in [requested.from.source(), requested.to.source()] {
-            from.accept_checkout(request, source)?;
+            from.accept_checkout(request, source, &mut checkouts)?;
         }
         let key = match symbol_backend(requested.from.source())? {
             Some(key) => Some(key),

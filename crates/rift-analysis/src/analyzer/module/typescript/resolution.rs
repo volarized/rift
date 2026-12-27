@@ -290,6 +290,14 @@ pub(crate) fn configuration_sources<'a>(
         .collect()
 }
 
+/// Whether the file at `path` states neither a package manifest nor a compiler configuration
+/// by its extension.
+pub(crate) fn states_no_configuration(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+    extension.is_some_and(|extension| !can_configure(extension))
+}
+
 /// Whether a file with this extension can state a package manifest or a compiler
 /// configuration. A source file states neither, so no `extends` reaches one.
 fn can_configure(extension: &str) -> bool {

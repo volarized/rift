@@ -158,15 +158,6 @@ error_namespace! {
         },
     }
 
-    read_incomplete_analysis {
-        message = "{fqdn} has no candidate, but some declarations of its language could not be analyzed, so its absence is not established during {operation}",
-        action = "fix the source files the language analysis could not read, then resend the request",
-        fields = {
-            fqdn: required(string),
-            operation: required(string),
-        },
-    }
-
     read_internal_bound {
         message = "result exceeds a bound no request argument controls during {operation}: {detail}",
         action = "report this failure through feedback",
@@ -227,6 +218,14 @@ error_namespace! {
         fields = {
             detail: required(string),
             operation: required(string),
+        },
+    }
+
+    read_source_changing {
+        message = "source file is being changed: {path}",
+        action = "repeat the read",
+        fields = {
+            path: required(string),
         },
     }
 

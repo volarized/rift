@@ -40,7 +40,9 @@ use rmcp::service::{
     SubscriptionContext,
 };
 use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransportConfig, StreamableHttpError,
+};
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt as _, ErrorData, ServerHandler, ServiceError,
     ServiceExt as _,
@@ -85,6 +87,10 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Allowance past the server's own request bounds for its answer to be
 /// rendered and to travel back to the proxy.
 const FORWARD_ANSWER_GRACE: Duration = Duration::from_secs(10);
+
+/// The most sends of one forwarded request: one that meets a server already gone, one that a
+/// server takes and ends on, and one more.
+const FORWARD_SENDS_MAX: u32 = 3;
 
 tokio::task_local! {
     /// The worktree the context of the `tools/call` being served names: every request the
@@ -688,7 +694,8 @@ impl RiftProxy {
 
     /// The worktree the `context` string of `request` names, resolved in the repository
     /// that holds this proxy's root; `None` for a call without one, which reads the only
-    /// checkout.
+    /// checkout. A comparison names it in the side that reads live files, see
+    /// [`change::live_side`].
     ///
     /// A context that names a profile routes the profile's backend to that profile's root
     /// inside the named worktree; one without a profile routes this proxy to the worktree.
@@ -709,14 +716,19 @@ impl RiftProxy {
         meta: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Option<CallRoute>, RiftError> {
         self.name_worktrees(request, meta).await?;
-        let Some(serde_json::Value::String(value)) = request
+        let written = request
             .arguments
             .as_ref()
-            .and_then(|arguments| arguments.get("context"))
-        else {
+            .and_then(|arguments| arguments.get("context"));
+        let context = match written {
+            Some(serde_json::Value::String(value)) => {
+                Some(rift_protocol::context::ReadContext::parse(value)?)
+            }
+            _ => change::live_side(request),
+        };
+        let Some(context) = context else {
             return Ok(None);
         };
-        let context = rift_protocol::context::ReadContext::parse(value)?;
         let start = self.context_start(&context)?;
         let project = context.project().map(str::to_owned);
         let (route, profile, projects) =
@@ -1062,16 +1074,16 @@ impl RiftProxy {
         });
     }
 
-    /// Forwards one request to the upstream with a single reconnect retry,
-    /// reading its answer through `answer`.
+    /// Forwards one request to the upstream, reading its answer through `answer`.
     ///
-    /// A transport-shaped failure marks the held connection dead and
-    /// retries exactly once on a freshly leased connection; every other
-    /// failure maps straight through [`forwarded_error`], and an answer of
-    /// another kind than `answer` reads refuses as an unexpected response.
-    /// Each send is bounded by the proxy's forward budget, and a send that
-    /// outlives it is cancelled on the server and refuses as
-    /// the registered forwarding error.
+    /// A transport-shaped failure marks the held connection dead, and the
+    /// request is sent again on a freshly leased connection as often as
+    /// [`Resends`] allows; every other failure maps straight through
+    /// [`forwarded_error`], and an answer of another kind than `answer` reads
+    /// refuses as an unexpected response. All sends of the request share the
+    /// proxy's forward budget, and a send that outlives what is left of it is
+    /// cancelled on the server and refuses as the registered forwarding error.
+    /// A request whose client stopped waiting is not sent again.
     ///
     /// # Cancel safety
     ///
@@ -1094,7 +1106,7 @@ impl RiftProxy {
     ) -> Result<Result<CallToolResponse, ErrorData>, RiftError> {
         let (peer, generation) = self.leased_peer(None).await?;
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(request));
-        match self.answered(&peer, request).await {
+        match self.answered(&peer, request, self.forward_budget).await {
             Ok(Ok(ServerResult::CallToolResult(result))) => {
                 Ok(Ok(CallToolResponse::Complete(result)))
             }
@@ -1124,21 +1136,32 @@ impl RiftProxy {
         answer: fn(ServerResult) -> Option<Value>,
     ) -> Result<Result<Value, ErrorData>, RiftError> {
         let request = self.routed(request)?;
-        let (peer, generation) = self.leased_peer(None).await?;
-        let failure = match self.answered(&peer, request.clone()).await? {
-            Ok(result) => return answered_as(self.named(result), answer).map(Ok),
-            Err(error) if transport_failed(&error) => error,
-            Err(error) => return forwarded_error(error).map(Err),
-        };
-        rift_tracing::info!(
-            component = "mcp",
-            failure = %failure,
-            "upstream connection lost; reconnecting"
-        );
-        let (peer, _generation) = self.leased_peer(Some(generation)).await?;
-        match self.answered(&peer, request).await? {
-            Ok(result) => answered_as(self.named(result), answer).map(Ok),
-            Err(error) => forwarded_error(error).map(Err),
+        let mut resends = Resends::default();
+        let mut budget = self.forward_budget;
+        let mut lost = None;
+        loop {
+            let (peer, generation) = tokio::select! {
+                biased;
+                () = crate::blocking::request_ended() => {
+                    return forwarded_error(ServiceError::Cancelled { reason: None }).map(Err);
+                }
+                leased = self.leased_peer(lost) => leased?,
+            };
+            let sent = tokio::time::Instant::now();
+            let failure = match self.answered(&peer, request.clone(), budget).await? {
+                Ok(result) => return answered_as(self.named(result), answer).map(Ok),
+                Err(error) => error,
+            };
+            if !resends.follow(&failure) {
+                return forwarded_error(failure).map(Err);
+            }
+            rift_tracing::info!(
+                component = "mcp",
+                failure = %failure,
+                "upstream connection lost; reconnecting"
+            );
+            budget = budget.saturating_sub(sent.elapsed());
+            lost = Some(generation);
         }
     }
 
@@ -1168,7 +1191,8 @@ impl RiftProxy {
     }
 
     /// What one send answered, or the refusal for a server that did not
-    /// answer it within the forward budget.
+    /// answer it within `budget`, what earlier sends of the request left of the
+    /// forward budget.
     ///
     /// The request goes out cancellable under the budget. When the budget
     /// ends, rmcp's `RequestHandle::await_response` cancels the request:
@@ -1185,8 +1209,8 @@ impl RiftProxy {
         &self,
         peer: &Peer<RoleClient>,
         request: ClientRequest,
+        budget: Duration,
     ) -> Result<Result<ServerResult, ServiceError>, RiftError> {
-        let budget = self.forward_budget;
         let answer = match peer
             .send_cancellable_request(request, PeerRequestOptions::with_timeout(budget))
             .await
@@ -1195,8 +1219,8 @@ impl RiftProxy {
                 // rmcp chooses the id inside the send, so it is known only once the
                 // send returns; the forwarding span declared `request_id` empty to take
                 // the id the server's request span carries, so the forward's records
-                // share the server request's `request_id`. After a reconnect the second
-                // send's id replaces the first.
+                // share the server request's `request_id`. After a reconnect the next
+                // send's id replaces the one before it.
                 rift_tracing::Span::current().record("request_id", handle.id.to_string().as_str());
                 rift_tracing::debug!(component = "mcp", request_id = %handle.id, "forwarded request awaiting response");
                 let id = handle.id.clone();
@@ -1223,6 +1247,7 @@ impl RiftProxy {
         };
         match answer {
             Err(ServiceError::Timeout { .. }) => {
+                let budget = self.forward_budget;
                 rift_tracing::warn!(
                     component = "mcp",
                     budget = ?budget,
@@ -1266,7 +1291,8 @@ impl RiftProxy {
 /// Bound on one forwarded request: the two waits the server bounds one
 /// request by - `[server] readiness_timeout` for the workspace to be ready,
 /// `[server] worker_queue_timeout` for a free worker - and
-/// `FORWARD_ANSWER_GRACE` for the answer.
+/// `FORWARD_ANSWER_GRACE` for the answer. The reads that complete an answer once it has begun
+/// wait for their workers without a bound of their own, so this one ends them too.
 ///
 /// A server that has not answered within it has stopped answering, and the
 /// caller gets a refusal it can retry instead of a request that never ends.
@@ -2062,11 +2088,50 @@ fn transport_failed(error: &ServiceError) -> bool {
     )
 }
 
+/// Whether `error` says that no server took the request: the port refused the connection, or
+/// the server that serves there now refused the token of the one before it.
+fn never_taken(error: &ServiceError) -> bool {
+    let ServiceError::TransportSend(failure) = error else {
+        return false;
+    };
+    match failure
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+    {
+        Some(StreamableHttpError::AuthRequired(_)) => true,
+        Some(StreamableHttpError::Client(refused)) => refused.is_connect(),
+        _ => false,
+    }
+}
+
+/// How often one forwarded request was sent, and whether a server took it.
+///
+/// A request that a server took goes out once more, since that server may have ended while it
+/// answered; a second server that takes it and fails is reported. A send that no server took
+/// leaves that repeat alone: the connection was held to a server already replaced. No request
+/// goes out more than [`FORWARD_SENDS_MAX`] times.
+#[derive(Debug, Default)]
+struct Resends {
+    sends: u32,
+    taken: bool,
+}
+
+impl Resends {
+    /// Counts the send that ended with `failure`; whether the request is sent again.
+    fn follow(&mut self, failure: &ServiceError) -> bool {
+        self.sends += 1;
+        if !transport_failed(failure) || self.sends >= FORWARD_SENDS_MAX {
+            return false;
+        }
+        never_taken(failure) || !std::mem::replace(&mut self.taken, true)
+    }
+}
+
 /// The unchanged remote MCP error or registered local forwarding failure.
 ///
 /// A refusal the server classified travels unchanged, refusal code and
-/// all. A transport-shaped failure reaches here only after its one
-/// reconnect retry also failed, and names what the operator can check;
+/// all. A transport-shaped failure reaches here only once [`Resends`] allows
+/// no further send, and names what the operator can check;
 /// every other failure names what the upstream did.
 fn forwarded_error(error: ServiceError) -> Result<ErrorData, RiftError> {
     match error {
@@ -2421,10 +2486,11 @@ mod tests {
     use tokio::io::AsyncBufReadExt as _;
 
     use super::{
-        Replacement, RiftProxy, ServerStanding, Upstream, UpstreamSlot, adopt_serving,
-        connect_recorded, connect_upstream_for_owner, fallback_info, forwarded_error,
-        identity_refusal, mirrored_info, quit_reason_result, reuse_current, serve_connection,
-        server_start_failed, start_window_refusal, transport_failed,
+        Replacement, Resends, RiftProxy, ServerStanding, StreamableHttpError, Upstream,
+        UpstreamSlot, adopt_serving, connect_recorded, connect_upstream_for_owner, fallback_info,
+        forwarded_error, identity_refusal, mirrored_info, never_taken, quit_reason_result,
+        reuse_current, serve_connection, server_start_failed, start_window_refusal,
+        transport_failed,
     };
     use crate::election::{ServerPresence, StaleReason, claim};
     use crate::failure::McpErrorExt as _;
@@ -3370,13 +3436,46 @@ mod tests {
                 "{tool} {arguments}"
             );
         }
-        for named in [
-            json!({"from": "worktree=.&revision=HEAD", "to": "worktree=agent-a"}),
-            json!({"from": "revision=main", "to": "worktree=agent-a"}),
-            json!({"from": "revision=main", "to": "revision=feat/agent"}),
+        // The worktree whose live files a change compares answers it, `to` before `from`.
+        for (named, folder) in [
+            (
+                json!({"from": "worktree=.&revision=HEAD", "to": "worktree=agent-a"}),
+                Some(&agent),
+            ),
+            (
+                json!({"from": "revision=main", "to": "worktree=agent-a"}),
+                Some(&agent),
+            ),
+            (
+                json!({"from": "worktree=agent-a", "to": "revision=main"}),
+                Some(&agent),
+            ),
+            (
+                json!({"from": "worktree=.", "to": "worktree=agent-a"}),
+                Some(&agent),
+            ),
+            (
+                json!({"from": "worktree=agent-a", "to": "worktree=."}),
+                Some(&main),
+            ),
+            (
+                json!({
+                    "from": "worktree=agent-a&revision=HEAD",
+                    "to": "worktree=agent-a&staged=true",
+                }),
+                None,
+            ),
+            (
+                json!({"from": "revision=main", "to": "revision=feat/agent"}),
+                None,
+            ),
         ] {
             let mut request = tool_call("change", &named);
-            assert!(proxy.call_route(&mut request, &no_meta).await?.is_none());
+            let route = proxy.call_route(&mut request, &no_meta).await?;
+            let expected = folder
+                .map(|root| WorktreeRoute::for_root(root))
+                .transpose()?;
+            assert_eq!(route.map(|route| route.route), expected, "{named}");
             assert_eq!(request.arguments.as_ref(), named.as_object());
         }
         Ok(())
@@ -3459,7 +3558,7 @@ mod tests {
     async fn a_project_context_names_a_worktree_of_a_project_with_two() -> TestResult {
         let primary = tempfile::tempdir()?;
         let root = primary.path().canonicalize()?;
-        let (_directory, sample, _agent) = two_checkouts()?;
+        let (_directory, sample, agent) = two_checkouts()?;
         let mut projects = rift_protocol::configuration::ProjectsConfiguration::default();
         projects.insert("sample".to_owned(), sample.to_string_lossy().into_owned());
         let registrations = super::projects::Registrations::accept(&root, &projects, &[], None)?;
@@ -3496,14 +3595,15 @@ mod tests {
             .await?
             .ok_or("a branch of the project names a route")?;
         assert_eq!(route.route, super::WorktreeRoute::for_root(&sample)?);
-        let agent = json!({
+        let compared = json!({
             "from": "project=sample&worktree=.",
             "to": "project=sample&worktree=agent-a",
         });
         let route = proxy
-            .call_route(&mut tool_call("change", &agent), &no_meta)
-            .await?;
-        assert!(route.is_none());
+            .call_route(&mut tool_call("change", &compared), &no_meta)
+            .await?
+            .ok_or("live files of the project name a route")?;
+        assert_eq!(route.route, super::WorktreeRoute::for_root(&agent)?);
         Ok(())
     }
 
@@ -4155,6 +4255,291 @@ mod tests {
         assert_eq!(
             cancellation["params"]["requestId"], request["id"],
             "{cancellation}"
+        );
+        Ok(())
+    }
+
+    /// The servers of one workspace that follow each other on one port, each with a token of
+    /// its own. The recorded server is the one of now; it refuses the token of any other.
+    #[derive(Clone)]
+    struct Successors {
+        election: Arc<crate::election::ElectionGuard>,
+        port: u16,
+        now: Arc<AtomicUsize>,
+        /// How many of them, from the first, are replaced while they answer `tools/list`.
+        ending: usize,
+        /// Fires when the second server is asked for anything, before it answers.
+        second_asked: tokio_util::sync::CancellationToken,
+        /// The status each `tools/list` ended with, in the order they arrived.
+        listed: Arc<std::sync::Mutex<Vec<u16>>>,
+    }
+
+    impl Successors {
+        fn token(server: usize) -> String {
+            let letter = ["a", "b", "c", "d"][server];
+            letter.repeat(SERVER_TOKEN_LENGTH)
+        }
+
+        /// Records the next server in place of the one of now.
+        fn replace(&self) {
+            let next = self.now.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+            self.record(next);
+        }
+
+        fn record(&self, server: usize) {
+            let lock = ServerLock {
+                token: Self::token(server),
+                ..recorded_lock(self.port)
+            };
+            self.election
+                .publish(&lock)
+                .expect("the next server is recorded");
+        }
+
+        fn listed(&self) -> Vec<u16> {
+            self.listed.lock().expect("no test panics here").clone()
+        }
+    }
+
+    /// Answers `request` as the server of now does.
+    async fn answered_by_successor(
+        axum::extract::State(servers): axum::extract::State<Successors>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse as _;
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .expect("the request body is read");
+        let lists = body
+            .windows(b"tools/list".len())
+            .any(|window| window == b"tools/list");
+        let now = servers.now.load(AtomicOrdering::SeqCst);
+        if now == 1 {
+            servers.second_asked.cancel();
+        }
+        let presented = parts.headers.get(header::AUTHORIZATION);
+        let expected = format!("Bearer {}", Successors::token(now));
+        let response = if presented.is_none_or(|token| token.as_bytes() != expected.as_bytes()) {
+            let scheme = [(header::WWW_AUTHENTICATE, "Bearer")];
+            (StatusCode::UNAUTHORIZED, scheme).into_response()
+        } else if lists && now < servers.ending {
+            servers.replace();
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        } else {
+            let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(body));
+            next.run(request).await
+        };
+        if lists {
+            let mut listed = servers.listed.lock().expect("no test panics here");
+            listed.push(response.status().as_u16());
+        }
+        response
+    }
+
+    /// The servers of the workspace at `root`, the first `ending` of them replaced while they
+    /// answer `tools/list`. The task serves them until it is aborted.
+    async fn successors(
+        root: &std::path::Path,
+        ending: usize,
+    ) -> TestResult<(Successors, tokio::task::JoinHandle<()>)> {
+        use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let servers = Successors {
+            election: Arc::new(claim(root)?),
+            port: listener.local_addr()?.port(),
+            now: Arc::default(),
+            ending,
+            second_asked: tokio_util::sync::CancellationToken::new(),
+            listed: Arc::default(),
+        };
+        servers.record(0);
+        let upstream = StructuredUpstream {
+            root: root.to_string_lossy().into_owned(),
+        };
+        let service = rmcp::transport::StreamableHttpService::new(
+            move || Ok(upstream.clone()),
+            Arc::new(NeverSessionManager::default()),
+            rmcp::transport::StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true),
+        );
+        let router = axum::Router::new()
+            .nest_service(crate::http::MCP_PATH, service)
+            .layer(axum::middleware::map_response(
+                crate::http::server_result_metadata,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                servers.clone(),
+                answered_by_successor,
+            ));
+        let served = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok((servers, served))
+    }
+
+    /// Forwards one `tools/list` through `proxy`, as a client's request does.
+    async fn list_forwarded(proxy: &RiftProxy) -> Result<ListToolsResult, ErrorData> {
+        Box::pin(
+            proxy.forward(super::list_tools_request(None), |answer| match answer {
+                ServerResult::ListToolsResult(tools) => Some(tools),
+                _ => None,
+            }),
+        )
+        .await
+    }
+
+    /// The server is replaced while the proxy sends nothing, and the one after it is replaced
+    /// while it answers: the held connection is refused, the second server ends the request,
+    /// and the third one answers it.
+    #[tokio::test]
+    async fn a_request_is_answered_past_two_replaced_servers() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (servers, served) = successors(directory.path(), 2).await?;
+        // The first server answers nothing but the proxy's connect.
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+        proxy.leased_peer(None).await?;
+        servers.replace();
+
+        let tools = list_forwarded(&proxy)
+            .await
+            .map_err(|refusal| format!("{:?}: {refusal:?}", servers.listed()))?;
+
+        assert_eq!(tools.tools[0].name, "search");
+        assert_eq!(servers.listed(), [401, 500, 200]);
+        served.abort();
+        Ok(())
+    }
+
+    /// A request that two servers took and ended on is refused, not sent to a third.
+    #[tokio::test]
+    async fn a_request_two_servers_ended_on_is_refused() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (servers, served) = successors(directory.path(), 3).await?;
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+
+        let refusal = list_forwarded(&proxy)
+            .await
+            .expect_err("a server that always fails is reported");
+
+        assert_operator_refusal(&refusal);
+        assert!(
+            refusal.message.contains("failed the forwarded request"),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(servers.listed(), [500, 500]);
+        served.abort();
+        Ok(())
+    }
+
+    /// A client that stops waiting while the proxy connects to the next server ends the
+    /// request there: that server is never sent it.
+    #[tokio::test]
+    async fn a_request_its_client_ended_is_not_sent_again() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (servers, served) = successors(directory.path(), 1).await?;
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+
+        let ended = servers.second_asked.clone();
+        let answered = Box::pin(crate::blocking::answering(ended, list_forwarded(&proxy))).await;
+
+        assert!(answered.is_err(), "an ended request answers nothing");
+        // The connect the request had started ends too, and sends nothing more.
+        proxy.leased_peer(None).await?;
+        assert_eq!(servers.listed(), [500]);
+        served.abort();
+        Ok(())
+    }
+
+    /// A refused connection reaches no server; an answer that is no MCP message came from one.
+    #[tokio::test]
+    async fn a_refused_connection_was_never_taken() -> TestResult {
+        let port = {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            listener.local_addr()?.port()
+        };
+        let refused = reqwest::Client::builder()
+            .no_proxy()
+            .build()?
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("nothing listens on the port");
+        let failed = |error: StreamableHttpError<reqwest::Error>| {
+            ServiceError::TransportSend(DynamicTransportError::from_parts(
+                "probe",
+                TypeId::of::<()>(),
+                Box::new(error),
+            ))
+        };
+        let refused = failed(StreamableHttpError::Client(refused));
+        let ended = failed(StreamableHttpError::UnexpectedServerResponse(
+            "HTTP 500".into(),
+        ));
+
+        assert!(never_taken(&refused));
+        assert!(!never_taken(&ended));
+        assert!(!never_taken(&ServiceError::TransportClosed));
+
+        let mut resends = Resends::default();
+        let sent = [&refused, &ended, &refused].map(|failure| resends.follow(failure));
+        assert_eq!(sent, [true, true, false], "three sends at most");
+        Ok(())
+    }
+
+    /// The sends of one request share its budget: a server that ends five seconds into the
+    /// answer leaves the next one what remains.
+    #[tokio::test(start_paused = true)]
+    async fn the_sends_of_a_request_share_its_budget() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("rift.toml"),
+            "[server]\nreadiness_timeout = \"1s\"\nworker_queue_timeout = \"1s\"\n",
+        )?;
+        let proxy = RiftProxy::new(directory.path(), test_identity(), OutputPolicy::default());
+        let (running, mut first_half) = direct_upstream();
+        {
+            let mut slot = proxy.upstream.lock().await;
+            slot.connected = Some(Upstream {
+                running,
+                generation: 0,
+            });
+            slot.generation_next = 2;
+        }
+        let (running, _second_silent) = direct_upstream();
+        let second = Upstream {
+            running,
+            generation: 1,
+        };
+        let started = tokio::time::Instant::now();
+        let replaced = async {
+            let mut line = String::new();
+            tokio::io::BufReader::new(&mut first_half)
+                .read_line(&mut line)
+                .await?;
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let _first = proxy.upstream.lock().await.connected.replace(second);
+            drop(first_half);
+            Ok::<_, std::io::Error>(line)
+        };
+
+        let (answered, line) = tokio::join!(list_forwarded(&proxy), replaced);
+
+        assert!(line?.contains("tools/list"));
+        let refusal = answered.expect_err("the second server answers nothing");
+        assert!(
+            refusal.message.contains("did not answer"),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(2) + super::FORWARD_ANSWER_GRACE,
+            "both sends end within the budget of one request"
         );
         Ok(())
     }

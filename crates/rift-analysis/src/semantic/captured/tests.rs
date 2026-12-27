@@ -12,6 +12,7 @@ use crate::{
 
 use crate::source::tests::{captured_source, compared_bodies};
 
+mod ecmascript_kept;
 mod module_names;
 mod placed_tree;
 mod python_replay;
@@ -6021,7 +6022,8 @@ fn layered_usages_read_every_overlay_file_before_the_unshadowed_base_files() {
         own_b.len() > own_d.len(),
         "the overlay's b adds external usages"
     );
-    let every = base.static_occurrence_files().rows() + base.external_occurrence_files().rows();
+    let resolution = &base.static_resolution;
+    let every = resolution.occurrences.len() + resolution.external.len();
     assert!(base_a.len() + base_b.len() + base_c.len() <= every);
 
     let hidden = |unit: &rift_core::SourceUnitId| *unit == shadowed;
@@ -6142,6 +6144,42 @@ fn an_edit_over_a_prepared_publication_builds_no_table_of_it() {
     for table in ["analysis.file_users", "analysis.static_use_counts"] {
         assert_eq!(ended(&records, table), 0, "{table}");
     }
+}
+
+/// What an edit over a prepared publication reads of it by file comes from the tables that
+/// publication holds, so it makes none and grows by nothing.
+#[test]
+fn an_edit_takes_the_rows_of_a_prepared_publication_from_its_tables() {
+    use get_size2::GetSize as _;
+
+    let (base, mut overlay) = layered_projects();
+    base.prepare_edits();
+    let held = base.get_heap_size();
+    let path = |name: &str| ProjectPath::new(name).expect("project path");
+    // The edit left `c.mjs` to the base and answers for it: another file moved what it names.
+    overlay.static_resolution.left_to_base = std::iter::once(path("c.mjs")).collect();
+    let answered = ["b.mjs", "c.mjs", "d.mjs"].map(path).into_iter().collect();
+    let overlay = overlay.answering(&answered, &base);
+
+    let unit = layer_unit("c.mjs");
+    let rows = |view: &WorkspaceSemantics| {
+        let rows = view.file_static_usages(&unit);
+        let rows = rows.map(|row| (row.range, row.role, row.target_source.cloned()));
+        rows.collect::<Vec<_>>()
+    };
+    let counts = |view: &WorkspaceSemantics| {
+        let counts = view.usage_counts_in(&unit).into_iter();
+        let counts = counts.map(|(target, count)| (target.clone(), count));
+        counts.collect::<Vec<_>>()
+    };
+    assert!(!rows(&base).is_empty() && !counts(&base).is_empty());
+    assert_eq!(rows(&overlay), rows(&base));
+    assert_eq!(counts(&overlay), counts(&base));
+    assert!(base.states_occurrences(&unit));
+    let hidden = |unit: &rift_core::SourceUnitId| *unit == layer_unit("b.mjs");
+    let stating = overlay.layered_occurrence_files(&base, &hidden);
+    assert_eq!(stating.count(), 4);
+    assert_eq!(base.get_heap_size(), held, "a read made a table");
 }
 
 /// The use directory is built once: a read of a prepared publication builds none.
