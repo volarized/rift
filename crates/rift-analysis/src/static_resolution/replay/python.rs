@@ -10,7 +10,7 @@
 //! chains stated before it, and find their own and the later ones empty.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_core::ProjectPath;
@@ -23,7 +23,7 @@ use super::askers::{Asker, Askers, Question, Stage, Step};
 use super::changed_rows::ChangedRows;
 use super::lookups::{Asked, Cell, Interned, Row, TableName, record_presence, record_row};
 use super::shared_map::SharedMap;
-use super::{StaticReplay, Succession, record_file, record_step};
+use super::{ShiftedFile, StaticReplay, Succession, record_file, record_step};
 
 /// The chains that lead from one file to the next, in the order they are stated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1004,16 +1004,23 @@ impl Touched {
 
     /// The files whose step for `chain` can state something else: the changed ones, and
     /// those that read a changed file or a changed row.
+    ///
+    /// A `shifted` file declares what it declared, so an import and a base that lead there
+    /// lead where they did, and their rows hold no place. The row of an alias holds the place
+    /// of a further alias.
     fn due(
         &self,
         chain: Chain,
         tables: &PythonTables,
-        askers: &Askers,
+        (askers, shifted): (&Askers, &BTreeMap<ProjectPath, ShiftedFile>),
         changed: Option<&ChangedRows>,
     ) -> Vec<ProjectPath> {
         let mut due = self.present.clone();
         if let Some(changed) = changed {
-            let paths = self.present.iter().chain(&self.gone);
+            let has_places = chain == Chain::Aliases;
+            let present = self.present.iter();
+            let present = present.filter(|path| has_places || !shifted.contains_key(*path));
+            let paths = present.chain(&self.gone);
             let mut numbers = askers.of_files(paths.map(ProjectPath::as_str));
             numbers.extend(askers.of_rows(changed, |_, _| None));
             let step = chain.step();
@@ -1103,8 +1110,9 @@ fn state_chain(
     changed: &mut Option<ChangedRows>,
     work: &mut Work,
 ) -> usize {
+    let read = (&succession.askers, &succession.shifted);
+    let due = touched.due(chain, &index.python, read, changed.as_ref());
     let askers = &mut succession.askers;
-    let due = touched.due(chain, &index.python, askers, changed.as_ref());
     let results = {
         let interned = Arc::new(Interned::beside(askers));
         let index = &*index;

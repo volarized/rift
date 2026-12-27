@@ -262,7 +262,7 @@ impl<'source> Namespaces<'source> {
         }
         let mut local = module.to_vec();
         local.push(spelling.to_owned());
-        !self.types.contains_key(&local)
+        !self.has_item(TableName::Types, &local)
             && !self.states(TableName::Modules, &local)
             && self
                 .glob_target(

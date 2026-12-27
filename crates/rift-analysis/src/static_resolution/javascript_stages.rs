@@ -4,6 +4,7 @@
 //! rows join the publication stage by stage: every file's rows of one stage precede every
 //! row of the next one.
 
+use std::sync::Arc;
 use std::vec::IntoIter;
 
 use rift_syntax::ShippedLanguage;
@@ -76,14 +77,14 @@ pub(crate) struct EcmaScriptPasses {
     steps: IntoIter<EcmaScriptStep>,
     rows: IntoIter<StaticOccurrence>,
     /// References the selected sources do not answer. They join after the `keyof` members.
-    external: Vec<ExternalOccurrence>,
+    external: Arc<Vec<ExternalOccurrence>>,
 }
 
 impl EcmaScriptPasses {
     pub(super) fn new(
         steps: Vec<EcmaScriptStep>,
         rows: Vec<StaticOccurrence>,
-        external: Vec<ExternalOccurrence>,
+        external: Arc<Vec<ExternalOccurrence>>,
     ) -> Self {
         Self {
             steps: steps.into_iter(),
@@ -100,7 +101,7 @@ impl EcmaScriptPasses {
         self.rows.as_slice()
     }
 
-    pub(super) fn external(&self) -> &[ExternalOccurrence] {
+    pub(super) fn external(&self) -> &Arc<Vec<ExternalOccurrence>> {
         &self.external
     }
 
@@ -206,9 +207,9 @@ impl<'source> Index<'source> {
         }
         self.ecmascript_late_passes(file, work, &mut stages, result);
         result.occurrences = primary;
-        let external = result.external.split_off(external);
+        let external = result.external.split_tail(external);
         (!stages.steps.is_empty() || !external.is_empty())
-            .then(|| EcmaScriptPasses::new(stages.steps, stages.rows, external))
+            .then(|| EcmaScriptPasses::new(stages.steps, stages.rows, Arc::new(external)))
     }
 
     /// Whether `file` has sites for a deferred reference pass.
@@ -384,7 +385,8 @@ impl StaticResolution {
     /// Adds the external rows of one file. Each takes back a site counted without a target,
     /// which the counts of the file include already.
     pub(super) fn append_ecmascript_external(&mut self, passes: &mut EcmaScriptPasses) {
-        self.external.append(&mut passes.external);
+        self.external
+            .append_shared(&std::mem::take(&mut passes.external));
     }
 
     /// Whether the passes after the ordinary ones can answer calls of `file`.

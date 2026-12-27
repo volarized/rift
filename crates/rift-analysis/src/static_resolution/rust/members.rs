@@ -1,18 +1,24 @@
 //! Prepared Rust member paths and nominal field types for a checked source set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use get_size2::{GetSize, GetSizeTracker};
 use rift_core::ProjectPath;
 use rift_protocol::{retained_arc_material, retained_map_material};
 
-use super::{FieldType, File, Namespaces, ReadCrate, Target, Work};
+use super::edited_bodies::EditedBodies;
+use super::stated_rows::Sources;
+use super::{
+    FieldType, File, Namespaces, PriorTables, ReadCrate, TableName, Target, Work, push_method,
+};
 
 /// A symbol selected while preparing this exact source set.
 #[derive(Debug)]
 struct FieldOwner {
     file: ProjectPath,
+    /// The position among the other placements of the file; `None` for its own one.
+    placement: Option<usize>,
     ordinal: usize,
     ended: Ended,
 }
@@ -29,7 +35,7 @@ enum Ended {
 }
 
 impl FieldOwner {
-    fn capture(declared: FieldType<'_>) -> Option<Self> {
+    fn capture(declared: FieldType<'_>, sources: Sources<'_, '_>) -> Option<Self> {
         let target = declared.owner;
         if declared
             .ended
@@ -39,6 +45,7 @@ impl FieldOwner {
         }
         Some(Self {
             file: target.file.path.clone(),
+            placement: sources.placement(target.file)?,
             ordinal: target.file.facts.symbols().element_offset(target.symbol)?,
             ended: match declared.ended {
                 None => Ended::Reader,
@@ -49,10 +56,15 @@ impl FieldOwner {
 
     fn bind<'source>(
         &self,
-        files: &BTreeMap<&'source str, File<'source>>,
+        sources: Sources<'_, 'source>,
+        bodies: &EditedBodies,
     ) -> Option<FieldType<'source>> {
-        let file = files.get(self.file.as_str())?.document;
-        let symbol = file.facts.symbols().get(self.ordinal)?;
+        let path = self.file.as_str();
+        let file = sources.source(path, self.placement)?;
+        let symbol = file
+            .facts
+            .symbols()
+            .get(bodies.place(path, self.ordinal)?)?;
         Some(FieldType {
             owner: Target { file, symbol },
             ended: match self.ended {
@@ -80,6 +92,9 @@ pub(super) struct Relocations {
     rows: usize,
     changes: Vec<(usize, Change)>,
 }
+
+/// The bytes of shared relocations beside what they hold.
+const RELOCATIONS_BYTES: usize = size_of::<Relocations>() + 2 * size_of::<usize>();
 
 impl Relocations {
     pub(super) fn record(&mut self, original: &[String], result: Option<&[String]>) {
@@ -131,8 +146,8 @@ impl Relocations {
 
 #[derive(Debug)]
 pub(in crate::static_resolution) struct PreparedMembers {
-    members: Relocations,
-    methods: Relocations,
+    members: Arc<Relocations>,
+    methods: Arc<Relocations>,
     fields: BTreeMap<Vec<String>, FieldOwner>,
     used: usize,
     bytes: OnceLock<usize>,
@@ -143,40 +158,52 @@ impl PreparedMembers {
         namespaces: &mut Namespaces<'source>,
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
-        previous: Option<&Arc<Self>>,
+        tables: &PriorTables<'_>,
         capture: bool,
     ) -> Option<(Option<Arc<Self>>, bool)> {
         let before = work.used;
-        if let Some(previous) = previous
-            && previous.restore(namespaces, files)
+        let bodies = &tables.bodies;
+        if let Some(previous) = tables.member_types
+            && previous.restore(namespaces, files, bodies)
         {
             work.used = work.used.saturating_add(previous.used);
-            return Some((Some(Arc::clone(previous)), true));
+            let saved = if bodies.is_empty() {
+                Some(Arc::clone(previous))
+            } else {
+                let moved = (Arc::clone(&previous.members), Arc::clone(&previous.methods));
+                capture
+                    .then(|| Self::capture(moved, namespaces, previous.used))
+                    .flatten()
+                    .map(Arc::new)
+            };
+            return Some((saved, true));
         }
 
         let mut relocations = capture.then(|| (Relocations::default(), Relocations::default()));
         namespaces.index_members(files, work, relocations.as_mut().map(|steps| &mut steps.0))?;
         namespaces.index_methods(files, work, relocations.as_mut().map(|steps| &mut steps.1))?;
-        namespaces.index_field_types(files, work)?;
+        namespaces.index_field_types(files, work);
         let used = work.used.saturating_sub(before);
         let saved = relocations
             .filter(|_| used > 0)
-            .and_then(|(members, methods)| Self::capture(members, methods, namespaces, used))
+            .and_then(|(members, methods)| {
+                Self::capture((Arc::new(members), Arc::new(methods)), namespaces, used)
+            })
             .map(Arc::new);
         Some((saved, false))
     }
 
     fn capture(
-        members: Relocations,
-        methods: Relocations,
+        (members, methods): (Arc<Relocations>, Arc<Relocations>),
         namespaces: &Namespaces<'_>,
         used: usize,
     ) -> Option<Self> {
+        let sources = namespaces.sources();
         let fields = namespaces
             .field_types
             .prepared_rows()
             .iter()
-            .map(|(path, &owner)| Some((path.clone(), FieldOwner::capture(owner)?)))
+            .map(|(path, &owner)| Some((path.clone(), FieldOwner::capture(owner, sources)?)))
             .collect::<Option<_>>()?;
         Some(Self {
             members,
@@ -187,10 +214,13 @@ impl PreparedMembers {
         })
     }
 
+    /// Fills the tables with the earlier rows, and reads the types of the fields again that
+    /// a file of `bodies` declares.
     fn restore<'source>(
         &self,
         namespaces: &mut Namespaces<'source>,
         files: &BTreeMap<&'source str, File<'source>>,
+        bodies: &EditedBodies,
     ) -> bool {
         let method_rows = namespaces
             .methods
@@ -203,12 +233,18 @@ impl PreparedMembers {
         {
             return false;
         }
+        let edited = bodies
+            .paths()
+            .flat_map(|path| namespaces.keys_of(TableName::Fields, path))
+            .collect::<BTreeSet<_>>();
         // Check every retained endpoint before changing any namespace table.
-        let Some(fields) = self
+        let sources = namespaces.sources();
+        let Some(mut fields) = self
             .fields
             .iter()
-            .map(|(path, owner)| Some((path.clone(), owner.bind(files)?)))
-            .collect::<Option<_>>()
+            .filter(|(path, _)| !edited.contains(*path))
+            .map(|(path, owner)| Some((path.clone(), owner.bind(sources, bodies)?)))
+            .collect::<Option<BTreeMap<_, _>>>()
         else {
             return false;
         };
@@ -233,13 +269,20 @@ impl PreparedMembers {
                 if self.methods.changes_between(first, end) {
                     for (row, method) in (first..end).zip(methods) {
                         if let Some(path) = self.methods.apply(row, || path.clone()) {
-                            super::push_method(namespaces.methods.entry(path).or_default(), method);
+                            push_method(namespaces.methods.entry(path).or_default(), method);
                         }
                     }
                 } else {
                     namespaces.methods.entry(path).or_default().extend(methods);
                 }
                 first = end;
+            }
+        }
+        for path in edited {
+            let field = namespaces.stated(TableName::Fields, &path).target();
+            // The count of the earlier work stands for these as well.
+            if let Some(declared) = namespaces.field_type_of(files, field, &mut Work::new()) {
+                fields.insert(path, declared);
             }
         }
         namespaces.field_types.set_rows(fields);
@@ -256,7 +299,10 @@ impl PreparedMembers {
             owner.file.get_heap_size_with_tracker(tracker)
         });
         (
-            members.saturating_add(methods).saturating_add(fields),
+            members
+                .saturating_add(methods)
+                .saturating_add(fields)
+                .saturating_add(RELOCATIONS_BYTES.saturating_mul(2)),
             tracker,
         )
     }

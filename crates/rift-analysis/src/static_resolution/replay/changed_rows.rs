@@ -90,6 +90,14 @@ impl ChangedRows {
         }
     }
 
+    /// Every differing row of `table`, in key order.
+    pub(in crate::static_resolution) fn of(
+        &self,
+        table: impl Into<Form>,
+    ) -> impl Iterator<Item = (&Key, &ChangedRow)> {
+        self.tables.get(&table.into()).into_iter().flatten()
+    }
+
     /// The tables with a differing row.
     pub(super) fn forms(&self) -> impl Iterator<Item = Form> {
         let differing = self.tables.iter().filter(|(_, rows)| !rows.is_empty());
@@ -107,5 +115,45 @@ impl ChangedRows {
 
     pub(in crate::static_resolution) fn len(&self) -> usize {
         self.tables.values().map(BTreeMap::len).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::lookups::TableName;
+    use super::*;
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "a side of a changed row that is there, as the tables state it"
+    )]
+    fn cells(text: &str) -> Option<Box<[Cell]>> {
+        Some(Box::from([Cell::text(text)]))
+    }
+
+    fn key(name: &str) -> Key {
+        Key::Path(vec!["app".to_owned(), name.to_owned()])
+    }
+
+    #[test]
+    fn a_key_stated_in_steps_keeps_its_first_and_its_last_row() {
+        let table = TableName::Types;
+        let mut rows = ChangedRows::default();
+        rows.state_cells(table, key("a"), cells("one"), None);
+        rows.state_cells(table, key("a"), None, cells("two"));
+        rows.state_cells(table, key("b"), cells("one"), None);
+        rows.state_cells(table, key("b"), None, cells("one"));
+        rows.state_cells(TableName::Values, key("c"), None, cells("one"));
+        let types = rows.of(table).collect::<Vec<_>>();
+        let expected = ChangedRow {
+            before: cells("one"),
+            after: cells("two"),
+        };
+        assert_eq!(types, [(&key("a"), &expected)]);
+        assert!(!expected.changes_presence());
+        assert_eq!(rows.len(), 2);
+        assert!(rows.rows().any(|(table, _, row)| {
+            table == TableName::Values.into() && row.changes_presence()
+        }));
     }
 }

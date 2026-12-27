@@ -74,7 +74,7 @@ impl RiftMcp {
                     .published_workspace(
                         super::wire::ErrorPhase::Read,
                         deadline,
-                        crate::server::HistoryRead::Skipped,
+                        crate::server::StoreRead::Unread,
                     )
                     .await?;
                 if let Some(held) = self
@@ -135,7 +135,7 @@ impl RiftMcp {
             .published_workspace(
                 super::wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Unread,
             )
             .await?;
         let resolved = self.with_known_dependency_context(resolved, deadline).await;
@@ -332,7 +332,7 @@ impl RiftMcp {
                 .published_workspace(
                     super::wire::ErrorPhase::Read,
                     deadline,
-                    crate::server::HistoryRead::Skipped,
+                    crate::server::StoreRead::Unread,
                 )
                 .await?;
             // As in a search: an outgoing edge can lead into a package the context places.
@@ -512,7 +512,7 @@ impl RiftMcp {
                     .published_workspace(
                         super::wire::ErrorPhase::Read,
                         deadline,
-                        crate::server::HistoryRead::Skipped,
+                        crate::server::StoreRead::Unread,
                     )
                     .await?;
                 let resolved = self.with_known_dependency_context(resolved, deadline).await;
@@ -570,7 +570,7 @@ impl RiftMcp {
                 .published_workspace(
                     super::wire::ErrorPhase::Read,
                     deadline,
-                    crate::server::HistoryRead::Skipped,
+                    crate::server::StoreRead::Unread,
                 )
                 .await?;
             let resolved = self.with_known_dependency_context(resolved, deadline).await;
@@ -1164,7 +1164,7 @@ mod tests {
             .published_workspace(
                 crate::server::wire::ErrorPhase::Read,
                 server.request_deadline().await,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await?;
         let source = format!(
@@ -1221,7 +1221,7 @@ mod tests {
             .published_workspace(
                 phase,
                 server.request_deadline().await,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await?;
         assert!(current.stale.is_none());

@@ -861,13 +861,11 @@ impl<'source> Index<'source> {
             }
             let identity = file.qualified_target(".")?.admitted_identity()?;
             let module = importable_namespace(&identity.path())?.join(".");
-            let Some(bindings) = file.by_name.get(name) else {
+            if !file.python_module_binds(name) {
                 return self.module_value(&format!("{module}.{name}"));
-            };
-            let root = bindings
-                .iter()
-                .copied()
-                .filter(|binding| file.python_module_binding(binding));
+            }
+            let bindings = file.by_name.get(name).into_iter().flatten().copied();
+            let root = bindings.filter(|binding| file.python_module_binding(binding));
             let binding = self.python_binding_group(file, root, work)?;
             let callable = file.target_at(binding.name).is_some_and(|target| {
                 target.symbol.kinds.contains(&SymbolKind::Callable)
@@ -922,6 +920,14 @@ impl<'source> Index<'source> {
 }
 
 impl<'source> File<'source> {
+    /// Whether the module binds `name`, itself or in a function that declares it `global`. A
+    /// local name of a function or a member of a class is none of the module.
+    fn python_module_binds(&self, name: &str) -> bool {
+        let mut bindings = self.by_name.get(name).into_iter().flatten();
+        self.python_globals.contains_key(name)
+            || bindings.any(|binding| self.python_module_binding(binding))
+    }
+
     /// The longest call that starts where `range` starts and lies inside it.
     fn python_longest_call(&self, range: ByteRange) -> Option<&'source StaticCall> {
         let calls = self.python_calls.get(&range.start)?;

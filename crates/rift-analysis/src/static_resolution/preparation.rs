@@ -8,7 +8,7 @@ use super::javascript_reexports::directory::DeferredFile;
 use rift_syntax::StaticFacts;
 
 use super::{
-    Declarations, File, StaticReplay, StaticSource, Target, Work, admitted_facts,
+    Declarations, File, StaticReplay, StaticSource, Target, Work, admitted_facts, replay,
     supported_language,
 };
 use crate::analyzer::module::RustConfigurations;
@@ -35,15 +35,19 @@ impl<'source> PreparedFiles<'source> {
         configurations: &RustConfigurations<'_>,
         admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
         work: &mut Work,
-        previous: Option<&StaticReplay>,
+        (previous, carrier): (Option<&StaticReplay>, Option<&replay::Carrier<'_>>),
     ) -> Option<Self> {
         let prepare = |document: &'source StaticSource<'source>, work: &mut Work| {
+            let declarations = previous.and_then(|previous| previous.declarations_for(document));
+            if let Some(source) = carrier.and_then(|carrier| carrier.source(document)) {
+                return Some(PreparedFile::carried(document, source, declarations, work));
+            }
             PreparedFile::new(
                 document,
                 configurations,
                 admitted_binding,
                 work,
-                previous.and_then(|previous| previous.declarations_for(document)),
+                declarations,
             )
         };
         Self::prepare(documents, &prepare, work)
@@ -166,7 +170,55 @@ impl<'source> PreparedFiles<'source> {
     }
 }
 
+/// The facts the lookups in `document` read, and whether its own are unavailable. Rust
+/// declarations are looked up without static facts too.
+fn lookup_facts<'source>(
+    document: &'source StaticSource<'source>,
+) -> (Option<&'source StaticFacts>, bool) {
+    if !supported_language(document.facts) {
+        return (None, false);
+    }
+    let facts = admitted_facts(document);
+    let unavailable = facts.is_none();
+    let facts = facts.or_else(|| {
+        (document.language() == Some(ShippedLanguage::Rust)
+            && document.facts.source_identity().is_some())
+        .then(|| EMPTY_STATIC_FACTS.get_or_init(StaticFacts::default))
+    });
+    (facts, unavailable)
+}
+
 impl<'source> PreparedFile<'source> {
+    const fn without_file(unavailable: bool) -> Self {
+        Self {
+            file: None,
+            deferred: None,
+            unavailable,
+        }
+    }
+
+    /// The file as the previous publication captured it in `source`.
+    fn carried(
+        document: &'source StaticSource<'source>,
+        source: &Arc<replay::Source>,
+        declarations: Option<&Arc<Declarations>>,
+        work: &mut Work,
+    ) -> Self {
+        work.charge();
+        let (facts, unavailable) = lookup_facts(document);
+        let Some(facts) = facts else {
+            return Self::without_file(unavailable);
+        };
+        let declarations = declarations.filter(|_| Declarations::reusable(document, facts));
+        let file = File::carried(document, facts, source, declarations);
+        work.used = work.used.saturating_add(file.prepared);
+        Self {
+            file: Some(file),
+            deferred: None,
+            unavailable,
+        }
+    }
+
     fn new(
         document: &'source StaticSource<'source>,
         configurations: &RustConfigurations<'_>,
@@ -175,28 +227,9 @@ impl<'source> PreparedFile<'source> {
         previous: Option<&Arc<Declarations>>,
     ) -> Option<Self> {
         work.charge();
-        if !supported_language(document.facts) {
-            return Some(Self {
-                file: None,
-                deferred: None,
-                unavailable: false,
-            });
-        }
-        let captured = admitted_facts(document);
-        let unavailable = captured.is_none();
-        let facts = if let Some(facts) = captured {
-            facts
-        } else {
-            if document.language() != Some(ShippedLanguage::Rust)
-                || document.facts.source_identity().is_none()
-            {
-                return Some(Self {
-                    file: None,
-                    deferred: None,
-                    unavailable,
-                });
-            }
-            EMPTY_STATIC_FACTS.get_or_init(StaticFacts::default)
+        let (facts, unavailable) = lookup_facts(document);
+        let Some(facts) = facts else {
+            return Some(Self::without_file(unavailable));
         };
         let file = File::with_declarations(
             document,

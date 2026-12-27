@@ -213,7 +213,10 @@ impl NamedFile {
 /// The names of the inline modules around a `mod` item, outermost first. `None` when one
 /// of them has a `#[path]` or a condition, or is no single module of the file: the folder
 /// they name is unknown.
-fn inline_modules<'a>(file: &File<'a>, symbol: &'a SyntaxSymbol) -> Option<Vec<&'a str>> {
+fn inline_modules<'a, 'source: 'a>(
+    file: &File<'source>,
+    symbol: &'a SyntaxSymbol,
+) -> Option<Vec<&'a str>> {
     let mut names = Vec::new();
     let mut container = symbol.container.as_deref();
     while let Some(qualified) = container {

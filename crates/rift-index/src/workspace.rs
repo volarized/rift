@@ -4301,7 +4301,17 @@ impl WorkspaceIndex {
             read_again: &touched,
             reads: self.shared_reads(),
         };
-        contents.capture_build_paths(&self.root, self.limits, (&self.content_cache, cancelled))?;
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.incremental_build_paths",
+            {
+                contents.capture_build_paths(
+                    &self.root,
+                    self.limits,
+                    (&self.content_cache, cancelled),
+                )
+            }
+        )?;
         let mut rebuilt = Self::built_over(
             base,
             (self.root.clone(), self.owner.clone()),
@@ -4766,6 +4776,7 @@ impl WorkspaceIndex {
         &self.root
     }
 
+    #[rift_tracing::timed("index.projection_changes", component = "index")]
     fn projection_changes(
         &self,
         files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
@@ -6824,6 +6835,7 @@ impl WorkspaceIndex {
 
     /// Builds the directory over the files this index holds itself; an overlay then reads
     /// every other path from its base's directory.
+    #[rift_tracing::timed("index.symbol_declarations", component = "index")]
     fn build_symbol_declarations(&self) -> Result<SymbolDeclarations, RiftError> {
         let graph = self.semantics.graph();
         let mut declarations = self.symbol_coverage();
@@ -7617,10 +7629,17 @@ fn captured_project_semantics(
     )?
     .with_build_paths(&contents.build_paths)?
     .with_resolution_paths(resolution.paths)
+    .with_overlaid(resolution.overlaid)
     .with_module_preparation_of(resolution.preparation)
     .with_tree(tree);
-    let mut prepared = WorkspaceSemantics::prepare_captured_project_facts_after(
-        input, &documents, revision, previous,
+    let mut prepared = rift_tracing::traced!(
+        component = "index",
+        operation = "index.prepare_semantics",
+        {
+            WorkspaceSemantics::prepare_captured_project_facts_after(
+                input, &documents, revision, previous,
+            )
+        }
     )?;
     check_cancelled(cancelled)?;
     if !prepared.admitted_all() {
@@ -7740,6 +7759,8 @@ struct Resolution<'build> {
     /// The publication whose prepared modules the build takes before the base's, when
     /// every input they read is as it was.
     preparation: Option<&'build WorkspaceSemantics>,
+    /// The base the resolution lies over, and the overlay's last resolution.
+    overlaid: Option<rift_analysis::OverlaidResolution<'build>>,
 }
 
 fn built_contents_resolving(
@@ -20861,6 +20882,61 @@ mod tests {
         };
         let cold = indexed(&second, &TextFileInclusion::default());
         assert_eq!(rows(&next), rows(&cold));
+    }
+
+    /// An edit of a linked worktree's overlay takes over the recorded passes of the build
+    /// before it for the other files the overlay holds, and states the uses a cold build
+    /// states. Over another base it resolves them once more.
+    #[cfg(unix)]
+    #[test]
+    fn test_an_edit_of_an_overlay_keeps_the_resolved_files_of_the_build_before_it() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let base = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        // One more file differs. With a third one the tree would be built whole.
+        fs::write(linked.join("c.rs"), "pub fn c() {\n    crate::a::a();\n}\n")
+            .expect("changed source");
+        let first = seeded_publication(&linked, &base);
+        fs::write(
+            linked.join("b.rs"),
+            "pub fn b() {\n    crate::a::a();\n}\npub fn added() {}\n",
+        )
+        .expect("edited source");
+        let changes = resolved(&first, &linked, &["b.rs"]);
+        let next = first.rebuilt(&changes).expect("the rebuild must land");
+        let rows = |index: &WorkspaceIndex| {
+            let mut rows = index
+                .static_uses()
+                .map(|used| format!("{used:?}"))
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        let edges = |index: &WorkspaceIndex| {
+            Arc::clone(
+                index
+                    .resolved_edges()
+                    .expect("an overlay resolves its edges"),
+            )
+        };
+        let shares = |next: &WorkspaceIndex, first: &WorkspaceIndex, name: &str| {
+            let path = ProjectPath::new(name).expect("source path");
+            edges(next).shares_static_pass_with(&edges(first), &path)
+        };
+        assert!(
+            shares(&next, &first, "c.rs"),
+            "a file the edit does not concern is not resolved again"
+        );
+        assert!(!shares(&next, &first, "b.rs"), "the edited file is");
+        let cold = indexed(&linked, &TextFileInclusion::default());
+        assert_eq!(rows(&next), rows(&cold));
+
+        let other_base = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let beside = seeded_publication(&linked, &other_base);
+        assert!(
+            !shares(&beside, &next, "c.rs"),
+            "another base proves nothing"
+        );
+        assert_eq!(rows(&beside), rows(&cold));
     }
 
     /// The complete preparation of a linked worktree's overlay still owns the selection it

@@ -26,7 +26,7 @@ pub use pattern::{PatternBounds, PatternDeclaration, accepted_pattern};
 use rift_error::errors;
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rift_core::ProjectPath;
@@ -707,15 +707,21 @@ impl ReadService {
     /// later process can compare its own build with what the store holds.
     #[must_use]
     pub fn lexical_change(&self, changes: &PathChanges) -> LexicalChange {
-        let contextual = self.index().lexical_projection_changes();
-        if changes.is_empty() || contextual.is_empty() {
-            return self.lexical_change_for(changes.paths());
+        self.lexical_change_for(&self.lexical_paths(changes))
+    }
+
+    /// The paths whose stored units one change set replaces: those it names, and those
+    /// whose documents moved with the framework context. None for an empty change set.
+    #[must_use]
+    pub fn lexical_paths(&self, changes: &PathChanges) -> BTreeSet<ProjectPath> {
+        if changes.is_empty() {
+            return BTreeSet::new();
         }
-        let paths = changes
+        changes
             .paths()
-            .chain(contextual)
-            .collect::<std::collections::BTreeSet<_>>();
-        self.lexical_change_for(paths)
+            .chain(self.index().lexical_projection_changes())
+            .cloned()
+            .collect()
     }
 
     /// Derives the lexical write for `paths`, whatever moved them: the stored units under

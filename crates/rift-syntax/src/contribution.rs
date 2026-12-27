@@ -38,6 +38,32 @@ pub struct PlacedAlias {
     pub visibility: Option<String>,
 }
 
+impl PlacedAlias {
+    /// Whether both export the same declaration under the same name, wherever it lies in
+    /// its source.
+    fn agrees_beside_place(&self, other: &Self) -> bool {
+        let Self {
+            name,
+            qualified_name,
+            identity,
+            target_identity,
+            target_source,
+            module_target,
+            range,
+            visibility,
+        } = self;
+        let unit = rift_core::DeclarationBinding::unit;
+        *name == other.name
+            && *qualified_name == other.qualified_name
+            && *identity == other.identity
+            && *target_identity == other.target_identity
+            && target_source.as_ref().map(unit) == other.target_source.as_ref().map(unit)
+            && *module_target == other.module_target
+            && *range == other.range
+            && *visibility == other.visibility
+    }
+}
+
 /// Logical identity and language supplied by an established declaration mapping.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogicalDeclaration {
@@ -523,6 +549,38 @@ impl DocumentPlacement {
     #[must_use]
     pub fn aliases(&self) -> &[PlacedAlias] {
         &self.aliases
+    }
+
+    /// Whether `other` places the document alike, except that a declaration an alias names
+    /// may lie elsewhere in its source: an edit above it moves it.
+    #[must_use]
+    pub fn agrees_beside_alias_places(&self, other: &Self) -> bool {
+        let Self {
+            origin,
+            unit,
+            identity_path,
+            identity_anchors,
+            scoped_identity_anchors,
+            module,
+            module_path,
+            aliases,
+            logical_declarations,
+            rust_replaced_scopes,
+        } = self;
+        *origin == other.origin
+            && *unit == other.unit
+            && *identity_path == other.identity_path
+            && *identity_anchors == other.identity_anchors
+            && *scoped_identity_anchors == other.scoped_identity_anchors
+            && *module == other.module
+            && *module_path == other.module_path
+            && *logical_declarations == other.logical_declarations
+            && *rust_replaced_scopes == other.rust_replaced_scopes
+            && aliases.len() == other.aliases.len()
+            && aliases
+                .iter()
+                .zip(&other.aliases)
+                .all(|(alias, other)| alias.agrees_beside_place(other))
     }
 
     /// Number of additional export alias declarations.

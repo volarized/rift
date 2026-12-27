@@ -157,10 +157,33 @@ impl<'input> PackageFiles<'input> {
         Self::from_sources(input.files(), input.context_sources(), input.build_paths())
     }
 
+    /// The files of `input`, whose configurations were read as `resolution`.
+    pub(crate) fn configured(
+        input: &ModulePlacementInput<'input>,
+        resolution: ResolutionModes,
+    ) -> Self {
+        Self::of(
+            input.files(),
+            input.context_sources(),
+            input.build_paths(),
+            resolution,
+        )
+    }
+
     fn from_sources(
         sources: &[PackageSource<'input>],
         context: &[PackageSource<'input>],
         observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
+    ) -> Self {
+        let resolution = ResolutionModes::captured(sources.iter().chain(context).copied());
+        Self::of(sources, context, observed, resolution)
+    }
+
+    fn of(
+        sources: &[PackageSource<'input>],
+        context: &[PackageSource<'input>],
+        observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
+        resolution: ResolutionModes,
     ) -> Self {
         Self {
             captured: sources
@@ -181,7 +204,7 @@ impl<'input> PackageFiles<'input> {
                 .map(|source| (source.path().as_str(), source.text()))
                 .collect(),
             observed,
-            resolution: ResolutionModes::captured(sources.iter().chain(context).copied()),
+            resolution,
         }
     }
 

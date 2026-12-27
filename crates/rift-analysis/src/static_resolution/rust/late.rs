@@ -14,7 +14,7 @@ use rift_syntax::{ByteRange, ShippedLanguage, StaticCall, StaticReference};
 
 use super::super::occurrence_rows::{PRIMARY_ROWS_HEADER, PrimaryRows, hidden_usage_charge};
 use super::super::replay::lookups::{Answering, Cell, Key, Row, TableName, record_answer};
-use super::super::replay::{MovedModule, following_rows};
+use super::super::replay::{MovedTarget, following_rows};
 use super::super::{ExternalOccurrence, File, Index, StaticResolution, Target, Work};
 use super::path_cells;
 use crate::analyzer::module::RustConfigurations;
@@ -81,7 +81,7 @@ pub(in crate::static_resolution) struct RustLate {
     unit: SourceUnitId,
     /// The stages with rows, in their order.
     rows: Vec<(RustStage, PrimaryRows)>,
-    external: Vec<ExternalOccurrence>,
+    external: Arc<Vec<ExternalOccurrence>>,
     /// Call sites the extern bindings gave a target after they were counted without one.
     recovered: BTreeSet<ByteRange>,
     pattern_locals: BTreeSet<SymbolAddress>,
@@ -96,11 +96,11 @@ impl RustLate {
         self.used
     }
 
-    /// These results with the present places of the modules that `moved`; `None` when no row
-    /// names one.
+    /// These results with the present places of the declarations that `moved`; `None` when
+    /// no row names one.
     pub(in crate::static_resolution) fn following(
         &self,
-        moved: &[MovedModule<'_>],
+        moved: &[MovedTarget<'_>],
     ) -> Option<Self> {
         let mut follows = false;
         let mut rows = Vec::with_capacity(self.rows.len());
@@ -112,7 +112,7 @@ impl RustLate {
         follows.then(|| Self {
             unit: self.unit.clone(),
             rows,
-            external: self.external.clone(),
+            external: std::sync::Arc::clone(&self.external),
             recovered: self.recovered.clone(),
             pattern_locals: self.pattern_locals.clone(),
             omitted: self.omitted.clone(),
@@ -251,7 +251,7 @@ impl<'source> Index<'source> {
             RustLibraryRoot(self.files.0.values().find_map(|file| {
                 Some(Target {
                     file: file.document,
-                    symbol: file.rust_library_root?,
+                    symbol: file.library_root()?,
                 })
             }))
         })
@@ -313,7 +313,7 @@ impl<'source> Index<'source> {
         let mut late = RustLate {
             unit: file.document.placement.unit().clone(),
             rows: stages.0,
-            external: std::mem::take(&mut apart.external),
+            external: Arc::new(apart.external.take_unsealed()),
             recovered,
             pattern_locals: std::mem::take(&mut apart.rust_pattern_locals),
             omitted: std::mem::take(&mut apart.omitted),
@@ -321,7 +321,6 @@ impl<'source> Index<'source> {
             used: work.used,
             bytes: 0,
         };
-        late.external.shrink_to_fit();
         late.bytes = late.measure();
         late
     }
@@ -346,7 +345,7 @@ impl StaticResolution {
         let start = (self.occurrences.len(), self.external.len());
         let aliases = self.append_rust_stage(late, RustStage::ExternAliases);
         for late in late {
-            self.external.extend_from_slice(&late.external);
+            self.external.append_shared(&late.external);
         }
         self.rust_extern_alias_start =
             (aliases.is_some() || self.external.len() != start.1).then_some(start);

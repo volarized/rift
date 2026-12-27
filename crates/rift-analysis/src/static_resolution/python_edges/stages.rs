@@ -5,6 +5,7 @@
 //! row of the next one.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::vec::IntoIter;
 
 use rift_core::SourceUnitId;
@@ -74,7 +75,8 @@ pub(crate) struct PythonPasses {
     unit: SourceUnitId,
     steps: IntoIter<PythonStep>,
     rows: IntoIter<StaticOccurrence>,
-    external: IntoIter<ExternalOccurrence>,
+    /// The external rows of each step that has any.
+    external: IntoIter<Arc<Vec<ExternalOccurrence>>>,
 }
 
 impl PythonPasses {
@@ -82,7 +84,7 @@ impl PythonPasses {
         unit: SourceUnitId,
         steps: Vec<PythonStep>,
         rows: Vec<StaticOccurrence>,
-        external: Vec<ExternalOccurrence>,
+        external: Vec<Arc<Vec<ExternalOccurrence>>>,
     ) -> Self {
         Self {
             unit,
@@ -100,7 +102,7 @@ impl PythonPasses {
         self.rows.as_slice()
     }
 
-    pub(in crate::static_resolution) fn external(&self) -> &[ExternalOccurrence] {
+    pub(in crate::static_resolution) fn external(&self) -> &[Arc<Vec<ExternalOccurrence>>] {
         self.external.as_slice()
     }
 
@@ -149,23 +151,26 @@ impl PythonPass<'_> {
 struct Stages {
     steps: Vec<PythonStep>,
     rows: Vec<StaticOccurrence>,
-    external: Vec<ExternalOccurrence>,
+    external: Vec<Arc<Vec<ExternalOccurrence>>>,
 }
 
 impl Stages {
     /// Takes what the passes since the last call left in `apart` as the step of `stage`.
     fn close(&mut self, stage: PythonStage, apart: &mut StaticResolution) {
-        let (rows, external) = (self.rows.len(), self.external.len());
+        let rows = self.rows.len();
+        let external = std::mem::take(&mut apart.external).into_unsealed();
         self.rows
             .append(&mut std::mem::take(&mut apart.occurrences).into_unsealed());
-        self.external.append(&mut apart.external);
         let step = PythonStep {
             stage,
             rows: self.rows.len() - rows,
-            external: self.external.len() - external,
+            external: external.len(),
             unresolved: std::mem::take(&mut apart.unresolved_sites),
             omitted: std::mem::take(&mut apart.omitted).into_iter().collect(),
         };
+        if !external.is_empty() {
+            self.external.push(Arc::new(external));
+        }
         // A deferred reference pass takes its turn even when it adds nothing.
         let empty =
             step.rows == 0 && step.external == 0 && step.unresolved == 0 && step.omitted.is_empty();
@@ -440,8 +445,11 @@ impl StaticResolution {
         };
         self.occurrences
             .extend(passes.rows.by_ref().take(step.rows));
-        self.external
-            .extend(passes.external.by_ref().take(step.external));
+        if step.external > 0
+            && let Some(rows) = passes.external.next()
+        {
+            self.external.append_shared(&rows);
+        }
         if stage == PythonStage::ExternalReferences {
             self.unresolved_sites = self.unresolved_sites.saturating_sub(step.external);
         }

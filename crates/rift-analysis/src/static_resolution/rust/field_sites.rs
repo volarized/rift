@@ -116,10 +116,8 @@ impl<'source> Namespaces<'source> {
             .filter(|target| RustSymbolKind::Enum.matches(target.symbol.kind))?;
         let mut variant = self.key_path(enumeration)?;
         variant.push(name.clone());
-        self.values
-            .get(&variant)
-            .copied()
-            .flatten()
+        self.item(TableName::Values, &variant)
+            .target()
             .filter(|target| {
                 RustSymbolKind::Variant.matches(target.symbol.kind) && self.available(*target)
             })

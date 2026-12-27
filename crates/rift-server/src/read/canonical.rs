@@ -113,7 +113,8 @@ impl LocalSymbolViewInput {
     /// Projects selected symbols and their complete commit timelines.
     ///
     /// # Errors
-    /// Refuses unavailable history, incomplete timelines, and graph admission failures.
+    /// Refuses unavailable history, a current tree whose selected commits the store does not
+    /// hold yet, incomplete timelines, and graph admission failures.
     pub fn project_history(
         &self,
         reads: &ReadService,
@@ -145,6 +146,12 @@ impl LocalSymbolViewInput {
             }
         }
         let mut timelines = reads.symbol_timelines()?;
+        // A commit made after the caller's wait leaves the timelines without their start.
+        if reads.revision.is_none()
+            && let Some(stored) = reads.stored_history()
+        {
+            stored.require_ready(&stored.connect()?, reads.index().root())?;
+        }
         for (identity, symbol) in self.material.index.objects() {
             check_graph_projection(cancellation, deadline)?;
             let id = SymbolAddress::parse(identity.as_str())?;

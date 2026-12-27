@@ -6,7 +6,7 @@ use super::{
     folder_path, manifest_directory,
 };
 use crate::PackageSource;
-use rift_syntax::{EcmaScriptExtension, EcmaScriptWellKnownName};
+use rift_syntax::{EcmaScriptExtension, EcmaScriptWellKnownName, ShippedLanguage};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -269,9 +269,44 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
     None
 }
 
+/// The sources that can state a package manifest or a compiler configuration, in their order.
+pub(crate) fn configuration_sources<'a>(
+    sources: impl Iterator<Item = PackageSource<'a>>,
+) -> Vec<PackageSource<'a>> {
+    let mut extensions = BTreeMap::new();
+    sources
+        .filter(|source| {
+            let path = source.path().as_str();
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+            *extensions
+                .entry(extension)
+                .or_insert_with(|| extension.is_none_or(can_configure))
+        })
+        .collect()
+}
+
+/// Whether a file with this extension can state a package manifest or a compiler
+/// configuration. A source file states neither, so no `extends` reaches one.
+fn can_configure(extension: &str) -> bool {
+    let language = rift_syntax::registry::provider_for_extension(extension)
+        .and_then(|provider| ShippedLanguage::of(provider.language()));
+    !language.is_some_and(|language| {
+        language.is_ecmascript()
+            || matches!(
+                language,
+                ShippedLanguage::Rust
+                    | ShippedLanguage::Python
+                    | ShippedLanguage::Java
+                    | ShippedLanguage::Kotlin
+                    | ShippedLanguage::KotlinScript
+            )
+    })
+}
+
 impl ResolutionModes {
     pub(crate) fn captured<'a>(sources: impl Iterator<Item = PackageSource<'a>>) -> Self {
-        let sources = sources.collect::<Vec<_>>();
+        let sources = configuration_sources(sources);
         let configs = sources
             .iter()
             .map(|source| (source.path().as_str(), source.text()))

@@ -8,6 +8,7 @@ use rift_protocol::identity::SymbolAddress;
 use rift_provider::NormalizedTarget;
 
 use super::{OccurrenceRows, PRIMARY_ROWS_HEADER, StaticOccurrence};
+use crate::static_resolution::ExternalOccurrence;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Position {
@@ -16,7 +17,7 @@ struct Position {
 }
 
 impl Position {
-    fn row(self, rows: &OccurrenceRows) -> &StaticOccurrence {
+    fn row<T>(self, rows: &OccurrenceRows<T>) -> &T {
         let chunk = self.chunk as usize;
         if chunk == rows.chunks.len() {
             &rows.open[self.local as usize]
@@ -26,32 +27,48 @@ impl Position {
     }
 }
 
-fn target(row: &StaticOccurrence) -> Option<&SymbolAddress> {
-    match &row.target {
-        NormalizedTarget::Symbol(symbol) if row.is_usage() => Some(symbol),
-        _ => None,
+/// A row that can be a usage of a declaration.
+pub(crate) trait UsageRow {
+    /// The declaration a usage names.
+    fn usage_target(&self) -> Option<&SymbolAddress>;
+}
+
+impl UsageRow for StaticOccurrence {
+    fn usage_target(&self) -> Option<&SymbolAddress> {
+        match &self.target {
+            NormalizedTarget::Symbol(symbol) if self.is_usage() => Some(symbol),
+            _ => None,
+        }
     }
 }
 
-#[derive(Default, Debug)]
-pub(crate) struct UsageOrder {
-    positions: Positions,
+impl UsageRow for ExternalOccurrence {
+    fn usage_target(&self) -> Option<&SymbolAddress> {
+        Some(&self.target)
+    }
 }
 
 #[derive(Debug)]
-enum Positions {
+pub(crate) struct UsageOrder<T = StaticOccurrence> {
+    positions: Positions<T>,
+}
+
+impl<T> Default for UsageOrder<T> {
+    fn default() -> Self {
+        Self {
+            positions: Positions::Flat(Vec::new()),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Positions<T> {
     Flat(Vec<usize>),
     Chunked {
-        chunks: Box<[Weak<Vec<StaticOccurrence>>]>,
+        chunks: Box<[Weak<Vec<T>>]>,
         tail: bool,
         sorted: Vec<Position>,
     },
-}
-
-impl Default for Positions {
-    fn default() -> Self {
-        Self::Flat(Vec::new())
-    }
 }
 
 fn sort<T: Ord + Send>(values: &mut [T]) {
@@ -64,20 +81,20 @@ fn sort<T: Ord + Send>(values: &mut [T]) {
     values.sort_unstable();
 }
 
-fn keyed_chunk<'rows>(
-    rows: &'rows [StaticOccurrence],
+fn keyed_chunk<'rows, T: UsageRow>(
+    rows: &'rows [T],
     chunk: usize,
     selected: &mut Vec<(&'rows SymbolAddress, Position)>,
 ) {
     let chunk = u32::try_from(chunk).expect("checked chunk count");
     selected.extend(rows.iter().enumerate().filter_map(|(local, row)| {
         let local = u32::try_from(local).expect("checked chunk length");
-        Some((target(row)?, Position { chunk, local }))
+        Some((row.usage_target()?, Position { chunk, local }))
     }));
 }
 
-impl UsageOrder {
-    pub(crate) fn build(rows: &OccurrenceRows, previous: Option<&Arc<Self>>) -> Arc<Self> {
+impl<T: UsageRow> UsageOrder<T> {
+    pub(crate) fn build(rows: &OccurrenceRows<T>, previous: Option<&Arc<Self>>) -> Arc<Self> {
         if usize::BITS < 64
             || rows.chunks.is_empty()
             || u32::try_from(rows.chunks.len()).is_err()
@@ -90,7 +107,7 @@ impl UsageOrder {
             let mut keyed = rows
                 .iter()
                 .enumerate()
-                .filter_map(|(i, row)| Some((target(row)?, i)))
+                .filter_map(|(i, row)| Some((row.usage_target()?, i)))
                 .collect::<Vec<_>>();
             sort(&mut keyed);
             return Arc::new(Self {
@@ -132,7 +149,7 @@ impl UsageOrder {
         )
     }
 
-    fn chunked(rows: &OccurrenceRows, sorted: Vec<Position>) -> Arc<Self> {
+    fn chunked(rows: &OccurrenceRows<T>, sorted: Vec<Position>) -> Arc<Self> {
         Arc::new(Self {
             positions: Positions::Chunked {
                 chunks: rows
@@ -148,12 +165,12 @@ impl UsageOrder {
 
     pub(crate) fn for_target<'rows>(
         &'rows self,
-        rows: &'rows OccurrenceRows,
+        rows: &'rows OccurrenceRows<T>,
         wanted: &SymbolAddress,
-    ) -> impl Iterator<Item = &'rows StaticOccurrence> {
-        fn selected<T>(
-            sorted: &[T],
-            key: impl Fn(&T) -> std::cmp::Ordering,
+    ) -> impl DoubleEndedIterator<Item = &'rows T> {
+        fn selected<P>(
+            sorted: &[P],
+            key: impl Fn(&P) -> std::cmp::Ordering,
         ) -> std::ops::Range<usize> {
             let start = sorted.partition_point(|row| key(row).is_lt());
             let end = start + sorted[start..].partition_point(|row| key(row).is_eq());
@@ -161,12 +178,14 @@ impl UsageOrder {
         }
         let range = match &self.positions {
             Positions::Flat(sorted) => selected(sorted, |i| {
-                target(&rows[*i])
+                rows[*i]
+                    .usage_target()
                     .expect("indexed canonical usage")
                     .cmp(wanted)
             }),
             Positions::Chunked { sorted, .. } => selected(sorted, |p| {
-                target(p.row(rows))
+                p.row(rows)
+                    .usage_target()
                     .expect("indexed canonical usage")
                     .cmp(wanted)
             }),
@@ -176,8 +195,10 @@ impl UsageOrder {
             Positions::Chunked { sorted, .. } => sorted[i].row(rows),
         })
     }
+}
 
-    pub(crate) fn retained_size<T: GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+impl<T> UsageOrder<T> {
+    pub(crate) fn retained_size<S: GetSizeTracker>(&self, mut tracker: S) -> (usize, S) {
         match &self.positions {
             Positions::Flat(sorted) => (
                 sorted.capacity().saturating_mul(size_of::<usize>()),
@@ -203,7 +224,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn between(old: &[Weak<Vec<StaticOccurrence>>], rows: &OccurrenceRows) -> Option<Self> {
+    fn between<T>(old: &[Weak<Vec<T>>], rows: &OccurrenceRows<T>) -> Option<Self> {
         let mut current = HashMap::with_capacity(rows.chunks.len());
         for (ordinal, chunk) in rows.chunks.iter().enumerate() {
             if current
@@ -238,7 +259,7 @@ impl Layout {
         })
     }
 
-    fn update(&self, rows: &OccurrenceRows, old: &[Position]) -> Vec<Position> {
+    fn update<T: UsageRow>(&self, rows: &OccurrenceRows<T>, old: &[Position]) -> Vec<Position> {
         let held = old
             .iter()
             .filter_map(|prior| {
@@ -279,7 +300,9 @@ impl Layout {
         for item in changed {
             let precedes = |pos: &Position| {
                 (
-                    target(pos.row(rows)).expect("carried canonical usage"),
+                    pos.row(rows)
+                        .usage_target()
+                        .expect("carried canonical usage"),
                     *pos,
                 ) < item
             };

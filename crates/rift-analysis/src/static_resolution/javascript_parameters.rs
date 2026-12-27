@@ -429,7 +429,7 @@ impl<'source> Index<'source> {
         let parameter = parameters.get(name)?.get(&binding.name)?;
         let site = parameter.site;
         let owner = file.qualified_target(parameter.symbol.container.as_deref()?)?;
-        let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+        let scopes = self.javascript.scopes_of(file)?;
         if site.function != binding.scope
             || !owner.symbol.item_range.encloses(site.function)
             || parameter.symbol.container.as_deref() != Some(owner.symbol.qualified_name.as_str())

@@ -1761,7 +1761,7 @@ fn resolution_from_parsed(
     parsed: &[ParsedSource],
     pass: Pass<'_>,
 ) -> StaticResolution {
-    resolution_with_contents(language, sources, metadata, parsed, &[], pass)
+    resolution_with_contents(language, sources, metadata, parsed, &[], None, pass).1
 }
 
 fn selected_sources<'source>(
@@ -1790,15 +1790,18 @@ fn selected_sources<'source>(
 
 /// Resolves `parsed` as `resolution_from_parsed` does, with the replay content of each
 /// document taken from `contents` at its index. A shared content must hold the source text
-/// beside it, as a captured publication shares its text with the replay.
+/// beside it, as a captured publication shares its text with the replay. The placements are
+/// shared too: without its earlier placement an edited file counts as one whose rows differ.
+/// The graph continues that of `earlier`, and is returned for the next publication.
 fn resolution_with_contents(
     language: &str,
     sources: &[(&str, &str)],
     metadata: &[(&str, &str)],
     parsed: &[ParsedSource],
     contents: &[Option<&std::sync::Arc<String>>],
+    earlier: Option<&WorkspaceSemantics>,
     pass: Pass<'_>,
-) -> StaticResolution {
+) -> (WorkspaceSemantics, StaticResolution) {
     let language = Language::from_identity_segment(language).expect("fixture language");
     let metadata_paths = metadata
         .iter()
@@ -1864,31 +1867,38 @@ fn resolution_with_contents(
                 .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
         }
     }
-    let graph = WorkspaceSemantics::build_facts_placed(&placed, 7, None).expect("graph");
-    let documents = placed
+    let earlier = earlier.map(WorkspaceSemantics::graph);
+    let revision = earlier.map_or(7, |graph| graph.index_revision().get() + 1);
+    let semantics = WorkspaceSemantics::build_facts_placed(&placed, revision, earlier)
+        .expect("graph")
+        .semantics;
+    let placements = placed
+        .into_iter()
+        .map(|placed| std::sync::Arc::new(placed.placement))
+        .collect::<Vec<_>>();
+    let documents = placements
         .iter()
         .zip(&selected)
         .zip(parsed)
         .enumerate()
         .map(
-            |(index, ((placed, source), (_, facts, text)))| StaticSource {
+            |(index, ((placement, source), (_, facts, text)))| StaticSource {
                 path: source.path,
                 source: source.source,
                 facts: source.syntax,
                 captured: None,
                 replay_facts: Some(facts),
                 replay_content: contents.get(index).copied().unwrap_or(Some(text)),
-                replay_placement: None,
-                placement: &placed.placement,
+                replay_placement: Some(placement),
+                placement,
                 capture_identity: None,
                 identity: source.identity.clone(),
             },
         )
         .collect::<Vec<_>>();
-    project_targets(
-        pass(graph.semantics.graph(), &documents, &input),
-        graph.semantics.graph(),
-    )
+    let resolution = pass(semantics.graph(), &documents, &input);
+    let resolution = project_targets(resolution, semantics.graph());
+    (semantics, resolution)
 }
 
 /// Rebuilding the rows drops the primary rows a replay holds weakly, so rows that need no
@@ -1921,13 +1931,15 @@ fn project_targets(
 }
 
 /// Resolves Rust sources whose replay content is the shared text beside each path, reusing
-/// `previous`, as a captured publication resolves them.
+/// `previous`, the graph and the replay of the earlier publication, as a captured publication
+/// resolves them.
 fn resolve_rust_shared(
     texts: &[(&str, std::sync::Arc<String>)],
     parsed: &[ParsedSource],
     manifest: (&str, &'static str),
-    previous: Option<&super::StaticReplay>,
-) -> StaticResolution {
+    previous: Option<(&WorkspaceSemantics, &super::StaticReplay)>,
+) -> (WorkspaceSemantics, StaticResolution) {
+    let (earlier, previous) = previous.unzip();
     let sources = texts
         .iter()
         .map(|(path, text)| (*path, text.as_str()))
@@ -1939,6 +1951,7 @@ fn resolve_rust_shared(
         &[manifest],
         parsed,
         &contents,
+        earlier,
         &|graph, documents, namespace| {
             super::resolve_reusing(graph, documents, &[], namespace, previous)
         },
@@ -3025,7 +3038,7 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
                     namespace,
                     |index, work, resolution| {
                         let succession = previous
-                            .map(|previous: &super::StaticReplay| previous.succession(index))
+                            .map(|previous: &super::StaticReplay| previous.succession(index, &[]))
                             .unwrap_or_default();
                         let mut replay = super::replay::Replay::new(
                             index,
@@ -3074,10 +3087,11 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
     assert_eq!(format!("{recreated:?}"), format!("{cold:?}"));
 }
 
-/// The answers of the Rust tables count toward the budget, and the ones an evicted pass asked
-/// for go with it.
+/// The answers of the Rust tables count toward the budget. The ones an evicted pass asked for
+/// go with it, and when all of them leave no room those of single tables go instead of the
+/// passes, until there is room again.
 #[test]
-fn a_full_budget_evicts_passes_with_their_answers() {
+fn a_full_budget_evicts_passes_with_their_answers_or_gives_the_answers_up() {
     const MANIFEST: (&str, &str) = (
         "Cargo.toml",
         "[package]\nname = 'budget'\nversion = '0.1.0'\n",
@@ -3115,7 +3129,7 @@ fn a_full_budget_evicts_passes_with_their_answers() {
                     namespace,
                     |index, work, resolution| {
                         let succession = previous
-                            .map(|previous| previous.succession(index))
+                            .map(|previous| previous.succession(index, &[]))
                             .unwrap_or_default();
                         let mut replay = super::replay::Replay::new(
                             index,
@@ -3146,20 +3160,24 @@ fn a_full_budget_evicts_passes_with_their_answers() {
     assert!(held.holds_rust_answers());
     assert!(held_passes + held_answers + held_base <= maximum);
     assert!(held_passes > passes / 10, "{held_passes} of {passes} bytes");
-    assert!(held.held_passes() > 0);
     let (warm, _) = run(Some(&held), maximum);
     assert_eq!(warm, cold);
 
-    // The budget holds as well when the answers alone leave no room.
+    // The answers alone leave no room.
     let maximum = base + answers - 1;
-    let mut held = full;
-    for _ in 0..2 {
-        let (without, next) = run(Some(&held), maximum);
-        assert_eq!(without, cold);
-        let charges = next.charges();
-        assert!(charges.0 + charges.1 + charges.2 <= maximum, "{charges:?}");
-        held = next;
-    }
+    let (without, held) = run(Some(&full), maximum);
+    assert_eq!(without, cold);
+    assert!(!held.holds_rust_answers());
+    assert!(held.held_passes() > 0);
+    let (warm, held) = run(Some(&held), maximum);
+    assert_eq!(warm, cold);
+    assert!(!held.holds_rust_answers());
+    assert!(held.held_passes() > 0);
+
+    let (warm, held) = run(Some(&held), usize::MAX);
+    assert_eq!(warm, cold);
+    assert!(held.holds_rust_answers());
+    assert_eq!(held.charges().1, answers);
 }
 
 #[test]

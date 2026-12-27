@@ -5,7 +5,9 @@ use rift_syntax::SyntaxFacts;
 use crate::analyzer::module::{CargoManifests, CargoTarget};
 
 use super::PRIMARY_ROWS_HEADER;
-use super::{Entry, GraphRead, Primary, RustContext, Source, StaticReplay};
+use super::{
+    Entry, ExternalOccurrence, GraphRead, Overlaid, Primary, RustContext, Source, StaticReplay,
+};
 
 impl StaticReplay {
     #[expect(
@@ -22,6 +24,10 @@ impl StaticReplay {
                 0
             }
         });
+        let (overlaid, tracker) = match &self.overlaid {
+            Some(overlaid) => overlaid.retained_size(tracker),
+            None => (0, tracker),
+        };
         let (sources, tracker) =
             retained_map_material(&self.sources, tracker, |source, tracker| match source {
                 Some(source) => retained_arc_material(source, tracker, Source::retained_size),
@@ -96,8 +102,16 @@ impl StaticReplay {
                     tracker,
                     super::StatedRows::retained_size,
                 );
+                let (aliases, tracker) = retained_arc_material(
+                    &modules.aliases,
+                    tracker,
+                    super::AliasRows::retained_size,
+                );
                 (
-                    selection.saturating_add(targets).saturating_add(stated),
+                    selection
+                        .saturating_add(targets)
+                        .saturating_add(stated)
+                        .saturating_add(aliases),
                     tracker,
                 )
             }
@@ -126,6 +140,7 @@ impl StaticReplay {
         let (portable, tracker) = self.portable_contexts_size(tracker);
         (
             sources
+                .saturating_add(overlaid)
                 .saturating_add(entries)
                 .saturating_add(javascript)
                 .saturating_add(rust)
@@ -135,6 +150,11 @@ impl StaticReplay {
                 .saturating_add(modules)
                 .saturating_add(paths)
                 .saturating_add(graph_reads)
+                .saturating_add(
+                    self.manifests
+                        .as_ref()
+                        .map_or(0, super::HeldManifests::bytes),
+                )
                 .saturating_add(self.askers.bytes())
                 .saturating_add(self.answers.bytes())
                 .saturating_add(self.python.as_ref().map_or(0, |python| python.bytes()))
@@ -162,6 +182,25 @@ impl StaticReplay {
                     });
                 (bytes.saturating_add(held), tracker)
             })
+    }
+}
+
+impl Overlaid {
+    fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (moved, tracker) = self.moved.get_heap_size_with_tracker(tracker);
+        self.rows.iter().fold(
+            (moved.saturating_add(vec_bytes(&self.rows)), tracker),
+            |(bytes, tracker), rows| {
+                let (rows, tracker) = retained_arc_material(rows, tracker, |rows, tracker| {
+                    rows.iter()
+                        .fold((vec_bytes(rows), tracker), |(bytes, tracker), row| {
+                            let (row, tracker) = row.retained_heap(tracker);
+                            (bytes.saturating_add(row), tracker)
+                        })
+                });
+                (bytes.saturating_add(rows), tracker)
+            },
+        )
     }
 }
 
@@ -316,6 +355,17 @@ impl GraphRead {
     }
 }
 
+fn external_rows<T: GetSizeTracker>(rows: &Vec<ExternalOccurrence>, tracker: T) -> (usize, T) {
+    rows.iter()
+        .fold((vec_bytes(rows), tracker), |(bytes, tracker), row| {
+            let (target, tracker) = row.target.get_heap_size_with_tracker(tracker);
+            let (source, tracker) = row.binding.get_heap_size_with_tracker(tracker);
+            let (from, tracker) = row.edge_from.get_heap_size_with_tracker(tracker);
+            let row = target.saturating_add(source).saturating_add(from);
+            (bytes.saturating_add(row), tracker)
+        })
+}
+
 impl Primary {
     fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (mut bytes, mut tracker) = self.occurrences.retained_size(tracker);
@@ -332,32 +382,21 @@ impl Primary {
         let later = self.python.as_ref();
         let ecmascript = self.ecmascript.as_ref();
         bytes = bytes
-            .saturating_add(vec_bytes(&self.external))
             .saturating_add(later.map_or(0, |later| {
                 later.steps.iter().fold(
                     vec_bytes(&later.steps).saturating_add(vec_bytes(&later.external)),
                     |bytes, step| bytes.saturating_add(step.heap_bytes()),
                 )
             }))
-            .saturating_add(ecmascript.map_or(0, |later| {
-                vec_bytes(&later.steps).saturating_add(vec_bytes(&later.external))
-            }));
+            .saturating_add(ecmascript.map_or(0, |later| vec_bytes(&later.steps)));
         let (patterns, next) = self.rust_pattern_locals.get_heap_size_with_tracker(tracker);
         bytes = bytes.saturating_add(patterns);
         tracker = next;
-        for occurrence in self
-            .external
-            .iter()
-            .chain(later.into_iter().flat_map(|later| &later.external))
-            .chain(ecmascript.into_iter().flat_map(|later| &later.external))
-        {
-            let (target, next) = occurrence.target.get_heap_size_with_tracker(tracker);
-            let (source, next) = occurrence.binding.get_heap_size_with_tracker(next);
-            let (from, next) = occurrence.edge_from.get_heap_size_with_tracker(next);
-            bytes = bytes
-                .saturating_add(target)
-                .saturating_add(source)
-                .saturating_add(from);
+        let external = later.into_iter().flat_map(|later| &later.external);
+        let ecmascript = ecmascript.map(|later| &later.external);
+        for rows in external.chain(ecmascript).chain([&self.external]) {
+            let (external, next) = retained_arc_material(rows, tracker, external_rows);
+            bytes = bytes.saturating_add(external);
             tracker = next;
         }
         let external_references = self.external_references.as_ref().map_or(0, vec_bytes);

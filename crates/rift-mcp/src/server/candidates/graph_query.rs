@@ -25,7 +25,7 @@ mod installed;
 mod inventory_tests;
 pub(crate) mod retrieval;
 
-use super::super::RequestDeadline;
+use super::super::{RequestDeadline, StoreRead};
 use edges::AcquiredAdjacency;
 pub(crate) use edges::EngineInventoryCache;
 
@@ -237,20 +237,25 @@ impl RiftMcp {
     > {
         let text = params.query.clone();
         let released = !params.context.is_local();
-        let (addresses, history) = tokio::time::timeout_at(
+        let (addresses, read) = tokio::time::timeout_at(
             deadline.at(),
             self.lanes.read.run("graph query parse", move || {
-                let history = GraphQuery::parse(&text, &limits)?
-                    .history_selection()
-                    .is_some();
-                Ok((GraphQuery::symbol_addresses(&text, &limits)?, history))
+                let query = GraphQuery::parse(&text, &limits)?;
+                let read = if query.history_selection().is_some() {
+                    StoreRead::History
+                } else if query.retrieval_requests().is_empty() {
+                    StoreRead::Unread
+                } else {
+                    StoreRead::Rows
+                };
+                Ok((GraphQuery::symbol_addresses(&text, &limits)?, read))
             }),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
-        let resolved = self.graph_workspace(params, history, deadline).await?;
-        if released && history {
+        let resolved = self.graph_workspace(params, read, deadline).await?;
+        if released && read == StoreRead::History {
             return Ok(Err(SearchUnavailable::Unavailable {
                 reason: SymbolUnavailableReason::NoResultsFound,
                 view: None,
@@ -333,15 +338,11 @@ impl RiftMcp {
     async fn graph_workspace(
         &self,
         params: &QueryParams,
-        history: bool,
+        read: StoreRead,
         deadline: RequestDeadline,
     ) -> Result<super::super::ResolvedWorkspace, ToolFailure> {
         let resolved = self
-            .published_workspace(
-                super::super::wire::ErrorPhase::Read,
-                deadline,
-                crate::server::HistoryRead::of(history),
-            )
+            .published_workspace(super::super::wire::ErrorPhase::Read, deadline, read)
             .await?;
         let mut resolved = self.with_known_dependency_context(resolved, deadline).await;
         if let Some(revision) = params
@@ -362,6 +363,16 @@ impl RiftMcp {
             resolved.published = Arc::new(resolved.published.at_reads(reads));
             resolved.stale = None;
             resolved.current_tree_refusal = None;
+        }
+        // The wait for the dependency context can return another publication, so the store is
+        // attached to the reads this query keeps.
+        if read == StoreRead::History
+            && let Some(history) = &self.history
+        {
+            resolved
+                .published
+                .reads
+                .attach_history_store(history.stored());
         }
         Ok(resolved)
     }
@@ -1730,7 +1741,7 @@ mod tests {
             .published_workspace(
                 super::super::super::wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await
             .map_err(|failure| format!("{failure:?}"))?;

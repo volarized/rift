@@ -193,6 +193,40 @@ fn rust_type_aliases_written_twice_are_compared_once() {
     assert!(calls(&result, "#S/go"), "{result:?}");
 }
 
+/// Each import is found by its place in the file, not among all the others.
+#[test]
+fn rust_imports_charge_work_in_proportion_to_their_file() {
+    let pass = |imports: usize| {
+        let mut source = "pub mod m { pub struct One; }\n".to_owned();
+        for import in 0..imports {
+            writeln!(
+                source,
+                "use crate::m::One as N{import};\nuse absent::a::B{import};"
+            )
+            .expect("source");
+        }
+        let used = Cell::new(0);
+        let result = resolution_by(
+            "rust",
+            &[("src/lib.rs", source.as_str())],
+            &[CARGO],
+            &|graph, documents, input| {
+                resolve_by(graph, (documents, &[]), input, |index, work, resolution| {
+                    index.resolve_files(work, resolution);
+                    used.set(work.used);
+                })
+            },
+        );
+        let found = result.occurrences.iter().filter(|occurrence| {
+            occurrence.role == ReferenceRole::Import && target(occurrence).ends_with("One")
+        });
+        assert!(found.count() >= imports, "{result:?}");
+        used.get()
+    };
+    let (small, large) = (pass(50), pass(200));
+    assert!(large < small * 6, "{large} is not in proportion to {small}");
+}
+
 fn python_work(source: &str) -> usize {
     most_work(
         ("python", "main.py", source),

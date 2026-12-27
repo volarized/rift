@@ -219,7 +219,7 @@ impl<'source> Index<'source> {
         position: u64,
         work: &mut Work,
     ) -> Option<(Target<'source>, MemberMode)> {
-        let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+        let scopes = self.javascript.scopes_of(file)?;
         let symbol = scopes.class(file, position, position.checked_add(1)?)?;
         let class = Target {
             file: file.document,
@@ -309,7 +309,7 @@ impl<'source> Index<'source> {
             }
         }
         let (function, object) = holder?;
-        let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+        let scopes = self.javascript.scopes_of(file)?;
         if scopes
             .functions
             .resolve(position, position.checked_add(1)?)

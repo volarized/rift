@@ -25,6 +25,17 @@ pub struct ModuleTree<'input> {
     pub base: &'input crate::WorkspaceSemantics,
 }
 
+/// The publications the static resolution of an overlay's whole tree follows.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlaidResolution<'input> {
+    /// The publication of the base, which the build is built after. It answers for every
+    /// file the overlay does not.
+    pub base: &'input crate::WorkspaceSemantics,
+    /// The resolution of an earlier build of the overlay. The build takes over its recorded
+    /// passes in place of the base's when it lies over the same base.
+    pub earlier: Option<&'input crate::WorkspaceSemantics>,
+}
+
 /// Captured namespace, selected sources, and metadata used to place logical declarations.
 #[derive(Debug, Clone, Copy)]
 pub struct ModulePlacementInput<'input> {
@@ -45,9 +56,13 @@ pub struct ModulePlacementInput<'input> {
     build_paths:
         Option<&'input BTreeMap<rift_protocol::read::ProjectPath, Option<ArchiveMemberKind>>>,
     resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
+    overlaid: Option<OverlaidResolution<'input>>,
     module_preparation: Option<&'input crate::WorkspaceSemantics>,
     cargo_manifests: Option<&'input Arc<CargoManifests>>,
     tree: Option<ModuleTree<'input>>,
+    /// The bytes the recorded passes may take, where a test leaves them less room.
+    #[cfg(test)]
+    retained_bytes_max: Option<usize>,
 }
 
 impl<'input> ModulePlacementInput<'input> {
@@ -74,9 +89,12 @@ impl<'input> ModulePlacementInput<'input> {
             dependencies: input.dependencies,
             build_paths: input.build_paths,
             resolution_paths: None,
+            overlaid: None,
             module_preparation: None,
             cargo_manifests: None,
             tree: None,
+            #[cfg(test)]
+            retained_bytes_max: None,
         }
     }
 
@@ -171,19 +189,21 @@ impl<'input> ModulePlacementInput<'input> {
             dependencies: &[],
             build_paths: None,
             resolution_paths: None,
+            overlaid: None,
             module_preparation: None,
             cargo_manifests: None,
             tree: None,
+            #[cfg(test)]
+            retained_bytes_max: None,
         })
     }
 
     /// Resolves the static uses of `paths` and leaves the other Rust and Python files to the
     /// publication this input is built after, retaining every source as lookup context.
     ///
-    /// A file outside `paths` is left out only when its recorded passes replay in full. When
-    /// that publication recorded none for it, it is resolved here too, and so is every Rust
-    /// file when a declaration, import, macro or manifest of the tree changed, which no Rust
-    /// pass records.
+    /// A file outside `paths` is left out only when every pass recorded for it is one that
+    /// publication holds and replays here. When it recorded none for the file, or a pass of
+    /// it ran again since, the file is resolved here too.
     #[must_use]
     pub const fn with_resolution_paths(
         mut self,
@@ -191,6 +211,31 @@ impl<'input> ModulePlacementInput<'input> {
     ) -> Self {
         self.resolution_paths = paths;
         self
+    }
+
+    /// Resolves the input as the whole tree of an overlay. The files whose recorded passes
+    /// are the base's own can be left to the base ([`Self::with_resolution_paths`]), and the
+    /// publication can be the earlier one of the overlay's next build.
+    #[must_use]
+    pub const fn with_overlaid(mut self, overlaid: Option<OverlaidResolution<'input>>) -> Self {
+        self.overlaid = overlaid;
+        self
+    }
+
+    pub(crate) const fn overlaid(&self) -> Option<OverlaidResolution<'input>> {
+        self.overlaid
+    }
+
+    /// Leaves the recorded passes of the build `maximum` bytes in place of the usual ones.
+    #[cfg(test)]
+    pub(crate) const fn with_retained_bytes_max(mut self, maximum: Option<usize>) -> Self {
+        self.retained_bytes_max = maximum;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn retained_bytes_max(&self) -> Option<usize> {
+        self.retained_bytes_max
     }
 
     /// Takes the prepared modules of `publication` as the first ones this input prepares
