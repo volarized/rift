@@ -2,22 +2,36 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::future::BoxFuture;
+use futures_util::{StreamExt as _, stream};
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
 use rift_protocol::mcp_edges::{CandidateEdge, EdgesRequest, EdgesResult};
 use rift_protocol::mcp_symbol::{
-    EdgeGroup, SourceEdge, SourceEdges, SymbolInclude, SymbolsParams, SymbolsRequest, SymbolsResult,
+    EdgeGroup, SourceEdge, SourceEdges, SymbolInclude, SymbolSourceEntry, SymbolsParams,
+    SymbolsRequest, SymbolsResult,
 };
 use rift_protocol::symbol_read::{SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolCandidatesParams};
 
 use super::super::RiftMcp;
 use super::edge_answer::PlacedFirst;
+use crate::blocking::completing_answer;
 use crate::output::Json;
 
 /// The edges one direction shows; `edges` reads the rest.
 const EDGES_PER_DIRECTION: usize = 5;
 
+/// The most sources whose edges one answer reads at a time. Each read holds the edges of its
+/// source.
+const SOURCES_AT_A_TIME_MAX: usize = 3;
+
 /// The most edges of one direction placed by a lookup; the rest stay listed without a place.
 pub(super) const EDGES_EXAMINED_MAX: usize = 2 * SYMBOL_FQDNS_MAX;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Counts the addresses whose closest symbols the lookups of places read.
+    pub(super) static CLOSEST_READS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
 
 impl RiftMcp {
     /// Replaces the edges of each source of the project in `result` with those the publication
@@ -48,7 +62,10 @@ impl RiftMcp {
 
     /// Adds the nearest edges to each local source of `result`, when `params` includes them;
     /// an answer that leaves the language engines out reads the sources of the project alone.
-    /// A source whose edges cannot be read keeps none, and the server log names it.
+    /// A source whose edges cannot be read keeps none, and the server log names it. A local source
+    /// in a language for which no edges are made keeps none as well: nothing is read for it, and
+    /// one line of the log names these languages. The reads wait for their workers as
+    /// [`completing_answer`] says.
     pub(in crate::server) async fn attach_source_edges(
         &self,
         result: &mut SymbolsResult,
@@ -58,36 +75,79 @@ impl RiftMcp {
         if !params.includes(SymbolInclude::Edges) || !request.context.is_local() {
             return;
         }
-        self.under_one_deadline(Box::pin(async {
+        let edges = self.under_one_deadline(Box::pin(async {
             let deadline = self.request_deadline().await;
+            let mut first = None::<BoxFuture<'_, ()>>;
+            let mut others = Vec::<BoxFuture<'_, ()>>::new();
+            let mut without_edges = BTreeSet::new();
             for entry in &mut result.symbols {
                 for source in &mut entry.sources {
-                    match source.source.namespace() {
-                        SourceNamespace::Local => {}
-                        SourceNamespace::Stdlib if !crate::server::engines_left_out() => {}
+                    let local = match source.source.namespace() {
+                        SourceNamespace::Local => true,
+                        SourceNamespace::Stdlib if !crate::server::engines_left_out() => false,
                         _ => continue,
+                    };
+                    let language = entry.symbol.language();
+                    if local && !rift_index::produces_calls(&language) {
+                        without_edges.insert(language.identity_segment());
+                        continue;
                     }
-                    match self
-                        .edges_of_source(request, &entry.symbol, &source.source, deadline)
-                        .await
-                    {
-                        Ok(edges) => source.edges = Some(edges),
-                        Err(error) => {
-                            source.edges = None;
-                            rift_tracing::warn!(
-                                component = "mcp",
-                                operation = "symbols",
-                                symbol = %entry.symbol,
-                                source = %source.source,
-                                %error,
-                                "the edges of a source could not be read"
-                            );
-                        }
+                    let read = self.attach_edges(request, &entry.symbol, source, deadline);
+                    if local && first.is_none() {
+                        first = Some(Box::pin(read));
+                    } else {
+                        others.push(Box::pin(read));
                     }
                 }
             }
-        }))
-        .await;
+            if !without_edges.is_empty() {
+                rift_tracing::debug!(
+                    component = "mcp",
+                    operation = "symbols",
+                    languages = ?without_edges,
+                    "no edges are made for this language"
+                );
+            }
+            // The first read of a local source can build what the others share, while they would
+            // only hold workers and wait for it.
+            if let Some(first) = first {
+                first.await;
+            }
+            // One worker of the lane stays free for the reads of other answers.
+            let workers = self.lanes.read.rayon_pool.current_num_threads();
+            let at_a_time = workers.saturating_sub(1).clamp(1, SOURCES_AT_A_TIME_MAX);
+            stream::iter(others)
+                .buffer_unordered(at_a_time)
+                .collect::<()>()
+                .await;
+        }));
+        completing_answer(edges).await;
+    }
+
+    /// Reads the edges of `source`, a source of `symbol`, into it. When they cannot be read, it
+    /// keeps none, and the server log names it.
+    async fn attach_edges(
+        &self,
+        request: &SymbolsRequest,
+        symbol: &SymbolAddress,
+        source: &mut SymbolSourceEntry,
+        deadline: crate::server::RequestDeadline,
+    ) {
+        let read = self.edges_of_source(request, symbol, &source.source, deadline);
+        source.edges = match read.await {
+            Ok(edges) => Some(edges),
+            Err(error) => {
+                rift_tracing::warn!(
+                    component = "mcp",
+                    operation = "symbols",
+                    symbol = %symbol,
+                    source = %source.source,
+                    %error,
+                    "the edges of a source could not be read"
+                );
+                None
+            }
+        };
     }
 
     /// Every edge of `source`, counted, with the nearest ones of each direction. A standard
@@ -206,9 +266,10 @@ impl RiftMcp {
     }
 
     /// Reads the edges of `source`: all at once for a source of the project, else the page
-    /// `edges` names, until `deadline`. When the language engine of a source of the current
-    /// tree fails or `deadline` ended, the read gives what the publication knows without
-    /// engines, and waits for nothing.
+    /// `edges` names. When the language engine of a source of the current tree fails or
+    /// `deadline` ended, the read gives what the publication knows without engines. The files
+    /// of a commit and the staged ones are in the snapshot of the answer, so their read does not
+    /// end with `deadline`; one that asks the global index does.
     ///
     /// # Errors
     ///
@@ -221,7 +282,8 @@ impl RiftMcp {
     ) -> Result<Json<EdgesResult>, super::super::ToolFailure> {
         let current = super::reads_current_tree(edges.revision.as_ref(), source);
         let asks_engines = current && !crate::server::engines_left_out();
-        let read = if (asks_engines || !current) && deadline.is_spent() {
+        let at_hand = super::reads_project_files(edges.revision.as_ref(), source);
+        let read = if (asks_engines || !at_hand) && deadline.is_spent() {
             Err(crate::server::deadline_failure("symbols"))
         } else {
             Box::pin(self.read_edges_cut(edges.clone(), &mut None, super::EdgeCut::Every)).await
@@ -247,10 +309,10 @@ impl RiftMcp {
     /// symbol has a file before those without, then address.
     ///
     /// The lookups are bounded, not only the output: at most [`EDGES_EXAMINED_MAX`] edges are
-    /// placed by a lookup, in batches of one list each. In the current tree the edges
+    /// placed by a lookup, in batches of one list each. In the files of the project the edges
     /// still to show are looked up before the rest of the first list, because most have a
-    /// file. A lookup there reads the publication of the answer and is always made; any other
-    /// one ends with `deadline`.
+    /// file. A lookup there reads the publication or the snapshot of the answer and is always
+    /// made; one for a library ends with `deadline`.
     /// The edges past that stay listed without a place. Also gives how many edges were
     /// looked up.
     pub(super) async fn edge_group(
@@ -265,7 +327,7 @@ impl RiftMcp {
         let edges: Vec<_> = edges.into_iter().collect();
         let mut items = Vec::new();
         let mut examined = 0_usize;
-        let at_hand = !library && super::reads_current_tree(request.revision.as_ref(), near);
+        let at_hand = !library && super::reads_project_files(request.revision.as_ref(), near);
         for kind in edges.chunk_by(|left, right| left.0.0 == right.0.0) {
             let wanted = EDGES_PER_DIRECTION.saturating_sub(items.len());
             if wanted == 0 {
@@ -281,8 +343,8 @@ impl RiftMcp {
                 .chain(later.chunks(SYMBOL_FQDNS_MAX));
             for batch in batches {
                 // The cap decides before any lookup. The publication holds the places in the
-                // current tree; a library waits for the global index, and a Git revision for
-                // an index of its own.
+                // current tree, and the snapshot those at a Git revision; a library waits for
+                // the global index.
                 let room = EDGES_EXAMINED_MAX.saturating_sub(examined);
                 let allowed = if !at_hand && deadline.is_spent() {
                     0
@@ -312,8 +374,8 @@ impl RiftMcp {
                 let located = if asked.is_empty() {
                     BTreeMap::new()
                 } else {
-                    self.local_sources_of(request.revision.as_ref(), &asked)
-                        .await
+                    let state = (request.revision.as_ref(), Some(near));
+                    self.local_sources_of(state, &asked).await
                 };
                 for (((kind, symbol), _), (place, may_look)) in batch.iter().zip(held) {
                     let item = if let Some(place) = place {
@@ -362,13 +424,44 @@ impl RiftMcp {
     }
 
     /// The local sources of each of `symbols` (at most [`rift_protocol::symbol_read::SYMBOL_FQDNS_MAX`] distinct ones)
-    /// with their files and lines, read in one request; a symbol that has none or cannot be
-    /// read maps to none.
+    /// with their files and lines, read in one request; a symbol that has none maps to none.
+    /// They are those of the state of the files that a read of `source` at `revision` answers
+    /// from: a commit or the staged files that the address of `source` names itself count as
+    /// well. The files of a submodule are not looked up, and the server log says so. The read
+    /// waits for its workers as [`completing_answer`] says. When it fails, no symbol has a
+    /// place, and the server log says why.
     pub(in crate::server) async fn local_sources_of(
         &self,
-        revision: Option<&rift_protocol::revision::Revision>,
+        (revision, source): (
+            Option<&rift_protocol::revision::Revision>,
+            Option<&SourceAddress>,
+        ),
         symbols: &[SymbolAddress],
     ) -> BTreeMap<SymbolAddress, Vec<PlacedSource>> {
+        let named = super::git_state(source, None);
+        if named
+            .as_ref()
+            .is_some_and(|state| state.submodule.is_some())
+        {
+            rift_tracing::warn!(
+                component = "mcp",
+                operation = "read.edges",
+                symbols = symbols.len(),
+                "the places of the symbols that edges in a submodule reach are left out"
+            );
+            return BTreeMap::new();
+        }
+        let revision = if named.is_some() {
+            Some(rift_protocol::revision::Revision::staged())
+        } else if let Some(revision) = revision {
+            Some(revision.clone())
+        } else {
+            // The read of the edges has refused an address whose revision is invalid.
+            match super::source_revision(source) {
+                Ok(revision) => revision,
+                Err(_invalid) => return BTreeMap::new(),
+            }
+        };
         let Ok(lookup) = serde_json::from_value::<SymbolsRequest>(serde_json::json!({
             "fqdn": symbols,
             "revision": revision,
@@ -376,9 +469,24 @@ impl RiftMcp {
         })) else {
             return BTreeMap::new();
         };
-        let Ok(Json(reads)) = Box::pin(self.read_symbols(lookup)).await else {
-            return BTreeMap::new();
+        let reads = match completing_answer(Box::pin(self.read_held_symbols(lookup))).await {
+            Ok(Json(reads)) => reads,
+            Err(error) => {
+                rift_tracing::warn!(
+                    component = "mcp",
+                    operation = "read.edges",
+                    symbols = symbols.len(),
+                    %error,
+                    "the places of the symbols that edges reach could not be read"
+                );
+                return BTreeMap::new();
+            }
         };
+        #[cfg(test)]
+        let _ = CLOSEST_READS.try_with(|read| {
+            let missing = reads.symbols.iter().filter(|read| !read.closest.is_empty());
+            read.fetch_add(missing.count(), std::sync::atomic::Ordering::Relaxed)
+        });
         reads
             .symbols
             .into_iter()

@@ -2,6 +2,7 @@
 //! and atomic publication of the workspace snapshot.
 
 mod background;
+mod checkout;
 mod git_position;
 mod progress_rate;
 mod watch_release;
@@ -56,7 +57,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::blocking::{CollectionLane, WorkerLanes};
-use crate::collection_gate::{CollectionBuild, CollectionTurn};
+use crate::collection_gate::{CollectionBuild, CollectionTurn, READS_WAIT_MAX, ReadsWait};
 use crate::failure::{McpErrorExt as _, McpErrorFailExt as _};
 use crate::metrics::SCOPE;
 use crate::server::EngineHold;
@@ -661,6 +662,14 @@ impl PublishedWorkspace {
             .is_some_and(|observed| {
                 PathChanges::resolve(observed, |path| self.file_record(path)).len() == paths.len()
             })
+    }
+
+    /// Whether `path` lies at the workspace root, or in a folder this publication holds a
+    /// file in or below.
+    fn holds_files_beside(&self, path: &ProjectPath) -> bool {
+        path.as_str().rsplit_once('/').is_none_or(|(folder, _)| {
+            ProjectPath::new(folder).is_ok_and(|folder| self.reads.holds_files_below(&folder))
+        })
     }
 
     /// Whether this publication holds files below one of `paths` that is no longer a
@@ -2100,10 +2109,20 @@ impl IndexValidation {
             .store(self.observed_epoch().saturating_add(1), Ordering::SeqCst);
     }
 
+    /// Whether an event at `path` asks the next request to walk the workspace.
+    ///
+    /// A new file beside held ones asks for none: it moved the metadata of its folder, and
+    /// each request compares that, whether the event arrived or not. Any other new file asks
+    /// for one, because the last walk may not have entered its folder, such as a checkout
+    /// that was a linked worktree then.
     fn path_requires_discovery(current: Option<&PublishedWorkspace>, path: &ProjectPath) -> bool {
         let policy_file = path.as_str() == WORKSPACE_CONFIGURATION_FILE
             || Path::new(path.as_str()).file_name() == Some(std::ffi::OsStr::new(VCS_IGNORE_FILE));
-        policy_file || current.is_none_or(|current| current.file_record(path).is_none())
+        let Some(current) = current else {
+            return true;
+        };
+        let unknown = current.file_record(path).is_none() && !current.holds_files_beside(path);
+        policy_file || unknown
     }
 
     /// Reads the selection position under observation's publication lane.
@@ -2378,9 +2397,12 @@ impl IndexValidation {
             )
         );
         let held = published.reads.build_paths().get(&requested);
-        // The build reads the kind of the entry alone, which a write to a file leaves: the
-        // write is an edit of that file, such as a crate's `src/lib.rs`.
-        if modified && held == Some(&Some(rift_index::ArchiveMemberKind::File)) {
+        // The build reads the kind of the entry alone, which a write to a file leaves, and
+        // so does a save that renames a new file over it: both are an edit of that file,
+        // such as a crate's `src/lib.rs`.
+        if held == Some(&Some(rift_index::ArchiveMemberKind::File))
+            && (modified || std::fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file()))
+        {
             return None;
         }
         let directory_modified =
@@ -3462,9 +3484,8 @@ pub(crate) fn watch_path_impact(
 /// The side decides which fact is read, whatever the path's spelling. A path that left is
 /// gone from the disk, so only the publication knows what it held, and asking it is an
 /// ordered-map probe. Only a path an event may have created or renamed into place costs a
-/// disk probe, the one filesystem read event classification makes, so a file's content
-/// write costs none. A directory's name may carry a dot like a file's, which is why the
-/// spelling decides nothing.
+/// disk probe, so a file's content write costs none. A directory's name may carry a dot like
+/// a file's, which is why the spelling decides nothing.
 fn names_a_directory(validation: &IndexValidation, kind: EventKind, path: &Path) -> bool {
     if !validation.source_directory_is_relevant(path) {
         return false;
@@ -4077,11 +4098,13 @@ fn named_changes(
         return Ok(None);
     };
     let mut changes = PathChanges::resolve(records, |path| previous.file_record(path));
-    // The capture compares the bytes of a file whose stat proves none. A file that Git holds
-    // clean is taken by its stat alone in `records`, so its rewrite under an equal stat is
-    // known from the capture only.
+    // The capture reads the bytes of a file whose stat proves none, while `records` takes two
+    // kinds of file by their stat alone. One is a file that Git holds clean, rewritten under an
+    // equal stat. The other is a file the index left out as it read it, whose stat was recorded
+    // once it had turned into a source: the capture finds it added. A file that stays
+    // unreadable, binary or too large is no change of the capture.
     for (path, change) in indexed.changes().iter() {
-        if change == PathChange::Modified {
+        if change != PathChange::Removed {
             changes.record(path.clone(), change);
         }
     }
@@ -6125,9 +6148,7 @@ async fn prepare_initial_workspace_with_epoch(
     context: &IndexSupervisorContext,
 ) -> Result<(), Box<InitialPreparationFailure>> {
     let result = match discover_initial_workspace(context).await {
-        Ok(Some(preparation)) => {
-            prepare_initial_workspace_from_with_epoch(context, preparation).await
-        }
+        Ok(Some(initial)) => prepare_until_accepted(context, initial).await,
         Ok(None) => return Ok(()),
         Err(error) => Err(Box::new(initial_preparation_failure(context, error))),
     };
@@ -6138,6 +6159,45 @@ async fn prepare_initial_workspace_with_epoch(
     };
     count_rebuild(REBUILD_TRIGGER_STARTUP, error_type);
     result
+}
+
+/// Builds one discovery result. When its rules or its configuration moved under the build, the
+/// workspace is discovered and built once more under the ones in force, as a first build: a
+/// linked worktree lies over the main checkout's index again. Rules that move under that build
+/// too leave the whole workspace to the supervisor's next rebuild.
+async fn prepare_until_accepted(
+    context: &IndexSupervisorContext,
+    initial: InitialWorkspacePreparation,
+) -> Result<(), Box<InitialPreparationFailure>> {
+    prepare_initial_workspace_from_with_epoch(context, initial).await?;
+    let validation = &context.validation;
+    if !validation.serves_reads
+        || validation.cancellation.is_cancelled()
+        || read_published(&context.published)
+            .await
+            .current
+            .preparation
+            .is_none()
+    {
+        return Ok(());
+    }
+    // Boxed as the build itself is: few startups run it.
+    match Box::pin(discover_workspace(context, None)).await {
+        Ok(Some(initial)) => prepare_initial_workspace_from_with_epoch(context, initial).await,
+        Ok(None) => Ok(()),
+        Err(error) => Err(Box::new(initial_preparation_failure(context, error))),
+    }
+}
+
+/// Builds one discovery result as the startup preparation does.
+#[cfg(test)]
+pub(crate) async fn prepare_discovered_workspace(
+    context: &IndexSupervisorContext,
+    initial: InitialWorkspacePreparation,
+) -> Result<(), RiftError> {
+    prepare_until_accepted(context, initial)
+        .await
+        .map_err(|failure| failure.error)
 }
 
 /// Retained owner and immutable discovery result for one startup preparation.
@@ -6152,19 +6212,62 @@ pub(crate) struct InitialWorkspacePreparation {
 pub(crate) async fn discover_initial_workspace(
     context: &IndexSupervisorContext,
 ) -> Result<Option<InitialWorkspacePreparation>, RiftError> {
-    let Some(preparation) = context.validation.take_initial_preparation() else {
+    let Some(created) = context.validation.take_initial_preparation() else {
         return Ok(None);
     };
+    // Boxed with the preparation it holds, as the build after it is.
+    Box::pin(discover_workspace(context, Some(created))).await
+}
+
+/// The preparation a discovery starts from, and the configuration it was made under: `created`,
+/// or a new one when there is none or `rift.toml` moved since the publication accepted it.
+///
+/// A server accepts `rift.toml` as it opens the workspace, and `git worktree add` can write the
+/// file after that. The wait for the Git index lock ends before the discovery starts.
+async fn starting_preparation(
+    context: &IndexSupervisorContext,
+    created: Option<WorkspaceIndexPreparation>,
+) -> Result<(WorkspaceIndexPreparation, ConfigurationState), RiftError> {
+    let current = Arc::clone(&read_published(&context.published).await.current);
+    let root = context.root.clone();
+    let limits = context.limits;
+    let content_cache = context.lanes.content_cache();
+    context
+        .lanes
+        .collection
+        .run_unawaited(
+            "initial index configuration",
+            context.validation.cancellation.clone(),
+            move |_| {
+                if let Some(preparation) = created
+                    && current.configuration.file_state == configuration_file_state(&root)
+                {
+                    return Ok((preparation, current.configuration.clone()));
+                }
+                let configuration = ConfigurationState::accept(&root);
+                let (_, preparation) = empty_workspace_preparation_with_owner(
+                    (&root, current.reads.workspace_index().namespace()),
+                    limits,
+                    configuration.clone(),
+                    current.epoch,
+                    &content_cache,
+                )?;
+                Ok((preparation, configuration))
+            },
+        )
+        .await
+}
+
+/// Discovers as [`discover_initial_workspace`] does, from `created` or from a new preparation.
+async fn discover_workspace(
+    context: &IndexSupervisorContext,
+    created: Option<WorkspaceIndexPreparation>,
+) -> Result<Option<InitialWorkspacePreparation>, RiftError> {
+    let (preparation, configuration) = Box::pin(starting_preparation(context, created)).await?;
     let validation = Arc::clone(&context.validation);
     let root = context.root.clone();
     let limits = context.limits;
     let cancellation = validation.cancellation.clone();
-    let configuration = read_published(&context.published)
-        .await
-        .snapshot()
-        .0
-        .configuration
-        .clone();
     let visibility = configuration.source_visibility();
     let text_inclusion = configuration.text_inclusion();
     let languages = configuration.language_file_selections();
@@ -7198,6 +7301,73 @@ async fn hand_to_population(context: &IndexSupervisorContext, outcome: RebuildOu
     }
 }
 
+/// Reads the commit `HEAD` names over the index in memory behind the publication, for the next
+/// comparison with it, once a comparison read a commit of this checkout. That is owed after
+/// `HEAD` moved and after the checkout took a new base, and asks no Git command otherwise.
+///
+/// The work gives way to builds and reads until a comparison waits for it, and ends once the
+/// checkout lies over another base. It runs on as many threads as the read lane has, so that
+/// comparison waits no longer than its own build would take. Answers its task, or none where
+/// nothing is owed or a preparation is under way: that one asks again for a commit made
+/// meanwhile.
+pub(crate) async fn prepare_commit_behind(
+    context: &IndexSupervisorContext,
+) -> Option<JoinHandle<()>> {
+    let (current, _) = read_published(&context.published).await.snapshot();
+    let commit = context.validation.compared_commit()?;
+    if current.preparation.is_some() {
+        return None;
+    }
+    let preparation = current.reads.begin_preparation(&commit)?;
+    let threads = context.lanes.read.rayon_pool.current_num_threads();
+    let cancellation = context.validation.cancellation.clone();
+    let validation = Arc::downgrade(&context.validation);
+    let found = whole_index_beneath(&current);
+    let work = crate::peers::Yielding {
+        gate: context.lanes.gate.clone(),
+        reads: ReadsWait::new(READS_WAIT_MAX),
+        cancellation: cancellation.clone(),
+        validation: std::sync::Weak::clone(&validation),
+        found: Arc::clone(&found),
+    };
+    let reads = Arc::clone(&current.reads);
+    let awaited = Arc::clone(&reads);
+    let prepared_reads = Arc::clone(&reads);
+    Some(tokio::spawn(async move {
+        let prepared = work
+            .run_awaited(
+                threads,
+                move || awaited.is_comparison_waiting(),
+                move |gives_way| reads.prepare_commit(gives_way),
+            )
+            .await;
+        drop(preparation);
+        match prepared {
+            Ok(()) => {
+                // `HEAD` can have moved meanwhile: the supervisor's next turn prepares it. The
+                // same commit is not asked for again, for its preparation found another `HEAD`.
+                if let Some(validation) = validation.upgrade()
+                    && let Some(newest) = validation.compared_commit()
+                    && newest != commit
+                    && prepared_reads.owes_commit(&newest)
+                {
+                    let _ = validation.observe_git_control();
+                }
+            }
+            Err(_)
+                if cancellation.is_cancelled() || !crate::peers::lies_over(&validation, &found) => {
+            }
+            // The next publication asks again; a comparison before it reads the commit itself.
+            Err(error) => rift_tracing::warn!(
+                component = "index",
+                operation = "index.prepare_commit",
+                error = %error,
+                "the commit HEAD names could not be prepared for the next comparison"
+            ),
+        }
+    }))
+}
+
 /// The supervisor's work: background preparation, the initial publication, then one
 /// rebuild per coalesced batch of invalidations until cancellation.
 async fn supervise(
@@ -7270,6 +7440,7 @@ async fn supervise(
             return;
         }
         if owes_no_rebuild(&context).await {
+            drop(prepare_commit_behind(&context).await);
             continue;
         }
         let request = if lock_held {
@@ -7288,6 +7459,7 @@ async fn supervise(
         match result {
             Ok(outcome @ (RebuildOutcome::Published | RebuildOutcome::Unchanged)) => {
                 hand_to_population(&context, outcome).await;
+                drop(prepare_commit_behind(&context).await);
             }
             Ok(RebuildOutcome::Superseded) => trace_superseded(epoch, validation.observed_epoch()),
             Ok(RebuildOutcome::Cancelled) => return,
@@ -8837,6 +9009,18 @@ pub(crate) mod tests {
             "[dependencies]\nresolution = \"static\"\n[source]\nexclude = [\"rift.toml\"]\n",
         )?;
         Ok(directory)
+    }
+
+    /// Compares `HEAD` with the files `reads` holds of the checkout at `root`.
+    pub(crate) fn compare_with_head(
+        root: &std::path::Path,
+        reads: &rift_server::ReadService,
+    ) -> TestResult {
+        let selection =
+            serde_json::from_value(serde_json::json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+        let answer = rift_server::local_change(root, &selection, reads, reads.workspace_limits())?;
+        assert!(!answer.changes.is_empty(), "the files differ from HEAD");
+        Ok(())
     }
 
     pub(crate) fn stable_candidate(
@@ -10422,6 +10606,19 @@ pub(crate) mod tests {
             super::watch_event_impact(&roots, &validation, &hook_change),
             super::WatchImpact::Paths(vec![rift_core::ProjectPath::new("pdm_build.py")?])
         );
+        let renaming = EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any));
+        let hook_renamed = Event::new(renaming).add_path(root.join("pdm_build.py"));
+        assert_eq!(
+            super::watch_event_impact(&roots, &validation, &hook_renamed),
+            super::WatchImpact::Paths(vec![rift_core::ProjectPath::new("pdm_build.py")?]),
+            "a file renamed over the hook leaves a file there"
+        );
+        fs::remove_file(root.join("pdm_build.py"))?;
+        assert_eq!(
+            super::watch_event_impact(&roots, &validation, &hook_renamed),
+            super::WatchImpact::WholeWorkspace,
+            "a hook renamed away is gone"
+        );
         Ok(())
     }
 
@@ -11834,6 +12031,218 @@ pub(crate) mod tests {
         let (closed, _) = rebuilt?;
         assert_eq!(declarations_named(&closed, "beacon")?, 1);
         assert!(closed.reads.denied_at_or_below(&path));
+        Ok(())
+    }
+
+    /// One way a source stops being one, and the way back.
+    pub(crate) struct ClosedSource {
+        pub(crate) case: &'static str,
+        pub(crate) close: fn(&std::path::Path) -> std::io::Result<()>,
+        pub(crate) open: fn(&std::path::Path) -> std::io::Result<()>,
+    }
+
+    impl ClosedSource {
+        /// Whether the index leaves out the file at `path` now. A process that needs no
+        /// permission, such as one of the root user, reads a file whose mode is closed.
+        pub(crate) fn leaves_out(&self, path: &std::path::Path) -> bool {
+            let read = fs::read_to_string(path);
+            let left_out = read.map_or(true, |text| text.contains('\0'));
+            if !left_out {
+                eprintln!("skipped: this process reads {}", self.case);
+            }
+            left_out
+        }
+    }
+
+    /// The declaration every file of [`closed_sources`] holds while it is a source.
+    pub(crate) const LATECOMER: &str = "pub fn latecomer() {}\n";
+
+    /// The ways a source below a folder of its own is left out of the index.
+    pub(crate) fn closed_sources() -> Vec<ClosedSource> {
+        let contents = [
+            ClosedSource {
+                case: "a binary file",
+                close: |path| fs::write(path, "pub fn latecomer() {}\0"),
+                open: |path| fs::write(path, LATECOMER),
+            },
+            ClosedSource {
+                case: "a file that is not UTF-8",
+                close: |path| fs::write(path, [0xff, 0xfe]),
+                open: |path| fs::write(path, LATECOMER),
+            },
+        ];
+        #[cfg(unix)]
+        let modes = {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            [
+                ClosedSource {
+                    case: "an unreadable file",
+                    close: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o000)),
+                    open: |path| fs::set_permissions(path, fs::Permissions::from_mode(0o644)),
+                },
+                ClosedSource {
+                    case: "a file in a closed folder",
+                    close: |path| {
+                        let folder = path.parent().expect("the file lies in a folder");
+                        fs::set_permissions(folder, fs::Permissions::from_mode(0o000))
+                    },
+                    open: |path| {
+                        let folder = path.parent().expect("the file lies in a folder");
+                        fs::set_permissions(folder, fs::Permissions::from_mode(0o755))
+                    },
+                },
+            ]
+        };
+        #[cfg(not(unix))]
+        let modes: [ClosedSource; 0] = [];
+        contents.into_iter().chain(modes).collect()
+    }
+
+    /// Writes `pkg/late.rs` beside enough files that a comparison of the workspace names the
+    /// one that moved, and answers its absolute path.
+    pub(crate) fn write_latecomer(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        for name in ["beacon", "birch", "cedar", "maple", "willow"] {
+            fs::write(
+                root.join(format!("{name}.rs")),
+                format!("pub fn {name}() {{}}\n"),
+            )?;
+        }
+        fs::create_dir(root.join("pkg"))?;
+        let path = root.join("pkg/late.rs");
+        fs::write(&path, LATECOMER)?;
+        Ok(path)
+    }
+
+    /// Compares the whole workspace with `published` three times, each time with what the
+    /// comparison before it left. The first may name files; the others find nothing to do.
+    fn compared_until_settled(
+        root: &std::path::Path,
+        published: &Arc<PublishedWorkspace>,
+        case: &str,
+    ) -> TestResult<Arc<PublishedWorkspace>> {
+        let mut current = Arc::clone(published);
+        for round in 0..3 {
+            let request = RebuildRequest {
+                previous: Some(Arc::clone(&current)),
+                ..RebuildRequest::initial(current.epoch + 1)
+            };
+            let candidate =
+                build_workspace_candidate(root, WorkspaceIndexLimits::default(), &request)?;
+            let WorkspaceCandidate::Stable {
+                published,
+                change_set,
+            } = candidate
+            else {
+                return Err(format!("{case}: the fixture stays as it is").into());
+            };
+            assert!(
+                matches!(change_set, ChangeSet::Incremental(_)),
+                "{case}, round {round}: {change_set:?}"
+            );
+            assert!(
+                round == 0 || change_set.is_empty(),
+                "{case}, round {round}: {change_set:?}"
+            );
+            current = published;
+        }
+        Ok(current)
+    }
+
+    /// A file turns into a source after the build read it and before the build records its
+    /// stat. The publication holds no such file under the stat it has on disk, so its event
+    /// moves nothing, and the comparison of the workspace names it.
+    #[test]
+    fn a_source_that_opens_under_its_build_is_named_by_the_next_comparison() -> TestResult {
+        let path = rift_core::ProjectPath::new("pkg/late.rs")?;
+        for source in closed_sources() {
+            let case = source.case;
+            let directory = pinned_workspace()?;
+            let root = directory.path().canonicalize()?;
+            let file = write_latecomer(&root)?;
+            let held = stable_candidate(&root, 0)?;
+            let (opened, open) = (file.clone(), source.open);
+            rift_index::on_catalog_read(
+                &file,
+                Box::new(move || open(&opened).expect("the source opens under the read")),
+            );
+            (source.close)(&file)?;
+            if !source.leaves_out(&file) {
+                (source.open)(&file)?;
+                continue;
+            }
+            let (behind, _) = rebuilt_naming(&root, &held, &path)?;
+            assert_eq!(fs::read_to_string(&file)?, LATECOMER, "{case}");
+            assert_eq!(declarations_named(&behind, "latecomer")?, 0, "{case}");
+            let (_, event) = rebuilt_naming(&root, &behind, &path)?;
+            assert!(event.is_empty(), "{case}: {event:?}");
+
+            let settled = compared_until_settled(&root, &behind, case)?;
+            assert_eq!(declarations_named(&settled, "latecomer")?, 1, "{case}");
+        }
+        Ok(())
+    }
+
+    /// The other way round: the build read a source that is none any more as the build ends.
+    /// The next comparison leaves it out.
+    #[test]
+    fn a_source_that_closes_under_its_build_is_left_out_by_the_next_comparison() -> TestResult {
+        let path = rift_core::ProjectPath::new("pkg/late.rs")?;
+        for source in closed_sources() {
+            let case = source.case;
+            let directory = pinned_workspace()?;
+            let root = directory.path().canonicalize()?;
+            let file = write_latecomer(&root)?;
+            let held = stable_candidate(&root, 0)?;
+            fs::write(&file, format!("{LATECOMER}pub fn follower() {{}}\n"))?;
+            let (closed, close) = (file.clone(), source.close);
+            rift_index::on_catalog_read(
+                &file,
+                Box::new(move || close(&closed).expect("the source closes under the read")),
+            );
+            let built = rebuilt_naming(&root, &held, &path);
+            let compared = built.and_then(|(ahead, _)| {
+                let settled = source
+                    .leaves_out(&file)
+                    .then(|| compared_until_settled(&root, &ahead, case))
+                    .transpose()?;
+                Ok((ahead, settled))
+            });
+            (source.open)(&file)?;
+            let (ahead, settled) = compared?;
+            assert_eq!(declarations_named(&ahead, "follower")?, 1, "{case}");
+            if let Some(settled) = settled {
+                assert_eq!(declarations_named(&settled, "follower")?, 0, "{case}");
+                assert_eq!(declarations_named(&settled, "beacon")?, 1, "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A file that stays left out is no difference to rebuild for, however often the
+    /// workspace is compared.
+    #[test]
+    fn a_source_that_stays_closed_is_not_named_again() -> TestResult {
+        let path = rift_core::ProjectPath::new("pkg/late.rs")?;
+        for source in closed_sources() {
+            let case = source.case;
+            let directory = pinned_workspace()?;
+            let root = directory.path().canonicalize()?;
+            let file = write_latecomer(&root)?;
+            let held = stable_candidate(&root, 0)?;
+            (source.close)(&file)?;
+            let settled = source
+                .leaves_out(&file)
+                .then(|| {
+                    let (closed, _) = rebuilt_naming(&root, &held, &path)?;
+                    compared_until_settled(&root, &closed, case)
+                })
+                .transpose();
+            (source.open)(&file)?;
+            if let Some(settled) = settled? {
+                assert_eq!(declarations_named(&settled, "latecomer")?, 0, "{case}");
+            }
+        }
         Ok(())
     }
 

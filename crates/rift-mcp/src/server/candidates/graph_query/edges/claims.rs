@@ -16,9 +16,16 @@ use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 /// Kinds a language engine answers from its inventory, apart from calls and references.
 const INVENTORY_KINDS: [EdgeKind; 3] = [EdgeKind::Extends, EdgeKind::Implements, EdgeKind::HasType];
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Counts the walks one request makes for the addresses it asks engines about.
+    static INPUT_WALKS: Arc<std::sync::atomic::AtomicUsize>;
+}
+
 impl RiftMcp {
     /// Acquires engine claims of every input reachable from a flow's start. New engine
-    /// targets join the next round; each address is acquired once.
+    /// targets join the next round; each address is acquired once. Where no engine can be
+    /// asked, there is nothing to walk for.
     pub(in crate::server) async fn flow_provider_claims(
         &self,
         resolved: &ResolvedWorkspace,
@@ -26,8 +33,19 @@ impl RiftMcp {
         end: tokio::time::Instant,
     ) -> Result<ProviderClaims, RiftError> {
         let mut claims = ProviderClaims::default();
+        if resolved.stale.is_some()
+            || !self
+                .engine_pool_for(&resolved.published)
+                .await
+                .serves_a_language()
+        {
+            return Ok(claims);
+        }
         let mut acquired = std::collections::BTreeSet::new();
         loop {
+            #[cfg(test)]
+            let _ = INPUT_WALKS
+                .try_with(|walks| walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             let request = request.clone();
             let supplied = claims.clone();
             let reads = std::sync::Arc::clone(&resolved.published.reads);
@@ -300,5 +318,74 @@ pub(super) fn flow_request(address: SymbolAddress) -> SymbolCandidatesParams {
         include: BTreeSet::new(),
         max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
         page: 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rift_protocol::mcp_flows::FlowsToolResult;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// The steps of each flow from `main` to `leaf` under the settings `configuration` adds,
+    /// and the walks made for engine inputs.
+    async fn flows_under(configuration: &str) -> TestResult<(Vec<String>, usize)> {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), configuration)?;
+        std::fs::write(
+            directory.path().join("index.ts"),
+            "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+        )?;
+        let limits = rift_index::WorkspaceIndexLimits::default();
+        let server = RiftMcp::build_settled_unwatched(directory.path(), limits).await?;
+        let params = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/typescript/index#main",
+            "to": "rift://symbol/typescript/index#leaf",
+        }))?;
+        let walks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = Box::pin(server.read_flows(params));
+        let answer = INPUT_WALKS.scope(Arc::clone(&walks), read).await?.0;
+        let FlowsToolResult::Flows { flows, .. } = answer else {
+            return Err(format!("both ends exist: {answer:#?}").into());
+        };
+        let flows = flows
+            .iter()
+            .map(|flow| {
+                flow.steps
+                    .iter()
+                    .flat_map(|step| {
+                        let kind = step.kind.as_ref().map(|kind| kind.0.as_str());
+                        kind.into_iter().chain([step.symbol.as_str()])
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        Ok((flows, walks.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// The call reads the name it calls, so it is a flow of each kind.
+    const MAIN_TO_LEAF: [&str; 2] = [
+        "rift://symbol/typescript/index#main calls rift://symbol/typescript/index#leaf",
+        "rift://symbol/typescript/index#main reads rift://symbol/typescript/index#leaf",
+    ];
+
+    #[tokio::test]
+    async fn a_flow_without_an_engine_walks_for_no_engine_inputs() -> TestResult {
+        let (flows, walks) = flows_under("").await?;
+        assert_eq!(flows, MAIN_TO_LEAF);
+        assert_eq!(walks, 0, "no engine can be asked");
+        Ok(())
+    }
+
+    /// The engine serves a language the walk does not meet, so the read starts none.
+    #[tokio::test]
+    async fn a_flow_beside_an_engine_walks_for_its_inputs() -> TestResult {
+        let engine = "[languages.rust.lsp]\ncommand = 'missing-engine'\n";
+        let (flows, walks) = flows_under(engine).await?;
+        assert_eq!(flows, MAIN_TO_LEAF);
+        assert!(walks > 0, "an engine could serve an address on the way");
+        Ok(())
     }
 }

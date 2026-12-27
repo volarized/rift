@@ -174,6 +174,9 @@ pub(crate) struct HeldModules<'a> {
     /// The preparations of several captures, the nearest one first.
     pub(crate) rust: &'a [&'a Arc<RustModuleCache>],
     pub(crate) typescript: Option<&'a TypeScriptModuleCache>,
+    /// The publication that places every ECMAScript file of the tree as this build would. Its
+    /// preparation of them is kept, and no name of these files is prepared.
+    pub(crate) ecmascript_kept: Option<&'a crate::WorkspaceSemantics>,
     pub(crate) python: Option<&'a PythonModuleCache>,
     pub(crate) documents: &'a super::HeldDocumentAnchors<'a>,
 }
@@ -185,8 +188,17 @@ pub(crate) fn prepare_captured_context(
     held: &HeldModules<'_>,
 ) -> CapturedModules {
     let (held_rust, held_typescript) = (held.rust, held.typescript);
+    let kept = held.ecmascript_kept;
     let ((prepared, typescript), (rust, rust_cache, outcome)) = prepare_partitions(
-        || super::typescript::cache::prepare_captured(input, selected, documents, held_typescript),
+        || {
+            kept.map_or_else(
+                || {
+                    let held = held_typescript;
+                    super::typescript::cache::prepare_captured(input, selected, documents, held)
+                },
+                |kept| kept.kept_ecmascript(documents),
+            )
+        },
         || prepare_rust(input, selected, documents, held_rust),
     );
     rift_tracing::info!(

@@ -391,6 +391,8 @@ pub(crate) struct ReexportCapture<'a> {
     pub(crate) documents: &'a [&'a crate::IndexedFile],
     pub(crate) previous: Option<&'a StaticReplay>,
     pub(crate) namespace: Option<&'a crate::analyzer::module::TypeScriptModuleCache>,
+    /// Whether the files keep the re-exports of an earlier publication, so none is prepared.
+    pub(crate) kept: bool,
 }
 
 pub(crate) fn prepare_javascript_reexports(
@@ -400,7 +402,9 @@ pub(crate) fn prepare_javascript_reexports(
     placements: &[&DocumentPlacement],
     captured: Option<ReexportCapture<'_>>,
 ) {
-    javascript_reexports::prepare(input, prepared, selected, placements, captured);
+    if captured.is_none_or(|capture| !capture.kept) {
+        javascript_reexports::prepare(input, prepared, selected, placements, captured);
+    }
 }
 
 /// The coverage of a selection whose static pass has not run: no occurrence, and every

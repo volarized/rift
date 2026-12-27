@@ -8,7 +8,7 @@ use rift_protocol::read::ProjectPath as WireProjectPath;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::overlay_fixture::{LinkedWorktree, TREES};
+use crate::overlay_fixture::{Edit, LinkedWorktree, TREES};
 use rift_protocol::read::{ReadWarning, ResultOrder, SourceAddress};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -1831,7 +1831,7 @@ fn uncovered_removal_emits_an_operator_warning() -> TestResult {
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let root = contribution_fixture()?;
     fs::write(root.path().join(".gitignore"), "lib.rs\n")?;
-    fs::write(root.path().join("lib.rs"), "pub fn beacon(flag: bool) {}\n")?;
+    fs::remove_file(root.path().join("lib.rs"))?;
     let current = published(root.path())?;
     let answer = local_change(
         root.path(),
@@ -3488,4 +3488,566 @@ fn a_layered_worktree_compares_as_a_whole_build_does() -> TestResult {
         assert_eq!(layered_hits, whole_hits, "{tree}");
     }
     Ok(())
+}
+
+/// A crate and scripts, in a commit that a second one changes. A worktree is served over the
+/// index of its main checkout only while an edit reaches at most half of the files: most of
+/// these scripts are files that no edit reaches.
+const COMMITTED: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+    ),
+    (
+        "src/lib.rs",
+        "pub mod area;\npub mod shape;\npub fn lit() -> u32 {\n    area::scale()\n}\npub fn dark() {}\n",
+    ),
+    (
+        "src/area.rs",
+        "use crate::shape::Shape;\nimpl Shape {\n    pub fn area(&self) -> u32 {\n        self.side * scale()\n    }\n}\npub fn scale() -> u32 {\n    2\n}\n",
+    ),
+    (
+        "src/shape.rs",
+        "pub struct Shape {\n    pub side: u32,\n}\n",
+    ),
+    ("pkg/lamp.py", "def lamp():\n    return 1\n"),
+    ("pkg/one.py", "def one():\n    return 1\n"),
+    ("pkg/two.py", "def two():\n    return 2\n"),
+    ("pkg/three.py", "def three():\n    return 3\n"),
+    ("pkg/four.py", "def four():\n    return 4\n"),
+    ("pkg/five.py", "def five():\n    return 5\n"),
+    ("pkg/six.py", "def six():\n    return 6\n"),
+];
+
+const COMMITTED_NEXT: &[(&str, &str)] = &[("pkg/lamp.py", "def lamp():\n    return 2\n")];
+
+const CRATE_ROOT_EDIT: &[Edit] = &[(
+    "src/lib.rs",
+    Some(
+        "pub mod area;\npub mod shape;\npub fn lit() -> u32 {\n    area::scale() + 1\n}\npub fn dim() {}\n",
+    ),
+)];
+
+const EDITS_OF_A_COMMIT: &[(&str, &[Edit])] = &[
+    ("a crate root", CRATE_ROOT_EDIT),
+    (
+        "a manifest",
+        &[
+            (
+                "Cargo.toml",
+                Some("[package]\nname = \"beacon\"\nversion = \"2.0.0\"\nedition = \"2021\"\n"),
+            ),
+            (
+                "src/shape.rs",
+                Some("pub struct Shape {\n    pub side: u32,\n    pub depth: u32,\n}\n"),
+            ),
+        ],
+    ),
+    (
+        "a removed and an added file",
+        &[
+            ("pkg/lamp.py", None),
+            ("pkg/torch.py", Some("def torch():\n    return 1\n")),
+        ],
+    ),
+];
+
+/// Compares `service` with the commits around it twice: with the commit it stands on built
+/// from the repository, which bounds other than those of its index call for, and with that
+/// commit read from the index in memory.
+fn assert_memory_compares_as_built(state: &str, service: &ReadService) -> TestResult {
+    let root = service.index().root();
+    let limits = service.workspace_limits();
+    let others = limits.with_read_bounds(8)?;
+    assert_ne!(limits, others);
+    for selection in [
+        json!({"from": {"revision": "HEAD"}, "to": {}}),
+        json!({"from": {}, "to": {"revision": "HEAD"}}),
+    ] {
+        let case = format!("{state}: {selection}");
+        let selection = serde_json::from_value(selection)?;
+        let built = local_change(root, &selection, service, others)?;
+        assert_eq!(service.commits_in_memory(), 0, "{case}");
+        let held = local_change(root, &selection, service, limits)?;
+        assert_eq!(service.commits_in_memory(), 1, "{case}");
+        assert!(!built.changes.is_empty(), "{case}");
+        assert_eq!(
+            serde_json::to_value(&held)?,
+            serde_json::to_value(&built)?,
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// The checkouts of `commits` with `edits` on top, each served from another kind of index: a
+/// worktree over the index of its main checkout, that main checkout after the edits, and a
+/// whole index of the edited main checkout itself.
+fn edited_checkouts(
+    commits: &[(&str, TreeFiles<'_>)],
+    edits: &[Edit],
+) -> TestResult<(LinkedWorktree, [(&'static str, ReadService); 3])> {
+    let checkouts = LinkedWorktree::of(commits)?;
+    checkouts.edit(edits)?;
+    let worktree = checkouts.overlay_on(checkouts.main_index()?)?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(edits)?;
+    let edited = checkouts.edited_main(&main)?;
+    let whole = checkouts.whole_main()?;
+    let services = [
+        ("a worktree", worktree),
+        ("main", edited),
+        ("a whole index", whole),
+    ];
+    Ok((checkouts, services))
+}
+
+#[test]
+fn a_commit_in_memory_compares_as_a_built_one_does() -> TestResult {
+    let commits = [("first", COMMITTED), ("second", COMMITTED_NEXT)];
+    for (edit, edits) in EDITS_OF_A_COMMIT {
+        let (_checkouts, services) = edited_checkouts(&commits, edits)?;
+        for (state, service) in &services {
+            assert_memory_compares_as_built(&format!("{state} with {edit}"), service)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files whose declarations a comparison of `HEAD` with the saved files of `service`
+/// reads under `limits`.
+fn compared_files(service: &ReadService, limits: WorkspaceIndexLimits) -> TestResult<Vec<String>> {
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let compared = Comparison::open(service.index().root(), &selection, service, limits)?;
+    let (before, after, _, _) = compared.changes()?;
+    let mut files = before
+        .iter()
+        .chain(&after)
+        .map(|row| row.matched.file.path().as_str().to_owned())
+        .collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// An edit of a crate root brings the files of its modules into the comparison. Both sides
+/// read them from one index in memory, so the edited file alone is compared.
+#[test]
+fn files_both_sides_read_from_one_index_are_not_compared() -> TestResult {
+    let commits = [("first", COMMITTED), ("second", COMMITTED_NEXT)];
+    let (_checkouts, services) = edited_checkouts(&commits, CRATE_ROOT_EDIT)?;
+    for (state, service) in &services {
+        let limits = service.workspace_limits();
+        let built = compared_files(service, limits.with_read_bounds(8)?)?;
+        assert_eq!(service.commits_in_memory(), 0, "{state}");
+        assert_eq!(
+            built,
+            ["src/area.rs", "src/lib.rs", "src/shape.rs"],
+            "{state}"
+        );
+        let held = compared_files(service, limits)?;
+        assert_eq!(service.commits_in_memory(), 1, "{state}");
+        assert_eq!(held, ["src/lib.rs"], "{state}");
+    }
+    Ok(())
+}
+
+/// The crate root and the module `area` of [`COMMITTED`].
+const DARK_IN_ROOT: &[(&str, &str)] = &[COMMITTED[1], COMMITTED[2]];
+
+/// [`DARK_IN_ROOT`] with the function `dark` in the module instead of the root.
+const DARK_IN_AREA: &[(&str, &str)] = &[
+    (
+        "src/lib.rs",
+        "pub mod area;\npub mod shape;\npub fn lit() -> u32 {\n    area::scale()\n}\n",
+    ),
+    (
+        "src/area.rs",
+        "use crate::shape::Shape;\nimpl Shape {\n    pub fn area(&self) -> u32 {\n        self.side * scale()\n    }\n}\npub fn scale() -> u32 {\n    2\n}\npub fn dark() {}\n",
+    ),
+];
+
+/// A declaration moves between an edited crate root and the file of one of its modules, which
+/// the comparison leaves out while no edit touches it.
+#[test]
+fn a_declaration_moved_to_or_from_a_module_file_is_one_change() -> TestResult {
+    const ROOT: &str = "rift://symbol/rust/beacon#dark";
+    const AREA: &str = "rift://symbol/rust/beacon/area#dark";
+    for (committed, saved, from, to) in [
+        (DARK_IN_ROOT, DARK_IN_AREA, ROOT, AREA),
+        (DARK_IN_AREA, DARK_IN_ROOT, AREA, ROOT),
+    ] {
+        let second = [COMMITTED_NEXT, committed].concat();
+        let commits = [("first", COMMITTED), ("second", second.as_slice())];
+        let edits = saved.iter().map(|(path, text)| (*path, Some(*text)));
+        let (_checkouts, services) = edited_checkouts(&commits, &edits.collect::<Vec<_>>())?;
+        for (state, service) in &services {
+            let case = format!("{state}: {from} to {to}");
+            assert_memory_compares_as_built(&case, service)?;
+            let answer = uncommitted_changes(service)?;
+            let [change] = answer.changes.as_slice() else {
+                return Err(format!("{case}: one change: {answer:?}").into());
+            };
+            assert_eq!(change.kind, ChangeKind::Modified, "{case}");
+            assert_eq!(address(change.before.as_ref()), Some(from), "{case}");
+            assert_eq!(address(change.after.as_ref()), Some(to), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The changes from `HEAD` to the saved files of `service`.
+fn uncommitted_changes(service: &ReadService) -> TestResult<ChangeResult> {
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let (root, limits) = (service.index().root(), service.workspace_limits());
+    Ok(local_change(root, &selection, service, limits)?)
+}
+
+/// A commit holds files that the rules of the checkout ignore. They are not compared, so the
+/// commit is not read until another file changes, and only an edited one is logged.
+#[test]
+fn an_ignored_file_is_not_compared_and_logged_once_edited() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let mut files = COMMITTED.to_vec();
+    files.push(("made/kept.rs", "pub fn kept() {}\n"));
+    files.push(("made/out.rs", "pub fn made() -> u32 {\n    1\n}\n"));
+    let ignored: &[(&str, &str)] = &[(".gitignore", "made/\n")];
+    let checkouts = LinkedWorktree::of(&[("first", files.as_slice()), ("ignored", ignored)])?;
+    let clean = checkouts.whole_main()?;
+    assert!(uncommitted_changes(&clean)?.changes.is_empty());
+    assert_eq!(clean.commits_in_memory(), 0);
+    assert_eq!(compare_warnings(&mut drain), Vec::<String>::new());
+
+    checkouts.edit_main(&[
+        ("made/out.rs", Some("pub fn remade() -> u32 {\n    2\n}\n")),
+        ("pkg/lamp.py", None),
+    ])?;
+    let edited = checkouts.edited_main(&clean)?;
+    let changes = uncommitted_changes(&edited)?.changes;
+    assert!(!changes.is_empty());
+    for change in &changes {
+        assert_eq!(change.kind, ChangeKind::Removed);
+        let source = &change.before.as_ref().ok_or("a removed source")?.source;
+        assert!(source.to_string().contains("pkg/lamp.py"), "{source}");
+    }
+    let warnings = compare_warnings(&mut drain);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let fields: Value = serde_json::from_str(&warnings[0])?;
+    assert_eq!(fields["files"], "1");
+    assert_eq!(fields["example"], "made/out.rs");
+    Ok(())
+}
+
+/// A file that moved out of an ignored folder is gone from there, so it is still compared and
+/// shows as one moved declaration.
+#[test]
+fn a_file_moved_out_of_an_ignored_folder_is_still_paired() -> TestResult {
+    let glow = "def glow():\n    return 7\n";
+    let mut files = COMMITTED.to_vec();
+    files.push(("made/glow.py", glow));
+    let ignored: &[(&str, &str)] = &[(".gitignore", "made/\n")];
+    let checkouts = LinkedWorktree::of(&[("first", files.as_slice()), ("ignored", ignored)])?;
+    let clean = checkouts.whole_main()?;
+    checkouts.edit_main(&[("made/glow.py", None), ("pkg/glow.py", Some(glow))])?;
+    let edited = checkouts.edited_main(&clean)?;
+    let changes = uncommitted_changes(&edited)?.changes;
+    let source = |side: Option<&ChangeIdentity>| side.map(|side| side.source.to_string());
+    let moved = changes
+        .iter()
+        .find(|change| {
+            source(change.after.as_ref()).is_some_and(|after| after.contains("pkg/glow.py"))
+        })
+        .ok_or("the moved declaration")?;
+    let before = source(moved.before.as_ref()).ok_or("its place in the commit")?;
+    assert!(before.contains("made/glow.py"), "{before}");
+    Ok(())
+}
+
+/// No search answers from a lockfile, and it is compared once it was edited alone.
+#[test]
+fn an_unedited_lockfile_is_not_compared() -> TestResult {
+    let mut files = COMMITTED.to_vec();
+    files.push(("Cargo.lock", "version = 4\n"));
+    let checkouts = LinkedWorktree::of(&[("first", files.as_slice())])?;
+    let clean = checkouts.whole_main()?;
+    assert!(uncommitted_changes(&clean)?.changes.is_empty());
+    assert_eq!(clean.commits_in_memory(), 0);
+
+    checkouts.edit_main(&[("Cargo.lock", Some("version = 4\n# edited\n"))])?;
+    let edited = checkouts.edited_main(&clean)?;
+    uncommitted_changes(&edited)?;
+    assert_eq!(edited.commits_in_memory(), 1);
+    Ok(())
+}
+
+/// The fields of each warning a comparison logged since the last call.
+fn compare_warnings(drain: &mut rift_tracing::LogDrain) -> Vec<String> {
+    drain
+        .queued_records()
+        .iter()
+        .filter(|record| record.operation() == "change.compare" && record.level() == "warn")
+        .map(|record| record.fields().to_owned())
+        .collect()
+}
+
+fn address(side: Option<&ChangeIdentity>) -> Option<&str> {
+    side?.fqdn.as_ref().map(SymbolAddress::as_str)
+}
+
+/// A renamed package and a renamed module give declarations of files that no edit touched
+/// other addresses. The two sides hold such a file apart, so it stays compared.
+#[test]
+fn a_file_that_an_edit_of_another_one_places_elsewhere_is_compared() -> TestResult {
+    let commits = [("first", COMMITTED), ("second", COMMITTED_NEXT)];
+    let cases: [(&str, &[Edit], &[&str]); 2] = [
+        (
+            "a renamed package",
+            &[(
+                "Cargo.toml",
+                Some("[package]\nname = \"lantern\"\nversion = \"1.0.0\"\nedition = \"2021\"\n"),
+            )],
+            &["src/area.rs", "src/lib.rs", "src/shape.rs"],
+        ),
+        (
+            "a renamed module",
+            &[(
+                "src/lib.rs",
+                Some(
+                    "#[path = \"area.rs\"]\npub mod zone;\npub mod shape;\npub fn lit() -> u32 {\n    zone::scale()\n}\npub fn dark() {}\n",
+                ),
+            )],
+            &["src/area.rs", "src/lib.rs"],
+        ),
+    ];
+    for (edit, edits, expected) in cases {
+        let (_checkouts, services) = edited_checkouts(&commits, edits)?;
+        for (state, service) in &services {
+            let case = format!("{state} with {edit}");
+            assert_memory_compares_as_built(&case, service)?;
+            let mut files = Vec::new();
+            for change in uncommitted_changes(service)?.changes {
+                files.extend(changed_path(&serde_json::to_value(&change.after)?));
+            }
+            // The keys of an edited manifest are declarations as well.
+            files.retain(|path| path != "Cargo.toml");
+            files.sort();
+            files.dedup();
+            assert_eq!(files, expected, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// A build output that Git ignores decides the module of its source. A commit built from the
+/// repository cannot tell of it, so two commits are compared under one reading: the
+/// declarations a commit left alone are no change.
+#[test]
+fn commits_of_which_one_is_in_memory_are_read_alike() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[
+        (
+            "first",
+            &[
+                (".gitignore", "dist/\n"),
+                (
+                    "package.json",
+                    "{\"name\": \"beacon\", \"version\": \"1.0.0\", \"main\": \"dist/main.js\"}\n",
+                ),
+                (
+                    "src/main.ts",
+                    "export function lit() {\n  return 1;\n}\nexport function dark() {}\n",
+                ),
+            ],
+        ),
+        (
+            "second",
+            &[(
+                "src/main.ts",
+                "export function lit() {\n  return 2;\n}\nexport function dark() {}\n",
+            )],
+        ),
+    ])?;
+    checkouts.edit_main(&[("dist/main.js", Some("exports.lit = () => 2;\n"))])?;
+    let service = checkouts.whole_main()?;
+    let selection = serde_json::from_value(
+        json!({"from": {"revision": "HEAD~1"}, "to": {"revision": "HEAD"}}),
+    )?;
+    let root = service.index().root();
+    let answer = local_change(root, &selection, &service, service.workspace_limits())?;
+    assert_eq!(answer.changes.len(), 1, "{answer:?}");
+    assert_eq!(answer.changes[0].kind, ChangeKind::Modified);
+    assert_eq!(service.commits_in_memory(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_new_commit_is_compared_from_memory() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    let edited = checkouts.edited_main(&main)?;
+    assert_memory_compares_as_built("an edit", &edited)?;
+
+    checkouts.commit_main("third");
+    checkouts.edit_main(&[(
+        "src/shape.rs",
+        Some("pub struct Shape {\n    pub side: u64,\n}\n"),
+    )])?;
+    let next = checkouts.edited_main(&edited)?;
+    assert_memory_compares_as_built("an edit after a commit", &next)
+}
+
+/// The id of the commit the checkout of `service` stands on.
+fn checked_out(service: &ReadService) -> TestResult<String> {
+    let repository = rift_history::Repository::open(service.index().root())?;
+    Ok(repository.resolve("HEAD")?.commit_id())
+}
+
+/// The commit a checkout stands on is prepared once a comparison read one: after the checkout
+/// took a new base, and after a commit. Nobody pays for it before.
+#[test]
+fn a_commit_is_prepared_after_the_first_comparison() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    let edited = checkouts.edited_main(&main)?;
+    let second = checked_out(&edited)?;
+    assert!(!edited.owes_commit(&second));
+    edited.prepare_commit(&|| false)?;
+    assert_eq!(edited.commits_in_memory(), 0, "nobody compared yet");
+    let read = uncommitted_changes(&edited)?;
+    assert!(!read.changes.is_empty());
+
+    let folded = std::sync::Arc::new(edited.index().folded(&|| false)?);
+    let rebased = checkouts.rebased_main(&edited, &folded)?;
+    assert!(rebased.owes_commit(&second));
+    rebased.prepare_commit(&|| false)?;
+    assert_eq!(rebased.commits_in_memory(), 1);
+    assert!(!rebased.owes_commit(&second));
+    let prepared = uncommitted_changes(&rebased)?;
+    assert_eq!(
+        serde_json::to_value(&prepared)?,
+        serde_json::to_value(&read)?
+    );
+
+    checkouts.commit_main("third");
+    let third = checked_out(&rebased)?;
+    assert!(rebased.owes_commit(&third));
+    rebased.prepare_commit(&|| false)?;
+    assert!(!rebased.owes_commit(&third));
+    assert_eq!(rebased.commits_in_memory(), 1, "the former commit left");
+    assert!(uncommitted_changes(&rebased)?.changes.is_empty());
+    Ok(())
+}
+
+/// A comparison that arrives while the commit is prepared waits for it and finds it held. One
+/// under way builds what it needs, so the preparation waits for its end.
+#[test]
+fn a_comparison_waits_for_the_commit_under_preparation() -> TestResult {
+    const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    let edited = checkouts.edited_main(&main)?;
+    uncommitted_changes(&edited)?;
+    let folded = std::sync::Arc::new(edited.index().folded(&|| false)?);
+    let rebased = checkouts.rebased_main(&edited, &folded)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+
+    let comparing = runtime.block_on(rebased.comparing());
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let third = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2;
+    assert!(rebased.prepare_commit(&third).is_err());
+    assert_eq!(asked.into_inner(), 3, "it waits for the comparison");
+    assert_eq!(rebased.commits_in_memory(), 0);
+    drop(comparing);
+
+    assert!(rebased.prepare_commit(&|| true).is_err());
+    assert_eq!(rebased.commits_in_memory(), 0, "the build was cancelled");
+
+    // The build goes on once the comparison waits for it, and is cancelled when none comes.
+    let (begun, begins) = std::sync::mpsc::channel();
+    let until = std::time::Instant::now() + WAIT_MAX;
+    let is_alone = || {
+        let _ = begun.send(());
+        while !rebased.is_comparison_waiting() {
+            if std::time::Instant::now() > until {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    };
+    std::thread::scope(|scope| -> TestResult {
+        let preparing = scope.spawn(|| rebased.prepare_commit(&is_alone));
+        begins.recv_timeout(WAIT_MAX)?;
+        let _comparing = runtime.block_on(rebased.comparing());
+        assert_eq!(rebased.commits_in_memory(), 1);
+        preparing.join().map_err(|_| "the preparation panicked")??;
+        Ok(())
+    })
+}
+
+/// The comparison a preparation waited for can have read the commit under other rules than the
+/// one before it. The preparation reads it under those, as the next comparison will.
+#[test]
+fn a_commit_is_prepared_under_the_rules_of_the_last_comparison() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    let edited = checkouts.edited_main(&main)?;
+    uncommitted_changes(&edited)?;
+    let folded = std::sync::Arc::new(edited.index().folded(&|| false)?);
+    let rebased = checkouts.rebased_main(&edited, &folded)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+
+    let comparing = std::sync::Mutex::new(Some(runtime.block_on(rebased.comparing())));
+    let ends_under_other_rules = || {
+        let ended = comparing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if ended.is_some() {
+            rebased.expect_comparisons(CommitRules {
+                limits: rebased.workspace_limits(),
+                visibility: SourceVisibility::default()
+                    .with_force_include(vec!["src/excluded.rs".to_owned()]),
+                inclusion: TextFileInclusion::default(),
+                languages: LanguageFileSelections::default(),
+            });
+        }
+        drop(ended);
+        false
+    };
+    rebased.prepare_commit(&ends_under_other_rules)?;
+    assert!(!rebased.owes_commit(&checked_out(&rebased)?));
+    Ok(())
+}
+
+/// Git holds the files of this checkout with other line endings than the checkout, so the
+/// bytes in memory are not the committed ones.
+#[test]
+fn a_checkout_with_converted_line_endings_is_compared_from_memory() -> TestResult {
+    let root = tempfile::tempdir()?;
+    init(root.path());
+    git(root.path(), &["config", "core.autocrlf", "true"]);
+    let write = |files: &[(&str, &str)]| -> TestResult {
+        for (path, text) in files {
+            write_all(root.path(), &[(*path, text.replace('\n', "\r\n").as_str())])?;
+        }
+        Ok(())
+    };
+    for (message, files) in [("first", COMMITTED), ("second", COMMITTED_NEXT)] {
+        write(files)?;
+        commit_settled(root.path(), message, files.iter().map(|(path, _)| path));
+    }
+    let clean = published(root.path())?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let answer = local_change(root.path(), &selection, &clean, clean.workspace_limits())?;
+    assert!(answer.changes.is_empty(), "{answer:?}");
+    assert_eq!(clean.commits_in_memory(), 0, "no file is compared");
+
+    for (path, text) in CRATE_ROOT_EDIT {
+        write(&[(*path, text.ok_or("the edit writes the file")?)])?;
+    }
+    assert_memory_compares_as_built("converted line endings", &published(root.path())?)
 }

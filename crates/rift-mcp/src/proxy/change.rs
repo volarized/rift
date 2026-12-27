@@ -28,6 +28,28 @@ fn change_project(params: &ChangeParams) -> Result<Option<&str>, RiftError> {
     }
 }
 
+/// The context of the live files `request` compares, those of `to` when both sides read some:
+/// the server of that worktree holds them indexed, where another one would read every file of
+/// the worktree again. `None` for another tool, for a comparison without live files, and for
+/// arguments the tool refuses. The live files of a profile are read beside its project.
+pub(super) fn live_side(request: &CallToolRequestParams) -> Option<ReadContext> {
+    if request.name != "change" {
+        return None;
+    }
+    let arguments = request.arguments.clone()?;
+    let params = serde_json::from_value::<ChangeParams>(arguments.into()).ok()?;
+    change_project(&params).ok()?;
+    [params.to, params.from]
+        .into_iter()
+        .flatten()
+        .find(|context| {
+            context.revision().is_none()
+                && !context.staged()
+                && context.profile().is_none()
+                && context.package().is_none()
+        })
+}
+
 /// Names `project` in the `from` and `to` contexts and in every local source of `answer`,
 /// which the backend of that project answered as its own files.
 ///

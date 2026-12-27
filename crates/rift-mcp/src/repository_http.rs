@@ -1049,6 +1049,7 @@ impl RepositoryWorkspaceRegistry {
         let engines = server.engine_hold();
         let service_stop = self.stop.child_token();
         let activity = server.request_activity();
+        activity.begin_serving();
         let syncs = crate::index_sync::ServedSyncs::new(server.clone(), Arc::clone(&activity));
         let compactions =
             crate::index_compact::ServedCompactions::new(server.clone(), Arc::clone(&activity));
@@ -5437,6 +5438,96 @@ mod tests {
             let answer = tokio::time::timeout(readiness(&main), &mut asked).await??;
             assert_eq!(answer.entry["name"], "cedar", "{:?}", answer.entry);
             rift_tracing::info!(elapsed = ?started.elapsed(), "the asked worktree answered");
+        }
+        stop_server(server).await
+    }
+
+    /// The answer of one `sources` call for `lib.rs` in the worktree at `root`.
+    async fn repository_sources(
+        server: &HttpServer,
+        root: &Path,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&std::fs::canonicalize(root)?.to_string_lossy())?,
+        );
+        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let address = "rift://source?namespace=local&path=lib.rs";
+        let response = service
+            .call_tool(
+                CallToolRequestParams::new("sources").with_arguments(
+                    serde_json::json!({"source": address, "context": worktree_context(root)?})
+                        .as_object()
+                        .cloned()
+                        .ok_or("tool arguments must be an object")?,
+                ),
+            )
+            .await?;
+        service.cancel().await?;
+        Ok(response
+            .structured_content
+            .ok_or("structured content must be served")?)
+    }
+
+    /// `sources` answers from the file while the background build of its worktree waits, and
+    /// raises that build to asked priority as any read does.
+    #[tokio::test]
+    async fn sources_raise_the_build_of_their_worktree_without_waiting_for_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let (held, gate) = start_held_background_build(registry, &linked).await?;
+        let answer = repository_sources(&server, &linked).await?;
+        assert_eq!(
+            answer["sources"][0]["text"], "pub fn cedar() {}",
+            "{answer}"
+        );
+        assert_eq!(
+            gate.priorities(&linked),
+            [crate::collection_gate::CollectionPriority::Asked],
+            "the build still waits, now before those nobody asked for"
+        );
+        drop(held);
+        stop_server(server).await
+    }
+
+    /// `sources` in a worktree that is not indexed has it indexed, with background indexing
+    /// off and no other read.
+    #[tokio::test]
+    async fn sources_have_their_worktree_indexed() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_management::{WorktreeState, worktree_states};
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let answer = repository_sources(&server, &linked).await?;
+        assert_eq!(
+            answer["sources"][0]["text"], "pub fn cedar() {}",
+            "{answer}"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let stored = worktree_states(&main)?
+                .into_iter()
+                .find(|entry| entry.root == linked)
+                .map(|entry| entry.state);
+            if matches!(stored, Some(WorktreeState::Indexed { .. })) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the worktree `sources` read is not indexed: {stored:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         stop_server(server).await
     }

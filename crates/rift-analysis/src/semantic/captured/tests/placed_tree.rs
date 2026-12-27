@@ -3,10 +3,12 @@
 //! from nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rift_core::{FileKey, ProjectPath};
 use rift_protocol::identity::SymbolNamespace;
 
+use super::ecmascript_kept::keeps_ecmascript;
 use super::{
     Followed, OverlaidProject, project_following, project_with_metadata, sorted_uses, source_file,
 };
@@ -291,6 +293,11 @@ fn an_edit_places_its_tree_once() {
     for &(name, edit) in EDITS {
         let before = tree();
         let base = project_with_metadata(&documents(&before), &metadata, 1, None);
+        // The index of the base holds its files while an edit is built, the replaced ones too.
+        let base_files = before.values();
+        let _base_facts = base_files
+            .map(|file| Arc::clone(file.syntax_facts()))
+            .collect::<Vec<_>>();
         let files = edited(before, edit);
         let changed = edit
             .iter()
@@ -299,6 +306,13 @@ fn an_edit_places_its_tree_once() {
             .collect::<BTreeSet<_>>();
         let (own, held) = settled(&files, &changed, &metadata, &base);
         assert_eq!(own.placed_files, files.len(), "{name}");
+        // The names of the ECMAScript files stay with the base while none of them differs.
+        let is_apart = |path: &str| {
+            let extension = path.rsplit_once('.').map(|(_, extension)| extension);
+            matches!(extension, Some("rs" | "py"))
+        };
+        let keeps = edit.iter().all(|(path, _)| is_apart(path));
+        assert_eq!(keeps_ecmascript(&own, &base), keeps, "{name}");
         let whole = whole_build(&files, &held, &metadata, (&own, &base));
         assert_eq!(whole.placed_files, 0, "{name}");
         let fresh = project_with_metadata(&documents(&files), &metadata, 3, None);

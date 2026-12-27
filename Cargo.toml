@@ -35,6 +35,7 @@ rift-syntax = { path = "crates/rift-syntax" }
 rift-tracing = { path = "crates/rift-tracing" }
 rift-tracing-macros = { path = "crates/rift-tracing-macros" }
 
+aho-corasick = "1.1.5"
 anstream = "1.0.0"
 anstyle = "1.0.14"
 anyhow = "1.0"

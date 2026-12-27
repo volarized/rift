@@ -2,7 +2,7 @@
 
 use crate::{
     file_lines::FileLines,
-    read::{ReadService, page},
+    read::{CommitRules, ReadService, page},
     search::{HitPayloads, SearchRows, build_symbol_hit, validate_search},
 };
 use rift_core::{
@@ -28,12 +28,15 @@ use std::{
 enum SideIndex<'a> {
     Published(&'a WorkspaceIndex),
     Selected(Box<WorkspaceIndex>),
+    /// A commit read from the index in memory: every file of it, whatever is compared.
+    Held(std::sync::Arc<WorkspaceIndex>),
 }
 impl SideIndex<'_> {
     fn index(&self) -> &WorkspaceIndex {
         match self {
             Self::Published(index) => index,
             Self::Selected(index) => index,
+            Self::Held(index) => index,
         }
     }
 }
@@ -43,10 +46,13 @@ struct Side<'a> {
     selector: LocalState,
     repository: PathBuf,
     policy: Option<std::sync::Arc<rift_index::WorkspaceSourcePolicy>>,
+    /// The files whose declarations are compared.
     paths: std::collections::BTreeSet<String>,
     /// Whether `paths` gained a template that `index` was not asked for.
     lacks_template: bool,
     selected: Option<std::rc::Rc<GitSourceSelection>>,
+    /// The files the selected Git state names; empty for saved files.
+    files: std::rc::Rc<BTreeMap<String, rift_history::TreeFile>>,
     visible: rift_index::RevisionPaths,
     working: BTreeMap<String, Option<WorkingFile>>,
 }
@@ -61,7 +67,11 @@ struct SelectedSide {
     languages: LanguageFileSelections,
     repository: PathBuf,
     identities: BTreeMap<String, Stamp>,
-    files: BTreeMap<String, rift_history::TreeFile>,
+    /// Git's index beside the saved files; none for a commit or the staged files.
+    snapshot: Option<rift_history::GitIndexSnapshot>,
+    files: std::rc::Rc<BTreeMap<String, rift_history::TreeFile>>,
+    /// The selected commit read from the index in memory, when that tells of all its files.
+    held: Option<std::sync::Arc<WorkspaceIndex>>,
 }
 
 impl SelectedSide {
@@ -84,6 +94,8 @@ impl SelectedSide {
         let inclusion = TextFileInclusion::from(&configuration);
         let languages = LanguageFileSelections::from(&configuration);
         let repository = Repository::open(&root)?;
+        let in_main_checkout =
+            repository.main_worktree_root().as_deref() == Some(repository.worktree_root());
         let mut selector = selector.clone();
         if selector.worktree.is_some() {
             selector.worktree = Some(
@@ -108,6 +120,11 @@ impl SelectedSide {
             ),
             None => None,
         };
+        // A commit is the same in every checkout, so its addresses name the main one no more
+        // than they do where that checkout answers.
+        if selector.revision.is_some() && in_main_checkout {
+            selector.worktree = None;
+        }
         let root = if let Some(selected) = &selected {
             selected.repository().root().to_path_buf()
         } else if let Some(child) = &selector.submodule {
@@ -121,6 +138,7 @@ impl SelectedSide {
         let visible = rift_index::RevisionPaths::build(&root, &visibility)?;
         let mut identities = BTreeMap::new();
         let mut files = BTreeMap::new();
+        let mut snapshot = None;
         let policy = if let Some(selected) = &selected {
             files = selected
                 .files(&|path| visible.includes(path))?
@@ -145,7 +163,9 @@ impl SelectedSide {
                     &languages,
                 )?)
             };
-            identities = saved_identities(&root, current, &policy)?;
+            snapshot =
+                rift_history::GitIndexSource::open(&root).and_then(|source| source.snapshot());
+            identities = saved_identities(&root, current, &policy, snapshot.as_ref())?;
             Some(policy)
         };
         Ok(Self {
@@ -158,8 +178,69 @@ impl SelectedSide {
             languages,
             repository: repository_id,
             identities,
-            files,
+            snapshot,
+            files: std::rc::Rc::new(files),
+            held: None,
         })
+    }
+
+    /// Whether the rules of this checkout leave out the saved file at `path`. A file that is
+    /// gone from the checkout is not left out: it was removed.
+    fn ignores(&self, path: &str) -> bool {
+        let Some(policy) = &self.policy else {
+            return false;
+        };
+        let file = self.root.join(path);
+        !self.identities.contains_key(path)
+            && !policy.visible(&file)
+            && std::fs::symlink_metadata(&file).is_ok()
+    }
+
+    /// Whether the saved file at `path` holds what `other` holds there. Git's index tells that
+    /// from the stat of the file, which is not read.
+    fn holds_unedited(&self, path: &str, other: &Self) -> bool {
+        let Some(snapshot) = &self.snapshot else {
+            return false;
+        };
+        std::fs::File::open(self.root.join(path))
+            .ok()
+            .and_then(|file| snapshot.blob(path, &file))
+            .is_some_and(|proven| other.identities.get(path) == Some(&Stamp::from(proven)))
+    }
+
+    /// Whether this side is read from memory or from saved files: a commit is when the
+    /// checkout `current` serves, or its main checkout, stands on it.
+    fn is_at_hand(&self, current: &ReadService) -> Result<bool, RiftError> {
+        match (&self.selected, &self.selector.revision) {
+            (None, _) => Ok(true),
+            (Some(selected), Some(commit)) => current.stands_on(selected.repository(), commit),
+            (Some(_), None) => Ok(false),
+        }
+    }
+
+    /// Reads the commit of this side from the index in memory. Answers whether the side is
+    /// read so, or is one of saved files.
+    fn hold(
+        &mut self,
+        current: &ReadService,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<bool, RiftError> {
+        let (Some(selected), Some(commit)) = (&self.selected, &self.selector.revision) else {
+            return Ok(self.selected.is_none());
+        };
+        let rules = CommitRules {
+            limits,
+            visibility: self.visibility.clone(),
+            inclusion: self.inclusion.clone(),
+            languages: self.languages.clone(),
+        };
+        self.held = current.commit_index(selected, commit, &rules, &|| {
+            Ok(self.files.values().cloned().collect())
+        })?;
+        if self.held.is_some() {
+            current.expect_comparisons(rules);
+        }
+        Ok(self.held.is_some())
     }
 
     fn read<'a>(
@@ -202,7 +283,9 @@ impl SelectedSide {
                 .map(|(component, _)| component.as_str().to_owned())
                 .filter(|component| visible.includes(component)),
         );
-        let index = if let Some(selected) = &self.selected {
+        let index = if let Some(held) = &self.held {
+            SideIndex::Held(std::sync::Arc::clone(held))
+        } else if let Some(selected) = &self.selected {
             let files = asked
                 .iter()
                 .filter_map(|path| {
@@ -236,6 +319,12 @@ impl SelectedSide {
                     continue;
                 };
                 let transformed = match forms.repository_form(path, file.source().as_bytes())? {
+                    // The index holds the declarations of these bytes.
+                    rift_history::WorkingForm::Converted(bytes)
+                        if bytes == file.source().as_bytes() =>
+                    {
+                        continue;
+                    }
                     rift_history::WorkingForm::Converted(bytes) => {
                         WorkingFile::parse(index.index(), file, bytes)
                     }
@@ -273,6 +362,7 @@ impl SelectedSide {
             paths: selected_paths,
             lacks_template,
             selected: self.selected.clone(),
+            files: std::rc::Rc::clone(&self.files),
             visible,
         })
     }
@@ -388,6 +478,7 @@ fn saved_identities(
     root: &Path,
     current: &ReadService,
     policy: &rift_index::WorkspaceSourcePolicy,
+    snapshot: Option<&rift_history::GitIndexSnapshot>,
 ) -> Result<BTreeMap<String, Stamp>, RiftError> {
     let mut identities = BTreeMap::new();
     let paths = if root == current.index().root() {
@@ -402,13 +493,13 @@ fn saved_identities(
                     .iter()
                     .map(|warning| warning.path().clone()),
             )
+            .chain(current.index().excluded_lockfiles().cloned())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>()
     } else {
         policy.visible_paths()?
     };
-    let snapshot = rift_history::GitIndexSource::open(root).and_then(|source| source.snapshot());
     for project_path in paths {
         let path = project_path.as_str().to_owned();
         let held = (root == current.index().root())
@@ -421,7 +512,6 @@ fn saved_identities(
         let identity = held.or_else(|| {
             let file = std::fs::File::open(root.join(&path)).ok()?;
             snapshot
-                .as_ref()
                 .and_then(|snapshot| snapshot.blob(&path, &file))
                 .or_else(|| {
                     file.metadata()
@@ -494,6 +584,28 @@ impl WorkingFile {
 }
 
 impl Side<'_> {
+    /// Compares no file that this side and `other` read from one index in memory: its
+    /// declarations are the same ones on both sides, so none of them changed or moved.
+    fn leave_out_shared(&mut self, other: &mut Self) {
+        let shared = self
+            .paths
+            .iter()
+            .filter(|path| self.shares(other, path))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        self.paths.retain(|path| !shared.contains(path));
+        other.paths.retain(|path| !shared.contains(path));
+    }
+
+    /// Whether this side and `other` read the file at `path` from one index in memory. A file
+    /// of which Git stores other bytes than a side holds is not shared.
+    fn shares(&self, other: &Self, path: &str) -> bool {
+        !self.working.contains_key(path)
+            && !other.working.contains_key(path)
+            && ProjectPath::new(path)
+                .is_ok_and(|path| self.index.index().shares_file(other.index.index(), &path))
+    }
+
     /// The compared paths below `folder`.
     fn paths_below(&self, folder: &ProjectPath) -> impl Iterator<Item = &String> {
         let prefix = format!("{}/", folder.as_str());
@@ -655,9 +767,12 @@ impl Side<'_> {
                         coverage.paths.insert(path);
                         continue;
                     };
-                    let identity = index
-                        .captured_file_identity(&path)
-                        .map_or(Stamp::Unknown, Stamp::from);
+                    let identity = match self.files.get(path.as_str()) {
+                        Some(file) => Stamp::Blob(file.blob()),
+                        None => index
+                            .captured_file_identity(&path)
+                            .map_or(Stamp::Unknown, Stamp::from),
+                    };
                     let address = self.selector.source(path.as_str())?.with_range(
                         rift_protocol::read::TextRange {
                             start: source.range().start(),
@@ -1014,8 +1129,8 @@ impl<'a> Comparison<'a> {
         current: &'a ReadService,
         limits: WorkspaceIndexLimits,
     ) -> Result<Self, RiftError> {
-        let before = SelectedSide::resolve(root, &selection.from, current, limits)?;
-        let after = SelectedSide::resolve(root, &selection.to, current, limits)?;
+        let mut before = SelectedSide::resolve(root, &selection.from, current, limits)?;
+        let mut after = SelectedSide::resolve(root, &selection.to, current, limits)?;
         let same_repository = before.repository == after.repository;
         let mut paths = before
             .identities
@@ -1035,6 +1150,20 @@ impl<'a> Comparison<'a> {
                     .cloned(),
             );
         }
+        let mut edited = std::collections::BTreeSet::new();
+        leave_out_ignored(&mut paths, (&before, &after), &mut edited);
+        // A commit in memory is placed by what the checkout holds beside its files, build
+        // outputs for one, as saved files are. One built from the repository is not, so two
+        // commits are both read from memory or both built. Without a file to compare, neither
+        // is needed.
+        if !paths.is_empty()
+            && before.is_at_hand(current)?
+            && after.is_at_hand(current)?
+            && !(before.hold(current, limits)? && after.hold(current, limits)?)
+        {
+            before.held = None;
+            after.held = None;
+        }
         let before_repository_form = after.selected.is_some();
         let after_repository_form = before.selected.is_some();
         let mut left = before.read(current, limits, &paths, before_repository_form)?;
@@ -1045,6 +1174,13 @@ impl<'a> Comparison<'a> {
             let is_settled = |side: &Side<'_>| side.paths == paths && !side.lacks_template;
             let (is_left_settled, is_right_settled) = (is_settled(&left), is_settled(&right));
             if is_left_settled && is_right_settled {
+                // A compared file can bring in an ignored one that depends on it.
+                leave_out_ignored(&mut left.paths, (&before, &after), &mut edited);
+                right.paths.clone_from(&left.paths);
+                warn_ignored(&edited);
+                if same_repository && selection.from.profile == selection.to.profile {
+                    left.leave_out_shared(&mut right);
+                }
                 break Ok(Self {
                     before: left,
                     after: right,
@@ -1147,7 +1283,9 @@ pub(crate) fn committed_changes(
             inclusion: inclusion.clone(),
             languages: languages.clone(),
             identities: BTreeMap::new(),
-            files,
+            snapshot: None,
+            files: std::rc::Rc::new(files),
+            held: None,
             selector: LocalState {
                 revision: Some(revision.commit_id()),
                 ..LocalState::default()
@@ -1330,6 +1468,42 @@ pub fn search_change(
 
 #[cfg(test)]
 mod tests;
+
+/// Takes out of `paths` what the rules of a checkout ignore: what it has there is not known, so
+/// there is nothing to compare it with. Adds to `edited` the files that are not proven to hold
+/// what the other side holds.
+fn leave_out_ignored(
+    paths: &mut std::collections::BTreeSet<String>,
+    (before, after): (&SelectedSide, &SelectedSide),
+    edited: &mut std::collections::BTreeSet<String>,
+) {
+    paths.retain(|path| {
+        let (ignoring, other) = if before.ignores(path) {
+            (before, after)
+        } else if after.ignores(path) {
+            (after, before)
+        } else {
+            return true;
+        };
+        if !ignoring.holds_unedited(path, other) {
+            edited.insert(path.clone());
+        }
+        false
+    });
+}
+
+/// Names the edited files that [`leave_out_ignored`] took out: the answer says nothing of them.
+fn warn_ignored(edited: &std::collections::BTreeSet<String>) {
+    if let Some(example) = edited.first() {
+        rift_tracing::warn!(
+            component = "change",
+            operation = "change.compare",
+            files = edited.len(),
+            example = example.as_str(),
+            "edited files that the rules of the checkout ignore are not compared"
+        );
+    }
+}
 
 fn warn_comparison(complete: bool) {
     if !complete {

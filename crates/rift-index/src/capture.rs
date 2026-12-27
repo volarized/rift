@@ -9,7 +9,7 @@
 //! use that same stat identity; file contents are never an identity fallback.
 
 mod selection;
-pub(crate) use selection::{DiscoveryInputs, SelectionInputs};
+pub(crate) use selection::{DiscoveryInputs, MovedFolder, SelectionInputs};
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,7 +21,7 @@ use rift_core::constants::RIFT_STATE_DIRECTORY;
 use rift_core::{FileIdentity, FileKey, ProjectPath};
 use tempfile::NamedTempFile;
 
-use crate::workspace::{ReadRecord, WorkspaceIndexLimits, read_file_bytes};
+use crate::workspace::{ReadRecord, SelectionRules, WorkspaceIndexLimits, read_file_bytes};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use nix::sys::statfs::statfs;
 pub(crate) use rift_core::FileStat;
@@ -234,6 +234,8 @@ pub(crate) struct CaptureSelection {
     pub(crate) source: Vec<PathBuf>,
     pub(crate) other: Vec<PathBuf>,
     pub(crate) inputs: Option<Arc<SelectionInputs>>,
+    /// What the discovery selected by, for a folder that is listed again.
+    pub(crate) rules: Option<Arc<SelectionRules>>,
     pub(crate) boundary: Option<CaptureBoundary>,
 }
 
@@ -694,8 +696,8 @@ pub fn on_capture_read(path: &Path, hook: ReadHook) {
     on_read(ReadSeam::Capture, path, hook);
 }
 
-/// Runs `hook` once, after the next index read has taken the bytes of `path`: a startup
-/// or rebuild read, before it records the file's stat after the read.
+/// Runs `hook` once, after the next index read has taken the bytes of `path`, or was denied
+/// them: a startup or rebuild read, before it records the file's stat after the read.
 ///
 /// # Panics
 ///

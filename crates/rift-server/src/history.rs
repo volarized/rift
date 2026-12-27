@@ -1331,6 +1331,42 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Beside a file that failed analysis, an address without a declaration has an empty
+    /// history, and a declared symbol keeps its own.
+    #[test]
+    fn a_graph_history_beside_a_broken_file_answers_a_missing_symbol_with_no_rows() -> TestResult {
+        use rift_search::sparql::{GraphDataset, GraphLimits, QueryCancellation, SymbolSelection};
+
+        let (directory, _service) = shared_path_fixture()?;
+        let root = directory.path();
+        fs::create_dir(root.join("stray"))?;
+        fs::write(root.join("stray/broken.rs"), "pub fn broken( {}\n")?;
+        let service = current(root)?;
+        let folder = tempfile::tempdir()?;
+        let store = filled_store(root, folder.path(), &HistoryConfiguration::default())?;
+        let (stored, _) = stored(&store, HistoryStrategy::Everything);
+        stored.progress().record_plan(2, 0);
+        service.attach_history_store(&stored);
+        let id = timeline_identity(&service, service.index().symbols("beacon_one")?[0])?;
+        let absent = id.as_str().replace("beacon_one", "beacon_none");
+        let input = service.local_search_view_input()?;
+        let triples = |address: &str| -> TestResult<usize> {
+            let mut dataset = GraphDataset::builder(GraphLimits::default());
+            input.project_history(
+                &service,
+                SymbolSelection::Identified(address),
+                &mut dataset,
+                &QueryCancellation::new(),
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )?;
+            Ok(dataset.build().triple_count())
+        };
+
+        assert!(triples(id.as_str())? > 0);
+        assert_eq!(triples(&absent)?, 0);
+        Ok(())
+    }
+
     #[test]
     fn a_stored_timeline_reaches_the_first_commit() -> TestResult {
         let (directory, service) = shared_path_fixture()?;

@@ -22,6 +22,12 @@ use rift_provider::traversal::{self, FlowEnd, FlowWalk, FlowWalkLimits, WalkStep
 use super::ReadService;
 use crate::file_lines::FileLines;
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread grouped the uses of a project for a walk.
+    pub(super) static EVIDENCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ReadService {
     /// Reads the symbol addresses reachable from the start through published and supplied
     /// claims, including claims awaiting resolution. Engine acquisition visits these addresses.
@@ -36,8 +42,7 @@ impl ReadService {
         let context = self
             .local_context()
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
-        let mut evidence =
-            OccurrenceFlowEvidence::new(self.index(), &context)?.with_claims(claims)?;
+        let mut evidence = flow_evidence(self.index(), &context, claims)?;
         flow_reach(&mut evidence, request).map(|(addresses, _)| addresses)
     }
 
@@ -45,7 +50,7 @@ impl ReadService {
     /// walk reads them. Targets outside the project name the standard library or a package.
     ///
     /// Only a flow that ends outside the project passes such a target, so a request whose end
-    /// the project holds reads none.
+    /// the project holds reads none and groups no uses.
     ///
     /// # Errors
     /// Returns the typed cause of an endpoint or publication failure.
@@ -54,19 +59,19 @@ impl ReadService {
         request: &FlowsToolParams,
         claims: &ProviderClaims,
     ) -> Result<Vec<StoredOccurrence>, SymbolUnavailableReason> {
-        if outside_symbol(&request.to).is_none() {
+        let Some(end) = outside_symbol(&request.to) else {
             return Ok(Vec::new());
-        }
+        };
         let context = self
             .local_context()
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?;
-        let mut evidence =
-            OccurrenceFlowEvidence::new(self.index(), &context)?.with_claims(claims)?;
-        match endpoint_visits(&mut evidence, &request.to, request) {
-            Err(SymbolUnavailableReason::NoResultsFound) => {
+        let selected = endpoint_selection(request, end.clone(), None, None);
+        match OccurrenceFlowEvidence::selected_visits(self.index(), &context, &selected) {
+            Ok(visits) if !visits.is_empty() => Ok(Vec::new()),
+            Ok(_) | Err(SymbolUnavailableReason::NoResultsFound) => {
+                let mut evidence = flow_evidence(self.index(), &context, claims)?;
                 flow_reach(&mut evidence, request).map(|(_, uses)| uses)
             }
-            Ok(_) => Ok(Vec::new()),
             Err(reason) => Err(reason),
         }
     }
@@ -108,8 +113,7 @@ impl ReadService {
                 ))
                 .error());
         }
-        let mut evidence = match OccurrenceFlowEvidence::new(self.index(), context)
-            .and_then(|evidence| evidence.with_claims(claims))
+        let mut evidence = match flow_evidence(self.index(), context, claims)
             .map(|evidence| evidence.with_retarget(&retarget))
         {
             Ok(evidence) => evidence,
@@ -160,6 +164,17 @@ impl ReadService {
     ) -> RiftError {
         endpoint_error(self, endpoint, reason)
     }
+}
+
+/// The evidence of one walk: the captured uses of the whole project and the supplied `claims`.
+fn flow_evidence<'index>(
+    index: &'index rift_index::WorkspaceIndex,
+    context: &LocalContext,
+    claims: &ProviderClaims,
+) -> Result<OccurrenceFlowEvidence<'index>, SymbolUnavailableReason> {
+    #[cfg(test)]
+    EVIDENCE_BUILDS.set(EVIDENCE_BUILDS.get() + 1);
+    OccurrenceFlowEvidence::new(index, context)?.with_claims(claims)
 }
 
 /// The symbol addresses the start of a flow reaches, and the claims owned on the way.
@@ -425,13 +440,14 @@ fn endpoint_error(
     reason.read_error("flows", &SymbolReadErrorContext::new(&detail))
 }
 
-/// The visits one endpoint selects.
-fn endpoint_visits(
-    evidence: &mut OccurrenceFlowEvidence<'_>,
-    endpoint: &FlowEndpoint,
+/// The candidates of `fqdn` one endpoint of `request` selects.
+fn endpoint_selection(
     request: &FlowsToolParams,
-) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
-    let selection = |fqdn, source, binding| SymbolCandidatesParams {
+    fqdn: rift_protocol::identity::SymbolAddress,
+    source: Option<rift_protocol::identity::SourceAddress>,
+    binding: Option<SymbolBinding>,
+) -> SymbolCandidatesParams {
+    SymbolCandidatesParams {
         fqdn,
         revision: request.revision.clone(),
         source,
@@ -439,13 +455,22 @@ fn endpoint_visits(
         include: BTreeSet::new(),
         page: 1,
         max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
-    };
+    }
+}
+
+/// The visits one endpoint selects.
+fn endpoint_visits(
+    evidence: &mut OccurrenceFlowEvidence<'_>,
+    endpoint: &FlowEndpoint,
+    request: &FlowsToolParams,
+) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
     let visits = match endpoint {
         FlowEndpoint::Symbol(fqdn) => {
-            evidence.symbol_visits(&selection(fqdn.clone(), None, None))?
+            evidence.symbol_visits(&endpoint_selection(request, fqdn.clone(), None, None))?
         }
         FlowEndpoint::Source(source) => evidence.source_visits(source)?,
-        FlowEndpoint::Selection(selected) => evidence.symbol_visits(&selection(
+        FlowEndpoint::Selection(selected) => evidence.symbol_visits(&endpoint_selection(
+            request,
             selected.fqdn.clone(),
             selected.source.clone(),
             selected.binding.clone(),

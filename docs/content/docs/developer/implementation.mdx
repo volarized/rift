@@ -383,8 +383,8 @@ is compared as an ignore file is: the rebuild reads the files the key hides or s
 Any other edit of `rift.toml` reads the text of that file again and shares every other file with
 the previous index.
 
-Before each settled current-tree tool read, the server compares every included workspace file
-with the record the publication holds for it, then waits until the published index counter
+Before each settled read of the current tree's index, the server compares every included workspace
+file with the record the publication holds for it, then waits until the published index counter
 matches its observation. That capture already walked the tree, so a read that finds the index
 behind names the files that moved rather than asking for a whole rebuild. A file that appeared or disappeared because a `.gitignore` changed
 is the exception: the published index still applies the ignore files it was built under, so
@@ -449,6 +449,12 @@ read as absent and written again. A serial never wraps: a store that cannot adva
 it refuses the publication. No lock covers the record across processes: one server
 per workspace keeps a second writer away. No revision is folded over the files.
 
+A request keeps the paths that its last comparison selected, with the metadata of each folder and
+ignore file that decided over them. When a folder moved and no ignore file did, the request lists
+that folder alone. A save that renames a new file over the old one leaves the same names there, so
+it walks nothing else. Another selected file or folder, or a changed ignore file, walks the
+workspace.
+
 Every complete pass still walks the source policy to discover new and removed paths. The
 watcher's loss flag requests this recovery before path filtering, including a loss event with
 no path. The observer and publisher share the publication lane, where the candidate's epoch
@@ -470,7 +476,8 @@ interval after this one ended.
 A check pauses while a rebuild runs or waits and while a request compares the tree, before it
 starts and between two files. It goes on once neither ran for 200 ms. Its pauses end after 10 s in
 all, so it also finishes under constant edits. The history fill pauses for a rebuild and until the
-requests after it compared the tree, for 10 s per commit in all. Requests alone do not pause it.
+requests after it compared the tree, for 10 s per commit in all. It also pauses while reads wait
+or run, for 30 s in all over one fill, and then goes on beside them.
 
 A recorded rebuild failure is retried even after the tree returns to the publication's exact
 bytes. An empty incremental recovery reuses the read service and clears the failure without
@@ -494,6 +501,11 @@ gone. An observation of the whole workspace, such as a new directory, stays owed
 while the files named beside it are published. The first observed lock fixes the deadline, so repeated events
 cannot renew the wait. An expired lock is named in the log and passed until its absence is observed.
 Shutdown cancels the wait.
+
+Until the first complete publication, the budget starts again whenever it runs out and Git wrote
+files since the last look, so a worktree is not indexed while `git worktree add` still writes it.
+A look reads the modification times of at most 1,024 files, spread evenly over the commit `HEAD`
+names. A lock left by a Git command that died moves no file and expires as above.
 
 ### Repository serving
 
@@ -577,8 +589,10 @@ index built whole there. In the background, a **fold** turns such an index into 
 - in the main worktree, after a commit, or once each edit resolves more than 256 files again
 - in a linked worktree, once more than half of its files are resolved again
 
-One fold runs at a time, on one thread. It holds no turn of the collection lane and starts, and
-goes from phase to phase, only while no build and no read waits.
+One fold runs at a time, on one thread, and holds no turn of the collection lane. Before it starts,
+and before each phase, it waits while a build waits or runs, and while a read does or ended less
+than 200 ms ago. It waits 30 s for reads in all and then goes on beside them. No read waits for a
+fold.
 
 When the main worktree publishes every file of a new commit, the server compares each linked
 worktree with that index. The worktree takes it as its base when half of its files or less are
@@ -626,7 +640,7 @@ again after it.
 The initial publication answers reads before discovery finishes. The supervisor discovers visible
 paths and publishes how many files it selected. It then reads every selected file in bounded
 batches across the worker pool, and builds and publishes the complete index once. No publication
-holds a part of the files: every read waits for the complete index, and semantic facts,
+holds a part of the files: a read of the index waits for the complete one, and semantic facts,
 documentation, and the declaration inventory are built over all files of a publication. Each
 publication owns its map, source catalog, configuration, and preparation counts.
 
@@ -662,7 +676,7 @@ is `context`. That context knows none of its inputs, so the next change to any f
 takes as input reads it again: a manifest or lockfile a resolver claims, or a standard library
 pin at the workspace root such as `rust-toolchain.toml` or `.python-version`.
 
-Every read waits for the initial preparation to publish the complete index, within
+Every read of the index waits for the initial preparation to publish all of it, within
 `[server] readiness_timeout`. When the wait ends first, the read fails with
 `temporarily_unavailable` and reports the indexing progress the CLI shows; no read answers from
 part of the sources.

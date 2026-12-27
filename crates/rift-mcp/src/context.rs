@@ -1,6 +1,7 @@
 //! Resolves a context argument to what a read takes: a worktree, its live or staged files
 //! or one commit, a release of a dependency, and a profile.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rift_error::{RiftError, errors};
@@ -318,6 +319,7 @@ pub(crate) fn accept_addresses(
         serde_json::Value::Array(values) => values.as_slice(),
         value => std::slice::from_ref(value),
     });
+    let mut checkouts = ListedCheckouts::default();
     values
         .filter_map(serde_json::Value::as_str)
         .filter(|text| text.starts_with(SOURCE_ADDRESS_PREFIX))
@@ -327,18 +329,20 @@ pub(crate) fn accept_addresses(
                 .selector("project")
                 .is_none_or(|name| name == "local")
         })
-        .try_for_each(|address| accept_address(root, Some(arguments), &address))
+        .try_for_each(|address| accept_address(&mut checkouts, root, Some(arguments), &address))
 }
 
 /// Accepts `address` in a call with `arguments` that opens the files of `root` for it: when it
 /// names a worktree, that is the checkout holding `root`. A commit is the same in every
 /// checkout, so an address needs no agreement under a context that names one and no
 /// worktree, unless the address itself names the staged files or a revision such as `HEAD`.
+/// The addresses of one call share `checkouts`.
 ///
 /// # Errors
 /// Returns `context_address_worktree` for an address of another worktree, and the refusal of
 /// [`resolve_context`] for one that the repository of `root` does not have.
 pub(crate) fn accept_address(
+    checkouts: &mut ListedCheckouts,
     root: &Path,
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
     address: &rift_protocol::identity::SourceAddress,
@@ -349,9 +353,7 @@ pub(crate) fn accept_address(
         Some(path) if Path::new(path).is_absolute() => Worktree::Path(path.to_owned()),
         Some(name) => Worktree::Name(name.to_owned()),
     };
-    let checkout =
-        |worktree| resolve_context(root, &ReadContext::default().with_worktree(worktree));
-    let named = checkout(wanted)?;
+    let (named, _) = checkouts.checkout(root, &wanted)?;
     let written = arguments
         .and_then(|arguments| arguments.get("context")?.as_str())
         .unwrap_or_default();
@@ -364,19 +366,20 @@ pub(crate) fn accept_address(
     if commit && !own_state {
         return Ok(());
     }
-    let opened = checkout(Worktree::Path(root.to_string_lossy().into_owned()))?;
-    if named.worktree().root() == opened.worktree().root() {
+    let opened = Worktree::Path(root.to_string_lossy().into_owned());
+    let (opened, _) = checkouts.checkout(root, &opened)?;
+    if named.root() == opened.root() {
         return Ok(());
     }
     errors::server::context_address_worktree()
         .address(address.as_str())
-        .worktree(named.worktree().worktree().as_str())
+        .worktree(named.worktree().as_str())
         .context(if written.is_empty() {
             "worktree=."
         } else {
             written
         })
-        .opened(opened.worktree().worktree().as_str())
+        .opened(opened.worktree().as_str())
         .fail()
 }
 
@@ -460,9 +463,16 @@ pub(crate) fn name_typed(
 /// The folder of the worktree named `name`, by `.` or its Git worktree name, in the
 /// repository that holds `start`; `None` when the repository has no such worktree.
 pub(crate) fn worktree_folder(start: &Path, name: &str) -> Option<PathBuf> {
-    let context = ReadContext::parse(&format!("worktree={name}")).ok()?;
-    let resolved = resolve_context(start, &context).ok()?;
-    Some(resolved.worktree().root().to_path_buf())
+    listed_folder(&mut ListedCheckouts::default(), start, name)
+}
+
+/// As [`worktree_folder`], from `checkouts`.
+fn listed_folder(checkouts: &mut ListedCheckouts, start: &Path, name: &str) -> Option<PathBuf> {
+    let context = ReadContext::parse(&format!("worktree={name}"))
+        .ok()
+        .filter(|context| context.project().is_none())?;
+    let (worktree, _) = checkouts.checkout(start, context.worktree()).ok()?;
+    Some(worktree.root)
 }
 
 /// `value` with every live address that names a worktree by `.` or its Git worktree name,
@@ -470,6 +480,10 @@ pub(crate) fn worktree_folder(start: &Path, name: &str) -> Option<PathBuf> {
 /// repository that holds `start` takes. An address the repository cannot resolve stays as it
 /// is, and the read refuses it.
 pub(crate) fn address_folders(start: &Path, value: &mut serde_json::Value) {
+    name_folders(&mut ListedCheckouts::default(), start, value);
+}
+
+fn name_folders(checkouts: &mut ListedCheckouts, start: &Path, value: &mut serde_json::Value) {
     use rift_protocol::identity::{SOURCE_ADDRESS_PREFIX, SourceAddress, SourceNamespace};
 
     match value {
@@ -490,7 +504,7 @@ pub(crate) fn address_folders(start: &Path, value: &mut serde_json::Value) {
             {
                 return;
             }
-            let Some(folder) = worktree_folder(start, name) else {
+            let Some(folder) = listed_folder(checkouts, start, name) else {
                 return;
             };
             let Some(folder) = folder.to_str() else {
@@ -502,15 +516,84 @@ pub(crate) fn address_folders(start: &Path, value: &mut serde_json::Value) {
         }
         serde_json::Value::Array(values) => {
             for value in values {
-                address_folders(start, value);
+                name_folders(checkouts, start, value);
             }
         }
         serde_json::Value::Object(fields) => {
             for value in fields.values_mut() {
-                address_folders(start, value);
+                name_folders(checkouts, start, value);
             }
         }
         _ => {}
+    }
+}
+
+/// The checkouts of the repository that holds one folder, as one listing found them.
+struct Checkouts {
+    /// The folder of the project and the root of the checkout that holds it; `None` outside Git.
+    project: Option<(PathBuf, PathBuf)>,
+    worktrees: Vec<ContextWorktree>,
+}
+
+impl Checkouts {
+    fn of(start: &Path) -> Result<Self, RiftError> {
+        let Ok(repository) = Repository::open(start) else {
+            return Ok(Self {
+                project: None,
+                worktrees: vec![ContextWorktree::unversioned(canonical(start)?)],
+            });
+        };
+        Ok(Self {
+            project: Some((
+                repository.root().to_path_buf(),
+                repository.worktree_root().to_path_buf(),
+            )),
+            worktrees: repository
+                .worktrees()?
+                .iter()
+                .map(ContextWorktree::from_git)
+                .collect(),
+        })
+    }
+
+    /// The checkout `wanted` names, and the folder of the project in it.
+    fn checkout(&self, wanted: &Worktree) -> Result<(ContextWorktree, PathBuf), RiftError> {
+        let worktree = select_worktree(&self.worktrees, wanted)?.clone();
+        if let Some(cause) = &worktree.unreadable {
+            return errors::history::storage()
+                .operation(format!("read HEAD of {}", worktree.context_value()))
+                .detail(cause)
+                .fail();
+        }
+        let folder = match &self.project {
+            Some((project, checkout)) => project_folder(project, checkout, &worktree)?,
+            None => worktree.root.clone(),
+        };
+        Ok((worktree, folder))
+    }
+}
+
+/// The checkouts that the addresses of one call name. Each repository is opened, and its
+/// worktrees are listed, for the first address that needs them.
+#[derive(Default)]
+pub(crate) struct ListedCheckouts(BTreeMap<PathBuf, Result<Checkouts, RiftError>>);
+
+impl ListedCheckouts {
+    /// The checkout `wanted` names in the repository that holds `start`, and the folder of the
+    /// project in it.
+    fn checkout(
+        &mut self,
+        start: &Path,
+        wanted: &Worktree,
+    ) -> Result<(ContextWorktree, PathBuf), RiftError> {
+        let listed = self
+            .0
+            .entry(start.to_path_buf())
+            .or_insert_with(|| Checkouts::of(start));
+        match listed {
+            Ok(checkouts) => checkouts.checkout(wanted),
+            Err(error) => Err(error.clone()),
+        }
     }
 }
 
@@ -542,26 +625,8 @@ pub(crate) fn resolve_context(
             .violation("a registered project is read through the connection that registers it")
             .fail();
     }
-    let repository = Repository::open(start);
-    let worktrees = match &repository {
-        Ok(repository) => repository
-            .worktrees()?
-            .iter()
-            .map(ContextWorktree::from_git)
-            .collect(),
-        Err(_) => vec![ContextWorktree::unversioned(canonical(start)?)],
-    };
-    let worktree = select_worktree(&worktrees, context.worktree())?.clone();
-    if let Some(cause) = &worktree.unreadable {
-        return errors::history::storage()
-            .operation(format!("read HEAD of {}", worktree.context_value()))
-            .detail(cause)
-            .fail();
-    }
-    let folder = match &repository {
-        Ok(repository) => project_folder(repository.root(), repository.worktree_root(), &worktree)?,
-        Err(_) => worktree.root.clone(),
-    };
+    let checkouts = Checkouts::of(start)?;
+    let (worktree, folder) = checkouts.checkout(context.worktree())?;
     let reads = match (context.revision(), context.staged()) {
         (None, false) => ContextReads::Live,
         (None, true) => ContextReads::Staged {
@@ -581,7 +646,7 @@ pub(crate) fn resolve_context(
         folder,
         reads,
         profile,
-        worktrees,
+        worktrees: checkouts.worktrees,
     })
 }
 

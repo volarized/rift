@@ -406,6 +406,69 @@ fn a_rust_miss_inside_the_broken_package_stays_unavailable() -> TestResult {
     Ok(())
 }
 
+// The broken package leaves the Rust candidates undecided. A read of an address without a
+// declaration still answers: no candidate and the closest addresses, or no syntax rows.
+#[test]
+fn reads_of_a_rust_miss_beside_a_broken_package_answer() -> TestResult {
+    use rift_search::sparql::{
+        GraphDataset, GraphLimits, QueryCancellation, SymbolSelection, SyntaxSelection,
+    };
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_a_broken_package(directory.path())?;
+    let service = build(directory.path())?;
+    let absent = "rift://symbol/rust/beacon/config#load_confg";
+    let request: SymbolCandidatesParams =
+        serde_json::from_value(serde_json::json!({ "fqdn": absent }))?;
+    let mut missing = service.symbol_candidates(&request, &service.local_context()?)?;
+    assert!(missing.candidates.is_empty(), "{missing:?}");
+    assert_eq!(
+        missing.closest.first().map(SymbolAddress::as_str),
+        Some("rift://symbol/rust/beacon/config#load_config"),
+        "{missing:?}"
+    );
+    missing.closest.clear();
+    let held = service.held_symbol_candidates(&request, &service.local_context()?)?;
+    assert_eq!(held, missing, "the closest symbols alone are left out");
+    let mut dataset = GraphDataset::builder(GraphLimits::default());
+    service.local_search_view_input()?.project_syntax_elements(
+        &service,
+        SyntaxSelection {
+            symbols: SymbolSelection::Identified(absent),
+            source: false,
+        },
+        &mut dataset,
+        &QueryCancellation::new(),
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    )?;
+    assert_eq!(dataset.build().triple_count(), 0);
+    Ok(())
+}
+
+// The absence of an address in the broken package stays open. A graph read of the address
+// still answers, without a row.
+#[test]
+fn graph_reads_of_a_rust_miss_inside_the_broken_package_have_no_rows() -> TestResult {
+    use rift_search::sparql::{
+        GraphDataset, GraphLimits, QueryCancellation, SymbolSelection, SyntaxSelection,
+    };
+    let directory = tempfile::tempdir()?;
+    rust_package_beside_a_broken_package(directory.path())?;
+    let service = build(directory.path())?;
+    let input = service.local_search_view_input()?;
+    let absent = SymbolSelection::Identified("rift://symbol/rust/other#missing");
+    let cancellation = QueryCancellation::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut dataset = GraphDataset::builder(GraphLimits::default());
+    input.project_symbols(&service, absent, &mut dataset, &cancellation, deadline)?;
+    let syntax = SyntaxSelection {
+        symbols: absent,
+        source: false,
+    };
+    input.project_syntax_elements(&service, syntax, &mut dataset, &cancellation, deadline)?;
+    assert_eq!(dataset.build().triple_count(), 0);
+    Ok(())
+}
+
 // A broken Rust file no package reaches cannot be charged to one package, so it keeps every
 // Rust miss unavailable.
 #[test]
@@ -2213,6 +2276,81 @@ fn flow_evidence_walks_callers_and_engine_claims_both_ways() -> TestResult {
         vec![vec!["leaf".to_owned(), "extra".to_owned()]],
         "{back:#?}"
     );
+    Ok(())
+}
+
+/// `index.ts` with a `main` that calls `leaf`, and a flow request from `main` to `to`.
+fn main_calls_leaf(
+    directory: &std::path::Path,
+    to: &str,
+) -> TestResult<(ReadService, rift_protocol::mcp_flows::FlowsToolParams)> {
+    std::fs::write(
+        directory.join("index.ts"),
+        "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+    )?;
+    let request = serde_json::from_value(serde_json::json!({
+        "from": "rift://symbol/typescript/index#main",
+        "to": to,
+    }))?;
+    Ok((build(directory)?, request))
+}
+
+#[test]
+fn a_flow_to_a_project_symbol_groups_the_uses_once() -> TestResult {
+    use crate::read::flows::EVIDENCE_BUILDS;
+    use rift_protocol::mcp_flows::FlowsToolResult;
+    let directory = tempfile::tempdir()?;
+    let leaf = "rift://symbol/typescript/index#leaf";
+    let (service, request) = main_calls_leaf(directory.path(), leaf)?;
+    let claims = rift_index::ProviderClaims::default();
+    let before = EVIDENCE_BUILDS.get();
+    let uses = service
+        .flow_uses(&request, &claims)
+        .map_err(|reason| format!("{reason:?}"))?;
+    assert!(uses.is_empty(), "{uses:#?}");
+    let context = service.local_context()?;
+    let answer = service.flows_in_context(&request, &context, &claims, |record| record, None)?;
+    let FlowsToolResult::Flows { flows, .. } = answer else {
+        return Err(format!("both ends exist: {answer:#?}").into());
+    };
+    let flows = flows
+        .iter()
+        .map(|flow| {
+            flow.steps
+                .iter()
+                .map(|step| {
+                    let kind = step.kind.as_ref().map(|kind| kind.0.as_str());
+                    (kind, step.symbol.as_str())
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // The call reads the name it calls, so it is a flow of each kind.
+    let main = (None, "rift://symbol/typescript/index#main");
+    let expected = ["calls", "reads"].map(|kind| vec![main, (Some(kind), leaf)]);
+    assert_eq!(flows, expected);
+    assert_eq!(EVIDENCE_BUILDS.get() - before, 1);
+    Ok(())
+}
+
+#[test]
+fn a_flow_to_a_symbol_outside_the_project_reads_the_uses_on_its_way() -> TestResult {
+    use crate::read::flows::EVIDENCE_BUILDS;
+    let directory = tempfile::tempdir()?;
+    let outside = "rift://symbol/typescript/elsewhere#gone";
+    let (service, request) = main_calls_leaf(directory.path(), outside)?;
+    let before = EVIDENCE_BUILDS.get();
+    let uses = service
+        .flow_uses(&request, &rift_index::ProviderClaims::default())
+        .map_err(|reason| format!("{reason:?}"))?;
+    let mut targets = uses
+        .iter()
+        .map(|used| (used.kind.0.as_str(), used.target.symbol.as_str()))
+        .collect::<Vec<_>>();
+    targets.sort_unstable();
+    let leaf = "rift://symbol/typescript/index#leaf";
+    assert_eq!(targets, [("calls", leaf), ("reads", leaf)]);
+    assert_eq!(EVIDENCE_BUILDS.get() - before, 1);
     Ok(())
 }
 

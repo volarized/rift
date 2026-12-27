@@ -466,6 +466,31 @@ async fn a_change_from_a_linked_worktree_reads_the_main_one() -> TestResult {
     workspace.stop().await
 }
 
+/// The worktree whose live files a change compares answers it. The addresses of the commit
+/// beside them name no other worktree, so all of them read back under the context in use.
+#[tokio::test]
+async fn a_change_of_a_worktree_reads_back_under_its_context() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    for (from, declared) in [
+        ("worktree=.&revision=HEAD", "baseline_only"),
+        ("revision=main", "baseline_only"),
+        ("worktree=agent-a&revision=HEAD", "branch_only"),
+    ] {
+        let changed = workspace
+            .call("change", json!({"from": from, "to": "worktree=agent-a"}))
+            .await?;
+        let rendered = text(&changed);
+        assert!(rendered.contains(declared), "{from}: {rendered}");
+        assert!(rendered.contains("agent_only"), "{from}: {rendered}");
+        assert!(!rendered.contains("main_only"), "{from}: {rendered}");
+        for address in live_addresses(&changed, true)? {
+            let read = json!({"source": address.as_str(), "context": "worktree=agent-a"});
+            workspace.call("sources", read).await?;
+        }
+    }
+    workspace.stop().await
+}
+
 /// Every tool that takes a source address refuses one of another worktree than its context,
 /// and reads it under the context of its own worktree, by name or by folder.
 #[tokio::test]

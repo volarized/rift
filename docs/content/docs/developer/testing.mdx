@@ -11,10 +11,13 @@ macOS, and x86-64 Windows. Each environment runs seven test jobs, `mcp`, `analys
 own packages' test targets, runs their unit tests, and then their live suites from the same build.
 `cli` holds `rift` and `rift-index`, and `server` holds every package no other job names.
 
-The tests are divided into eleven test groups. A group has the time limit of a test run to itself and
-writes a result file of its own. A job runs the group of its name, and three jobs run several groups one
-after another from one build, each of them also after an earlier one failed:
+The tests are divided into sixteen test groups. A group has the time limit of a test run to itself
+and writes a result file of its own. A job runs the group of its name, and five jobs run several
+groups one after another from one build, each of them also after an earlier one failed:
 
+- `mcp` runs the groups `mcp`, `mcp-worktrees`, and `mcp-integration`, all with tests of `rift-mcp`:
+  `mcp-integration` has the integration tests in the package's `tests` folder, `mcp-worktrees` the
+  modules below `src` that serve linked worktrees or follow them, and `mcp` the remaining tests.
 - `analysis` runs the groups `analysis`, `analysis-edits`, and `analysis-modules`. The last two make
   edits and compare each result with one built from nothing: `analysis-modules` runs the tests in the
   modules below `semantic::captured::tests` of `rift-analysis`, and `analysis-edits` those in that
@@ -23,13 +26,16 @@ after another from one build, each of them also after an earlier one failed:
 - `overlay-rust-angular` runs the groups `overlay-rust-angular-checkouts`, which compares every read of
   both checkouts and of the whole builds, and `overlay-rust-angular`, which has the other comparisons
   of its languages, above all those of the store the checkouts share.
-- `overlay-python-typescript` runs the groups `overlay-python`, which also has the comparisons of
-  large files, and `overlay-typescript`.
+- `overlay-python-typescript` runs the groups `overlay-python`, `overlay-python-large-files`, whose
+  trees of large files are Python too, and `overlay-typescript`.
+- `overlay-manifests` runs the groups `overlay-cargo-manifests`, with the edits of Cargo manifests,
+  `overlay-manifests`, with those of every other manifest, and `overlay-commits`, which compares the
+  reads after a commit in every language.
 
 The three `overlay` jobs run the `rift-server` tests that compare an index laid over another one with
-a whole build: `overlay-manifests` those that edit a manifest, `overlay-python-typescript` the ones of
-Python and TypeScript, and `overlay-rust-angular` the others. `server` runs the remaining tests of
-that package.
+a whole build: `overlay-manifests` those that edit a manifest or make a commit,
+`overlay-python-typescript` the ones of Python and TypeScript, and `overlay-rust-angular` the others.
+`server` runs the remaining tests of that package.
 
 On a push to `main` the `deps` workflow saves the Cargo downloads per environment, which the test
 jobs restore. Windows
@@ -235,7 +241,7 @@ uv run --locked --project dev rift-dev test group-live mcp --coverage
 ```
 
 Without `--lcov` and `--coverage`, the job builds and runs without coverage, as on macOS and
-Windows. `test group` runs one of the ten groups alone:
+Windows. `test group` runs one test group alone:
 
 ```sh
 uv run --locked --project dev rift-dev test group analysis-edits

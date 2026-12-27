@@ -69,8 +69,8 @@ use harness::{
     resource_json, run_rift, rust_engine_workspace, tool_failure, within, workspace,
 };
 use rift_mcp::{
-    BuildCheckout, ElectionGuard, PRESENCE_POLL_INTERVAL, START_WAIT_MAX, ServerPresence, claim,
-    probe,
+    BuildCheckout, ElectionGuard, PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX,
+    ServerPresence, claim, probe,
 };
 use rift_protocol::configuration::WorkspaceConfiguration;
 use rift_protocol::error as wire;
@@ -1444,6 +1444,58 @@ async fn proxy_session_reconnects_after_a_server_restart() -> TestResult {
         second.pid, first.pid,
         "the same session must be served by a freshly elected process"
     );
+    client.cancel().await?;
+    failure_window.passed();
+    Ok(())
+}
+
+/// Edits of a startup setting in `rift.toml` replace the server, once while the session is
+/// silent and once more while its calls run: each call is answered.
+#[tokio::test]
+async fn proxy_session_answers_while_settings_edits_replace_the_server() -> TestResult {
+    let directory = workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    fixture_git(&root, &["init", "-q"])?;
+    fixture_git(&root, &["add", "lib.rs", "rift.toml"])?;
+    fixture_git(
+        &root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "add sources"],
+    )?;
+    let _cleanup = StopOnDrop::new(&root);
+    let failure_window = FailureWindow::begin(&root);
+    let file = root.join("rift.toml");
+    let original = fs::read_to_string(&file)?;
+    let edit = |workers: u32| {
+        let table = format!("[server]\nnum_workers = {workers}\n");
+        fs::write(&file, original.replacen("[server]\n", &table, 1))
+    };
+    let replacement = |pid: u32| move |lock: ServerLock| (lock.pid != pid).then_some(lock.pid);
+
+    let client = proxy_client(&root).await?;
+    assert_beacon(&beacon_lookup(&client).await?);
+    let first = serving_document(&root).ok_or("the first server must serve")?;
+    edit(5)?;
+    let second = wait_for(
+        START_POLL_ATTEMPT_COUNT,
+        "the edit to replace the server",
+        || serving_document(&root).and_then(replacement(first.pid)),
+    )
+    .await?;
+
+    edit(6)?;
+    let calls = async {
+        loop {
+            assert_beacon(&beacon_lookup(&client).await?);
+            if serving_document(&root)
+                .and_then(replacement(second))
+                .is_some()
+            {
+                return TestResult::Ok(());
+            }
+        }
+    };
+    within("calls through the second replacement", calls).await??;
+
     client.cancel().await?;
     failure_window.passed();
     Ok(())

@@ -25,29 +25,55 @@ pub(super) mod release;
 const SNAPSHOT_DOCUMENTATION: rift_index::SnapshotDocumentation =
     rift_index::SnapshotDocumentation::LeftOut;
 
+/// What a read of symbols says of an address the project holds no symbol at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingSymbols {
+    /// Nothing: the reader wants the symbols the project holds.
+    Unexplained,
+    /// Its library, or the closest symbols of the project.
+    Explained,
+    /// As [`Self::Explained`], and the candidate the global index holds for an address of the
+    /// standard library.
+    WithLibraries,
+}
+
 impl RiftMcp {
     /// Reads selected candidates from one accepted workspace publication or released source.
+    #[cfg(test)]
     pub(in crate::server) async fn read_symbols(
         &self,
         params: SymbolsRequest,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
-        self.read_symbols_with(params, false).await
+        self.read_symbols_with(params, MissingSymbols::Explained)
+            .await
     }
 
-    /// Reads symbols like [`Self::read_symbols`], and gives an address of the standard library
+    /// Reads the symbols the project holds among those `params` names, like
+    /// [`Self::read_symbols_with`]. An address without one gets neither a library nor closest
+    /// symbols, which take a pass over every symbol of the project.
+    async fn read_held_symbols(
+        &self,
+        params: SymbolsRequest,
+    ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
+        self.read_symbols_with(params, MissingSymbols::Unexplained)
+            .await
+    }
+
+    /// Reads symbols like [`Self::read_symbols_with`], and gives an address of the standard library
     /// that the project only uses the candidate the global index holds. Only the `symbols`
     /// tool asks; reads that place other symbols never wait on the global index.
     pub(in crate::server) async fn read_symbols_with_libraries(
         &self,
         params: SymbolsRequest,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
-        self.read_symbols_with(params, true).await
+        self.read_symbols_with(params, MissingSymbols::WithLibraries)
+            .await
     }
 
     async fn read_symbols_with(
         &self,
         mut params: SymbolsRequest,
-        libraries: bool,
+        missing: MissingSymbols,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         rift_protocol::symbol_read::check_page("symbols", params.page, params.max_results)
             .map_err(read_failure)?;
@@ -65,11 +91,13 @@ impl RiftMcp {
                 source.namespace() != rift_protocol::identity::SourceNamespace::Local
             });
             let answer = if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
-                self.read_in_source_state(selection, move |reads| candidate_read(reads, &params))
-                    .await?
+                self.read_in_source_state(selection, move |reads| {
+                    candidate_read(reads, &params, missing)
+                })
+                .await?
             } else if let Some(git) = git.filter(|_| !remote_source) {
                 self.read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
-                    candidate_read(reads, &params)
+                    candidate_read(reads, &params, missing)
                 })
                 .await?
             } else {
@@ -88,7 +116,7 @@ impl RiftMcp {
                     return Ok(held);
                 }
                 let resolved = self.with_known_dependency_context(resolved, deadline).await;
-                self.symbols_in_publication(&resolved, params, libraries)
+                self.symbols_in_publication(&resolved, params, missing)
                     .await?
             };
             Ok(answer)
@@ -115,7 +143,7 @@ impl RiftMcp {
             return None;
         }
         let answer = self
-            .symbols_in_publication(resolved, params.clone(), false)
+            .symbols_in_publication(resolved, params.clone(), MissingSymbols::Unexplained)
             .await
             .ok()?;
         let held = answer
@@ -191,7 +219,9 @@ impl RiftMcp {
                 ));
             }
         });
-        let Json(mut answer) = self.symbols_in_publication(resolved, params, false).await?;
+        let Json(mut answer) = self
+            .symbols_in_publication(resolved, params, MissingSymbols::Explained)
+            .await?;
         answer.warnings.extend(resolved.context_pending.clone());
         Ok(Json(answer))
     }
@@ -239,7 +269,7 @@ impl RiftMcp {
         &self,
         resolved: &super::super::ResolvedWorkspace,
         params: SymbolsRequest,
-        libraries: bool,
+        missing: MissingSymbols,
     ) -> Result<Json<SymbolCandidateReads>, super::ToolFailure> {
         let remote = !params.context.is_local()
             || params.source.as_ref().is_some_and(|source| {
@@ -271,10 +301,10 @@ impl RiftMcp {
         let mut answer = self
             .current_tree_read(resolved, {
                 let params = params.clone();
-                move |reads| candidate_read(reads, &params)
+                move |reads| candidate_read(reads, &params, missing)
             })
             .await?;
-        if libraries {
+        if missing == MissingSymbols::WithLibraries {
             let deadline = self.request_deadline().await;
             self.read_project_libraries(resolved, &params, &mut answer.0, deadline.at())
                 .await;
@@ -702,15 +732,24 @@ fn source_revision(
         .transpose()
 }
 
+/// Whether a read of `source` at `revision` answers from files of the project: the live ones,
+/// those of a commit, or the staged ones.
+fn reads_project_files(
+    revision: Option<&rift_protocol::revision::Revision>,
+    source: &rift_protocol::identity::SourceAddress,
+) -> bool {
+    source.namespace() == rift_protocol::identity::SourceNamespace::Local
+        && revision.is_none_or(|revision| revision.release_version().is_none())
+}
+
 /// Whether a read of `source` at `revision` answers from the current tree: the publication
 /// holds that state alone, and language engines take part in no other.
 fn reads_current_tree(
     revision: Option<&rift_protocol::revision::Revision>,
     source: &rift_protocol::identity::SourceAddress,
 ) -> bool {
-    source.namespace() == rift_protocol::identity::SourceNamespace::Local
+    reads_project_files(revision, source)
         && crate::server::git_files(revision).is_none()
-        && revision.is_none_or(|revision| revision.release_version().is_none())
         && source.selector("revision").is_none()
         && git_state(Some(source), None).is_none()
 }
@@ -812,6 +851,7 @@ fn git_state(
 fn candidate_read(
     reads: &rift_server::ReadService,
     params: &SymbolsRequest,
+    missing: MissingSymbols,
 ) -> Result<SymbolCandidateReads, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
     let symbols = params
@@ -820,6 +860,9 @@ fn candidate_read(
         .map(|fqdn| {
             let request = params.candidate(fqdn);
             match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
+                Ok(request) if missing == MissingSymbols::Unexplained => {
+                    reads.held_symbol_candidates(&request, &context)
+                }
                 Ok(request) => reads.symbol_candidates(&request, &context),
                 Err(reason) => {
                     Err(reason.read_error("symbols", &SymbolReadErrorContext::symbol(&request)))
@@ -1280,7 +1323,7 @@ mod tests {
         assert!(current.published.preparation.is_none());
         let params = request()?;
         let accepted = server
-            .symbols_in_publication(&current, params.clone(), false)
+            .symbols_in_publication(&current, params.clone(), MissingSymbols::Explained)
             .await?
             .0;
         let [
@@ -1350,7 +1393,7 @@ mod tests {
         assert_eq!(
             accepted,
             server
-                .symbols_in_publication(&stale, params, false)
+                .symbols_in_publication(&stale, params, MissingSymbols::Explained)
                 .await?
                 .0
         );
@@ -1441,9 +1484,17 @@ mod tests {
         server: &RiftMcp,
         symbol: &str,
     ) -> TestResult<rift_protocol::mcp_symbol::SymbolsResult> {
-        let params: rift_protocol::mcp_symbol::SymbolsParams =
-            serde_json::from_value(json!({"symbol": symbol}))?;
-        let request = params.request(None)?;
+        symbols_in(server, json!({"symbol": symbol}), None).await
+    }
+
+    /// The answer of `symbols` to `params` in the live files, or in those `revision` names.
+    async fn symbols_in(
+        server: &RiftMcp,
+        params: serde_json::Value,
+        revision: Option<rift_protocol::revision::Revision>,
+    ) -> TestResult<rift_protocol::mcp_symbol::SymbolsResult> {
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(params)?;
+        let request = params.request(revision)?;
         let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
         let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
         server
@@ -1504,6 +1555,54 @@ mod tests {
         assert_eq!(callees(&answer), Some(vec![address("first")]));
         let next = symbols_of(&server, "hub").await?;
         assert_eq!(callees(&next), Some(vec![address("second")]));
+        Ok(())
+    }
+
+    /// Another reader takes the only worker again and again, each time for longer than the
+    /// queue timeout: the answer still has every edge and every place.
+    #[tokio::test]
+    async fn an_answer_keeps_its_edges_while_the_workers_stay_busy() -> TestResult {
+        let (_directory, mut server) = edge_server(
+            "export function first() {}\nexport function second() {}\n\
+             export function hub() { first(); second(); }\n",
+        )
+        .await?;
+        let expected = symbols_of(&server, "hub").await?;
+        let outgoing = expected.symbols[0].sources[0]
+            .edges
+            .as_ref()
+            .and_then(|edges| edges.outgoing.as_ref())
+            .ok_or("the edges that leave `hub`")?;
+        assert!(outgoing.items.len() >= 2, "{outgoing:#?}");
+        assert!(outgoing.items.iter().all(|edge| edge.path.is_some()));
+
+        server.lanes = WorkerLanes::isolated(1, 60_000);
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({"symbol": "rift://symbol/typescript/index#hub"}))?;
+        let request = params.request(None)?;
+        let answer = server
+            .under_one_deadline(Box::pin(async {
+                let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+                let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+                server.lanes.set_queue_timeout(Duration::from_millis(50));
+                let workers = Arc::clone(&server.lanes.read.operations);
+                let mut held = Arc::clone(&workers).acquire_owned().await.ok();
+                let other = tokio::spawn(async move {
+                    while held.is_some() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        // The waiting step gets the worker first, then this reader again.
+                        drop(held.take());
+                        held = Arc::clone(&workers).acquire_owned().await.ok();
+                    }
+                });
+                server
+                    .attach_source_edges(&mut result, &params, &request)
+                    .await;
+                other.abort();
+                TestResult::Ok(result)
+            }))
+            .await?;
+        assert_eq!(answer, expected);
         Ok(())
     }
 
@@ -1658,6 +1757,173 @@ mod tests {
                 .any(|edge| edge.symbol.as_str().ends_with("#caller") && edge.line == Some(2)),
             "{edges:#?}"
         );
+        Ok(())
+    }
+
+    /// A deadline that ended after the snapshot was built costs an answer at a commit, or of the
+    /// staged files, neither the edges nor their places.
+    #[tokio::test]
+    async fn a_spent_deadline_keeps_the_edges_in_a_snapshot() -> TestResult {
+        use rift_protocol::revision::Revision;
+
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        let source = directory.path().join("index.ts");
+        let body = "export function leaf() {}\nexport function hub() { leaf(); }\n\
+                    export function caller() { hub(); }\n";
+        std::fs::write(&source, body)?;
+        rift_history::fixture::commit_all(directory.path(), "call in a row");
+        // The live lines differ, so a place read from the live file is not taken for one in Git.
+        std::fs::write(&source, format!("\n\n{body}"))?;
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let commit = rift_history::Repository::open(directory.path())?
+            .resolve("HEAD")?
+            .commit_id();
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+        }))?;
+        for revision in [Revision::commit(&commit)?, Revision::staged()] {
+            let request = params.request(Some(revision))?;
+            let mut shown = Vec::new();
+            for spent in [false, true] {
+                let reads = crate::server::AnswerReads::default();
+                let answer = crate::server::ANSWER_READS.scope(reads, async {
+                    let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+                    let mut result =
+                        rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+                    let deadline = if spent {
+                        crate::server::RequestDeadline::starting(std::time::Duration::ZERO)
+                    } else {
+                        server.request_deadline().await
+                    };
+                    let edges = server.attach_source_edges(&mut result, &params, &request);
+                    crate::server::LIST_DEADLINE.scope(deadline, edges).await;
+                    Ok::<_, crate::server::ToolFailure>(result)
+                });
+                let result = Box::pin(crate::server::one_source_state(answer)).await?;
+                let edges = result.symbols[0].sources[0].edges.clone();
+                shown.push(edges.ok_or("the edges stay")?);
+            }
+            assert_eq!(shown[0], shown[1], "{request:?}");
+            assert!(
+                shown[1].incoming.items.iter().any(|edge| edge
+                    .symbol
+                    .as_str()
+                    .ends_with("#caller")
+                    && edge.line == Some(3)),
+                "{shown:#?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A source whose address names a commit or the staged files has its edges placed in these
+    /// files, also when the request names no context.
+    #[tokio::test]
+    async fn a_source_in_git_places_its_edges_there_without_a_context() -> TestResult {
+        use rift_protocol::revision::Revision;
+
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        let file = directory.path().join("index.ts");
+        let body = "export function hub() {}\nexport function caller() { hub(); }\n";
+        std::fs::write(&file, body)?;
+        rift_history::fixture::commit_all(directory.path(), "call");
+        std::fs::write(&file, format!("\n\n{body}"))?;
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let commit = rift_history::Repository::open(directory.path())?
+            .resolve("HEAD")?
+            .commit_id();
+        let hub = "rift://symbol/typescript/index#hub";
+        for (revision, selector) in [
+            (Revision::commit(&commit)?, "revision"),
+            (Revision::staged(), "cached"),
+        ] {
+            let params = json!({"symbol": hub});
+            let expected = symbols_in(&server, params.clone(), Some(revision.clone())).await?;
+            let expected = &expected.symbols[0].sources[0];
+            assert!(expected.source.selector(selector).is_some(), "{expected:?}");
+            let alone = json!({"symbol": hub, "source": expected.source});
+            let shown = symbols_in(&server, alone.clone(), None).await?;
+            let edges = shown.symbols[0].sources[0].edges.as_ref();
+            let edges = edges.ok_or("the edges of the source")?;
+            assert!(
+                edges
+                    .incoming
+                    .items
+                    .iter()
+                    .any(|edge| edge.symbol.as_str().ends_with("#caller") && edge.line == Some(2)),
+                "{selector}: {edges:#?}"
+            );
+            assert_eq!(Some(edges), expected.edges.as_ref(), "{selector}");
+
+            let mut answers = Vec::new();
+            for (params, revision) in [(params, Some(revision)), (alone, None)] {
+                let params: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(params)?;
+                let request = params.request(revision)?;
+                let answer = Box::pin(server.edges_answer(request, &params)).await?;
+                answers.push(serde_json::to_value(&answer.symbols)?);
+            }
+            assert_eq!(answers[0], answers[1], "{selector}");
+        }
+        Ok(())
+    }
+
+    /// The symbols that edges in a submodule reach have no place, not one in the files around
+    /// the submodule.
+    #[tokio::test]
+    async fn a_source_in_a_submodule_places_no_edges() -> TestResult {
+        use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
+
+        let (_directory, server) = edge_server("export function hub() {}\n").await?;
+        let hub = serde_json::from_value(json!("rift://symbol/typescript/index#hub"))?;
+        let file = || {
+            let path = SourceTarget::Path("index.ts".to_owned());
+            SourceAddress::builder(SourceNamespace::Local, path)
+        };
+        let around = file().build()?;
+        let inside = file().selector("submodule", "child").build()?;
+        for (source, places) in [(around, 1), (inside, 0)] {
+            let found = server
+                .local_sources_of((None, Some(&source)), std::slice::from_ref(&hub))
+                .await;
+            assert_eq!(found.values().flatten().count(), places, "{source}");
+        }
+        Ok(())
+    }
+
+    /// An edge into a library reaches no symbol of the project. The lookup of its place shows no
+    /// closest symbols, so it reads none: they take a pass over every symbol of the project.
+    #[tokio::test]
+    async fn an_edge_into_a_library_reads_no_closest_symbols() -> TestResult {
+        let (_directory, server) = edge_server_of(
+            "index.js",
+            "[global]\nenabled = false\n",
+            "import { readFileSync } from 'node:fs';\n\
+             export function reader() { return readFileSync('a'); }\n",
+        )
+        .await?;
+        let closest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let symbol = json!({"symbol": "rift://symbol/javascript/index#reader"});
+        let answer = edges_of_source::CLOSEST_READS
+            .scope(Arc::clone(&closest), symbols_in(&server, symbol, None))
+            .await?;
+        let outgoing = answer.symbols[0].sources[0]
+            .edges
+            .as_ref()
+            .and_then(|edges| edges.outgoing.as_ref())
+            .ok_or("the edges that leave `reader`")?;
+        let library = outgoing
+            .items
+            .iter()
+            .find(|edge| edge.symbol.as_str() == "rift://symbol/javascript/fs#readFileSync")
+            .ok_or_else(|| format!("the use of the library: {outgoing:#?}"))?;
+        assert!(library.path.is_none(), "{library:#?}");
+        assert_eq!(closest.load(std::sync::atomic::Ordering::Relaxed), 0);
         Ok(())
     }
 
@@ -2335,6 +2601,140 @@ mod tests {
             publications_of(Box::pin(server.edges_answer(request, &params))).await;
         assert_eq!(answer?.symbols.len(), 2);
         assert_eq!(built, 4, "two symbols in two directions");
+        Ok(())
+    }
+
+    /// A source in a language for which no edges are made has no edges in the answer, not a
+    /// count of 0. The server log names the languages in one line, and no failed read.
+    #[tokio::test]
+    async fn a_language_without_edges_leaves_them_out_of_the_answer() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let (_directory, server) =
+            edge_server_of("Cargo.toml", "", "[package]\nname = \"probe\"\n").await?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({"symbol": "rift://symbol/toml/Cargo.toml#package"}))?;
+        let request = params.request(None)?;
+        let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+        let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        // A function that calls another one. The files of a project give C no addresses, so the
+        // entry is written by hand.
+        let mut function = result.symbols[0].clone();
+        function.symbol = serde_json::from_value(json!("rift://symbol/c/main.c#main"))?;
+        for source in &mut function.sources {
+            source.source =
+                serde_json::from_value(json!("rift://source?namespace=local&path=main.c"))?;
+        }
+        result.symbols.push(function);
+        let _of_the_fixture = drain.queued_records();
+
+        server
+            .attach_source_edges(&mut result, &params, &request)
+            .await;
+
+        for entry in &result.symbols {
+            assert_eq!(entry.sources.len(), 1, "{entry:#?}");
+            let source = serde_json::to_value(&entry.sources[0])?;
+            assert_eq!(source.get("edges"), None, "{source}");
+        }
+        let records = drain.queued_records();
+        let warnings = records
+            .iter()
+            .filter(|record| record.level() == "warn")
+            .filter(|record| ["symbols", "read.edges"].contains(&record.operation()))
+            .map(rift_tracing::LogRecord::message)
+            .collect::<Vec<_>>();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let named = records
+            .iter()
+            .filter(|record| record.message() == "no edges are made for this language")
+            .collect::<Vec<_>>();
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].fields().contains("toml"), "{named:?}");
+        Ok(())
+    }
+
+    /// Every source of an answer has the edges it has in an answer of its own, whatever order the
+    /// reads end in; one that cannot be read leaves the others as they are.
+    #[tokio::test]
+    async fn the_sources_of_one_answer_have_their_own_edges() -> TestResult {
+        let names = ["hub", "a", "user", "b", "c"];
+        let addresses = names.map(|name| format!("rift://symbol/typescript/index#{name}"));
+        let (_directory, server) = edge_server(FAN).await?;
+        let mut expected = std::collections::BTreeMap::new();
+        for address in &addresses {
+            let alone = symbols_at(&server, address).await?;
+            let edges = alone.symbols[0].sources[0].edges.clone();
+            let edges = edges.ok_or("the edges of a source read alone")?;
+            expected.insert(address.clone(), Some(edges));
+        }
+        assert_ne!(expected[&addresses[0]], expected[&addresses[1]]);
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({"symbol": addresses}))?;
+        let request = params.request(None)?;
+        let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+        let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        for with_a_missing_file in [false, true] {
+            if with_a_missing_file {
+                let entry = &mut result.symbols[2];
+                let gone = json!("rift://source?namespace=local&path=gone.ts");
+                entry.sources[0].source = serde_json::from_value(gone)?;
+                expected.insert(entry.symbol.to_string(), None);
+            }
+            server
+                .attach_source_edges(&mut result, &params, &request)
+                .await;
+            let shown = result
+                .symbols
+                .iter()
+                .map(|entry| (entry.symbol.to_string(), entry.sources[0].edges.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(shown, expected);
+        }
+        Ok(())
+    }
+
+    /// The first source of an answer is read before the others, which are then read three at a
+    /// time.
+    #[tokio::test]
+    async fn the_sources_after_the_first_are_read_at_once() -> TestResult {
+        let (_directory, mut server) = edge_server(FAN).await?;
+        server.lanes = WorkerLanes::isolated(4, 60_000);
+        let names = ["hub", "a", "user", "b", "c"];
+        let addresses = names.map(|name| format!("rift://symbol/typescript/index#{name}"));
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({"symbol": addresses}))?;
+        let request = params.request(None)?;
+        let answer = server
+            .under_one_deadline(Box::pin(async {
+                let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+                let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+                let workers = Arc::clone(&server.lanes.read.operations);
+                let _busy = Arc::clone(&workers).acquire_many_owned(3).await?;
+                let last = workers.acquire_owned().await?;
+                let waiting = || server.lanes.gate.read_waits();
+                let edges = server.attach_source_edges(&mut result, &params, &request);
+                let mut edges = Box::pin(edges);
+                crate::server::tests::waits_after(
+                    edges.as_mut(),
+                    || waiting() > 0,
+                    "the first source waits for a worker",
+                )
+                .await;
+                assert_eq!(waiting(), 1, "the other sources wait for the first");
+                drop(last);
+                crate::server::tests::waits_after(
+                    edges.as_mut(),
+                    || waiting() >= 2,
+                    "two sources wait while a third is read",
+                )
+                .await;
+                edges.await;
+                TestResult::Ok(result)
+            }))
+            .await?;
+        for entry in &answer.symbols {
+            assert!(entry.sources[0].edges.is_some(), "{entry:#?}");
+        }
         Ok(())
     }
 

@@ -1867,8 +1867,9 @@ impl RiftMcp {
     /// Starts the index supervisor a served workspace deferred, with its history fill,
     /// asking the process's collection gate to build this worktree first. The one gate
     /// every index read passes, and a sync or a compaction, call it before they wait on
-    /// the index; `initialize`, the listings, and a tool call that reads no index do not,
-    /// so they start no collection.
+    /// the index. `sources` calls it and waits for no index of a local file, because a read
+    /// of the index often follows. `initialize`, the listings, and any other tool call that
+    /// reads no index do not, so they start no collection.
     pub(crate) async fn supervise(&self) {
         if self.deferred_supervisor.held().is_none() {
             return;
@@ -2539,9 +2540,11 @@ impl RiftMcp {
         let RevisionRead { root, .. } = self.revision_read(&resolved.published)?;
         let current = Arc::clone(&resolved.published.reads);
         let limits = current.workspace_limits();
+        let comparing = current.comparing().await;
         self.lanes
             .read
             .run("contribution comparison", move || {
+                let _comparing = comparing;
                 rift_server::local_change(&root, &params, &current, limits)
             })
             .await
@@ -2904,10 +2907,12 @@ impl RiftMcp {
             None
         };
         let current = Arc::clone(&resolved.published.reads);
+        let comparing = current.comparing().await;
         let mut answer = self
             .lanes
             .read
             .run("revision comparison read", move || {
+                let _comparing = comparing;
                 rift_server::search_change(&root, (&params, rows), &change, &current, limits)
             })
             .await
@@ -3997,18 +4002,33 @@ impl RiftMcp {
         } = self.revision_read(&resolved.published)?;
         let stored = self.history.as_ref().map(|lane| lane.stored().clone());
         let cache = self.lanes.content_cache();
+        let current = Arc::clone(&resolved.published.reads);
         self.lanes
             .read
             .run("revision workspace read", move || {
-                let reads = ReadService::at_source_state(
-                    (&root, rift_protocol::identity::SymbolNamespace::Local),
-                    &selection,
-                    limits,
-                    &visibility,
-                    (&text_inclusion, &languages),
-                    history,
-                    (cache, documentation),
-                )?;
+                // A search reads the documentation of the commit alone, so it has it built.
+                let held = match documentation {
+                    rift_index::SnapshotDocumentation::LeftOut => current.at_commit_in_memory(
+                        &selection,
+                        limits,
+                        &visibility,
+                        (&text_inclusion, &languages),
+                        history.clone(),
+                    )?,
+                    rift_index::SnapshotDocumentation::Collected => None,
+                };
+                let reads = match held {
+                    Some(reads) => reads,
+                    None => ReadService::at_source_state(
+                        (&root, rift_protocol::identity::SymbolNamespace::Local),
+                        &selection,
+                        limits,
+                        &visibility,
+                        (&text_inclusion, &languages),
+                        history,
+                        (cache, documentation),
+                    )?,
+                };
                 if let Some(stored) = &stored {
                     reads.attach_history_store(stored);
                 }
@@ -4398,8 +4418,8 @@ impl RiftMcp {
     /// history. It answers even when a Git workspace cannot serve the publication as its
     /// current tree.
     ///
-    /// Every read passes this one gate: it waits until the index is prepared and current,
-    /// and the stores hold what `read` names. Once `deadline` ends it fails with
+    /// Every read of the index passes this one gate: it waits until the index is prepared and
+    /// current, and the stores hold what `read` names. Once `deadline` ends it fails with
     /// `read_unavailable`, whose detail reports the indexing progress the CLI shows. A read
     /// never answers from a preparation under way.
     async fn published_for_revisions(
@@ -6836,6 +6856,44 @@ done
         Ok(())
     }
 
+    /// While the index is prepared, a list answers its local files and names the progress at
+    /// each global address. An invalid `rift.toml` fails the whole call, as in every tool.
+    #[tokio::test]
+    async fn a_list_of_sources_keeps_its_local_files_when_a_global_one_fails() -> TestResult {
+        let (directory, assembled) = starting_fixture().await?;
+        let package = "namespace=cargo&registry=crates.io&package=demo&revision=1.0.0";
+        let request = json!({"source": [
+            format!("rift://source?{package}&path=src/lib.rs"),
+            "rift://source?namespace=local&path=src/lib.rs",
+        ]});
+        let request: rift_protocol::mcp_sources::SourcesParams = serde_json::from_value(request)?;
+        let answer = assembled
+            .server
+            .sources(Parameters(request.clone()))
+            .await?;
+        let answer = serde_json::to_value(answer.0)?;
+        let refused = answer["sources"][0]["message"]
+            .as_str()
+            .ok_or("a refusal")?;
+        assert!(refused.contains("the index is still"), "{answer}");
+        assert_eq!(
+            answer["sources"][1]["text"], "pub fn beacon() {}",
+            "{answer}"
+        );
+
+        let invalid = "[server]\nnum_workers = 0\n";
+        fs::write(directory.path().join("rift.toml"), invalid)?;
+        let result = assembled.server.sources(Parameters(request)).await;
+        let Err(crate::output::ToolFailure::Registered(failure, _)) = result else {
+            return Err("an invalid configuration fails the call".into());
+        };
+        assert_eq!(
+            failure.slug(),
+            errors::core::configuration_limit_out_of_range::SLUG
+        );
+        Ok(())
+    }
+
     /// While the initial preparation runs, a read waits the readiness timeout and fails with
     /// the indexing progress; once the preparation is published it answers every fact.
     #[tokio::test]
@@ -6971,7 +7029,7 @@ done
             .and_then(|failure| failure["identity"].as_str())
     }
 
-    /// Every read tool passes the same gate: `symbols`, a syntax query, and `flows` each
+    /// Every read of the index passes the same gate: `symbols`, a syntax query, and `flows` each
     /// fail with the indexing progress while the initial preparation runs.
     #[tokio::test]
     async fn each_read_tool_fails_with_indexing_progress_during_preparation() -> TestResult {
@@ -7862,6 +7920,66 @@ done
             "a read after the ignore file was removed must answer from a current \
              publication: {shown:?}"
         );
+        Ok(())
+    }
+
+    /// A file turned into a source between the build's read of it and the record of its stat,
+    /// and no event follows. The read that finds it asks for a rebuild that reaches it, and
+    /// answers from that one; the reads after it ask for nothing.
+    #[tokio::test]
+    async fn a_read_reaches_a_source_that_opened_under_its_build() -> TestResult {
+        use crate::validation::tests::{closed_sources, write_latecomer};
+
+        /// The read's own ask, and one of the check that runs once after the start.
+        const ASKS_MAX: u64 = 2;
+        for source in closed_sources() {
+            let case = source.case;
+            let directory = tempfile::tempdir()?;
+            let file = write_latecomer(directory.path())?;
+            super::hermetic_workspace(
+                directory.path(),
+                "[server]\nvalidation_interval = \"1h\"\n",
+            )?;
+            let server = RiftMcp::assemble_settled(
+                super::absolute_root(directory.path())?,
+                WorkspaceIndexLimits::default(),
+                None,
+                crate::identity::BuildCheckout::Unversioned,
+                unwatched,
+                LexicalLane::spawn,
+                None,
+            )
+            .await?
+            .supervised()
+            .await;
+            let held = search_symbols(&server, "latecomer").await?;
+            assert_eq!(held.results.len(), 1, "{case}: {held:?}");
+
+            let (opened, open) = (file.clone(), source.open);
+            rift_index::on_catalog_read(
+                &file,
+                Box::new(move || open(&opened).expect("the source opens under the read")),
+            );
+            (source.close)(&file)?;
+            if !source.leaves_out(&file) {
+                (source.open)(&file)?;
+                continue;
+            }
+            let epoch = server
+                .validation
+                .observe_paths([CoreProjectPath::new("pkg/late.rs")?])?;
+            wait_for_complete_publication(&server).await?;
+
+            for round in ["first", "second"] {
+                let answer = search_symbols(&server, "latecomer").await;
+                let asked = server.validation.observed_epoch() - epoch;
+                assert!(
+                    asked <= ASKS_MAX,
+                    "{case}, {round} read: {asked} rebuilds asked for, {answer:?}"
+                );
+                assert_eq!(answer?.results.len(), 1, "{case}, {round} read");
+            }
+        }
         Ok(())
     }
 
@@ -10602,6 +10720,68 @@ done
         Ok(())
     }
 
+    /// Publishes the tree of `server` over another base, where a comparison is expected and
+    /// `HEAD` is not held.
+    async fn publish_over_a_new_base(
+        server: &RiftMcp,
+    ) -> TestResult<Arc<rift_server::ReadService>> {
+        let mut next = stable_candidate(&server.root, server.validation.observed_epoch())?;
+        crate::validation::tests::compare_with_head(&server.root, &next.reads)?;
+        let folded = Arc::new(next.reads.workspace_index().folded(&|| false)?);
+        let relaid = next.reads.relaid_as(&folded, &|| false)?;
+        let reads = Arc::new(relaid.ok_or("the fold has the same rules")?);
+        let published = Arc::get_mut(&mut next).ok_or("the candidate is held once")?;
+        published.reads = Arc::clone(&reads);
+        server.published.write().await.current = next;
+        Ok(reads)
+    }
+
+    /// `change` and a search of changes wait for the commit under preparation: this one goes
+    /// on once a comparison waits for it, and is cancelled when none does.
+    #[tokio::test]
+    async fn comparisons_wait_for_the_commit_under_preparation() -> TestResult {
+        const PREPARATION_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+        for searches in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let root = fs::canonicalize(directory.path())?;
+            super::hermetic_workspace(&root, "")?;
+            fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+            rift_history::fixture::init(&root);
+            rift_history::fixture::commit_all(&root, "one function");
+            fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+            let assembled = unsupervised_server(&root).await?;
+            let server = &assembled.server;
+            let reads = publish_over_a_new_base(server).await?;
+
+            let begun = Arc::new(tokio::sync::Notify::new());
+            let begins = Arc::clone(&begun);
+            let preparing = tokio::task::spawn_blocking(move || {
+                let until = std::time::Instant::now() + PREPARATION_MAX;
+                reads.prepare_commit(&|| {
+                    begins.notify_one();
+                    while !reads.is_comparison_waiting() {
+                        if std::time::Instant::now() > until {
+                            return true;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    false
+                })
+            });
+            tokio::time::timeout(PREPARATION_MAX, begun.notified()).await?;
+            if searches {
+                let request = json!({"change": {"from": {"revision": "HEAD"}, "to": {}}});
+                let request: SearchParams = serde_json::from_value(request)?;
+                Box::pin(server.answered_search(Parameters(request))).await?;
+            } else {
+                let request = serde_json::from_value(json!({"from": "revision=HEAD"}))?;
+                Box::pin(server.change(Parameters(request))).await?;
+            }
+            tokio::time::timeout(PREPARATION_MAX * 2, preparing).await???;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_capture_movement_names_the_recorded_files_and_the_configuration_file() -> TestResult
     {
@@ -11167,6 +11347,71 @@ done
                 .get(&CoreProjectPath::new("unreported.rs")?)
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_save_by_renaming_walks_no_other_folder() -> TestResult {
+        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let (directory, assembled) = Box::pin(shallow_unsupervised_fixture()).await?;
+        let server = &assembled.server;
+        assert_eq!(search_symbols(server, "beacon").await?.results.len(), 1);
+        if !reuses_unchanged_paths(server) {
+            eprintln!("skipped: without a verified status change time every capture walks");
+            return Ok(());
+        }
+        let current = Arc::clone(&server.published.read().await.current);
+        let walks = || {
+            recorder
+                .metrics()
+                .find("index.directory_walks", &[])
+                .map(|series| series.value().clone())
+        };
+        let before = walks();
+        assert!(before.is_some(), "the first capture walked");
+
+        let staged = directory.path().join(".lib.rs.staged");
+        fs::write(&staged, "pub fn lantern() {}\n")?;
+        fs::rename(&staged, directory.path().join("lib.rs"))?;
+        let source = CoreProjectPath::new("lib.rs")?;
+        let (saved, _) = server.capture_tree(&current).await?;
+        assert!(saved.get(&source).is_some(), "{saved:?}");
+        // The events of the save arrive late, the one of the staged file among them.
+        server
+            .validation
+            .observe_paths([CoreProjectPath::new(".lib.rs.staged")?, source])?;
+        let (observed, _) = server.capture_tree(&current).await?;
+        assert_eq!(observed, saved);
+        assert_eq!(walks(), before);
+        Ok(())
+    }
+
+    /// A checkout of another worktree is no part of the workspace. Its files are, once the
+    /// repository dropped it, and that moves nothing an earlier capture observed.
+    #[tokio::test]
+    async fn a_save_in_a_checkout_its_repository_dropped_finds_its_files() -> TestResult {
+        let (directory, assembled) = Box::pin(shallow_unsupervised_fixture()).await?;
+        let server = &assembled.server;
+        let main = tempfile::tempdir()?;
+        rift_history::fixture::init(main.path());
+        fs::write(main.path().join("other.rs"), "pub fn other() {}\n")?;
+        rift_history::fixture::commit_all(main.path(), "introduce other");
+        let linked = directory.path().join("linked");
+        let folder = linked.to_str().ok_or("the fixture path is UTF-8")?;
+        let arguments = ["worktree", "add", "-q", "--detach", folder];
+        rift_history::fixture::git(main.path(), &arguments);
+        settle_capture_clock(directory.path())?;
+        assert_eq!(search_symbols(server, "beacon").await?.results.len(), 1);
+        let current = Arc::clone(&server.published.read().await.current);
+        let source = CoreProjectPath::new("linked/other.rs")?;
+        let (before, _) = server.capture_tree(&current).await?;
+        assert!(before.get(&source).is_none(), "{before:?}");
+
+        fs::remove_dir_all(main.path().join(".git/worktrees"))?;
+        fs::write(linked.join("other.rs"), "pub fn lantern() {}\n")?;
+        server.validation.observe_paths([source.clone()])?;
+        let (saved, _) = server.capture_tree(&current).await?;
+        assert!(saved.get(&source).is_some(), "{saved:?}");
         Ok(())
     }
 
@@ -14221,7 +14466,7 @@ done
     /// after its searches, and not again when the rows land.
     #[tokio::test]
     async fn a_query_waiting_for_the_search_rows_keeps_the_tree_it_compared() -> TestResult {
-        let (directory, assembled, double) = unsupervised_over_gated_store().await?;
+        let (directory, assembled, double) = Box::pin(unsupervised_over_gated_store()).await?;
         let server = &assembled.server;
         let comparisons = count_comparisons(server, directory.path());
         let query = symbols_found_by("beacon");
@@ -14263,7 +14508,7 @@ done
     /// that waits for the search rows meanwhile compares the tree no further time for it.
     #[tokio::test]
     async fn a_repeated_publication_of_one_index_keeps_the_tree_a_query_compared() -> TestResult {
-        let (directory, assembled, double) = unsupervised_over_gated_store().await?;
+        let (directory, assembled, double) = Box::pin(unsupervised_over_gated_store()).await?;
         let server = &assembled.server;
         let comparisons = count_comparisons(server, directory.path());
         let query = symbols_found_by("beacon");
@@ -14303,7 +14548,7 @@ done
     /// An observed change ends what a waiting query knew: the next wake-up compares the tree.
     #[tokio::test]
     async fn a_change_observed_while_a_query_waits_makes_it_compare_the_tree_again() -> TestResult {
-        let (directory, assembled, double) = unsupervised_over_gated_store().await?;
+        let (directory, assembled, double) = Box::pin(unsupervised_over_gated_store()).await?;
         let server = &assembled.server;
         let comparisons = count_comparisons(server, directory.path());
         let query = symbols_found_by("beacon");
@@ -14335,7 +14580,7 @@ done
     /// comparison after that wait, so the query answers for the edited tree.
     #[tokio::test]
     async fn an_unreported_edit_while_a_query_waits_reaches_its_answer() -> TestResult {
-        let (directory, assembled, double) = unsupervised_over_gated_store().await?;
+        let (directory, assembled, double) = Box::pin(unsupervised_over_gated_store()).await?;
         let server = &assembled.server;
         let comparisons = count_comparisons(server, directory.path());
         let observed = server.validation.observed_epoch();

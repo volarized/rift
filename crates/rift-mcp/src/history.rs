@@ -14,7 +14,8 @@
 //! the process serves: it starts no batch while one runs or waits, and a batch
 //! under way pauses before its next file. The pause lasts until the requests that wait for
 //! the edit compared the tree too. The pauses of one commit end after [`BUILD_PAUSE_MAX`]
-//! in all, so the fill finishes under edits that never stop. Requests alone pause nothing.
+//! in all, so the fill finishes under edits that never stop. In the same places the task gives
+//! way to reads that wait or run, for [`READS_WAIT_MAX`] in all over one fill.
 //! A read or a sync that waits for the history ends the pause at once. A read also ends the
 //! wait before a batch and the pause after a commit, both of which can outlast the read.
 //!
@@ -42,7 +43,7 @@ use rift_server::{
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::collection_gate::CollectionGate;
+use crate::collection_gate::{CollectionGate, READS_WAIT_MAX, ReadsWait};
 use crate::http::IdleTracker;
 use crate::validation::{ConfigurationState, derivation_revision};
 
@@ -77,11 +78,12 @@ pub(crate) struct FillBounds {
     cpu_share: f64,
     idle_wait: Duration,
     build_pause: Duration,
+    reads_wait: Duration,
 }
 
 impl FillBounds {
-    /// The bounds `history` states, with the fixed wait before a batch and the fixed pause
-    /// for rebuilds.
+    /// The bounds `history` states, with the fixed wait before a batch and the fixed pauses
+    /// for rebuilds and for reads.
     pub(crate) fn from_configuration(history: &HistoryConfiguration) -> Self {
         Self {
             commits_max: usize::try_from(history.batch_commits).unwrap_or(usize::MAX),
@@ -89,6 +91,7 @@ impl FillBounds {
             cpu_share: history.cpu_share,
             idle_wait: IDLE_WAIT,
             build_pause: BUILD_PAUSE_MAX,
+            reads_wait: READS_WAIT_MAX,
         }
     }
 
@@ -341,21 +344,60 @@ impl StoreWriter {
 #[derive(Clone)]
 struct BuildPause {
     builds: CollectionGate,
+    /// How long the fill still waits for reads.
+    reads: ReadsWait,
     writer: Arc<StoreWriter>,
     cancellation: CancellationToken,
 }
 
 impl BuildPause {
-    /// Whether the fill starts a pause now: a rebuild of an edited working tree runs or waits,
-    /// nothing waits for the history, and the server does not stop.
+    /// Whether the fill starts a pause now, for a rebuild or for a read.
     fn due(&self) -> bool {
-        self.builds.rebuilds() && !self.writer.is_awaited() && !self.cancellation.is_cancelled()
+        self.rebuild_due() || self.read_due()
     }
 
-    /// Pauses when [`Self::due`] holds until the gate is calm, `left` at most, and answers what
-    /// is left of it.
+    /// Whether the fill may pause at all: nothing waits for the history, and the server does
+    /// not stop.
+    fn may_pause(&self) -> bool {
+        !self.writer.is_awaited() && !self.cancellation.is_cancelled()
+    }
+
+    /// Whether a rebuild of an edited working tree runs or waits, and the fill may pause.
+    fn rebuild_due(&self) -> bool {
+        self.builds.rebuilds() && self.may_pause()
+    }
+
+    /// Whether a read waits or runs, the fill still waits for reads, and it may pause.
+    fn read_due(&self) -> bool {
+        !self.reads.is_spent() && self.builds.reads_run() && self.may_pause()
+    }
+
+    /// Pauses for a rebuild, `left` at most, and then for the reads. Answers what is left of
+    /// `left`.
     async fn give_way(&self, left: Duration) -> Duration {
-        if left.is_zero() || !self.due() {
+        let left = self.give_way_to_rebuilds(left).await;
+        if self.read_due() {
+            rift_tracing::traced!(
+                component = "history",
+                operation = "history.read_wait",
+                async move {
+                    tokio::select! {
+                        biased;
+                        () = self.cancellation.cancelled() => {}
+                        () = self.writer.awaited() => {}
+                        () = self.builds.reads_ended(&self.reads) => {}
+                    }
+                }
+            )
+            .await;
+        }
+        left
+    }
+
+    /// Pauses while a rebuild runs or waits, until the gate is calm, `left` at most, and
+    /// answers what is left of it.
+    async fn give_way_to_rebuilds(&self, left: Duration) -> Duration {
+        if left.is_zero() || !self.rebuild_due() {
             return left;
         }
         let started = Instant::now();
@@ -1002,6 +1044,7 @@ impl HistoryTask {
         let mut carried: Option<AnalyzedCommit> = None;
         let pause = BuildPause {
             builds: self.builds.clone(),
+            reads: ReadsWait::new(self.bounds.reads_wait),
             writer: Arc::clone(&self.writer),
             cancellation: cancellation.clone(),
         };
@@ -1172,9 +1215,9 @@ impl HistoryTask {
     /// the batch goes on. After each commit the task pauses to hold the CPU share.
     ///
     /// Before each commit, and before each file of one, the task gives way to rebuilds of
-    /// edited working trees, for what is `left` of the commit's pause. A batch that paused
-    /// between two commits ends there: its commits are written, and a stop during a later
-    /// pause does not lose their analysis.
+    /// edited working trees, for what is `left` of the commit's pause, and to reads. A batch
+    /// that paused between two commits ends there: its commits are written, and a stop during
+    /// a later pause does not lose their analysis.
     async fn next_batch(
         &self,
         carried: Option<AnalyzedCommit>,
@@ -1230,8 +1273,8 @@ impl HistoryTask {
         batch
     }
 
-    /// Analyzes one commit on a blocking thread, pausing for rebuilds before each file,
-    /// `left` at most in all. Answers what came of it with the time spent outside those
+    /// Analyzes one commit on a blocking thread, pausing before each file for rebuilds, `left`
+    /// at most in all, and for reads. Answers what came of it with the time spent outside those
     /// pauses.
     async fn analyze(
         &self,
@@ -1250,11 +1293,14 @@ impl HistoryTask {
             }
             let started = Instant::now();
             let remaining = std::cell::Cell::new(left);
+            let paused = std::cell::Cell::new(Duration::ZERO);
             // The analysis asks before each file, and at each path it looks for in the tree,
             // whether it stops: here it pauses first.
             let stopped = || {
                 if pause.due() {
+                    let began = Instant::now();
                     remaining.set(runtime.block_on(pause.give_way(remaining.get())));
+                    paused.set(paused.get().saturating_add(began.elapsed()));
                 }
                 pause.cancellation.is_cancelled()
             };
@@ -1269,8 +1315,7 @@ impl HistoryTask {
                 Ok(None) => Ok(TriedCommit::Ended),
                 Err(error) => TriedCommit::failed(&analysis, &commit, Some(&error)),
             };
-            let paused = left.saturating_sub(remaining.get());
-            (tried, started.elapsed().saturating_sub(paused))
+            (tried, started.elapsed().saturating_sub(paused.get()))
         })
         .await;
         let (tried, spent) = if let Ok((tried, spent)) = tried {

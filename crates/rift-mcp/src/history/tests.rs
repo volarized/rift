@@ -16,7 +16,7 @@ use rift_server::FillProgress;
 use tokio_util::sync::CancellationToken;
 
 use super::{AnalysisGate, FillBounds, HistoryLane, HistoryTask, OpenedStore, store_revision};
-use crate::collection_gate::CollectionGate;
+use crate::collection_gate::{CollectionGate, READS_WAIT_MAX, ReadsWait};
 use crate::http::IdleTracker;
 use crate::validation::ConfigurationState;
 use crate::validation::tests::{ANALYZER_A, ANALYZER_B};
@@ -822,19 +822,46 @@ async fn a_rebuild_that_runs_or_waits_starts_no_batch() -> TestResult {
     Ok(())
 }
 
-/// One comparison that never ends stands for reads that follow each other without a gap. A
-/// single pause for it would outlast this test.
 #[tokio::test]
-async fn reads_without_an_edit_pause_no_fill() -> TestResult {
+async fn a_running_read_starts_no_batch() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (started, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    task.bounds.reads_wait = 2 * FILL_WAIT_MAX;
+    let read = task.builds.reading();
+    let cancellation = CancellationToken::new();
+    {
+        let mut fill = std::pin::pin!(task.fill(None, &cancellation));
+        tokio::select! {
+            _ = &mut fill => return Err("the fill must wait for the read".into()),
+            () = tokio::time::sleep(PAUSE_WATCH) => {}
+        }
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(read);
+        tokio::time::timeout(FILL_WAIT_MAX, fill).await?;
+    }
+    assert_eq!(held(&task)?, 2, "the fill went on once the read ended");
+    Ok(())
+}
+
+/// One read that never ends stands for reads that follow each other without a gap.
+#[tokio::test]
+async fn the_fill_finishes_during_an_endless_series_of_reads() -> TestResult {
     let directory = committed_workspace("")?;
     let mut task = history_task(directory.path(), None)?;
-    task.bounds.build_pause = 2 * FILL_WAIT_MAX;
-    let _comparison = task.builds.comparing();
-    let cancellation = CancellationToken::new();
+    assert_eq!(task.bounds.reads_wait, Duration::from_secs(30));
+    task.bounds.reads_wait = Duration::from_millis(100);
+    let _read = task.builds.reading();
 
+    let cancellation = CancellationToken::new();
+    let started = std::time::Instant::now();
     tokio::time::timeout(FILL_WAIT_MAX, task.fill(None, &cancellation)).await?;
 
     assert_eq!(held(&task)?, 2);
+    assert!(
+        started.elapsed() >= task.bounds.reads_wait,
+        "the fill gives way first"
+    );
     Ok(())
 }
 
@@ -844,6 +871,7 @@ async fn an_edit_holds_the_fill_until_the_reads_after_it_ended() -> TestResult {
     let builds = CollectionGate::new(None);
     let pause = super::BuildPause {
         builds: builds.clone(),
+        reads: ReadsWait::new(READS_WAIT_MAX),
         writer: Arc::new(super::StoreWriter::unserved().0),
         cancellation: CancellationToken::new(),
     };

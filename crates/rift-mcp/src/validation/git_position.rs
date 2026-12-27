@@ -70,6 +70,12 @@ impl IndexValidation {
         git.compared = Some(head);
     }
 
+    /// The commit compared last, which `HEAD` named then.
+    pub(super) fn compared_commit(&self) -> Option<String> {
+        let git = self.locked_git();
+        git.compared.as_ref().map(ResolvedRevision::commit_id)
+    }
+
     /// Whether `HEAD` moved since the last call. The caller holds a publication made after
     /// the files the move left to read were observed.
     pub(super) fn take_moved_head(&self) -> bool {

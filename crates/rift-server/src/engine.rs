@@ -204,6 +204,12 @@ impl EnginePool {
         self.engines.get(name).map(Arc::as_ref)
     }
 
+    /// Whether an engine of this pool serves a language.
+    #[must_use]
+    pub fn serves_a_language(&self) -> bool {
+        self.served_slots().next().is_some()
+    }
+
     /// Whether this pool was built from exactly these process definitions
     /// and language bindings.
     #[must_use]

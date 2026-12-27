@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rift_core::{FileStat, GitBlobId};
 use rift_error::{RiftError, errors};
@@ -124,6 +125,45 @@ impl WorkspaceSourcePolicy {
         }
         Ok((bytes, stat))
     }
+
+    /// The most pauses the reads of one request make for files that are being changed.
+    pub const READ_PAUSES_MAX: u32 = 7;
+
+    /// All pauses together stay far below the shortest deadline of a request.
+    const READ_PAUSE: Duration = Duration::from_millis(20);
+
+    /// As [`Self::source_bytes`], and again after a pause while the file is written or replaced:
+    /// every try checks it anew. The reads of one request share the `pauses` they have left.
+    ///
+    /// # Errors
+    /// As [`Self::source_bytes`]; `read_source_changing` when no pause is left.
+    pub fn settled_source_bytes(
+        &self,
+        path: &str,
+        pauses: &mut u32,
+    ) -> Result<(Vec<u8>, FileStat), RiftError> {
+        self.settled_source_bytes_with(path, pauses, |_| {})
+    }
+
+    fn settled_source_bytes_with(
+        &self,
+        path: &str,
+        pauses: &mut u32,
+        mut observe: impl FnMut(SourceReadStep),
+    ) -> Result<(Vec<u8>, FileStat), RiftError> {
+        loop {
+            match self.source_bytes_with(path, &mut observe) {
+                Err(error)
+                    if *pauses > 0
+                        && error.slug() == errors::server::read_source_changing::SLUG =>
+                {
+                    *pauses -= 1;
+                    std::thread::sleep(Self::READ_PAUSE);
+                }
+                read => return read,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,6 +216,10 @@ impl OpenedSource {
             || FileStat::of(&named_metadata) != stat
             || !policy.visible(absolute)
         {
+            // Still a visible regular file: it was written or replaced since its first stat.
+            if metadata.is_file() && named_metadata.is_file() && policy.visible(absolute) {
+                return errors::server::read_source_changing().path(path).fail();
+            }
             return Err(unavailable(path));
         }
         validate_name(absolute, path)?;
@@ -512,6 +556,8 @@ mod policy_tests {
             SourceVisibility::default().with_force_include(vec!["src/hidden.rs".into()]),
         ] {
             let full = WorkspaceSourcePolicy::build(root, limits, &visibility, &text)?;
+            let mut many = WorkspaceSourcePolicy::for_sources(root, limits, &visibility, &text)?;
+            assert!(!many.visible(&root.join("src/kept.txt")));
             for path in [
                 "src/kept.txt",
                 "src/hidden.rs",
@@ -526,6 +572,13 @@ mod policy_tests {
                     "{path}"
                 );
                 assert!(!selected.visible(&root.join("other/file.rs")));
+                many.select_source(path)?;
+                assert_eq!(
+                    many.visible(&root.join(path)),
+                    selected.visible(&root.join(path)),
+                    "{path} after other paths"
+                );
+                assert!(!many.visible(&root.join("other/file.rs")));
             }
         }
         std::fs::write(root.join("other/.gitignore"), [0xff])?;
@@ -541,6 +594,14 @@ mod policy_tests {
             "src/kept.txt",
         )?;
         assert_eq!(selected.source_bytes("src/kept.txt")?.0, b"bytes");
+        let mut many =
+            WorkspaceSourcePolicy::for_sources(root, limits, &SourceVisibility::default(), &text)?;
+        for path in ["other/file.rs", "../escape", ".git/config"] {
+            assert!(many.select_source(path).is_err(), "{path}");
+            assert!(many.source_bytes("src/kept.txt").is_err(), "{path}");
+        }
+        many.select_source("src/kept.txt")?;
+        assert_eq!(many.source_bytes("src/kept.txt")?.0, b"bytes");
         assert!(
             WorkspaceSourcePolicy::for_source(
                 root,
@@ -571,7 +632,7 @@ mod contract_tests {
     use rift_core::{SourceVisibility, TextFileInclusion};
     use rift_history::fixture::{commit_all, init};
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     #[test]
     fn saved_access_validates_canonical_names_at_opened_handles() -> TestResult {
@@ -619,6 +680,120 @@ mod contract_tests {
                     read,
                     step == SourceReadStep::Read,
                     "refused before byte reads"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A root with one file, and the policy that reads it.
+    fn one_file(text: &str) -> TestResult<(tempfile::TempDir, WorkspaceSourcePolicy)> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("file"), text)?;
+        let policy = WorkspaceSourcePolicy::for_source(
+            &root,
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            "file",
+        )?;
+        Ok((directory, policy))
+    }
+
+    #[test]
+    fn a_file_saved_during_its_read_answers_with_the_new_text() -> TestResult {
+        // An open file cannot be replaced on Windows.
+        for replaced in [false, true].into_iter().take(1 + usize::from(cfg!(unix))) {
+            for step in [
+                SourceReadStep::Validated,
+                SourceReadStep::Opened,
+                SourceReadStep::Read,
+            ] {
+                let (directory, policy) = one_file("text")?;
+                let file = directory.path().join("root/file");
+                let mut saved = false;
+                let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
+                let (bytes, stat) =
+                    policy.settled_source_bytes_with("file", &mut pauses, |observed| {
+                        if observed != step || std::mem::replace(&mut saved, true) {
+                            return;
+                        }
+                        if replaced {
+                            let beside = directory.path().join("beside");
+                            std::fs::write(&beside, "the new text").expect("write beside");
+                            std::fs::rename(&beside, &file).expect("replace the file");
+                        } else {
+                            std::fs::write(&file, "the new text").expect("write the file");
+                        }
+                    })?;
+                assert_eq!(bytes, b"the new text", "{step:?}, replaced {replaced}");
+                assert_eq!(stat, FileStat::of(&std::fs::symlink_metadata(&file)?));
+                assert_eq!(pauses, WorkspaceSourcePolicy::READ_PAUSES_MAX - 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_never_rests_is_refused_as_changing() -> TestResult {
+        let (directory, policy) = one_file("")?;
+        let file = directory.path().join("root/file");
+        let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
+        // The second read finds no pause left.
+        for tries in [WorkspaceSourcePolicy::READ_PAUSES_MAX + 1, 1] {
+            let mut saves = 0;
+            let refused = policy
+                .settled_source_bytes_with("file", &mut pauses, |observed| {
+                    if observed == SourceReadStep::Read {
+                        saves += 1;
+                        let length = std::fs::metadata(&file).expect("file length").len();
+                        let longer = vec![b'x'; usize::try_from(length).expect("length") + 1];
+                        std::fs::write(&file, longer).expect("write the file");
+                    }
+                })
+                .expect_err("the file changes during every try");
+            assert_eq!(refused.slug(), errors::server::read_source_changing::SLUG);
+            assert_eq!((saves, pauses), (tries, 0));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_replaced_by_a_link_is_refused_in_every_try() -> TestResult {
+        for linked_try in [1, 2] {
+            for step in [
+                SourceReadStep::Validated,
+                SourceReadStep::Opened,
+                SourceReadStep::Read,
+            ] {
+                let (directory, policy) = one_file("text")?;
+                let file = directory.path().join("root/file");
+                let outside = directory.path().join("outside");
+                std::fs::write(&outside, "outside")?;
+                let mut tries = 0;
+                let mut pauses = WorkspaceSourcePolicy::READ_PAUSES_MAX;
+                let refused = policy
+                    .settled_source_bytes_with("file", &mut pauses, |observed| {
+                        tries += u32::from(observed == SourceReadStep::Validated);
+                        if tries == linked_try && observed == step {
+                            std::fs::remove_file(&file).expect("remove the file");
+                            std::os::unix::fs::symlink(&outside, &file).expect("link");
+                        } else if tries < linked_try && observed == SourceReadStep::Read {
+                            std::fs::write(&file, "the new text").expect("write the file");
+                        }
+                    })
+                    .expect_err("a link is never read");
+                assert_ne!(refused.slug(), errors::server::read_source_changing::SLUG);
+                assert_eq!(
+                    tries, linked_try,
+                    "refused at once at {step:?}: {refused:?}"
+                );
+                assert_eq!(
+                    pauses,
+                    WorkspaceSourcePolicy::READ_PAUSES_MAX + 1 - linked_try
                 );
             }
         }

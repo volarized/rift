@@ -28,6 +28,29 @@ enum SourceOutcome {
     Failed(Box<SourceAddress>, RiftError),
 }
 
+impl SourceOutcome {
+    /// Page `page` of the `text` read at `address`, at `max_results` lines per page.
+    fn of(
+        address: SourceAddress,
+        text: Result<SourceText, RiftError>,
+        (page, max_results): (u64, u64),
+    ) -> Self {
+        match text {
+            Ok(SourceText {
+                address,
+                text,
+                first_line,
+            }) => {
+                let path = address.target().value().to_owned();
+                let lines =
+                    SourceLines::page_of(address, path, &text, first_line, page, max_results);
+                Self::Page(Box::new(lines))
+            }
+            Err(error) => Self::Failed(Box::new(address), error),
+        }
+    }
+}
+
 /// One source as text: its address as the reader resolved it, the selected text, and the
 /// one-based line of its file the text starts on.
 struct SourceText {
@@ -42,11 +65,13 @@ impl RiftMcp {
     /// `commit`, or the staged ones for `staged`. One without a `worktree` selector reads the
     /// worktree `worktree` the context names.
     ///
-    /// The waits for the index and for the global endpoint share one deadline. In a list, an
+    /// A local address is read from its file as it is now and waits for no index. The waits of
+    /// the others for the index and for the global endpoint share one deadline. In a list, an
     /// address that cannot be read answers with its own error beside the others.
     ///
     /// # Errors
-    /// Returns the failure of a single address.
+    /// Returns the failure of a single address, and the one that refuses every address, such as
+    /// that of an invalid `rift.toml`.
     pub(super) async fn read_sources(
         &self,
         params: &SourcesParams,
@@ -68,30 +93,55 @@ impl RiftMcp {
             .filter(|folder| *folder != self.source_root)
             .and_then(|folder| folder.to_str().map(str::to_owned));
         let deadline = self.request_deadline().await;
-        let resolved = self
-            .published_for_revisions(
-                wire::ErrorPhase::Read,
-                deadline,
-                crate::server::StoreRead::Unread,
-            )
-            .await?;
+        // As any read does, the call starts an index not built yet and moves a build under way
+        // before those nobody asked for. No local address waits for it.
+        let asked = self.lanes.gate.request_waiting(&self.root);
+        self.supervise().await;
         let requested = params.source.as_slice();
-        // Local files first: a global index that does not answer takes the time of no file.
-        let mut positions = (0..requested.len()).collect::<Vec<_>>();
-        positions
-            .sort_by_key(|position| requested[*position].namespace() != SourceNamespace::Local);
+        let lines = (params.page, params.max_results);
         let mut outcomes = Vec::with_capacity(requested.len());
-        for position in positions {
-            let outcome = self
-                .source_outcome(
-                    &resolved,
-                    &requested[position],
-                    (other_worktree.as_deref(), files),
-                    (params.page, params.max_results),
+        let (mut local, mut global) = (Vec::new(), Vec::new());
+        for (position, address) in requested.iter().enumerate() {
+            match selected_address(address, other_worktree.as_deref(), files) {
+                Ok(address) if address.namespace() == SourceNamespace::Local => {
+                    local.push((position, address));
+                }
+                Ok(address) => global.push((position, address)),
+                Err(error) => {
+                    let failed = SourceOutcome::Failed(Box::new(address.clone()), error);
+                    outcomes.push((position, failed));
+                }
+            }
+        }
+        // Local files first: a global index that does not answer takes the time of no file.
+        let read = self.local_outcomes(local, lines).await;
+        outcomes.extend(read.map_err(super::candidates::read_failure)?);
+        drop(asked);
+        if !global.is_empty() {
+            let resolved = self
+                .published_for_revisions(
+                    wire::ErrorPhase::Read,
                     deadline,
+                    crate::server::StoreRead::Unread,
                 )
                 .await;
-            outcomes.push((position, outcome));
+            let resolved = match resolved {
+                // The addresses read already keep their answers.
+                Err(ToolFailure::Registered(refused, _)) if !outcomes.is_empty() => {
+                    Err(refused.registered().clone())
+                }
+                resolved => Ok(resolved?),
+            };
+            for (position, address) in global {
+                let outcome = match &resolved {
+                    Ok(resolved) => {
+                        self.global_outcome(resolved, address, lines, deadline)
+                            .await
+                    }
+                    Err(error) => SourceOutcome::Failed(Box::new(address), error.clone()),
+                };
+                outcomes.push((position, outcome));
+            }
         }
         outcomes.sort_by_key(|(position, _)| *position);
         let mut sources = Vec::with_capacity(outcomes.len());
@@ -118,75 +168,56 @@ impl RiftMcp {
         })
     }
 
-    /// Reads page `page` of `requested`, at `max_results` lines per page, a global source until
-    /// `deadline`. `worktree` and `files`, the selector of a commit or of the staged files, are
-    /// what the context selects for a live address that names none.
-    async fn source_outcome(
+    /// Reads the page `lines` of each local address, with its position in the call. All of them
+    /// read under one acceptance of the configuration, and one file is held at a time.
+    ///
+    /// # Errors
+    /// Returns the refusal of the configuration, or why the read could not run or go on.
+    async fn local_outcomes(
         &self,
-        resolved: &ResolvedWorkspace,
-        requested: &SourceAddress,
-        (worktree, files): (Option<&str>, Option<(&str, &str)>),
-        (page, max_results): (u64, u64),
-        deadline: RequestDeadline,
-    ) -> SourceOutcome {
-        let address = match selected_address(requested, worktree, files) {
-            Ok(address) => address,
-            Err(error) => return SourceOutcome::Failed(Box::new(requested.clone()), error),
-        };
-        let read = if address.namespace() == SourceNamespace::Local {
-            self.local_source_text(&address).await
-        } else {
-            let read = Box::pin(self.global_source_text(resolved, &address));
-            tokio::time::timeout_at(deadline.at(), read)
-                .await
-                .unwrap_or_else(|_elapsed| {
-                    errors::client::request_failed()
-                        .operation("sources")
-                        .reason("the request deadline elapsed")
-                        .fail()
-                })
-        };
-        match read {
-            Ok(SourceText {
-                address,
-                text,
-                first_line,
-            }) => {
-                let path = address.target().value().to_owned();
-                let lines =
-                    SourceLines::page_of(address, path, &text, first_line, page, max_results);
-                SourceOutcome::Page(Box::new(lines))
-            }
-            Err(error) => SourceOutcome::Failed(Box::new(address), error),
+        addresses: Vec<(usize, SourceAddress)>,
+        lines: (u64, u64),
+    ) -> Result<Vec<(usize, SourceOutcome)>, RiftError> {
+        if addresses.is_empty() {
+            return Ok(Vec::new());
         }
-    }
-
-    /// The text of a local address. The text and its line come from one read of the file, which
-    /// may be as large as a file the index accepts.
-    async fn local_source_text(&self, address: &SourceAddress) -> Result<SourceText, RiftError> {
-        let selected = connection_source(address)?;
         let selection = self.source_selection();
         let cache = self.lanes.content_cache();
-        let (file, text, first_line) = self
-            .lanes
+        self.lanes
             .read
-            .run("local source text", move || {
-                let policy = selection.policy(&selected)?;
-                let (file, bytes) =
-                    rift_server::ReadService::read_source_file(&selected, &policy, &cache)?;
-                let (text, first_line) = text_of_range(&selected, &bytes)?;
-                let file = match selected.range() {
-                    Some(range) => file.with_range(range.clone())?,
-                    None => file,
-                };
-                Ok((file, text, first_line))
+            .run_while_awaited("local source text", move |ended| {
+                let mut files = selection.files()?;
+                let mut outcomes = Vec::with_capacity(addresses.len());
+                for (position, address) in addresses {
+                    if ended.is_cancelled() {
+                        return errors::server::read_cancelled().fail();
+                    }
+                    let text = local_source_text(files.as_mut(), &address, &cache);
+                    outcomes.push((position, SourceOutcome::of(address, text, lines)));
+                }
+                Ok(outcomes)
             })
-            .await?;
-        Ok(SourceText {
-            address: qualified_address(&file, address)?,
-            text,
-            first_line,
-        })
+            .await
+    }
+
+    /// Reads the page `lines` of an address the global index holds, until `deadline`.
+    async fn global_outcome(
+        &self,
+        resolved: &ResolvedWorkspace,
+        address: SourceAddress,
+        lines: (u64, u64),
+        deadline: RequestDeadline,
+    ) -> SourceOutcome {
+        let read = Box::pin(self.global_source_text(resolved, &address));
+        let text = tokio::time::timeout_at(deadline.at(), read)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                errors::client::request_failed()
+                    .operation("sources")
+                    .reason("the request deadline elapsed")
+                    .fail()
+            });
+        SourceOutcome::of(address, text, lines)
     }
 
     /// The text of an address the global index holds. Its bytes never change, so a range over the
@@ -264,7 +295,7 @@ impl RiftMcp {
             self.lanes
                 .read
                 .run("local source bytes", move || {
-                    let policy = selection.policy(&request.uri)?;
+                    let policy = selection.policy_of(&request.uri)?;
                     reads.read_source(&request, &policy, &cache)
                 })
                 .await
@@ -304,40 +335,76 @@ struct SourceSelection {
 }
 
 impl SourceSelection {
-    /// The policy of the current configuration that reads the file of `address` alone.
-    fn policy(
-        &self,
-        address: &SourceAddress,
-    ) -> Result<rift_index::WorkspaceSourcePolicy, RiftError> {
-        let unavailable = || {
-            errors::server::read_source_unavailable()
-                .path(address.to_string())
-                .error()
-        };
+    /// The policy of the current configuration, which reads the files selected in it.
+    fn policy(&self) -> Result<rift_index::WorkspaceSourcePolicy, RiftError> {
         let configuration = ConfigurationState::accept(&self.root);
         let _ = configuration
             .accepted
             .as_ref()
             .map_err(|error| error.as_ref().clone())?;
         let limits = configuration.index_limits(self.limits)?;
-        let SourceTarget::Path(path) = address.target() else {
-            return Err(unavailable());
-        };
-        let relative = address
-            .selector("submodule")
-            .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
-        let policy = rift_index::WorkspaceSourcePolicy::for_source(
+        rift_index::WorkspaceSourcePolicy::for_sources(
             &self.root,
             limits,
             &configuration.source_visibility(),
             &configuration.text_inclusion(),
-            &relative,
-        )?;
+        )
+    }
+
+    /// A reader of local files under the current configuration; `None` when the served root is
+    /// no longer the accepted one.
+    fn files(&self) -> Result<Option<rift_server::SourceFiles>, RiftError> {
+        let policy = self.policy()?;
+        let accepted = policy.source_root() == self.source_root;
+        Ok(accepted.then(|| rift_server::SourceFiles::new(policy)))
+    }
+
+    /// The policy of the current configuration that reads the file of `address` alone.
+    fn policy_of(
+        &self,
+        address: &SourceAddress,
+    ) -> Result<rift_index::WorkspaceSourcePolicy, RiftError> {
+        let mut policy = self.policy()?;
+        let SourceTarget::Path(path) = address.target() else {
+            return Err(unavailable(address));
+        };
+        let relative = address
+            .selector("submodule")
+            .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
+        policy.select_source(&relative)?;
         if policy.source_root() != self.source_root {
-            return Err(unavailable());
+            return Err(unavailable(address));
         }
         Ok(policy)
     }
+}
+
+/// The text of a local address, read through `files`. The text and its line come from one read
+/// of the file, which may be as large as a file the index accepts.
+fn local_source_text(
+    files: Option<&mut rift_server::SourceFiles>,
+    address: &SourceAddress,
+    cache: &rift_index::WorkspaceContentCache,
+) -> Result<SourceText, RiftError> {
+    let selected = connection_source(address)?;
+    let files = files.ok_or_else(|| unavailable(&selected))?;
+    let (file, bytes) = files.read(&selected, cache)?;
+    let (text, first_line) = text_of_range(&selected, &bytes)?;
+    let file = match selected.range() {
+        Some(range) => file.with_range(range.clone())?,
+        None => file,
+    };
+    Ok(SourceText {
+        address: qualified_address(&file, address)?,
+        text,
+        first_line,
+    })
+}
+
+fn unavailable(address: &SourceAddress) -> RiftError {
+    errors::server::read_source_unavailable()
+        .path(address.to_string())
+        .error()
 }
 
 /// `requested` with the worktree and the selector of the files the context reads, where a live

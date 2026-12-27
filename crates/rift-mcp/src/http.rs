@@ -1382,7 +1382,7 @@ fn unauthorized() -> Response {
 /// Authorized-request state used by the idle watcher.
 #[derive(Debug)]
 struct IdleState {
-    /// Instant when server started or last authorized request completed. Background work
+    /// Instant when serving started or last authorized request completed. Background work
     /// that ends never moves it.
     last_activity: Instant,
     /// Instant the last authorized request completed: absent until one did. Unlike
@@ -1412,6 +1412,12 @@ impl IdleTracker {
             }),
             changed: Notify::new(),
         }
+    }
+
+    /// Counts the idle time from now. The holder of the tracker calls it once, when it begins
+    /// to serve: its start before that is no idle time, and takes seconds on a busy system.
+    pub(crate) fn begin_serving(&self) {
+        self.lock_state().last_activity = Instant::now();
     }
 
     /// Starts one authorized request. Dropping returned guard records completion.
@@ -1594,8 +1600,8 @@ pub(crate) async fn watch_idle(
     }
 }
 
-/// Runs [`watch_idle`] under the idle timeout in force, again from the last request when the
-/// server takes over another one.
+/// Runs [`watch_idle`] for a server that begins to serve now, under the idle timeout in force.
+/// When the server takes over another timeout, the watch goes on from the last request.
 ///
 /// # Cancel safety
 ///
@@ -1605,6 +1611,7 @@ pub(crate) async fn watch_idle_under(
     settings: ServerSettings,
     stop: CancellationToken,
 ) {
+    idle.begin_serving();
     let mut changes = settings.subscribe();
     loop {
         let timeout = crate::server_settings::idle_timeout(&changes.borrow_and_update());
@@ -1625,6 +1632,7 @@ mod tests {
     use axum::http::{StatusCode, header};
     use rift_error::errors;
     use rift_index::WorkspaceIndexLimits;
+    use rift_protocol::configuration::ServerConfiguration;
     use rift_protocol::lock::{ProductIdentity, SERVER_PORT_MIN, SERVER_TOKEN_LENGTH, ServerLock};
     use tokio_util::sync::CancellationToken;
 
@@ -1632,12 +1640,13 @@ mod tests {
 
     use crate::failure::{McpErrorExt as _, WireFailure as _};
     use crate::server::EngineHold;
+    use crate::server_settings::ServerSettings;
     use crate::validation::{IndexSupervisor, IndexValidation};
 
     use super::{
         HttpServer, IdleTracker, RequestGate, STATUS_PATH, TokenCheck, authorize_request,
         bearer_authorized, bind_first_free, classify_serve_outcome, mint_token, server_status,
-        status_document, stop_outcome_label, unauthorized, watch_idle,
+        status_document, stop_outcome_label, unauthorized, watch_idle, watch_idle_under,
     };
 
     #[tokio::test]
@@ -2455,6 +2464,36 @@ mod tests {
         assert!(
             stop.is_cancelled(),
             "a quiet span past the timeout must stop the server"
+        );
+    }
+
+    /// A server whose start takes longer than its idle timeout serves for the whole timeout,
+    /// and a timeout it takes over meanwhile counts from the same instant.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_a_server_takes_to_start_is_no_idle_time() {
+        let idle_after = |seconds: u64| ServerConfiguration {
+            idle_timeout: rift_protocol::configuration::Duration::from_millis(seconds * 1_000),
+            ..ServerConfiguration::default()
+        };
+        let idle = Arc::new(IdleTracker::new());
+        tokio::time::sleep(Duration::from_secs(20)).await;
+
+        let settings = ServerSettings::new(idle_after(5));
+        let stop = CancellationToken::new();
+        let serving = Instant::now();
+        let watch = tokio::spawn(watch_idle_under(idle, settings.clone(), stop.clone()));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !stop.is_cancelled(),
+            "the server serves although its start took longer than the idle timeout"
+        );
+        assert!(settings.take_over(&idle_after(6)));
+        watch.await.expect("watch task must join");
+        assert!(stop.is_cancelled());
+        let served = serving.elapsed();
+        assert!(
+            (Duration::from_secs(6)..Duration::from_secs(7)).contains(&served),
+            "the server stops 6 s after it began to serve, not after {served:?}"
         );
     }
 

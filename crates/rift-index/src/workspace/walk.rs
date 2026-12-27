@@ -254,7 +254,7 @@ mod tests {
     fn compare_walks(root: &Path, gitignore: GitignorePolicy) -> Vec<PathBuf> {
         let matcher =
             Arc::new(PathMatcher::build(root, &[], &["too/**".to_owned()]).expect("source policy"));
-        let builder = source_walk_builder(root, 8, gitignore, Some(matcher));
+        let builder = source_walk_builder(root, 8, gitignore, Some(matcher), None);
         let select = |entry: &DirEntry| walked_file(entry, 8).map(|file| file.map(|_| ()));
         let parallel = selected_walk(
             root,
@@ -388,7 +388,7 @@ mod tests {
             (1, errors::index::workspace_too_many_files::SLUG),
             (2, errors::index::workspace_invalid_path::SLUG),
         ] {
-            let builder = source_walk_builder(root, 4, GitignorePolicy::Ignore, None);
+            let builder = source_walk_builder(root, 4, GitignorePolicy::Ignore, None, None);
             let error = projected_walk(root, builder, maximum, 0, &|| false, select, project)
                 .expect_err("ordered refusal");
             assert_eq!(error.slug(), expected);
@@ -400,7 +400,7 @@ mod tests {
         let directory = fixture();
         let root = directory.path();
         for (depth, maximum) in [(1, 100), (8, 1)] {
-            let builder = source_walk_builder(root, depth, GitignorePolicy::Ignore, None);
+            let builder = source_walk_builder(root, depth, GitignorePolicy::Ignore, None, None);
             let select = |entry: &DirEntry| walked_file(entry, depth).map(|path| path.map(|_| ()));
             let parallel = selected_walk(
                 root,
@@ -417,7 +417,7 @@ mod tests {
             assert_eq!(parallel.slug(), serial.slug());
             assert_eq!(parallel.to_string(), serial.to_string());
         }
-        let builder = source_walk_builder(root, 8, GitignorePolicy::Ignore, None);
+        let builder = source_walk_builder(root, 8, GitignorePolicy::Ignore, None, None);
         let error = selected_walk(
             root,
             builder,

@@ -26,6 +26,10 @@
 //! Where an edit and a longer rebuild of one priority wait for the same place, the edit goes
 //! first, and after one edit the rebuild. Edits go in the order they asked, so a worktree
 //! edited without a pause holds up the edit of another one by one of its own.
+//!
+//! Work that no request waits for, such as a fold, takes no turn. It gives way to every build
+//! and to the reads that wait or run, and it waits for reads [`READS_WAIT_MAX`] in all. No
+//! read waits for such work here: the gate only counts reads.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -45,6 +49,55 @@ const CALM_TIME: Duration = Duration::from_millis(200);
 
 /// How long a thread that gives way sleeps before it looks at the gate again.
 const CALM_POLL: Duration = Duration::from_millis(5);
+
+/// How long one piece of background work waits for reads in all. Past it the work goes on
+/// beside them, so reads that follow each other without an end do not hold it off for ever.
+pub(crate) const READS_WAIT_MAX: Duration = Duration::from_secs(30);
+
+/// What is left of the time one piece of background work waits for reads. The threads of the
+/// work share it, and each of them counts its own waits.
+#[derive(Clone)]
+pub(crate) struct ReadsWait {
+    left: Arc<Mutex<Duration>>,
+}
+
+impl ReadsWait {
+    pub(crate) fn new(most: Duration) -> Self {
+        Self {
+            left: Arc::new(Mutex::new(most)),
+        }
+    }
+
+    fn left(&self) -> MutexGuard<'_, Duration> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the work waits for no read any more.
+    pub(crate) fn is_spent(&self) -> bool {
+        self.left().is_zero()
+    }
+
+    fn spend(&self, waited: Duration) {
+        let mut left = self.left();
+        *left = left.saturating_sub(waited);
+    }
+
+    /// Waits a moment and counts it.
+    async fn pause(&self) {
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep(CALM_POLL).await;
+        self.spend(started.elapsed());
+    }
+}
+
+/// What work that takes no turn gives way to at one moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Occupant {
+    /// A build that holds or waits for a turn.
+    Build,
+    /// A read, see [`GateState::reads_run`].
+    Read,
+}
 
 /// Which collection goes first, lowest to highest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,6 +161,10 @@ struct GateState {
     syncing: Option<u64>,
     /// Read lane runs waiting for a permit.
     read_waits: usize,
+    /// Read lane runs that hold a permit and answer a request.
+    reads: usize,
+    /// When a read last ended, or its wait for a permit did.
+    read_ended: Option<Instant>,
     /// The requests waiting on each root's index now.
     requests: BTreeMap<PathBuf, usize>,
     /// The whole build the other worktrees wait for to lay their index over it.
@@ -151,6 +208,16 @@ struct BuildEntry {
 }
 
 impl GateState {
+    /// Whether a read waits for a permit, runs, or ended less than [`CALM_TIME`] ago: a request
+    /// takes several steps, each a run of its own.
+    fn reads_run(&self) -> bool {
+        self.read_waits > 0
+            || self.reads > 0
+            || self
+                .read_ended
+                .is_some_and(|ended| ended.elapsed() < CALM_TIME)
+    }
+
     /// The priority of `build`: its own, or that of a build waiting for the index it
     /// derives when that one is higher.
     fn priority(&self, build: u64) -> Option<CollectionPriority> {
@@ -644,18 +711,51 @@ impl CollectionGate {
         Some(turn)
     }
 
-    /// Whether a build holds or waits for a turn, or a read waits for a permit.
-    pub(crate) fn busy(&self) -> bool {
+    /// What work that takes no turn gives way to now.
+    fn occupant(&self) -> Option<Occupant> {
         let state = self.state();
-        state.running.is_some()
-            || state.side.is_some()
-            || !state.waiting.is_empty()
-            || state.read_waits > 0
+        if state.running.is_some() || state.side.is_some() || !state.waiting.is_empty() {
+            return Some(Occupant::Build);
+        }
+        state.reads_run().then_some(Occupant::Read)
     }
 
-    /// Waits until no build holds or waits for a turn and no read waits for a permit.
-    /// Answers `false` once `cancellation` fires.
-    pub(crate) async fn idle(&self, cancellation: &CancellationToken) -> bool {
+    /// Whether a read waits for a permit, runs, or ended less than [`CALM_TIME`] ago.
+    pub(crate) fn reads_run(&self) -> bool {
+        self.state().reads_run()
+    }
+
+    /// Waits until no read runs, see [`Self::reads_run`], for as long as `reads` allows.
+    pub(crate) async fn reads_ended(&self, reads: &ReadsWait) {
+        while !reads.is_spent() && self.reads_run() {
+            reads.pause().await;
+        }
+    }
+
+    /// Blocks this thread while a build holds or waits for a turn, and while a read runs for
+    /// as long as `reads` allows. It holds no lock of the gate meanwhile, and goes on once
+    /// `ends` answers `true`. Not for a thread that runs async tasks.
+    pub(crate) fn blocking_give_way(&self, reads: &ReadsWait, ends: &dyn Fn() -> bool) {
+        while !ends() {
+            let started = Instant::now();
+            match self.occupant() {
+                None => return,
+                Some(Occupant::Read) if reads.is_spent() => return,
+                Some(Occupant::Read) => {
+                    std::thread::sleep(CALM_POLL);
+                    reads.spend(started.elapsed());
+                }
+                Some(Occupant::Build) => std::thread::sleep(CALM_POLL),
+            }
+        }
+    }
+
+    /// As [`Self::blocking_give_way`], for a task. Answers `false` once `cancellation` fires.
+    pub(crate) async fn give_way(
+        &self,
+        reads: &ReadsWait,
+        cancellation: &CancellationToken,
+    ) -> bool {
         loop {
             let notified = self.notifier().notified();
             tokio::pin!(notified);
@@ -663,13 +763,23 @@ impl CollectionGate {
             if cancellation.is_cancelled() {
                 return false;
             }
-            if !self.busy() {
-                return true;
-            }
-            tokio::select! {
-                biased;
-                () = cancellation.cancelled() => return false,
-                () = &mut notified => {}
+            match self.occupant() {
+                None => return true,
+                Some(Occupant::Read) if reads.is_spent() => return true,
+                Some(Occupant::Read) => {
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => return false,
+                        () = reads.pause() => {}
+                    }
+                }
+                Some(Occupant::Build) => {
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => return false,
+                        () = &mut notified => {}
+                    }
+                }
             }
         }
     }
@@ -752,6 +862,13 @@ impl CollectionGate {
             self.changed();
         }
         ReadWaiting { gate: self.clone() }
+    }
+
+    /// Records one read lane run that answers a request until the answer drops. It holds up
+    /// no build.
+    pub(crate) fn reading(&self) -> Reading {
+        self.state().reads += 1;
+        Reading { gate: self.clone() }
     }
 
     #[cfg(test)]
@@ -1008,11 +1125,25 @@ impl Drop for ReadWaiting {
     fn drop(&mut self) {
         let mut state = self.gate.state();
         state.read_waits = state.read_waits.saturating_sub(1);
+        state.read_ended = Some(Instant::now());
         let last = state.read_waits == 0;
         drop(state);
         if last {
             self.gate.changed();
         }
+    }
+}
+
+/// One read lane run that answers a request.
+pub(crate) struct Reading {
+    gate: CollectionGate,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut state = self.gate.state();
+        state.reads = state.reads.saturating_sub(1);
+        state.read_ended = Some(Instant::now());
     }
 }
 
@@ -1135,7 +1266,7 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
 
-    use super::{CALM_TIME, CollectionGate, CollectionPriority, CollectionTurn};
+    use super::{CALM_TIME, CollectionGate, CollectionPriority, CollectionTurn, ReadsWait};
     use crate::blocking::WorkerLanes;
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -1177,6 +1308,61 @@ mod tests {
         let ended = tokio::time::Instant::now();
         drop(comparison);
         assert!(calm.await? >= ended + CALM_TIME);
+        Ok(())
+    }
+
+    /// Work beside a read goes on a while after it, not between two steps of one request.
+    #[tokio::test]
+    async fn the_background_goes_on_a_while_after_a_read() -> TestResult {
+        let gate = CollectionGate::new(None);
+        let read = gate.reading();
+        let waiting = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                let reads = ReadsWait::new(STEP_MAX);
+                gate.give_way(&reads, &CancellationToken::new()).await
+            }
+        });
+        tokio::time::sleep(CALM_TIME).await;
+        assert!(!waiting.is_finished(), "the read still runs");
+        let ended = std::time::Instant::now();
+        drop(read);
+        assert!(tokio::time::timeout(STEP_MAX, waiting).await??);
+        assert!(ended.elapsed() >= CALM_TIME);
+        Ok(())
+    }
+
+    /// One read that never ends stands for reads without a gap. The work waits for it once.
+    #[tokio::test]
+    async fn the_background_goes_on_beside_reads_without_an_end() -> TestResult {
+        let gate = CollectionGate::new(None);
+        let _read = gate.reading();
+        let reads = ReadsWait::new(CALM_TIME);
+        let cancellation = CancellationToken::new();
+        let gave_way = gate.give_way(&reads, &cancellation);
+        assert!(tokio::time::timeout(STEP_MAX, gave_way).await?);
+        assert!(reads.is_spent());
+        gate.blocking_give_way(&reads, &|| false);
+        assert!(gate.reads_run(), "the read still runs");
+        Ok(())
+    }
+
+    /// The end of the server stops work that waits for a read, long before the bound.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_a_read() -> TestResult {
+        let gate = CollectionGate::new(None);
+        let _read = gate.reading();
+        let reads = ReadsWait::new(2 * STEP_MAX);
+        let cancellation = CancellationToken::new();
+        let gave_way = gate.give_way(&reads, &cancellation);
+        let stop = async {
+            tokio::time::sleep(CALM_TIME).await;
+            cancellation.cancel();
+        };
+        let both = async { tokio::join!(gave_way, stop) };
+        let (went_on, ()) = tokio::time::timeout(STEP_MAX, both).await?;
+        assert!(!went_on);
+        assert!(!reads.is_spent());
         Ok(())
     }
 

@@ -449,6 +449,21 @@ impl Repository {
             }))
     }
 
+    /// The count of one committed file's bytes, which its object's header tells.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] for an unreadable object store.
+    pub fn blob_length(&self, file: &TreeFile) -> Result<u64, RiftError> {
+        let header = self.inner.find_header(file.blob).map_err(|error| {
+            errors::history::storage()
+                .operation("read blob header")
+                .detail(&error)
+                .error()
+        })?;
+        Ok(header.size())
+    }
+
     /// Reads one committed file's bytes, refusing a blob over `bytes_max`
     /// before loading it.
     ///
@@ -457,17 +472,12 @@ impl Repository {
     /// Returns [`RiftError`] for an oversized blob or an unreadable
     /// object store.
     pub fn blob_bytes(&self, file: &TreeFile, bytes_max: usize) -> Result<Vec<u8>, RiftError> {
-        let header = self.inner.find_header(file.blob).map_err(|error| {
-            errors::history::storage()
-                .operation("read blob header")
-                .detail(&error)
-                .error()
-        })?;
-        if header.size() > bytes_max as u64 {
+        let length = self.blob_length(file)?;
+        if length > bytes_max as u64 {
             return errors::history::blob_too_large()
                 .path(Path::new(&file.path))
                 .bytes_max(bytes_max)
-                .size(header.size())
+                .size(length)
                 .fail();
         }
         let object = self.inner.find_object(file.blob).map_err(|error| {

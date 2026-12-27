@@ -53,7 +53,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::{OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::collection_gate::CollectionGate;
+use crate::collection_gate::{CollectionGate, READS_WAIT_MAX, ReadsWait};
 use crate::validation::{
     IndexState, IndexValidation, takes_files_of_another_checkout, whole_index_beneath,
 };
@@ -82,9 +82,6 @@ const fn resolved_files_max(is_main: bool, file_count: usize) -> usize {
 pub(crate) const fn returning_files_max(file_count: usize) -> usize {
     file_count.saturating_mul(3) / 8
 }
-
-/// How long a fold that gives way sleeps before it looks at the gate again.
-const FOLD_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// The served checkouts of one repository, each with the index state it publishes.
 ///
@@ -401,8 +398,9 @@ impl PeerIndexes {
         let Some(_folding) = folding else {
             return;
         };
+        let reads = ReadsWait::new(READS_WAIT_MAX);
         while let Some((validation, cancellation)) = self.serving(&root) {
-            if !gate.idle(&cancellation).await
+            if !gate.give_way(&reads, &cancellation).await
                 || head
                     .as_deref()
                     .is_some_and(|head| self.bases_differ_from(head))
@@ -425,6 +423,7 @@ impl PeerIndexes {
             let main = self.main_base_beside(&root, &found).await;
             let turn = Yielding {
                 gate: gate.clone(),
+                reads: reads.clone(),
                 cancellation: cancellation.clone(),
                 validation: std::sync::Weak::clone(&validation),
                 found: Arc::clone(&found),
@@ -536,8 +535,9 @@ impl PeerIndexes {
         let Some(_folding) = self.folding_turn(&root).await else {
             return;
         };
+        let reads = ReadsWait::new(READS_WAIT_MAX);
         while let Some((validation, cancellation)) = self.serving(&root) {
-            if !gate.idle(&cancellation).await {
+            if !gate.give_way(&reads, &cancellation).await {
                 return;
             }
             let offered = validation
@@ -557,6 +557,7 @@ impl PeerIndexes {
             drop(current);
             let turn = Yielding {
                 gate: gate.clone(),
+                reads: reads.clone(),
                 cancellation: cancellation.clone(),
                 validation: std::sync::Weak::clone(&validation),
                 found: Arc::clone(&found),
@@ -675,7 +676,10 @@ impl PeerIndexes {
 }
 
 /// Whether the publication of `validation` still lies over the whole index `found`.
-fn lies_over(validation: &Weak<IndexValidation>, found: &Arc<rift_index::WorkspaceIndex>) -> bool {
+pub(crate) fn lies_over(
+    validation: &Weak<IndexValidation>,
+    found: &Arc<rift_index::WorkspaceIndex>,
+) -> bool {
     validation
         .upgrade()
         .is_some_and(|validation| validation.lies_over(found))
@@ -732,21 +736,36 @@ fn laid_near(
 }
 
 /// Work on the index of one checkout that gives way to its builds and reads.
-struct Yielding {
-    gate: CollectionGate,
-    cancellation: CancellationToken,
-    validation: Weak<IndexValidation>,
+pub(crate) struct Yielding {
+    pub(crate) gate: CollectionGate,
+    /// How long the work still waits for reads.
+    pub(crate) reads: ReadsWait,
+    pub(crate) cancellation: CancellationToken,
+    pub(crate) validation: Weak<IndexValidation>,
     /// The whole index the publication lies over: the work is of no use once it left it.
-    found: Arc<rift_index::WorkspaceIndex>,
+    pub(crate) found: Arc<rift_index::WorkspaceIndex>,
 }
 
 impl Yielding {
     /// Runs `work` on one thread of its own. Between two of its phases it waits while a
-    /// build or a read waits, and it stops once the checkout does or its publication lies
-    /// over another index. The thread belongs to no runtime, so a stopping server does not
-    /// wait for the phase it is in.
+    /// build or a read waits or runs, for reads as long as `reads` allows. It stops once the
+    /// checkout does or its publication lies over another index. The thread belongs to no
+    /// runtime, so a stopping server does not wait for the phase it is in.
     async fn run<Answer: Send + 'static>(
         self,
+        work: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<Answer, rift_error::RiftError>
+        + Send
+        + 'static,
+    ) -> Result<Answer, rift_error::RiftError> {
+        self.run_awaited(1, || false, work).await
+    }
+
+    /// As [`Self::run`] on a pool of `threads` threads, and gives way no longer while
+    /// `is_awaited` answers that a request waits for the work itself.
+    pub(crate) async fn run_awaited<Answer: Send + 'static>(
+        self,
+        threads: usize,
+        is_awaited: impl Fn() -> bool + Send + Sync + 'static,
         work: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<Answer, rift_error::RiftError>
         + Send
         + 'static,
@@ -758,7 +777,7 @@ impl Yielding {
                 .error()
         };
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
+            .num_threads(threads)
             .thread_name(|_| "rift-fold".to_owned())
             .stack_size(crate::blocking::WORKER_STACK_BYTES)
             // Without a handler a panic in the pool ends the process. The dropped sender
@@ -769,9 +788,8 @@ impl Yielding {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         pool.spawn(move || {
             let gives_way = || {
-                while !self.cancellation.is_cancelled() && self.gate.busy() {
-                    std::thread::sleep(FOLD_PAUSE);
-                }
+                let ends = || self.cancellation.is_cancelled() || is_awaited();
+                self.gate.blocking_give_way(&self.reads, &ends);
                 self.cancellation.is_cancelled() || !lies_over(&self.validation, &self.found)
             };
             let _ = sender.send(work(&gives_way));
@@ -881,17 +899,22 @@ mod tests {
     use super::*;
     use crate::blocking::{CollectionLane, WorkerLanes};
     use crate::validation::tests::{
-        commit_state_within_bound, initial_preparation_context, owed_within_bound, published_facts,
-        running_within_bound, stable_candidate, with_read_context,
+        commit_state_within_bound, compare_with_head, initial_preparation_context,
+        owed_within_bound, published_facts, running_within_bound, stable_candidate,
+        with_read_context,
     };
     use crate::validation::{
         CaptureWorkspace, IndexSupervisorContext, LexicalCommitState, LexicalLane,
         PublishedWorkspace, RebuildOutcome, RebuildRequest, WorkspaceCandidate,
-        build_workspace_candidate, compare_commits, derivation_revision, prepare_initial_workspace,
-        rebuild_workspace,
+        build_workspace_candidate, compare_commits, configuration_file_state, derivation_revision,
+        discover_initial_workspace, prepare_commit_behind, prepare_discovered_workspace,
+        prepare_initial_workspace, rebuild_workspace,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// How long work under test sleeps between two looks.
+    const FOLD_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
     /// A main checkout and a linked worktree that changed `lib.rs`, served beside each other
     /// with no supervisor and no watcher: a case runs each preparation and rebuild itself.
@@ -1000,6 +1023,96 @@ mod tests {
         index
             .base()
             .is_some_and(|held| Arc::ptr_eq(held.index(), base))
+    }
+
+    /// `git worktree add` writes `rift.toml` after the server opened the worktree. The first
+    /// build reads the file and lies over the main checkout's index.
+    #[tokio::test]
+    async fn a_worktree_opened_before_its_configuration_was_written_lies_over_main() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        let file = linked.root.join("rift.toml");
+        let configuration = std::fs::read(&file)?;
+        std::fs::remove_file(&file)?;
+        let peers = linked.peers.clone().ok_or("the worktree is served")?;
+        let (linked, _linked_invalidations) = served_context(&peers, &linked.root)?;
+        std::fs::write(&file, configuration)?;
+        prepare_initial_workspace(&main).await?;
+        let owed = linked.validation.observed_epoch();
+
+        prepare_initial_workspace(&linked).await?;
+
+        let published = Arc::clone(&linked.published.read().await.current);
+        assert!(
+            published.preparation.is_none(),
+            "the first build is published"
+        );
+        assert_eq!(
+            published.configuration.file_state,
+            configuration_file_state(&linked.root)
+        );
+        let index = held(&linked).await;
+        assert!(lies_over(&index, &held(&main).await));
+        assert!(!index.symbols("cedar")?.is_empty());
+        assert_eq!(
+            linked.validation.observed_epoch(),
+            owed,
+            "no whole capture is owed"
+        );
+        Ok(())
+    }
+
+    /// A first build whose inclusion rules or `rift.toml` moved under it is not published. The
+    /// one that follows answers under the rules in force and lies over the main checkout's
+    /// index again.
+    #[tokio::test]
+    async fn a_worktree_whose_rules_moved_under_its_first_build_lies_over_main() -> TestResult {
+        for moved in [".gitignore", "rift.toml"] {
+            let Checkouts {
+                _folders,
+                _invalidations,
+                main,
+                linked,
+            } = Checkouts::served()?;
+            std::fs::write(linked.root.join("notes.rs"), "pub fn notes() {}\n")?;
+            prepare_initial_workspace(&main).await?;
+            let initial = discover_initial_workspace(&linked)
+                .await?
+                .ok_or("the discovery was cancelled")?;
+            if moved == ".gitignore" {
+                std::fs::write(linked.root.join(moved), "notes.rs\n")?;
+            } else {
+                let configuration = std::fs::read_to_string(linked.root.join(moved))?;
+                std::fs::write(
+                    linked.root.join(moved),
+                    format!("{configuration}\n[source]\nexclude = [\"notes.rs\"]\n"),
+                )?;
+            }
+
+            prepare_discovered_workspace(&linked, initial).await?;
+
+            let published = Arc::clone(&linked.published.read().await.current);
+            assert!(published.preparation.is_none(), "{moved}: published");
+            assert_eq!(
+                published.configuration.file_state,
+                configuration_file_state(&linked.root),
+                "{moved}"
+            );
+            let index = held(&linked).await;
+            assert!(lies_over(&index, &held(&main).await), "{moved}");
+            assert!(index.symbols("notes")?.is_empty(), "{moved}");
+            assert!(!index.symbols("cedar")?.is_empty(), "{moved}");
+            assert_eq!(
+                rebuilt(&linked, build_workspace_candidate).await?,
+                RebuildOutcome::Unchanged,
+                "{moved}: the whole capture owed finds the tree as it was built"
+            );
+        }
+        Ok(())
     }
 
     /// The main checkout commits a language selection the worktree's own `rift.toml` does
@@ -2387,6 +2500,165 @@ mod tests {
         Ok(())
     }
 
+    /// Waits until the commit the checkout stands on is prepared, which is owed now.
+    async fn prepares_its_commit(context: &IndexSupervisorContext) -> TestResult {
+        let preparing = prepare_commit_behind(context).await;
+        let preparing = preparing.ok_or("the commit is owed")?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), preparing).await??;
+        assert!(prepare_commit_behind(context).await.is_none(), "it is held");
+        Ok(())
+    }
+
+    /// Once a comparison read `HEAD`, the commit is prepared for the next one: after a commit
+    /// that moved no file, and after the checkout took its fold as its base.
+    #[tokio::test]
+    async fn head_is_prepared_after_a_commit_and_after_a_fold() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
+        assert!(
+            prepare_commit_behind(&main).await.is_none(),
+            "not asked for"
+        );
+
+        let reads = Arc::clone(&main.published.read().await.current.reads);
+        compare_with_head(&main.root, &reads)?;
+        assert!(prepare_commit_behind(&main).await.is_none(), "it is held");
+
+        commit_all(&main.root, "main moves");
+        main.validation.observe_git_control()?;
+        compare_commits(&main).await?;
+        prepares_its_commit(&main).await?;
+
+        edit(&main, "lib.rs", "pub fn birch() {}\n").await?;
+        fold(&main).await?;
+        rebuilt(&main, build_workspace_candidate).await?;
+        prepares_its_commit(&main).await
+    }
+
+    /// Work a request waits for goes on while the gate is busy, and other work does not.
+    #[tokio::test]
+    async fn awaited_work_gives_way_no_longer() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let gate = main.lanes.gate.clone();
+        let cancellation = main.validation.cancellation.clone();
+        let turn = gate
+            .turn(&main.root, gate.priority(&main.root), &cancellation)
+            .await;
+        let turn = turn.ok_or("the gate grants a turn")?;
+
+        let is_awaited = Arc::new(AtomicBool::new(false));
+        let awaited = Arc::clone(&is_awaited);
+        let work = Yielding {
+            gate,
+            reads: ReadsWait::new(READS_WAIT_MAX),
+            cancellation,
+            validation: Arc::downgrade(&main.validation),
+            found: held(&main).await,
+        };
+        let work = tokio::spawn(work.run_awaited(
+            2,
+            move || awaited.load(Ordering::SeqCst),
+            |gives_way| Ok(gives_way()),
+        ));
+        tokio::time::sleep(FOLD_PAUSE * 4).await;
+        assert!(!work.is_finished(), "it gives way to the turn");
+        is_awaited.store(true, Ordering::SeqCst);
+        let is_stopped = tokio::time::timeout(std::time::Duration::from_secs(30), work).await???;
+        assert!(!is_stopped);
+        drop(turn);
+        Ok(())
+    }
+
+    /// Work that starts beside a running read does its first phase after that read, also when
+    /// no build and no read waits.
+    #[tokio::test]
+    async fn work_beside_a_running_read_goes_on_after_it() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (begun, runs) = tokio::sync::oneshot::channel();
+        let (end, held_up) = std::sync::mpsc::channel::<()>();
+        let (lane, reads_order) = (main.lanes.read.clone(), Arc::clone(&order));
+        let read = tokio::spawn(async move {
+            lane.run("contribution comparison", move || {
+                let _ = begun.send(());
+                let _ = held_up.recv();
+                reads_order.lock().expect("order").push("read");
+                Ok(())
+            })
+            .await
+        });
+        runs.await?;
+        let work = Yielding {
+            gate: main.lanes.gate.clone(),
+            reads: ReadsWait::new(READS_WAIT_MAX),
+            cancellation: main.validation.cancellation.clone(),
+            validation: Arc::downgrade(&main.validation),
+            found: held(&main).await,
+        };
+        let works_order = Arc::clone(&order);
+        let work = tokio::spawn(work.run(move |gives_way| {
+            let is_stopped = gives_way();
+            works_order.lock().expect("order").push("work");
+            Ok(is_stopped)
+        }));
+        // Longer than a read counts after its wait for a permit.
+        tokio::time::sleep(FOLD_PAUSE * 100).await;
+        end.send(())?;
+        assert!(!tokio::time::timeout(std::time::Duration::from_secs(30), work).await???);
+        read.await??;
+        assert_eq!(*order.lock().expect("order"), ["read", "work"]);
+        Ok(())
+    }
+
+    /// Reads that follow each other without an end hold work off for its bound, not longer.
+    #[tokio::test]
+    async fn a_steady_series_of_reads_does_not_hold_work_off_for_ever() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let found = held(&main).await;
+        let lane = main.lanes.read.clone();
+        let series =
+            tokio::spawn(async move { while lane.run("a read", || Ok(())).await.is_ok() {} });
+        let reads = ReadsWait::new(FOLD_PAUSE * 10);
+        let work = Yielding {
+            gate: main.lanes.gate.clone(),
+            reads: reads.clone(),
+            cancellation: main.validation.cancellation.clone(),
+            validation: Arc::downgrade(&main.validation),
+            found,
+        };
+        let work = tokio::spawn(work.run(|gives_way| Ok((0..3).any(|_| gives_way()))));
+        let is_stopped = tokio::time::timeout(std::time::Duration::from_secs(30), work).await???;
+        assert!(!is_stopped);
+        assert!(reads.is_spent(), "it gave way to the reads first");
+        assert!(!series.is_finished(), "the reads go on");
+        series.abort();
+        Ok(())
+    }
+
     /// Work on an index ends once its checkout publishes over another one.
     #[tokio::test]
     async fn work_on_an_index_ends_when_the_publication_leaves_it() -> TestResult {
@@ -2401,6 +2673,7 @@ mod tests {
         edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
         let work = Yielding {
             gate: main.lanes.gate.clone(),
+            reads: ReadsWait::new(READS_WAIT_MAX),
             cancellation: main.validation.cancellation.clone(),
             validation: Arc::downgrade(&main.validation),
             found,
@@ -2430,6 +2703,7 @@ mod tests {
         prepare_initial_workspace(&main).await?;
         let work = Yielding {
             gate: main.lanes.gate.clone(),
+            reads: ReadsWait::new(READS_WAIT_MAX),
             cancellation: main.validation.cancellation.clone(),
             validation: Arc::downgrade(&main.validation),
             found: held(&main).await,

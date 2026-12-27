@@ -530,6 +530,22 @@ fn an_address_is_accepted_for_the_checkout_it_names() {
             )
         );
     }
+    // The addresses of one call share a listing, and each is still judged by itself.
+    let accept_all = |selectors: &[&str]| {
+        let addresses = selectors
+            .iter()
+            .map(|selectors| format!("rift://source?namespace=local{selectors}&path=src/lib.rs"));
+        let addresses = addresses.collect::<Vec<_>>();
+        let arguments = serde_json::json!({"context": "worktree=agent-a", "source": addresses});
+        accept_addresses(&agent, "sources", arguments.as_object().expect("arguments"))
+    };
+    accept_all(&["", "&worktree=agent-a", folder.as_str()]).expect("addresses of the checkout");
+    let error = accept_all(&["&worktree=agent-a", "&worktree=.", "&worktree=missing"])
+        .expect_err("the second address names another checkout");
+    assert_eq!(
+        error.slug().as_str(),
+        "rift.server.context_address_worktree"
+    );
     let missing = accept(&agent, "worktree=agent-a", "&worktree=missing").expect_err("no worktree");
     assert_eq!(
         missing.slug().as_str(),

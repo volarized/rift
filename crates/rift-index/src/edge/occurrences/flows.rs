@@ -332,11 +332,23 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         &mut self,
         request: &SymbolCandidatesParams,
     ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
-        let catalog = self
-            .index
+        Self::selected_visits(self.index, &self.context, request)
+    }
+
+    /// The visits [`Self::symbol_visits`] answers, read from `index` before any evidence is
+    /// built.
+    ///
+    /// # Errors
+    /// Refuses what [`Self::symbol_visits`] refuses.
+    pub fn selected_visits(
+        index: &crate::WorkspaceIndex,
+        context: &LocalContext,
+        request: &SymbolCandidatesParams,
+    ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
+        let catalog = index
             .symbol_candidates(request)
             .map_err(|_| SymbolUnavailableReason::ReadFailed)?
-            .in_local_context(&self.context)
+            .in_local_context(context)
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let selected = catalog.selected_contributions(request)?;
         Ok(selected
