@@ -13,6 +13,7 @@ pub(crate) use kept::{
 };
 pub(crate) use moved::{Join, Moved, Place, row_lists, unmoved};
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rift_error::errors;
@@ -22,7 +23,7 @@ use tree_sitter::{Node, TreeCursor};
 use crate::SyntaxNames;
 use crate::document::{ByteRange, SyntaxElement, SyntaxSymbol};
 use crate::failure::{RiftError, position_overflow};
-use crate::provider::{SyntaxLimits, SyntaxSource};
+use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxSource};
 
 /// Pushes one worklist entry per named child of `syntax element`, reversed, so a
 /// worklist that pops from its end visits the children in source order.
@@ -43,6 +44,44 @@ pub(crate) fn push_named_children<'tree, T>(
     pending[first_child..].reverse();
 }
 
+/// Bytes of container names the rows of one file may repeat, for each byte of source the
+/// limits accept.
+const REPEATED_NAME_BYTES_PER_SOURCE_BYTE: usize = 32;
+
+/// The container names one file's rows repeat.
+///
+/// Every scope, declaration and export binding under a container spells the container's
+/// qualified name again, so a long name counts once for each time it is written.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RepeatedNames {
+    bytes: usize,
+    bytes_max: usize,
+}
+
+impl RepeatedNames {
+    /// None repeated yet. Limits below the default source bound keep the default's allowance.
+    pub(crate) fn within(limits: SyntaxLimits) -> Self {
+        let source_bytes = limits.source_bytes_max().max(SOURCE_BYTES_MAX_DEFAULT);
+        Self {
+            bytes: 0,
+            bytes_max: source_bytes.saturating_mul(REPEATED_NAME_BYTES_PER_SOURCE_BYTE),
+        }
+    }
+
+    /// Counts `copies` of a name of `name_bytes`, before they are made.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the file repeats more than its limits accept.
+    pub(crate) fn count(&mut self, name_bytes: usize, copies: usize) -> Result<(), RiftError> {
+        self.bytes = self.bytes.saturating_add(name_bytes.saturating_mul(copies));
+        if self.bytes > self.bytes_max {
+            return errors::syntax::facts_text_exceeded().fail();
+        }
+        Ok(())
+    }
+}
+
 /// The syntax elements the walk has visited, each with its parent and previous named
 /// sibling.
 ///
@@ -61,6 +100,8 @@ pub(crate) struct Visits<'tree> {
     previous_siblings: Vec<Option<usize>>,
     /// Each visited syntax element's most recently visited child.
     last_children: Vec<Option<usize>>,
+    /// Bytes of container names the walk wrote for the visited syntax elements.
+    repeated_name_bytes: usize,
 }
 
 impl<'tree> Visits<'tree> {
@@ -73,7 +114,14 @@ impl<'tree> Visits<'tree> {
         while let Some(queued) = pending.pop() {
             let element = queued.syntax_element;
             let index = visits.visit(element, queued.parent, queued.follows_named_sibling);
-            queue_children(&mut pending, &mut cursor, element, index, "", 0);
+            queue_children(
+                &mut pending,
+                &mut cursor,
+                element,
+                index,
+                &queued.qualification,
+                0,
+            );
         }
         visits
     }
@@ -194,12 +242,16 @@ pub(crate) trait GrammarRules {
     /// scope.
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String>;
 
-    /// The qualification declarations under this syntax element take.
-    fn child_qualification(&self, syntax_element: Node<'_>, text: &str, parent: &str) -> String {
-        self.container_name(syntax_element, text).map_or_else(
-            || parent.to_owned(),
-            |name| qualify(self.qualification_separator(), parent, &name),
-        )
+    /// The qualification declarations under this syntax element take when it differs from
+    /// the one its enclosing scopes hand down; `None` keeps `parent`.
+    fn child_qualification(
+        &self,
+        syntax_element: Node<'_>,
+        text: &str,
+        parent: &str,
+    ) -> Option<String> {
+        self.container_name(syntax_element, text)
+            .map(|name| qualify(self.qualification_separator(), parent, &name))
     }
 
     /// Byte offset where the visited syntax element's whole declaration starts,
@@ -209,6 +261,12 @@ pub(crate) trait GrammarRules {
     /// The whole declaration that contains the visited declaration name.
     fn declaration_syntax_element<'tree>(&self, visited: Visited<'_, 'tree>) -> Node<'tree> {
         visited.syntax_element()
+    }
+
+    /// Byte offset where the authored text of the visited item starts, without what is
+    /// attached to it.
+    fn signature_start(&self, visited: Visited<'_, '_>, _text: &str) -> usize {
+        self.declaration_syntax_element(visited).start_byte()
     }
 
     /// Whether the declaration renders a callable signature.
@@ -404,6 +462,7 @@ impl<'tree> Walk<'_, 'tree> {
         );
         let mut rows: Extraction = (Vec::new(), Vec::new(), Vec::new());
         let mut visits = Visits::default();
+        let mut repeated = RepeatedNames::within(self.limits);
         let mut pending = vec![Queued::root(self.root)];
         let mut cursor = self.root.walk();
         while let Some(queued) = pending.pop() {
@@ -442,22 +501,31 @@ impl<'tree> Walk<'_, 'tree> {
                 capture.record(visited)?;
             }
             if let Some(binding) = rules.export_binding(visited, text, &qualification)? {
+                repeated.count(qualification.len(), 1)?;
                 rows.2.push(binding);
             }
             if let Some(declaration) = rules.declaration(visited, text)? {
                 let own = rules.declaration_qualification(visited, text, &qualification);
+                let own = own.as_deref().unwrap_or(&qualification);
+                repeated.count(own.len(), 2)?;
                 rows.1.push(qualified_symbol(
                     declaration,
                     visited,
                     text,
-                    own.as_deref().unwrap_or(&qualification),
+                    own,
                     self.language,
                     rules,
                     grammar,
                 )?);
             }
             let child_qualification =
-                rules.child_qualification(syntax_element, text, &qualification);
+                match rules.child_qualification(syntax_element, text, &qualification) {
+                    Some(name) => {
+                        repeated.count(name.len(), 1)?;
+                        Rc::from(name)
+                    }
+                    None => qualification,
+                };
 
             self.admit_count(pending.len() + rows.0.len() + syntax_element.named_child_count())?;
             queue_children(
@@ -476,6 +544,7 @@ impl<'tree> Walk<'_, 'tree> {
         if let Some(marks) = marks {
             marks.finish(|| lengths(&rows, capture.as_deref()));
         }
+        visits.repeated_name_bytes = repeated.bytes;
         Ok((rows, visits))
     }
 
@@ -517,8 +586,9 @@ struct Queued<'tree> {
     syntax_element: Node<'tree>,
     /// The parent's visit index; `None` for the root.
     parent: Option<usize>,
-    /// The qualification declarations under this syntax element take.
-    qualification: String,
+    /// The qualification declarations under this syntax element take, shared by all of
+    /// one scope.
+    qualification: Rc<str>,
     depth: usize,
     /// Whether a named sibling immediately precedes this syntax element.
     follows_named_sibling: bool,
@@ -529,7 +599,7 @@ impl<'tree> Queued<'tree> {
         Self {
             syntax_element,
             parent: None,
-            qualification: String::new(),
+            qualification: Rc::from(""),
             depth: 0,
             follows_named_sibling: false,
         }
@@ -544,7 +614,7 @@ fn queue_children<'tree>(
     cursor: &mut TreeCursor<'tree>,
     syntax_element: Node<'tree>,
     parent: usize,
-    qualification: &str,
+    qualification: &Rc<str>,
     depth: usize,
 ) {
     let first_child = pending.len();
@@ -554,7 +624,7 @@ fn queue_children<'tree>(
             pending.push(Queued {
                 syntax_element: child,
                 parent: Some(parent),
-                qualification: qualification.to_owned(),
+                qualification: Rc::clone(qualification),
                 depth,
                 follows_named_sibling,
             });
@@ -581,9 +651,15 @@ fn qualified_symbol(
     let item_range = byte_range(syntax_element)?;
     let start = rules.declaration_start(visited, text);
     let start = u64::try_from(start).map_err(|source| position_overflow(syntax_element, source))?;
+    let written = u64::try_from(rules.signature_start(visited, text))
+        .map_err(|source| position_overflow(syntax_element, source))?;
+    let written = ByteRange {
+        start: written,
+        end: item_range.end,
+    };
     let signatures: Vec<Signature> = rules
         .renders_signature(visited)
-        .then(|| callable_signature(&declaration, item_range, text, language))
+        .then(|| callable_signature(&declaration, written, text, language))
         .flatten()
         .into_iter()
         .collect();

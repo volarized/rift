@@ -209,6 +209,7 @@ pub(crate) fn prepare_captured_context(
     }
 }
 
+#[rift_tracing::timed("analysis.rust_namespace", component = "analysis")]
 fn prepare_rust(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],

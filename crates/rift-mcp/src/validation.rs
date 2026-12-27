@@ -4317,6 +4317,23 @@ pub(crate) fn populate_search(published: &PublishedWorkspace, serves_reads: bool
     }
 }
 
+/// Builds the tables the first edit over `published` asks for, on the blocking pool, so that
+/// edit does not wait for them. They belong to the index that holds every file, which the
+/// edits over it share: behind each of those nothing is left to build.
+async fn prepare_edits(published: Arc<PublishedWorkspace>) {
+    let index = whole_index_beneath(&published);
+    drop(published);
+    if index.edits_prepared() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        rift_tracing::traced!(component = "index", operation = "index.prepare_edits", {
+            index.prepare_edits();
+        });
+    })
+    .await;
+}
+
 /// Writes one `warn` record counting the files `published` warns about, by kind, or none
 /// when it warns about no file.
 fn count_warned_files(published: &PublishedWorkspace) {
@@ -5678,9 +5695,10 @@ fn record_commit_failure(tree_revision: &str, form: &'static str, error: &RiftEr
     );
 }
 
-/// The population lane: one long-lived task that reports each publication's chunked
-/// files, and the handle a caller hands one publication to. The lane runs one pass per
-/// publication on its own task, so no request and no startup step awaits a pass.
+/// The population lane: one long-lived task that reports each publication's chunked files
+/// and, in a process that serves reads, prepares the first edit over it, and the handle a
+/// caller hands one publication to. The lane runs one pass per publication on its own task,
+/// so no request and no startup step awaits a pass.
 ///
 /// Requests coalesce. The channel holds exactly one publication, so a request landing while
 /// an earlier one still waits overwrites it, and the lane always runs the newest tree it
@@ -5723,6 +5741,9 @@ impl PopulationLane {
                     continue;
                 };
                 populate_search(&published, serves_reads);
+                if serves_reads {
+                    prepare_edits(published).await;
+                }
             }
         });
         Self { publications }
@@ -17346,6 +17367,31 @@ pub(crate) mod tests {
             }
         }
         cancellation.cancel();
+        Ok(())
+    }
+
+    /// A serving process builds the tables of the first edit behind the publication, before
+    /// any edit asks for them.
+    #[tokio::test]
+    async fn the_population_lane_prepares_the_first_edit_over_a_publication() -> TestResult {
+        let directory = pinned_workspace()?;
+        let cancellation = CancellationToken::new();
+        let _cancel = cancellation.clone().drop_guard();
+        let lane = super::PopulationLane::spawn(cancellation, true);
+        let published = candidate_declaring(directory.path(), 0, "beacon")?;
+        let index = published.reads.workspace_index_handle();
+        assert!(
+            !index.edits_prepared(),
+            "the publication waits for no table"
+        );
+        lane.request(published);
+        let mut attempts = 0..LANE_ATTEMPTS_MAX;
+        while !index.edits_prepared() {
+            attempts
+                .next()
+                .ok_or("the lane prepares no edit over the publication")?;
+            tokio::time::sleep(LANE_POLL).await;
+        }
         Ok(())
     }
 

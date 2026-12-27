@@ -114,7 +114,11 @@ fn prepare_with(
     let metadata = captured_metadata(input);
     let mut prepared = PreparedModule::default();
     // Every entry of the package is decided over the files captured once here.
-    let files = PackageFiles::captured(input);
+    let files = rift_tracing::traced!(
+        component = "analysis",
+        operation = "analysis.typescript_package_files",
+        { PackageFiles::captured(input) }
+    );
     let mut imported = BTreeSet::new();
     // Each file an entry names, with a module or without one the entries settle.
     let mut entry_files = BTreeSet::new();
@@ -225,6 +229,7 @@ fn prepare_local_files(
 /// TypeScript's checker resolves an augmentation's name from its containing file
 /// (`mergeModuleAugmentation` calls `resolveExternalModuleName` on `moduleAugmentation.name`).
 /// An augmentation whose module resolves to no file holding a module takes no identity.
+#[rift_tracing::timed("analysis.typescript_augmentations", component = "analysis")]
 fn prepare_relative_augmentations(
     input: &ModulePlacementInput<'_>,
     files: &PackageFiles<'_>,
@@ -320,7 +325,7 @@ fn prepare_relative_files(
 
 // Equal identities share the owner, language and namespace. Escaped declaration names
 // cannot contain `#`, so the first `#` starts the fragment.
-fn scope_prefix(identity: &SymbolAddress) -> Option<&str> {
+pub(crate) fn scope_prefix(identity: &SymbolAddress) -> Option<&str> {
     let wire = identity.as_str();
     wire.strip_prefix("rift://symbol/")?;
     // The fragment names the declaration; everything before it names the namespace.
@@ -1303,6 +1308,7 @@ fn entry_path(metadata: &PackageMetadata, language: ShippedLanguage) -> Option<P
 /// Associates explicit declared types with one captured defining export.
 /// Callable facts establish category, not parameter or return equivalence.
 /// Export conditions that name several implementation files associate none of them.
+#[rift_tracing::timed("analysis.typescript_declared_types", component = "analysis")]
 fn map_declared_types(
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,

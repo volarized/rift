@@ -33,6 +33,12 @@ type CommittedBytes<'read> =
 
 type TreeLookup<'read> = dyn Fn(&str) -> Option<TreeFile> + 'read;
 
+/// How a build that lists only a part of a tree reads its other files and folders.
+type TreeReads<'read> = (
+    &'read TreeLookup<'read>,
+    &'read rift_analysis::FolderNames<'read>,
+);
+
 /// What a Git tree states of the paths the build manifests request. A path without a state
 /// is unknown.
 pub(crate) type BuildPathStates<'read> = dyn Fn(
@@ -357,12 +363,15 @@ impl WorkspaceIndex {
             (repository, rift_protocol::identity::SymbolNamespace::Local),
             (
                 listed,
-                Some(&|path| {
-                    visible
-                        .includes(path)
-                        .then(|| selected.entry(path).ok().flatten())
-                        .flatten()
-                }),
+                Some((
+                    &|path| {
+                        visible
+                            .includes(path)
+                            .then(|| selected.entry(path).ok().flatten())
+                            .flatten()
+                    },
+                    &|folder| selected.folder_names(folder),
+                )),
                 Some(&|paths| selected_path_states(selected, paths)),
                 true,
             ),
@@ -376,9 +385,9 @@ impl WorkspaceIndex {
 
     fn from_git_files(
         (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
-        (listed, lookup, states, partial): (
+        (listed, tree, states, partial): (
             &[TreeFile],
-            Option<&TreeLookup<'_>>,
+            Option<TreeReads<'_>>,
             Option<&BuildPathStates<'_>>,
             bool,
         ),
@@ -404,18 +413,7 @@ impl WorkspaceIndex {
             .iter()
             .map(|file| (file.path(), file))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let selected = listed
-            .iter()
-            .filter(|file| selection(file.path()))
-            .map(|file| {
-                ProjectPath::new(file.path().to_owned()).map_err(|error| {
-                    errors::index::workspace_invalid_path()
-                        .path(PathBuf::from(file.path()))
-                        .cause(error)
-                        .error()
-                })
-            })
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let selected = selected_paths(listed, selection)?;
         let selected_names = selected
             .iter()
             .map(ProjectPath::as_str)
@@ -425,7 +423,11 @@ impl WorkspaceIndex {
             inventory
                 .get(path)
                 .map(|file| (*file).clone())
-                .or_else(|| lookup.and_then(|lookup| lookup(path)))
+                .or_else(|| tree.and_then(|(lookup, _)| lookup(path)))
+        };
+        let names = |folder: &str| match tree {
+            Some((_, names)) => names(folder),
+            None => Ok(listed_names(&inventory, folder)),
         };
         let mut pending = selected_names
             .iter()
@@ -460,7 +462,7 @@ impl WorkspaceIndex {
             let requested = contents.module_source_paths(
                 &owner,
                 limits,
-                &|path| lookup(path).is_some(),
+                (&|path| lookup(path).is_some(), &names),
                 &selected,
             )?;
             pending.extend(requested.iter().filter_map(|path| {
@@ -492,6 +494,37 @@ impl WorkspaceIndex {
             (None, documentation, &|| false),
         )
     }
+}
+
+/// The paths of the `listed` files that `selection` admits.
+fn selected_paths(
+    listed: &[TreeFile],
+    selection: &dyn Fn(&str) -> bool,
+) -> Result<BTreeSet<ProjectPath>, RiftError> {
+    listed
+        .iter()
+        .filter(|file| selection(file.path()))
+        .map(|file| {
+            ProjectPath::new(file.path().to_owned()).map_err(|error| {
+                errors::index::workspace_invalid_path()
+                    .path(PathBuf::from(file.path()))
+                    .cause(error)
+                    .error()
+            })
+        })
+        .collect()
+}
+
+/// Names of the files and folders that `listed` holds directly in `folder`.
+fn listed_names(listed: &BTreeMap<&str, &TreeFile>, folder: &str) -> Vec<String> {
+    let prefix = format!("{folder}/");
+    let mut names = listed
+        .range(prefix.as_str()..)
+        .map_while(|(path, _)| path.strip_prefix(&prefix)?.split('/').next())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    names.dedup();
+    names
 }
 
 /// The files above the `selected` ones that module placement reads, each named once.

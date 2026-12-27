@@ -570,6 +570,46 @@ impl Asking {
         }
     }
 
+    /// An empty list for one piece of the step.
+    pub(super) fn piece(&self) -> Self {
+        Self {
+            fills: self.fills,
+            ..Self::of(self.interned.as_ref())
+        }
+    }
+
+    /// Adds what the pieces of the step asked. `interned` gives every piece the same
+    /// allocation for a question, by which one that several pieces ask is listed once.
+    pub(super) fn join(&mut self, pieces: Vec<Self>) {
+        let listed = self
+            .held
+            .iter()
+            .map(|question| Arc::as_ptr(question).addr());
+        let mut listed = listed.collect::<HashSet<_>>();
+        for piece in pieces {
+            self.seen.extend(piece.seen);
+            for (table, paths) in piece.missed_paths {
+                self.missed_paths.entry(table).or_default().extend(paths);
+            }
+            self.missed_keys.extend(piece.missed_keys);
+            self.packages.extend(piece.packages);
+            self.below.extend(piece.below);
+            self.modules.extend(piece.modules);
+            self.declarations.extend(piece.declarations);
+            self.bindings.extend(piece.bindings);
+            for (path, names) in piece.names {
+                self.names.entry(path).or_default().extend(names);
+            }
+            self.exports.extend(piece.exports);
+            self.full |= piece.full;
+            for question in piece.held {
+                if listed.insert(Arc::as_ptr(&question).addr()) {
+                    self.push(question);
+                }
+            }
+        }
+    }
+
     /// The questions of the step; [`Question::Unlisted`] stands for more than
     /// [`QUESTIONS_MAX`].
     pub(super) fn finish(self) -> Vec<Arc<Question>> {

@@ -41,7 +41,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "parallel")]
-use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rift_core::{
     ContributionReference, DeclarationBinding, FileKey, ProjectPath, ProviderId, ProviderSymbolId,
     ReferenceRole, SourceRange,
@@ -56,9 +56,13 @@ use rift_syntax::{
 
 pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
 pub(crate) use external::ExternalOccurrence;
+#[cfg(test)]
+pub(crate) use javascript::MANIFEST_READS;
 pub(crate) use javascript_exports::{
     Spelling, declared_extensions, is_declaration_file, written_typescript,
 };
+#[cfg(test)]
+pub(crate) use javascript_reexports::CLAIMS_READ;
 pub(crate) use occurrence_rows::{OccurrenceRange, OccurrenceRows, UsageOrder};
 pub(crate) use places::Places;
 use replay::lookups::{Answering, TableName};
@@ -578,8 +582,8 @@ fn resolve_late<'source>(
     resolve_late_after_rust(index, work, resolution)
 }
 
-/// Adds the late Rust passes of every file, and runs those of the sources several crates
-/// compile, which have no record.
+/// Adds the late Rust passes of every file, and the uses of the sources several crates
+/// compile.
 fn resolve_rust_late<'source>(
     index: &Index<'source>,
     shared: &'source [StaticSource<'source>],
@@ -1061,6 +1065,9 @@ struct File<'source> {
     /// The Rust imports of the file by their place. Built by the first lookup, like
     /// `implementations`, and without the tables.
     rust_imports: OnceLock<rust::RustImports<'source>>,
+    /// The headers of a Rust file, read by the steps that go through every one. `None` in it
+    /// when a place they name is not in the text.
+    rust_headers: OnceLock<Option<Arc<rust::FileHeaders>>>,
     /// The work of building the tables.
     prepared: usize,
     /// Set for a file that is as the previous publication captured it. Its tables are built
@@ -1466,6 +1473,7 @@ impl<'source> File<'source> {
             rust_crate_context: None,
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
+            rust_headers: OnceLock::new(),
             prepared: source.prepared,
             carried: Some(Carried {
                 source: Arc::clone(source),
@@ -1491,6 +1499,7 @@ impl<'source> File<'source> {
             rust_crate_context: None,
             implementations: OnceLock::new(),
             rust_imports: OnceLock::new(),
+            rust_headers: OnceLock::new(),
             prepared: 0,
             carried: None,
             tables: OnceLock::from(FileTables::empty(primary_reference_count, python)),
@@ -2525,6 +2534,12 @@ struct Index<'source> {
     /// Whether an earlier publication over the same Rust selection, configuration and
     /// graph units carries the Rust results.
     rust_carried: bool,
+    /// The other placements of the sources several crates compile, for a namespace build on
+    /// first use.
+    rust_shared: &'source [StaticSource<'source>],
+    /// The uses such sources state in their other crates, as the earlier publication holds
+    /// them. Unset, their pass runs.
+    rust_shared_uses: Option<replay::SharedUses>,
     /// Set when a namespace build on first use did not fit its recorded work. The pass
     /// that read those namespaces is then resolved again without its carry.
     javascript: javascript::PackageModes<'source>,
@@ -2548,6 +2563,7 @@ struct RustPreparation<'source> {
     prior: replay::RustTables,
     used: Option<usize>,
     carried: bool,
+    shared_uses: Option<replay::SharedUses>,
 }
 
 impl<'source> RustPreparation<'source> {
@@ -2565,11 +2581,9 @@ impl<'source> RustPreparation<'source> {
         work: &mut Work,
         previous: Option<&StaticReplay>,
     ) -> Option<Self> {
-        // Nothing records whether a shared source is the one the results were read from.
-        let selection = previous
-            .filter(|_| shared.is_empty())
-            .and_then(|previous| previous.rust_carry_for(graph, files, namespace));
-        if let Some(used) = selection {
+        let carried = previous
+            .and_then(|previous| previous.rust_carry_for(graph, files, (namespace, shared)));
+        if let Some(replay::RustCarry { used, shared_uses }) = carried {
             work.used = work.used.saturating_add(used);
             return Some(Self {
                 namespaces: OnceLock::new(),
@@ -2578,6 +2592,7 @@ impl<'source> RustPreparation<'source> {
                     .unwrap_or_default(),
                 used: Some(used),
                 carried: true,
+                shared_uses,
             });
         }
         let before = work.used;
@@ -2599,7 +2614,7 @@ impl<'source> RustPreparation<'source> {
                 rift_tracing::traced!(
                     component = "analysis",
                     operation = "analysis.static_rust_file_tables",
-                    { Self::build_member_tables(files) }
+                    { Self::read_headers(files, previous.keeps_files()) }
                 );
                 rust::Namespaces::new(files, shared, namespace, admitted_binding, work, previous)
             }
@@ -2608,29 +2623,40 @@ impl<'source> RustPreparation<'source> {
             namespaces: OnceLock::from(built),
             prior: replay::RustTables::default(),
             used: Some(work.used - before),
-            carried: selection.is_some(),
+            carried: false,
+            shared_uses: None,
         })
     }
 
-    /// Builds the tables of the carried files whose members the namespaces read. They read
-    /// one file after the other, so tables left to them would all be built on one worker.
-    fn build_member_tables(files: &BTreeMap<&'source str, File<'source>>) {
-        let unread = files
+    /// Reads the headers of the Rust files, and builds the tables of the unchanged files the
+    /// namespaces read. They read one file after the other, so what is left to them would all
+    /// be done on one worker.
+    ///
+    /// When the files keep what the earlier publication read of them (`keeps_files`), these are
+    /// the files with a header that names a type; else all with members.
+    fn read_headers(files: &BTreeMap<&'source str, File<'source>>, keeps_files: bool) {
+        let rust = files
             .values()
             .filter(|file| file.language == Some(ShippedLanguage::Rust))
-            .filter(|file| file.tables.get().is_none())
-            .filter(|file| {
-                let facts = file.facts;
-                let mut symbols = file.document.facts.symbols().iter();
-                !facts.declared_types().is_empty()
-                    || !facts.inherent_impls().is_empty()
-                    || symbols.any(|symbol| RustSymbolKind::Field.matches(symbol.kind))
-            })
             .collect::<Vec<_>>();
-        each_position(unread.len(), |at| {
-            let file = unread[at];
-            let _ = file.tables.get_or_init(|| file.carried_tables());
+        let built = each_position(rust.len(), |at| {
+            let file = rust[at];
+            if file.tables.get().is_some() {
+                file.headers();
+                return 0;
+            }
+            let names_types = file.headers().is_some_and(|headers| headers.names_types());
+            if names_types || !keeps_files && file.has_members() {
+                let _ = file.tables.get_or_init(|| file.carried_tables());
+            }
+            usize::from(file.tables.get().is_some())
         });
+        rift_tracing::info!(
+            component = "analysis",
+            operation = "analysis.static_rust_file_tables",
+            files = built.into_iter().sum::<usize>(),
+            "Built the tables of unchanged Rust files"
+        );
     }
 }
 
@@ -2725,6 +2751,8 @@ impl<'source> Index<'source> {
             rust_prior: rust.prior,
             rust_namespace_used: rust.used,
             rust_carried: rust.carried,
+            rust_shared: documents.1,
+            rust_shared_uses: rust.shared_uses,
             javascript,
             owners,
             manifest_files,
@@ -2785,7 +2813,7 @@ impl<'source> Index<'source> {
                     replay::unobserved(|| {
                         rust::Namespaces::new(
                             &self.files.0,
-                            &[],
+                            self.rust_shared,
                             &self.rust_input,
                             &admitted,
                             &mut work,
@@ -2839,6 +2867,32 @@ impl<'source> Index<'source> {
             .is_some_and(|left| left.contains(path.as_str()))
     }
 
+    /// Settles which files stay with the base, and which of them take the present places of
+    /// what they name.
+    fn leave_files_to_base(
+        &self,
+        replay: &mut replay::Replay<'_, 'source>,
+        resolution: &mut StaticResolution,
+    ) {
+        let (settled, places) = replay.moved_since_base();
+        let settled = settled.into_iter().cloned().collect::<BTreeSet<_>>();
+        let left = self
+            .left_to_base
+            .get_or_init(|| replay.left_to_base(&settled, places.as_ref()));
+        resolution.left_to_base = self
+            .files
+            .values()
+            .map(|file| file.document.path)
+            .filter(|path| left.contains(path.as_str()))
+            .cloned()
+            .collect();
+        let placed_again = settled.intersection(&resolution.left_to_base);
+        resolution.placed_again = placed_again.cloned().collect();
+        resolution.places = places.unwrap_or_default();
+        let left = (resolution.left_to_base.len(), resolution.placed_again.len());
+        replay.keep_states(&resolution.places, left);
+    }
+
     fn resolve_files_using(
         &self,
         work: &mut Work,
@@ -2848,22 +2902,7 @@ impl<'source> Index<'source> {
         let files_started = Instant::now();
         let mut evaluation = Duration::ZERO;
         if let Some(replay) = &mut replay {
-            let (settled, places) = replay.moved_since_base();
-            let settled = settled.into_iter().cloned().collect::<BTreeSet<_>>();
-            let left = self
-                .left_to_base
-                .get_or_init(|| replay.left_to_base(&settled, places.as_ref()));
-            resolution.left_to_base = self
-                .files
-                .values()
-                .map(|file| file.document.path)
-                .filter(|path| left.contains(path.as_str()))
-                .cloned()
-                .collect();
-            let placed_again = settled.intersection(&resolution.left_to_base);
-            resolution.placed_again = placed_again.cloned().collect();
-            resolution.places = places.unwrap_or_default();
-            replay.keep_states(&resolution.places);
+            self.leave_files_to_base(replay, resolution);
         }
         let files = self.resolution_files().collect::<Vec<_>>();
         let mut deferred_references = Vec::new();
@@ -2879,8 +2918,14 @@ impl<'source> Index<'source> {
                 ),
             };
             let started = Instant::now();
+            // Most files give a held result at once, and the others often lie side by side, so
+            // a piece of several files would leave most of the work to one worker.
             #[cfg(feature = "parallel")]
-            let resolved = run.par_iter().map(resolve).collect::<Vec<_>>();
+            let resolved = run
+                .par_iter()
+                .with_max_len(1)
+                .map(resolve)
+                .collect::<Vec<_>>();
             #[cfg(not(feature = "parallel"))]
             let resolved = run.iter().map(resolve).collect::<Vec<_>>();
             evaluation += started.elapsed();
@@ -3036,6 +3081,15 @@ impl<'source> Index<'source> {
             .or_else(|| scoped_parameters.iter_mut().find_map(VecDeque::pop_front))
         {
             resolution.mark_late_admission(&sites);
+            if let (DeferredReferences::Rust { pass, .. }, Some(replay)) = (&sites, &mut replay) {
+                let is_local = *pass == RustReferencePass::LocalBindings;
+                let later = if is_local {
+                    &rust_local_sites
+                } else {
+                    &macro_sites
+                };
+                replay.run_rust_ahead((file, &sites), existing.iter().chain(later));
+            }
             let mut deferred = Work::new();
             let replay = replay.as_deref_mut();
             let next = self.resolve_queued(file, sites, &mut deferred, resolution, replay);
@@ -3192,9 +3246,11 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        for call in file.facts.calls() {
+        let calls = file.facts.calls();
+        let found = each_site(file, calls.len(), work, |at, work| {
+            let call = &calls[at];
             if file.inactive(call.range) {
-                continue;
+                return None;
             }
             work.charge();
             let mut occurrence = self.call_occurrence(file, call, work);
@@ -3206,18 +3262,26 @@ impl<'source> Index<'source> {
             {
                 occurrence.edge_from = self.javascript_call_from(file, call.range, work);
             }
-            if occurrence.is_none()
-                && let Some(external) = self.external_call(file, call, work).and_then(|target| {
-                    self.external_occurrence(
-                        file,
-                        call.range,
-                        call.callee_range,
-                        ReferenceRole::Call,
-                        target,
-                        work,
-                    )
-                })
-            {
+            if occurrence.is_some() {
+                return Some((occurrence, None));
+            }
+            let external = self.external_call(file, call, work).and_then(|target| {
+                self.external_occurrence(
+                    file,
+                    call.range,
+                    call.callee_range,
+                    ReferenceRole::Call,
+                    target,
+                    work,
+                )
+            });
+            Some((None, external))
+        });
+        for (call, found) in calls.iter().zip(found) {
+            let Some((occurrence, external)) = found else {
+                continue;
+            };
+            if let Some(external) = external {
                 result.external.push(external);
                 continue;
             }
@@ -3869,6 +3933,50 @@ pub(crate) fn each_position<R: Send>(
     {
         (0..count).map(run).collect()
     }
+}
+
+/// The sites one worker resolves without a break where several share a file.
+const PIECE_SITES: usize = 64;
+
+/// The sites of a file, those of every kind together, up to which one worker resolves them
+/// all. Each piece of a file looks up again what the others found, which a smaller file does
+/// not repay.
+pub(crate) const WHOLE_SITES_MAX: usize = 1_024;
+
+/// What `resolve` finds at each of the `count` sites of one kind in `file`, in their order.
+///
+/// The sites of a Rust, JavaScript or TypeScript file do not depend on each other, so several
+/// workers share those of a large one. The lookups of Python take state over from one site to
+/// the next in their work.
+fn each_site<R: Send>(
+    file: &File<'_>,
+    count: usize,
+    work: &mut Work,
+    resolve: impl Fn(usize, &mut Work) -> R + Send + Sync,
+) -> Vec<R> {
+    let is_large = || {
+        let sites = file.facts.calls().len()
+            + file.primary_reference_count
+            + file.document.facts.symbols().len()
+            + file.facts.rust_uses().len();
+        sites > WHOLE_SITES_MAX
+    };
+    if file.language == Some(ShippedLanguage::Python) || count <= PIECE_SITES || !is_large() {
+        return (0..count).map(|at| resolve(at, work)).collect();
+    }
+    let pieces = replay::each_piece(count.div_ceil(PIECE_SITES), |piece| {
+        let first = piece * PIECE_SITES;
+        let sites = first..count.min(first + PIECE_SITES);
+        let mut work = Work::new();
+        let found = sites.map(|at| resolve(at, &mut work)).collect::<Vec<_>>();
+        (found, work.used)
+    });
+    let mut found = Vec::with_capacity(count);
+    for (sites, used) in pieces {
+        work.used = work.used.saturating_add(used);
+        found.extend(sites);
+    }
+    found
 }
 
 fn admitted_facts<'source>(

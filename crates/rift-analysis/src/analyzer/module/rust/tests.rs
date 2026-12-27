@@ -7,7 +7,9 @@ use rift_protocol::{
 };
 use rift_syntax::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
 
-use crate::{ExactPackageInput, ExactPackageLimits, ModulePlacementInput, PackageSource};
+use crate::{
+    ExactPackageInput, ExactPackageLimits, ModulePlacementInput, PackageSource, RequestedSources,
+};
 
 const MANIFEST: &str = "[package]\nname='crate-root'\nversion='1.0.0'\n";
 
@@ -7540,4 +7542,81 @@ fn a_cycle_of_glob_re_exports_gives_each_module_the_names_of_the_others() {
     );
     let (globs, _) = super::EXPORT_WORK.get();
     assert!(globs <= 60, "{globs}");
+}
+
+/// The files one request for the module sources of `src/held.rs` names while the build holds
+/// `held`, and the steps the placement of the modules took for it.
+fn requested_sources(held: &[(&str, &str)], requested: RequestedSources) -> (Vec<String>, usize) {
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let captured = held
+        .iter()
+        .chain(&[("Cargo.toml", MANIFEST)])
+        .map(|(path, text)| {
+            let path = ProjectPath::new(*path).expect("captured path");
+            (path, *text, crate::test_capture::captured_key(text))
+        })
+        .collect::<Vec<_>>();
+    let sources = captured
+        .iter()
+        .map(|(path, text, key)| keyed(path, text, key))
+        .collect::<Vec<_>>();
+    let (files, metadata) = sources.split_at(held.len());
+    let limits = ExactPackageLimits::new(20, 16 * 1024 * 1024);
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
+        &language,
+        files,
+        metadata,
+        &[],
+        limits,
+    )
+    .expect("bounded project context");
+    let documents = files
+        .iter()
+        .map(|file| {
+            crate::IndexedFile::new_with_shared_syntax(
+                file.path().clone(),
+                std::sync::Arc::new(file.text().to_owned()),
+                file.identity().expect("captured fixture").clone(),
+                false,
+                keyed_facts(*file, input.syntax()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let selected = std::iter::once(ProjectPath::new("src/held.rs").expect("selected path"));
+    super::WALK_WORK.set((0, 0));
+    let sources = input
+        .module_source_paths(
+            &documents.iter().collect::<Vec<_>>(),
+            (
+                &|path| ["src/lib.rs", "src/held.rs", "src/shape.rs"].contains(&path),
+                &|_| Ok(Vec::new()),
+            ),
+            &selected.collect(),
+            requested,
+        )
+        .expect("bounded request");
+    let names = sources.iter().map(|path| path.as_str().to_owned());
+    (names.collect(), super::WALK_WORK.get().1)
+}
+
+#[test]
+fn a_request_places_the_modules_only_to_find_the_missing_file_of_a_type() {
+    let files = [
+        ("src/lib.rs", "pub mod held;\npub mod shape;\n"),
+        (
+            "src/held.rs",
+            "impl crate::shape::Held { pub fn held(&self) {} }\n",
+        ),
+        ("src/shape.rs", "pub struct Held;\n"),
+    ];
+    let (modules, steps) = requested_sources(&files[..2], RequestedSources::Modules);
+    assert_eq!(modules, ["src/held.rs", "src/lib.rs"]);
+    assert_eq!(steps, 0);
+    let (types, steps) = requested_sources(&files[..2], RequestedSources::ModulesAndTypes);
+    assert_eq!(types, ["src/held.rs", "src/lib.rs", "src/shape.rs"]);
+    assert!(steps > 0);
+    let (all, steps) = requested_sources(&files, RequestedSources::ModulesAndTypes);
+    assert_eq!(all, ["src/held.rs", "src/lib.rs"]);
+    assert_eq!(steps, 0);
 }

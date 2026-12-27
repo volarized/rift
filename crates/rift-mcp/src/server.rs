@@ -3114,6 +3114,20 @@ impl RiftMcp {
         Ok(tree.is_current() && configuration == published.configuration.file_state)
     }
 
+    /// [`Self::engine_tree_matches`], ended at `deadline` with a failure that names
+    /// `operation`: a comparison of a large tree can outlast the request.
+    async fn engine_tree_matches_by(
+        &self,
+        published: &Arc<PublishedWorkspace>,
+        deadline: RequestDeadline,
+        operation: &str,
+    ) -> Result<bool, ToolFailure> {
+        let matches = Box::pin(self.engine_tree_matches(published));
+        tokio::time::timeout_at(deadline.at(), matches)
+            .await
+            .unwrap_or_else(|_elapsed| Err(deadline_failure(operation)))
+    }
+
     /// Runs the search index for one request against `published` - the exact snapshot the
     /// caller also runs `ReadService::search` against, never a separately resolved one.
     ///
@@ -4239,10 +4253,8 @@ impl RiftMcp {
         let Ok(Some(asked)) = asked else {
             return Ok(true);
         };
-        let matches = Box::pin(self.engine_tree_matches(&asked.published));
-        tokio::time::timeout_at(deadline.at(), matches)
+        self.engine_tree_matches_by(&asked.published, deadline, operation)
             .await
-            .unwrap_or_else(|_elapsed| Err(deadline_failure(operation)))
     }
 
     /// The `[server] readiness_timeout` this request's waits are bounded by: the one in force
@@ -9021,6 +9033,28 @@ done
             preview.contains("serve("),
             "{answer:#?}"
         );
+        Ok(())
+    }
+
+    /// A deadline that ends before the tree under the engine's answer is compared leaves the
+    /// static edges in `symbols`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symbols_keep_static_edges_when_the_deadline_ends_first() -> TestResult {
+        let (directory, server) = engine_server_within("5s").await?;
+        let reads = Arc::clone(&current_publication(&server).await.reads);
+        let caller = captured_traversal_seed(&reads, "caller")?;
+        let serve = captured_traversal_seed(&reads, "serve")?;
+        // Every look after the first outlasts the request.
+        delay_inventory_revalidation(&server, directory.path().to_path_buf());
+        let started = std::time::Instant::now();
+        let read = symbols_hold_static_edges(&server, &caller, &serve);
+        tokio::time::timeout(Duration::from_secs(30), read).await??;
+        assert!(
+            started.elapsed() >= Duration::from_secs(5),
+            "a look was cut off"
+        );
+        server.engine_pool().await.shutdown().await;
         Ok(())
     }
 

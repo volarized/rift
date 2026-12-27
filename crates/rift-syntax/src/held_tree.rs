@@ -414,6 +414,39 @@ mod tests {
         (follows, broken_follows)
     }
 
+    /// Two classes repeat their names within the bound each and past it together: the text that
+    /// adds the second is refused after the first as it is alone, and taking it out again
+    /// answers as before.
+    #[test]
+    fn names_repeated_past_the_text_bound_refuse_an_edited_file_as_a_fresh_one() {
+        let class = |letter: &str| {
+            let name = letter.repeat(1 << 20);
+            format!("class {name} {{ {} }}\n", "m() {} ".repeat(25))
+        };
+        let path = ProjectPath::new("classes.js").expect("a project path");
+        let provider = registry::provider_for_extension("js").expect("a shipped provider");
+        let first = class("a");
+        let both = format!("{first}{}", class("b"));
+        let mut held = HeldTree::default();
+        analyzed_as_fresh(provider, &path, &first, &mut held);
+        let source = SyntaxSource {
+            path: &path,
+            text: &both,
+            identity: None,
+        };
+        let limits = SyntaxLimits::DEFAULT;
+        for refused in [
+            provider.analyze_held(source, limits, &mut held),
+            provider.analyze(source, limits),
+        ] {
+            assert_eq!(
+                refused.expect_err("names past the bound").slug(),
+                rift_error::errors::syntax::facts_text_exceeded::SLUG
+            );
+        }
+        analyzed_as_fresh(provider, &path, &first, &mut held);
+    }
+
     /// Statements of a file with more of them than a walk has blocks.
     const STATEMENTS: usize = 700;
     /// The statements that are edited one after the other, each in the file as it was.

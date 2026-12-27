@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use rift_analysis::{
     ExactPackageInput, ExactPackageLimits, IndexedFile, PackageAnalysis, PackageAnalyzer,
-    PackageImportRoot, PackageSource, PackageSyntax, PackageSyntaxIdentity, RustTarget,
+    PackageImportRoot, PackageSource, PackageSyntax, PackageSyntaxIdentity, RequestedSources,
+    RustTarget,
 };
 use rift_core::{ContributionOrigin, ProjectPath, SourceLocation};
 use rift_error::{ErrorContext, ErrorValue, RiftError, errors};
@@ -196,8 +197,10 @@ impl Sources {
             let documents = parsed.values().collect::<Vec<_>>();
             let requested = input.module_placement_input().module_source_paths(
                 &documents,
-                &|path| root.join(path).is_file(),
+                // An installed package has no crate root beside its library.
+                (&|path| root.join(path).is_file(), &|_| Ok(Vec::new())),
                 &selected,
+                RequestedSources::Modules,
             )?;
             let missing = requested
                 .into_iter()

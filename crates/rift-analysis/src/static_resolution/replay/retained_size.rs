@@ -6,8 +6,8 @@ use crate::analyzer::module::{CargoManifests, CargoTarget};
 
 use super::PRIMARY_ROWS_HEADER;
 use super::{
-    Entry, ExternalOccurrence, GraphRead, Overlaid, Primary, RustContext, RustTables, Source,
-    StaticReplay,
+    Entry, ExternalOccurrence, GraphRead, Overlaid, Primary, PrimaryRows, RustContext, RustTables,
+    Source, StaticReplay,
 };
 
 impl StaticReplay {
@@ -69,6 +69,7 @@ impl StaticReplay {
             None => (0, tracker),
         };
         let (rust_tables, tracker) = self.rust_tables.retained_size(tracker);
+        let (shared_uses, tracker) = self.shared_uses_size(tracker);
         let (paths, tracker) = self.rust_paths.get_heap_size_with_tracker(tracker);
         let (units, tracker) = self.units.iter().fold(
             (std::mem::size_of_val(self.units.as_ref()), tracker),
@@ -91,6 +92,7 @@ impl StaticReplay {
                 .saturating_add(javascript)
                 .saturating_add(rust)
                 .saturating_add(rust_tables)
+                .saturating_add(shared_uses)
                 .saturating_add(paths)
                 .saturating_add(graph_reads)
                 .saturating_add(
@@ -192,6 +194,15 @@ impl RustTables {
 }
 
 impl StaticReplay {
+    /// The rows are those of the publication, which counts them. An overlay leaves some of
+    /// them to its base, and only this record holds the whole list then.
+    fn shared_uses_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        match self.rust_shared_uses.get() {
+            Some(uses) => primary_rows_size(&uses.rows, tracker),
+            None => (0, tracker),
+        }
+    }
+
     fn portable_contexts_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         [self.portable_javascript.get(), self.portable_rust.get()]
             .into_iter()
@@ -215,13 +226,7 @@ impl Overlaid {
         self.rows.iter().fold(
             (own.saturating_add(vec_bytes(&self.rows)), tracker),
             |(bytes, tracker), rows| {
-                let (rows, tracker) = retained_arc_material(rows, tracker, |rows, tracker| {
-                    rows.iter()
-                        .fold((vec_bytes(rows), tracker), |(bytes, tracker), row| {
-                            let (row, tracker) = row.retained_heap(tracker);
-                            (bytes.saturating_add(row), tracker)
-                        })
-                });
+                let (rows, tracker) = primary_rows_size(rows, tracker);
                 (bytes.saturating_add(rows), tracker)
             },
         )
@@ -283,6 +288,7 @@ impl Source {
                 std::mem::size_of_val(self.chain_modules.as_ref()),
                 |bytes, (module, _)| bytes.saturating_add(module.len()),
             ))
+            .saturating_add(self.headers.as_ref().map_or(0, |headers| headers.bytes()))
             .saturating_add(released)
             .saturating_add(content)
             .saturating_add(
@@ -331,7 +337,9 @@ impl Entry {
                 .saturating_add(trees)
                 .saturating_add(primary)
                 .saturating_add(slots)
-                .saturating_add(units),
+                .saturating_add(units)
+                // The two counts of `run`, which holds nothing else.
+                .saturating_add(2 * std::mem::size_of::<usize>()),
             tracker,
         )
     }
@@ -447,6 +455,16 @@ impl Primary {
             .saturating_add(omitted);
         (bytes, tracker)
     }
+}
+
+fn primary_rows_size<T: GetSizeTracker>(rows: &PrimaryRows, tracker: T) -> (usize, T) {
+    retained_arc_material(rows, tracker, |rows, tracker| {
+        rows.iter()
+            .fold((vec_bytes(rows), tracker), |(bytes, tracker), row| {
+                let (row, tracker) = row.retained_heap(tracker);
+                (bytes.saturating_add(row), tracker)
+            })
+    })
 }
 
 fn vec_bytes<V>(values: &Vec<V>) -> usize {

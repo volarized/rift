@@ -2308,33 +2308,6 @@ fn assert_none_differ(differing: &[String]) {
     );
 }
 
-/// Leaves out the `change` read of a state whose committed side a whole build names wrongly:
-/// that side is named from the compared files alone.
-fn without_misnamed_change(language: &Language, differing: &mut Vec<String>) {
-    if language.files == RUST.files {
-        let read = "main with a type of main that loses its implementations: change\n";
-        differing.retain(|differs| !differs.starts_with(read));
-    }
-}
-
-/// Leaves out the `change` reads of a worktree in a shared store whose committed side a whole
-/// build reads from the compared files alone: a type of another file is named wrongly, and a
-/// template comes without the component that names it.
-fn without_misread_change(language: &Language, differing: &mut Vec<String>) {
-    let edits: &[&str] = if language.files == RUST.files {
-        &["a type of main that loses its implementations"]
-    } else if language.files == ANGULAR.files {
-        &["a changed template", "a removed template"]
-    } else {
-        return;
-    };
-    let reads = edits
-        .iter()
-        .map(|edit| format!("a worktree with {edit}: change\n"));
-    let reads = reads.collect::<Vec<_>>();
-    differing.retain(|differs| !reads.iter().any(|read| differs.starts_with(read)));
-}
-
 /// Compares every read of a worktree and of the main checkout with one whole build of the tree,
 /// which both have after the same edit.
 ///
@@ -2418,7 +2391,6 @@ fn compare(language: &Language, part: Part) -> TestResult {
     }
     kept.close()?;
     fresh.close()?;
-    without_misnamed_change(language, &mut differing);
     assert_none_differ(&differing);
     Ok(())
 }
@@ -2511,7 +2483,6 @@ fn compare_shared_edits(
         let state = "main with every edit taken back";
         differing.extend(main.differences(state, &mut unedited, &mut queries)?);
     }
-    without_misread_change(language, &mut differing);
     assert_none_differ(&differing);
     Ok(())
 }

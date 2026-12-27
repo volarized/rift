@@ -24,7 +24,7 @@ use super::javascript::directories;
 use super::python_edges::Read;
 use super::replay::lookups::{Answering, Cell, Key, Row, Table, TableName, record_answer};
 use super::replay::packages::{PackageQuestion, record_package};
-use super::{Binding, File, Index, OccurrenceRows, StaticResolution, Work};
+use super::{Binding, File, Index, OccurrenceRows, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::CargoManifest;
 use crate::analyzer::module::typescript::{PACKAGE_MANIFEST, PackageFileField};
@@ -126,6 +126,16 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) edge_kind: Option<EdgeKind>,
     /// Whether an admitted dependency publication declares the target.
     pub(crate) declared: bool,
+}
+
+/// What a type written in a JavaScript or TypeScript file names outside the selected sources.
+pub(super) enum ExternalTypeUse {
+    /// A type a documentation comment of the file declares, which has no edge.
+    Declared,
+    /// The declaration of a dependency or a standard library.
+    Found(Box<ExternalOccurrence>),
+    /// A dependency that states no such type.
+    Missing,
 }
 
 /// What the npm manifests of one selection state about packages. The ECMAScript passes read
@@ -1182,13 +1192,12 @@ impl<'source> Index<'source> {
     /// Resolves a written type through its nearest import binding.
     ///
     /// A dependency specifier with no established type keeps its unresolved coverage.
-    pub(super) fn record_external_javascript_type_use(
+    pub(super) fn external_javascript_type_use(
         &self,
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-        result: &mut StaticResolution,
-    ) -> Option<()> {
+    ) -> Option<ExternalTypeUse> {
         let parts = identifier_path(file.text(range)?, ".", work)?;
         let (head, tail) = parts.split_first()?;
         let binding = super::javascript::js_binding(
@@ -1203,7 +1212,9 @@ impl<'source> Index<'source> {
             return None;
         }
         let import @ (specifier, _) = match binding.kind {
-            StaticBindingKind::JavaScriptTypeDeclaration if tail.is_empty() => return Some(()),
+            StaticBindingKind::JavaScriptTypeDeclaration if tail.is_empty() => {
+                return Some(ExternalTypeUse::Declared);
+            }
             StaticBindingKind::JavaScriptTypeImport { module, export } => {
                 (file.text(module)?, Some(file.text(export)?))
             }
@@ -1225,12 +1236,10 @@ impl<'source> Index<'source> {
             .and_then(|target| {
                 self.external_occurrence(file, range, range, ReferenceRole::Type, target, work)
             });
-        if let Some(occurrence) = occurrence {
-            result.external.push(occurrence);
-        } else {
-            result.record_kind(None, EdgeKind::HasType);
-        }
-        Some(())
+        Some(match occurrence {
+            Some(occurrence) => ExternalTypeUse::Found(Box::new(occurrence)),
+            None => ExternalTypeUse::Missing,
+        })
     }
 
     /// The module one specifier names in a dependency or the standard library.

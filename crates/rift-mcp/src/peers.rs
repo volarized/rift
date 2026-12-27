@@ -440,6 +440,10 @@ impl PeerIndexes {
                         if !gives_way() {
                             folded.prepare_reads();
                         }
+                        // The checkout's next edit lies over the fold.
+                        if !gives_way() {
+                            folded.prepare_edits();
+                        }
                         Arc::new(folded)
                     })
                 })
@@ -1429,6 +1433,7 @@ mod tests {
         );
         let folded = held(&main).await;
         assert!(folded.base().is_none());
+        assert!(folded.edits_prepared(), "the next edit builds no table");
         assert_eq!(folded.tree_revision(), edited.tree_revision());
         assert!(!folded.symbols("maple")?.is_empty());
         assert!(lies_over(held(&linked).await.as_ref(), &first));

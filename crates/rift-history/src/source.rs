@@ -299,6 +299,58 @@ impl GitSourceSelection {
         }
     }
 
+    /// Names of the entries directly in `folder`, whatever each of them is: none when the
+    /// selected tree or captured index holds no folder there.
+    ///
+    /// # Errors
+    /// Refuses an invalid path and an unreadable tree.
+    pub fn folder_names(&self, folder: &str) -> Result<Vec<String>, RiftError> {
+        validate_path(folder)?;
+        let repository = &self.repository;
+        let folder = if repository.prefix.is_empty() {
+            folder.to_owned()
+        } else {
+            format!("{}/{folder}", repository.prefix)
+        };
+        let text = |bytes: &[u8]| std::str::from_utf8(bytes).ok().map(str::to_owned);
+        match &self.state {
+            SelectedState::Index(index) => {
+                let prefix = format!("{folder}/");
+                let entries = index.prefixed_entries(prefix.as_bytes().as_bstr());
+                let mut names = entries
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|entry| {
+                        let below = entry.path(index).strip_prefix(prefix.as_bytes())?;
+                        text(below.split(|byte| *byte == b'/').next()?)
+                    })
+                    .collect::<Vec<_>>();
+                names.dedup();
+                Ok(names)
+            }
+            SelectedState::Commit(revision) => {
+                let unread = |error| storage("list source tree folder", error);
+                let entry = repository
+                    .commit_tree(revision)?
+                    .lookup_entry(folder.split('/').map(str::as_bytes))
+                    .map_err(unread)?;
+                let Some(entry) = entry.filter(|entry| entry.mode().kind() == EntryKind::Tree)
+                else {
+                    return Ok(Vec::new());
+                };
+                let tree = entry
+                    .object()
+                    .and_then(gix::Object::try_into_tree)
+                    .map_err(unread)?;
+                let mut names = Vec::new();
+                for entry in tree.iter() {
+                    names.extend(text(entry.map_err(unread)?.filename()));
+                }
+                Ok(names)
+            }
+        }
+    }
+
     /// Lists selected regular files under the same policy for index and commit states.
     ///
     /// Submodules and symlinks are excluded. Conflicts and intent-to-add entries are omitted and named
@@ -491,6 +543,34 @@ mod tests {
                 assert_eq!(selected.path_state(path)?, expected, "{path}");
             }
             assert!(selected.path_state("lib//inner").is_err());
+        }
+        Ok(())
+    }
+
+    /// The names in a folder come from the commit or the index, below the workspace.
+    #[test]
+    fn a_selection_names_the_entries_of_a_folder() -> TestResult {
+        let root = tempfile::tempdir()?;
+        init(root.path());
+        for workspace in ["", "part"] {
+            let tests = root.path().join(workspace).join("tests");
+            fs::create_dir_all(tests.join("common"))?;
+            for file in ["common/mod.rs", "common/more.rs", "it.rs"] {
+                fs::write(tests.join(file), "committed")?;
+            }
+        }
+        commit_all(root.path(), "initial");
+        for workspace in ["", "part"] {
+            let workspace = root.path().join(workspace);
+            fs::write(workspace.join("tests/late.rs"), "saved")?;
+            let head = Repository::open(&workspace)?.resolve("HEAD")?;
+            for state in [GitSourceState::Commit(head), GitSourceState::Index] {
+                let selected = Repository::open(&workspace)?.select_source(state, None)?;
+                assert_eq!(selected.folder_names("tests")?, ["common", "it.rs"]);
+                for folder in ["benches", "tests/it.rs"] {
+                    assert!(selected.folder_names(folder)?.is_empty(), "{folder}");
+                }
+            }
         }
         Ok(())
     }

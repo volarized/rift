@@ -31,7 +31,10 @@ pub(crate) use import_root::{validate_roots, validate_runtime_roots};
 mod module;
 
 #[cfg(feature = "collector")]
-pub use module::{ModuleObservation, ModulePlacementInput, ModuleTree, OverlaidResolution};
+pub use module::{
+    FolderNames, ModuleObservation, ModulePlacementInput, ModuleTree, OverlaidResolution,
+    RequestedSources,
+};
 #[cfg(feature = "collector")]
 mod rust_target;
 #[cfg(feature = "collector")]

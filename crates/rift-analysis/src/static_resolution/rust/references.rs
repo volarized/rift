@@ -1,7 +1,7 @@
 //! Rust containment, field accesses, overrides, and type uses.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rift_core::ReferenceRole;
 use rift_protocol::identity::SymbolAddress;
@@ -19,9 +19,10 @@ use super::{
 };
 use crate::ModulePlacementInput;
 use crate::analyzer::module::RustConfigurations;
+use crate::static_resolution::replay::SharedUses;
 use crate::static_resolution::{
     Binding, File, Index, StaticOccurrence, StaticResolution, StaticSource, Target, Work,
-    admitted_facts,
+    admitted_facts, each_site,
 };
 
 /// Whether no local binding can be proved to hold the value read at `read`: it lies in
@@ -47,7 +48,9 @@ struct ImportQualifierSites {
 }
 
 impl<'source> Index<'source> {
-    /// Resolves authored calls and type names with each shared source's written module owner.
+    /// Adds the authored calls and type names with each shared source's written module owner:
+    /// those the earlier publication holds when it carries every Rust result, else resolved
+    /// here and held for the next one.
     pub(in crate::static_resolution) fn resolve_rust_shared_sources(
         &self,
         shared: &'source [StaticSource<'source>],
@@ -58,7 +61,29 @@ impl<'source> Index<'source> {
         if shared.is_empty() {
             return;
         }
-        let start = resolution.occurrences.len();
+        let uses = self
+            .rust_shared_uses
+            .clone()
+            .unwrap_or_else(|| self.rust_shared_uses_of(shared, namespace));
+        work.used = work.used.saturating_add(uses.used);
+        if !uses.rows.is_empty() {
+            // The rows of the files other crates declare come before these.
+            let start = resolution.occurrences.len();
+            resolution.rust_shared_start.get_or_insert(start);
+            resolution.occurrences.append_shared(&uses.rows);
+        }
+        if let Some(replay) = &resolution.replay {
+            replay.hold_shared_uses(uses);
+        }
+    }
+
+    fn rust_shared_uses_of(
+        &self,
+        shared: &'source [StaticSource<'source>],
+        namespace: &ModulePlacementInput<'_>,
+    ) -> SharedUses {
+        let mut rows = Vec::new();
+        let mut work = Work::new();
         let configurations = RustConfigurations::new(namespace);
         let admitted = |target| {
             Self::admitted_binding(
@@ -73,15 +98,15 @@ impl<'source> Index<'source> {
                 continue;
             };
             let configuration = configurations.file(document.path.as_str());
-            let Some(file) = File::new(document, facts, Some(&configuration), &admitted, work)
-            else {
+            let file = File::new(document, facts, Some(&configuration), &admitted, &mut work);
+            let Some(file) = file else {
                 break;
             };
-            self.rust_shared_references(&file, work, resolution);
+            self.rust_shared_references(&file, &mut work, &mut rows);
         }
-        if resolution.occurrences.len() != start {
-            // The rows of the files other crates declare come before these.
-            resolution.rust_shared_start.get_or_insert(start);
+        SharedUses {
+            rows: Arc::new(rows),
+            used: work.used,
         }
     }
 
@@ -151,7 +176,7 @@ impl<'source> Index<'source> {
         &self,
         file: &File<'source>,
         work: &mut Work,
-        resolution: &mut StaticResolution,
+        rows: &mut Vec<StaticOccurrence>,
     ) {
         for call in file.facts.calls() {
             work.charge();
@@ -161,7 +186,7 @@ impl<'source> Index<'source> {
             ) && let Some(mut occurrence) = self.call_occurrence(file, call, work)
                 && self.rust_shared_owner(file, call.range, &mut occurrence)
             {
-                resolution.record(Some(occurrence));
+                rows.push(occurrence);
             }
         }
         for reference in file.facts.references() {
@@ -173,7 +198,7 @@ impl<'source> Index<'source> {
                     self.occurrence(file, range, range, ReferenceRole::Type, target)
                 && self.rust_shared_owner(file, range, &mut occurrence)
             {
-                resolution.record(Some(occurrence));
+                rows.push(occurrence);
             }
         }
     }
@@ -745,7 +770,9 @@ impl<'source> Index<'source> {
         work: &mut Work,
         result: &mut StaticResolution,
     ) {
-        for reference in &file.facts.references()[..file.primary_reference_count] {
+        let references = &file.facts.references()[..file.primary_reference_count];
+        let found = each_site(file, references.len(), work, |at, work| {
+            let reference = &references[at];
             work.charge();
             if (reference.role == ReferenceRole::Type
                 && file
@@ -760,31 +787,63 @@ impl<'source> Index<'source> {
                     .module(file, reference.target.start, work)
                     .is_none()
             {
-                continue;
+                return None;
             }
             let occurrence = self.rust_reference_occurrence(file, reference, work);
-            if occurrence.is_none()
-                && reference.role == ReferenceRole::Type
-                && let Some(external) =
-                    self.external_type(file, reference.target, work)
-                        .and_then(|target| {
-                            Self::external_site(
-                                file,
-                                reference.target,
-                                reference.target,
-                                reference.role,
-                                target,
-                            )
-                        })
-            {
-                result.external.push(external);
-                continue;
+            if occurrence.is_some() || reference.role != ReferenceRole::Type {
+                return Some((occurrence, None));
             }
-            Self::record_reference(file, reference, (occurrence, false), result);
+            let (range, role) = (reference.target, reference.role);
+            let external = self.external_type(file, range, work);
+            let external =
+                external.and_then(|target| Self::external_site(file, range, range, role, target));
+            Some((None, external))
+        });
+        for (reference, found) in references.iter().zip(found) {
+            match found {
+                Some((_, Some(external))) => result.external.push(external),
+                Some((occurrence, None)) => {
+                    Self::record_reference(file, reference, (occurrence, false), result);
+                }
+                None => {}
+            }
         }
-        for symbol in file.document.facts.symbols() {
+        self.rust_declaration_edges(file, work, result);
+        let uses = file.facts.rust_uses();
+        let found = each_site(file, uses.len(), work, |at, work| {
+            let imported = &uses[at];
+            work.charge();
+            let target = if imported.glob {
+                self.rust().import(file, imported.range, work)
+            } else {
+                self.rust().written_import(file, imported.range, work)
+            };
+            target
+                .and_then(|target| self.rust_import_occurrence(file, imported.range, target, work))
+        });
+        for (imported, occurrence) in uses.iter().zip(found) {
+            if imported.glob {
+                self.record_glob_import(file, imported, occurrence, work, result);
+            } else {
+                result.record(occurrence);
+            }
+        }
+    }
+
+    /// The edges from the container of each declaration, and those to the trait members that
+    /// methods override.
+    fn rust_declaration_edges(
+        &self,
+        file: &File<'source>,
+        work: &mut Work,
+        result: &mut StaticResolution,
+    ) {
+        let symbols = file.document.facts.symbols();
+        let found = each_site(file, symbols.len(), work, |at, work| {
+            let symbol = &symbols[at];
+            let mut edges = Vec::new();
             if symbol.is_rust_local_binding() || symbol.is_rust_library_root() {
-                continue;
+                return edges;
             }
             work.charge();
             if file.conditional(symbol.item_range)
@@ -793,7 +852,7 @@ impl<'source> Index<'source> {
                     .module(file, symbol.item_range.start, work)
                     .is_none()
             {
-                continue;
+                return edges;
             }
             let target = Target {
                 file: file.document,
@@ -801,28 +860,17 @@ impl<'source> Index<'source> {
             };
             let range = symbol.name_range.unwrap_or(symbol.item_range);
             if let Some(parent) = self.rust().container(file, symbol, work) {
-                result.record(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
+                edges.push(self.rust_edge(file, range, EdgeKind::Contains, parent, target));
             }
             if symbol.kinds.contains(&SymbolKind::Callable)
                 && let Some(base) = self.rust().trait_member(file, symbol, work)
             {
-                result.record(self.rust_edge(file, range, EdgeKind::Overrides, target, base));
+                edges.push(self.rust_edge(file, range, EdgeKind::Overrides, target, base));
             }
-        }
-        for imported in file.facts.rust_uses() {
-            work.charge();
-            let target = if imported.glob {
-                self.rust().import(file, imported.range, work)
-            } else {
-                self.rust().written_import(file, imported.range, work)
-            };
-            let occurrence = target
-                .and_then(|target| self.rust_import_occurrence(file, imported.range, target, work));
-            if imported.glob {
-                self.record_glob_import(file, imported, occurrence, work, result);
-            } else {
-                result.record(occurrence);
-            }
+            edges
+        });
+        for edge in found.into_iter().flatten() {
+            result.record(edge);
         }
     }
 

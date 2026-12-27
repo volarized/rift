@@ -796,6 +796,7 @@ use rift_core::ProjectPath;
 use rift_provider::NormalizedTarget;
 use rift_syntax::DocumentPlacement;
 
+mod ecmascript_large_files;
 mod external_owners;
 mod javascript_values;
 mod lookup_bounds;
@@ -817,6 +818,7 @@ mod python_receivers;
 mod python_scopes;
 mod replay_artifacts;
 mod replay_retention;
+mod rust_passes_ahead;
 mod rust_source_shapes;
 mod static_lookup_shapes;
 

@@ -2881,7 +2881,7 @@ impl IndexContents {
         &self,
         owner: &SymbolNamespace,
         limits: WorkspaceIndexLimits,
-        contains: &dyn Fn(&str) -> bool,
+        tree: (&dyn Fn(&str) -> bool, &rift_analysis::FolderNames<'_>),
         selected: &BTreeSet<ProjectPath>,
     ) -> Result<BTreeSet<ProjectPath>, RiftError> {
         let documents = self.files.values().map(Arc::as_ref).collect::<Vec<_>>();
@@ -2917,7 +2917,12 @@ impl IndexContents {
                 limits.syntax(),
             ),
         )?
-        .module_source_paths(&documents, contains, selected)
+        .module_source_paths(
+            &documents,
+            tree,
+            selected,
+            rift_analysis::RequestedSources::ModulesAndTypes,
+        )
     }
 
     /// Holds one cataloged file a provider claims: in both maps when its syntax facts fit
@@ -4878,6 +4883,21 @@ impl WorkspaceIndex {
             && self.documentation_layer.get().is_some()
     }
 
+    /// Builds what the first edit laid over this index asks for, as
+    /// [`WorkspaceSemantics::prepare_edits`] names it, and the addresses of its records, which
+    /// the declarations of the edited files are looked up in. It runs behind the publication
+    /// of an index that holds every file, and before a fold is handed on.
+    pub fn prepare_edits(&self) {
+        self.semantics.prepare_edits();
+        self.candidate_reads.prepare(self.own_graph());
+    }
+
+    /// Whether what the first edit laid over this index asks for is built.
+    #[must_use]
+    pub fn edits_prepared(&self) -> bool {
+        self.semantics.edits_prepared() && self.candidate_reads.is_prepared()
+    }
+
     /// The documentation layer over this snapshot's collection.
     ///
     /// The first call builds the layer and every later call answers it, so the reads one
@@ -6603,21 +6623,23 @@ impl WorkspaceIndex {
         Some(SymbolMatch { file, symbol, rank })
     }
 
-    /// Module sources requested by placement of the selected captured declarations.
+    /// Module sources requested by placement of the selected captured declarations. `tree`
+    /// states which files the tree holds and names what lies in one of its folders.
     ///
     /// # Errors
-    /// Returns an error when the resolver input or requested paths exceed analysis bounds.
+    /// Returns an error when the resolver input or requested paths exceed analysis bounds, or
+    /// when a folder cannot be listed.
     pub fn selected_module_sources(
         &self,
         selected: &BTreeSet<ProjectPath>,
-        contains: &dyn Fn(&str) -> bool,
+        tree: (&dyn Fn(&str) -> bool, &rift_analysis::FolderNames<'_>),
     ) -> Result<BTreeSet<ProjectPath>, RiftError> {
         let contents = IndexContents {
             files: self.files.flattened().into_owned(),
             text_files: self.text_files.flattened().into_owned(),
             ..IndexContents::default()
         };
-        contents.module_source_paths(&self.owner, self.limits, contains, selected)
+        contents.module_source_paths(&self.owner, self.limits, tree, selected)
     }
 
     /// Physical sources reached through stored module-placement dependencies.
@@ -6628,6 +6650,12 @@ impl WorkspaceIndex {
         self.resolved_edges()
             .unwrap_or(&self.semantics)
             .binding_dependents(path)
+    }
+
+    /// Every source that holds an Angular component with each template file it names, whether
+    /// this index holds that file or not. The component decides how its template is read.
+    pub fn component_templates(&self) -> impl Iterator<Item = (&ProjectPath, ProjectPath)> {
+        self.frameworks.component_templates()
     }
 
     /// Resolves one established object from this immutable normalized graph.

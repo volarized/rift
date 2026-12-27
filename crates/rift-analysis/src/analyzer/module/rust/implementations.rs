@@ -7,14 +7,14 @@ use rift_protocol::identity::{SymbolAddress, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{ByteRange, RustSymbolKind, StaticBindingKind, StaticFacts, SyntaxSymbol};
 
-use super::super::{Anchors, SelectedFile};
+use super::super::{Anchors, PreparedModule, SelectedFile};
 use super::{
-    Modules,
+    ModuleFiles, Modules,
     configuration::Configurations,
     file_rows::{FileAnchors, FileRows, path_key, prefixes, strings},
     macros,
     module_scope::{ModuleScope, import_segments, module_items},
-    requested_path,
+    requested_path, source_identifier,
 };
 
 /// What one file declares, imports and implements, in the terms of [`path_key`].
@@ -132,6 +132,67 @@ pub(super) fn place(
             *anchors = rows.moved(path, &file.anchors, owners, place_file);
         }
     }
+}
+
+/// The files of `children` that can declare or import a type the implementations of the
+/// `asked` files write.
+///
+/// `children` holds the module files the `held` ones declare and that are not among them. A
+/// file named here can import the type from a next one, so a caller asks again once it
+/// holds it.
+pub(super) fn type_sources(
+    (held, asked): (&[SelectedFile<'_>], &BTreeSet<&str>),
+    prepared: &PreparedModule,
+    configurations: &Configurations<'_>,
+    children: &ModuleFiles,
+) -> BTreeSet<String> {
+    let mut missing = BTreeMap::<String, Vec<&str>>::new();
+    for (parent, files) in children {
+        let Some(module) = prepared.rust_modules.get(parent) else {
+            continue;
+        };
+        for (child, local) in files {
+            let mut path = module.qualified_path();
+            path.extend(local.iter().filter_map(|name| source_identifier(name)));
+            missing.entry(path_key(&path)).or_default().push(child);
+        }
+    }
+    if missing.is_empty() {
+        return BTreeSet::new();
+    }
+    let admitted = BTreeMap::new();
+    let modules = Modules {
+        configurations,
+        admitted: &admitted,
+    };
+    let mut files = Vec::new();
+    for file in held {
+        let path = file.path.as_str();
+        if let Some(facts) = file.syntax.static_facts()
+            && let Some(module) = prepared.rust_modules.get(path)
+            && let Some(anchors) = prepared.anchors.get(path)
+        {
+            let module = module.qualified_path();
+            let types =
+                FileTypes::read((file, facts), (&module, anchors), &modules, configurations);
+            files.push((path, types));
+        }
+    }
+    let mut types = Types::default();
+    for (_, file) in &files {
+        types.join(file);
+    }
+    let mut sources = BTreeSet::new();
+    for (_, file) in files.iter().filter(|(path, _)| asked.contains(path)) {
+        let written = file.written.iter().flat_map(|written| &written.types);
+        for path in written.flatten().flat_map(|path| types.followed(path)) {
+            for module in std::iter::once(path.as_str()).chain(prefixes(&path)) {
+                let named = missing.get(module).into_iter().flatten();
+                sources.extend(named.map(|source| (*source).to_owned()));
+            }
+        }
+    }
+    sources
 }
 
 /// The declarations of a file with each implementation of `owners` and its members at the
@@ -498,20 +559,40 @@ impl<'rows> Types<'rows> {
             .or_insert(admitted);
     }
 
+    /// The longest bound prefix of `path`: the innermost module that imports the next name.
+    /// An import that shares the name of an admitted module binds another namespace.
+    fn bound<'path>(&self, path: &'path str) -> Option<&'path str> {
+        std::iter::once(path)
+            .chain(prefixes(path).rev())
+            .find(|prefix| {
+                self.bindings.contains_key(*prefix)
+                    && self.modules.get(*prefix) != Some(&Some(true))
+            })
+    }
+
+    /// Every path the search for the type `path` names goes through, whether it ends at a
+    /// type or not.
+    fn followed(&self, path: &[String]) -> Vec<String> {
+        let mut paths = vec![path_key(path)];
+        let mut followed = BTreeSet::new();
+        while let Some(path) = paths.last()
+            && let Some(bound) = self.bound(path)
+            && followed.insert(bound.to_owned())
+            && let Some(Some(target)) = self.bindings.get(bound)
+        {
+            let next = path_key(target) + &path[bound.len()..];
+            paths.push(next);
+        }
+        paths
+    }
+
     /// The path of the one type `path` names, followed through the modules' import bindings.
     /// A chain that resolves follows each binding once at most, so a repeated one is a cycle.
     fn named(&self, path: &[String]) -> Option<&'rows SymbolPath> {
         let mut path = path_key(path);
         let mut followed = BTreeSet::new();
         loop {
-            // The longest bound prefix is the innermost module that imports the next name.
-            // An import that shares the name of an admitted module binds another namespace.
-            let bound = std::iter::once(path.as_str())
-                .chain(prefixes(&path).rev())
-                .find(|prefix| {
-                    self.bindings.contains_key(*prefix)
-                        && self.modules.get(*prefix) != Some(&Some(true))
-                });
+            let bound = self.bound(&path);
             if let Some(declared) = self.declared.get(path.as_str()) {
                 // Beside a declaration with an unknown condition an import or a glob can be
                 // the type of the other configuration.

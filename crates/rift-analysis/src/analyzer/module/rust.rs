@@ -2164,9 +2164,9 @@ fn library_roots_pending(
 /// The roots of the Cargo targets other than a library that establish a namespace, with
 /// their crate names: those of a project only, as a dependency and the runtime publish
 /// their libraries.
-fn selected_targets(
+fn selected_targets<File>(
     input: &ModulePlacementInput<'_>,
-    inventory: &BTreeMap<&str, &super::SelectedFile<'_>>,
+    inventory: &BTreeMap<&str, File>,
 ) -> Vec<(String, String)> {
     match input.namespace() {
         SymbolNamespace::Local
@@ -2183,6 +2183,50 @@ fn selected_targets(
             .collect(),
         SymbolNamespace::Package { .. } | SymbolNamespace::Runtime { .. } => Vec::new(),
     }
+}
+
+/// The roots [`selected_targets`] finds in the tree of a request, which holds the files
+/// `contains` admits. Only the target folders that `owns` admits are listed.
+fn target_roots(
+    input: &ModulePlacementInput<'_>,
+    (contains, names): (&dyn Fn(&str) -> bool, &crate::FolderNames<'_>),
+    owns: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>, rift_error::RiftError> {
+    if !input.namespace().is_local() {
+        return Ok(Vec::new());
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    for manifest in input.cargo_manifests().iter() {
+        let Some(metadata) = manifest.table() else {
+            continue;
+        };
+        let mut relative = vec!["src/main.rs".to_owned()];
+        for (section, directory, _) in TARGET_KINDS {
+            let declared = metadata.get(section).and_then(toml::Value::as_array);
+            let written = declared
+                .into_iter()
+                .flatten()
+                .filter_map(|target| target.get("path")?.as_str());
+            relative.extend(written.map(str::to_owned));
+            let folder = target_path(manifest.directory(), directory);
+            let Some(folder) = folder.filter(|folder| owns(folder)) else {
+                continue;
+            };
+            for name in names(&folder)? {
+                relative.push(format!("{directory}/{name}/main.rs"));
+                relative.push(format!("{directory}/{name}"));
+            }
+        }
+        let joined = relative
+            .iter()
+            .filter_map(|relative| target_path(manifest.directory(), relative));
+        paths.extend(joined.filter(|path| contains(path)));
+    }
+    let inventory = paths
+        .iter()
+        .map(|path| (path.as_str(), path))
+        .collect::<BTreeMap<_, _>>();
+    Ok(selected_targets(input, &inventory))
 }
 
 fn crate_root(
@@ -3418,11 +3462,18 @@ fn visible_within(visibility: Option<&str>, module: &[String]) -> Option<Vec<Str
 #[cfg(test)]
 mod tests;
 
+/// The files of the modules each file declares, by the declaring file, with the path of the
+/// module below it.
+type ModuleFiles = BTreeMap<String, Vec<(String, Vec<String>)>>;
+
 pub(super) fn module_source_paths(
     input: &ModulePlacementInput<'_>,
     documents: &[&crate::IndexedFile],
-    contains: &dyn Fn(&str) -> bool,
-    selected: &std::collections::BTreeSet<ProjectPath>,
+    (contains, names): (&dyn Fn(&str) -> bool, &crate::FolderNames<'_>),
+    (selected, requested): (
+        &std::collections::BTreeSet<ProjectPath>,
+        crate::RequestedSources,
+    ),
     files_max: usize,
 ) -> Result<std::collections::BTreeSet<ProjectPath>, rift_error::RiftError> {
     let mut paths = std::collections::BTreeSet::new();
@@ -3450,20 +3501,15 @@ pub(super) fn module_source_paths(
         paths.insert(path);
         Ok(())
     };
-    let roots = library_roots(input, contains);
+    let metadata_changed = names_cargo_manifest(input, selected);
+    let owns = |folder: &str| metadata_changed || reaches("", folder);
+    let mut roots = library_roots(input, contains);
+    roots.extend(target_roots(input, (contains, names), &owns)?);
     let configurations = configuration::Configurations::new(input);
     let root_paths = roots
         .iter()
         .map(|(path, _)| path.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    let metadata_changed = input
-        .files()
-        .iter()
-        .chain(input.context_sources())
-        .any(|metadata| {
-            selected.contains(metadata.path())
-                && metadata.path().as_str().rsplit('/').next() == Some("Cargo.toml")
-        });
     let mut affected = selected
         .iter()
         .map(|path| path.as_str().to_owned())
@@ -3477,7 +3523,7 @@ pub(super) fn module_source_paths(
             affected.insert(path.clone());
         }
     }
-    let mut dependents = BTreeMap::<String, Vec<String>>::new();
+    let mut children = ModuleFiles::new();
     for document in documents {
         if ShippedLanguage::of(document.syntax().language()) != Some(ShippedLanguage::Rust) {
             continue;
@@ -3490,13 +3536,8 @@ pub(super) fn module_source_paths(
         } else {
             path.strip_suffix(".rs").unwrap_or(path)
         };
-        for (path, _, _) in module_paths(
-            &super::SelectedFile {
-                path: document.path(),
-                source: document.source(),
-                syntax: document.syntax(),
-                identity: document.file_key().clone(),
-            },
+        for (path, local, _) in module_paths(
+            &selected_file(document),
             directory,
             contains,
             input.syntax(),
@@ -3506,10 +3547,10 @@ pub(super) fn module_source_paths(
                 .strip_suffix("/mod.rs")
                 .or_else(|| path.strip_suffix(".rs"))
                 .unwrap_or(&path);
-            dependents
+            children
                 .entry(document.path().as_str().to_owned())
                 .or_default()
-                .push(path.clone());
+                .push((path.clone(), local));
             if reaches(&path, directory) {
                 insert(path)?;
             }
@@ -3517,12 +3558,86 @@ pub(super) fn module_source_paths(
     }
     let mut pending = affected.iter().cloned().collect::<Vec<_>>();
     while let Some(parent) = pending.pop() {
-        for path in dependents.get(&parent).into_iter().flatten() {
+        for (path, _) in children.get(&parent).into_iter().flatten() {
             if affected.insert(path.clone()) {
                 pending.push(path.clone());
             }
             insert(path.clone())?;
         }
     }
+    // A changed manifest asked for every module file above, the files of the types among them.
+    if requested == crate::RequestedSources::ModulesAndTypes && !metadata_changed {
+        let sources = type_sources(input, documents, &affected, (&configurations, children));
+        paths.extend(sources);
+    }
     Ok(paths)
+}
+
+/// Whether one of the `selected` files is a Cargo manifest of `input`.
+fn names_cargo_manifest(
+    input: &ModulePlacementInput<'_>,
+    selected: &std::collections::BTreeSet<ProjectPath>,
+) -> bool {
+    let mut sources = input.files().iter().chain(input.context_sources());
+    sources.any(|metadata| {
+        selected.contains(metadata.path())
+            && metadata.path().as_str().rsplit('/').next() == Some("Cargo.toml")
+    })
+}
+
+/// The files beside `documents` that place the implementations of the `affected` ones at the
+/// types they name. The module files below a selected file are affected too: they are compared
+/// with it.
+///
+/// `missing` comes with every module file the documents declare. The modules are placed only
+/// when `documents` lacks one of them that is not affected, since those are asked for anyway,
+/// and an affected file holds an implementation.
+fn type_sources(
+    input: &ModulePlacementInput<'_>,
+    documents: &[&crate::IndexedFile],
+    affected: &std::collections::BTreeSet<String>,
+    (configurations, mut missing): (&configuration::Configurations<'_>, ModuleFiles),
+) -> Vec<ProjectPath> {
+    let files = documents
+        .iter()
+        .map(|document| selected_file(document))
+        .collect::<Vec<_>>();
+    let held = files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    missing.retain(|_, children| {
+        children.retain(|(path, _)| !held.contains(path.as_str()) && !affected.contains(path));
+        !children.is_empty()
+    });
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let asked = files
+        .iter()
+        .filter(|file| {
+            let mut symbols = file.syntax.symbols().iter();
+            affected.contains(file.path.as_str())
+                && symbols.any(|symbol| RustSymbolKind::Impl.matches(symbol.kind))
+        })
+        .map(|file| file.path.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    let prepared = prepare(input, &files);
+    implementations::type_sources((&files, &asked), &prepared, configurations, &missing)
+        .into_iter()
+        .filter_map(|path| ProjectPath::new(path).ok())
+        .collect()
+}
+
+/// One indexed document as module placement reads it.
+fn selected_file(document: &crate::IndexedFile) -> super::SelectedFile<'_> {
+    super::SelectedFile {
+        path: document.path(),
+        source: document.source(),
+        syntax: document.syntax(),
+        identity: document.file_key().clone(),
+    }
 }

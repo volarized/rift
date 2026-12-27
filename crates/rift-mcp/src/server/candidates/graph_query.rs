@@ -651,7 +651,9 @@ impl RiftMcp {
                 .map_err(read_failure)?
                 .git_revision()
                 .is_none()
-            && !self.engine_tree_matches(&resolved.published).await?
+            && !self
+                .engine_tree_matches_by(&resolved.published, deadline, "search")
+                .await?
         {
             return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         }

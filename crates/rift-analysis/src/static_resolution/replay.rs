@@ -41,7 +41,7 @@ use super::occurrence_rows::{PRIMARY_ROWS_HEADER, PrimaryRows, hidden_usage_char
 use super::places::{Places, States};
 use super::python_edges::{PythonPasses, PythonStep};
 use super::rust::{
-    AliasRows, CrateRows, EditedBodies, FileTypes, Imports, Landings, ModuleSelection,
+    AliasRows, CrateRows, EditedBodies, FileHeaders, FileTypes, Imports, Landings, ModuleSelection,
     PreparedRust, PriorModules, PriorTables, RustLate, RustLateInputs, StatedRows, WrapperRows,
     lists_members,
 };
@@ -77,6 +77,14 @@ const RETAINED_DECLARATION_BYTES_MAX: usize = 16 * 1024 * 1024;
 /// ECMAScript scope tables have their own share of the same replay budget.
 const RETAINED_SCOPE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
+/// How many deferred Rust passes run at once before their turns. Their results are not yet
+/// charged to the budget, so there is a bound to them.
+const RUST_AHEAD_MAX: usize = 128;
+
+/// How many passes in a row that give a held result end the search for the next one that
+/// runs again.
+const RUST_HELD_BETWEEN_MAX: usize = 128;
+
 /// What one step read. The step itself bounds the record: each declaration in the graph
 /// belongs to a reference the step resolves, and each path to a file it looked for. So a step
 /// over a large file is recorded like any other, and the retained budget decides whether its
@@ -110,8 +118,9 @@ struct Observed {
 }
 
 thread_local! {
-    // The primary file pass is synchronous and runs on one worker. Lookups read this
-    // collector only inside that pass, including calls reached through the export resolver.
+    // A file pass is synchronous and runs on one worker, or in pieces that each do
+    // ([`each_piece`]). Lookups read this collector only inside a pass or a piece, including
+    // calls reached through the export resolver.
     static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
 }
 
@@ -137,6 +146,39 @@ impl Recording {
 }
 
 impl Reads {
+    /// An empty record for one piece of the step.
+    fn piece(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            asking: self.asking.piece(),
+            uncached: self.uncached,
+            ..Self::default()
+        }
+    }
+
+    /// Adds what the pieces of the step read.
+    fn join(&mut self, pieces: Vec<Self>) {
+        let mut asked = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            self.files.extend(piece.files);
+            self.parts.extend(piece.parts);
+            self.trees.extend(piece.trees);
+            for (reference, read) in piece.targets {
+                self.targets
+                    .entry(reference)
+                    .and_modify(|held| held.follows &= read.follows)
+                    .or_insert(read);
+            }
+            self.locations.extend(piece.locations);
+            self.location_hits = self.location_hits.saturating_add(piece.location_hits);
+            self.uncached |= piece.uncached;
+            asked.push(piece.asking);
+        }
+        // One piece can read a part of a file that another reads as a whole.
+        self.parts.retain(|path| !self.files.contains(path));
+        self.asking.join(asked);
+    }
+
     fn file(&mut self, path: &str) {
         if path != self.path && !self.files.contains(path) {
             self.files.insert(path.to_owned());
@@ -314,18 +356,47 @@ fn unrecorded<R>(resolve: impl FnOnce() -> R) -> (R, usize) {
     (result, reads.location_hits)
 }
 
+/// The record of the step on this thread, which comes back when this is dropped.
+struct Held(Option<Reads>);
+
+impl Held {
+    fn take() -> Self {
+        Self(READS.with_borrow_mut(Option::take))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        READS.with_borrow_mut(|slot| *slot = self.0.take());
+    }
+}
+
 /// Runs work that belongs to the whole index inside a file pass, without recording it there.
 pub(super) fn unobserved<R>(prepare: impl FnOnce() -> R) -> R {
-    struct Held(Option<Reads>);
-
-    impl Drop for Held {
-        fn drop(&mut self) {
-            READS.with_borrow_mut(|slot| *slot = self.0.take());
-        }
-    }
-
-    let _held = Held(READS.with_borrow_mut(Option::take));
+    let _held = Held::take();
     prepare()
+}
+
+/// Runs `run` for each of the `count` pieces of the step on this thread, on several workers
+/// where there are any, and adds what the pieces read to the record of the step.
+///
+/// While this thread waits for the others it can run another step, which has a record of its
+/// own. So the record of this one is off the thread until every piece has ended.
+pub(super) fn each_piece<R: Send>(count: usize, run: impl Fn(usize) -> R + Send + Sync) -> Vec<R> {
+    let mut held = Held::take();
+    let step = held.0.as_ref();
+    let pieces = each_position(count, |at| match step {
+        Some(step) => {
+            let (result, reads) = Recording::run(step.piece(), || run(at));
+            (result, Some(reads))
+        }
+        None => (run(at), None),
+    });
+    let (results, reads): (Vec<_>, Vec<_>) = pieces.into_iter().unzip();
+    if let Some(step) = &mut held.0 {
+        step.join(reads.into_iter().flatten().collect());
+    }
+    results
 }
 
 fn reads(update: impl FnOnce(&mut Reads)) {
@@ -558,6 +629,8 @@ pub(super) struct Source {
     /// What the features, target and flags admit of the conditional items of a Rust file.
     pub(super) conditions: Box<[(ByteRange, Option<bool>)]>,
     chain_modules: Box<[(Box<str>, Option<bool>)]>,
+    /// The headers of a Rust file, when the publication read them.
+    pub(super) headers: Option<Arc<FileHeaders>>,
     identity: Option<FileKey>,
     portable: OnceLock<Option<Box<serde_json::value::RawValue>>>,
 }
@@ -599,6 +672,7 @@ impl Source {
                 .iter()
                 .map(|(&module, &admitted)| (module.into(), admitted))
                 .collect(),
+            headers: file.ready_headers().map(Arc::clone),
             identity: Some(capture_key(document)),
             portable: OnceLock::new(),
         })
@@ -619,6 +693,7 @@ impl Source {
                 scopes: self.scopes,
                 conditions: self.conditions.clone(),
                 chain_modules: self.chain_modules.clone(),
+                headers: self.headers.clone(),
                 portable: OnceLock::new(),
             })
         }
@@ -975,6 +1050,10 @@ pub(super) struct Entry {
     trees: Box<[Arc<str>]>,
     targets: Box<[Arc<GraphRead>]>,
     primary: Arc<Primary>,
+    /// Names the run of the pass this is the result of. A result that takes the present places
+    /// of what it names stays one of the same run.
+    #[serde(skip)]
+    run: Arc<()>,
     used: usize,
     /// What the pass read, as the index of askers lists it.
     #[serde(skip)]
@@ -1029,6 +1108,7 @@ impl Entry {
             trees: reads.trees.into_iter().map(Arc::from).collect(),
             targets,
             primary,
+            run: Arc::default(),
             used: result.used,
             questions,
             bytes: 0,
@@ -1088,6 +1168,11 @@ impl Entry {
             questions.extend(group.map(|group| Arc::new(Question::Unlisted(group))));
         }
         self.questions = questions.into();
+    }
+
+    /// Whether both are results of one run, so that their rows are the same but for places.
+    fn is_same_run(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.run, &other.run)
     }
 
     fn following_pass(&self) -> Following {
@@ -1294,12 +1379,13 @@ impl Entry {
             .append_into(file, &self.targets, resolution, true)
     }
 
-    /// Compares every declaration the pass read in `previous` with the state it has now.
-    /// Where `units` tells which moved, only those in one of these can have another.
+    /// Compares every declaration the pass read with the state it has now. Where `units`
+    /// tells which moved, only those in one of these can have another. What it claimed with a
+    /// unit is read from `stamped` ([`Units::stamped`]).
     fn compare(
         &self,
         index: &Index<'_>,
-        previous: &StaticReplay,
+        stamped: &StaticReplay,
         units: &DifferingUnits<'_>,
     ) -> Compared<'_> {
         let mut compared = 0;
@@ -1335,7 +1421,7 @@ impl Entry {
             // An edited unit has another key, though the declarations claimed in it may be
             // as they were.
             let opened = if units.shifted.contains(unit) {
-                claim.opened(previous, index)
+                claim.opened(stamped, index)
             } else {
                 None
             };
@@ -1547,6 +1633,16 @@ impl HeldPass {
         let bytes = entry.bytes.saturating_add(self.extra_bytes());
         Rank::new(path, self.pass(), entry.used, bytes, reserved)
     }
+}
+
+/// What one deferred Rust pass gave, before it is added in its turn.
+struct RustPassRun {
+    apart: FileResolution,
+    /// For the macro import pass: its rows, each with the work charged through it. They are
+    /// admitted one by one instead of `apart`.
+    found: Vec<(StaticOccurrence, usize)>,
+    /// What is held of the pass, unless it can keep no record.
+    entry: Option<Arc<Entry>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1833,6 +1929,22 @@ fn base_of<'index>(index: &'index Index<'_>) -> Option<&'index StaticReplay> {
     index.rust_input.overlaid()?.base.static_replay()
 }
 
+/// The uses that the sources several crates compile state in their other crates. They follow
+/// from the Rust files, their placements and the Rust context alone.
+#[derive(Debug, Clone)]
+pub(super) struct SharedUses {
+    /// The very rows of the publication, not a copy.
+    pub(super) rows: PrimaryRows,
+    pub(super) used: usize,
+}
+
+/// What a publication takes over that leaves every Rust input as it was.
+pub(super) struct RustCarry {
+    /// The work of the earlier Rust namespaces.
+    pub(super) used: usize,
+    pub(super) shared_uses: Option<SharedUses>,
+}
+
 /// Results retained from one immutable workspace snapshot.
 #[derive(Debug, Default)]
 pub(crate) struct StaticReplay {
@@ -1843,6 +1955,8 @@ pub(crate) struct StaticReplay {
     rust: Option<RustContext>,
     rust_paths: Vec<ProjectPath>,
     rust_tables: RustTables,
+    /// Set once the late passes ran, when several crates compile a source.
+    rust_shared_uses: OnceLock<SharedUses>,
     sources: BTreeMap<ProjectPath, Option<Arc<Source>>>,
     declarations: BTreeMap<ProjectPath, Arc<Declarations>>,
     scopes: BTreeMap<ProjectPath, Arc<Scopes>>,
@@ -1873,7 +1987,7 @@ pub(crate) struct StaticReplay {
     /// The charge of the held passes beside what they share.
     direct_bytes: usize,
     /// The work the Rust namespaces of this selection charge.
-    rust_namespace_used: Option<usize>,
+    pub(crate) rust_namespace_used: Option<usize>,
     bytes: usize,
     portable_javascript: OnceLock<Option<Arc<crate::StaticReplayContext>>>,
     portable_rust: OnceLock<Option<Arc<crate::StaticReplayContext>>>,
@@ -1918,6 +2032,8 @@ pub(crate) struct StaticReplay {
     pub(crate) built_rust_namespaces: bool,
     #[cfg(test)]
     pub(super) reused_rust_passes: usize,
+    #[cfg(test)]
+    pub(super) rust_passes_ahead: usize,
     #[cfg(test)]
     pub(crate) recomputed_rust: usize,
     #[cfg(test)]
@@ -1974,8 +2090,16 @@ pub(super) struct Replay<'index, 'source> {
     /// The Rust files an earlier pass ran for in this publication. The late passes read what
     /// those left.
     rust_again: BTreeSet<&'source ProjectPath>,
+    /// What deferred Rust passes gave that ran before their turn.
+    rust_ahead: BTreeMap<(&'source ProjectPath, RustReferencePass), RustPassRun>,
+    rust_ahead_max: usize,
+    /// How many of them there were.
+    rust_passes_ahead: usize,
     reused_rust_late: usize,
     recomputed_rust_late: usize,
+    /// The files whose rows stay with an earlier publication, and those of them with rows that
+    /// take present places.
+    left: (usize, usize),
     /// The files with a held pass that took something from the present graph.
     following: BTreeSet<ProjectPath>,
     /// The primary rows written for them, until the join holds them.
@@ -2143,11 +2267,12 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                     (is_moved || invalid.contains(unit)) && !kept.contains(unit)
                 };
                 let candidates = previous.recorded(&candidates, differs, stale);
+                let stamped = units.stamped().unwrap_or(previous);
                 let compare = |number: AskerId| {
                     let entry = askers
                         .name(number)
                         .and_then(|asker| previous.held_entry(asker))?;
-                    Some((number, entry.compare(index, previous, &differing_units)))
+                    Some((number, entry.compare(index, stamped, &differing_units)))
                 };
                 #[cfg(feature = "parallel")]
                 let compared = {
@@ -2500,8 +2625,12 @@ impl<'index, 'source> Replay<'index, 'source> {
             rust_recomputed: 0,
             reused_rust_passes: 0,
             rust_again: BTreeSet::new(),
+            rust_ahead: BTreeMap::new(),
+            rust_ahead_max: RUST_AHEAD_MAX,
+            rust_passes_ahead: 0,
             reused_rust_late: 0,
             recomputed_rust_late: 0,
+            left: (0, 0),
             following: BTreeSet::new(),
             following_rows: Vec::new(),
             recomputed: 0,
@@ -2770,9 +2899,12 @@ impl<'index, 'source> Replay<'index, 'source> {
         self.answer_questions();
     }
 
-    /// The files with a settled pass that names a declaration of a unit that moved since the
-    /// base, and the present places of these declarations. Without the places nothing tells
-    /// what moved.
+    /// The files with a settled pass where any pass names a declaration of a unit that moved
+    /// since the base, and the present places of these declarations. Without the places nothing
+    /// tells what moved.
+    ///
+    /// The rows of all passes of a file are read from one publication, so a held pass counts
+    /// beside a settled one of its file.
     pub(super) fn moved_since_base(&self) -> (BTreeSet<&ProjectPath>, Option<Places>) {
         let Some(overlaid) = self.index.rust_input.overlaid() else {
             return (BTreeSet::new(), None);
@@ -2784,13 +2916,14 @@ impl<'index, 'source> Replay<'index, 'source> {
             let settled = self.current.settled_askers();
             return (settled.map(|asker| &asker.path).collect(), None);
         };
-        let settled = askers.of_units(moved);
-        let settled = settled
+        let naming = askers.of_units(moved);
+        let naming = naming
             .into_iter()
             .filter_map(|number| askers.name(number))
-            .filter(|asker| self.current.is_settled(asker));
+            .filter(|asker| !matches!(asker.step, Step::Table(_)))
+            .filter(|asker| self.current.has_settled(&asker.path));
         let (mut files, mut units) = (BTreeSet::new(), BTreeSet::new());
-        for asker in settled {
+        for asker in naming {
             files.insert(&asker.path);
             let asked = askers.questions(asker).iter();
             units.extend(asked.filter_map(|question| match question.as_ref() {
@@ -2802,8 +2935,10 @@ impl<'index, 'source> Replay<'index, 'source> {
     }
 
     /// Holds what this publication records of the declarations in the files of `places`, for
-    /// the next build of the overlay.
-    pub(super) fn keep_states(&mut self, places: &Places) {
+    /// the next build of the overlay, and how many files are `left` to an earlier publication
+    /// and how many of those take present places.
+    pub(super) fn keep_states(&mut self, places: &Places, left: (usize, usize)) {
+        self.left = left;
         if let Some(overlaid) = &mut self.current.overlaid {
             overlaid.states = States::of(self.index.graph, places.units());
         }
@@ -2830,8 +2965,9 @@ impl<'index, 'source> Replay<'index, 'source> {
     /// reads nothing that changed, so it is left out too. A file of `moved` is when the base's
     /// rows can take the present `places`.
     ///
-    /// A source several crates compile is never left out: its uses in the other crates come
-    /// from a pass that keeps no record and runs for every publication.
+    /// A source several crates compile, here or in the base, is never left out: its uses in the
+    /// other crates come from a pass over all of these sources, whose rows every publication
+    /// states itself.
     pub(super) fn left_to_base(
         &self,
         moved: &BTreeSet<ProjectPath>,
@@ -2840,10 +2976,9 @@ impl<'index, 'source> Replay<'index, 'source> {
         let Some(base) = self.base.or(self.previous) else {
             return BTreeSet::new();
         };
-        let shared = self
-            .current
-            .rust
-            .iter()
+        let shared = [&self.current.rust, &base.rust]
+            .into_iter()
+            .flatten()
             .flat_map(|rust| &rust.shared)
             .map(|(path, _)| path)
             .collect::<BTreeSet<_>>();
@@ -2855,12 +2990,10 @@ impl<'index, 'source> Replay<'index, 'source> {
                 let path = file.document.path;
                 let is_named = self.index.rust_input.resolves(path);
                 let held = match file.language {
-                    // The base's rows of a Rust file come without its constant patterns.
                     Some(ShippedLanguage::Rust) => {
-                        !is_named
-                            && !moved.contains(path)
+                        (!is_named || self.base.is_some() && self.current.has_settled(path))
                             && !shared.contains(path)
-                            && self.current.stands_as_in(base, path)
+                            && self.current.stands_as_in(base, path, moved.contains(path))
                     }
                     // One pass states every row of a file in the other languages.
                     Some(language)
@@ -2884,6 +3017,13 @@ impl<'index, 'source> Replay<'index, 'source> {
     pub(super) fn set_retained_bytes_max(&mut self, maximum: usize) {
         self.retained_bytes_max = maximum;
         self.trim();
+    }
+
+    /// Runs at most `maximum` deferred Rust passes before their turns. With one, each runs in
+    /// its turn.
+    #[cfg(test)]
+    pub(super) fn set_rust_ahead_max(&mut self, maximum: usize) {
+        self.rust_ahead_max = maximum;
     }
 
     pub(super) fn file(
@@ -2984,9 +3124,132 @@ impl<'index, 'source> Replay<'index, 'source> {
         }
     }
 
+    /// Runs the deferred Rust pass whose `turn` it is on several workers, together with the
+    /// next ones in `queued` that have to run again too. Each result waits for the turn of
+    /// its pass, so everything is added, counted and held in the order of the turns.
+    ///
+    /// A pass alone runs in its turn, and so does one that nothing is recorded of.
+    pub(super) fn run_rust_ahead<'queued>(
+        &mut self,
+        turn: (&'queued File<'source>, &'queued DeferredReferences),
+        queued: impl Iterator<Item = &'queued (&'queued File<'source>, DeferredReferences)>,
+    ) {
+        // A held pass that gave way since the last group can come due among the waiting ones.
+        let room = self.rust_ahead_max.saturating_sub(self.rust_ahead.len());
+        let mut due = Vec::new();
+        let mut held = 0;
+        let queued = queued.map(|(file, sites)| (*file, sites));
+        for (file, sites) in std::iter::once(turn).chain(queued) {
+            let DeferredReferences::Rust {
+                pass,
+                macro_imports,
+            } = sites
+            else {
+                continue;
+            };
+            if self.is_rust_pass_due(file, *pass, macro_imports) {
+                due.push((file, *pass, macro_imports.as_slice()));
+                held = 0;
+            } else if due.is_empty() {
+                return;
+            } else {
+                held += 1;
+            }
+            if due.len() >= room || held == RUST_HELD_BETWEEN_MAX {
+                break;
+            }
+        }
+        if due.len() < 2 {
+            return;
+        }
+        // Built here, so that no worker waits for another to build them.
+        self.index.rust();
+        let replay = &*self;
+        let runs = each_position(due.len(), |at| {
+            let (file, pass, macro_imports) = due[at];
+            replay.run_rust_pass(file, pass, macro_imports)
+        });
+        self.rust_passes_ahead += runs.len();
+        let turns = due
+            .iter()
+            .map(|(file, pass, _)| (file.document.path, *pass));
+        self.rust_ahead.extend(turns.zip(runs));
+        debug_assert!(self.rust_ahead.len() <= self.rust_ahead_max);
+    }
+
+    /// Whether the pass runs in its turn or before it, instead of giving a held result again.
+    fn is_rust_pass_due(
+        &self,
+        file: &File<'source>,
+        pass: RustReferencePass,
+        macro_imports: &[ByteRange],
+    ) -> bool {
+        let path = file.document.path;
+        self.records_rust_passes(path)
+            && !self.rust_ahead.contains_key(&(path, pass))
+            && self.held_rust_pass(path, pass, macro_imports).is_none()
+    }
+
+    fn records_rust_passes(&self, path: &ProjectPath) -> bool {
+        let source = self.current.sources.get(path);
+        self.current.rust.is_some() && source.is_some_and(Option::is_some)
+    }
+
+    /// What is held of a pass here replays: the passes that read something else were taken
+    /// out.
+    fn held_rust_pass(
+        &self,
+        path: &ProjectPath,
+        pass: RustReferencePass,
+        macro_imports: &[ByteRange],
+    ) -> Option<&RustPathEntry> {
+        let held = self.current.rust_references.get(&(path.clone(), pass));
+        held.filter(|held| held.macro_imports.as_ref() == macro_imports)
+    }
+
+    /// Runs one deferred Rust pass with a result of its own and records what it read. The
+    /// macro import pass gives its rows with the work charged through each.
+    fn run_rust_pass(
+        &self,
+        file: &File<'source>,
+        pass: RustReferencePass,
+        macro_imports: &[ByteRange],
+    ) -> RustPassRun {
+        let index = self.index;
+        let path = file.document.path.as_str();
+        let mut work = Work::new();
+        let mut found = Vec::new();
+        let (apart, reads) = record(path, Some(&self.interned), || {
+            let mut resolution = StaticResolution::default();
+            let next = if pass == RustReferencePass::MacroImports {
+                found = index.rust_macro_import_rows(file, macro_imports, &mut work);
+                for (row, _) in &found {
+                    resolution.occurrences.push(row.clone());
+                }
+                pass.following(file, macro_imports)
+            } else {
+                index.resolve_deferred_rust(file, pass, macro_imports, &mut work, &mut resolution)
+            };
+            FileResolution {
+                resolution,
+                deferred_references: next.map(|pass| DeferredReferences::Rust {
+                    pass,
+                    macro_imports: macro_imports.to_vec(),
+                }),
+                used: work.used,
+            }
+        });
+        let entry = Entry::capture(file, &apart, reads);
+        RustPassRun {
+            apart,
+            found,
+            entry,
+        }
+    }
+
     /// Resolves one deferred Rust reference pass, replaying the earlier result while its
-    /// reads still hold. The macro import pass lowers the counts of the whole pass, so it
-    /// always runs in place.
+    /// reads still hold. The macro import pass lowers the counts of the whole pass, so its
+    /// rows are admitted here, in its turn.
     pub(super) fn resolve_rust_pass(
         &mut self,
         file: &File<'source>,
@@ -2996,24 +3259,16 @@ impl<'index, 'source> Replay<'index, 'source> {
         resolution: &mut StaticResolution,
     ) -> Option<DeferredReferences> {
         let path = file.document.path;
-        let before = work.used;
-        let index = self.index;
-        if self.current.rust.is_none() || self.current.sources.get(path).is_none_or(Option::is_none)
-        {
-            return index
+        if !self.records_rust_passes(path) {
+            return self
+                .index
                 .resolve_deferred_rust(file, pass, &macro_imports, work, resolution)
                 .map(|pass| DeferredReferences::Rust {
                     pass,
                     macro_imports,
                 });
         }
-        // What is held here replays: the passes that read something else were taken out.
-        let prior = self
-            .current
-            .rust_references
-            .get(&(path.clone(), pass))
-            .filter(|prior| prior.macro_imports.as_ref() == macro_imports.as_slice())
-            .cloned();
+        let prior = self.held_rust_pass(path, pass, &macro_imports).cloned();
         if let Some(prior) = prior {
             let entry = &prior.result;
             work.used = work.used.saturating_add(entry.used);
@@ -3039,88 +3294,30 @@ impl<'index, 'source> Replay<'index, 'source> {
             return entry.primary.deferred.clone().map(Deferred::replay);
         }
         self.rust_again.insert(path);
-        if pass == RustReferencePass::MacroImports {
-            return self.resolve_macro_imports(file, macro_imports, work, resolution);
-        }
-
-        let (apart, reads) = record(path.as_str(), Some(&self.interned), || {
-            let mut apart = StaticResolution::default();
-            let next = index.resolve_deferred_rust(file, pass, &macro_imports, work, &mut apart);
-            FileResolution {
-                resolution: apart,
-                deferred_references: next.map(|pass| DeferredReferences::Rust {
-                    pass,
-                    macro_imports: macro_imports.clone(),
-                }),
-                used: work.used.saturating_sub(before),
-            }
-        });
-        if let Some(result) = Entry::capture(file, &apart, reads) {
+        let ahead = self.rust_ahead.remove(&(path, pass));
+        let RustPassRun {
+            apart,
+            found,
+            entry,
+        } = ahead.unwrap_or_else(|| self.run_rust_pass(file, pass, &macro_imports));
+        work.used = work.used.saturating_add(apart.used);
+        if let Some(result) = entry {
             self.retain_rust_pass(
                 path,
                 pass,
                 RustPathEntry {
                     macro_imports: macro_imports.into_boxed_slice(),
                     result,
-                    import_charges: Box::default(),
+                    import_charges: found.iter().map(|&(_, charged)| charged).collect(),
                     late: None,
                 },
             );
         } else {
             self.drop_pass(path, Pass::Rust(pass));
         }
-        resolution.join(file, apart.resolution);
-        apart.deferred_references
-    }
-
-    /// Resolves every named macro import of one file apart, records the work charged
-    /// through each, and then adds them as the pass in place would.
-    fn resolve_macro_imports(
-        &mut self,
-        file: &File<'source>,
-        macro_imports: Vec<ByteRange>,
-        work: &mut Work,
-        resolution: &mut StaticResolution,
-    ) -> Option<DeferredReferences> {
-        let path = file.document.path;
-        let pass = RustReferencePass::MacroImports;
-        let before = work.used;
-        let index = self.index;
-        let (found, reads) = record(path.as_str(), Some(&self.interned), || {
-            index.rust_macro_import_rows(file, &macro_imports, work)
-        });
-        let next = pass.following(file, &macro_imports);
-        let mut apart = StaticResolution::default();
-        for (row, _) in &found {
-            apart.occurrences.push(row.clone());
-        }
-        let apart = FileResolution {
-            resolution: apart,
-            deferred_references: next.map(|pass| DeferredReferences::Rust {
-                pass,
-                macro_imports: macro_imports.clone(),
-            }),
-            used: work.used.saturating_sub(before),
-        };
-        let import_charges = found
-            .iter()
-            .map(|&(_, used)| used.saturating_sub(before))
-            .collect::<Box<_>>();
-        if let Some(result) = Entry::capture(file, &apart, reads) {
-            self.retain_rust_pass(
-                path,
-                pass,
-                RustPathEntry {
-                    macro_imports: macro_imports.into_boxed_slice(),
-                    result,
-                    import_charges,
-                    late: None,
-                },
-            );
-        } else {
-            self.drop_pass(path, Pass::Rust(pass));
-        }
-        if let Some(left) = super::rust::admit_macro_imports(resolution, found) {
+        if pass != RustReferencePass::MacroImports {
+            resolution.join(file, apart.resolution);
+        } else if let Some(left) = super::rust::admit_macro_imports(resolution, found) {
             work.used = work.used.saturating_add(left);
         }
         apart.deferred_references
@@ -3589,6 +3786,7 @@ impl<'index, 'source> Replay<'index, 'source> {
 
     #[rift_tracing::timed("analysis.static_replay_finish", component = "analysis")]
     pub(super) fn finish(mut self) -> Arc<StaticReplay> {
+        debug_assert!(self.rust_ahead.is_empty(), "every queued pass had its turn");
         // A step that ran again without a result to hold, or that no longer runs.
         for asker in std::mem::take(&mut self.pending) {
             self.current.forget(&asker);
@@ -3661,9 +3859,12 @@ impl<'index, 'source> Replay<'index, 'source> {
             shifted_rust_files = self.shifted,
             shifted_python_files = self.shifted_python,
             reused_rust_passes = self.reused_rust_passes,
+            rust_passes_ahead = self.rust_passes_ahead,
             reused_rust_late_files = self.reused_rust_late,
             recomputed_rust_late_files = self.recomputed_rust_late,
             following_files = self.following.len(),
+            left_files = self.left.0,
+            placed_files = self.left.1,
             rust_carried = self.index.rust_carried,
             retained_rust_path_files = self.current.rust_references.len(),
             recomputed_files = self.recomputed,
@@ -3751,6 +3952,8 @@ impl<'index, 'source> Replay<'index, 'source> {
             built_rust_namespaces: self.index.rust_namespaces.get().is_some(),
             #[cfg(test)]
             reused_rust_passes: self.reused_rust_passes,
+            #[cfg(test)]
+            rust_passes_ahead: self.rust_passes_ahead,
             #[cfg(test)]
             recomputed_rust: self.rust_recomputed,
             #[cfg(test)]
@@ -3870,15 +4073,22 @@ impl StaticReplay {
             .then(|| held.following_pass())
     }
 
-    /// Whether the rows of every pass of the Rust file at `path` are those `base` states. A
-    /// pass that went through all files leaves nothing that tells.
-    fn stands_as_in(&self, base: &Self, path: &ProjectPath) -> bool {
+    /// Whether the rows of every pass of the Rust file at `path` are those `base` states, but
+    /// for the places of what they name when the file `is_moved`. A pass that went through all
+    /// files leaves nothing that tells.
+    fn stands_as_in(&self, base: &Self, path: &ProjectPath, is_moved: bool) -> bool {
+        let follows = |pass| {
+            self.follows_as_in(base, path, pass).or_else(|| {
+                let held = self.result(path, pass).filter(|_| is_moved)?;
+                held.is_same_run(base.result(path, pass)?)
+                    .then(|| held.following_pass())
+            })
+        };
         let mut reached = None;
         let mut pass = Pass::Primary;
-        while let Some(Following(next)) = self.follows_as_in(base, path, pass) {
+        while let Some(Following(next)) = follows(pass) {
             let Some(next) = next else {
-                let late = Pass::Rust(RustReferencePass::Late);
-                return self.follows_as_in(base, path, late).is_some();
+                return follows(Pass::Rust(RustReferencePass::Late)).is_some();
             };
             // The passes of one file run in their declared order.
             if reached.is_some_and(|reached| next <= reached) {
@@ -3898,6 +4108,13 @@ impl StaticReplay {
 
     fn is_settled(&self, asker: &Asker) -> bool {
         self.settled.get(asker).is_some()
+    }
+
+    /// Whether a pass over the file at `path` has no record though its rows are known to stand.
+    fn has_settled(&self, path: &ProjectPath) -> bool {
+        std::iter::once(Pass::Primary)
+            .chain(RustReferencePass::ALL.map(Pass::Rust))
+            .any(|pass| self.is_settled(&pass.of(path)))
     }
 
     /// Those of `candidates` whose record tells whether they run again. A pass without one
@@ -4165,21 +4382,32 @@ impl StaticReplay {
         self.rust_tables.clone()
     }
 
-    /// The work of the earlier Rust namespaces when this publication may carry every Rust
-    /// result: the same Rust paths with the same syntax, content, placement and package
-    /// admissions, the same Rust context, and graph rows of every Rust unit carried unmoved.
+    /// What is taken over when the next publication may carry every Rust result: the same
+    /// Rust paths with the same syntax, content, placement and package admissions, the same
+    /// Rust context, and graph rows of every Rust unit carried unmoved.
+    ///
+    /// The context names the other placements of each source several crates compile. Such a
+    /// source has the facts and the text of the file at its path, which is compared itself.
     pub(super) fn rust_carry_for(
         &self,
         graph: &NormalizedGraph,
         files: &BTreeMap<&str, File<'_>>,
-        namespace: &ModulePlacementInput<'_>,
-    ) -> Option<usize> {
+        (namespace, shared): (&ModulePlacementInput<'_>, &[StaticSource<'_>]),
+    ) -> Option<RustCarry> {
         let used = self.rust_namespace_used?;
-        let context = RustContext::captured(namespace, &[])?;
+        let shared_uses = self.rust_shared_uses.get().cloned();
+        if shared_uses.is_none() && !shared.is_empty() {
+            return None;
+        }
+        let context = RustContext::captured(namespace, shared)?;
         if self.rust.as_ref() != Some(&context) {
             return None;
         }
         let moved = self.moved_units(graph)?;
+        let mut units = shared.iter().map(|source| source.placement.unit());
+        if units.any(|unit| moved.contains(unit)) {
+            return None;
+        }
         let mut prior = self.rust_paths.iter();
         let complete = files
             .values()
@@ -4196,7 +4424,12 @@ impl StaticReplay {
                 })
             })
             && prior.next().is_none();
-        complete.then_some(used)
+        complete.then_some(RustCarry { used, shared_uses })
+    }
+
+    /// Holds the uses of the sources several crates compile for the next publication.
+    pub(super) fn hold_shared_uses(&self, uses: SharedUses) {
+        let _ = self.rust_shared_uses.set(uses);
     }
 
     fn retain_scopes(
@@ -4582,6 +4815,14 @@ impl StaticReplay {
             .is_some_and(|entry| entry.primary.occurrences.references_probe_target())
     }
 
+    /// Whether this publication took over the uses that `previous` held of the sources several
+    /// crates compile.
+    #[cfg(test)]
+    pub(crate) fn takes_shared_uses_from(&self, previous: &Self) -> bool {
+        let held = [self, previous].map(|replay| replay.rust_shared_uses.get());
+        matches!(held, [Some(now), Some(before)] if Arc::ptr_eq(&now.rows, &before.rows))
+    }
+
     /// Whether this publication holds late Rust output, and all of it is what `previous`
     /// held.
     #[cfg(test)]
@@ -4604,6 +4845,27 @@ impl StaticReplay {
     #[cfg(test)]
     pub(super) fn holds_primary(&self, path: &str) -> bool {
         self.entries.contains_key(path)
+    }
+
+    /// The questions of the held primary pass over the file at `path`. Those about a part of
+    /// a file it reads as a whole are left out: whether it asks them depends on its order.
+    #[cfg(test)]
+    pub(super) fn primary_questions(&self, path: &str) -> Vec<Arc<Question>> {
+        let questions = self.entries[path].questions.as_slice();
+        let whole = questions.iter().filter_map(|question| match &**question {
+            Question::File(path) => Some(path),
+            _ => None,
+        });
+        let whole = whole.collect::<BTreeSet<_>>();
+        let asked = questions.iter().filter(|question| match &***question {
+            Question::Part(path)
+            | Question::Export(path, _)
+            | Question::Module(path, _)
+            | Question::Declaration(path, ..)
+            | Question::Bindings(path) => !whole.contains(path),
+            _ => true,
+        });
+        asked.cloned().collect()
     }
 
     /// Whether this publication holds the very primary entry `previous` held for `path`.
@@ -4925,6 +5187,186 @@ fn append_unit<K: Clone + Ord, V: Clone>(map: &mut BTreeMap<K, V>, unit: &K, val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_in_pieces_records_what_it_reads_in_one() {
+        let paths = ["a.py", "b.py", "own.py", "c.py"];
+        let read = |at: usize| {
+            record_name(paths[at % 4], ["first", "second", "third"][at % 3]);
+            // From here on the step reads one file as a whole and the tree of another.
+            if at == 7 {
+                record_file("b.py");
+                record_tree("d.py");
+            }
+            at
+        };
+        let interned = Arc::default();
+        let run = |pieces: bool| {
+            record("own.py", Some(&interned), || {
+                if pieces {
+                    each_piece(24, read)
+                } else {
+                    (0..24).map(read).collect()
+                }
+            })
+        };
+        let ((whole, mut reads), (joined, mut pieces)) = (run(false), run(true));
+        assert_eq!(joined, whole);
+        assert_eq!(pieces.files, reads.files);
+        assert_eq!(pieces.parts, reads.parts);
+        assert_eq!(pieces.trees, reads.trees);
+        let asked = pieces.questions();
+        for question in reads.questions().as_slice() {
+            assert!(asked.as_slice().contains(question), "{question:?}");
+        }
+    }
+
+    /// Each piece reads declarations of the graph and asks the tables for rows, for keys they
+    /// do not have and for paths below a prefix. Some of it another piece reads as well.
+    #[test]
+    fn a_step_in_pieces_keeps_the_targets_and_the_questions_of_each() {
+        let key = |text: &str| text.split("::").map(str::to_owned).collect::<Vec<_>>();
+        let target = |name: &str| {
+            let provider = rift_core::ProviderId::new("syntax").expect("a provider");
+            let symbol = rift_core::ProviderSymbolId::new(name).expect("a symbol");
+            ContributionReference::new(provider, symbol)
+        };
+        let path = ProjectPath::new("src/placed.rs").expect("a path");
+        let unit = SourceUnitId::for_project(&path).expect("a unit");
+        let range = rift_core::SourceRange::new(0, 4).expect("a range");
+        let placed = (
+            NormalizedTarget::Contribution(target("placed")),
+            DeclarationBinding::new(unit.clone(), range),
+        );
+        let observe = |name: &str, state: Option<TargetBinding>, follows: bool| {
+            reads(|reads| {
+                let held = reads.targets.entry(target(name));
+                held.and_modify(|read| read.follows &= follows)
+                    .or_insert(Observed { state, follows });
+            });
+        };
+        let mut table = lookups::Table::new(TableName::Types);
+        table.insert(key("app::First"), "row");
+        table.insert(key("app::Last"), "row");
+        let form = table.form();
+        // The second piece alone reads the place of the target too, so no row follows it.
+        let read = |at: usize| match at {
+            0 => {
+                observe("placed", Some(placed.clone()), true);
+                assert!(table.get(&key("app::First")).is_some());
+                assert!(table.get(&key("app::Lost")).is_none());
+            }
+            1 => {
+                observe("placed", Some(placed.clone()), false);
+                lookups::record_below(form, &key("app::first"));
+            }
+            2 => {
+                observe("placed", Some(placed.clone()), true);
+                assert!(table.get(&key("app::Lost")).is_none());
+                lookups::record_below(form, &key("app::first"));
+            }
+            _ => {
+                observe("unplaced", None, false);
+                assert!(table.contains_key(&key("app::Last")));
+                assert!(!table.contains_key(&key("app::Absent")));
+            }
+        };
+        let interned = Arc::default();
+        let run = |pieces: bool| {
+            let ((), reads) = record("src/own.rs", Some(&interned), || {
+                if pieces {
+                    each_piece(4, read);
+                } else {
+                    (0..4).for_each(read);
+                }
+            });
+            reads
+        };
+        let (mut whole, mut pieces) = (run(false), run(true));
+        for reads in [&whole, &pieces] {
+            let targets = reads.targets.iter();
+            let targets = targets.map(|(name, read)| (name, read.state.as_ref(), read.follows));
+            assert_eq!(
+                targets.collect::<Vec<_>>(),
+                [
+                    (&target("placed"), Some(&placed), false),
+                    (&target("unplaced"), None, false),
+                ]
+            );
+        }
+        let row = |name: &str| Question::Row(form, lookups::Key::Path(key(name)));
+        let expected = Questions::from(
+            [
+                Question::Unit(unit),
+                Question::Unplaced(target("unplaced")),
+                row("app::First"),
+                row("app::Lost"),
+                row("app::Absent"),
+                Question::Present(form, lookups::Key::Path(key("app::Last"))),
+                Question::Below(form, key("app::first")),
+            ]
+            .map(Arc::new)
+            .to_vec(),
+        );
+        assert_eq!(whole.questions().as_slice(), expected.as_slice());
+        assert_eq!(pieces.questions().as_slice(), expected.as_slice());
+    }
+
+    /// One piece alone asks more than the list holds, or goes through all files. The step then
+    /// has no list of questions, or no record at all, as when it runs in one.
+    #[test]
+    fn a_step_in_pieces_keeps_that_one_of_them_has_no_list_or_no_record() {
+        let interned = Arc::default();
+        let run = |pieces: bool, read: &(dyn Fn(usize) + Sync)| {
+            let ((), reads) = record("own.py", Some(&interned), || {
+                if pieces {
+                    each_piece(2, read);
+                } else {
+                    (0..2).for_each(read);
+                }
+            });
+            reads
+        };
+        // The other piece reads a part of a file and lists nothing for it.
+        let many = |at: usize| match at {
+            0 => record_name("part.py", ""),
+            _ => {
+                for number in 0..=QUESTIONS_MAX {
+                    let key = || lookups::Key::Path(vec![format!("a{number}")]);
+                    lookups::record_answer(TableName::Types, key);
+                }
+            }
+        };
+        let expected = Questions::from(vec![
+            Arc::new(Question::File("part.py".into())),
+            Arc::new(Question::Unlisted(TableGroup::Rust)),
+        ]);
+        let through_all = |at: usize| {
+            if at == 1 {
+                assert_eq!(Files::default().values().len(), 0);
+            }
+        };
+        for pieces in [false, true] {
+            let mut reads = run(pieces, &many);
+            assert!(!reads.uncached, "in pieces: {pieces}");
+            assert_eq!(reads.questions().as_slice(), expected.as_slice());
+            assert!(run(pieces, &through_all).uncached, "in pieces: {pieces}");
+        }
+    }
+
+    #[test]
+    fn shared_uses_count_where_no_publication_counts_them() {
+        const ROWS: usize = 4;
+        let replay = StaticReplay::default();
+        let (empty, _) = replay.retained_size(get_size2::StandardTracker::new());
+        let rows = Arc::new(Vec::with_capacity(ROWS));
+        replay.hold_shared_uses(SharedUses { rows, used: 0 });
+        let (held, tracker) = replay.retained_size(get_size2::StandardTracker::new());
+        assert!(held >= empty + ROWS * size_of::<StaticOccurrence>());
+        // Rows that are counted already are not counted again.
+        let (again, _) = replay.retained_size(tracker);
+        assert!(again <= empty);
+    }
 
     #[test]
     fn rust_replay_context_holds_manifests_wherever_the_input_lists_them()

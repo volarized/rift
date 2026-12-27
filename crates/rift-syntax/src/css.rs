@@ -166,3 +166,32 @@ pub(crate) fn restored_symbol_kind(name: &str) -> Option<&'static str> {
         .into_iter()
         .find(|kind| *kind == name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An icon font names each of its icons in one rule. The declarations of that rule spell
+    /// its selectors again; the selectors themselves do not.
+    #[test]
+    fn test_a_rule_with_a_long_selector_list_keeps_its_declarations() {
+        let selectors = (0..1500)
+            .map(|icon| format!(".icon-long-name-{icon:04}:before"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!("{selectors} {{ speak: none; line-height: 1; }}\n");
+        let path = rift_core::ProjectPath::new("icons.css").expect("fixture path");
+        let source = SyntaxSource {
+            path: &path,
+            text: &text,
+            identity: None,
+        };
+        let document = analyze(source, SyntaxLimits::default(), &[]).expect("fixture source");
+        let names = document
+            .symbols()
+            .iter()
+            .map(|symbol| symbol.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [selectors.as_str(), "speak", "line-height"]);
+    }
+}

@@ -44,6 +44,8 @@ struct Side<'a> {
     repository: PathBuf,
     policy: Option<std::sync::Arc<rift_index::WorkspaceSourcePolicy>>,
     paths: std::collections::BTreeSet<String>,
+    /// Whether `paths` gained a template that `index` was not asked for.
+    lacks_template: bool,
     selected: Option<std::rc::Rc<GitSourceSelection>>,
     visible: rift_index::RevisionPaths,
     working: BTreeMap<String, Option<WorkingFile>>,
@@ -185,8 +187,21 @@ impl SelectedSide {
         published: Option<&'a WorkspaceIndex>,
         cache: &rift_index::WorkspaceContentCache,
     ) -> Result<Side<'a>, RiftError> {
+        let visible = rift_index::RevisionPaths::build(&self.root, &self.visibility)?;
+        // A template is read under the component that names it. The published index names the
+        // component that no edit touched: it is read with the compared files, and since it is
+        // the same on both sides, it is not compared itself.
+        let mut asked = paths.clone();
+        asked.extend(
+            published
+                .into_iter()
+                .flat_map(WorkspaceIndex::component_templates)
+                .filter(|(_, template)| paths.contains(template.as_str()))
+                .map(|(component, _)| component.as_str().to_owned())
+                .filter(|component| visible.includes(component)),
+        );
         let index = if let Some(selected) = &self.selected {
-            let files = paths
+            let files = asked
                 .iter()
                 .filter_map(|path| {
                     self.files
@@ -202,12 +217,12 @@ impl SelectedSide {
                 &self.inclusion,
                 &self.languages,
                 cache,
-                &|path| paths.contains(path),
+                &|path| asked.contains(path),
             )?
         } else if let Some(index) = published.filter(|index| self.root == index.root()) {
             SideIndex::Published(index)
         } else {
-            SideIndex::Selected(self.read_saved(limits, paths, cache)?)
+            SideIndex::Selected(self.read_saved(limits, &asked, cache)?)
         };
         let mut working = BTreeMap::new();
         if repository_form && self.selected.is_none() {
@@ -228,12 +243,22 @@ impl SelectedSide {
                 working.insert(path.clone(), transformed);
             }
         }
+        let known = published.filter(|known| !std::ptr::eq(*known, index.index()));
+        let templates = templates_by_component(std::iter::once(index.index()).chain(known));
+        let mut lacks_template = false;
         let mut selected_paths = paths.clone();
         let mut pending = paths.iter().cloned().collect::<Vec<_>>();
         while let Some(path) = pending.pop() {
             for dependent in index.index().binding_dependents(&path) {
                 if selected_paths.insert(dependent.to_owned()) {
                     pending.push(dependent.to_owned());
+                }
+            }
+            for template in templates.get(&path).into_iter().flatten() {
+                // A component can name a file that the source policy leaves out.
+                if visible.includes(template) && selected_paths.insert(template.clone()) {
+                    lacks_template |= matches!(index, SideIndex::Selected(_));
+                    pending.push(template.clone());
                 }
             }
         }
@@ -244,8 +269,9 @@ impl SelectedSide {
             repository: self.repository.clone(),
             policy: self.policy.clone(),
             paths: selected_paths,
+            lacks_template,
             selected: self.selected.clone(),
-            visible: rift_index::RevisionPaths::build(&self.root, &self.visibility)?,
+            visible,
         })
     }
     /// The pattern that names the file at `path` below this side's root. A glob character in
@@ -300,9 +326,13 @@ impl SelectedSide {
                 cache,
                 &|| false,
             )?;
-            let requested = index.selected_module_sources(&selected, &|path| {
-                visible.includes(path) && self.root.join(path).is_file()
-            })?;
+            let requested = index.selected_module_sources(
+                &selected,
+                (
+                    &|path| visible.includes(path) && self.root.join(path).is_file(),
+                    &|folder| saved_names(&self.root, folder),
+                ),
+            )?;
             let previous = includes.len();
             includes.extend(requested.iter().map(|path| path.as_str().to_owned()));
             if previous == includes.len() {
@@ -310,6 +340,46 @@ impl SelectedSide {
             }
         }
     }
+}
+
+/// Names of the files and folders directly in `folder` below `root`: none when no folder is
+/// there. A folder closed to this process has none either: an index of `root` holds none of its
+/// files, and its warning names the folder.
+fn saved_names(root: &Path, folder: &str) -> Result<Vec<String>, RiftError> {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    let unread = |error: std::io::Error| {
+        errors::server::read_storage()
+            .operation("list source folder")
+            .path(folder)
+            .io(error)
+            .error()
+    };
+    let entries = match std::fs::read_dir(root.join(folder)) {
+        Ok(entries) => entries,
+        Err(error) if matches!(error.kind(), NotFound | NotADirectory | PermissionDenied) => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(unread(error)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        names.extend(entry.map_err(unread)?.file_name().into_string().ok());
+    }
+    Ok(names)
+}
+
+/// Each Angular component of `indexes` with the template files it names.
+fn templates_by_component<'index>(
+    indexes: impl Iterator<Item = &'index WorkspaceIndex>,
+) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut templates = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for (component, template) in indexes.flat_map(WorkspaceIndex::component_templates) {
+        templates
+            .entry(component.as_str().to_owned())
+            .or_default()
+            .insert(template.as_str().to_owned());
+    }
+    templates
 }
 
 fn saved_identities(
@@ -497,10 +567,12 @@ impl Side<'_> {
         let index = self.index.index();
         let mut rows = Vec::new();
         let mut lines = FileLines::default();
+        // A file whose framework context is unresolved still holds every declaration.
         let mut coverage = Coverage {
             paths: index
                 .warnings()
                 .iter()
+                .filter(|warning| warning.leaves_declarations_out())
                 .filter(|warning| self.paths.contains(warning.path().as_str()))
                 .map(|warning| warning.path().clone())
                 .collect(),
@@ -928,20 +1000,26 @@ impl<'a> Comparison<'a> {
         }
         let before_repository_form = after.selected.is_some();
         let after_repository_form = before.selected.is_some();
-        let left = before.read(current, limits, &paths, before_repository_form)?;
-        let right = after.read(current, limits, &paths, after_repository_form)?;
-        paths.extend(left.paths.iter().chain(right.paths.iter()).cloned());
-        let before = if left.paths == paths {
-            left
-        } else {
-            before.read(current, limits, &paths, before_repository_form)?
-        };
-        let after = if right.paths == paths {
-            right
-        } else {
-            after.read(current, limits, &paths, after_repository_form)?
-        };
-        Ok(Self { before, after })
+        let mut left = before.read(current, limits, &paths, before_repository_form)?;
+        let mut right = after.read(current, limits, &paths, after_repository_form)?;
+        // Both sides compare the same files, and each index was asked for all of them.
+        loop {
+            paths.extend(left.paths.iter().chain(right.paths.iter()).cloned());
+            let is_settled = |side: &Side<'_>| side.paths == paths && !side.lacks_template;
+            let (is_left_settled, is_right_settled) = (is_settled(&left), is_settled(&right));
+            if is_left_settled && is_right_settled {
+                break Ok(Self {
+                    before: left,
+                    after: right,
+                });
+            }
+            if !is_left_settled {
+                left = before.read(current, limits, &paths, before_repository_form)?;
+            }
+            if !is_right_settled {
+                right = after.read(current, limits, &paths, after_repository_form)?;
+            }
+        }
     }
     fn changes(&self) -> Result<ComparedRows<'_>, RiftError> {
         compare_sides(Some(&self.before), &self.after)
