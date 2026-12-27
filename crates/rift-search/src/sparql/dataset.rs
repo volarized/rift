@@ -65,7 +65,7 @@ impl RevisionIri {
                 format!("{COMMIT_PREFIX}{id}")
             }
             RevisionPoint::Tree(tree) => format!("{TREE_PREFIX}{tree}"),
-            RevisionPoint::Release(..) => revision.to_string(),
+            RevisionPoint::Release(..) | RevisionPoint::Staged => revision.to_string(),
         };
         match NamedNode::new(value) {
             Ok(node) => Ok(Self(node)),

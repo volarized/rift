@@ -34,8 +34,9 @@ When the running server cannot be asked to keep its settings, `--no-restart` wri
 and exits with code 1 and `config_hold_failed`.
 
 Without a running server, the command writes the value for the next start. An equal value
-leaves the file untouched. A failed restart exits with code 1 and `config_restart_failed`;
-the new value stays in the file and no server runs. Fix the value, then run `rift server start`.
+leaves the file untouched. A failed restart exits with code 1 and `config_restart_failed`, and
+the error names the cause, such as a port another process uses. The new value stays in the file
+and no server runs. Fix the value, then run `rift server start`.
 
 `source.exclude` applies live, and `telemetry.disabled` and `--user` writes keep the running
 server. `--path <dir>` selects the folder whose configuration changes and whose server
@@ -44,7 +45,8 @@ restarts; the command names that file when run in a linked worktree or in a fold
 root. Each linked worktree has its own `[providers.history]`: the command writes it there and asks
 you to run `rift server restart`.
 
-Changes to `[projects]` or `[profiles]` ask each agent to reconnect its MCP client.
+Changes to `[projects]` or `[profiles]` ask each agent to reconnect its MCP client. The folder of
+a project must exist: `rift config set projects.web ../web` is refused without `../web`.
 Indexing settings, including `[source]`, `[languages]` and `[search.text]`, apply to later requests.
 A restart cancels an index build in progress; the new server starts indexing again.
 
@@ -66,6 +68,7 @@ rift index sync --worktree agent-a --worktree codex-1
 ```
 
 `--worktrees` syncs the newest worktrees up to `server.workspaces` in `rift.toml`.
+It skips each worktree whose index matches its files, and says so when nothing is left to do.
 `--project <NAME>` selects a registered project; with `--projects`, `--worktrees` syncs the
 newest worktrees of every project:
 
@@ -82,6 +85,12 @@ read in progress stays indexed. Without `--project`, selection starts at the cur
 ### rift index prune
 
 <CliCommand path="index prune" />
+
+`--projects` also prunes every registered project and its profiles:
+
+```sh
+rift index prune --projects
+```
 
 ### rift index compact
 
@@ -108,8 +117,8 @@ rift index info --projects
 Worktree rows name the branch, `HEAD` and indexing state: `indexed`, `indexing`, `queued`,
 or `not indexed`. The main worktree comes first, then linked worktrees from newest to oldest.
 The state matches `rift://map` and `rift server status`; `index info` also works while the
-server is stopped. A `*` marks a row that needs attention, with a command below the tree to
-index it or raise the limit.
+server is stopped. Every finished sync marks the worktree it ran in as `indexed`. A `*` marks
+a row that needs attention, with a command below the tree to index it or raise the limit.
 
 ## rift server
 
@@ -312,9 +321,11 @@ For `claude`, the command also writes a `PreToolUse` hook into `.claude/settings
 The hook runs `rift mcp hook` before each Rift tool call. When Claude Code works in a linked
 worktree, for example a subagent started with `isolation: "worktree"` or a session after
 `EnterWorktree`, and the call names no `context`, the hook adds `context` with
-`worktree=<folder>` for the folder Claude Code works in. In the main worktree it leaves the call
-as it is, so the agent still names its worktree. The command keeps every other key and hook in the
-file, a second run changes nothing, and `--remove` deletes the hook with the `rift` entry.
+`worktree=<folder>` for the folder Claude Code works in. It adds that worktree to a context such as
+`revision=HEAD` too, and in a `change` call to each side, `from` and `to`, that needs one and names
+none. In the main worktree it leaves the call as it is, so the agent still names its worktree. The
+command keeps every other key and hook in the file, a second run changes nothing, and `--remove`
+deletes the hook with the `rift` entry.
 
 Both commands follow symbolic links only to targets inside the folder they run in, or inside the
 folder of an explicit `--path`, and refuse a link that resolves elsewhere.

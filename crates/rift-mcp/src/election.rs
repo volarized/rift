@@ -77,6 +77,11 @@ const PROBE_LOCK_MODE: &str = "shared";
 /// The `error.type` of a probe that found no free election.
 const PROBE_REFUSED: &str = "refused";
 
+/// The pauses of a claim whose lock file only probes hold, about one second in all. A probe
+/// holds its shared lock for a moment only.
+const PROBE_PAUSES_MAX: usize = 100;
+const PROBE_PAUSE: Duration = Duration::from_millis(10);
+
 /// Longest wait for a server that failed to publish to shut down again.
 const UNPUBLISHED_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -115,6 +120,16 @@ pub fn claim(root: &Path) -> Result<ElectionGuard, RiftError> {
     claim_state_directory(&root.join(RIFT_STATE_DIRECTORY))
 }
 
+/// Claims the election as [`claim`] does, and waits for probes that hold its file, as
+/// [`lock_past_probes`] does. It blocks the calling thread, so it runs on a blocking one.
+///
+/// # Errors
+///
+/// Returns the same failures as [`claim`].
+pub(crate) fn claim_past_probes(root: &Path) -> Result<ElectionGuard, RiftError> {
+    claim_with_lock(&root.join(RIFT_STATE_DIRECTORY), lock_past_probes)
+}
+
 /// Claims the independent election for a validated local owner and root.
 ///
 /// # Errors
@@ -131,8 +146,16 @@ pub fn claim_with_owner(
     Ok(guard)
 }
 
-/// Claims an election whose files live in `state_directory`.
+/// Claims an election whose files live in `state_directory`, in one attempt.
 pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGuard, RiftError> {
+    claim_with_lock(state_directory, std::fs::File::try_lock)
+}
+
+/// Claims the election in `state_directory`, taking the exclusive lock of its file with `lock`.
+fn claim_with_lock(
+    state_directory: &Path,
+    lock: impl FnOnce(&std::fs::File) -> Result<(), TryLockError>,
+) -> Result<ElectionGuard, RiftError> {
     let state_directory = state_directory.to_path_buf();
     std::fs::create_dir_all(&state_directory).map_err(|source| {
         errors::mcp::election_storage_failed()
@@ -157,7 +180,7 @@ pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGu
         })?;
     let claimed = rift_tracing::lock(SERVER_ELECTION_LOCK)
         .lifelong()
-        .try_acquire(|| election_file.try_lock().map(|()| election_file));
+        .try_acquire(|| lock(&election_file).map(|()| election_file));
     match claimed {
         Ok(election_file) => {
             let guard = ElectionGuard {
@@ -192,6 +215,36 @@ pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGu
             .source(source)
             .fail(),
     }
+}
+
+/// Takes the exclusive lock of `file` for a claim, past the shared locks of probes.
+///
+/// A probe reads whether a lock is held by taking it in shared mode for a moment, and refuses
+/// an exclusive attempt in that moment. A refused attempt therefore asks in shared mode: a
+/// second refusal names an exclusive holder and returns at once, and a shared lock that is
+/// granted shows that only probes are there, so the claim tries again after a pause. It
+/// blocks the calling thread for at most [`PROBE_PAUSES_MAX`] pauses.
+///
+/// # Errors
+///
+/// Returns [`TryLockError::WouldBlock`] beside an exclusive holder, or when probes held the
+/// file at every attempt, and the lock's own failure.
+pub(crate) fn lock_past_probes(file: &std::fs::File) -> Result<(), TryLockError> {
+    lock_between_probes(file, || std::thread::sleep(PROBE_PAUSE))
+}
+
+/// [`lock_past_probes`], running `pause` between two attempts.
+fn lock_between_probes(file: &std::fs::File, mut pause: impl FnMut()) -> Result<(), TryLockError> {
+    for _ in 0..PROBE_PAUSES_MAX {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {}
+            settled => return settled,
+        }
+        file.try_lock_shared()?;
+        file.unlock().map_err(TryLockError::Error)?;
+        pause();
+    }
+    file.try_lock()
 }
 
 /// Records a claim refused because another process holds the election, with
@@ -1167,6 +1220,11 @@ fn election_state_in(state_directory: &Path) -> (ElectionState, Option<ReadFailu
     }
 }
 
+/// Whether a process holds the election in `state_directory`. Another probe is no holder.
+pub(crate) fn election_held(state_directory: &Path) -> bool {
+    election_state_in(state_directory).0 == ElectionState::Held
+}
+
 /// Checks whether an existing lock blocks an exclusive election claim.
 ///
 /// A shared presence probe succeeds alongside another shared lock. A starter
@@ -1674,9 +1732,10 @@ mod tests {
     use crate::metrics::tests::recorded;
 
     use super::{
-        ELECTION_RECORD_FILE_NAME, RIFT_STATE_DIRECTORY, SERVER_ELECTION_FILE_NAME,
-        SERVER_ELECTION_LOCK, ServerPresence, StaleReason, claim, claim_state_directory,
-        election_claim_blocked, election_record, probe, probe_state_directory, read_serving,
+        ELECTION_RECORD_FILE_NAME, PROBE_PAUSE, PROBE_PAUSES_MAX, RIFT_STATE_DIRECTORY,
+        SERVER_ELECTION_FILE_NAME, SERVER_ELECTION_LOCK, ServerPresence, StaleReason, claim,
+        claim_past_probes, claim_state_directory, election_claim_blocked, election_held,
+        election_record, lock_between_probes, probe, probe_state_directory, read_serving,
         serve_elected, serve_elected_at, serve_http, served_document, shut_down_unpublished,
     };
 
@@ -2322,6 +2381,82 @@ mod tests {
         let owner = claim_state_directory(state)?;
         assert!(election_claim_blocked(state));
         drop(owner);
+        Ok(())
+    }
+
+    /// Two handles of one lock file in `directory`: a claim's, and another process's.
+    fn lock_handles(directory: &std::path::Path) -> TestResult<(fs::File, fs::File)> {
+        let path = directory.join(SERVER_ELECTION_FILE_NAME);
+        let open = || {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+        };
+        Ok((open()?, open()?))
+    }
+
+    #[test]
+    fn a_claim_takes_its_lock_after_the_probe_that_held_it() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (claimed, probe) = lock_handles(directory.path())?;
+        probe.try_lock_shared()?;
+        let mut pauses = 0_usize;
+        lock_between_probes(&claimed, || {
+            pauses += 1;
+            if pauses == 3 {
+                probe.unlock().expect("the probe lets go");
+            }
+        })?;
+        assert_eq!(pauses, 3);
+        assert!(probe.try_lock_shared().is_err(), "the claim holds the lock");
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_beside_an_exclusive_holder_is_refused_without_a_pause() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (claimed, holder) = lock_handles(directory.path())?;
+        holder.try_lock()?;
+        let mut pauses = 0_usize;
+        let refused = lock_between_probes(&claimed, || pauses += 1);
+        assert!(matches!(refused, Err(fs::TryLockError::WouldBlock)));
+        assert_eq!(pauses, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_gives_up_on_a_shared_lock_that_stays() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (claimed, probe) = lock_handles(directory.path())?;
+        probe.try_lock_shared()?;
+        let mut pauses = 0_usize;
+        let refused = lock_between_probes(&claimed, || pauses += 1);
+        assert!(matches!(refused, Err(fs::TryLockError::WouldBlock)));
+        assert_eq!(pauses, PROBE_PAUSES_MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn an_election_claim_outlasts_a_probe() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state = directory.path().join(RIFT_STATE_DIRECTORY);
+        fs::create_dir(&state)?;
+        let (_, probe) = lock_handles(&state)?;
+        probe.try_lock_shared()?;
+        assert!(!election_held(&state), "a probe is no holder");
+        let (claimed, released) = std::thread::scope(|scope| {
+            let claiming = scope.spawn(|| claim_past_probes(directory.path()));
+            std::thread::sleep(PROBE_PAUSE * 5);
+            let released = probe.unlock();
+            (claiming.join(), released)
+        });
+        released?;
+        let guard = claimed.expect("the claim ends")?;
+        assert!(election_held(&state));
+        drop(guard);
         Ok(())
     }
 

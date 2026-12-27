@@ -41,8 +41,8 @@ fn a_listed_project_has_no_verbatim_prefix() {
         ..Registrations::default()
     };
     assert_eq!(
-        registrations.project_rows(),
-        r"context: project=docs-site  | C:\work\docs-site"
+        registrations.listed_projects(),
+        "Registered projects are:\n\ncontext: project=docs-site  | C:\\work\\docs-site"
     );
 }
 
@@ -129,9 +129,14 @@ fn malformed_cli_paths_and_missing_or_file_roots_are_refused() -> TestResult {
     }
     let file = directory.path().join("file");
     std::fs::write(&file, "source")?;
-    for path in ["missing", "file"] {
+    for (path, detail) in [
+        ("missing", "the folder `missing` does not exist"),
+        ("file", "`file` is not a folder"),
+    ] {
         let entry = format!("app={path}");
-        assert!(Registrations::accept(directory.path(), &saved, &[entry], None).is_err());
+        let error = Registrations::accept(directory.path(), &saved, &[entry], None)
+            .expect_err("no folder is refused");
+        assert!(error.to_string().contains(detail), "{error}");
     }
     Ok(())
 }
@@ -395,6 +400,24 @@ fn refused_project_configuration_keeps_the_project_and_answers_its_profiles_with
         );
     }
     Ok(())
+}
+
+/// A connection without a registration says so in place of an empty list.
+#[test]
+fn a_refusal_without_registrations_says_that_there_are_none() {
+    let none = Registrations::default();
+    let refusal = none.refusal("web:api", "search", "scope");
+    assert_eq!(refusal.slug().as_str(), "rift.mcp.parameter_invalid");
+    let evidence = evidence(&refusal);
+    assert_eq!(
+        evidence.get("accepted").map(String::as_str),
+        Some("only the served project, because no other project and no profile is registered")
+    );
+    assert_eq!(
+        evidence.get("scope").map(String::as_str),
+        Some("local@web:api")
+    );
+    assert_eq!(none.listed_projects(), "No project is registered there");
 }
 
 #[test]

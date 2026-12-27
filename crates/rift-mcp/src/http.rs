@@ -63,6 +63,10 @@ pub(crate) const INDEX_COMPACT_STATUS_PATH: &str = api_path!("/index/compact/{id
 const STATUS_RESPONSE_BYTES_MAX: usize = 512;
 /// Header selecting one workspace behind a repository server.
 pub(crate) const WORKSPACE_ROOT_HEADER: &str = "x-rift-workspace-root";
+/// Header naming the representation a proxy forwards of the answer it asks for.
+pub(crate) const OUTPUT_HEADER: &str = "x-rift-output";
+/// Value of [`OUTPUT_HEADER`] that asks for the text of an answer alone.
+pub(crate) const OUTPUT_TEXT: &str = "text";
 /// Header naming why a repository server refused the workspace a request names. A client
 /// reads it before the body, which a refusal does not shape as the route's answer.
 pub(crate) const WORKSPACE_REFUSAL_HEADER: &str = "x-rift-workspace-refusal";
@@ -900,16 +904,21 @@ pub(crate) fn token_entropy(operation: &str) -> Result<[u8; TOKEN_ENTROPY_BYTES]
 ///
 /// A port `bind` refuses for any reason is skipped. The walk is bounded by
 /// the range itself; the typed failure names the exhausted range when every
-/// port refused.
+/// port refused, and the port when the range is one port another process uses.
 fn bind_first_free<Listener>(
     ports: RangeInclusive<u16>,
     mut bind: impl FnMut(u16) -> std::io::Result<Listener>,
 ) -> Result<(u16, Listener), RiftError> {
     let (port_min, port_max) = (*ports.start(), *ports.end());
+    let mut in_use = false;
     for port in ports {
-        if let Ok(listener) = bind(port) {
-            return Ok((port, listener));
+        match bind(port) {
+            Ok(listener) => return Ok((port, listener)),
+            Err(error) => in_use = error.kind() == std::io::ErrorKind::AddrInUse,
         }
+    }
+    if port_min == port_max && in_use {
+        return errors::mcp::http_port_in_use().port(port_min).fail();
     }
     errors::mcp::http_ports_exhausted()
         .port_min(port_min)
@@ -1732,6 +1741,22 @@ mod tests {
         let (port, _) = bind_first_free(6..=6, Ok::<u16, std::io::Error>)
             .expect("a single-port range must bind its boundary");
         assert_eq!(port, 6);
+    }
+
+    #[test]
+    fn a_single_port_in_use_is_named() {
+        let refused = |kind: std::io::ErrorKind| {
+            bind_first_free(6..=6, |_| Err::<u16, _>(std::io::Error::from(kind)))
+                .expect_err("a refused port must refuse the range")
+        };
+        let error = refused(std::io::ErrorKind::AddrInUse);
+        assert_eq!(error.slug(), errors::mcp::http_port_in_use::SLUG);
+        assert!(error.to_string().contains("port 6 on 127.0.0.1 is in use"));
+        assert_eq!(
+            refused(std::io::ErrorKind::PermissionDenied).slug(),
+            errors::mcp::http_ports_exhausted::SLUG,
+            "a port refused for another reason is not reported as in use"
+        );
     }
 
     #[test]

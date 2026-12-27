@@ -115,6 +115,19 @@ pub fn served_indexes(
     Ok(indexes)
 }
 
+/// Checks one `[projects]` entry, a name and its path, of the project at `root` before it is
+/// saved. Other entries are not read, so each broken one can be corrected alone.
+///
+/// # Errors
+/// Reports a path that names no folder, or the project's own folder.
+pub fn accept_project(
+    root: &Path,
+    entry: (&str, &str),
+    home: Option<&Path>,
+) -> Result<(), RiftError> {
+    crate::proxy::accept_project(root, entry, home)
+}
+
 /// The initialized submodule folders inside `root`.
 ///
 /// # Errors
@@ -144,7 +157,10 @@ pub fn worktree_folder(start: &Path, value: &str) -> Result<std::path::PathBuf, 
         return Err(unknown());
     }
     let context = rift_protocol::context::ReadContext::parse(&format!("worktree={value}"))?;
-    let resolved = crate::context::resolve_context(start, &context)?;
+    // The worktree is wanted whole, so it needs no folder that matches `start`.
+    let start =
+        crate::repository::other_than_worktree_root(start).unwrap_or_else(|| start.to_path_buf());
+    let resolved = crate::context::resolve_context(&start, &context)?;
     Ok(resolved.worktree().root().to_path_buf())
 }
 
@@ -335,7 +351,7 @@ pub async fn sync_in(
             return Err((**error).clone());
         }
         let sync_lock = Arc::new(state::SyncLock::claim(&directory)?);
-        let guard = Arc::new(crate::claim(&launch_root)?);
+        let guard = Arc::new(crate::election::claim_past_probes(&launch_root)?);
         Ok::<_, RiftError>((sync_lock, guard, configuration))
     })
     .await
@@ -405,7 +421,7 @@ pub fn spawn_sync(
         ));
     }
     // With a selection, the detached sync hands each served index to its server itself.
-    if selection.is_empty() && crate::election_claim_blocked(&directory) {
+    if selection.is_empty() && crate::election::election_held(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
     state::spawn(
@@ -473,7 +489,7 @@ pub async fn compact(
     let (steps, mut received) = tokio::sync::mpsc::unbounded_channel();
     let work = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&root)?;
-        let guard = Arc::new(crate::claim(&root)?);
+        let guard = Arc::new(crate::election::claim_past_probes(&root)?);
         let shared =
             rift_index::WorkspaceContentCache::compact_repository_with_progress(&root, &|step| {
                 let _ = steps.send(step);

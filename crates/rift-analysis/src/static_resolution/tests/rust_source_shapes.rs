@@ -320,9 +320,9 @@ fn rust_trait_path_calls_select_the_one_implementation_of_the_argument_type() {
 }
 
 /// The argument of a trait path call can be the result of the call before it. The chain is
-/// followed as far as a chain of methods is, however long the file makes it.
+/// followed to its end, however long the file makes it.
 #[test]
-fn rust_trait_path_calls_follow_a_bounded_chain_of_arguments() {
+fn rust_trait_path_calls_follow_a_chain_of_arguments() {
     let chain = |links: usize| {
         let mut source = "pub struct Page;\n\
                           impl external::Render for Page { fn render(&self) -> Page { Page } }\n\
@@ -340,14 +340,13 @@ fn rust_trait_path_calls_follow_a_bounded_chain_of_arguments() {
         source
     };
     let render = [format!("{ROOT}#Page/render")];
-    // Far past the bound, and within the source bytes a fixture may have.
-    let source = chain(600);
+    let links = 600;
+    let source = chain(links);
     let result = rust(&source);
-    for link in 0..10 {
+    for link in 0..links {
         let site = format!("external::Render::render(&a{link})");
         assert_eq!(call(&result, &source, &site), render, "{site}");
     }
-    assert!(call(&result, &source, "external::Render::render(&a599)").is_empty());
 }
 
 #[test]
@@ -1445,4 +1444,36 @@ fn rust_module_file_of_library_and_binary_resolves_in_each_crate() {
     let mut calls = calls_with_declarations(&result, "src/config.rs", CONFIG);
     calls.sort();
     assert_eq!(calls, [call("src/lib.rs"), call("src/main.rs")]);
+}
+
+/// A file of two crates holds a chain of values. Each crate has a type of its own for them,
+/// so every link leads to the declarations of both.
+#[test]
+fn rust_chain_of_library_and_binary_keeps_the_types_of_each_crate() {
+    const LINKS: usize = 40;
+    const VALUE: &str = "pub struct Value;\nimpl Value { pub fn next(&self) -> Value { Value } }\n\
+                         pub fn make() -> Value { Value }\n";
+    let mut chain = "pub fn run() {\n    let v0 = crate::make();\n".to_owned();
+    for link in 0..LINKS {
+        writeln!(chain, "    let v{} = v{link}.next();", link + 1).expect("source");
+    }
+    chain.push_str("}\n");
+    let library = format!("pub mod chain;\n{VALUE}");
+    let binary = format!("mod chain;\n{VALUE}fn main() {{ chain::run(); }}\n");
+    let files = [
+        ("src/lib.rs", library.as_str()),
+        ("src/chain.rs", chain.as_str()),
+        ("src/main.rs", binary.as_str()),
+    ];
+    let result = resolution("rust", &files, &[EXAMPLE_MANIFEST]);
+    let calls = calls_with_declarations(&result, "src/chain.rs", &chain);
+    for link in 0..LINKS {
+        let site = format!("v{link}.next()");
+        let declared = calls.iter().filter(|(call, _, _)| *call == site);
+        let mut files = declared
+            .map(|(_, _, file)| file.as_str())
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        assert_eq!(files, ["src/lib.rs", "src/main.rs"], "{site}");
+    }
 }

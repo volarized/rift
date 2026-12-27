@@ -2,7 +2,7 @@
 
 use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rift_core::{FileKey, ProjectPath, is_portable_name};
 use rift_protocol::read::{
@@ -592,6 +592,54 @@ pub struct SyntaxFacts {
     macro_invocation_ranges: MacroInvocationRanges,
     #[serde(skip)]
     inner_attribute_ranges: InnerAttributeRanges,
+    #[serde(skip)]
+    kept_body_edit: KeptBodyEdit,
+}
+
+/// What a compare of one facts value with earlier facts of its file answered last
+/// ([`SyntaxFacts::body_edit_from`]).
+///
+/// The earlier facts are known by their allocation. The weak reference holds none of their
+/// rows, and no other facts take their address while it stands.
+///
+/// A clone starts empty, as [`InvalidDeclarations`] does.
+#[derive(Debug, Default)]
+struct KeptBodyEdit(Mutex<Option<(Weak<SyntaxFacts>, Option<EditShift>)>>);
+
+impl Clone for KeptBodyEdit {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl KeptBodyEdit {
+    /// The kept answer for `before`, or the one of `compare`, which is kept in its place.
+    /// Another thread that asks meanwhile waits for it.
+    fn answer(
+        &self,
+        before: &Arc<SyntaxFacts>,
+        compare: impl FnOnce() -> Option<EditShift>,
+    ) -> Option<EditShift> {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((earlier, answer)) = kept.as_ref()
+            && std::ptr::eq(earlier.as_ptr(), Arc::as_ptr(before))
+        {
+            return *answer;
+        }
+        let answer = compare();
+        *kept = Some((Arc::downgrade(before), answer));
+        answer
+    }
+
+    /// The allocation of the earlier facts, once nothing else holds them.
+    fn retained_size<T: get_size2::GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let gone = kept.as_ref().is_some_and(|(earlier, _)| {
+            earlier.strong_count() == 0 && tracker.track(earlier.as_ptr().cast::<()>())
+        });
+        let allocation = std::mem::size_of::<SyntaxFacts>() + 2 * std::mem::size_of::<usize>();
+        (if gone { allocation } else { 0 }, tracker)
+    }
 }
 
 /// The ranges of the inner attributes a Rust source writes for its own module, answered once
@@ -714,6 +762,7 @@ impl PartialEq for SyntaxFacts {
             invalid_declarations: _,
             macro_invocation_ranges: _,
             inner_attribute_ranges: _,
+            kept_body_edit: _,
         } = self;
         *origin == other.origin
             && *language == other.language
@@ -941,6 +990,7 @@ impl SyntaxDocument {
                 invalid_declarations: InvalidDeclarations::default(),
                 macro_invocation_ranges: MacroInvocationRanges::default(),
                 inner_attribute_ranges: InnerAttributeRanges::default(),
+                kept_body_edit: KeptBodyEdit::default(),
             }),
         }
     }
@@ -1548,6 +1598,7 @@ impl SyntaxFacts {
             invalid_declarations: InvalidDeclarations::default(),
             macro_invocation_ranges: MacroInvocationRanges::default(),
             inner_attribute_ranges: InnerAttributeRanges::default(),
+            kept_body_edit: KeptBodyEdit::default(),
         }
     }
 }

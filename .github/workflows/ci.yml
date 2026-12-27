@@ -369,9 +369,9 @@ jobs:
   # runs their unit tests, and then their live suites from the same build. The
   # tests are divided into groups, each with a time limit and a result file of its
   # own. `dev/src/rift_dev/suites.py` holds the groups (`TestGroup`) and the jobs
-  # that run them (`TestJob`): `analysis` runs three groups and
-  # `overlay-python-typescript` two, one after another from one build, and every
-  # other job runs the group of its name. A group that fails does not keep the next
+  # that run them (`TestJob`): `analysis` runs three groups, `overlay-rust-angular`
+  # and `overlay-python-typescript` two each, one after another from one build, and
+  # every other job runs the group of its name. A group that fails does not keep the next
   # one from running. `server` holds every package no other group names, and the
   # three `overlay` jobs run a part of the tests of `rift-server`. No job waits for
   # another job's build. Linux builds under coverage and writes the job's report.
@@ -788,7 +788,7 @@ jobs:
         with:
           disable_search: true
           fail_ci_if_error: true
-          files: target/unit-linux-mcp.junit.xml,target/unit-linux-analysis.junit.xml,target/unit-linux-analysis-edits.junit.xml,target/unit-linux-analysis-modules.junit.xml,target/unit-linux-cli.junit.xml,target/unit-linux-server.junit.xml,target/unit-linux-overlay-rust-angular.junit.xml,target/unit-linux-overlay-python.junit.xml,target/unit-linux-overlay-typescript.junit.xml,target/unit-linux-overlay-manifests.junit.xml
+          files: target/unit-linux-mcp.junit.xml,target/unit-linux-analysis.junit.xml,target/unit-linux-analysis-edits.junit.xml,target/unit-linux-analysis-modules.junit.xml,target/unit-linux-cli.junit.xml,target/unit-linux-server.junit.xml,target/unit-linux-overlay-rust-angular.junit.xml,target/unit-linux-overlay-rust-angular-checkouts.junit.xml,target/unit-linux-overlay-python.junit.xml,target/unit-linux-overlay-typescript.junit.xml,target/unit-linux-overlay-manifests.junit.xml
           flags: gate
           name: rift-gate
           report_type: test_results

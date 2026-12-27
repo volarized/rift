@@ -59,6 +59,36 @@ fn search_service_context_defaults_and_overrides() -> Result<(), RiftError> {
     Ok(())
 }
 
+/// A service reads the project and the profile of the search argument unless its own context
+/// names others.
+#[test]
+fn search_service_context_reads_the_project_of_the_call() -> Result<(), RiftError> {
+    let call = "worktree=agent-b&project=api&profile=docs";
+    let call = rift_protocol::context::ReadContext::parse(call)?;
+    for (own, selected) in [
+        (
+            "worktree=agent-a",
+            "worktree=agent-a&project=api&profile=docs",
+        ),
+        (
+            "staged=true&profile=web",
+            "worktree=.&staged=true&project=api&profile=web",
+        ),
+        ("project=site", "worktree=.&project=site"),
+    ] {
+        let query = GraphQuery::parse(
+            &format!(
+                "SELECT ?symbol {{ SERVICE :search {{ ?hit :query 'load_config'; :context '{own}'; :symbol ?symbol }} }}"
+            ),
+            &GraphLimits::default(),
+        )?
+        .with_default_context(Some(&call));
+        let context = query.retrieval_requests()[0].context.as_ref();
+        assert_eq!(context.expect("service context").value(), selected, "{own}");
+    }
+    Ok(())
+}
+
 #[test]
 fn search_service_context_refuses_unknown_keys_like_tools() {
     let tool = rift_protocol::context::ReadContext::parse("unknown=main").expect_err("unknown key");
@@ -1175,6 +1205,62 @@ fn a_query_for_calls_alone_reads_no_other_kind_of_use() {
     ] {
         let query = GraphQuery::parse(text, &limits).expect("query parses");
         assert_eq!(query.semantic_inventory(), None, "{text}");
+    }
+}
+
+/// Under a package, the facts of one symbol and its outgoing edges come from the release. A
+/// list, an incoming edge, the local graph and the package names also read the project.
+#[test]
+fn a_query_under_a_package_reads_the_release_alone_from_one_symbol_outwards() {
+    let limits = GraphLimits::default();
+    for text in [
+        "SELECT ?s { SERVICE :search { ?h :query 'a'; :target 'symbol'; :symbol ?s } }".to_owned(),
+        format!("DESCRIBE <{PARSE}>"),
+        format!("SELECT ?name {{ <{PARSE}> :name ?name }}"),
+        format!("SELECT ?kind {{ ?part a :SyntaxElement; :of <{PARSE}>; :kind ?kind }}"),
+        format!("SELECT ?to {{ <{PARSE}> :calls ?to }}"),
+        format!("SELECT ?to {{ <{PARSE}> :calls+ ?to }}"),
+        format!("SELECT ?to {{ <{PARSE}> :contains/:calls ?to }}"),
+        format!("SELECT ?name {{ <{PARSE}> :calls ?to . ?to :name ?name }}"),
+    ] {
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        assert!(query.reads_release_alone(), "{text}");
+    }
+    for text in [
+        "SELECT ?symbol { ?symbol a :Symbol }".to_owned(),
+        "SELECT ?symbol { ?symbol :name 'parse' }".to_owned(),
+        "SELECT ?from ?to { ?from :calls ?to }".to_owned(),
+        "SELECT ?from ?to { ?from :calls+ ?to }".to_owned(),
+        "SELECT ?package { ?package a :Namespace }".to_owned(),
+        format!("SELECT ?from {{ ?from :calls <{PARSE}> }}"),
+        format!("SELECT ?from {{ <{PARSE}> ^:calls ?from }}"),
+        format!("SELECT ?to {{ <{PARSE}> :contains/^:calls ?to }}"),
+        format!("SELECT ?usage {{ <{PARSE}> :usages ?usage }}"),
+        format!("SELECT ?to {{ GRAPH <urn:rift:graph:local> {{ <{PARSE}> :calls ?to }} }}"),
+        format!("SELECT ?to {{ <{PARSE}> :calls ?to FILTER NOT EXISTS {{ ?to :calls ?next }} }}"),
+    ] {
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        assert!(!query.reads_release_alone(), "{text}");
+    }
+}
+
+/// One described symbol is read by itself, unless the query names the local graph: that query
+/// reads the project, also under a package in its context.
+#[test]
+fn a_describe_of_one_symbol_selects_it_unless_it_names_the_local_graph() {
+    let limits = GraphLimits::default();
+    for (text, expected) in [
+        (
+            format!("DESCRIBE <{PARSE}>"),
+            SymbolSelection::Identified(PARSE),
+        ),
+        (
+            format!("DESCRIBE <{PARSE}> FROM <urn:rift:graph:local>"),
+            SymbolSelection::All,
+        ),
+    ] {
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        assert_eq!(query.symbol_selection(), Some(expected), "{text}");
     }
 }
 

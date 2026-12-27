@@ -112,6 +112,7 @@ fn revision_context(
     use rift_protocol::revision::RevisionPoint;
     let value = match revision.point() {
         RevisionPoint::Commit(id) | RevisionPoint::Reference(id) => format!("revision={id}"),
+        RevisionPoint::Staged => "staged=true".to_owned(),
         RevisionPoint::Release(SymbolNamespace::Package { manager, name, .. }, version) => {
             format!("package=pkg:{manager}/{name}@{version}")
         }

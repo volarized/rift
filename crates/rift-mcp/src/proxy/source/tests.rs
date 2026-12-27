@@ -2,7 +2,7 @@ use std::path::Path;
 
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 use rmcp::ServiceExt as _;
-use rmcp::model::{ReadResourceRequestParams, ResourceContents};
+use rmcp::model::{GetExtensions as _, ReadResourceRequestParams, ResourceContents};
 
 use super::super::{RiftProxy, Upstream, projects};
 use crate::output::OutputPolicy;
@@ -37,6 +37,24 @@ fn address(selectors: &[(&str, &str)]) -> SourceAddress {
         )
         .build()
         .expect("address")
+}
+
+/// A forwarded resource read carries the policy its proxy selects the answer by.
+#[test]
+fn a_forwarded_resource_read_carries_the_output_policy() -> TestResult {
+    let root = tempfile::tempdir()?;
+    for output in [OutputPolicy::Text, OutputPolicy::All] {
+        let proxy = RiftProxy::new(
+            root.path(),
+            rift_protocol::lock::ProductIdentity {
+                version: "0.0.125".into(),
+            },
+            output,
+        );
+        let request = proxy.resource_request(ReadResourceRequestParams::new("rift://map"));
+        assert_eq!(request.extensions().get::<OutputPolicy>(), Some(&output));
+    }
+    Ok(())
 }
 
 #[test]
@@ -201,5 +219,143 @@ async fn project_resource_reads_keep_resolved_selection_and_blob_through_rmcp() 
     client.cancel().await?;
     served_proxy.cancel().await?;
     server.cancel().await?;
+    Ok(())
+}
+
+/// The canonical root of a repository in `directory`, whose main worktree and linked worktree
+/// `agent-a` both hold `lib.rs`.
+fn two_checkouts(
+    directory: &tempfile::TempDir,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let root = directory.path().canonicalize()?;
+    rift_history::fixture::init(&root);
+    std::fs::write(root.join("lib.rs"), "pub fn amber() {}\n")?;
+    rift_history::fixture::commit_all(&root, "add library");
+    let arguments = [
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        ".claude/worktrees/agent-a",
+    ];
+    rift_history::fixture::git(&root, &arguments);
+    Ok(root)
+}
+
+/// The call of `tool` under `context` for the source address with `selectors`.
+fn addressed_call(
+    tool: &'static str,
+    context: &str,
+    selectors: &str,
+) -> rmcp::model::CallToolRequestParams {
+    let address = format!("rift://source?namespace=local&{selectors}&path=lib.rs");
+    let symbol = "rift://symbol/rust/app#amber";
+    let arguments = match tool {
+        "sources" => serde_json::json!({"context": context, "source": address}),
+        "flows" => serde_json::json!({"context": context, "from": address, "to": symbol}),
+        _ => serde_json::json!({"context": context, "symbol": symbol, "source": address}),
+    };
+    rmcp::model::CallToolRequestParams::new(tool)
+        .with_arguments(arguments.as_object().cloned().unwrap_or_default())
+}
+
+/// The refusal of a call, by its identity, before any project is asked.
+async fn refusal(
+    proxy: &RiftProxy,
+    mut call: rmcp::model::CallToolRequestParams,
+) -> Result<rift_error::ErrorSlug, Box<dyn std::error::Error>> {
+    let route = proxy
+        .call_route(&mut call, &serde_json::Map::new())
+        .await?
+        .ok_or("the context names a route")?;
+    let answered = super::super::CALL_ROUTE
+        .scope(route, Box::pin(proxy.routed_read(&call)))
+        .await;
+    Ok(answered.err().ok_or("the read is refused")?.slug())
+}
+
+/// The checkout an address names is the one its read opens, whichever project the address and
+/// the context name; each tool refuses any other.
+#[tokio::test]
+async fn an_address_of_another_checkout_than_its_read_opens_is_refused() -> TestResult {
+    use rift_error::errors::server::{context_address_worktree, context_worktree_unknown};
+
+    let (served, sample) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (served, sample) = (&two_checkouts(&served)?, &two_checkouts(&sample)?);
+    let several = proxy(served, sample);
+    for (context, selectors) in [
+        ("worktree=.", "worktree=agent-a"),
+        // The staged files differ between checkouts, also under a commit.
+        ("revision=main", "worktree=agent-a&cached=true"),
+        // The other project is read in its registered folder.
+        ("worktree=.", "project=sample&worktree=agent-a"),
+        ("worktree=agent-a", "project=sample&worktree=agent-a"),
+    ] {
+        for tool in ["edges", "flows", "sources", "symbols"] {
+            let refused = refusal(&several, addressed_call(tool, context, selectors)).await?;
+            assert_eq!(
+                refused,
+                context_address_worktree::SLUG,
+                "{tool} {context} {selectors}"
+            );
+        }
+    }
+    // An address without a project is read in the project of the context, which has other
+    // worktrees than the served project, or none.
+    let folder = tempfile::tempdir()?;
+    let single = proxy(served, &folder.path().canonicalize()?);
+    for (proxy, context, expected) in [
+        (
+            &several,
+            "project=sample&worktree=.",
+            context_address_worktree::SLUG,
+        ),
+        (&single, "project=sample", context_worktree_unknown::SLUG),
+    ] {
+        for tool in ["edges", "sources", "symbols"] {
+            let call = addressed_call(tool, context, "worktree=agent-a");
+            assert_eq!(refusal(proxy, call).await?, expected, "{tool} {context}");
+        }
+    }
+    let call = addressed_call("sources", "worktree=.", "project=sample&worktree=agent-a");
+    refusal(&single, call).await?;
+    Ok(())
+}
+
+/// An address is accepted under the context of its own answer, and for its own checkout in
+/// another project.
+#[tokio::test]
+async fn an_address_is_read_in_the_checkout_it_names() -> TestResult {
+    let (served, sample) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (served, sample) = (&two_checkouts(&served)?, &two_checkouts(&sample)?);
+    let proxy = proxy(served, sample);
+    for (context, selectors) in [
+        ("worktree=agent-a", "worktree=agent-a"),
+        ("revision=main", "worktree=agent-a"),
+        ("revision=main", "worktree=.&cached=true"),
+        ("worktree=agent-a", "project=sample&worktree=."),
+        ("project=sample&worktree=agent-a", "worktree=agent-a"),
+        (
+            "project=sample&worktree=agent-a",
+            "project=sample&worktree=agent-a",
+        ),
+    ] {
+        let mut call = addressed_call("symbols", context, selectors);
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(call.arguments.clone().unwrap_or_default().into())?;
+        let owner = super::super::candidates::candidate_route(params.context.as_ref())?;
+        let route = proxy
+            .call_route(&mut call, &serde_json::Map::new())
+            .await?
+            .ok_or("the context names a route")?;
+        super::super::CALL_ROUTE
+            .scope(route, async {
+                proxy
+                    .candidate_backend(&call, &owner, params.source.as_ref())
+                    .map(|_| ())
+            })
+            .await
+            .map_err(|error| format!("{context} {selectors}: {error}"))?;
+    }
     Ok(())
 }

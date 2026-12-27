@@ -60,17 +60,14 @@ impl RiftMcp {
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
             }
-            let git = params
-                .revision
-                .as_ref()
-                .and_then(rift_protocol::revision::Revision::git_revision);
+            let git = crate::server::git_files(params.revision.as_ref());
             let remote_source = params.source.as_ref().is_some_and(|source| {
                 source.namespace() != rift_protocol::identity::SourceNamespace::Local
             });
             let answer = if let Some(selection) = git_state(params.source.as_ref(), git.as_ref()) {
                 self.read_in_source_state(selection, move |reads| candidate_read(reads, &params))
                     .await?
-            } else if git.is_some() && !remote_source {
+            } else if let Some(git) = git.filter(|_| !remote_source) {
                 self.read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
                     candidate_read(reads, &params)
                 })
@@ -323,10 +320,7 @@ impl RiftMcp {
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
             }
-            let git = params
-                .revision
-                .as_ref()
-                .and_then(rift_protocol::revision::Revision::git_revision);
+            let git = crate::server::git_files(params.revision.as_ref());
             let remote = params.source.as_ref().is_some_and(|source| {
                 source.namespace() != rift_protocol::identity::SourceNamespace::Local
             });
@@ -340,7 +334,7 @@ impl RiftMcp {
                     .read_in_source_state(selection, move |reads| edge_read(reads, &params, cut))
                     .await;
             }
-            if git.is_some() && !remote {
+            if let Some(git) = git.filter(|_| !remote) {
                 return self
                     .read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
                         edge_read(reads, &params, cut)
@@ -580,11 +574,8 @@ impl RiftMcp {
                 let to = source_revision(params.to.source()).map_err(read_failure)?;
                 params.revision = from.or(to);
             }
-            let git = params
-                .revision
-                .as_ref()
-                .and_then(rift_protocol::revision::Revision::git_revision);
-            if git.is_some() {
+            let git = crate::server::git_files(params.revision.as_ref());
+            if let Some(git) = git {
                 let ends_at = self
                     .request_deadline()
                     .await
@@ -718,9 +709,8 @@ fn reads_current_tree(
     source: &rift_protocol::identity::SourceAddress,
 ) -> bool {
     source.namespace() == rift_protocol::identity::SourceNamespace::Local
-        && revision.is_none_or(|revision| {
-            revision.git_revision().is_none() && revision.release_version().is_none()
-        })
+        && crate::server::git_files(revision).is_none()
+        && revision.is_none_or(|revision| revision.release_version().is_none())
         && source.selector("revision").is_none()
         && git_state(Some(source), None).is_none()
 }
@@ -800,19 +790,20 @@ fn select_local_source(
     Ok(Ok(normalized.build()?))
 }
 
-/// The Git state a local source's `cached` or `submodule` selector names, read at `git`
-/// when the request selects a revision. `None` when the source names neither, so the
-/// current tree or the revision alone serves the read.
+/// The Git state a local source's `cached` or `submodule` selector names, in the files
+/// `git` the request selects. `None` when the source names neither, so the current tree
+/// or those files alone serve the read.
 fn git_state(
     source: Option<&rift_protocol::identity::SourceAddress>,
-    git: Option<&rift_protocol::read::RevisionId>,
+    git: Option<&rift_server::SourceStateSelection>,
 ) -> Option<rift_server::SourceStateSelection> {
     let source = source
         .filter(|source| source.namespace() == rift_protocol::identity::SourceNamespace::Local)?;
-    let cached = source.selector("cached").is_some();
+    let selected = source.selector("cached").is_some();
+    let cached = selected || git.is_some_and(|git| git.cached);
     let submodule = source.selector("submodule").map(str::to_owned);
-    (cached || submodule.is_some()).then(|| rift_server::SourceStateSelection {
-        revision: git.filter(|_| !cached).cloned(),
+    (selected || submodule.is_some()).then(|| rift_server::SourceStateSelection {
+        revision: git.filter(|_| !cached).and_then(|git| git.revision.clone()),
         cached,
         submodule,
     })

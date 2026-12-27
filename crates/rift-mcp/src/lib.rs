@@ -74,7 +74,7 @@ pub use repository_http::ServerRestart;
 pub use served_jobs::JobRequestFailure;
 pub use server::RiftMcp;
 pub use spawn::{
-    PRESENCE_POLL_INTERVAL, SERVER_STDERR_FILE_NAME, START_POLL_ATTEMPT_COUNT,
+    ExitedServer, PRESENCE_POLL_INTERVAL, SERVER_STDERR_FILE_NAME, START_POLL_ATTEMPT_COUNT,
     START_SPAWN_COUNT_MAX, START_WAIT_MAX, SpawnPollOutcome, SpawnedServer, StartExit, StartSpawns,
     StartedServer, spawn_detached_server, spawn_detached_server_with_owner,
     spawn_replacement_server, stderr_file_path,

@@ -24,8 +24,6 @@ use crate::output::ToolFailure;
 enum SourceOutcome {
     /// The requested page of its lines.
     Page(Box<SourceLines>),
-    /// The source ends before the requested page.
-    Ended,
     /// The address that was read, and why it could not be.
     Failed(Box<SourceAddress>, RiftError),
 }
@@ -40,26 +38,29 @@ struct SourceText {
 
 impl RiftMcp {
     /// Reads each address of `params` as one page of lines, in request order. A live address
-    /// without a `revision` selector reads the commit `commit` names, when the context names one,
-    /// and one without a `worktree` selector reads the worktree `worktree` the context names.
+    /// without a `revision` or `cached` selector reads the files the context names: those of
+    /// `commit`, or the staged ones for `staged`. One without a `worktree` selector reads the
+    /// worktree `worktree` the context names.
     ///
     /// The waits for the index and for the global endpoint share one deadline. In a list, an
-    /// address that cannot be read answers with its own error beside the others, and a source that
-    /// ends before the page is left out.
+    /// address that cannot be read answers with its own error beside the others.
     ///
     /// # Errors
-    /// Returns the failure of a single address, and `parameter_invalid` naming `page` when no
-    /// address has the page.
+    /// Returns the failure of a single address.
     pub(super) async fn read_sources(
         &self,
         params: &SourcesParams,
-        commit: Option<&rift_protocol::revision::Revision>,
+        (commit, staged): (Option<&rift_protocol::revision::Revision>, bool),
         worktree: &std::path::Path,
     ) -> Result<SourcesToolResult, ToolFailure> {
         let commit = commit.and_then(|revision| match revision.point() {
             rift_protocol::revision::RevisionPoint::Commit(id) => Some(id.to_owned()),
             _ => None,
         });
+        let files = match commit.as_deref() {
+            Some(id) => Some(("revision", id)),
+            None => staged.then_some(("cached", "true")),
+        };
         // The folder of the context worktree, when it is not the one this server serves.
         let other_worktree = tokio::fs::canonicalize(worktree)
             .await
@@ -85,7 +86,7 @@ impl RiftMcp {
                 .source_outcome(
                     &resolved,
                     &requested[position],
-                    (other_worktree.as_deref(), commit.as_deref()),
+                    (other_worktree.as_deref(), files),
                     (params.page, params.max_results),
                     deadline,
                 )
@@ -94,11 +95,9 @@ impl RiftMcp {
         }
         outcomes.sort_by_key(|(position, _)| *position);
         let mut sources = Vec::with_capacity(outcomes.len());
-        let mut ended = false;
         for (_, outcome) in outcomes {
             match outcome {
                 SourceOutcome::Page(lines) => sources.push(SourceEntry::Lines(*lines)),
-                SourceOutcome::Ended => ended = true,
                 SourceOutcome::Failed(_, error) if requested.len() == 1 => {
                     return Err(super::candidates::read_failure(error));
                 }
@@ -113,17 +112,6 @@ impl RiftMcp {
                 }
             }
         }
-        let read = sources
-            .iter()
-            .any(|entry| matches!(entry, SourceEntry::Lines(_)));
-        if ended && !read {
-            return Err(errors::mcp::parameter_invalid()
-                .tool("sources")
-                .field("page")
-                .accepted("a page of the source, from 1")
-                .mcp()
-                .tool_failure(wire::ErrorPhase::Read));
-        }
         Ok(SourcesToolResult {
             context: None,
             sources,
@@ -131,17 +119,17 @@ impl RiftMcp {
     }
 
     /// Reads page `page` of `requested`, at `max_results` lines per page, a global source until
-    /// `deadline`. `worktree` and `commit` are what the context selects for a live address that
-    /// names none.
+    /// `deadline`. `worktree` and `files`, the selector of a commit or of the staged files, are
+    /// what the context selects for a live address that names none.
     async fn source_outcome(
         &self,
         resolved: &ResolvedWorkspace,
         requested: &SourceAddress,
-        (worktree, commit): (Option<&str>, Option<&str>),
+        (worktree, files): (Option<&str>, Option<(&str, &str)>),
         (page, max_results): (u64, u64),
         deadline: RequestDeadline,
     ) -> SourceOutcome {
-        let address = match selected_address(requested, worktree, commit) {
+        let address = match selected_address(requested, worktree, files) {
             Ok(address) => address,
             Err(error) => return SourceOutcome::Failed(Box::new(requested.clone()), error),
         };
@@ -165,10 +153,9 @@ impl RiftMcp {
                 first_line,
             }) => {
                 let path = address.target().value().to_owned();
-                SourceLines::page_of(address, path, &text, first_line, page, max_results)
-                    .map_or(SourceOutcome::Ended, |lines| {
-                        SourceOutcome::Page(Box::new(lines))
-                    })
+                let lines =
+                    SourceLines::page_of(address, path, &text, first_line, page, max_results);
+                SourceOutcome::Page(Box::new(lines))
             }
             Err(error) => SourceOutcome::Failed(Box::new(address), error),
         }
@@ -353,12 +340,12 @@ impl SourceSelection {
     }
 }
 
-/// `requested` with the worktree and commit the context selects, where a live address names
-/// none.
+/// `requested` with the worktree and the selector of the files the context reads, where a live
+/// address names none.
 fn selected_address(
     requested: &SourceAddress,
     worktree: Option<&str>,
-    commit: Option<&str>,
+    files: Option<(&str, &str)>,
 ) -> Result<SourceAddress, RiftError> {
     let mut address = requested.clone();
     if address.namespace() != SourceNamespace::Local {
@@ -369,11 +356,11 @@ fn selected_address(
     {
         address = address.with_selector("worktree", folder)?;
     }
-    if let Some(commit) = commit
+    if let Some((key, value)) = files
         && address.selector("revision").is_none()
         && address.selector("cached").is_none()
     {
-        address = address.with_selector("revision", commit)?;
+        address = address.with_selector(key, value)?;
     }
     Ok(address)
 }

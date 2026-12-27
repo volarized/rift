@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 pub use rift_core::FileKey;
 use rift_core::{FileState, ProjectPath};
-use rift_syntax::{SyntaxDocument, SyntaxFacts, SyntaxSymbol};
+use rift_syntax::{EditShift, SyntaxDocument, SyntaxFacts, SyntaxSymbol};
 
 use crate::EnclosingDefinitions;
 
@@ -29,6 +29,23 @@ pub struct StaticReplayArtifact {
 /// Loads a file pass only from storage with exactly these structural resolver inputs.
 pub type StaticReplaySource<'a> =
     dyn Fn(&ProjectPath, &Arc<StaticReplayContext>) -> Option<Arc<[u8]>> + Sync + 'a;
+
+/// The shift from an earlier version of a Rust file to its present one when they differ by an
+/// edit inside one function body (`SyntaxFacts::body_edit`). Each version is its facts and the
+/// text they were parsed from.
+///
+/// The preparation of the modules, the namespace tables and the replay each ask this of an
+/// edited file. The present facts keep the answer, so the two versions are compared once.
+pub(crate) fn body_edit(
+    (before, old): (&Arc<SyntaxFacts>, &str),
+    (now, new): (&SyntaxFacts, &str),
+) -> Option<EditShift> {
+    now.body_edit_from(before, || {
+        #[cfg(test)]
+        tests::count_compared_body(now);
+        before.body_edit(old, now, new)
+    })
+}
 
 /// One immutable file enriched with syntax facts.
 ///
@@ -210,20 +227,38 @@ impl get_size2::GetSize for IndexedFile {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
     use rift_core::ProjectPath;
     use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
     use super::*;
+
+    /// How often a version was compared with an earlier one, by the address of its facts.
+    static COMPARED_BODIES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+    fn address(now: &SyntaxFacts) -> usize {
+        std::ptr::from_ref(now) as usize
+    }
+
+    pub(super) fn count_compared_body(now: &SyntaxFacts) {
+        let mut compared = COMPARED_BODIES.lock().expect("compared bodies");
+        *compared.entry(address(now)).or_default() += 1;
+    }
+
+    /// The count for the facts at the address of `now`, which other facts may have had before.
+    pub(crate) fn compared_bodies(now: &SyntaxFacts) -> usize {
+        let compared = COMPARED_BODIES.lock().expect("compared bodies");
+        compared.get(&address(now)).copied().unwrap_or_default()
+    }
 
     pub(crate) fn capture_identity(
         text: &str,
         observed: &str,
     ) -> Option<rift_protocol::file_identity::FileIdentity> {
         use rift_protocol::file_identity::{FileIdentity, GitBlobId};
-        use std::{
-            collections::BTreeMap,
-            sync::{Mutex, OnceLock},
-        };
+        use std::sync::OnceLock;
         static BLOBS: OnceLock<Mutex<BTreeMap<String, GitBlobId>>> = OnceLock::new();
         if text != observed {
             return None;

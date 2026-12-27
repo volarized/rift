@@ -3453,6 +3453,31 @@ fn an_edge_names_the_source_it_reaches_and_the_tool_that_found_it() {
 }
 
 #[test]
+fn a_page_past_the_last_edge_names_the_page_and_the_totals() {
+    let answer: rift_protocol::mcp_edges::EdgesToolResult = serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project", "branch": "main"},
+        "symbols": [{
+            "symbol": "rift://symbol/rust/example_project/config#load_config",
+            "edges": {"in": {"total": 2, "items": []}, "out": {"total": 6, "items": []}},
+            "page": 9,
+            "pages": 1,
+        }],
+    }))
+    .expect("an edges answer");
+    golden(
+        &answer,
+        &[
+            "rift://symbol/rust/example_project/config#load_config",
+            "context: worktree=. (main worktree)",
+            "",
+            "edges (9/1):",
+            "  in 0/2:",
+            "  out 0/6:",
+        ],
+    );
+}
+
+#[test]
 fn a_missing_symbol_names_the_closest_symbols_in_text() {
     use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};
     let address = |text: &str| SymbolAddress::parse(text).expect("public address");
@@ -3792,6 +3817,41 @@ fn no_flow_names_the_requested_pair_and_its_context() {
             "no flow from rift://symbol/rust/example_project/config#parse_config \
              to rift://symbol/rust/example_project/config#load_default_config",
             "context: worktree=. (main worktree)",
+        ],
+    );
+}
+
+#[test]
+fn a_page_past_the_last_flow_names_the_page_and_the_total() {
+    use rift_protocol::mcp_flows::FlowsToolResult;
+
+    let page_of = |listed: u64, count: u64| {
+        let mut answer = no_flow_answer(Vec::new());
+        if let FlowsToolResult::Flows {
+            total, page, pages, ..
+        } = &mut answer
+        {
+            *total = Some(listed);
+            *page = 9;
+            *pages = Some(count);
+        }
+        answer
+    };
+    let context = "context: worktree=. (main worktree)";
+    golden(
+        &page_of(3, 1),
+        &[
+            "0 flows of 3 from rift://symbol/rust/example_project/config#parse_config \
+             to rift://symbol/rust/example_project/config#load_default_config | page 9/1",
+            context,
+        ],
+    );
+    golden(
+        &page_of(0, 2),
+        &[
+            "no flow from rift://symbol/rust/example_project/config#parse_config \
+             to rift://symbol/rust/example_project/config#load_default_config | page 9/2",
+            context,
         ],
     );
 }
@@ -4511,6 +4571,37 @@ fn sources_text_matches_the_mock() {
     assert_eq!(
         rendered(&answer),
         "rift://source?namespace=local&path=src/config.rs#218-361 | lines 11-14 | page 1/1\ncontext: worktree=. (main worktree)\n\npub fn load_config(path: &Path) -> Result<Config, ConfigError> {\n    let text = std::fs::read_to_string(path)?;\n    parse_config(path, &text)\n}\n\nrift://source?namespace=local&path=src/lib.rs | lines 1-2 | page 1/1\ncontext: worktree=. (main worktree)\n\npub mod config;\npub mod error;\n"
+    );
+}
+
+#[test]
+fn sources_text_names_a_page_past_the_last() {
+    let answer: rift_protocol::mcp_sources::SourcesToolResult = serde_json::from_value(json!({
+        "context": {"value": "worktree=.", "worktree": "/work/example-project"},
+        "sources": [
+            {
+                "source": "rift://source?namespace=local&path=src/lib.rs",
+                "path": "src/lib.rs", "text": "", "page": 2, "pages": 1,
+            },
+            {
+                "source": "rift://source?namespace=local&path=src/config.rs",
+                "path": "src/config.rs", "first_line": 3, "last_line": 3,
+                "text": "use std::path::Path;", "page": 2, "pages": 2,
+            },
+        ],
+    }))
+    .expect("sources answer");
+    golden(
+        &answer,
+        &[
+            "rift://source?namespace=local&path=src/lib.rs | page 2/1",
+            "context: worktree=. (main worktree)",
+            "",
+            "rift://source?namespace=local&path=src/config.rs | lines 3-3 | page 2/2",
+            "context: worktree=. (main worktree)",
+            "",
+            "use std::path::Path;",
+        ],
     );
 }
 

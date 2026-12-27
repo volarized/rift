@@ -48,6 +48,12 @@ Each answer repeats the context it read. Copy that value for later calls, and ch
 against the agent's working directory. A missing context returns `invalid_request` with the
 available worktree names, folders and branches.
 
+A branch, a tag or a commit ID is the same in every worktree, so `revision=main` needs no
+`worktree`. Live files, staged files and `HEAD` are not: with several worktrees, `staged=true` or
+`revision=HEAD~1` without `worktree` is refused like a missing context. So is a `search` with only
+`package=` that also reads your project, such as one that lists symbols. Add the worktree there:
+`worktree=agent-a&package=pkg:cargo/serde@1.0.228`.
+
 Context is a string of `key=value` pairs joined by `&`:
 
 | Key | Selects | Example |
@@ -61,7 +67,8 @@ Context is a string of `key=value` pairs joined by `&`:
 
 With one checkout, an omitted context reads its live files. Each call selects its own context;
 see [Agents in worktrees](/docs/agentic-usage#agents-in-worktrees) for client helpers.
-The [`change`](#tool-change) tool takes a context on each side as `from` and `to`.
+The [`change`](#tool-change) tool takes a context on each side as `from` and `to`, each under the
+same rule.
 
 ## Typical workflow [#agent-workflow-caption]
 
@@ -119,7 +126,8 @@ Use `:pattern` in the service to select every regex match:
 <ReadExample name="regex" />
 
 Matching uses Rust regex syntax. File results keep each physical match and its UTF-8 byte
-range.
+range. In your project, `:pattern` searches the files on disk. With `revision=` or `staged=true`
+in the context it is refused; see [Earlier revisions](#revision-reads) for what `:query` finds there.
 
 ### Paths and package scope [#search-scope]
 
@@ -128,8 +136,15 @@ for the accepted project and dependency contexts. `:paths "src/**"` selects one 
 glob, equivalent to `:paths '{"include":["src/**"]}'^^rdf:JSON`. The `rdf:JSON` form accepts
 `include` and `exclude` lists for several globs. `:packages` and `:change` carry their
 structured values as `rdf:JSON` literals. `:context "worktree=agent-a&revision=HEAD~1"` selects one worktree and commit.
-The `context` argument of `search` supplies the default for every service. Accepted `local@name` and `local@name:profile` contexts select a
-registered project or one of its profiles. `SERVICE :flows` reads `local`.
+The `context` argument of `search` supplies the default for every service. A service context that names no project
+reads the project and the profile of that argument, in the worktree the service names. With several checkouts,
+a context that names a `package` also names the worktree whose files the service searches; a service with
+`:scope "global"` searches packages alone and needs none. Accepted `local@name` and `local@name:profile` contexts select a
+registered project or one of its profiles. One in the same repository is searched in the worktree of the
+context, and `all` leaves out one that the worktree does not have. A project of another repository is searched in
+its registered folder. With `revision=` or `staged=true` in the context, a service searches one project or
+profile, and the scopes `global` and `all` are refused. Name `:scope "local"` there and beside `:change` when
+[`[search] default_scope`](/docs/developer/configuration#search) is `global` or `all`. `SERVICE :flows` reads `local`.
 
 `:packages` names releases beside the ones the workspace depends on. Each entry names its
 `manager`, `registry`, and `name`, and an optional exact `version`. Without one, the newest
@@ -261,9 +276,9 @@ author, timestamp, revision, and ordered paths. SPARQL chooses which fields to p
 `total`, `page` and `pages`. A page past the last returns an empty list.
 Read page 1 first, and keep the same query and context on later pages: they continue the answer
 of the latest page 1 of that query. After an indexed file changes, and at the latest 15 minutes
-after page 1, a later page fails with `invalid_request`; read page 1 again. SPARQL `LIMIT` and
-`OFFSET` bound the result set before paging. When several clients page the same query at once,
-add an `ORDER BY` that leaves no two rows equal, so that their pages fit together.
+after page 1, a later page with rows fails with `invalid_request`; read page 1 again. SPARQL
+`LIMIT` and `OFFSET` bound the result set before paging. When several clients page the same query
+at once, add an `ORDER BY` that leaves no two rows equal, so that their pages fit together.
 `ASK` returns a boolean without pagination.
 
 <McpTool name="search" />
@@ -310,7 +325,8 @@ repository of that project. A source address uses the same `project=` spelling, 
 context line of an answer names the project, so a context copied from an answer reads the
 same files. A project that `rift.toml` does not register is refused, and the error lists
 the registered projects. The `change` tool compares two states of one project: `from` and
-`to` name the same project, and a side you leave out reads the live files of that project.
+`to` name the same project, and a side you leave out reads the live files of that project. When
+that project has several worktrees, a side that reads live files names one of them.
 
 A list shares one `context`. Use separate requests to read addresses in different projects.
 
@@ -354,8 +370,9 @@ source, its documentation, a preview and the incoming edge from the project:
 ## Sources [#tool-sources]
 
 `sources` reads code at a source address returned by another tool. Pass one address or a list
-of up to 100 in `source`, with the same `context` as the earlier read. An address can select a
-whole file or a zero-based byte range. `page` and `max_results` select lines within each source.
+of up to 100 in `source`, with the same `context` as the earlier read. An address of another
+worktree than the one in `context` is refused in every tool. An address can select a whole file
+or a zero-based byte range. `page` and `max_results` select lines within each source.
 
 For example, this reads the current `src/config.rs` in `agent-a`:
 
@@ -366,12 +383,12 @@ For example, this reads the current `src/config.rs` in `agent-a`:
 }
 ```
 
-The answer gives each source's path, first and last line, text, page and page count.
+The answer gives each source's path, first and last line, text, page and page count. `page`
+applies to every address: a source with fewer pages gives its page count without lines.
 
 In a list, an address Rift cannot read keeps its place and gives the reason, and the other
-addresses are still answered. `page` applies to every address: a source with fewer pages is left
-out, and the call fails when no source has that page. When the addresses belong to several
-projects, each source names its own context.
+addresses are still answered. When the addresses belong to several projects, each source names
+its own context.
 
 To read a package or library source larger than 1 MiB, add a byte range to its address.
 
@@ -395,7 +412,8 @@ byte range and exact source text. `symbols` reads the symbol's sources and reque
 `edges` reads every edge of a symbol, including calls, uses and structural relations.
 Pass an address or list in `symbol`, and use `source` to select one declaration.
 `page` and `max_results` select edges in each direction; `direction` set to `in` or `out`
-reads only that direction.
+reads only that direction. A page past the last returns empty lists, also for a symbol of a
+list that has fewer pages than the others.
 
 Each edge names its exact `kind`, the symbol at its other end, and the place where the use
 occurs. Two calls at different ranges stay separate. `include: ["providers"]` adds the tools
@@ -442,8 +460,9 @@ the page served and `pages` counts them; the text ends with `next page` while on
 When there are too many flows to count, the answer has no `total` and no `pages`. A page too
 far to reach fails with `limit_exceeded`: choose a `from` and a `to` that are closer together,
 or lower `max_results` or `page`. A walk that
-finds no flow answers with an empty `flows`, `total` 0 and `pages` 0. The `context` names the root read and
-its Git worktree name; branch and HEAD appear when that root is the checkout root.
+finds no flow answers with an empty `flows`, `total` 0 and `pages` 0. A page past the last also
+has an empty `flows`, with the `total` and `pages` of the other pages. The `context` names the
+root read and its Git worktree name; branch and HEAD appear when that root is the checkout root.
 The text shows a context line below each flow title.
 
 For a declaration in the project, a step gives its `path` relative to `context.worktree`
@@ -485,7 +504,8 @@ call can carry several `:evidence` occurrences, each with a `:range` for the cal
 `change` lists the symbols that differ between two states of the repository, as `git diff`
 compares two commits. `from` and `to` each take a [context string](#context), such as
 `worktree=agent-a&revision=HEAD`. With one checkout, an omitted side reads its live files.
-With several checkouts, name the worktree on each side.
+With several checkouts, a side that reads live files, staged files or `HEAD` names its worktree;
+without `worktree` it is refused, and the refusal lists the worktrees.
 
 This request compares the `baseline` branch with `HEAD`, where the documentation of
 `load_config` changed:
@@ -563,9 +583,21 @@ The server resolves `main` to its commit, and the answer reports that commit, su
 same point. Git's `~` ancestry suffix works too, so `revision=HEAD~1` reads the commit
 below `HEAD`. Revision reads use committed source and require a Git repository.
 
-Edges at a revision come from static analysis of the committed files, whatever the worktree
-holds now. They include calls from the project into a dependency or standard library, but not
-the calls inside it.
+`staged=true` reads the staged files in the same way, also after later edits on disk. A file in
+conflict, or one added with `git add -N`, has no staged text: its declarations are missing from
+these answers, and `sources` refuses it.
+
+At a revision and in staged files, `:query` in `SERVICE :search` matches the names of symbols,
+which include Markdown headings and the keys of JSON, YAML and TOML files. Write a name or a part
+of it as one word, such as `load_config`. A hyphen separates words: for the key
+`dev-dependencies`, write `dependencies`. Signatures, documentation and the text of files are not
+searched, so an empty answer does not mean that the text isn't there. Read the text with
+[`sources`](#tool-sources). [`:pattern`](#search-pattern) and the [scopes](#search-scope) `global`
+and `all` are refused.
+
+Edges at a revision or in staged files come from static analysis of those files, whatever the
+worktree holds now. They include calls from the project into a dependency or standard library,
+but not the calls inside it.
 
 Use a commit ID to keep later reads at the same committed source. A context that names only
 a worktree follows its live files as they change.
@@ -595,7 +627,9 @@ Send `resources/read` with `rift://map` to see project directories, documentatio
 and dependencies at the indexed revision. Languages with indexed files or symbols appear by name
 with their counts and settings. The sorted `unused, but can be configured:` list names the rest.
 Open JSON for their effective settings. The text names the 20 most referenced symbols with their
-reference counts, and JSON holds the count of every symbol. The map also lists worktrees with their folders,
+reference counts. When there are more, it adds the total and a [search](#tool-search) query that
+counts the usages of any other symbol. With `--output=all`, JSON holds the count of every symbol.
+The map also lists worktrees with their folders,
 branches, context values and indexing states. Copy the context for the checkout the agent works in.
 Resources have no context argument; source resources read the main worktree unless their
 address selects another one.

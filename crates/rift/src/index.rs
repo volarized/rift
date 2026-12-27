@@ -107,9 +107,8 @@ pub(super) enum IndexCommand {
     },
     /// Remove indexed Git revisions outside the selected history and live checkouts.
     Prune {
-        /// Also include every registered project and its profiles.
-        #[arg(long)]
-        all: bool,
+        #[command(flatten)]
+        selection: IndexSelection,
     },
     /// Compact the workspace and repository indexes. When a server serves the workspace, the
     /// compaction runs in that server between rebuilds and the command follows it.
@@ -142,6 +141,9 @@ pub(super) enum IndexOutcome {
         /// The files the sync left out, held unparsed, or split into chunks, by kind.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<SyncWarning>,
+        /// Why the worktree is not marked as indexed: its state could not be read or stored.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unmarked: Option<String>,
         #[serde(skip)]
         elapsed: Duration,
     },
@@ -177,7 +179,7 @@ pub(super) enum IndexOutcome {
     /// A compaction of the current project and every index it serves, one entry per index.
     CompactedProjects(CompactReport),
     /// A prune of the current project and every index it serves, one entry per index.
-    PrunedAll(PruneReport),
+    PrunedProjects(PruneReport),
 }
 
 /// What pruning one index removed and did to its history stores' size.
@@ -202,7 +204,7 @@ impl From<PruneOutcome> for IndexOutcome {
     }
 }
 
-/// `rift index prune --all`: each index's own outcome and the summed counts and sizes of
+/// `rift index prune --projects`: each index's own outcome and the summed counts and sizes of
 /// those that pruned.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct PruneReport {
@@ -394,6 +396,9 @@ pub(super) enum SyncOutcome {
         /// The files the sync left out, held unparsed, or split into chunks, by kind.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<SyncWarning>,
+        /// Why the worktree is not marked as indexed: its state could not be read or stored.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unmarked: Option<String>,
         #[serde(skip)]
         elapsed: Duration,
     },
@@ -413,6 +418,7 @@ impl From<SyncOutcome> for IndexOutcome {
                 pages,
                 revisions,
                 warnings,
+                unmarked,
                 elapsed,
             } => Self::Synced {
                 symbols,
@@ -420,6 +426,7 @@ impl From<SyncOutcome> for IndexOutcome {
                 pages,
                 revisions,
                 warnings,
+                unmarked,
                 elapsed,
             },
             SyncOutcome::Launched { pid, served } => Self::Launched { pid, served },
@@ -562,7 +569,7 @@ pub(super) async fn run(
                 .await;
             }
             if !selection.projects {
-                return sync_index(
+                return sync_and_record(
                     (&SyncRun::default(), root),
                     sync,
                     background,
@@ -577,15 +584,15 @@ pub(super) async fn run(
             }
             sync_projects(sync, output, readings).await
         }
-        IndexCommand::Prune { all } => {
-            if !all {
+        IndexCommand::Prune { selection } => {
+            if !selection.projects {
                 return prune_index(root, output).await.map(IndexOutcome::from);
             }
             let entries =
                 each::for_each_index(output, async |root: &Path| prune_index(root, output).await)
                     .await?;
             let failure = each::incomplete(IndexOperation::Prune, &entries);
-            let outcome = IndexOutcome::PrunedAll(PruneReport::read(entries));
+            let outcome = IndexOutcome::PrunedProjects(PruneReport::read(entries));
             if let Some(failure) = failure {
                 output.report(IndexOperation::Prune.command(), &outcome);
                 return Err(failure);
@@ -676,6 +683,7 @@ async fn sync_index(
         pages,
         revisions,
         warnings: result.warnings,
+        unmarked: None,
         elapsed: started.elapsed(),
     })
 }
@@ -691,7 +699,7 @@ async fn sync_projects(
     let started = Instant::now();
     let run = SyncRun::default();
     let entries = each::for_each_index(output, async |root: &Path| {
-        Box::pin(sync_index(
+        Box::pin(sync_and_record(
             (&run, root),
             sync,
             false,
@@ -753,7 +761,7 @@ async fn sync_worktrees(
         && !projects
         && worktrees.project.is_none()
     {
-        return sync_index((&run, &target.root), sync, background, output, readings)
+        return sync_and_record((&run, &target.root), sync, background, output, readings)
             .await
             .map(IndexOutcome::from);
     }
@@ -773,7 +781,7 @@ async fn sync_worktrees(
         .map(|pid| IndexOutcome::Launched { pid, served: false });
     }
     let entries = each::for_each_target(output, targets, async |root: &Path| {
-        Box::pin(sync_index(
+        Box::pin(sync_and_record(
             (&run, root),
             sync,
             background,
@@ -842,7 +850,7 @@ async fn read_worktrees(
     super::update::run_blocking(move || index_management::worktree_states(&folder)).await
 }
 
-/// The line that opens a worktree sync: what builds and where.
+/// The line that opens a worktree sync: what builds and where, or that nothing is to be built.
 fn worktree_header(
     first: &SyncedRepository,
     plan: &[(each::Target, usize, bool)],
@@ -850,6 +858,9 @@ fn worktree_header(
     repositories: &[SyncedRepository],
 ) -> String {
     let building: Vec<_> = plan.iter().filter(|(_, _, skipped)| !skipped).collect();
+    if building.is_empty() {
+        return "Nothing to do: every selected worktree is indexed already".to_owned();
+    }
     let place = if rift_mcp::read_serving(&first.main).is_some() {
         " in the server of "
     } else {
@@ -992,31 +1003,83 @@ fn built_line(
         .value(format!("{:.1} s", elapsed.as_secs_f64()))
 }
 
-/// Runs `build`, a sync of the worktree at `root`, and stores the worktree as indexed when it
-/// succeeds: at the commit and the working tree read before the build started, so that a
-/// commit or an edit made while it runs leaves the worktree to the next sync. Answers what
-/// `build` ended with.
+/// A worktree as it is before a sync, with the number of worktrees its repository keeps
+/// indexed.
+type WorktreeBeforeSync = (index_management::MeasuredWorktree, usize);
+
+/// The worktree at `root` as it is now. `None` where `root` is no worktree: a folder outside
+/// Git, a project in a folder below the worktree's root, and a profile.
 ///
 /// # Errors
-/// Reports a worktree state that cannot be read or stored.
+/// Reports a worktree state or a working tree status that cannot be read.
+async fn worktree_before_sync(root: &Path) -> Result<Option<WorktreeBeforeSync>, RiftError> {
+    let root = root.to_path_buf();
+    super::update::run_blocking(move || {
+        let Some(measured) = index_management::MeasuredWorktree::read(&root)? else {
+            return Ok(None);
+        };
+        let limit = worktree_limit(&root, &index_management::worktree_states(&root)?)?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(Some((measured, limit)))
+    })
+    .await
+}
+
+/// Runs `build`, a sync of the worktree `before` was read from, and stores the worktree as
+/// indexed when it succeeds: at the commit and the working tree `before` holds, so that a
+/// commit or an edit made while the build runs leaves the worktree to the next sync. Answers
+/// what `build` ended with, and why the state could not be stored, if so.
 async fn build_and_record(
-    root: &Path,
-    limit: usize,
+    before: Option<WorktreeBeforeSync>,
     build: impl Future<Output = Result<SyncOutcome, RiftError>>,
-) -> Result<Result<SyncOutcome, RiftError>, RiftError> {
-    let read = root.to_path_buf();
-    let measured =
-        super::update::run_blocking(move || index_management::MeasuredWorktree::read(&read))
-            .await?;
+) -> (Result<SyncOutcome, RiftError>, Option<RiftError>) {
     let result = build.await;
-    if let (Ok(SyncOutcome::Synced { symbols, edges, .. }), Some(measured)) = (&result, measured) {
-        let totals = (*symbols, *edges);
-        super::update::run_blocking(move || {
-            index_management::record_worktree_synced(measured, totals, limit)
-        })
-        .await?;
+    let (Ok(SyncOutcome::Synced { symbols, edges, .. }), Some((measured, limit))) =
+        (&result, before)
+    else {
+        return (result, None);
+    };
+    let totals = (*symbols, *edges);
+    let stored = super::update::run_blocking(move || {
+        index_management::record_worktree_synced(measured, totals, limit)
+    })
+    .await;
+    (result, stored.err())
+}
+
+/// Syncs the index at `root` as [`sync_index`] does and stores the worktree there as indexed,
+/// so that `rift index info` names it as such without a server. The index is built also when
+/// the state cannot be read or stored: a line on stderr and the outcome's `unmarked` say why.
+/// A background sync stores the state in the process that builds.
+async fn sync_and_record(
+    (run, root): (&SyncRun, &Path),
+    sync: (SyncMode, Option<u64>),
+    background: bool,
+    output: &Output,
+    readings: Option<Readings>,
+) -> Result<SyncOutcome, RiftError> {
+    let syncing = Box::pin(sync_index((run, root), sync, background, output, readings));
+    if background {
+        return syncing.await;
     }
-    Ok(result)
+    let (before, unread) = match worktree_before_sync(root).await {
+        Ok(before) => (before, None),
+        Err(error) => (None, Some(error)),
+    };
+    let (mut result, unstored) = build_and_record(before, syncing).await;
+    if let Ok(SyncOutcome::Synced { unmarked, .. }) = &mut result
+        && let Some(error) = unread.or(unstored)
+    {
+        let reason = error.to_string();
+        progress_line(
+            output,
+            &StatusLine::new(Glyph::Warn)
+                .text("The index is built, but its worktree is not marked as indexed: ")
+                .text(reason.as_str()),
+        );
+        *unmarked = Some(reason);
+    }
+    result
 }
 
 /// Syncs the selected worktrees in the foreground, one after another, and reports each:
@@ -1070,7 +1133,6 @@ async fn sync_listed_worktrees(
         {
             progress_line(output, &start_line(&start));
         }
-        let limit = usize::try_from(repositories[*index].limit).unwrap_or(usize::MAX);
         let syncing = Box::pin(sync_index(
             (&run, &target.root),
             sync,
@@ -1078,7 +1140,12 @@ async fn sync_listed_worktrees(
             &stages,
             readings.clone(),
         ));
-        let result = build_and_record(&target.root, limit, syncing).await?;
+        // Read before the build: nobody waits for a build whose state cannot be stored then.
+        let before = worktree_before_sync(&target.root).await?;
+        let (result, unstored) = build_and_record(before, syncing).await;
+        if let Some(error) = unstored {
+            return Err(error);
+        }
         let after = read_worktrees(target.root.clone()).await?;
         let repository = &mut repositories[*index];
         repository.states = after;
@@ -1820,6 +1887,7 @@ async fn served_sync(
         pages,
         revisions: ended.revisions,
         warnings: ended.warnings,
+        unmarked: None,
         elapsed: started.elapsed(),
     })
 }
@@ -2382,7 +2450,7 @@ impl Report for IndexOutcome {
             Self::SyncedProjects(report) => report.lines(),
             Self::SyncedWorktrees(report) => report.lines(),
             Self::CompactedProjects(report) => report.lines(),
-            Self::PrunedAll(report) => report.lines(),
+            Self::PrunedProjects(report) => report.lines(),
         }
     }
 
@@ -2425,7 +2493,7 @@ impl Report for IndexOutcome {
                 detail("bytes before", report.bytes_before),
                 detail("bytes after ", report.bytes_after),
             ],
-            Self::PrunedAll(report) => vec![
+            Self::PrunedProjects(report) => vec![
                 detail("bytes before", report.bytes_before),
                 detail("bytes after ", report.bytes_after),
                 detail("free bytes  ", report.free_bytes),
@@ -2507,6 +2575,7 @@ mod tests {
                 pages: 0,
                 revisions: 0,
                 warnings: Vec::new(),
+                unmarked: None,
                 elapsed: std::time::Duration::ZERO,
             })
         };
@@ -2515,8 +2584,10 @@ mod tests {
             during();
             release.send(()).expect("the build is held");
         };
-        let (result, ()) = tokio::join!(super::build_and_record(root, 16, build), edit);
-        result??;
+        let before = super::worktree_before_sync(root).await?;
+        let ((result, unstored), ()) = tokio::join!(super::build_and_record(before, build), edit);
+        result?;
+        assert!(unstored.is_none(), "{unstored:?}");
         let entry = worktree_states(root)?
             .into_iter()
             .next()
@@ -2886,16 +2957,16 @@ mod tests {
 
     #[test]
     fn prune_takes_its_scope_as_an_option() {
-        for (flags, all) in [(vec![], false), (vec!["--all"], true)] {
+        for (flags, projects) in [(vec![], false), (vec!["--projects"], true)] {
             let parsed = Cli::try_parse_from(["rift", "index", "prune"].into_iter().chain(flags))
                 .expect("prune");
             let Some(CliCommand::Index {
-                command: IndexCommand::Prune { all: parsed_all },
+                command: IndexCommand::Prune { selection },
             }) = parsed.command
             else {
                 panic!("prune command");
             };
-            assert_eq!(parsed_all, all);
+            assert_eq!(selection.projects, projects);
         }
     }
 
@@ -2946,6 +3017,7 @@ mod tests {
             pages: 212,
             revisions: 1,
             warnings: Vec::new(),
+            unmarked: None,
             elapsed: std::time::Duration::from_millis(12_400),
         };
         assert_eq!(

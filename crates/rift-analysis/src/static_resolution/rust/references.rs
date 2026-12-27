@@ -1,5 +1,6 @@
 //! Rust containment, field accesses, overrides, and type uses.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -11,7 +12,6 @@ use rift_syntax::{
     StaticCallee, StaticRustUse, SyntaxSymbol,
 };
 
-use super::receiver_depth::{ReceiverDepth, ReceiverLookup};
 use super::receivers::{ArgumentSite, split_references};
 use super::{
     Namespace, Namespaces, ReadCrate, TableName, inherent_member, is_type_binding,
@@ -997,30 +997,20 @@ impl<'source> Namespaces<'source> {
         member: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        self.receiver_method_at_depth(
-            file,
-            receiver,
-            member,
-            work,
-            ReceiverLookup::default().start(),
-        )
-        .map(|(method, _)| method)
+        self.receiver_method_in_crate(file, receiver, member, work)
+            .map(|(method, _)| method)
     }
 
     /// The method `member` of the value at `receiver`, with the crate that declares it for
     /// the call: the crate of the receiver's owner.
-    pub(super) fn receiver_method_at_depth(
+    pub(super) fn receiver_method_in_crate(
         &self,
         file: &File<'source>,
         receiver: ByteRange,
         member: &str,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
-        if depth.is_spent() {
-            return None;
-        }
-        let type_path = match self.receiver_owner_at_depth(file, receiver, work, depth)? {
+        let type_path = match self.receiver_owner(file, receiver, work)? {
             ReceiverOwner::Target(owner, declared) => {
                 return self
                     .receiver_method_of(
@@ -1030,9 +1020,7 @@ impl<'source> Namespaces<'source> {
                         (owner, member),
                         work,
                     )
-                    .or_else(|| {
-                        self.returned_deref_member(file, receiver, owner, member, work, depth)
-                    })
+                    .or_else(|| self.returned_deref_member(file, receiver, owner, member, work))
                     .map(|method| (method, declared));
             }
             ReceiverOwner::TypePath(type_path) => type_path,
@@ -1087,34 +1075,23 @@ impl<'source> Namespaces<'source> {
         range: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        match self.receiver_owner_at_depth(file, range, work, ReceiverLookup::default().start())? {
+        match self.receiver_owner(file, range, work)? {
             ReceiverOwner::Target(owner, _) => Some(owner),
             ReceiverOwner::TypePath(_) => None,
         }
     }
 
-    pub(super) fn receiver_owner_at_depth(
+    /// Reads the owner of the value at `range`. Each owner it follows from is asked for with
+    /// [`Self::receiver_owner`], which ends this read when it has to wait for one.
+    pub(super) fn read_receiver_owner(
         &self,
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<ReceiverOwner<'source>> {
-        depth.owner(range, || self.read_receiver_owner(file, range, work, depth))
-    }
-
-    fn read_receiver_owner(
-        &self,
-        file: &File<'source>,
-        range: ByteRange,
-        work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
-    ) -> Option<ReceiverOwner<'source>> {
-        if !matches!(
-            self.initializer(file, range),
-            rift_syntax::StaticCallMatch::Missing
-        ) {
-            return self.value_owner(file, range, work, depth.deeper());
+        let call = self.initializer(file, range);
+        if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
+            return self.call_owner(file, call.unique()?, work);
         }
         if let Some((receiver, member)) = file.text(range)?.rsplit_once('.') {
             let receiver = ByteRange {
@@ -1124,7 +1101,7 @@ impl<'source> Namespaces<'source> {
                     .checked_add(u64::try_from(receiver.len()).ok()?)?,
             };
             let ReceiverOwner::Target(target, declared) =
-                self.receiver_owner_at_depth(file, receiver, work, depth.deeper())?
+                self.receiver_owner(file, receiver, work)?
             else {
                 return None;
             };
@@ -1155,11 +1132,9 @@ impl<'source> Namespaces<'source> {
                         }),
                 ),
                 StaticBindingKind::RustValue { initializer } => {
-                    self.value_owner(file, initializer, work, depth.deeper())
+                    self.receiver_owner(file, initializer, work)
                 }
-                StaticBindingKind::Shadow => {
-                    self.closure_parameter_owner(file, binding, work, depth.deeper())
-                }
+                StaticBindingKind::Shadow => self.closure_parameter_owner(file, binding, work),
                 _ => None,
             },
             Binding::Missing if RustKeyword::SelfType.matches(receiver) => self
@@ -1173,41 +1148,30 @@ impl<'source> Namespaces<'source> {
         }
     }
 
-    fn value_owner(
+    /// The owner of the value `call` returns.
+    fn call_owner(
         &self,
         file: &File<'source>,
-        initializer: ByteRange,
+        call: &StaticCall,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<ReceiverOwner<'source>> {
-        if depth.is_spent() {
-            return None;
+        if let Some((owner, declared)) = self.cloned_owner(file, call, work) {
+            return Some(ReceiverOwner::Target(owner, declared));
         }
-        let call = self.initializer(file, initializer);
-        if !matches!(call, rift_syntax::StaticCallMatch::Missing) {
-            let call = call.unique()?;
-            if let Some((owner, declared)) = self.cloned_owner(file, call, work, depth.deeper()) {
-                return Some(ReceiverOwner::Target(owner, declared));
+        let (callable, declared) = self.call_in_crate(file, call, work).or_else(|| {
+            if call.callee != StaticCallee::Unsupported {
+                return None;
             }
-            let (callable, declared) = self
-                .call_in_crate(file, call, work, depth.deeper())
-                .or_else(|| {
-                    if call.callee != rift_syntax::StaticCallee::Unsupported {
-                        return None;
-                    }
-                    self.function_field(file, call.callee_range, work, depth.deeper())
-                })?;
-            // A struct expression or tuple struct constructor makes a value of that struct.
-            if RustSymbolKind::Struct.matches(callable.symbol.kind) {
-                return Some(ReceiverOwner::Target(callable, declared));
-            }
-            // The declared type is read in the crate of the callable; its owner belongs to
-            // the crate that type resolves in.
-            return self.returned(declared, callable).map(|returned| {
-                ReceiverOwner::Target(returned.owner, returned.owner_crate(declared))
-            });
+            self.function_field(file, call.callee_range, work)
+        })?;
+        // A struct expression or tuple struct constructor makes a value of that struct.
+        if RustSymbolKind::Struct.matches(callable.symbol.kind) {
+            return Some(ReceiverOwner::Target(callable, declared));
         }
-        self.receiver_owner_at_depth(file, initializer, work, depth.deeper())
+        // The declared type is read in the crate of the callable; its owner belongs to
+        // the crate that type resolves in.
+        self.returned(declared, callable)
+            .map(|returned| ReceiverOwner::Target(returned.owner, returned.owner_crate(declared)))
     }
 
     /// The owner of a closure parameter passed to a local function: the callee declares
@@ -1221,20 +1185,22 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         binding: &rift_syntax::StaticBinding,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<ReceiverOwner<'source>> {
         let closure = binding.scope;
-        let (call_range, arguments) = file
-            .facts
-            .closure_calls()
+        // The call around a closure is among the last ones that start before it.
+        let calls = file.facts.closure_calls();
+        let before = calls.partition_point(|(call, _)| call.start <= closure.start);
+        let (call_range, arguments) = calls
+            .get(..before)?
             .iter()
+            .rev()
             .find(|(_, arguments)| arguments.contains(&closure))?;
         let index = arguments.iter().position(|argument| *argument == closure)?;
         let offset = usize::try_from(binding.name.start.checked_sub(closure.start)?).ok()?;
         let (parameter, element) = closure_parameter_position(file.text(closure)?, offset)?;
         let call = self.initializer(file, *call_range).unique()?;
         let member = matches!(call.callee, rift_syntax::StaticCallee::Member { .. });
-        let callee = self.call_at_depth(file, call, work, depth)?;
+        let callee = self.call(file, call, work)?;
         if !callee.symbol.kinds.contains(&SymbolKind::Callable) {
             return None;
         }
@@ -1284,7 +1250,7 @@ impl<'source> Namespaces<'source> {
             argument = tuple_element_range(file, argument, element)?;
         }
         let argument = dereferenced(file, super::reference_operand(file, argument)?)?;
-        self.receiver_owner_at_depth(file, argument, work, depth)
+        self.receiver_owner(file, argument, work)
     }
 
     /// `value.clone()` without a local `clone` for the receiver's type: the standard
@@ -1295,8 +1261,9 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         call: &rift_syntax::StaticCall,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
+        const CLONE_CALL: &str = ".clone()";
+
         let rift_syntax::StaticCallee::Member { receiver, member } = call.callee else {
             return None;
         };
@@ -1304,14 +1271,14 @@ impl<'source> Namespaces<'source> {
         if !RustStdName::Clone.matches(file.text(member)?)
             || !written
                 .chars()
+                .rev()
                 .filter(|character| !character.is_whitespace())
-                .collect::<String>()
-                .ends_with(".clone()")
+                .take(CLONE_CALL.len())
+                .eq(CLONE_CALL.chars().rev())
         {
             return None;
         }
-        let ReceiverOwner::Target(owner, declared) =
-            self.receiver_owner_at_depth(file, receiver, work, depth)?
+        let ReceiverOwner::Target(owner, declared) = self.receiver_owner(file, receiver, work)?
         else {
             return None;
         };
@@ -1327,18 +1294,13 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         mut range: ByteRange,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
-        if depth.is_spent() {
-            return None;
-        }
         // Only a captured field expression can supply a function-pointer return.
         // Parenthesized invocation syntax keeps the field's original inner range.
-        for _ in 0..depth.left() {
-            let text = file.text(range)?;
-            if !text.starts_with('(') || !text.ends_with(')') {
-                break;
-            }
+        while file
+            .text(range)
+            .is_some_and(|text| text.starts_with('(') && text.ends_with(')'))
+        {
             range.start = range.start.checked_add(1)?;
             range.end = range.end.checked_sub(1)?;
             let text = file.text(range)?;
@@ -1364,8 +1326,7 @@ impl<'source> Namespaces<'source> {
                 .start
                 .checked_add(u64::try_from(receiver.len()).ok()?)?,
         };
-        let ReceiverOwner::Target(owner, declared) =
-            self.receiver_owner_at_depth(file, receiver, work, depth.deeper())?
+        let ReceiverOwner::Target(owner, declared) = self.receiver_owner(file, receiver, work)?
         else {
             return None;
         };
@@ -1577,6 +1538,14 @@ fn tuple_element_range(file: &File<'_>, range: ByteRange, element: usize) -> Opt
         start += written.len() + 1;
     }
     None
+}
+
+/// What `calls` holds for `call`. The calls are in the order of the source, one around another
+/// before it.
+pub(super) fn call_arguments<T>(calls: &[(ByteRange, T)], call: ByteRange) -> Option<&T> {
+    let order = |range: ByteRange| (range.start, Reverse(range.end));
+    let at = calls.binary_search_by_key(&order(call), |(range, _)| order(*range));
+    calls.get(at.ok()?).map(|(_, arguments)| arguments)
 }
 
 pub(super) fn source_text(source: &str, range: ByteRange) -> Option<&str> {

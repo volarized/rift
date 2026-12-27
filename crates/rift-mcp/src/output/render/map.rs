@@ -9,13 +9,20 @@ use rift_protocol::read::PathPattern;
 use super::facts::{quoted_value, wire_name};
 use super::layout::{Sections, aligned_rows, counted};
 use super::symbol::indented;
+use crate::output::policy::OutputPolicy;
 use crate::output::text::{TextError, TextWriter, visible};
+use crate::skill::USAGE_COUNT_QUERY;
 
 /// How many of the most used symbols the text names. The JSON body holds every symbol.
 const MOST_REFERENCED_SHOWN: usize = 20;
 
-/// Languages, directories, and entry points that help locate a starting point.
-pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), TextError> {
+/// Languages, directories, and entry points that help locate a starting point. `output` is
+/// what the reader gets of this answer: the text alone, or the JSON body as well.
+pub(super) fn answer(
+    out: &mut TextWriter,
+    map: &WorkspaceMap,
+    output: OutputPolicy,
+) -> Result<(), TextError> {
     out.raw_line(0, "workspace map")?;
     let mut older = Vec::new();
     worktree_lines(out, &mut older, map)?;
@@ -53,7 +60,7 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
             sections.entry(0, symbol.as_str())?;
         }
     }
-    most_referenced_lines(&mut sections, map)?;
+    most_referenced_lines(&mut sections, map, output)?;
     if !map.docs.is_empty() {
         sections.open("documentation")?;
         for path in &map.docs {
@@ -97,7 +104,11 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
     Ok(())
 }
 
-fn most_referenced_lines(sections: &mut Sections<'_>, map: &WorkspaceMap) -> Result<(), TextError> {
+fn most_referenced_lines(
+    sections: &mut Sections<'_>,
+    map: &WorkspaceMap,
+    output: OutputPolicy,
+) -> Result<(), TextError> {
     // Ranked by count, so the used symbols come first.
     let used = map.hubs.partition_point(|hub| hub.references > 0);
     if used > 0 {
@@ -113,10 +124,22 @@ fn most_referenced_lines(sections: &mut Sections<'_>, map: &WorkspaceMap) -> Res
             )?;
         }
         if used > MOST_REFERENCED_SHOWN {
-            sections.entry(
-                0,
-                &format!("{} more in the JSON", used - MOST_REFERENCED_SHOWN),
-            )?;
+            match output {
+                OutputPolicy::All => sections.entry(
+                    0,
+                    &format!("{} more in the JSON", used - MOST_REFERENCED_SHOWN),
+                )?,
+                OutputPolicy::Text => {
+                    sections.entry(
+                        0,
+                        &format!(
+                            "{MOST_REFERENCED_SHOWN} of {used} used symbols. Count the usages of \
+                             another with `search`, its address inside `<>`:"
+                        ),
+                    )?;
+                    sections.entry(1, USAGE_COUNT_QUERY)?;
+                }
+            }
         }
     }
     Ok(())

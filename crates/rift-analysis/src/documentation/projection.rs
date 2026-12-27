@@ -227,6 +227,10 @@ impl<'collection> DocumentationLayer<'collection> {
         )
     }
 
+    /// The whole build stays on the calling thread. An index holds its layer in a cell that
+    /// is filled once, and reads that run as jobs of a worker pool wait for it. If the build
+    /// waited for jobs of a pool, its thread could take up such a read meanwhile, and that
+    /// read would wait for the build it interrupts.
     fn build(collections: Vec<HeldCollection<'collection>>) -> Result<Self, RiftError> {
         if u32::try_from(collections.len()).is_err() {
             return errors::analysis::documentation_limit_exceeded()
@@ -767,7 +771,7 @@ fn layer_sources(
                 .map(|source| (source.identity.clone(), position)),
         );
     }
-    sort_by_key(&mut sources);
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
     if sources.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return errors::analysis::documentation_duplicate_source()
             .field("projection.source")
@@ -793,7 +797,7 @@ fn layer_blocks(
                 .map(|(block, found)| (found.identity.clone(), BlockAddress { collection, block })),
         );
     }
-    sort_by_key(&mut blocks);
+    blocks.sort_by(|left, right| left.0.cmp(&right.0));
     if blocks.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return errors::analysis::documentation_identity_invalid()
             .field("projection.block")
@@ -804,57 +808,15 @@ fn layer_blocks(
 
 /// Every ranking identity a layer maps, sorted by identity, in collection order within one
 /// identity, with a repeated block and owner kept once.
-///
-/// Each collection's mappings are derived independently, so with the `parallel` feature
-/// they are derived across the rayon pool and sorted with its stable parallel sort; the
-/// order a lookup answers in is the same either way.
 fn layer_mappings(
     collections: &[HeldCollection<'_>],
 ) -> Result<Vec<(DocumentIdentity, Mapping)>, RiftError> {
-    let derived = derive_mappings(collections)?;
-    let mut mappings = derived.into_iter().flatten().collect::<Vec<_>>();
-    sort_by_key(&mut mappings);
-    Ok(without_repeated_blocks(mappings))
-}
-
-#[cfg(feature = "parallel")]
-fn derive_mappings(
-    collections: &[HeldCollection<'_>],
-) -> Result<Vec<Vec<(DocumentIdentity, Mapping)>>, RiftError> {
-    use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
-
-    collections
-        .par_iter()
-        .enumerate()
-        .map(|(position, held)| collection_mappings(held, collection_position(position)))
-        .collect()
-}
-
-#[cfg(not(feature = "parallel"))]
-fn derive_mappings(
-    collections: &[HeldCollection<'_>],
-) -> Result<Vec<Vec<(DocumentIdentity, Mapping)>>, RiftError> {
-    collections
-        .iter()
-        .enumerate()
-        .map(|(position, held)| collection_mappings(held, collection_position(position)))
-        .collect()
-}
-
-/// A collection's position, which [`DocumentationLayer::build`] checked fits `u32`.
-fn collection_position(position: usize) -> u32 {
-    u32::try_from(position).unwrap_or(u32::MAX)
-}
-
-/// Stable sort on the first member, across the rayon pool with the `parallel` feature.
-fn sort_by_key<K: Ord + Send, V: Send>(entries: &mut [(K, V)]) {
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::slice::ParallelSliceMut;
-        entries.par_sort_by(|left, right| left.0.cmp(&right.0));
+    let mut mappings = Vec::new();
+    for (position, held) in (0_u32..).zip(collections) {
+        mappings.extend(collection_mappings(held, position)?);
     }
-    #[cfg(not(feature = "parallel"))]
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    mappings.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(without_repeated_blocks(mappings))
 }
 
 /// Keeps the first mapping for each identity, block, and owner, in sorted order.

@@ -91,6 +91,14 @@ threads-required = 1
 test-group = 'wide-syntax'
 priority = 10
 
+# Each of these cases indexes two checkouts and repeats the edits that come before its
+# own. Four of them side by side on a native Windows runner come close to the one-minute
+# deadline, so each takes two slots there and two of them run at once.
+[[profile.ci.overrides]]
+platform = { host = "cfg(windows)", target = "cfg(windows)" }
+filter = 'package(=rift-server) & test(/^overlay_comparison::a_shared_store_follows_(the_edits_of_)?(rust|angular)_/)'
+threads-required = 2
+
 [profile.ci.junit]
 path = "junit.xml"
 

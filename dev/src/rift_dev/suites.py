@@ -227,7 +227,7 @@ def unit_report() -> None:
 class TestGroup(StrEnum):
     """Tests that run together under one time limit: those of its workspace packages.
 
-    The four `overlay` groups run a part of the tests of a package `server` holds, and
+    The five `overlay` groups run a part of the tests of a package `server` holds, and
     `server` the rest. `analysis-edits` and `analysis-modules` run a part of the tests of
     two packages `analysis` holds, and `analysis` the rest.
     """
@@ -239,6 +239,7 @@ class TestGroup(StrEnum):
     CLI = "cli"
     SERVER = "server"
     OVERLAY_RUST_ANGULAR = "overlay-rust-angular"
+    OVERLAY_RUST_ANGULAR_CHECKOUTS = "overlay-rust-angular-checkouts"
     OVERLAY_PYTHON = "overlay-python"
     OVERLAY_TYPESCRIPT = "overlay-typescript"
     OVERLAY_MANIFESTS = "overlay-manifests"
@@ -255,11 +256,13 @@ GROUP_PACKAGES: dict[TestGroup, tuple[str, ...]] = {
 }
 
 # The comparisons of an index laid over another one with a whole build take more than
-# twice the time of the other tests of `server` together. Four groups share them, one
-# with the edits of manifests and three with the others by language, so that no group runs
-# all of them. `server` runs what `OVERLAY_TESTS` leaves out, and `overlay-rust-angular`
-# what the other three leave of it, so a test added or renamed there still runs in exactly
-# one of the five.
+# twice the time of the other tests of `server` together. Five groups share them, one
+# with the edits of manifests and four with the others by language, so that no group runs
+# all of them. Rust and Angular have two of the four: `overlay-rust-angular-checkouts` has
+# the reads of both checkouts and of the whole builds, and `overlay-rust-angular` what the
+# other four leave, above all the store the checkouts share. `server` runs what
+# `OVERLAY_TESTS` leaves out, so a test added or renamed there still runs in exactly one of
+# the six.
 OVERLAY_PACKAGE = "rift-server"
 OVERLAY_TESTS = f"package(={OVERLAY_PACKAGE}) and test(/^overlay_comparison::/)"
 MANIFEST_TESTS = "test(/^overlay_comparison::manifests::/)"
@@ -268,8 +271,13 @@ LANGUAGE_TESTS = f"{OVERLAY_TESTS} and not {MANIFEST_TESTS}"
 # exports of a function are TypeScript.
 PYTHON_TESTS = "test(/python|large_files|rows_that_read_alike/)"
 TYPESCRIPT_TESTS = "test(/typescript|every_export/)"
+RUST_ANGULAR_TESTS = (
+    f"{LANGUAGE_TESTS} and not {PYTHON_TESTS} and not {TYPESCRIPT_TESTS}"
+)
+CHECKOUT_TESTS = "test(/::(rust|angular)_checkouts_|::a_whole_build_/)"
 OVERLAY_FILTERS: dict[TestGroup, str] = {
-    TestGroup.OVERLAY_RUST_ANGULAR: f"{LANGUAGE_TESTS} and not {PYTHON_TESTS} and not {TYPESCRIPT_TESTS}",
+    TestGroup.OVERLAY_RUST_ANGULAR: f"{RUST_ANGULAR_TESTS} and not {CHECKOUT_TESTS}",
+    TestGroup.OVERLAY_RUST_ANGULAR_CHECKOUTS: f"{RUST_ANGULAR_TESTS} and {CHECKOUT_TESTS}",
     TestGroup.OVERLAY_PYTHON: f"{LANGUAGE_TESTS} and {PYTHON_TESTS}",
     TestGroup.OVERLAY_TYPESCRIPT: f"{LANGUAGE_TESTS} and {TYPESCRIPT_TESTS} and not {PYTHON_TESTS}",
     TestGroup.OVERLAY_MANIFESTS: f"{OVERLAY_TESTS} and {MANIFEST_TESTS}",
@@ -327,7 +335,10 @@ JOB_GROUPS: dict[TestJob, tuple[TestGroup, ...]] = {
     ),
     TestJob.CLI: (TestGroup.CLI,),
     TestJob.SERVER: (TestGroup.SERVER,),
-    TestJob.OVERLAY_RUST_ANGULAR: (TestGroup.OVERLAY_RUST_ANGULAR,),
+    TestJob.OVERLAY_RUST_ANGULAR: (
+        TestGroup.OVERLAY_RUST_ANGULAR,
+        TestGroup.OVERLAY_RUST_ANGULAR_CHECKOUTS,
+    ),
     TestJob.OVERLAY_PYTHON_TYPESCRIPT: (
         TestGroup.OVERLAY_PYTHON,
         TestGroup.OVERLAY_TYPESCRIPT,
@@ -341,7 +352,7 @@ def group_packages(group: TestGroup, workspace: Sequence[str]) -> list[str]:
 
     >>> workspace = ["rift", "rift-analysis", "rift-index", "rift-mcp", "rift-ranking", "rift-search", "rift-server", "rift-syntax", "xtask"]
     >>> [group_packages(group, workspace) for group in TestGroup]
-    [['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift-analysis', 'rift-syntax'], ['rift-analysis'], ['rift', 'rift-index'], ['rift-server', 'xtask'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server']]
+    [['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift-analysis', 'rift-syntax'], ['rift-analysis'], ['rift', 'rift-index'], ['rift-server', 'xtask'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server']]
     >>> group_packages(TestGroup.CLI, ["rift-mcp"])
     Traceback (most recent call last):
     ...

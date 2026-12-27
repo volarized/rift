@@ -22,6 +22,7 @@ mod walk;
 use rift_protocol::error::ErrorData;
 use rift_protocol::search::SearchResult;
 
+use super::policy::OutputPolicy;
 use super::text::{TextError, TextWriter};
 use super::warnings::record_warnings;
 use layout::Page;
@@ -179,7 +180,16 @@ impl Render for ErrorData {
 
 impl Render for rift_protocol::map::WorkspaceMap {
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        map::answer(out, self)
+        map::answer(out, self, OutputPolicy::All)
+    }
+}
+
+/// The workspace map for a reader that gets its text alone, with no JSON body beside it.
+pub(crate) struct MapText<'map>(pub(crate) &'map rift_protocol::map::WorkspaceMap);
+
+impl Render for MapText<'_> {
+    fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
+        map::answer(out, self.0, OutputPolicy::Text)
     }
 }
 
@@ -262,7 +272,6 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
         let (from, to) = self.endpoints();
         let (from, to) = (flow::endpoint(from), flow::endpoint(to));
         let context = layout::context_label(self.context());
-        let no_flow = format!("no flow from {from} to {to}");
         match self {
             FlowsToolResult::Unavailable { reason, .. } => {
                 layout::element(out, &format!("flows from {from} to {to}"), &context)?;
@@ -270,13 +279,15 @@ impl Render for rift_protocol::mcp_flows::FlowsToolResult {
             }
             FlowsToolResult::Flows {
                 flows,
+                total,
                 page,
                 pages,
                 several_targets,
                 ..
             } => {
                 if flows.is_empty() {
-                    flow::no_flow(out, &no_flow, &context)?;
+                    let head = flow::no_flow((&from, &to), *total, (*page, *pages));
+                    layout::empty_element(out, &head, &context)?;
                     if !several_targets.is_empty() {
                         out.blank_line()?;
                         flow::several_targets(out, several_targets)?;

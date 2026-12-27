@@ -99,6 +99,39 @@ tokio::task_local! {
 struct CallRoute {
     forwarded_by: Option<Arc<Path>>,
     route: WorktreeRoute,
+    projects: ProjectRoutes,
+}
+
+/// The projects and profiles of the repository a call reads, each by the root of the proxy
+/// that forwards to it: the route to its folder in the worktree the call names, or why that
+/// worktree has none. One that is read from its own root is not among them, as is a project of
+/// another repository.
+type ProjectRoutes = Vec<(Arc<Path>, Result<WorktreeRoute, RiftError>)>;
+
+/// A project or profile, to be found in the worktree a call names.
+struct RegisteredFolder {
+    /// The root of the proxy that forwards to it.
+    root: Arc<Path>,
+    /// The root of the project, which is the served one for a profile of that.
+    project: Arc<Path>,
+    profile: Option<String>,
+}
+
+impl CallRoute {
+    /// The route of the proxy at `root`; `None` when it reads its own root.
+    ///
+    /// # Errors
+    /// Returns why the worktree the call names has no folder for that proxy.
+    fn of(&self, root: &Arc<Path>) -> Result<Option<WorktreeRoute>, RiftError> {
+        if self.forwarded_by.as_ref() == Some(root) {
+            return Ok(Some(self.route.clone()));
+        }
+        self.projects
+            .iter()
+            .find(|(project, _)| project == root)
+            .map(|(_, route)| route.clone())
+            .transpose()
+    }
 }
 
 /// The experimental capability under which Codex sends its sandbox state, with its working
@@ -140,8 +173,8 @@ fn client_working_folder(meta: &serde_json::Map<String, serde_json::Value>) -> O
         })
 }
 
-/// The route to the root `context` names in the repository that holds `start`: the root of
-/// its profile inside the worktree it names, or that worktree's root, with the name of the
+/// The route to the root `context` names for the project at `start`: the root of its profile
+/// inside the worktree it names, or the project's folder there, with the name of the
 /// profile.
 ///
 /// # Errors
@@ -152,19 +185,75 @@ async fn context_route(
     start: &Path,
     context: rift_protocol::context::ReadContext,
 ) -> Result<(WorktreeRoute, Option<String>), RiftError> {
+    context_routes(start, context, Vec::new())
+        .await
+        .map(|(route, profile, _)| (route, profile))
+}
+
+/// Whether `error` says that a worktree does not have a project or profile.
+fn names_absence(error: &RiftError) -> bool {
+    [
+        errors::server::context_project_folder_missing::SLUG,
+        errors::server::context_profile_unknown::SLUG,
+    ]
+    .contains(&error.slug())
+}
+
+/// The route of [`context_route`], with the route to each of `registered` in the worktree
+/// `context` names. Under a commit, one that this worktree does not have reads the commit from
+/// its registered folder.
+///
+/// # Errors
+/// Returns the refusal of [`context_route`].
+async fn context_routes(
+    start: &Path,
+    context: rift_protocol::context::ReadContext,
+    registered: Vec<RegisteredFolder>,
+) -> Result<(WorktreeRoute, Option<String>, ProjectRoutes), RiftError> {
     let start = start.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let resolved = crate::context::resolve_context(&start, &context)?;
-        match resolved.profile() {
-            Some(profile) => Ok((
+        let (route, profile) = match resolved.profile() {
+            Some(profile) => (
                 WorktreeRoute::for_root(&profile.root)?,
                 Some(profile.name.clone()),
-            )),
-            None => Ok((WorktreeRoute::for_root(resolved.worktree().root())?, None)),
-        }
+            ),
+            None => (WorktreeRoute::for_root(resolved.folder())?, None),
+        };
+        let commit = matches!(resolved.reads(), crate::context::ContextReads::Commit(_));
+        let projects = registered
+            .into_iter()
+            .filter_map(|folder| {
+                let found = resolved.folder_of(&folder.project, folder.profile.as_deref());
+                let found = found.transpose()?;
+                if commit && found.as_ref().is_err_and(names_absence) {
+                    return None;
+                }
+                let route = found.and_then(|root| WorktreeRoute::for_root(&root));
+                Some((folder.root, route))
+            })
+            .collect();
+        Ok((route, profile, projects))
     })
     .await
     .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?
+}
+
+/// Accepts a read that names no worktree of the repository that holds `root` when that
+/// repository has one checkout.
+///
+/// # Errors
+/// Returns `context_required` with one row per worktree when it has several, and
+/// `proxy_task_failed` when the lookup does not finish.
+async fn one_checkout(root: Arc<Path>) -> Result<(), RiftError> {
+    let worktrees =
+        tokio::task::spawn_blocking(move || crate::context::AddressWorktrees::of(&root))
+            .await
+            .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?;
+    match worktrees {
+        Some(worktrees) => Err(worktrees.context_required()),
+        None => Ok(()),
+    }
 }
 
 /// `request` with the registered project taken out of its `context` string: the backend
@@ -245,6 +334,20 @@ fn served_registrations(
     let configuration = rift_server::load_configuration(root)?;
     projects::Registrations::accept(root, &configuration.projects, &[], home)?
         .with_profiles(root, &configuration)
+}
+
+/// Refuses the `[projects]` entry `entry`, a name and its path, of the project at `root` when
+/// a proxy started there would refuse its folder.
+///
+/// # Errors
+///
+/// Returns the refusal of a path that names no folder, or the project's own folder.
+pub(crate) fn accept_project(
+    root: &Path,
+    entry: (&str, &str),
+    home: Option<&Path>,
+) -> Result<(), RiftError> {
+    projects::accept_entry(root, entry, home)
 }
 
 /// The indexes a proxy started at `root` serves besides `root` itself, as what each
@@ -590,54 +693,34 @@ impl RiftProxy {
     /// A context that names a profile routes the profile's backend to that profile's root
     /// inside the named worktree; one without a profile routes this proxy to the worktree.
     /// A context that names a registered project resolves its worktree, revision and
-    /// profile in that project's repository and routes that project's backend.
+    /// profile in that project's repository and routes that project's backend. Every other
+    /// project and profile of the same repository is routed to its folder in that worktree.
     ///
-    /// A call without context that reads code takes the worktree holding the working folder
-    /// the client sends in `meta`, and carries it as its context from here on; a folder
-    /// outside every checkout is ignored.
+    /// A context that needs a worktree and names none takes the one [`Self::name_worktrees`]
+    /// finds, and the call carries it from here on.
     ///
     /// # Errors
-    /// Returns `context_required` with one row per worktree for a call that reads code and
-    /// names no context in a repository with several checkouts, `context_project_unknown`
-    /// with one row per registered project for a project no registration names, and the
-    /// refusal of [`context_route`] for a context the repository cannot resolve.
+    /// Returns the refusal of [`Self::name_worktrees`], `context_project_unknown` with one
+    /// row per registered project for a project no registration names, and the refusal of
+    /// [`context_route`] for a context the repository cannot resolve.
     async fn call_route(
         &self,
         request: &mut CallToolRequestParams,
         meta: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Option<CallRoute>, RiftError> {
+        self.name_worktrees(request, meta).await?;
         let Some(serde_json::Value::String(value)) = request
             .arguments
             .as_ref()
             .and_then(|arguments| arguments.get("context"))
         else {
-            if !crate::schema::tool_takes_context(&request.name) {
-                return Ok(None);
-            }
-            if let Some((context, route)) = self.client_folder_route(meta).await {
-                request
-                    .arguments
-                    .get_or_insert_default()
-                    .insert("context".to_owned(), serde_json::Value::String(context));
-                return Ok(Some(CallRoute {
-                    forwarded_by: Some(Arc::clone(&self.root)),
-                    route,
-                }));
-            }
-            let root = Arc::clone(&self.root);
-            let worktrees =
-                tokio::task::spawn_blocking(move || crate::context::AddressWorktrees::of(&root))
-                    .await
-                    .map_err(|error| errors::mcp::proxy_task_failed().source(error).error())?;
-            return match worktrees {
-                Some(worktrees) => Err(worktrees.context_required()),
-                None => Ok(None),
-            };
+            return Ok(None);
         };
         let context = rift_protocol::context::ReadContext::parse(value)?;
         let start = self.context_start(&context)?;
         let project = context.project().map(str::to_owned);
-        let (route, profile) = context_route(&start, context.without_project()).await?;
+        let (route, profile, projects) =
+            context_routes(&start, context.without_project(), self.registered_folders()).await?;
         let key = match (project, profile) {
             (None, None) => None,
             (None, Some(name)) => Some(identity::profile_key(&name)),
@@ -654,7 +737,72 @@ impl RiftProxy {
         Ok(Some(CallRoute {
             forwarded_by,
             route,
+            projects,
         }))
+    }
+
+    /// The served project with every registered project and profile this proxy forwards to;
+    /// none when it is the only one, whose route the context gives.
+    fn registered_folders(&self) -> Vec<RegisteredFolder> {
+        if self.backends.is_empty() {
+            return Vec::new();
+        }
+        let registered = self.backends.iter().filter_map(|(key, backend)| {
+            let (project, profile) = identity::backend_context_owner(key);
+            let project = match project {
+                Some(name) => Arc::from(self.registrations.project_root(&name)?),
+                None => Arc::clone(&self.root),
+            };
+            Some(RegisteredFolder {
+                root: Arc::clone(&backend.root),
+                project,
+                profile,
+            })
+        });
+        let served = RegisteredFolder {
+            root: Arc::clone(&self.root),
+            project: Arc::clone(&self.root),
+            profile: None,
+        };
+        std::iter::once(served).chain(registered).collect()
+    }
+
+    /// Names the worktree of each context of `request` that needs one and names none, a
+    /// context left out included: the worktree holding the working folder the client sends in
+    /// `meta`. A folder outside every checkout is ignored, and a context that names a
+    /// registered project takes no folder of this repository. A search under a package
+    /// without a folder stays as it is, and its query decides whether it needs a worktree.
+    ///
+    /// # Errors
+    /// Returns `context_required` with one row per worktree for a context that still names
+    /// none in a repository with several checkouts, and `context_project_unknown` with one
+    /// row per registered project for a project no registration names.
+    async fn name_worktrees(
+        &self,
+        request: &mut CallToolRequestParams,
+        meta: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), RiftError> {
+        let contexts =
+            crate::schema::contexts_without_worktree(&request.name, request.arguments.as_ref());
+        if contexts.is_empty() {
+            return Ok(());
+        }
+        let folder = self.client_worktree(meta).await;
+        for unnamed in contexts {
+            let own = unnamed.context.project().is_none();
+            let Some(folder) = folder.as_ref().filter(|_| own) else {
+                if unnamed.required {
+                    one_checkout(self.context_start(&unnamed.context)?).await?;
+                }
+                continue;
+            };
+            let named = unnamed.context.with_worktree(folder.clone());
+            request.arguments.get_or_insert_default().insert(
+                unnamed.argument.to_owned(),
+                serde_json::Value::String(named.value()),
+            );
+        }
+        Ok(())
     }
 
     /// The folder whose repository resolves `context`: the root of the registered project
@@ -686,27 +834,27 @@ impl RiftProxy {
             .ok_or_else(|| {
                 errors::server::context_project_unknown()
                     .project(project)
-                    .projects(self.registrations.project_rows())
+                    .projects(self.registrations.listed_projects())
                     .error()
             })
     }
 
-    /// The context and route of the worktree that holds the working folder the client sends
-    /// in `meta`, resolved through symlinks; `None` without a folder, or for one outside
+    /// The worktree that holds the working folder the client sends in `meta`, resolved
+    /// through symlinks and named by that folder; `None` without a folder, or for one outside
     /// every checkout of this repository.
-    async fn client_folder_route(
+    async fn client_worktree(
         &self,
         meta: &serde_json::Map<String, serde_json::Value>,
-    ) -> Option<(String, WorktreeRoute)> {
+    ) -> Option<rift_protocol::context::Worktree> {
         let folder = client_working_folder(meta)?
             .into_os_string()
             .into_string()
             .ok()?;
-        let context = rift_protocol::context::ReadContext::default()
-            .with_worktree(rift_protocol::context::Worktree::Path(folder));
-        let value = context.value();
-        let (route, _no_profile) = context_route(&self.root, context).await.ok()?;
-        Some((value, route))
+        let worktree = rift_protocol::context::Worktree::Path(folder);
+        let context =
+            rift_protocol::context::ReadContext::default().with_worktree(worktree.clone());
+        let _route = context_route(&self.root, context).await.ok()?;
+        Some(worktree)
     }
 
     /// Reads one `tools/call` through the route its tool and selectors name.
@@ -721,16 +869,43 @@ impl RiftProxy {
         backend.forward_read(without_context_project(request)).await
     }
 
-    /// `request`, carrying the route of the call being served when this proxy is the one
-    /// the route names: the primary project for a worktree, the profile's backend for a
-    /// profile. A registered project reads its own root.
-    fn routed(&self, mut request: ClientRequest) -> ClientRequest {
-        let _outside_a_call = CALL_ROUTE.try_with(|call| {
-            if call.forwarded_by.as_ref() == Some(&self.root) {
-                request.extensions_mut().insert(call.route.clone());
-            }
-        });
-        request
+    /// The route this proxy takes for the call being served; `None` when it reads its own
+    /// root, as it does outside a call and for a project of another repository.
+    ///
+    /// # Errors
+    /// Returns why the worktree the call names has no folder for the project or profile this
+    /// proxy forwards to.
+    fn own_route(&self) -> Result<Option<WorktreeRoute>, RiftError> {
+        CALL_ROUTE
+            .try_with(|call| call.of(&self.root))
+            .unwrap_or(Ok(None))
+    }
+
+    /// Whether the worktree the call being served names lacks the project or profile this
+    /// proxy forwards to, so a search of every scope finds nothing there.
+    fn is_absent(&self) -> bool {
+        self.own_route().is_err_and(|error| names_absence(&error))
+    }
+
+    /// `request`, carrying the route this proxy takes for the call being served.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`Self::own_route`].
+    fn routed(&self, mut request: ClientRequest) -> Result<ClientRequest, RiftError> {
+        if let Some(route) = self.own_route()? {
+            request.extensions_mut().insert(route);
+        }
+        Ok(request)
+    }
+
+    /// The root this connection reads for the call being served: the folder of the worktree or
+    /// profile the call routes it to, or else the accepted root of its project.
+    fn call_root(&self) -> Option<Arc<Path>> {
+        self.own_route()
+            .ok()
+            .flatten()
+            .and_then(|route| route.root().map(Arc::from))
+            .or_else(|| self.accepted_root.clone())
     }
 
     fn call_backend(&self, request: &CallToolRequestParams) -> Result<&Self, RiftError> {
@@ -948,7 +1123,7 @@ impl RiftProxy {
         request: ClientRequest,
         answer: fn(ServerResult) -> Option<Value>,
     ) -> Result<Result<Value, ErrorData>, RiftError> {
-        let request = self.routed(request);
+        let request = self.routed(request)?;
         let (peer, generation) = self.leased_peer(None).await?;
         let failure = match self.answered(&peer, request.clone()).await? {
             Ok(result) => return answered_as(self.named(result), answer).map(Ok),
@@ -1860,6 +2035,25 @@ async fn connect_recorded_with_root(
     }
 }
 
+/// The answer of a tool call this proxy refused with `error`.
+///
+/// A call that fails for what it asks, or for the configuration of what it selects, completes
+/// as a tool result with `isError`, as a server would answer it: the caller reads the reason
+/// there. A proxy that cannot reach its server answers a protocol error.
+fn refused_call(error: RiftError, phase: wire::ErrorPhase) -> Result<CallToolResponse, ErrorData> {
+    let failure = error.mcp();
+    let classified = failure.wire_error(phase);
+    let asked_for = matches!(
+        classified.code,
+        wire::ErrorCode::ConfigurationInvalid | wire::ErrorCode::CapabilityUnavailable
+    );
+    if asked_for || classified.retry == wire::RetryDirective::Never {
+        failure.tool_failure(phase).into_call_tool_result()
+    } else {
+        Err(failure.tool_error(phase))
+    }
+}
+
 /// Whether a forward failure means the held upstream connection is gone.
 fn transport_failed(error: &ServiceError) -> bool {
     matches!(
@@ -2097,10 +2291,9 @@ impl ServerHandler for RiftProxy {
                 if let Err(error) = &registered {
                     operation.record("error.type", error.slug().as_str());
                 }
-                let result = registered
-                    .map_err(|error| error.mcp().tool_error(phase))
-                    .and_then(std::convert::identity);
-                rift_tracing::debug!(is_error = result.is_err(), "tool forward completed");
+                let result = registered.unwrap_or_else(|error| refused_call(error, phase));
+                let failed = Ending::of_tool_call(&result) != Ending::Answered;
+                rift_tracing::debug!(is_error = failed, "tool forward completed");
                 result
             }))
             .await;
@@ -2899,7 +3092,7 @@ mod tests {
         }
         let routed = CALL_ROUTE
             .scope(route.clone(), async { proxy.routed(forwarded()) })
-            .await;
+            .await?;
         assert_eq!(
             routed.extensions().get::<WorktreeRoute>(),
             Some(&WorktreeRoute::for_root(&agent)?)
@@ -2908,11 +3101,11 @@ mod tests {
         project.root = Arc::from(linked_parent.path());
         let unrouted = CALL_ROUTE
             .scope(route, async { project.routed(forwarded()) })
-            .await;
+            .await?;
         assert_eq!(unrouted.extensions().get::<WorktreeRoute>(), None);
         assert_eq!(
             proxy
-                .routed(forwarded())
+                .routed(forwarded())?
                 .extensions()
                 .get::<WorktreeRoute>(),
             None
@@ -3034,7 +3227,7 @@ mod tests {
 
     /// With one checkout a call without context reads it; once a linked worktree exists the
     /// same call is refused with one row per worktree, by Git worktree name and absolute
-    /// folder.
+    /// folder, and so is a change without sides.
     #[tokio::test]
     async fn a_call_without_context_names_every_worktree_once_there_are_two() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -3052,12 +3245,10 @@ mod tests {
                     .unwrap_or_default(),
             )
         };
-        assert!(
-            proxy
-                .call_route(&mut call("symbols"), &no_meta)
-                .await?
-                .is_none()
-        );
+        for tool in ["symbols", "change"] {
+            let route = proxy.call_route(&mut call(tool), &no_meta).await?;
+            assert!(route.is_none(), "{tool}");
+        }
 
         let linked_parent = tempfile::tempdir()?;
         let agent = linked_parent.path().join("agent-a");
@@ -3092,12 +3283,400 @@ mod tests {
                  context: worktree=agent-a  | {agent_folder:<width$}  | feat/toml-errors"
             )
         );
-        assert!(
-            proxy
-                .call_route(&mut call("change"), &no_meta)
+        let change = proxy
+            .call_route(&mut call("change"), &no_meta)
+            .await
+            .err()
+            .ok_or("a change without sides is refused")?;
+        assert_eq!(change.slug().as_str(), "rift.server.context_required");
+        assert_eq!(change.message(), refused.message());
+        Ok(())
+    }
+
+    /// A repository on the branch `main` with one linked worktree `agent-a` on `feat/agent`,
+    /// as the folder that keeps both alive and the two roots.
+    fn two_checkouts() -> TestResult<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
+        let directory = tempfile::tempdir()?;
+        let main = directory.path().canonicalize()?.join("main");
+        std::fs::create_dir(&main)?;
+        rift_history::fixture::init(&main);
+        std::fs::write(main.join("lib.rs"), "pub fn amber() {}\n")?;
+        rift_history::fixture::commit_all(&main, "add library");
+        let agent = main.join(".claude/worktrees/agent-a");
+        let folder = agent.to_str().ok_or("temporary path is UTF-8")?;
+        rift_history::fixture::git(
+            &main,
+            &["worktree", "add", "-q", "-b", "feat/agent", folder, "HEAD"],
+        );
+        Ok((directory, main, agent))
+    }
+
+    /// The call of `tool` with `arguments`, as a client sends it.
+    fn tool_call(tool: &'static str, arguments: &serde_json::Value) -> CallToolRequestParams {
+        CallToolRequestParams::new(tool)
+            .with_arguments(arguments.as_object().cloned().unwrap_or_default())
+    }
+
+    /// With two checkouts a call that reads what each worktree has for itself names its
+    /// worktree: live files, staged files and `HEAD`. A branch reads the same commit in each.
+    /// Every tool follows this rule, and so does each side of a change.
+    #[tokio::test]
+    async fn a_call_names_its_worktree_unless_each_one_reads_the_same() -> TestResult {
+        use super::WorktreeRoute;
+
+        let (_directory, main, agent) = two_checkouts()?;
+        let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        let no_meta = serde_json::Map::new();
+        let mut refused = Vec::new();
+        for tool in ["edges", "flows", "search", "sources", "symbols"] {
+            for context in [
+                "",
+                "revision=HEAD",
+                "revision=HEAD~1",
+                "revision=@",
+                "staged=true",
+            ] {
+                refused.push((tool, json!({"context": context})));
+            }
+            for (context, folder) in [
+                ("revision=main", &main),
+                ("worktree=agent-a&revision=HEAD", &agent),
+            ] {
+                let route = proxy
+                    .call_route(&mut tool_call(tool, &json!({"context": context})), &no_meta)
+                    .await?
+                    .ok_or("a context string names a route")?;
+                let expected = WorktreeRoute::for_root(folder)?;
+                assert_eq!(route.route, expected, "{tool} {context}");
+            }
+        }
+        for sides in [
+            json!({"from": "revision=main"}),
+            json!({"from": "worktree=."}),
+            json!({"from": "worktree=.", "to": "revision=HEAD"}),
+            json!({"from": "staged=true", "to": "worktree=."}),
+        ] {
+            refused.push(("change", sides));
+        }
+        for (tool, arguments) in refused {
+            let refusal = proxy
+                .call_route(&mut tool_call(tool, &arguments), &no_meta)
+                .await
+                .err()
+                .ok_or_else(|| format!("{tool} {arguments} names no worktree"))?;
+            assert_eq!(
+                refusal.slug().as_str(),
+                "rift.server.context_required",
+                "{tool} {arguments}"
+            );
+        }
+        for named in [
+            json!({"from": "worktree=.&revision=HEAD", "to": "worktree=agent-a"}),
+            json!({"from": "revision=main", "to": "worktree=agent-a"}),
+            json!({"from": "revision=main", "to": "revision=feat/agent"}),
+        ] {
+            let mut request = tool_call("change", &named);
+            assert!(proxy.call_route(&mut request, &no_meta).await?.is_none());
+            assert_eq!(request.arguments.as_ref(), named.as_object());
+        }
+        Ok(())
+    }
+
+    /// The working folder Codex sends stands for the worktree of each context that needs one
+    /// and names none, and keeps its revision; a branch stays as it is.
+    #[tokio::test]
+    async fn a_codex_folder_names_the_worktree_of_each_context_that_needs_one() -> TestResult {
+        let (_directory, main, agent) = two_checkouts()?;
+        let cwd = reqwest::Url::from_directory_path(&agent)
+            .map_err(|()| "an absolute folder is a file URI")?
+            .to_string();
+        let meta = json!({"codex/sandbox-state-meta": {"sandboxCwd": cwd}})
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let proxy = RiftProxy::new(&main, test_identity(), OutputPolicy::default());
+        for (tool, written, read) in [
+            (
+                "symbols",
+                json!({"context": "revision=HEAD"}),
+                vec![("context", "worktree=agent-a&revision=HEAD")],
+            ),
+            (
+                "symbols",
+                json!({"context": "revision=main"}),
+                vec![("context", "worktree=.&revision=main")],
+            ),
+            (
+                "symbols",
+                json!({"context": "staged=true"}),
+                vec![("context", "worktree=agent-a&staged=true")],
+            ),
+            (
+                "search",
+                json!({"context": "package=pkg:cargo/serde@1.0.228"}),
+                vec![(
+                    "context",
+                    "worktree=agent-a&package=pkg:cargo/serde@1.0.228",
+                )],
+            ),
+            (
+                "symbols",
+                json!({"context": "package=pkg:cargo/serde@1.0.228"}),
+                vec![("context", "worktree=.&package=pkg:cargo/serde@1.0.228")],
+            ),
+            (
+                "change",
+                json!({}),
+                vec![("from", "worktree=agent-a"), ("to", "worktree=agent-a")],
+            ),
+            (
+                "change",
+                json!({"from": "revision=HEAD", "to": "revision=main"}),
+                vec![
+                    ("from", "worktree=agent-a&revision=HEAD"),
+                    ("to", "worktree=.&revision=main"),
+                ],
+            ),
+        ] {
+            let mut request = tool_call(tool, &written);
+            let _route = proxy.call_route(&mut request, &meta).await?;
+            let arguments = request.arguments.ok_or("the call keeps its arguments")?;
+            for (argument, value) in read {
+                let context = arguments[argument].as_str().ok_or("a context string")?;
+                let resolved = crate::context::resolve_context(
+                    &main,
+                    &rift_protocol::context::ReadContext::parse(context)?,
+                )?;
+                assert_eq!(resolved.context().value(), value, "{tool} {written}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The rule for a registered project follows that project's own checkouts: with two, its
+    /// live files and its `HEAD` need a worktree and its branch does not.
+    #[tokio::test]
+    async fn a_project_context_names_a_worktree_of_a_project_with_two() -> TestResult {
+        let primary = tempfile::tempdir()?;
+        let root = primary.path().canonicalize()?;
+        let (_directory, sample, _agent) = two_checkouts()?;
+        let mut projects = rift_protocol::configuration::ProjectsConfiguration::default();
+        projects.insert("sample".to_owned(), sample.to_string_lossy().into_owned());
+        let registrations = super::projects::Registrations::accept(&root, &projects, &[], None)?;
+        let proxy = RiftProxy::with_configuration(
+            &root,
+            test_identity(),
+            OutputPolicy::All,
+            &rift_protocol::configuration::ServerConfiguration::default(),
+            registrations,
+        );
+        let no_meta = serde_json::Map::new();
+        for (tool, arguments) in [
+            ("symbols", json!({"context": "project=sample"})),
+            (
+                "symbols",
+                json!({"context": "project=sample&revision=HEAD"}),
+            ),
+            ("change", json!({"from": "project=sample&revision=main"})),
+        ] {
+            let refusal = proxy
+                .call_route(&mut tool_call(tool, &arguments), &no_meta)
+                .await
+                .err()
+                .ok_or_else(|| format!("{tool} {arguments} names no worktree"))?;
+            assert_eq!(
+                refusal.slug().as_str(),
+                "rift.server.context_required",
+                "{tool} {arguments}"
+            );
+        }
+        let branch = json!({"context": "project=sample&revision=main"});
+        let route = proxy
+            .call_route(&mut tool_call("symbols", &branch), &no_meta)
+            .await?
+            .ok_or("a branch of the project names a route")?;
+        assert_eq!(route.route, super::WorktreeRoute::for_root(&sample)?);
+        let agent = json!({
+            "from": "project=sample&worktree=.",
+            "to": "project=sample&worktree=agent-a",
+        });
+        let route = proxy
+            .call_route(&mut tool_call("change", &agent), &no_meta)
+            .await?;
+        assert!(route.is_none());
+        Ok(())
+    }
+
+    /// A registered project below the root of its repository is read from its own folder, in
+    /// each checkout a context names.
+    #[tokio::test]
+    async fn a_project_inside_a_repository_routes_to_its_folder_in_each_checkout() -> TestResult {
+        let primary = tempfile::tempdir()?;
+        let root = primary.path().canonicalize()?;
+        let (_directory, main, agent) = two_checkouts()?;
+        let below = std::path::Path::new("packages").join("web");
+        for checkout in [&main, &agent] {
+            std::fs::create_dir_all(checkout.join(&below))?;
+        }
+        let mut projects = rift_protocol::configuration::ProjectsConfiguration::default();
+        let registered = main.join(&below);
+        projects.insert("web".to_owned(), registered.to_string_lossy().into_owned());
+        let registrations = super::projects::Registrations::accept(&root, &projects, &[], None)?;
+        let proxy = RiftProxy::with_configuration(
+            &root,
+            test_identity(),
+            OutputPolicy::All,
+            &rift_protocol::configuration::ServerConfiguration::default(),
+            registrations,
+        );
+        let no_meta = serde_json::Map::new();
+        for tool in ["edges", "flows", "search", "sources", "symbols"] {
+            for (context, checkout) in [
+                ("project=web&revision=main", &main),
+                ("project=web&worktree=.", &main),
+                ("project=web&worktree=.&staged=true", &main),
+                ("project=web&worktree=agent-a", &agent),
+            ] {
+                let mut call = tool_call(tool, &json!({"context": context}));
+                let route = proxy
+                    .call_route(&mut call, &no_meta)
+                    .await?
+                    .ok_or("the context names a route")?;
+                let folder = super::WorktreeRoute::for_root(&checkout.join(&below))?;
+                assert_eq!(route.route, folder, "{tool} {context}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The proxy of the checkout `main`, which has the project `web` in `packages/web` and the
+    /// profile `docs`, as `agent` has too, and registers `other`, another repository.
+    fn proxy_of_several_projects(
+        main: &std::path::Path,
+        agent: &std::path::Path,
+        other: &std::path::Path,
+    ) -> TestResult<RiftProxy> {
+        for checkout in [main, agent] {
+            std::fs::create_dir_all(checkout.join("packages/web"))?;
+            std::fs::create_dir(checkout.join("docs"))?;
+            std::fs::write(
+                checkout.join("rift.toml"),
+                "[profiles.docs]\nroot = 'docs'\n",
+            )?;
+        }
+        let mut projects = rift_protocol::configuration::ProjectsConfiguration::default();
+        for (name, root) in [("web", &*main.join("packages/web")), ("other", other)] {
+            projects.insert(name.to_owned(), root.to_string_lossy().into_owned());
+        }
+        let configuration = rift_server::load_configuration(main)?;
+        let registrations = super::projects::Registrations::accept(main, &projects, &[], None)?
+            .with_profiles(main, &configuration)?;
+        Ok(RiftProxy::with_configuration(
+            main,
+            test_identity(),
+            OutputPolicy::All,
+            &rift_protocol::configuration::ServerConfiguration::default(),
+            registrations,
+        ))
+    }
+
+    /// Every project and profile of the repository a call reads is routed to its folder in
+    /// the worktree the call names, and a project of another repository keeps its own. The
+    /// scope `all` leaves out what that worktree does not have; a read of it is refused.
+    #[tokio::test]
+    async fn a_call_routes_every_project_of_its_repository() -> TestResult {
+        let (_directory, main, agent) = two_checkouts()?;
+        let (_other_directory, other, _other_agent) = two_checkouts()?;
+        let web = std::path::Path::new("packages").join("web");
+        let proxy = proxy_of_several_projects(&main, &agent, &other)?;
+        let no_meta = serde_json::Map::new();
+        let all: rift_protocol::read::SearchParams =
+            serde_json::from_value(json!({"query": "beacon", "scope": "all"}))?;
+        let profile = super::identity::profile_key("docs");
+        let read = async |context: &str| {
+            let mut call = tool_call("search", &json!({"context": context}));
+            let route = proxy
+                .call_route(&mut call, &no_meta)
                 .await?
-                .is_none(),
-            "a tool that takes no context reads as before"
+                .ok_or("the context names a route")?;
+            let roots = super::CALL_ROUTE
+                .scope(route, async {
+                    proxy.candidate_backends(&all).map(|backends| {
+                        backends
+                            .into_iter()
+                            .map(|(name, backend)| (name.to_owned(), backend.call_root()))
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    })
+                })
+                .await?;
+            Ok::<_, Box<dyn std::error::Error>>(roots)
+        };
+        for (context, checkout) in [
+            ("worktree=.", &main),
+            ("worktree=agent-a", &agent),
+            ("worktree=agent-a&profile=docs", &agent),
+            ("project=web&worktree=agent-a", &agent),
+        ] {
+            let expected = [
+                ("local".to_owned(), checkout.clone()),
+                ("other".to_owned(), other.clone()),
+                ("web".to_owned(), checkout.join(&web)),
+                (profile.clone(), checkout.join("docs")),
+            ]
+            .map(|(name, root)| (name, Some(Arc::<std::path::Path>::from(root))));
+            let expected = std::collections::BTreeMap::from(expected);
+            assert_eq!(read(context).await?, expected, "{context}");
+        }
+
+        let served = rift_protocol::identity::SymbolNamespace::Local;
+        let address = async |context: &str, selectors: &str| {
+            let mut call = tool_call("sources", &json!({"context": context}));
+            let route = proxy
+                .call_route(&mut call, &no_meta)
+                .await?
+                .ok_or("the context names a route")?;
+            let address = rift_protocol::identity::SourceAddress::parse(&format!(
+                "rift://source?namespace=local&{selectors}&path=lib.rs"
+            ))?;
+            let selected = super::CALL_ROUTE
+                .scope(route, async {
+                    proxy
+                        .candidate_backend(&call, &served, Some(&address))
+                        .map(|_| ())
+                })
+                .await;
+            Ok::<_, Box<dyn std::error::Error>>(selected.err().map(|error| error.slug()))
+        };
+        let elsewhere = Some(errors::server::context_address_worktree::SLUG);
+        for (context, selectors, refusal) in [
+            ("worktree=agent-a", "project=web&worktree=agent-a", None),
+            ("worktree=agent-a", "project=web&worktree=.", elsewhere),
+            ("worktree=agent-a", "project=other&worktree=.", None),
+            (
+                "worktree=agent-a",
+                "project=other&worktree=agent-a",
+                elsewhere,
+            ),
+            ("revision=main", "project=web&worktree=agent-a", None),
+        ] {
+            let answered = address(context, selectors).await?;
+            assert_eq!(answered, refusal, "{context} {selectors}");
+        }
+
+        std::fs::remove_dir(agent.join(&web))?;
+        let left = read("worktree=agent-a").await?;
+        assert!(!left.contains_key("web"), "{left:?}");
+        assert_eq!(left.len(), 3, "{left:?}");
+        let commit = read("worktree=agent-a&revision=main").await?;
+        assert_eq!(
+            commit["web"].as_deref(),
+            Some(main.join(&web).as_path()),
+            "a commit is read from the registered folder"
+        );
+        assert_eq!(commit["local"].as_deref(), Some(agent.as_path()));
+        assert_eq!(
+            address("worktree=agent-a", "project=web").await?,
+            Some(errors::server::context_project_folder_missing::SLUG)
         );
         Ok(())
     }
@@ -3164,7 +3743,7 @@ mod tests {
             let backend = proxy.backends.get(backend).ok_or("a registered backend")?;
             let routed = CALL_ROUTE
                 .scope(route.clone(), async { backend.routed(forwarded()) })
-                .await;
+                .await?;
             assert_eq!(
                 routed.extensions().get::<WorktreeRoute>(),
                 Some(&WorktreeRoute::for_root(&folder)?),
@@ -3172,7 +3751,7 @@ mod tests {
             );
             let primary = CALL_ROUTE
                 .scope(route, async { proxy.routed(forwarded()) })
-                .await;
+                .await?;
             assert_eq!(
                 primary.extensions().get::<WorktreeRoute>(),
                 None,
@@ -4802,16 +5381,10 @@ mod tests {
         ] {
             let request =
                 CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(arguments)?);
-            let refused = proxied
-                .client
-                .call_tool(request)
-                .await
-                .expect_err("an unknown named project never reaches the primary upstream");
-            let ServiceError::McpError(error) = refused else {
-                return Err("a named refusal retains its JSON-RPC error".into());
-            };
-            let error: wire::ErrorData =
-                serde_json::from_value(error.data.ok_or("a refusal retains its wire payload")?)?;
+            let refused = proxied.client.call_tool(request).await?;
+            let (error, identity) = crate::output::completed_failure(&refused)
+                .ok_or("an unknown named project never reaches the primary upstream")?;
+            assert_eq!(identity, errors::mcp::parameter_invalid::SLUG.as_str());
             assert_eq!(error.code, wire::ErrorCode::InvalidRequest);
             assert_eq!(error.retry, wire::RetryDirective::Never);
         }
@@ -4886,9 +5459,9 @@ mod tests {
         let primary = tempfile::tempdir()?;
         crate::server::hermetic_workspace(
             primary.path(),
-            "[server]\nreadiness_timeout = \"1s\"\n",
+            "[server]\nreadiness_timeout = \"1s\"\nvalidation_interval = \"1h\"\n",
         )?;
-        let preparing = crate::server::RiftMcp::build_settled(
+        let preparing = crate::server::RiftMcp::build_settled_unwatched(
             primary.path(),
             rift_index::WorkspaceIndexLimits::default(),
         )
@@ -5073,7 +5646,7 @@ mod tests {
         assert_eq!(folder(1), folder(2), "{value}");
         let project = sources[1]["context"]["value"].as_str().ok_or("context")?;
         assert!(project.contains("project=sample"), "{value}");
-        // Page 2 of the first file does not exist, and one address of the other project is wrong.
+        // The first file has no page 2, and one address of the other project is wrong.
         let second =
             CallToolRequestParams::new("sources").with_arguments(serde_json::from_value(json!({
                 "source": [
@@ -5093,18 +5666,22 @@ mod tests {
         assert_ne!(second.is_error, Some(true), "{second:?}");
         let second = second.structured_content.ok_or("structured sources")?;
         let sources = second["sources"].as_array().ok_or("sources")?;
-        assert_eq!(sources.len(), 3, "{second}");
-        assert_eq!(sources[0]["text"], "export const two = 2;", "{second}");
-        assert_eq!(sources[1]["code"], "resource_not_found", "{second}");
+        assert_eq!(sources.len(), 4, "{second}");
+        assert_eq!(sources[0]["page"], 2, "{second}");
+        assert_eq!(sources[0]["pages"], 1, "{second}");
+        assert_eq!(sources[0]["text"], "", "{second}");
+        assert!(sources[0].get("first_line").is_none(), "{second}");
+        assert_eq!(sources[1]["text"], "export const two = 2;", "{second}");
+        assert_eq!(sources[2]["code"], "resource_not_found", "{second}");
         assert_eq!(
-            sources[1]["source"],
+            sources[2]["source"],
             "rift://source?namespace=local&project=sample&path=gone.ts"
         );
         assert_eq!(
-            sources[2]["source"],
+            sources[3]["source"],
             "rift://source?namespace=local&project=unknown&path=index.ts"
         );
-        assert!(sources[2]["message"].is_string(), "{second}");
+        assert!(sources[3]["message"].is_string(), "{second}");
         let explicit =
             CallToolRequestParams::new("sources").with_arguments(serde_json::from_value(json!({
                 "source": "rift://source?namespace=local&project=local&worktree=local&path=main.ts"

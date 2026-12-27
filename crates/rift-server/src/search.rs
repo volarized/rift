@@ -21,7 +21,9 @@ use body::BodyMatching;
 use documentation::SearchDocumentation;
 
 mod candidates;
-pub use candidates::{SearchCandidateInput, SearchCandidateInputs, SearchCandidateItem};
+pub use candidates::{
+    SearchCandidateInput, SearchCandidateInputs, SearchCandidateItem, SearchCandidateMatches,
+};
 pub use pattern::{PatternBounds, PatternDeclaration, accepted_pattern};
 use rift_error::errors;
 
@@ -55,7 +57,7 @@ use crate::engine_read::EngineReferences;
 use crate::file_lines::FileLines;
 use crate::read::file_id;
 use crate::read::{
-    CURRENT_TREE_ALONE, ReadService, RiftError, accepted_limit, excerpt, is_git_revision, page,
+    LOCAL_SCOPE_NEEDED, ReadService, RiftError, accepted_limit, excerpt, is_git_revision, page,
     project_path, source_warnings, text_range, validate_requested_packages, wire_symbol,
 };
 use crate::traversal::{collect_traversal_hits, validate_traversal};
@@ -215,6 +217,19 @@ impl StoreAnswer {
     #[must_use]
     pub fn broad(&self) -> &[RankingInput] {
         &self.broad
+    }
+
+    /// The entries of the longest input: how much a search has to turn into hits at least.
+    #[must_use]
+    pub fn longest_input(&self) -> usize {
+        let ranked = self.precise.iter().chain(&self.broad);
+        let history = self
+            .history
+            .as_deref()
+            .map_or(0, |answer| answer.rows.len());
+        ranked
+            .map(|input| input.order().len())
+            .fold(history, usize::max)
     }
 
     /// The shares the two inputs fuse under.
@@ -389,7 +404,7 @@ impl ReadService {
                 .capability("a revision comparison on a captured snapshot")
                 .fail();
         }
-        if self.revision().is_some() && force_include_requested(params) {
+        if (self.revision().is_some() || self.serves_staged()) && force_include_requested(params) {
             return errors::server::read_unsupported()
                 .capability("force_include at a revision")
                 .fail();
@@ -664,6 +679,7 @@ impl ReadService {
                 documentation: documentation.as_ref(),
                 history: store.history(),
                 body: body.as_ref(),
+                stopped: &|| false,
             };
             let mut inputs = vec![rift_tracing::traced!(
                 component = "search",
@@ -1016,7 +1032,7 @@ fn validate_change(
     if !params.scope.is_project() {
         return errors::server::read_invalid()
             .field("scope")
-            .violation(CURRENT_TREE_ALONE)
+            .violation(LOCAL_SCOPE_NEEDED)
             .fail();
     }
     for (field, state) in [("change.from", &change.from), ("change.to", &change.to)] {
@@ -1160,9 +1176,19 @@ struct CandidateScreen<'a> {
     /// Body matching for this request, when a file row can answer through the
     /// declarations inside it.
     body: Option<&'a BodyMatching<'a>>,
+    /// Whether nobody waits for this search any more, asked before each candidate.
+    stopped: &'a dyn Fn() -> bool,
 }
 
 impl CandidateScreen<'_> {
+    /// Refuses to go on with a search nobody waits for.
+    fn proceed(&self) -> Result<(), RiftError> {
+        if (self.stopped)() {
+            return errors::server::read_cancelled().fail();
+        }
+        Ok(())
+    }
+
     fn projected(
         &self,
         inputs: &[RankingInput],
@@ -1201,6 +1227,7 @@ impl CandidateScreen<'_> {
         for input in inputs {
             let mut order = Vec::with_capacity(input.order().len());
             for ranked in input.order() {
+                self.proceed()?;
                 if self.admits(ranked.identity())? {
                     order.push(ranked.clone());
                 }
@@ -1883,8 +1910,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        ByteRange, CURRENT_TREE_ALONE, CandidateScreen, HitPayloads, IdentifierSources,
-        ReadService, Resolution, SearchCriteria, SearchHit, SearchHitTarget, StoreAnswer,
+        ByteRange, CandidateScreen, HitPayloads, IdentifierSources, ReadService, Resolution,
+        SearchCriteria, SearchHit, SearchHitTarget, StoreAnswer,
     };
     use crate::file_lines::FileLines;
     use crate::read::tests::{captured_rust_library, local_identity, project_fixture};
@@ -1976,6 +2003,7 @@ mod tests {
             documentation: None,
             history: super::HistoryRows::EMPTY,
             body: None,
+            stopped: &|| false,
         };
         let ranked = fuse(
             &screen.screened(inputs)?,
@@ -4937,7 +4965,7 @@ impl Tower {
             (
                 json!({"query": "beacon", "scope": "all", "revision": "main", "packages": packages}),
                 "scope",
-                "package facts are served for the current tree alone",
+                crate::read::LOCAL_SCOPE_NEEDED,
             ),
             (
                 json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}, "packages": packages}),
@@ -4988,11 +5016,9 @@ impl Tower {
                     .context()
                     .any(|(key, value)| key == "field" && value == "scope")
             );
-            assert!(
-                error
-                    .context()
-                    .any(|(key, value)| key == "violation" && value == CURRENT_TREE_ALONE)
-            );
+            assert!(error.context().any(|(key, value)| {
+                key == "violation" && value == crate::read::LOCAL_SCOPE_NEEDED
+            }));
         }
         Ok(())
     }

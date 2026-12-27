@@ -312,7 +312,7 @@ impl RiftMcp {
         Ok((
             EdgePage {
                 total,
-                first: (params.page > 1).then(|| skip.saturating_add(1)),
+                first: (params.page > 1 && !items.is_empty()).then(|| skip.saturating_add(1)),
                 items,
             },
             total.div_ceil(per_page).max(1),

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::global_api::{self, FixtureOptions, GlobalFixture, Hold, SymbolFixture};
 use crate::workspace_client::{
-    ServedWorkspace, TestResult, failed_call, served_workspace, tool_request,
+    ServedWorkspace, TestResult, failed_call, served_prepared_workspace, tool_request,
 };
 use rift_history::fixture::printed_folder;
 use rmcp::service::RunningService;
@@ -42,7 +42,15 @@ fn git(root: &std::path::Path, revision: &str) -> TestResult<String> {
 }
 
 async fn served(configuration: Option<String>) -> TestResult<ServedWorkspace> {
-    served_workspace(
+    served_prepared(configuration, |_| {}).await
+}
+
+/// The workspace of [`served`], with `prepare` run over its folder before the server starts.
+async fn served_prepared(
+    configuration: Option<String>,
+    prepare: impl FnOnce(&std::path::Path),
+) -> TestResult<ServedWorkspace> {
+    served_prepared_workspace(
         &[
             (
                 "Cargo.toml",
@@ -58,6 +66,7 @@ async fn served(configuration: Option<String>) -> TestResult<ServedWorkspace> {
             (NESTED_PATH, NESTED),
         ],
         configuration,
+        prepare,
     )
     .await
 }
@@ -103,6 +112,12 @@ async fn a_file_a_range_and_a_nested_path_read_as_lines() -> TestResult {
              {nested} | lines 1-2 | page 1/1\n{context}\n\npub fn deep() {{}}\npub fn deeper() {{}}\n"
         )
     );
+    let (past, text) = read(&client, json!({"source": file, "page": 9})).await?;
+    assert_eq!(
+        past["sources"],
+        json!([{"source": file, "path": "src/lib.rs", "text": "", "page": 9, "pages": 1}])
+    );
+    assert_eq!(text, format!("{file} | page 9/1\n{context}\n"));
     client.cancel().await?;
     server_task.await?;
     Ok(())
@@ -176,6 +191,92 @@ async fn a_commit_reads_by_context_and_by_address() -> TestResult {
             "{pinned} | lines 1-2 | page 1/1\ncontext: worktree=. (main worktree)\n\npub mod a;\npub fn lib() {{}}\n"
         )
     );
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// `staged=true` reads what `git add` recorded, not the file on disk, and its address reads the
+/// same text again. A file in conflict has no staged version, which its entry says.
+#[tokio::test]
+async fn a_staged_context_reads_the_staged_text_and_names_a_file_in_conflict() -> TestResult {
+    use rift_history::fixture::{self, commit_all, init, merge_conflict};
+
+    let (directory, client, server_task) = served_prepared(None, |root| {
+        let write = |path: &str, text: &str| {
+            std::fs::write(root.join(path), text).expect("a fixture file is written");
+        };
+        init(root);
+        commit_all(root, "first");
+        fixture::git(root, &["checkout", "-q", "-b", "other"]);
+        write(NESTED_PATH, "pub fn theirs() {}\n");
+        commit_all(root, "theirs");
+        fixture::git(root, &["checkout", "-q", "main"]);
+        write(NESTED_PATH, "pub fn ours() {}\n");
+        commit_all(root, "ours");
+        merge_conflict(root, "other");
+        write("src/lib.rs", "pub mod a;\npub fn staged() {}\n");
+        fixture::git(root, &["add", "src/lib.rs"]);
+        write("src/lib.rs", "pub mod a;\npub fn live() {}\n");
+    })
+    .await?;
+    let file = "rift://source?namespace=local&path=src/lib.rs";
+    let staged = "rift://source?namespace=local&cached=true&path=src/lib.rs";
+    let head = git(directory.path(), "HEAD")?;
+    let pinned = format!("rift://source?namespace=local&revision={head}&path=src/lib.rs");
+
+    let (live, _) = read(&client, json!({"source": file})).await?;
+    assert_eq!(live["sources"][0]["text"], "pub mod a;\npub fn live() {}");
+
+    let (answer, text) = read(
+        &client,
+        json!({"source": [file, pinned], "context": "staged=true"}),
+    )
+    .await?;
+    assert_eq!(answer["context"]["value"], "worktree=.&staged=true");
+    let read_staged = json!({"source": staged, "path": "src/lib.rs", "first_line": 1,
+        "last_line": 2, "text": "pub mod a;\npub fn staged() {}", "page": 1, "pages": 1});
+    assert_eq!(answer["sources"][0], read_staged);
+    // An address that names a commit reads it under any context.
+    assert_eq!(answer["sources"][1]["source"], pinned);
+    assert_eq!(answer["sources"][1]["text"], LIB.trim_end());
+    assert!(
+        text.starts_with(&format!(
+            "{staged} | lines 1-2 | page 1/1\ncontext: worktree=.&staged=true (main worktree)\n"
+        )),
+        "{text}"
+    );
+    let (by_address, _) = read(&client, json!({"source": staged})).await?;
+    assert_eq!(by_address["sources"], json!([read_staged]));
+
+    let nested = format!("rift://source?namespace=local&path={NESTED_PATH}");
+    let refusal = format!("source is in conflict and has no staged version: {NESTED_PATH}");
+    let failure = failed_call(
+        client
+            .call_tool(tool_request(
+                "sources",
+                &json!({"source": nested, "context": "staged=true"}),
+            ))
+            .await,
+    )?;
+    assert_eq!(
+        failure.code,
+        rift_protocol::error::ErrorCode::ContentUnavailable
+    );
+    assert!(failure.message.contains(&refusal), "{}", failure.text);
+    let (listed, _) = read(
+        &client,
+        json!({"source": [nested, file], "context": "staged=true"}),
+    )
+    .await?;
+    assert_eq!(listed["sources"][0]["code"], "content_unavailable");
+    assert!(
+        listed["sources"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&refusal)),
+        "{listed}"
+    );
+    assert_eq!(listed["sources"][1], read_staged);
     client.cancel().await?;
     server_task.await?;
     Ok(())

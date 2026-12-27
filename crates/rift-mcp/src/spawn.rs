@@ -454,13 +454,32 @@ impl StartedServer for StartupCapture {
     }
 }
 
+/// A detached server that exited before it served.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitedServer {
+    /// Its process identifier.
+    pub pid: u32,
+    /// The failure it printed on its stderr before it exited; `None` when its stderr was
+    /// discarded or names none.
+    pub reported: Option<String>,
+}
+
+/// The failure an exited server printed on `stderr`: the text of its last `[error]` line,
+/// the form every failed command writes where stderr is no terminal.
+fn reported_failure(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("[error] "))
+        .map(str::to_owned)
+}
+
 impl StartedServer for SpawnedServer {
-    /// The exited child's pid.
-    type Failure = u32;
+    type Failure = ExitedServer;
 
     /// The child's exit status is the exit, and the tail of the stderr file
     /// this start truncated for it names the cause.
-    fn observed_exit(&mut self) -> Option<StartExit<u32>> {
+    fn observed_exit(&mut self) -> Option<StartExit<ExitedServer>> {
         let exit_code = match self.child.try_wait() {
             Ok(None) => return None,
             Ok(Some(status)) => status.code(),
@@ -468,7 +487,11 @@ impl StartedServer for SpawnedServer {
         };
         record_exit(Some(self.pid()), exit_code);
         let stderr = self.stderr.as_deref().map(stderr_tail).unwrap_or_default();
-        Some(StartExit::classified(stderr, self.pid()))
+        let exited = ExitedServer {
+            pid: self.pid(),
+            reported: reported_failure(&stderr),
+        };
+        Some(StartExit::classified(stderr, exited))
     }
 }
 
@@ -1220,10 +1243,17 @@ mod tests {
 
         let mut failed = run_detached_script(directory.path(), "echo bind failed >&2; exit 1")?;
         let pid = failed.pid();
-        assert!(
-            matches!(failed.observed_exit(), Some(StartExit::Failed(exited)) if exited == pid),
-            "any other exit fails with the child's pid"
-        );
+        let Some(StartExit::Failed(exited)) = failed.observed_exit() else {
+            panic!("any other exit fails");
+        };
+        assert_eq!((exited.pid, exited.reported), (pid, None));
+
+        let script = "printf '[error] port 6 is in use\\n\\n    code: failed\\n' >&2; exit 1";
+        let mut refused = run_detached_script(directory.path(), script)?;
+        let Some(StartExit::Failed(exited)) = refused.observed_exit() else {
+            panic!("a reported failure is no lost election");
+        };
+        assert_eq!(exited.reported.as_deref(), Some("port 6 is in use"));
         Ok(())
     }
 

@@ -13,8 +13,8 @@ use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBin
 
 use super::references::split_top_level;
 use super::{
-    Method, Namespace, Namespaces, RECEIVER_DEPTH_MAX, SelfKind, TableName, is_type_binding,
-    is_value_binding, path_segments, receiver_form, self_kind, structural_owner,
+    Method, Namespace, Namespaces, SelfKind, TableName, is_type_binding, is_value_binding,
+    path_segments, receiver_form, self_kind, structural_owner,
 };
 use crate::static_resolution::external::{RUST_RUNTIME_CRATES, rust_prelude};
 use crate::static_resolution::{Binding, File, Target, Work};
@@ -74,6 +74,10 @@ struct Base {
     /// Names under which the standard library declares its methods.
     names: Vec<String>,
 }
+
+/// How many type arguments and aliases inside one another one comparison follows. An alias
+/// can name itself, so the comparison would recurse forever without it.
+const ARGUMENT_DEPTH_MAX: usize = 64;
 
 /// How many pairs of types one comparison of generic arguments looks at. Each pair stands
 /// for one written type, and implementation headers of published crates write fewer than a
@@ -280,7 +284,7 @@ impl<'source> Namespaces<'source> {
                 (declared, parameter),
                 &mut comparison,
                 work,
-                RECEIVER_DEPTH_MAX,
+                ARGUMENT_DEPTH_MAX,
             ))?;
             if fit.is_none() {
                 break;

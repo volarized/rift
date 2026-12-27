@@ -25,12 +25,16 @@ SHARING_GROUPS = {
     "rift-syntax": (TestGroup.ANALYSIS, TestGroup.ANALYSIS_EDITS),
 }
 
-# The group of a comparison by the language its name says.
+# The groups of the comparisons by the language their names say.
+RUST_ANGULAR_GROUPS = (
+    TestGroup.OVERLAY_RUST_ANGULAR,
+    TestGroup.OVERLAY_RUST_ANGULAR_CHECKOUTS,
+)
 COMPARISON_GROUPS = {
-    "rust": TestGroup.OVERLAY_RUST_ANGULAR,
-    "angular": TestGroup.OVERLAY_RUST_ANGULAR,
-    "python": TestGroup.OVERLAY_PYTHON,
-    "typescript": TestGroup.OVERLAY_TYPESCRIPT,
+    "rust": RUST_ANGULAR_GROUPS,
+    "angular": RUST_ANGULAR_GROUPS,
+    "python": (TestGroup.OVERLAY_PYTHON,),
+    "typescript": (TestGroup.OVERLAY_TYPESCRIPT,),
 }
 
 
@@ -141,7 +145,7 @@ class TestGroupTests(unittest.TestCase):
                 with self.subTest(package=package, group=group):
                     self.assertGreater(count, 0)
 
-    def test_a_comparison_runs_in_the_group_of_its_language(self) -> None:
+    def test_a_comparison_runs_in_a_group_of_its_language(self) -> None:
         package = suites.OVERLAY_PACKAGE
         for test in shared_package_tests(package):
             if any(
@@ -149,10 +153,11 @@ class TestGroupTests(unittest.TestCase):
                 for group in (TestGroup.SERVER, TestGroup.OVERLAY_MANIFESTS)
             ):
                 continue
-            for language, group in COMPARISON_GROUPS.items():
+            for language, groups in COMPARISON_GROUPS.items():
                 if language in test:
                     with self.subTest(test=test):
-                        self.assertTrue(runs(group, package, test), group)
+                        held = [runs(group, package, test) for group in groups]
+                        self.assertIn(True, held, groups)
 
     def test_a_test_added_to_an_edit_module_runs_in_the_group_of_the_module(
         self,

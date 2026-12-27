@@ -87,21 +87,18 @@ fn place(step: &CandidateFlowStep) -> Option<String> {
     })
 }
 
-/// Writes the head of an answer without a flow: the requested pair, then its context line.
-///
-/// # Errors
-///
-/// Returns the first failure of the writer.
+/// The title of an answer without a flow: the requested pair, and the page when it lies past
+/// the last. A page past the last flow counts the flows there are.
 pub(super) fn no_flow(
-    out: &mut TextWriter,
-    head: &str,
-    contexts: &[(&str, &rift_protocol::context::AnswerContext)],
-) -> Result<(), TextError> {
-    out.raw_line(0, head)?;
-    for (label, context) in contexts {
-        out.raw_line(0, &format!("{label}: {context}"))?;
+    (from, to): (&str, &str),
+    total: Option<u64>,
+    (page, pages): (u64, Option<u64>),
+) -> String {
+    let past = layout::past_end(page, pages.unwrap_or(0));
+    match total {
+        Some(total) if total > 0 => format!("0 flows of {total} from {from} to {to}{past}"),
+        _ => format!("no flow from {from} to {to}{past}"),
     }
-    Ok(())
 }
 
 /// Writes the sentence for each symbol whose calls have several possible targets.

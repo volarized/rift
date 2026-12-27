@@ -94,10 +94,30 @@ impl RiftProxy {
         context: &rift_protocol::identity::SymbolNamespace,
         source: Option<&rift_protocol::identity::SourceAddress>,
     ) -> Result<&Self, RiftError> {
-        match super::super::identity::backend_key(context) {
-            Some(key) => self.project_backend(request, &key),
-            None => self.source_selected_backend(request, source),
-        }
+        let backend = match super::super::identity::backend_key(context) {
+            Some(key) => self.project_backend(request, &key)?,
+            None => self.source_selected_backend(request, source)?,
+        };
+        backend.accept_checkout(request, source)?;
+        Ok(backend)
+    }
+
+    /// Accepts `source` in a read this connection forwards. The forwarded address names no
+    /// worktree, so the one `source` names is compared with the checkout this connection reads
+    /// for the call.
+    ///
+    /// # Errors
+    /// Returns the refusal of [`crate::context::accept_address`].
+    fn accept_checkout(
+        &self,
+        request: &CallToolRequestParams,
+        source: Option<&rift_protocol::identity::SourceAddress>,
+    ) -> Result<(), RiftError> {
+        let root = self.call_root();
+        let root = root.as_deref().unwrap_or(&self.root);
+        source.map_or(Ok(()), |source| {
+            crate::context::accept_address(root, request.arguments.as_ref(), source)
+        })
     }
 
     pub(in crate::proxy) fn source_selected_backend(
@@ -129,8 +149,8 @@ impl RiftProxy {
     }
 
     /// The positions of the addresses of `params` that each backend reads, backends in order
-    /// of first use. In a list, an address whose project cannot be selected fills its place in
-    /// `entries` with that error.
+    /// of first use. In a list, an address whose project cannot be selected, or that names
+    /// another worktree than is read there, fills its place in `entries` with that error.
     fn source_groups(
         &self,
         request: &CallToolRequestParams,
@@ -143,24 +163,29 @@ impl RiftProxy {
             .transpose()?;
         let mut groups: Vec<(&Self, Vec<usize>)> = Vec::new();
         for (position, address) in params.source.as_slice().iter().enumerate() {
-            let backend = match from_context {
+            let selected = match from_context {
                 Some(selected)
                     if address.namespace() != rift_protocol::identity::SourceNamespace::Local
                         || super::super::source::source_key(address).is_none() =>
                 {
-                    selected
+                    Ok(selected)
                 }
-                _ => match self.source_selected_backend(request, Some(address)) {
-                    Ok(selected) => selected,
-                    Err(error) if entries.len() > 1 => {
-                        let error = error
-                            .mcp()
-                            .wire_error(rift_protocol::error::ErrorPhase::Read);
-                        entries[position] = Some(failed_entry(address.clone(), &error));
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                },
+                _ => self.source_selected_backend(request, Some(address)),
+            };
+            let accepted = selected.and_then(|backend| {
+                backend.accept_checkout(request, Some(address))?;
+                Ok(backend)
+            });
+            let backend = match accepted {
+                Ok(backend) => backend,
+                Err(error) if entries.len() > 1 => {
+                    let error = error
+                        .mcp()
+                        .wire_error(rift_protocol::error::ErrorPhase::Read);
+                    entries[position] = Some(failed_entry(address.clone(), &error));
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             match groups
                 .iter_mut()
@@ -201,7 +226,6 @@ impl RiftProxy {
         let several = groups.len() > 1 || entries.iter().any(Option::is_some);
         let mut context = None;
         let mut meta = None;
-        let mut page_refusal = None;
         for (backend, positions) in groups {
             let name = self.backend_key(backend).unwrap_or("local");
             let requested: Vec<SourceAddress> = positions
@@ -231,9 +255,8 @@ impl RiftProxy {
                     return Ok(Some(Ok(CallToolResponse::Complete(result))));
                 };
                 if identity == errors::mcp::parameter_invalid::SLUG.as_str() {
-                    // Every source of this project ends before the page.
-                    page_refusal.get_or_insert(result);
-                    continue;
+                    // The page numbers apply to every address, so no project accepts them.
+                    return Ok(Some(Ok(CallToolResponse::Complete(result))));
                 }
                 for (position, source) in positions.into_iter().zip(requested) {
                     entries[position] = Some(failed_entry(source, &error));
@@ -251,11 +274,12 @@ impl RiftProxy {
             let mut answer: SourcesToolResult = serde_json::from_value(value)
                 .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
             restore_owner(&mut answer.context, name);
-            for (index, mut entry) in answered_entries(&requested, answer.sources, name)? {
+            let answered = answered_entries(&requested, answer.sources, name)?;
+            for (position, mut entry) in positions.into_iter().zip(answered) {
                 if several {
                     entry.set_context(answer.context.clone());
                 }
-                entries[positions[index]] = Some(entry);
+                entries[position] = Some(entry);
             }
             if !several {
                 context = answer.context;
@@ -264,12 +288,7 @@ impl RiftProxy {
                 meta = result.meta.take();
             }
         }
-        Ok(Some(sources_response(
-            entries,
-            context,
-            meta,
-            page_refusal,
-        )?))
+        Ok(Some(sources_response(entries, context, meta)?))
     }
 
     /// Reads flows in the project selected by their endpoint sources.
@@ -308,6 +327,9 @@ impl RiftProxy {
             Some(backend) => backend,
             None => self.source_selected_backend(request, None)?,
         };
+        for source in [requested.from.source(), requested.to.source()] {
+            from.accept_checkout(request, source)?;
+        }
         let key = match symbol_backend(requested.from.source())? {
             Some(key) => Some(key),
             None => symbol_backend(requested.to.source())?,
@@ -346,10 +368,13 @@ impl RiftProxy {
         if !selected.is_valid_for_request(&dispatched_request) {
             return Err(invalid("from", "the project answered another pair"));
         }
-        // A project read a checkout, so its answer names the revision and package asked.
+        // A project read a checkout, so its answer names the revision, the staged files and
+        // the package asked.
         let asked = dispatched.context.clone().unwrap_or_default();
         if !selected.context().is_some_and(|read| {
-            read.value.revision() == asked.revision() && read.value.package() == asked.package()
+            read.value.revision() == asked.revision()
+                && read.value.staged() == asked.staged()
+                && read.value.package() == asked.package()
         }) {
             return Err(invalid("context", "the project answered another state"));
         }
@@ -373,21 +398,9 @@ impl RiftProxy {
     /// address of a live file; `None` with one checkout or outside Git, where an answer
     /// names no worktree.
     async fn served_worktree(&self) -> Result<Option<Worktree>, RiftError> {
-        let own = std::sync::Arc::clone(self.accepted_root.as_ref().unwrap_or(&self.root));
-        // A call that routes this connection to another worktree reads that one.
-        let root = super::super::CALL_ROUTE
-            .try_with(|call| {
-                (call.forwarded_by.as_ref() == Some(&self.root))
-                    .then(|| {
-                        call.route
-                            .root()
-                            .map(std::sync::Arc::<std::path::Path>::from)
-                    })
-                    .flatten()
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(own);
+        let root = self
+            .call_root()
+            .unwrap_or_else(|| std::sync::Arc::clone(&self.root));
         tokio::task::spawn_blocking(move || {
             crate::context::AddressWorktrees::of(&root).map(|worktrees| worktrees.served().clone())
         })
@@ -395,14 +408,22 @@ impl RiftProxy {
         .map_err(|source| errors::mcp::forward_failed().source(source).error())
     }
 
+    /// The backend of the registered project or profile `name`.
+    ///
+    /// # Errors
+    /// Returns the refusal of a name no registration serves, and the one of
+    /// [`Self::own_route`] when the worktree of the call has no folder for it.
     fn project_backend(
         &self,
         request: &CallToolRequestParams,
         name: &str,
     ) -> Result<&Self, RiftError> {
-        self.backends
+        let backend = self
+            .backends
             .get(name)
-            .ok_or_else(|| self.registrations.refusal(name, &request.name, "scope"))
+            .ok_or_else(|| self.registrations.refusal(name, &request.name, "scope"))?;
+        backend.own_route()?;
+        Ok(backend)
     }
 
     pub(in crate::proxy) async fn forward_read(
@@ -522,21 +543,13 @@ fn failed_entry(
     })
 }
 
-/// The answer of `entries`, or `page_refusal`, the refusal of a page no source has, when no
-/// source answered lines. A source that ends before the page has no entry.
+/// The answer of `entries`.
 fn sources_response(
     entries: Vec<Option<SourceEntry>>,
     context: Option<rift_protocol::context::AnswerContext>,
     meta: Option<rmcp::model::MetaObject>,
-    page_refusal: Option<rmcp::model::CallToolResult>,
 ) -> Result<Result<CallToolResponse, rmcp::ErrorData>, RiftError> {
     let sources = entries.into_iter().flatten().collect::<Vec<_>>();
-    let read = sources
-        .iter()
-        .any(|entry| matches!(entry, SourceEntry::Lines(_)));
-    if let (false, Some(refusal)) = (read, page_refusal) {
-        return Ok(Ok(CallToolResponse::Complete(refusal)));
-    }
     let answer = rift_protocol::mcp_sources::SourcesToolResult { context, sources };
     let response = crate::output::Json(answer)
         .into_call_tool_result()
@@ -549,41 +562,37 @@ fn sources_response(
     bounded_response(response)
 }
 
-/// The entries a project answered, each with the index of the address of `requested` it reads
-/// and its address as this proxy names it. A source that ends before the page has no entry, so
-/// `answered` may skip addresses; it keeps their order.
+/// The entries a project answered, one for each address of `requested`, with the address as
+/// this proxy names it.
 fn answered_entries(
     requested: &[rift_protocol::identity::SourceAddress],
     answered: Vec<SourceEntry>,
     backend: &str,
-) -> Result<Vec<(usize, SourceEntry)>, RiftError> {
+) -> Result<Vec<SourceEntry>, RiftError> {
     use rift_protocol::identity::SourceNamespace;
     let (project, profile) = super::super::identity::backend_context_owner(backend);
-    let whole = answered.len() == requested.len();
-    let mut entries = Vec::with_capacity(answered.len());
-    let mut addresses = requested.iter().enumerate();
-    for mut entry in answered {
+    let another = || invalid("source", "the project answered another source");
+    if answered.len() != requested.len() {
+        return Err(another());
+    }
+    let mut entries = answered;
+    for (entry, address) in entries.iter_mut().zip(requested) {
         let read = entry.source().clone();
-        let (index, address) = addresses
-            .find(|(_, address)| {
-                read.namespace() == address.namespace()
-                    && read.target() == address.target()
-                    && read.range() == address.range()
-                    && read.selector("submodule") == address.selector("submodule")
-            })
-            .ok_or_else(|| invalid("source", "the project answered another source"))?;
+        if read.namespace() != address.namespace()
+            || read.target() != address.target()
+            || read.range() != address.range()
+            || read.selector("submodule") != address.selector("submodule")
+        {
+            return Err(another());
+        }
         if read.namespace() == SourceNamespace::Local {
-            // Two addresses of one file differ in selectors alone. When some have no entry, the
-            // answered address, and not the requested one, says which worktree was read.
-            let named = if whole { address } else { &read };
             entry.set_source(restored_source(
                 &read,
-                named,
+                address,
                 project.as_deref(),
                 profile.as_deref(),
             )?);
         }
-        entries.push((index, entry));
     }
     Ok(entries)
 }
@@ -884,6 +893,29 @@ mod tests {
         assert!(!answers("agent-a", Some(&other))?);
         assert!(!answers("agent-a", None)?);
         assert!(!answers(".", Some(&agent))?);
+        Ok(())
+    }
+
+    /// `page` applies to every address of a list, and one with fewer pages answers empty lists.
+    #[test]
+    fn an_edges_answer_past_the_last_page_of_a_symbol_is_taken()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let long = "rift://symbol/typescript/app/parser#parse";
+        let short = "rift://symbol/typescript/app/lexer#next";
+        let params: EdgesParams =
+            serde_json::from_value(json!({"symbol": [long, short], "page": 2, "max_results": 1}))?;
+        let entry = |symbol: &str, pages: u64| {
+            json!({"symbol": symbol, "edges": {"out": {"total": pages, "items": []}},
+                "page": 2, "pages": pages})
+        };
+        let answers = |symbols: serde_json::Value| {
+            serde_json::from_value::<EdgesToolResult>(json!({ "symbols": symbols }))
+                .map(|answer| params.answers(&answer))
+        };
+        assert!(answers(json!([entry(long, 2), entry(short, 1)]))?);
+        assert!(answers(json!([entry(long, 1), entry(short, 1)]))?);
+        assert!(!answers(json!([entry(short, 1), entry(long, 2)]))?);
+        assert!(!answers(json!([entry(long, 2)]))?);
         Ok(())
     }
 

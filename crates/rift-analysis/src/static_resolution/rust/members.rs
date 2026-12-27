@@ -73,7 +73,10 @@ impl TypePlace {
         })
     }
 
-    fn bind<'source>(&self, sources: Sources<'_, 'source>) -> Option<FieldType<'source>> {
+    pub(super) fn bind<'source>(
+        &self,
+        sources: Sources<'_, 'source>,
+    ) -> Option<FieldType<'source>> {
         let file = sources.source(self.file.as_str(), self.placement)?;
         let symbol = file.facts.symbols().get(self.ordinal)?;
         let ended = match &self.ended {

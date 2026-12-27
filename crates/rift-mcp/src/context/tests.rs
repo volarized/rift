@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use rift_history::fixture::{commit_all, git, init, printed_folder};
 use rift_protocol::context::{ReadContext, Worktree};
 
-use super::{AddressWorktrees, ContextReads, ResolvedContext, resolve_context, worktree_rows};
+use super::{
+    AddressWorktrees, ContextReads, ResolvedContext, accept_addresses, change_selection,
+    resolve_context, worktree_rows,
+};
 
 /// A main worktree on `main` with two commits, `agent-a` on `feat/toml-errors` one commit
 /// ahead, the detached `codex-1` at `main~1`, and the tag and the branch `dual`.
@@ -149,6 +152,32 @@ fn a_worktree_with_a_null_head_leaves_the_others_readable() {
         .expect("several worktrees")
         .context_required();
     assert!(listed.message().contains("worktree=codex-1"), "{listed}");
+}
+
+/// A folder on a network share that holds no worktree is refused from its text. The address
+/// is reserved for documentation, so resolving it would wait for an answer.
+#[cfg(windows)]
+#[test]
+fn a_folder_on_another_share_is_an_unknown_worktree_without_a_wait() {
+    let fixture = Fixture::new();
+    for path in [
+        r"\\192.0.2.1\projects\agent-a",
+        r"\\?\UNC\192.0.2.1\projects\agent-a",
+    ] {
+        let context = ReadContext::default().with_worktree(Worktree::Path(path.to_owned()));
+        let started = std::time::Instant::now();
+        let error = resolve_context(&fixture.root, &context).expect_err("path refused");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            error.slug().as_str(),
+            "rift.server.context_worktree_unknown",
+            "{path}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{path}: {elapsed:?}"
+        );
+    }
 }
 
 #[test]
@@ -338,6 +367,176 @@ fn a_package_and_a_profile_resolve() {
     );
 }
 
+/// A project below the root of its repository is read from the same folder of the worktree a
+/// context names, whatever files it reads; a worktree without that folder is refused.
+#[test]
+fn a_project_inside_a_repository_keeps_its_folder_in_each_worktree() {
+    let fixture = Fixture::new();
+    let below = PathBuf::from("packages").join("web");
+    let project = fixture.root.join(&below);
+    for checkout in [&fixture.root, &fixture.agent()] {
+        fs::create_dir_all(checkout.join(&below)).expect("project folder");
+    }
+    let resolve =
+        |context: &str| resolve_context(&project, &ReadContext::parse(context).expect("context"));
+
+    for (context, checkout) in [
+        ("", &fixture.root),
+        ("staged=true", &fixture.root),
+        ("revision=main", &fixture.root),
+        ("worktree=agent-a", &fixture.agent()),
+        ("worktree=agent-a&staged=true", &fixture.agent()),
+        ("worktree=agent-a&revision=HEAD", &fixture.agent()),
+    ] {
+        let resolved = resolve(context).expect("resolved context");
+        assert_eq!(resolved.folder(), checkout.join(&below), "{context}");
+        assert_eq!(resolved.worktree().root(), checkout, "{context}");
+    }
+    assert_eq!(
+        fixture.resolve("worktree=agent-a").folder(),
+        fixture.agent()
+    );
+
+    let missing = resolve("worktree=codex-1").expect_err("a worktree without the folder");
+    assert_eq!(
+        missing.slug().as_str(),
+        "rift.server.context_project_folder_missing"
+    );
+    assert_eq!(
+        missing.message(),
+        format!(
+            "worktree codex-1 has no folder {}, which this project is read from",
+            below.display()
+        )
+    );
+}
+
+/// The server of a profile resolves the context that names it from the folder of the
+/// profile, in Git and outside. A project beside it has none of the profiles that the
+/// `rift.toml` above both defines.
+#[test]
+fn a_folder_below_the_configuration_has_only_the_profile_it_is_the_root_of() {
+    let fixture = Fixture::new();
+    let unversioned = tempfile::tempdir().expect("folder outside Git");
+    let unversioned = fs::canonicalize(unversioned.path()).expect("root");
+    for root in [&fixture.root, &unversioned] {
+        for folder in ["docs", "web"] {
+            fs::create_dir_all(root.join(folder)).expect("folder");
+        }
+        fs::write(root.join("rift.toml"), "[profiles.docs]\nroot = 'docs'\n").expect("toml");
+        let context = ReadContext::parse("profile=docs").expect("context");
+
+        let resolved = resolve_context(&root.join("docs"), &context).expect("own profile");
+        let profile = resolved.profile().expect("profile");
+        assert_eq!(profile.root, root.join("docs"));
+
+        let refused = resolve_context(&root.join("web"), &context).expect_err("no profile");
+        assert_eq!(
+            refused.message(),
+            "context names profile docs, which rift.toml does not define; the profiles are none"
+        );
+    }
+}
+
+/// A change started in a linked worktree hands on the folder of the main one, for its live and
+/// staged files and for a profile. Started in the main worktree, that side needs no folder.
+#[test]
+fn a_change_reads_the_worktree_each_side_names_wherever_it_starts() {
+    let fixture = Fixture::new();
+    for checkout in [&fixture.root, &fixture.agent()] {
+        fs::create_dir_all(checkout.join("docs")).expect("docs");
+        fs::write(
+            checkout.join("rift.toml"),
+            "[profiles.docs]\nroot = 'docs'\n",
+        )
+        .expect("toml");
+    }
+    let folder = |path: PathBuf| Some(path.to_str().expect("UTF-8 folder").to_owned());
+    let main = folder(fixture.root.clone());
+    let agent = folder(fixture.agent());
+    for rest in ["", "&staged=true", "&profile=docs", "&revision=main"] {
+        for (start, expected) in [(fixture.root.clone(), &None), (fixture.agent(), &main)] {
+            let params = serde_json::from_value(serde_json::json!({
+                "from": format!("worktree=.{rest}"),
+                "to": format!("worktree=agent-a{rest}"),
+            }))
+            .expect("change parameters");
+            let (selection, from, to) = change_selection(&start, params).expect("selection");
+            assert_eq!(&selection.from.worktree, expected, "{rest}");
+            assert_eq!(selection.to.worktree, agent, "{rest}");
+            assert_eq!(selection.from.cached, rest == "&staged=true");
+            assert_eq!(selection.from.profile.is_some(), rest == "&profile=docs");
+            assert_eq!(from.value.worktree(), &Worktree::Main);
+            assert_eq!(to.value.worktree(), &Worktree::Name("agent-a".to_owned()));
+        }
+    }
+}
+
+/// An address that names a worktree is read from that checkout or refused, whatever the
+/// context says. Under a commit alone every checkout reads the same, except for the staged
+/// files and for a revision such as `HEAD`.
+#[test]
+fn an_address_is_accepted_for_the_checkout_it_names() {
+    let fixture = Fixture::new();
+    let agent = fixture.agent();
+    let accept = |root: &PathBuf, context: &str, selectors: &str| {
+        let address = format!("rift://source?namespace=local{selectors}&path=src/lib.rs");
+        let arguments = serde_json::json!({"context": context, "source": [address]});
+        accept_addresses(root, "sources", arguments.as_object().expect("arguments"))
+    };
+    let folder = format!("&worktree={}", agent.display());
+    for (root, context, selectors) in [
+        (&agent, "worktree=agent-a", "&worktree=agent-a"),
+        (&agent, "worktree=agent-a", folder.as_str()),
+        (&agent, "worktree=agent-a", ""),
+        (&agent, "worktree=agent-a", "&worktree=local"),
+        (&fixture.root, "worktree=.", "&worktree=."),
+        (&fixture.root, "revision=main", "&worktree=agent-a"),
+        (&fixture.root, "revision=main", "&worktree=.&cached=true"),
+    ] {
+        accept(root, context, selectors)
+            .unwrap_or_else(|error| panic!("{context} {selectors}: {error}"));
+    }
+    for (root, context, selectors, named, opened) in [
+        (&agent, "worktree=agent-a", "&worktree=.", ".", "agent-a"),
+        (
+            &fixture.root,
+            "revision=main",
+            "&worktree=agent-a&cached=true",
+            "agent-a",
+            ".",
+        ),
+        (
+            &fixture.root,
+            "revision=main",
+            "&worktree=agent-a&revision=HEAD",
+            "agent-a",
+            ".",
+        ),
+        (
+            &fixture.root,
+            "worktree=.&revision=main",
+            "&worktree=agent-a",
+            "agent-a",
+            ".",
+        ),
+    ] {
+        let error = accept(root, context, selectors).expect_err("another checkout is refused");
+        assert_eq!(
+            error.message(),
+            format!(
+                "source address rift://source?namespace=local{selectors}&path=src/lib.rs names \
+                 worktree {named}, but context {context} reads it in worktree {opened}"
+            )
+        );
+    }
+    let missing = accept(&agent, "worktree=agent-a", "&worktree=missing").expect_err("no worktree");
+    assert_eq!(
+        missing.slug().as_str(),
+        "rift.server.context_worktree_unknown"
+    );
+}
+
 #[test]
 fn an_unknown_worktree_lists_every_worktree() {
     let fixture = Fixture::new();
@@ -420,9 +619,11 @@ fn a_printed_root_has_no_verbatim_prefix() {
     );
     let resolved = ResolvedContext {
         context: ReadContext::default(),
+        folder: worktree.root().to_path_buf(),
         worktree,
         reads: ContextReads::Live,
         profile: None,
+        worktrees: Vec::new(),
     };
     assert_eq!(resolved.answer().worktree, r"C:\work\example-project");
 }

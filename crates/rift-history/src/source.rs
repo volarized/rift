@@ -186,7 +186,9 @@ impl Repository {
                         return Ok(SourceEntry::Directory);
                     }
                     None if index.entry_range(path.as_bytes().as_bstr()).is_some() => {
-                        return Err(unavailable(&path));
+                        return errors::server::read_source_conflict()
+                            .path(path.as_str())
+                            .fail();
                     }
                     None => return Ok(SourceEntry::Missing),
                 };
@@ -495,6 +497,7 @@ fn storage(operation: &str, error: impl std::fmt::Display) -> RiftError {
 mod tests {
     use super::{GitSourceState, PathState, Repository};
     use crate::fixture::{self, commit_all, git, init, merge_conflict};
+    use rift_error::errors;
     use std::fs;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -692,7 +695,8 @@ mod tests {
             ["file"]
         );
         assert!(selection.files(&|_| true)?.is_empty());
-        assert!(selection.file("file").is_err());
+        let refused = selection.file("file").expect_err("a file in conflict");
+        assert_eq!(refused.slug(), errors::server::read_source_conflict::SLUG);
         Ok(())
     }
 

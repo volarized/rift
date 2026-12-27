@@ -859,6 +859,7 @@ struct Work {
     python_reads: python_edges::lookups::Reads,
     javascript_depth: u8,
     javascript_reads: javascript_lookups::Reads,
+    rust_owners: rust::ReceiverOwners,
 }
 
 impl Work {
@@ -872,6 +873,7 @@ impl Work {
             python_reads: python_edges::lookups::Reads::default(),
             javascript_depth: 0,
             javascript_reads: javascript_lookups::Reads::default(),
+            rust_owners: rust::ReceiverOwners::default(),
         }
     }
 
@@ -3939,8 +3941,8 @@ pub(crate) fn each_position<R: Send>(
 const PIECE_SITES: usize = 64;
 
 /// The sites of a file, those of every kind together, up to which one worker resolves them
-/// all. Each piece of a file looks up again what the others found, which a smaller file does
-/// not repay.
+/// all. Each piece of a file looks up again most of what the others found, which a smaller
+/// file does not repay.
 pub(crate) const WHOLE_SITES_MAX: usize = 1_024;
 
 /// What `resolve` finds at each of the `count` sites of one kind in `file`, in their order.
@@ -3964,10 +3966,12 @@ fn each_site<R: Send>(
     if file.language == Some(ShippedLanguage::Python) || count <= PIECE_SITES || !is_large() {
         return (0..count).map(|at| resolve(at, work)).collect();
     }
+    let rust_owners = &work.rust_owners;
     let pieces = replay::each_piece(count.div_ceil(PIECE_SITES), |piece| {
         let first = piece * PIECE_SITES;
         let sites = first..count.min(first + PIECE_SITES);
         let mut work = Work::new();
+        work.rust_owners = rust_owners.piece();
         let found = sites.map(|at| resolve(at, &mut work)).collect::<Vec<_>>();
         (found, work.used)
     });

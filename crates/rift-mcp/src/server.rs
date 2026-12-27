@@ -61,7 +61,7 @@ use crate::metrics::{
     Ending, INITIALIZE, MCP_SERVER_OPERATION_DURATION, McpRequest, PING, RESOURCE_TEMPLATES_LIST,
     RESOURCES_LIST, RESOURCES_READ, SKILLS_GET, SKILLS_LIST, TOOLS_CALL, TOOLS_LIST,
 };
-use crate::output::{Json, ToolFailure};
+use crate::output::{Json, OutputPolicy, ToolFailure};
 use crate::parameters::{ParameterFailure, Parameters, SymbolExamples};
 use crate::resource;
 use crate::server_settings::ServerSettings;
@@ -725,6 +725,27 @@ impl RiftMcp {
         Ok(address.as_str().unwrap_or(uri).to_owned())
     }
 
+    /// The worktrees of the served repository, when it has several, and the refusal of a
+    /// `request` that names none of them or an address of another than its context.
+    async fn accepted_worktrees(
+        &self,
+        request: &CallToolRequestParams,
+    ) -> Result<(Option<crate::context::AddressWorktrees>, Option<RiftError>), ErrorData> {
+        let (root, request) = (self.root.clone(), request.clone());
+        tokio::task::spawn_blocking(move || {
+            let worktrees = crate::context::AddressWorktrees::of(&root);
+            let refused = worktrees.as_ref().and_then(|worktrees| {
+                context_missing(&request, Some(worktrees.context_required())).or_else(|| {
+                    let arguments = request.arguments.as_ref()?;
+                    crate::context::accept_addresses(&root, &request.name, arguments).err()
+                })
+            });
+            (worktrees, refused)
+        })
+        .await
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+    }
+
     /// Takes every address in the arguments of `request` that names a worktree by `.` or
     /// its name, as answers write it, to that worktree's folder, which a read takes.
     async fn address_folders(&self, request: &mut CallToolRequestParams) -> Result<(), ErrorData> {
@@ -804,6 +825,28 @@ impl RiftMcp {
             None,
             BuildCheckout::Unversioned,
             workspace_watcher,
+            LexicalLane::spawn,
+            None,
+        ))
+        .await?
+        .supervised()
+        .await
+        .with_settled_dependency_context()
+        .await)
+    }
+
+    /// [`Self::build_settled`] with a watcher on no path: neither an event nor the check its
+    /// start owes rebuilds a preparation the fixture installs.
+    pub(crate) async fn build_settled_unwatched(
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<Self, RiftError> {
+        Ok(Box::pin(Self::assemble_settled(
+            absolute_root(root)?,
+            limits,
+            None,
+            BuildCheckout::Unversioned,
+            crate::validation::unwatched,
             LexicalLane::spawn,
             None,
         ))
@@ -1271,6 +1314,19 @@ tokio::task_local! {
     /// The last snapshot of committed source the answer in progress built, set by
     /// [`one_source_state`].
     static SOURCE_STATE: Arc<tokio::sync::Mutex<Option<HeldSourceState>>>;
+}
+
+/// The files Git keeps that `revision` names, of a commit or staged; `None` for the live
+/// files, for a release, and for no revision.
+fn git_files(revision: Option<&Revision>) -> Option<rift_server::SourceStateSelection> {
+    let revision = revision?;
+    let cached = *revision == Revision::staged();
+    let commit = revision.git_revision();
+    (cached || commit.is_some()).then_some(rift_server::SourceStateSelection {
+        revision: commit,
+        cached,
+        submodule: None,
+    })
 }
 
 /// The snapshot of committed source an answer reads, with the checkout and the state the
@@ -2612,7 +2668,11 @@ impl RiftMcp {
             .await
             .map_err(candidates::read_failure)?;
         let mut answer = self
-            .read_sources(&params, commit.as_ref(), &worktree)
+            .read_sources(
+                &params,
+                (commit.as_ref(), context.value.staged()),
+                &worktree,
+            )
             .await?;
         answer.context = Some(context);
         Ok(Json(answer))
@@ -2635,7 +2695,7 @@ impl RiftMcp {
         Ok(Json(answer))
     }
 
-    #[doc = "Runs a SPARQL query over symbols, sources, edges and commits.\n\n`SERVICE :search` finds text and names. Pass an address from the answer to `symbols`."]
+    #[doc = "Runs a SPARQL query over symbols, sources, edges and commits.\n\n`SERVICE :search` finds text and names. At a revision or in staged files it finds names only: read the text with `sources`. Pass an address from the answer to `symbols`."]
     #[tool(name = "search", title = "Search", annotations(read_only_hint = true))]
     async fn search_query(
         &self,
@@ -2738,7 +2798,7 @@ impl RiftMcp {
                 .await
                 .map(|answer| (answer, PublicationAgreement::Unread));
         }
-        let Some(git) = params.revision.as_ref().and_then(Revision::git_revision) else {
+        let Some(files) = git_files(params.revision.as_ref()) else {
             return rift_tracing::traced!(
                 component = "search",
                 operation = "search.request",
@@ -2749,7 +2809,7 @@ impl RiftMcp {
         // The search index only ever holds the current tree, so a revision-addressed
         // search never consults it.
         let documentation = rift_index::SnapshotDocumentation::Collected;
-        self.read_at((Some(git), documentation), move |reads| {
+        self.read_at((files, documentation), move |reads| {
             let store = StoreAnswer::identifier_only();
             let references = EngineReferences::default();
             reads.search_until(&params, rows, &store, &references, &|| false)
@@ -3750,18 +3810,17 @@ impl RiftMcp {
         Ok((searched, commit))
     }
 
-    /// Runs one read against the tree the request names - the current
-    /// snapshot, or a snapshot built at the commit `git` resolves to - behind
-    /// the acceptance gate every request passes.
+    /// Runs one read against a snapshot of the `files` Git keeps, behind the
+    /// acceptance gate every request passes.
     ///
-    /// A revision snapshot is built per request from the workspace's git
+    /// The snapshot is built per request from the workspace's git
     /// objects, under the same `[source]` policy and bounds as the current
     /// one; `[providers.history] enabled = false` refuses it. It holds the documentation
     /// `documentation` names.
     async fn read_at<Answer>(
         &self,
-        (git, documentation): (
-            Option<rift_protocol::read::RevisionId>,
+        (files, documentation): (
+            rift_server::SourceStateSelection,
             rift_index::SnapshotDocumentation,
         ),
         operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
@@ -3777,15 +3836,7 @@ impl RiftMcp {
                 crate::server::StoreRead::Unread,
             )
             .await?;
-        let Some(git) = git else {
-            return self.current_tree_read(&resolved, operation).await;
-        };
-        let selection = rift_server::SourceStateSelection {
-            revision: Some(git),
-            cached: false,
-            submodule: None,
-        };
-        self.source_state_read(&resolved, (selection, documentation), operation)
+        self.source_state_read(&resolved, (files, documentation), operation)
             .await
     }
 
@@ -4000,10 +4051,9 @@ impl RiftMcp {
 
     /// Runs one read against `resolved`'s current-tree snapshot, behind the acceptance
     /// gate every request passes, and adds the `stale_index` warning when that snapshot
-    /// is served in spite of a recorded rebuild failure. Shared by `read_at`'s
-    /// current-tree path and `search`, which resolves the publication itself first so the
-    /// lexical tier's revision check and the identifier read it merges into can never
-    /// straddle two different snapshots.
+    /// is served in spite of a recorded rebuild failure. `search` resolves the publication
+    /// itself first, so the lexical tier's revision check and the identifier read it merges
+    /// into can never straddle two different snapshots.
     async fn current_tree_read<Answer>(
         &self,
         resolved: &ResolvedWorkspace,
@@ -5316,8 +5366,13 @@ impl RiftMcp {
     /// language server state from the engine pool serving that configuration.
     ///
     /// The map describes the current tree, so in a Git workspace a recorded rebuild failure
-    /// refuses it as it refuses every read of that tree.
-    async fn read_map(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
+    /// refuses it as it refuses every read of that tree. `output` names the representations
+    /// the reader gets.
+    async fn read_map(
+        &self,
+        uri: &str,
+        output: OutputPolicy,
+    ) -> Result<ReadResourceResult, ErrorData> {
         self.ensure_workspace_root().await?;
         let deadline = self.request_deadline().await;
         let current = self
@@ -5373,7 +5428,7 @@ impl RiftMcp {
             map.worktree_limit = u32::try_from(server.workspaces).ok();
         }
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
-            return resource::map_answer(uri, &map);
+            return resource::map_answer(uri, &map, output);
         }
         let pool = self.engine_pool_for(&current).await;
         for language in &mut map.languages {
@@ -5384,7 +5439,7 @@ impl RiftMcp {
                     .unwrap_or(LspState::Stopped);
             }
         }
-        resource::map_answer(uri, &map)
+        resource::map_answer(uri, &map, output)
     }
     /// Refuses cached workspace resources after their root disappears.
     async fn ensure_workspace_root(&self) -> Result<(), ErrorData> {
@@ -5482,17 +5537,10 @@ impl ServerHandler for RiftMcp {
         mut request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.address_folders(&mut request).await?;
         // The answer writes each typed address of a live file with its worktree before its
         // text is rendered, so the text and the structured content print one address.
-        let root = self.root.clone();
-        let worktrees =
-            tokio::task::spawn_blocking(move || crate::context::AddressWorktrees::of(&root))
-                .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        let worktrees_listed = worktrees
-            .as_ref()
-            .map(crate::context::AddressWorktrees::context_required);
+        let (worktrees, refused) = self.accepted_worktrees(&request).await?;
+        self.address_folders(&mut request).await?;
         let parameter_failure = ParameterFailure::default();
         let _ = context.extensions.insert(parameter_failure.clone());
         let measured =
@@ -5519,7 +5567,7 @@ impl ServerHandler for RiftMcp {
                 worktrees,
                 async {
                     rift_tracing::debug!("tool request started");
-                    if let Some(error) = context_missing(&request, worktrees_listed) {
+                    if let Some(error) = refused {
                         operation.record("error.type", error.slug().as_str());
                         return error
                             .mcp()
@@ -5732,7 +5780,8 @@ impl ServerHandler for RiftMcp {
                             result.into()
                         })
                     } else if request.uri == resource::MAP_URI {
-                        self.read_map(&request.uri).await.map(Into::into)
+                        let output = OutputPolicy::requested(&context.extensions);
+                        self.read_map(&request.uri, output).await.map(Into::into)
                     } else {
                         Err(ErrorData::invalid_params(
                             format!("no resource is published at {:?}", request.uri),
@@ -5843,18 +5892,20 @@ pub(crate) fn instructions(root: &Path) -> String {
     )
 }
 
-/// The refusal of `request` when it reads code and names no context in a repository with
-/// several checkouts, whose `refusal` lists them; `None` for any other call.
+/// The refusal of `request` when it reads what each worktree has for itself and names no
+/// worktree in a repository with several checkouts, whose `refusal` lists them; `None` for
+/// any other call. A context that names a registered project is left to the tool.
 fn context_missing(
     request: &CallToolRequestParams,
     refusal: Option<RiftError>,
 ) -> Option<RiftError> {
-    let named = request
-        .arguments
-        .as_ref()
-        .and_then(|arguments| arguments.get("context"))
-        .is_some_and(|context| !context.is_null());
-    refusal.filter(|_| !named && crate::schema::tool_takes_context(&request.name))
+    let unnamed =
+        crate::schema::contexts_without_worktree(&request.name, request.arguments.as_ref());
+    refusal.filter(|_| {
+        unnamed
+            .iter()
+            .any(|unnamed| unnamed.required && unnamed.context.project().is_none())
+    })
 }
 
 /// The engine pool held across requests, replaced when accepted LSP configuration changes.
@@ -5986,16 +6037,17 @@ impl RiftMcp {
     }
 
     /// The engine pool serving one captured publication's LSP configuration. An engine reads
-    /// the files of the working tree, so a publication at a commit gets a pool without one.
+    /// the files of the working tree, so a publication of files Git keeps gets a pool
+    /// without one.
     async fn engine_pool_for(&self, published: &PublishedWorkspace) -> Arc<EnginePool> {
         let (definitions, bindings) = published.configuration.lsp_runtime_configuration();
-        if published.serves_commit() {
+        if published.serves_git_files() {
             if !bindings.is_empty() {
                 rift_tracing::info!(
                     component = "edges",
                     operation = "read.engine",
-                    "a read at a commit asks no language engine, so edges only an engine finds \
-                     are missing"
+                    "a read at a commit or of staged files asks no language engine, so edges \
+                     only an engine finds are missing"
                 );
             }
             return self.engines.without_engines();
@@ -6484,7 +6536,7 @@ done
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
 
-        let answer = server.read_map("rift://map").await?;
+        let answer = server.read_map("rift://map", OutputPolicy::All).await?;
         let text = resource_json_text(&answer, "rift://map")?;
         let body: serde_json::Value = serde_json::from_str(&text)?;
         let languages = body["languages"]
@@ -6549,7 +6601,7 @@ done
 
     use crate::validation::RebuildRequest;
 
-    use super::{Parameters, RequestDeadline, RiftMcp};
+    use super::{OutputPolicy, Parameters, RequestDeadline, RiftMcp};
     use crate::storage::WorkspaceStorage;
     use crate::validation::lexical_double::StoreDouble;
     use crate::validation::{
@@ -6720,7 +6772,10 @@ done
         assert!(status.total.is_some_and(|total| total > 0));
         finish_preparation(&assembled, initial).await?;
         assert_eq!(assembled.server.index_status().await.prepared, None);
-        let map = assembled.server.read_map("rift://map").await?;
+        let map = assembled
+            .server
+            .read_map("rift://map", OutputPolicy::All)
+            .await?;
         assert!(!map.contents.is_empty());
         assert!(!assembled.server.index_status().await.indexing);
         Ok(())
@@ -6733,7 +6788,7 @@ done
         let initial = crate::validation::discover_initial_workspace(&assembled.context)
             .await?
             .ok_or("initial discovery was cancelled")?;
-        let map = assembled.server.read_map("rift://map");
+        let map = assembled.server.read_map("rift://map", OutputPolicy::All);
         let source = assembled
             .server
             .read_source_resource("rift://source?namespace=local&path=src/lib.rs");
@@ -7807,6 +7862,53 @@ done
             "a read after the ignore file was removed must answer from a current \
              publication: {shown:?}"
         );
+        Ok(())
+    }
+
+    /// The edit lands after the first publication and before the watcher runs. That watcher
+    /// is over another folder, so no event names the edit, and no request asks for it.
+    #[tokio::test]
+    async fn an_edit_before_the_watcher_runs_is_published_without_a_request() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let elsewhere = tempfile::tempdir()?;
+        let edited = directory.path().join("lib.rs");
+        fs::write(&edited, "pub fn beacon() {}\n")?;
+        let configuration = "[server]\nvalidation_interval = \"1h\"\n";
+        super::hermetic_workspace(directory.path(), configuration)?;
+        let other = elsewhere.path().to_path_buf();
+        let assembled = RiftMcp::assemble_settled(
+            super::absolute_root(directory.path())?,
+            WorkspaceIndexLimits::default(),
+            None,
+            crate::identity::BuildCheckout::Unversioned,
+            move |_: &std::path::Path, validation: &Arc<crate::validation::IndexValidation>| {
+                fs::write(&edited, "pub fn latecomer() {}\n").expect("the edit is written");
+                super::workspace_watcher(&other, validation)
+            },
+            LexicalLane::spawn,
+            None,
+        )
+        .await?;
+        let server = assembled.supervised().await;
+
+        let published = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let changed = server.validation.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let index = server.published_index().await;
+                if index
+                    .symbols("latecomer")
+                    .is_ok_and(|found| !found.is_empty())
+                {
+                    return;
+                }
+                changed.await;
+            }
+        });
+        published
+            .await
+            .map_err(|_| "the edit made before the watcher ran was not published")?;
         Ok(())
     }
 
@@ -10177,7 +10279,7 @@ done
         .await?;
         let server = assembled.supervised().await;
         held.reached().await?;
-        let map = server.read_map("rift://map").await?;
+        let map = server.read_map("rift://map", OutputPolicy::All).await?;
         assert!(!map.contents.is_empty());
         Ok((directory, server, held))
     }
@@ -10282,7 +10384,7 @@ done
 
     /// The Rust symbols `rift://map` counts.
     async fn mapped_rust_symbols(server: &RiftMcp) -> TestResult<serde_json::Value> {
-        let answer = server.read_map("rift://map").await?;
+        let answer = server.read_map("rift://map", OutputPolicy::All).await?;
         let map: serde_json::Value =
             serde_json::from_str(&resource_json_text(&answer, "rift://map")?)?;
         let rust = map["languages"]
@@ -10310,7 +10412,8 @@ done
         assert_eq!(mapped_rust_symbols(server).await?, 1);
 
         fail_rebuild_after_events(directory.path(), server, 1).await?;
-        let refusal = tokio::time::timeout(UNWAITED_READ_MAX, server.read_map("rift://map"))
+        let read = server.read_map("rift://map", OutputPolicy::All);
+        let refusal = tokio::time::timeout(UNWAITED_READ_MAX, read)
             .await
             .map_err(|_| "a map read under a recorded failure must not wait")?
             .expect_err("the map of the tree before the edit must not answer");
@@ -12714,7 +12817,7 @@ done
         let (server, double) = server_over_gated_store(directory.path(), "").await?;
         assert!(server.index_status().await.indexing);
         double.release_one();
-        let map = server.read_map("rift://map").await?;
+        let map = server.read_map("rift://map", OutputPolicy::All).await?;
         assert!(!map.contents.is_empty());
         assert!(!server.index_status().await.indexing);
         Ok(())
@@ -12988,7 +13091,7 @@ done
     #[tokio::test]
     async fn map_answers_compact_text_then_json() -> TestResult {
         let (_directory, server) = fixture().await?;
-        let answer = server.read_map("rift://map").await?;
+        let answer = server.read_map("rift://map", OutputPolicy::All).await?;
         assert_eq!(answer.contents.len(), 2, "{:?}", answer.contents);
         let compact = resource_compact_text(&answer, "rift://map")?;
         assert!(compact.starts_with("workspace"), "{compact}");
@@ -13003,7 +13106,7 @@ done
         let (directory, assembled) = unsupervised_fixture().await?;
         let server = &assembled.server;
 
-        let first = server.read_map("rift://map").await?;
+        let first = server.read_map("rift://map", OutputPolicy::All).await?;
         super::hermetic_workspace(directory.path(), "[languages.rust]\nenabled = false\n")?;
         fs::write(directory.path().join("late.rs"), "pub fn late() {}\n")?;
         assembled.context.validation.observe_whole_workspace()?;
@@ -13012,7 +13115,7 @@ done
             rebuild_workspace(&assembled.context, pending, workspace_capture()).await?,
             RebuildOutcome::Published
         );
-        let next = server.read_map("rift://map").await?;
+        let next = server.read_map("rift://map", OutputPolicy::All).await?;
         let json = resource_json_text(&next, "rift://map")?;
         assert_ne!(json, resource_json_text(&first, "rift://map")?);
 
@@ -13671,11 +13774,11 @@ done
     fn symbol_failure_requests(
         id: &rift_protocol::read::SymbolAddress,
     ) -> TestResult<[(serde_json::Value, &'static str); 2]> {
-        let mut staged = symbol_request(id)?;
-        staged["context"] = json!("staged=true");
+        let mut package = symbol_request(id)?;
+        package["context"] = json!("staged=true&package=pkg:cargo/serde@1.0.228");
         let mut limit = symbol_request(id)?;
         limit["max_results"] = json!(false);
-        Ok([(staged, "invalid_request"), (limit, "invalid_request")])
+        Ok([(package, "invalid_request"), (limit, "invalid_request")])
     }
 
     #[tokio::test]
@@ -14307,6 +14410,124 @@ done
 
         release.send(())?;
         holder.await??;
+        Ok(())
+    }
+
+    /// Counts how often a search asks whether its caller still waits, and holds it at the first
+    /// time: that one reports itself and waits for the release.
+    struct HeldSearch {
+        ready: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+        asks: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    fn held_search() -> HeldSearch {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let first = std::sync::Mutex::new(Some((started, held)));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let asks = move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let first = first.lock().expect("no ask panics").take();
+            if let Some((started, held)) = first {
+                let _ = started.send(());
+                let _ = held.recv();
+            }
+        };
+        HeldSearch {
+            ready,
+            release,
+            asked,
+            asks: Arc::new(asks),
+        }
+    }
+
+    /// Selects every method of [`crowded_server`].
+    const CROWD: &str = "SELECT ?hit { SERVICE :search { ?hit :query 'beacon'; :scope 'local'; \
+         :target 'symbol' } }";
+
+    /// A server with one read worker, and so with one place for graph queries, over more
+    /// methods of one name than a query lists as a short step.
+    async fn crowded_server() -> TestResult<(tempfile::TempDir, RiftMcp)> {
+        use std::fmt::Write as _;
+
+        let mut source = "export function lantern() {}\n".to_owned();
+        for class in 0..=rift_protocol::query::QUERY_MAX_RESULTS {
+            writeln!(source, "export class Harbor{class} {{ beacon() {{}} }}")?;
+        }
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        rift_history::fixture::init(&root);
+        super::hermetic_workspace(&root, "[server]\nreadiness_timeout = \"30s\"\n")?;
+        fs::write(root.join("index.ts"), source)?;
+        rift_history::fixture::commit_all(&root, "seed");
+        let mut server = RiftMcp::build_settled(&root, WorkspaceIndexLimits::default()).await?;
+        search_after_population(&server, "lantern").await?;
+        server.lanes = super::WorkerLanes::isolated(1, 30_000);
+        Ok((directory, server))
+    }
+
+    /// A search with many hits is held while it builds them, in the only place there is. The
+    /// reads answer meanwhile with the only read worker. Released, the query takes the place
+    /// again for its graph, so it never waits for the place its own search holds.
+    #[tokio::test]
+    async fn reads_answer_while_a_large_search_builds_its_hits() -> TestResult {
+        let (_directory, server) = crowded_server().await?;
+        let HeldSearch {
+            ready,
+            release,
+            asks,
+            ..
+        } = held_search();
+        let search = super::candidates::SEARCH_ASKS.scope(asks, query_rows(&server, CROWD));
+        let reads = async {
+            ready.await?;
+            let symbols = serde_json::from_value(
+                json!({"symbol": "rift://symbol/typescript/index#lantern"}),
+            )?;
+            let sources = serde_json::from_value(
+                json!({"source": "rift://source?namespace=local&path=index.ts"}),
+            )?;
+            let change = serde_json::from_value(json!({"from": "revision=HEAD"}))?;
+            server
+                .symbols(Parameters(symbols), rmcp::model::Extensions::new())
+                .await?;
+            server.sources(Parameters(sources)).await?;
+            server.change(Parameters(change)).await?;
+            release.send(())?;
+            Ok::<_, Box<dyn Error>>(())
+        };
+        let (rows, ()) = tokio::try_join!(Box::pin(search), Box::pin(reads))?;
+        assert!(matches!(rows, Some(1..)), "the search answers: {rows:?}");
+        Ok(())
+    }
+
+    /// The caller of a search goes away while the search builds its hits. The search doesn't
+    /// ask a second time, and its place serves the next graph query.
+    #[tokio::test]
+    async fn a_large_search_nobody_waits_for_frees_its_place() -> TestResult {
+        let (_directory, server) = crowded_server().await?;
+        let HeldSearch {
+            ready,
+            release,
+            asked,
+            asks,
+        } = held_search();
+        let search = super::candidates::SEARCH_ASKS.scope(asks, query_rows(&server, CROWD));
+        tokio::select! {
+            biased;
+            ended = Box::pin(search) => {
+                return Err(format!("the search is held until its release: {ended:?}").into());
+            }
+            started = ready => started?,
+        }
+        release.send(())?;
+
+        let next = server.lanes.run_graph_query("next query", |_| Ok(()));
+        tokio::time::timeout(Duration::from_secs(30), next).await??;
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
@@ -15062,7 +15283,7 @@ done
         assert_eq!(replayed.worktree().root(), agent.as_path());
         assert_eq!(replayed.answer(), context);
 
-        // A call through tools/call that names no context is refused: two checkouts exist.
+        // A call through tools/call that names no worktree is refused: two checkouts exist.
         let wired = server.clone();
         let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn(async move {
@@ -15073,31 +15294,42 @@ done
             service.waiting().await.expect("server stops")
         });
         let client = ().serve(client_transport).await?;
-        let refused = client
-            .call_tool(
-                CallToolRequestParams::new("search")
-                    .with_arguments(arguments(&json!({"query": "amber"}))?),
-            )
-            .await?;
-        assert_eq!(refused.is_error, Some(true));
-        let text = refused
-            .content
-            .iter()
-            .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
-            .collect::<String>();
         let main_folder = rift_history::fixture::printed_folder(&main);
         let agent_folder = rift_history::fixture::printed_folder(&agent);
         let width = main_folder.len().max(agent_folder.len());
-        assert_eq!(
-            text,
-            format!(
-                "error - invalid request\n\
-                 context is required: this repository has several worktrees. Pass the context \
-                 of the worktree whose folder holds your working directory:\n\n\
-                 context: worktree=.        | {main_folder:<width$}  | main\n\
-                 context: worktree=agent-a  | {agent_folder:<width$}  | feat/agent\n"
-            )
-        );
+        for (tool, unnamed) in [
+            ("search", json!({"query": "amber"})),
+            (
+                "search",
+                json!({"query": "amber", "context": "revision=HEAD"}),
+            ),
+            ("change", json!({})),
+            (
+                "change",
+                json!({"from": "worktree=.", "to": "revision=HEAD"}),
+            ),
+        ] {
+            let refused = client
+                .call_tool(CallToolRequestParams::new(tool).with_arguments(arguments(&unnamed)?))
+                .await?;
+            assert_eq!(refused.is_error, Some(true), "{tool} {unnamed}");
+            let text = refused
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                .collect::<String>();
+            assert_eq!(
+                text,
+                format!(
+                    "error - invalid request\n\
+                     context is required: this repository has several worktrees. Pass the \
+                     context of the worktree whose folder holds your working directory:\n\n\
+                     context: worktree=.        | {main_folder:<width$}  | main\n\
+                     context: worktree=agent-a  | {agent_folder:<width$}  | feat/agent\n"
+                ),
+                "{tool} {unnamed}"
+            );
+        }
         client.cancel().await?;
         serving.await?;
         Ok(())

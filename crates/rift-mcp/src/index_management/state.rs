@@ -370,6 +370,8 @@ pub(crate) struct SyncLock {
 }
 
 impl SyncLock {
+    /// Claims the sync lock in `directory`, past the readers of [`sync_running`]. It blocks
+    /// the calling thread while such a reader holds the file.
     pub(super) fn claim(directory: &Path) -> Result<Self, RiftError> {
         std::fs::create_dir_all(directory).map_err(|error| disk(directory, error))?;
         let path = directory.join(SYNC_LOCK);
@@ -381,7 +383,7 @@ impl SyncLock {
             .truncate(false)
             .open(&path)
             .map_err(|error| disk(&path, error))?;
-        match file.try_lock() {
+        match crate::election::lock_past_probes(&file) {
             Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(unavailable("sync index", "another index sync is running"))

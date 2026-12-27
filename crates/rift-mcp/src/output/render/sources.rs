@@ -10,7 +10,7 @@ use crate::output::text::{TextError, TextWriter};
 /// empty line, then the lines as they are, a blank line between two sources.
 ///
 /// An address that could not be read is a sentence in place of that first line, and its reason in
-/// place of the lines.
+/// place of the lines. A page past the last is its address and page, without lines.
 pub(super) fn render(out: &mut TextWriter, answer: &SourcesToolResult) -> Result<(), TextError> {
     for (index, source) in answer.sources.iter().enumerate() {
         if index > 0 {
@@ -19,12 +19,17 @@ pub(super) fn render(out: &mut TextWriter, answer: &SourcesToolResult) -> Result
         let context = layout::context_label(source.context().or(answer.context.as_ref()));
         match source {
             SourceEntry::Lines(lines) => {
-                let head = format!(
-                    "{} | lines {}-{} | page {}/{}",
-                    lines.source, lines.first_line, lines.last_line, lines.page, lines.pages
-                );
-                layout::element(out, &head, &context)?;
-                out.raw_lines(0, &lines.text)?;
+                if let (Some(first), Some(last)) = (lines.first_line, lines.last_line) {
+                    let head = format!(
+                        "{} | lines {first}-{last} | page {}/{}",
+                        lines.source, lines.page, lines.pages
+                    );
+                    layout::element(out, &head, &context)?;
+                    out.raw_lines(0, &lines.text)?;
+                } else {
+                    let past = layout::past_end(lines.page, lines.pages);
+                    layout::empty_element(out, &format!("{}{past}", lines.source), &context)?;
+                }
             }
             SourceEntry::Failed(failure) => {
                 let verdict = if failure.code == ErrorCode::ResourceNotFound {

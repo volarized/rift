@@ -351,26 +351,19 @@ impl RiftMcp {
         read: StoreRead,
         deadline: RequestDeadline,
     ) -> Result<super::super::ResolvedWorkspace, ToolFailure> {
-        let revision = params
-            .revision
-            .as_ref()
-            .and_then(rift_protocol::revision::Revision::git_revision);
-        if revision.is_none() {
+        let files = crate::server::git_files(params.revision.as_ref());
+        if files.is_none() {
             note_later_comparison();
         }
         let resolved = self
             .published_workspace(super::super::wire::ErrorPhase::Read, deadline, read)
             .await?;
         let mut resolved = self.with_known_dependency_context(resolved, deadline).await;
-        if let Some(revision) = revision {
+        if let Some(files) = files {
             let reads = self
                 .source_state_snapshot(
                     &resolved,
-                    rift_server::SourceStateSelection {
-                        revision: Some(revision),
-                        cached: false,
-                        submodule: None,
-                    },
+                    files,
                     // The searches of the query read the same snapshot.
                     rift_index::SnapshotDocumentation::Collected,
                 )
@@ -482,10 +475,16 @@ impl RiftMcp {
             .map(|query| query.with_default_scope(&search_configuration.default_scope))
             .collect::<Vec<_>>();
         let query = &queries[0];
+        // Each read of the staged files names a tree of its own, so a later page finds the
+        // answer of its first page under what the request names.
+        let staged = params
+            .revision
+            .as_ref()
+            .filter(|_| resolved.published.reads.serves_staged());
         let key = query_key(
             query,
             params.language,
-            &revision,
+            staged.unwrap_or(&revision),
             resolved.published.epoch,
             &params.context,
         )
@@ -513,10 +512,8 @@ impl RiftMcp {
                     deadline,
                 )
                 .await?;
-            match kept {
-                Some(output) => return Ok(output),
-                None if continues => return Err(read_failure(page_not_kept(params.page))),
-                None => {}
+            if let Some(output) = kept {
+                return Ok(output);
             }
         }
         let answer =
@@ -643,7 +640,7 @@ impl RiftMcp {
                     return Ok(None);
                 }
                 let mut output = query_page(
-                    &view,
+                    Some(&view),
                     &answer,
                     QueryPageOptions {
                         include: paging.2,
@@ -727,7 +724,7 @@ impl RiftMcp {
             Ok(acquired) => acquired,
             Err(reason) => return Ok(Err(reason)),
         };
-        let reads_current_tree = !resolved.published.serves_commit();
+        let reads_current_tree = !resolved.published.serves_git_files();
         // The searches take over the publication this query compared with the tree only where
         // the comparison after them starts the query over for a tree that moved meanwhile.
         let compared = reads_current_tree.then_some(resolved);
@@ -749,7 +746,7 @@ impl RiftMcp {
         if !retrieved.is_empty()
             && reads_current_tree
             && !self
-                .engine_tree_matches_by(&resolved.published, deadline, "search")
+                .searched_tree_matches(&resolved.published, deadline)
                 .await?
         {
             return Err(read_failure(refuse_moved_tree("search")));
@@ -772,6 +769,23 @@ impl RiftMcp {
             configuration,
             warnings,
         }))
+    }
+
+    /// Whether the tree still matches `published` once the searches of a query are done. A
+    /// query whose time ends before that is known took too long: the same query would again.
+    pub(super) async fn searched_tree_matches(
+        &self,
+        published: &Arc<super::super::PublishedWorkspace>,
+        deadline: RequestDeadline,
+    ) -> Result<bool, ToolFailure> {
+        let late = || read_failure(deadline_failure(deadline.budget()));
+        if deadline.is_spent() {
+            return Err(late());
+        }
+        let matches = Box::pin(self.engine_tree_matches(published));
+        tokio::time::timeout_at(deadline.at(), matches)
+            .await
+            .map_err(|_elapsed| late())?
     }
 
     async fn prepare_retrievals(
@@ -1055,7 +1069,7 @@ fn selected_query_revision(
         _ => None,
     };
     let dependencies = resolved.published.reads.dependency_context();
-    if query.names_local_graph() || exact::selected_symbol(query).is_none() {
+    if query.names_local_graph() || query.selected_symbol().is_none() {
         // The release the workspace records is the one its served index already reads.
         let recorded = dependencies
             .select_release_origin(&owner, registry.as_ref(), None)
@@ -1136,12 +1150,14 @@ fn project_retrievals(
     warnings: &mut Vec<ReadWarning>,
 ) -> Result<(), RiftError> {
     for (selection, entry) in query.retrieval_requests().iter().zip(retrieved) {
-        let Some(flows) = entry.flows.take() else {
+        if let Some(flows) = entry.flows.take() {
+            let flows = flows.finish(warnings);
+            dataset.insert_flows(selection, &flows)?;
+        } else {
             dataset.insert_retrieval(selection, &entry.result)?;
-            continue;
-        };
-        let flows = flows.finish(warnings);
-        dataset.insert_flows(selection, &flows)?;
+        }
+        // From here on the facts stand for the hits, and only the view of the result is read.
+        entry.result.results = Vec::new();
     }
     Ok(())
 }
@@ -1506,6 +1522,10 @@ impl QueryRetention<'_> {
     /// page always answer anew. The two are compared outside the lock, so that a large answer
     /// holds up no other reader; when another reader stored one meanwhile, that one is
     /// compared, at most [`COMPARISONS_MAX`] times in all.
+    ///
+    /// A later page is asked here only when the answer of its first page is not kept. It is
+    /// answered by [`unkept_page`], and nothing is kept: the pages after it must not continue
+    /// an answer whose first page nobody read.
     fn store(
         self,
         views: &rift_server::LocalSymbolViews,
@@ -1513,6 +1533,10 @@ impl QueryRetention<'_> {
         cancellation: &QueryCancellation,
     ) -> Result<QueryOutput, RiftError> {
         static STORING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        if self.paging.0 > 1 {
+            let display = QueryDisplay::for_answer(self.answer);
+            return unkept_page(self.answer, self.page_options(display));
+        }
         let rows = match self.answer {
             QueryAnswer::Bindings { bindings, .. } => bindings.len(),
             QueryAnswer::Graph { triples } => triples.len(),
@@ -1535,7 +1559,7 @@ impl QueryRetention<'_> {
                 && *epoch == self.key.epoch
                 && *warnings == self.warnings
             {
-                return query_page(view, older, self.page_options(display.clone()));
+                return query_page(Some(view), older, self.page_options(display.clone()));
             }
             let answer = alike
                 .as_ref()
@@ -1585,7 +1609,7 @@ impl QueryRetention<'_> {
             if cancellation.is_cancelled() {
                 return errors::search::query_cancelled().fail();
             }
-            response = Some(query_page(&view, answer, self.page_options(display))?);
+            response = Some(query_page(Some(&view), answer, self.page_options(display))?);
             Ok(true)
         })?;
         response.ok_or_else(retention_failure)
@@ -1672,7 +1696,7 @@ fn evaluate_acquired_query(
 
 /// Selects one fixed-size answer page within the accepted response byte bound.
 pub(crate) fn query_page(
-    view: &CapturedView,
+    view: Option<&CapturedView>,
     answer: &QueryAnswer,
     options: QueryPageOptions<'_>,
 ) -> Result<QueryOutput, RiftError> {
@@ -1716,7 +1740,7 @@ pub(crate) fn query_page(
         QueryReadResult::Results(Box::new(QueryResult {
             context: None,
             answer,
-            view: Some(view.clone()),
+            view: view.cloned(),
             revision: None,
             pagination: paged.then_some(pagination),
             warnings: options.warnings,
@@ -1728,7 +1752,7 @@ pub(crate) fn query_page(
     crate::proxy::encode_bounded(&output, maximum).map_err(|_| page_failure())?;
     Ok(output)
 }
-fn deadline_failure(budget: std::time::Duration) -> RiftError {
+pub(super) fn deadline_failure(budget: std::time::Duration) -> RiftError {
     errors::search::query_deadline_exceeded()
         .timeout_ms(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
         .error()
@@ -1745,9 +1769,36 @@ fn page_failure() -> RiftError {
         .error()
 }
 
+/// A later page of `answer`, evaluated because the answer of its first page is not kept.
+///
+/// A page past the last holds no row, so any evaluation answers it. So does a boolean, which
+/// has no pages.
+///
+/// # Errors
+/// Refuses a page with rows, see [`page_not_kept`].
+pub(crate) fn unkept_page(
+    answer: &QueryAnswer,
+    options: QueryPageOptions<'_>,
+) -> Result<QueryOutput, RiftError> {
+    let page = options.page;
+    let output = query_page(None, answer, options)?;
+    let without_rows = match &output.result {
+        QueryReadResult::Results(result) => result
+            .pagination
+            .as_ref()
+            .is_none_or(|pagination| pagination.page > pagination.pages),
+        QueryReadResult::Unavailable(_) => false,
+    };
+    if without_rows {
+        Ok(output)
+    } else {
+        Err(page_not_kept(page))
+    }
+}
+
 /// Refuses a later page whose first page's answer is no longer kept. Another evaluation
 /// gives the rows in another order, so its pages would repeat some rows and miss others.
-pub(crate) fn page_not_kept(page: u64) -> RiftError {
+fn page_not_kept(page: u64) -> RiftError {
     errors::server::read_invalid()
         .field("page")
         .violation(format!(
@@ -1882,7 +1933,7 @@ mod tests {
         for included in [false, true] {
             for page in [1, 2] {
                 let output = query_page(
-                    &view,
+                    Some(&view),
                     &answer,
                     QueryPageOptions {
                         include: included
@@ -2550,8 +2601,8 @@ mod tests {
         assert!(refused.contains("read page 1 again"), "{refused}");
         assert_eq!(
             evaluations(),
-            0,
-            "a later page of a released view is not read from another evaluation"
+            1,
+            "a released answer is evaluated again to tell a page past its last"
         );
         let mut retained = query(50);
         retained.page = 2;
@@ -2563,6 +2614,55 @@ mod tests {
             0,
             "a retained view still answers its later page"
         );
+        Ok(())
+    }
+
+    /// A page past the last is empty, also when nobody read page 1. It keeps no answer, so a
+    /// page with rows is still refused after it.
+    #[tokio::test]
+    async fn a_page_past_the_last_is_empty_without_a_kept_answer() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let read = |query: &str, page: u64| {
+            let server = server.clone();
+            let request = QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
+                query: query.to_owned(),
+                max_results: 1,
+                page,
+                ..Default::default()
+            };
+            async move {
+                let output = server
+                    .graph_query(request)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?
+                    .0;
+                match output.result {
+                    QueryReadResult::Results(answer) => Ok::<_, String>(answer),
+                    QueryReadResult::Unavailable(unavailable) => Err(format!("{unavailable:?}")),
+                }
+            }
+        };
+        let rows = "SELECT ?value { VALUES ?value { 1 2 } } ORDER BY ?value";
+        let past = read(rows, 99).await?;
+        assert_eq!(past.pagination, Some(Pagination::new(99, 1, 2)));
+        assert!(
+            matches!(&past.answer, QueryAnswer::Bindings { bindings, .. } if bindings.is_empty()),
+            "{past:?}"
+        );
+        let refused = read(rows, 2).await.expect_err("page 1 was not read");
+        assert!(refused.contains("read page 1 again"), "{refused}");
+        read(rows, 1).await?;
+        let past = read(rows, 3).await?;
+        assert_eq!(past.pagination, Some(Pagination::new(3, 1, 2)));
+        let boolean = read("ASK { VALUES ?value { 1 } }", 2).await?;
+        assert_eq!(boolean.answer, QueryAnswer::Boolean { value: true });
+        assert_eq!(boolean.pagination, None);
         Ok(())
     }
 
@@ -3666,6 +3766,39 @@ mod tests {
         assert!(
             format!("{failure:?}").contains("selects its graph with FROM"),
             "{failure:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_describe_from_the_local_graph_reads_the_project_under_a_package() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='graph_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(directory.path().join("lib.rs"), "pub fn alpha() {}\n")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let alpha = static_endpoint(&server, "alpha").await?;
+        let result = server
+            .graph_query(QueryParams {
+                context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
+                query: format!("DESCRIBE <{alpha}> FROM <urn:rift:graph:local>"),
+                ..Default::default()
+            })
+            .await
+            .map_err(|failure| format!("{failure:?}"))?
+            .0
+            .result;
+        assert!(
+            matches!(&result, QueryReadResult::Results(result)
+            if matches!(&result.answer, QueryAnswer::Graph { triples }
+                if triples.iter().any(|triple| matches!(&triple.object,
+                    rift_protocol::query::RdfTerm::Literal { value, .. } if value == "alpha")))),
+            "{result:?}"
         );
         Ok(())
     }

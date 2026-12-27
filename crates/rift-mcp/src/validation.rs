@@ -4,10 +4,13 @@
 mod background;
 mod git_position;
 mod progress_rate;
+mod watch_release;
 
 #[cfg(test)]
 pub(crate) use git_position::compare_commits;
 pub(crate) use progress_rate::{PreparationSampler, SAMPLE_INTERVAL};
+#[cfg(test)]
+pub(crate) use watch_release::release_hold;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -436,12 +439,14 @@ impl PublishedWorkspace {
         selected
     }
 
-    /// Whether this publication answers from the files of a commit, not from those of the
-    /// working tree.
-    pub(crate) fn serves_commit(&self) -> bool {
-        self.reads
-            .served_revision()
-            .is_ok_and(|served| served.git_revision().is_some())
+    /// Whether this publication answers from the files Git keeps, of a commit or staged, not
+    /// from those of the working tree.
+    pub(crate) fn serves_git_files(&self) -> bool {
+        self.reads.serves_staged()
+            || self
+                .reads
+                .served_revision()
+                .is_ok_and(|served| served.git_revision().is_some())
     }
 
     pub(crate) fn workspace_map(&self) -> &WorkspaceMap {
@@ -1175,6 +1180,8 @@ pub(crate) struct IndexValidation {
     server_settings: std::sync::OnceLock<ServerSettings>,
     /// Fired when [`Self::server_settings`] is set.
     server_settings_fed: Notify,
+    /// Told once the native watcher runs. A change made before that raised no event.
+    watch_started: Notify,
     /// The server's retained views, notified when a workspace publication becomes current.
     local_views: std::sync::OnceLock<Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>>,
     /// The watch failures recorded since the last report of their repeats.
@@ -1608,6 +1615,7 @@ impl IndexValidation {
                 configuration_edits: std::sync::OnceLock::new(),
                 server_settings: std::sync::OnceLock::new(),
                 server_settings_fed: Notify::new(),
+                watch_started: Notify::new(),
                 local_views: std::sync::OnceLock::new(),
                 watch_failures: SyncMutex::new(WatchFailures::default()),
                 preparation_rate: SyncMutex::new(PreparationSampler::default()),
@@ -2686,7 +2694,11 @@ impl<Watch> WatchWorkspace for Watch where
 {
 }
 
-/// Creates one native watcher over the workspace root and the Git paths beside it.
+/// Creates one native watcher over the workspace root and the Git paths beside it, and tells
+/// `validation` once it runs.
+///
+/// The watcher can outlive its workspace until the system releases it: its callback holds
+/// `validation` weakly and takes no event once the workspace is cancelled.
 pub(crate) fn workspace_watcher(
     root: &Path,
     validation: &Arc<IndexValidation>,
@@ -2695,9 +2707,13 @@ pub(crate) fn workspace_watcher(
     watcher_hold::wait(root);
     let roots = WatchRoots::resolve(root)?;
     let event_roots = roots.clone();
-    let validation = Arc::clone(validation);
+    let observing = Arc::downgrade(validation);
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-        report_watch_outcome(&event_roots, &validation, result);
+        if let Some(validation) = observing.upgrade()
+            && !validation.cancellation.is_cancelled()
+        {
+            report_watch_outcome(&event_roots, &validation, result);
+        }
     })
     .map_err(|error| {
         errors::server::read_unavailable()
@@ -2740,6 +2756,7 @@ pub(crate) fn workspace_watcher(
             .map_err(refused)?;
     }
     paths.commit().map_err(refused)?;
+    validation.watch_started.notify_one();
     Ok(watcher)
 }
 
@@ -2747,9 +2764,9 @@ pub(crate) fn workspace_watcher(
 ///
 /// Native setup takes seconds on a large tree, so a served workspace starts it after the
 /// workspace is admitted, after a background turn of the process's collection gate and under a
-/// collection lane permit, and goes on: every read captures the tree itself, so a change made
-/// before the watcher runs is read by the next request, and the watcher only wakes the
-/// supervisor for the changes after it.
+/// collection lane permit, and goes on. The watcher names only the changes after its start.
+/// Every read captures the tree itself, so it finds a change made before that start, and
+/// without a read the supervisor finds it: it compares the files once the watcher runs.
 pub(crate) enum PendingWatcher {
     /// A watcher that already runs.
     Running(notify::RecommendedWatcher),
@@ -2800,7 +2817,9 @@ impl PendingWatcher {
     /// the process, then for a permit of the collection lane, and creates the watcher on
     /// the blocking pool under that permit. A refused start is a watch
     /// failure, which refuses every rebuild, as a watcher that failed while running does.
-    /// A cancellation before or during the wait starts nothing.
+    /// A cancellation before or during the wait starts nothing, and one during the start does
+    /// not wait for it: the watcher is released once it runs. While too many earlier watchers
+    /// wait for their release, the start waits too.
     async fn settle(
         self,
         lanes: &crate::blocking::WorkerLanes,
@@ -2810,6 +2829,7 @@ impl PendingWatcher {
             Self::Running(watcher) => return Some(WatchRunning::new(watcher, validation)),
             Self::Waiting(start) => start,
         };
+        watch_release::room(&validation.cancellation).await?;
         // The turn orders the start behind the builds of the process and is released at
         // once: a rebuild a read waits on takes its own turn while the setup runs.
         drop(
@@ -2841,14 +2861,18 @@ impl PendingWatcher {
             span,
             watch,
         } = start;
-        let started = tokio::task::spawn_blocking(move || {
+        let mut setup = tokio::task::spawn_blocking(move || {
             let started = span.in_scope(|| watch(&root, &start_validation));
             drop(permit);
-            started
-        })
-        .await;
+            started.map(|watcher| WatchRunning::new(watcher, &start_validation))
+        });
+        let started = tokio::select! {
+            biased;
+            started = &mut setup => started,
+            () = validation.cancellation.cancelled() => return None,
+        };
         let failure = match started {
-            Ok(Ok(watcher)) => return Some(WatchRunning::new(watcher, validation)),
+            Ok(Ok(running)) => return Some(running),
             Ok(Err(error)) => error.to_string(),
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
             Err(error) => error.to_string(),
@@ -3204,9 +3228,8 @@ impl Drop for SupervisorRunning {
 
 /// Holds the filesystem watcher for as long as the index supervisor runs.
 ///
-/// Native watcher release runs on the blocking pool because it can join a callback thread.
-/// A normal supervisor exit waits for release and reports the held watch failures. Aborting
-/// the supervisor drops that wait; the release continues on the blocking pool.
+/// Its end hands the native watcher to [`watch_release`] and waits for nothing: the watcher
+/// takes no event of a cancelled workspace, however long the system needs to release it.
 struct WatchRunning<Watcher: Send + 'static = notify::RecommendedWatcher> {
     watcher: Option<Watcher>,
     validation: Arc<IndexValidation>,
@@ -3220,42 +3243,28 @@ impl<Watcher: Send + 'static> WatchRunning<Watcher> {
         }
     }
 
-    /// Moves the native watcher onto the blocking pool.
-    fn release(&mut self) -> JoinHandle<()> {
-        let watcher = self.watcher.take();
-        let parent = rift_tracing::Span::current();
-        tokio::task::spawn_blocking(move || parent.in_scope(|| drop(watcher)))
+    /// Hands the native watcher over to its release.
+    fn release(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watch_release::release(watcher);
+        }
     }
 
-    /// Waits for release while the supervisor still has its shutdown budget.
-    ///
-    /// Dropping this wait leaves the blocking worker to finish releasing the watcher.
-    async fn shutdown(mut self) {
-        match self.release().await {
-            Ok(()) => {
-                self.validation.report_watch_failures();
-                rift_tracing::info!(
-                    component = "index",
-                    operation = "index.supervisor",
-                    "index watch stopped"
-                );
-            }
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => rift_tracing::warn!(
-                component = "index",
-                operation = "index.supervisor",
-                %error,
-                "index watch stopped"
-            ),
-        }
+    /// Ends the watch of a supervisor that ended, and reports the held watch failures.
+    fn shutdown(mut self) {
+        self.release();
+        self.validation.report_watch_failures();
+        rift_tracing::info!(
+            component = "index",
+            operation = "index.supervisor",
+            "index watch stopped"
+        );
     }
 }
 
 impl<Watcher: Send + 'static> Drop for WatchRunning<Watcher> {
     fn drop(&mut self) {
-        if self.watcher.is_some() {
-            drop(self.release());
-        }
+        self.release();
     }
 }
 
@@ -7135,13 +7144,13 @@ pub(crate) async fn run_index_supervisor_with(
     ))
     .await;
     match watch.await {
-        Ok(Some(running)) => running.shutdown().await,
+        Ok(Some(running)) => running.shutdown(),
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Ok(None) | Err(_) => {}
     }
 }
 
-/// Reconciles observations until cancellation, before the native watcher releases.
+/// Reconciles observations until cancellation, before the native watcher is handed over.
 async fn run_index_supervisor_loop(
     invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
@@ -7225,6 +7234,10 @@ async fn supervise(
                 biased;
                 next = background.next(&mut invalidations, &validation.cancellation) => next,
                 () = validation.server_settings_moved(&mut settings) => continue,
+                () = validation.watch_started.notified() => {
+                    background.owe();
+                    continue;
+                }
             };
             let Some(trigger) = next else {
                 return;
@@ -13783,35 +13796,63 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A native watcher failure remains an index supervisor failure.
-    #[tokio::test]
-    async fn watcher_release_panic_reaches_supervisor_shutdown() -> TestResult {
-        struct FailedWatcher;
-        impl Drop for FailedWatcher {
-            fn drop(&mut self) {
-                panic!("watcher release failed");
+    /// Waits until the native watcher told `validation` of a change past `epoch`, and answers
+    /// the new epoch. Every try writes `path` again.
+    async fn native_change(
+        validation: &IndexValidation,
+        path: &std::path::Path,
+        epoch: u64,
+    ) -> TestResult<u64> {
+        // Thirty seconds: the system can start a watch late while it is busy.
+        const TRIES_MAX: usize = 600;
+        for number in 0..TRIES_MAX {
+            fs::write(path, format!("pub fn change_{epoch}_{number}() {{}}\n"))?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let observed = validation.observed_epoch.load(Ordering::Acquire);
+            if observed > epoch {
+                return Ok(observed);
             }
         }
-        let (validation, _invalidations) =
-            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
-        let watch = super::WatchRunning::new(FailedWatcher, &validation);
-        *validation.task.lock().await = Some(tokio::spawn(watch.shutdown()));
-        let supervisor = super::IndexSupervisor { validation };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let error = supervisor
-            .shutdown(deadline)
-            .await
-            .expect_err("watcher release failure must reach the supervisor");
-        assert_eq!(error.slug(), errors::server::read_task::SLUG);
-        let detail = error
-            .context()
-            .find_map(|(key, value)| (key == "detail").then_some(value))
-            .ok_or("watcher release failure must retain its detail")?;
-        assert!(detail.contains("watcher release failed"), "{detail}");
+        Err("the native watcher told of no change".into())
+    }
+
+    /// A stopped workspace takes no event of its watcher, which still runs while the system
+    /// holds its release. A workspace opened on the same folder meanwhile gets every change
+    /// from its own watcher.
+    #[tokio::test]
+    async fn a_watcher_that_waits_for_its_release_tells_only_the_new_workspace() -> TestResult {
+        let directory = pinned_workspace()?;
+        let file = directory.path().join("lib.rs");
+        fs::write(&file, "pub fn beacon() {}\n")?;
+        let files_max = WorkspaceIndexLimits::default().files_max();
+        let (stopped, _stopped_invalidations) = IndexValidation::new(files_max);
+        let watcher = super::workspace_watcher(directory.path(), &stopped)?;
+        native_change(&stopped, &file, 0).await?;
+
+        let held = super::release_hold::hold();
+        stopped.cancellation.cancel();
+        super::WatchRunning::new(watcher, &stopped).shutdown();
+        assert!(
+            super::release_hold::unreleased() >= 2,
+            "the watcher waits behind the held release"
+        );
+        let last = stopped.observed_epoch.load(Ordering::Acquire);
+
+        let (opened, _opened_invalidations) = IndexValidation::new(files_max);
+        let _watcher = super::workspace_watcher(directory.path(), &opened)?;
+        let first = native_change(&opened, &file, 0).await?;
+        // The second change comes after the old watcher had its turn on the first.
+        native_change(&opened, &file, first).await?;
+        assert_eq!(
+            stopped.observed_epoch.load(Ordering::Acquire),
+            last,
+            "the stopped workspace takes no event"
+        );
+        drop(held);
         Ok(())
     }
 
-    /// A supervisor records its end before the watcher finishes releasing.
+    /// A supervisor records its end before the end of its watch.
     #[tokio::test(start_paused = true)]
     async fn a_supervisor_that_ends_records_that_its_watch_stopped() -> TestResult {
         let directory = pinned_workspace()?;

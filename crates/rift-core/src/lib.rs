@@ -30,7 +30,7 @@ pub use identity::{
 pub use limits::{BudgetExhausted, LoopBudget};
 pub use name::is_canonical_ascii_name;
 pub use path::{
-    PathKind, PathViolation, ProjectPath, SourcePath, is_ignored_workspace_name,
+    PathKind, PathViolation, ProjectPath, SourcePath, is_ignored_workspace_name, may_resolve,
     without_verbatim_prefix,
 };
 #[cfg(unix)]

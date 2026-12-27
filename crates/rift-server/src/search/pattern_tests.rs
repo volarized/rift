@@ -470,12 +470,17 @@ fn refusals_name_the_field_and_the_bound() -> TestResult {
         ),
         (
             json!({"pattern": "TODO", "change": {"from": {"revision": "main"}}}),
-            "committed revisions",
+            "changed symbols",
             rift_error::errors::server::read_invalid::SLUG,
         ),
         (
             json!({"pattern": "TODO", "revision": "main"}),
-            "current tree alone",
+            "files on disk alone",
+            rift_error::errors::server::read_invalid::SLUG,
+        ),
+        (
+            json!({"pattern": "TODO", "revision": ":staged"}),
+            "files on disk alone",
             rift_error::errors::server::read_invalid::SLUG,
         ),
     ];

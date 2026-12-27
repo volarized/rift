@@ -30,6 +30,7 @@ use rift_syntax::{
 };
 
 use crate::analyzer::module::{CargoManifests, CargoTargets, ManifestChanges};
+use crate::source::body_edit;
 use crate::{ModulePlacementInput, RustTarget};
 
 use super::external::PackageOwners;
@@ -730,7 +731,8 @@ impl Source {
             return None;
         }
         let (facts, old) = self.facts.upgrade().zip(self.content.upgrade())?;
-        facts.body_edit(&old, file.document.facts, file.document.source)
+        let now = (file.document.facts, file.document.source);
+        body_edit((&facts, old.as_str()), now)
     }
 
     /// The shift, when the Python file `file` differs from the source this was captured from

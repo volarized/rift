@@ -127,6 +127,7 @@ When a repository has more than one checkout, every call that reads code passes 
 with `worktree=` and the Git worktree name or an absolute folder inside the checkout. Use
 `worktree=.` for the main worktree. A call without it is refused, and the refusal lists each
 worktree's name, folder and branch so the agent can choose the folder holding its working directory.
+A branch, a tag or a commit ID is the same in every worktree, so `revision=main` works without one.
 
 ```text
 worktree=.
@@ -136,7 +137,9 @@ worktree=agent-a&revision=HEAD~1
 ```
 
 - Codex sends its working folder with each call, so Rift reads the worktree holding it when the
-  call names no `context`. A folder outside every checkout is ignored and the refusal follows.
+  call needs a worktree and names none. A folder outside every checkout is ignored and the refusal
+  follows. In a `change` call it stands for each such side, `from` and `to`. A `:context` inside a
+  `search` query is not filled in, so write `worktree=` there when it needs one.
 - Claude Code gets the same fill from a hook that `rift configure mcp --agent claude` writes into
   `.claude/settings.json` (see [`rift configure`](/docs/cli#rift-configure)). In the main worktree
   the hook adds nothing, so the agent names its worktree.

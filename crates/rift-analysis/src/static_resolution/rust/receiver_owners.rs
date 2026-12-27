@@ -1,0 +1,198 @@
+//! The owners of the receivers one pass over a file has read.
+//!
+//! The type of a receiver can follow from the receiver before it, which source can chain as
+//! long as it likes: `let a2 = a1.next(); let a3 = a2.next();`. Every owner found that way is
+//! kept until the pass ends, so a link asks for the answer of the one before it, and a chain
+//! takes work in proportion to its length.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rift_syntax::ByteRange;
+
+use super::Namespaces;
+use super::members::TypePlace;
+use super::references::ReceiverOwner;
+use crate::static_resolution::{File, Work};
+
+/// How many owners are read inside one another before the next one is read on its own. It
+/// bounds the stack and not the chain: the reads that wait for that owner run again once it
+/// is known.
+const NESTED_MAX: usize = 32;
+
+/// A receiver: its source and crate context, and its range.
+///
+/// The address stands for the source because one path has several when several crates compile
+/// it. The sources stay in place while the index that reads them lives.
+type Receiver = (usize, Option<usize>, ByteRange);
+
+/// Each receiver with its owner, or with none when it has no known one.
+type Answers = BTreeMap<Receiver, Option<KeptOwner>>;
+
+/// What one pass has read. The pieces of a pass share the answers: what each reads is
+/// recorded for the whole pass, so a piece can take the answer of another one.
+#[derive(Debug, Default)]
+pub(in crate::static_resolution) struct ReceiverOwners {
+    answers: Arc<Mutex<Answers>>,
+    /// How many reads run inside one another.
+    nested: usize,
+    /// The receiver that every read up to the outermost waits for.
+    awaited: Option<ByteRange>,
+    /// How many owners were read and not taken from `answers`.
+    pub(in crate::static_resolution) read: usize,
+}
+
+/// A [`ReceiverOwner`] without a borrow of the sources, which `Work` does not hold.
+#[derive(Clone, Debug)]
+enum KeptOwner {
+    Target(TypePlace),
+    TypePath(ByteRange),
+}
+
+impl ReceiverOwners {
+    /// The owners for one piece of the same pass.
+    pub(in crate::static_resolution) fn piece(&self) -> Self {
+        Self {
+            answers: Arc::clone(&self.answers),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the read that runs has to end, since it waits for another owner.
+    pub(super) const fn waits(&self) -> bool {
+        self.awaited.is_some()
+    }
+
+    fn answers(&self) -> MutexGuard<'_, Answers> {
+        self.answers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<'source> Namespaces<'source> {
+    /// The owner of the value at `range`, read when the pass has no answer for it yet.
+    ///
+    /// Inside another read, none also stands for an owner that read has to wait for
+    /// ([`ReceiverOwners::waits`]).
+    pub(super) fn receiver_owner(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<ReceiverOwner<'source>> {
+        if work.rust_owners.waits() {
+            return None;
+        }
+        let is_outermost = work.rust_owners.nested == 0;
+        if is_outermost {
+            work.charge();
+        }
+        let known = work
+            .rust_owners
+            .answers()
+            .get(&receiver(file, range))
+            .cloned();
+        if let Some(known) = known {
+            return self.bound_owner(&known?);
+        }
+        if is_outermost {
+            return self.outermost_owner(file, range, work);
+        }
+        if work.rust_owners.nested >= NESTED_MAX {
+            work.rust_owners.awaited = Some(range);
+            return None;
+        }
+        let owner = self.read_owner(file, range, work);
+        if !work.rust_owners.waits() {
+            self.keep_owner(file, range, owner, work);
+        }
+        owner
+    }
+
+    /// Reads the owner at `range`, and before it each owner that a read stopped for.
+    ///
+    /// The receivers an owner follows from lie before it, or in the call around its closure
+    /// and outside of that closure, so none follows from itself. One that did would have no
+    /// owner, and the loop would still end.
+    fn outermost_owner(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<ReceiverOwner<'source>> {
+        let (used, read) = (work.used, work.rust_owners.read);
+        let mut open = vec![range];
+        let mut owner = None;
+        while let Some(&next) = open.last() {
+            owner = self.read_owner(file, next, work);
+            match work.rust_owners.awaited.take() {
+                Some(awaited) if open.contains(&awaited) => {
+                    self.keep_owner(file, awaited, None, work);
+                }
+                Some(awaited) => open.push(awaited),
+                None => {
+                    open.pop();
+                    // An owner that follows from no other one is as fast to read again as to
+                    // find among the answers.
+                    if work.rust_owners.read > read + 1 {
+                        self.keep_owner(file, next, owner, work);
+                    }
+                }
+            }
+        }
+        // Which piece of a pass reads an owner first depends on the workers, so the work of
+        // a site does not count these reads.
+        work.used = used;
+        owner
+    }
+
+    fn read_owner(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<ReceiverOwner<'source>> {
+        work.rust_owners.read += 1;
+        work.rust_owners.nested += 1;
+        let owner = self.read_receiver_owner(file, range, work);
+        work.rust_owners.nested -= 1;
+        owner
+    }
+
+    fn keep_owner(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        owner: Option<ReceiverOwner<'source>>,
+        work: &Work,
+    ) {
+        let kept = owner.and_then(|owner| match owner {
+            ReceiverOwner::Target(target, declared) => {
+                TypePlace::capture((target, Some(declared)), self.sources()).map(KeptOwner::Target)
+            }
+            ReceiverOwner::TypePath(type_path) => Some(KeptOwner::TypePath(type_path)),
+        });
+        // An owner stored as none would end a chain without a word.
+        debug_assert_eq!(
+            kept.is_some(),
+            owner.is_some(),
+            "an owner of this publication"
+        );
+        let mut answers = work.rust_owners.answers();
+        answers.insert(receiver(file, range), kept);
+    }
+
+    fn bound_owner(&self, kept: &KeptOwner) -> Option<ReceiverOwner<'source>> {
+        match kept {
+            KeptOwner::Target(place) => {
+                let bound = place.bind(self.sources())?;
+                Some(ReceiverOwner::Target(bound.owner, bound.ended?))
+            }
+            KeptOwner::TypePath(type_path) => Some(ReceiverOwner::TypePath(*type_path)),
+        }
+    }
+}
+
+fn receiver(file: &File<'_>, range: ByteRange) -> Receiver {
+    let source = std::ptr::from_ref(file.document).addr();
+    (source, file.rust_crate_context, range)
+}

@@ -709,7 +709,15 @@ fn comparison_entry(
     path: &str,
 ) -> Result<Option<rift_history::TreeFile>, RiftError> {
     match selected.entry(path) {
-        Err(error) if error.slug() == errors::server::read_source_unavailable::SLUG => Ok(None),
+        Err(error)
+            if [
+                errors::server::read_source_conflict::SLUG,
+                errors::server::read_source_unavailable::SLUG,
+            ]
+            .contains(&error.slug()) =>
+        {
+            Ok(None)
+        }
         entry => entry,
     }
 }

@@ -10,7 +10,7 @@ use crate::{
     WorkspaceSemantics,
 };
 
-use crate::source::tests::captured_source;
+use crate::source::tests::{captured_source, compared_bodies};
 
 mod module_names;
 mod placed_tree;
@@ -3119,6 +3119,18 @@ const MANIFEST_EDITS: &[ManifestEdit] = &[
         added: None,
         recomputed_max: 1,
     },
+    // The file with calls into the package by the name it had.
+    ManifestEdit {
+        name: "another name of a local dependency",
+        app: [
+            APP_MANIFEST,
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+             [dependencies]\ntools = { path = '../kit', package = 'kit' }\n",
+        ],
+        kit: [KIT_MANIFEST; 2],
+        added: None,
+        recomputed_max: 1,
+    },
     // The files of the renamed package and the file with calls into it.
     ManifestEdit {
         name: "the name of a package",
@@ -3234,6 +3246,71 @@ fn a_manifest_edit_equals_a_cold_build_and_resolves_only_who_asked() {
                 "{name}, {step}: the late passes of {late} files ran again"
             );
         }
+    }
+}
+
+/// A member takes a dependency over from its workspace. An edit of the workspace resolves the
+/// file that names the dependency again, and no file when it states one that nobody names.
+#[test]
+fn a_workspace_dependency_edit_equals_a_cold_build_and_resolves_only_who_asked() {
+    const WORKSPACES: [(&str, Option<&str>, usize); 5] = [
+        ("[workspace]\nmembers = ['app']\n", None, 3),
+        (
+            "[workspace]\nmembers = ['app']\n[workspace.dependencies]\nunnamed = '1'\n",
+            None,
+            0,
+        ),
+        (
+            "[workspace]\nmembers = ['app']\n[workspace.dependencies]\nother = '1'\n",
+            Some("rift://symbol/rust/other#open"),
+            1,
+        ),
+        (
+            "[workspace]\nmembers = ['app']\n[workspace.dependencies]\n\
+             other = { package = 'another', version = '1' }\n",
+            Some("rift://symbol/rust/another#open"),
+            1,
+        ),
+        ("[workspace]\nmembers = ['app']\n", None, 1),
+    ];
+    const MEMBER: &str = "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+        [dependencies]\nother.workspace = true\n";
+    let paths =
+        ["Cargo.toml", "app/Cargo.toml"].map(|path| ProjectPath::new(path).expect("manifest path"));
+    let files = [
+        (
+            "app/src/alone.rs",
+            "pub fn alone() { inner(); }\nfn inner() {}\n",
+        ),
+        ("app/src/calls.rs", "pub fn run() { other::open(); }\n"),
+        ("app/src/lib.rs", "pub mod alone;\npub mod calls;\n"),
+    ]
+    .map(|(path, text)| source_file(path, text));
+    let files = files.iter().collect::<Vec<_>>();
+    let mut previous: Option<WorkspaceSemantics> = None;
+    for (revision, (root, target, resolved_max)) in (1..).zip(WORKSPACES) {
+        let metadata = [
+            PackageSource::new(&paths[0], root),
+            PackageSource::new(&paths[1], MEMBER),
+        ];
+        let warm = project_with_metadata(&files, &metadata, revision, previous.as_ref());
+        let cold = project_with_metadata(&files, &metadata, revision, None);
+        assert_eq!(warm.graph().records(), cold.graph().records(), "{root}");
+        assert_same_uses(&warm, &cold);
+        assert_eq!(static_outputs(&warm), static_outputs(&cold), "{root}");
+        let external = &warm.static_resolution.external;
+        let opened = external
+            .iter()
+            .map(|row| row.target.as_str())
+            .find(|target| target.ends_with("#open"));
+        assert_eq!(opened, target, "{root}");
+        let replay = warm.static_resolution.replay.as_deref().expect("a record");
+        let recomputed = replay.recomputed_rust;
+        assert!(
+            recomputed <= resolved_max,
+            "{root}: {recomputed} files resolved again"
+        );
+        previous = Some(warm);
     }
 }
 
@@ -3529,12 +3606,55 @@ fn a_body_edit_of_a_file_with_safe_foreign_functions_keeps_its_readers() {
 /// through every edit.
 #[test]
 fn a_body_edit_of_a_file_with_a_parse_error_keeps_its_readers() {
-    let text = format!(
-        "{IMPORTED}pub fn found(list: &mut [u8]) -> &mut u8 {{\n    'found: {{\n        \
-         break 'found &mut list[0];\n    }}\n}}\n"
-    );
+    let text = imported_with_a_parse_error();
     assert!(source_file("src/api.rs", &text).syntax().has_errors());
     body_edits_keep_the_readers(&text, &IMPORTED_EDITS[..2]);
+}
+
+/// The module with a parse error below everything the other files name.
+fn imported_with_a_parse_error() -> String {
+    format!(
+        "{IMPORTED}pub fn found(list: &mut [u8]) -> &mut u8 {{\n    'found: {{\n        \
+         break 'found &mut list[0];\n    }}\n}}\n"
+    )
+}
+
+/// Three steps ask what an edit changed. Beside a parse error the answer parses both whole
+/// texts again, so the steps share one. The third edit goes back to a version that was
+/// compared with another one before.
+#[test]
+fn edits_beside_a_parse_error_compare_the_whole_texts_once_each() {
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let [(_, first, first_edited), (_, second, second_edited), ..] = IMPORTED_EDITS;
+    let text = imported_with_a_parse_error();
+    let edited = text.replacen(first, first_edited, 1);
+    let edited_twice = edited.replacen(second, second_edited, 1);
+    assert!(edited != text && edited_twice != edited);
+
+    let others = imported_module(&text, "Other");
+    let versions = [text, edited, edited_twice].map(|text| source_file("src/api.rs", &text));
+    let files = |at: usize| {
+        let api = &versions[at];
+        others
+            .iter()
+            .map(|file| if file.path() == api.path() { api } else { file })
+            .collect::<Vec<_>>()
+    };
+    let mut held = project_with_metadata(&files(0), &metadata, 1, None);
+    for (at, revision) in [(1, 2), (2, 3), (1, 4)] {
+        let now = versions[at].syntax();
+        assert!(now.has_errors(), "step {revision}");
+        let before = compared_bodies(now);
+        let warm = project_with_metadata(&files(at), &metadata, revision, Some(&held));
+        assert_eq!(compared_bodies(now) - before, 1, "step {revision}");
+        let cold = project_with_metadata(&files(at), &metadata, revision, None);
+        assert_eq!(warm.graph().records(), cold.graph().records());
+        assert_eq!(warm.graph().edges(), cold.graph().edges());
+        assert_eq!(static_outputs(&warm), static_outputs(&cold));
+        assert_same_uses(&warm, &cold);
+        held = warm;
+    }
 }
 
 /// An implementation in a function body gives its type a method in every file. Beside a parse

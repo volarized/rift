@@ -21,7 +21,7 @@ use std::time::Duration;
 use crate::style::{Format, Glyph, Output, OutputStyle, Report, StatusLine, Stream};
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_mcp::{
-    PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, ServerPresence,
+    ExitedServer, PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, ServerPresence,
     SpawnPollOutcome, SpawnedServer, StaleReason, StartSpawns, StartedServer, StopRequestFailure,
     TokenCheck, WorkspaceStorage, probe, read_serving, serve_elected_with_storage,
     spawn_detached_server, spawn_replacement_server,
@@ -830,6 +830,19 @@ impl ChildWatch for SpawnedServer {
     }
 }
 
+/// The failure of a start whose server exited before it served: what the server reported, or
+/// where to read about it when its stderr names no failure.
+fn start_failure(exited: ExitedServer) -> RiftError {
+    let ExitedServer { pid, reported } = exited;
+    match reported {
+        Some(reported) => errors::cli::server_start_refused()
+            .pid(pid)
+            .reported(reported)
+            .error(),
+        None => errors::cli::server_start_exited().pid(pid).error(),
+    }
+}
+
 /// Polls until the workspace serves, bounded by `attempt_count` probes and by
 /// the [`poll_window`] they span.
 ///
@@ -858,7 +871,7 @@ async fn await_serving<Spawned>(
     launch: impl FnMut() -> io::Result<Spawned>,
 ) -> Result<ServerOutcome, RiftError>
 where
-    Spawned: ChildWatch + StartedServer<Failure = u32>,
+    Spawned: ChildWatch + StartedServer<Failure = ExitedServer>,
 {
     await_serving_with_probe(root, attempt_count, stale_bytes, spawns, launch, |root| {
         std::future::ready(probe(root))
@@ -875,7 +888,7 @@ async fn await_serving_with_probe<Spawned, Observation>(
     mut observe: impl FnMut(&Path) -> Observation,
 ) -> Result<ServerOutcome, RiftError>
 where
-    Spawned: ChildWatch + StartedServer<Failure = u32>,
+    Spawned: ChildWatch + StartedServer<Failure = ExitedServer>,
     Observation: std::future::Future<Output = ServerPresence>,
 {
     let state = rift_mcp::repository::serving_state_directory(root);
@@ -901,9 +914,7 @@ where
                     pid: lock.pid,
                 });
             }
-            SpawnPollOutcome::Failed(pid) => {
-                return errors::cli::server_start_exited().pid(pid).fail();
-            }
+            SpawnPollOutcome::Failed(exited) => return Err(start_failure(exited)),
             SpawnPollOutcome::ElectionUnheld => spawns.spawn(&mut launch).map_err(|source| {
                 errors::cli::server_spawn_failed()
                     .operation("spawn detached server")
@@ -2425,7 +2436,7 @@ mod tests {
         token_check,
     };
     use rift_error::errors;
-    use rift_mcp::{START_SPAWN_COUNT_MAX, StartExit};
+    use rift_mcp::{ExitedServer, START_SPAWN_COUNT_MAX, StartExit};
     use rift_protocol::lock::{ProductIdentity, ServerLock, ServerLockViolation};
     use rift_tracing::{
         LOG_BATCH_RECORDS_MAX, LOG_LEVELS, LOG_PAGE_RECORDS_MAX, LogRecord, LogStore,
@@ -2711,9 +2722,9 @@ mod tests {
     }
 
     impl StartedServer for FakeChild {
-        type Failure = u32;
+        type Failure = ExitedServer;
 
-        fn observed_exit(&mut self) -> Option<StartExit<u32>> {
+        fn observed_exit(&mut self) -> Option<StartExit<ExitedServer>> {
             if self.running {
                 return None;
             }
@@ -2721,7 +2732,10 @@ mod tests {
                 FakeExit::LostElection => StartExit::LostElection {
                     stderr: String::new(),
                 },
-                FakeExit::Failed => StartExit::Failed(self.pid),
+                FakeExit::Failed => StartExit::Failed(ExitedServer {
+                    pid: self.pid,
+                    reported: None,
+                }),
             })
         }
     }
@@ -3230,6 +3244,13 @@ mod tests {
             (
                 errors::cli::server_start_exited().pid(7).error(),
                 "rift.cli.server_start_exited",
+            ),
+            (
+                errors::cli::server_start_refused()
+                    .pid(7)
+                    .reported("port 6 is in use")
+                    .error(),
+                "rift.cli.server_start_refused",
             ),
             (
                 errors::cli::server_start_timed_out()

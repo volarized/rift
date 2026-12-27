@@ -16,17 +16,13 @@ mod member_changes;
 mod member_rows;
 mod members;
 mod module_selection;
-mod receiver_depth;
+mod receiver_owners;
 mod receivers;
 mod references;
 mod returns;
 mod sorted_map;
 mod stated_rows;
 mod value_reads;
-
-/// Nested receiver lookups one site recurses through. The recursion follows initializers,
-/// calls and returns, so a recursive function would recurse forever without it.
-const RECEIVER_DEPTH_MAX: usize = 64;
 
 use rift_syntax::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +36,7 @@ use rift_syntax::{
     StaticCallMatch, StaticCallee, SyntaxSymbol,
 };
 
-use self::receiver_depth::{ReceiverDepth, ReceiverLookup};
+pub(super) use self::receiver_owners::ReceiverOwners;
 use self::receivers::ArgumentSite;
 use super::replay::askers::{Form, Stage};
 use super::replay::changed_rows::ChangedRows;
@@ -1365,17 +1361,7 @@ impl<'source> Namespaces<'source> {
         call: &StaticCall,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        self.call_at_depth(file, call, work, ReceiverLookup::default().start())
-    }
-
-    fn call_at_depth(
-        &self,
-        file: &File<'source>,
-        call: &StaticCall,
-        work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
-    ) -> Option<Target<'source>> {
-        self.call_in_crate(file, call, work, depth)
+        self.call_in_crate(file, call, work)
             .map(|(target, _)| target)
     }
 
@@ -1387,24 +1373,21 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
-        if depth.is_spent() {
-            return None;
-        }
         if file.conditional(call.range) || replaced_item_use(file, call.callee_range) {
             return None;
         }
         self.module(file, call.range.start, work)?;
         let own = match call.callee {
             StaticCallee::Direct => self.direct_call(file, call, work),
-            StaticCallee::Qualified => self.qualified_call(file, call, work, depth),
+            StaticCallee::Qualified => self.qualified_call(file, call, work),
             StaticCallee::Member { receiver, member } => {
-                self.receiver_method_at_depth(file, receiver, file.text(member)?, work, depth)
+                self.receiver_method_in_crate(file, receiver, file.text(member)?, work)
             }
             StaticCallee::Unsupported | StaticCallee::Constructor => return None,
         };
-        if own.is_some() {
+        // The call may only have no target yet, since an argument waits for its owner.
+        if own.is_some() || work.rust_owners.waits() {
             return own;
         }
         if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
@@ -1716,7 +1699,6 @@ impl<'source> Namespaces<'source> {
         file: &File<'source>,
         call: &StaticCall,
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let reader = ReadCrate::reader(file);
         let read = |target| (target, reader);
@@ -1783,34 +1765,27 @@ impl<'source> Namespaces<'source> {
                 .inherent_method(file, position, (owner, member), site, work)
                 .map(|method| (method, declared));
         }
-        self.trait_path_call(file, call, &parts, work, depth)
-            .map(read)
+        self.trait_path_call(file, call, &parts, work).map(read)
     }
 
     /// `Trait::method(value, ..)` where `Trait` is not a package-local declaration: the
     /// first argument's known owner selects the one implementation of a trait spelled
     /// `Trait` that declares `method` with a `self` receiver. Any other candidate count,
-    /// or an unknown argument, leaves the call unresolved. The argument can be the result of
-    /// another such call, so it is read with the `depth` left to this one.
+    /// or an unknown argument, leaves the call unresolved.
     fn trait_path_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,
         parts: &[&str],
         work: &mut Work,
-        depth: ReceiverDepth<'_, 'source>,
     ) -> Option<Target<'source>> {
         let [.., written_trait, member] = parts else {
             return None;
         };
-        let (_, argument) = file
-            .facts
-            .receiver_arguments()
-            .iter()
-            .find(|(range, _)| *range == call.range)?;
+        let argument = references::call_arguments(file.facts.receiver_arguments(), call.range)?;
         let argument = reference_operand(file, *argument)?;
         let references::ReceiverOwner::Target(owner, _) =
-            self.receiver_owner_at_depth(file, argument, work, depth)?
+            self.receiver_owner(file, argument, work)?
         else {
             return None;
         };

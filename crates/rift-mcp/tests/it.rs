@@ -33,6 +33,7 @@ mod hermetic_search;
 mod live_engine_gate;
 #[path = "python_runtime/environment.rs"]
 mod python_runtime_environment;
+mod serving_port;
 #[cfg(unix)]
 #[path = "../../rift-lsp/tests/typescript_install.rs"]
 mod typescript_install;

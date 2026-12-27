@@ -456,7 +456,9 @@ and source policy are checked before the complete value changes.
 
 Background validation uses that same source discovery and stat comparison even without watcher
 events. Its deadline follows `[server] validation_interval`, and requests and filesystem events
-do not move it. An unchanged check without a recorded failure queues no rebuild. Changed paths use the existing
+do not move it. One more check is due as soon as the native watcher runs: the watcher starts after
+the first index, and a file edited in between raises no event.
+An unchanged check without a recorded failure queues no rebuild. Changed paths use the existing
 incremental comparison, while a changed configuration or ignore policy requires a complete pass.
 
 A due check runs beside the supervisor's turns, on a worker of its own, so the rebuild of an

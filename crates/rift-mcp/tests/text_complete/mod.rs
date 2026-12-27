@@ -98,7 +98,8 @@ fn element_context(
 
 /// Checks a `sources` answer: each source opens with its address, its lines and its page, then
 /// the context line, an empty line and the text of the page. An address that could not be read
-/// says so in its first line and gives the reason in place of the text.
+/// says so in its first line and gives the reason in place of the text. A page past the last names
+/// its address and page, then the context line.
 fn sources_text_states(text: &str, structured: &serde_json::Value) -> Result<(), String> {
     let sources = structured["sources"].as_array().ok_or("$.sources")?;
     let shared = context_line(structured)?;
@@ -109,6 +110,17 @@ fn sources_text_states(text: &str, structured: &serde_json::Value) -> Result<(),
         }
         let context = context_line(source)?.or_else(|| shared.clone());
         let address = source["source"].as_str().ok_or("$.sources[].source")?;
+        if source.get("code").is_none() && source.get("first_line").is_none() {
+            let title = format!("{address} | page {}/{}", source["page"], source["pages"]);
+            for expected in std::iter::once(title.as_str()).chain(context.as_deref()) {
+                if lines.next() != Some(expected) {
+                    return Err(format!(
+                        "missing the line `{expected}` of a page past the last"
+                    ));
+                }
+            }
+            continue;
+        }
         let (title, body) = match source["code"].as_str() {
             Some(code) => {
                 let verdict = if code == "resource_not_found" {

@@ -37,14 +37,9 @@ impl Workspace {
             main.join("Cargo.toml"),
             "[package]\nname='example_project'\nversion='0.1.0'\nedition='2024'\n",
         )?;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        drop(listener);
         fs::write(
             main.join("rift.toml"),
-            format!(
-                "[dependencies]\nresolution = \"static\"\n\n[server]\nport = {port}\n[global]\nenabled = false\n"
-            ),
+            "[dependencies]\nresolution = \"static\"\n\n[global]\nenabled = false\n",
         )?;
         fs::File::options()
             .write(true)
@@ -111,29 +106,37 @@ impl Workspace {
     }
 
     async fn call(&self, tool: &'static str, arguments: Value) -> TestResult<CallToolResult> {
-        let request = rmcp::model::CallToolRequestParams::new(tool)
-            .with_arguments(arguments.as_object().cloned().ok_or("tool arguments")?);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let result = self.client.call_tool(request.clone()).await?;
-            if result.is_error != Some(true) {
-                return Ok(result);
-            }
-            let retry = result
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.0.get("rift/error"))
-                .and_then(|error| error["retry"].as_str());
-            if retry != Some("same_request") || tokio::time::Instant::now() >= deadline {
-                return Err(text(&result).into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        call_through(&self.client, tool, arguments).await
     }
 
     async fn names(&self, context: &str) -> TestResult<CallToolResult> {
         self.call("search", json!({"query": NAMES, "context": context}))
             .await
+    }
+}
+
+async fn call_through(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    tool: &'static str,
+    arguments: Value,
+) -> TestResult<CallToolResult> {
+    let request = rmcp::model::CallToolRequestParams::new(tool)
+        .with_arguments(arguments.as_object().cloned().ok_or("tool arguments")?);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let result = client.call_tool(request.clone()).await?;
+        if result.is_error != Some(true) {
+            return Ok(result);
+        }
+        let retry = result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get("rift/error"))
+            .and_then(|error| error["retry"].as_str());
+        if retry != Some("same_request") || tokio::time::Instant::now() >= deadline {
+            return Err(text(&result).into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -219,6 +222,77 @@ async fn copied_context_lines_read_the_same_worktree_or_branch() -> TestResult {
             "{copied}"
         );
     }
+    workspace.stop().await
+}
+
+/// With two checkouts a branch reads the same commit whether or not a worktree is named, in
+/// every tool and on both sides of a change; `HEAD` is each worktree's own, so a call that
+/// names it alone is refused with the worktrees.
+#[tokio::test]
+async fn a_branch_needs_no_worktree_and_head_does() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let helper = "rift://symbol/rust/example_project#helper";
+    for (tool, arguments) in [
+        ("symbols", json!({"symbol": SELECTED})),
+        ("edges", json!({"symbol": SELECTED, "direction": "out"})),
+        ("flows", json!({"from": SELECTED, "to": helper})),
+        ("search", json!({"query": NAMES})),
+        (
+            "sources",
+            json!({"source": "rift://source?namespace=local&path=src/lib.rs"}),
+        ),
+    ] {
+        let reading = |context: &str| {
+            let mut arguments = arguments.clone();
+            arguments["context"] = json!(context);
+            arguments
+        };
+        let answer = workspace.call(tool, reading("revision=main")).await?;
+        let named = workspace
+            .call(tool, reading("worktree=.&revision=main"))
+            .await?;
+        assert_eq!(
+            structured(&answer)?["context"],
+            structured(&named)?["context"],
+            "{tool}"
+        );
+        for context in ["revision=HEAD", "revision=HEAD~1", "revision=@"] {
+            let refused = workspace
+                .call(tool, reading(context))
+                .await
+                .err()
+                .ok_or("a revision of one worktree names it")?
+                .to_string();
+            assert!(refused.contains("context is required"), "{tool}: {refused}");
+            assert!(refused.contains("worktree=agent-a"), "{tool}: {refused}");
+        }
+    }
+    let answer = workspace.names("revision=main").await?;
+    assert_eq!(names(&answer)?, ["baseline_only", "helper", "selected"]);
+    let answer = workspace.names("worktree=agent-a&revision=HEAD~1").await?;
+    assert_eq!(names(&answer)?, ["baseline_only", "helper", "selected"]);
+
+    for (from, to) in [
+        ("revision=main", "revision=agent-a"),
+        ("revision=agent-a", "revision=main"),
+    ] {
+        let changed = workspace
+            .call("change", json!({"from": from, "to": to}))
+            .await?;
+        let changed = text(&changed);
+        assert!(changed.contains("baseline_only"), "{changed}");
+        assert!(changed.contains("branch_only"), "{changed}");
+    }
+    let refused = workspace
+        .call(
+            "change",
+            json!({"from": "revision=main", "to": "revision=HEAD"}),
+        )
+        .await
+        .err()
+        .ok_or("a side that reads HEAD names its worktree")?
+        .to_string();
+    assert!(refused.contains("context is required"), "{refused}");
     workspace.stop().await
 }
 
@@ -351,6 +425,112 @@ async fn a_source_from_an_answer_reads_back_in_the_worktree_it_names() -> TestRe
             "the failure names the worktree the call used: {failure}"
         );
     }
+    workspace.stop().await
+}
+
+/// A client in a linked worktree compares the main one with it, and each address of the answer
+/// reads back under the context of its own side.
+#[tokio::test]
+async fn a_change_from_a_linked_worktree_reads_the_main_one() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let lock = crate::election::read_serving(&workspace.main).ok_or("serving repository")?;
+    let upstream =
+        crate::proxy::connect_recorded_for_root(&lock, Duration::from_secs(30), &workspace.agent)
+            .await?;
+    let identity = crate::identity::product_identity(BuildCheckout::Unversioned).await?;
+    let (client, connection) =
+        crate::proxy::proxied_client(&workspace.agent, identity, upstream, vec![]).await?;
+
+    let changed = call_through(
+        &client,
+        "change",
+        json!({"from": "worktree=.", "to": "worktree=agent-a"}),
+    )
+    .await?;
+    let rendered = text(&changed);
+    assert!(rendered.contains("main_only"), "{rendered}");
+    assert!(rendered.contains("agent_only"), "{rendered}");
+    let mut sides = std::collections::BTreeSet::new();
+    for address in live_addresses(&changed, true)? {
+        let side = address
+            .selector("worktree")
+            .ok_or_else(|| format!("{address} names no worktree"))?;
+        let read = json!({"source": address.as_str(), "context": format!("worktree={side}")});
+        call_through(&client, "sources", read).await?;
+        sides.insert(side.to_owned());
+    }
+    assert_eq!(sides.into_iter().collect::<Vec<_>>(), [".", "agent-a"]);
+
+    client.cancel().await?;
+    connection.await??;
+    workspace.stop().await
+}
+
+/// Every tool that takes a source address refuses one of another worktree than its context,
+/// and reads it under the context of its own worktree, by name or by folder.
+#[tokio::test]
+async fn an_address_of_another_worktree_is_refused_in_every_tool() -> TestResult {
+    let workspace = Workspace::serve().await?;
+    let first = workspace
+        .call(
+            "symbols",
+            json!({"symbol": SELECTED, "context": "worktree=agent-a"}),
+        )
+        .await?;
+    let source = live_addresses(&first, true)?
+        .into_iter()
+        .next()
+        .ok_or("source of the first answer")?;
+    let source = source.as_str();
+    let helper = "rift://symbol/rust/example_project#helper";
+    for (tool, arguments) in [
+        ("sources", json!({"source": [source]})),
+        ("symbols", json!({"symbol": SELECTED, "source": source})),
+        (
+            "edges",
+            json!({"symbol": SELECTED, "direction": "out", "source": source}),
+        ),
+        ("flows", json!({"from": source, "to": helper})),
+    ] {
+        let mut arguments = arguments;
+        arguments["context"] = json!("worktree=.");
+        let refused = workspace
+            .call(tool, arguments)
+            .await
+            .err()
+            .ok_or("an address of another worktree")?
+            .to_string();
+        assert!(
+            refused.contains("names worktree agent-a, but context worktree=. reads it"),
+            "{tool}: {refused}"
+        );
+    }
+    let folder = format!("worktree={}", workspace.agent.join("src").display());
+    for context in ["worktree=agent-a", folder.as_str()] {
+        workspace
+            .call("sources", json!({"source": [source], "context": context}))
+            .await?;
+    }
+    let own = "rift://source?namespace=local&worktree=.&path=src/lib.rs";
+    let list = workspace
+        .call(
+            "sources",
+            json!({"source": [source, own], "context": "worktree=."}),
+        )
+        .await?;
+    let entries = &structured(&list)?["sources"];
+    assert!(
+        entries[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("names worktree agent-a")),
+        "{entries}"
+    );
+    assert!(
+        entries[1]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("main_only")),
+        "{entries}"
+    );
     workspace.stop().await
 }
 

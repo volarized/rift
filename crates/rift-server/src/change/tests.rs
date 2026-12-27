@@ -1466,9 +1466,11 @@ fn change_beside_a_scope_past_local_refuses_as_an_invalid_request() -> TestResul
                 .context()
                 .any(|(key, value)| key == "field" && value == "scope")
         );
-        assert!(error.context().any(|(key, value)| {
-            key == "violation" && value == "package facts are served for the current tree alone"
-        }));
+        assert!(
+            error
+                .context()
+                .any(|(key, value)| key == "violation" && value == crate::read::LOCAL_SCOPE_NEEDED)
+        );
     }
     Ok(())
 }

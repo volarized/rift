@@ -313,6 +313,67 @@ fn a_large_rust_file_follows_a_declaration_that_one_site_names() {
     }
 }
 
+/// The links of a chain take the types of the links before them from each other, also from
+/// those of another worker. An edit that changes what the first link returns reaches all of
+/// them, and the result is the one of a build from nothing.
+#[test]
+fn a_large_rust_file_follows_a_type_that_a_whole_chain_passes_on() {
+    const LINKS: usize = WHOLE_SITES_MAX + 1;
+    let links = (0..LINKS).map(|link| format!("let v{} = v{link}.next();\n", link + 1));
+    let many = format!(
+        "pub fn many(v0: crate::one::Link) {{\n{}}}\n",
+        links.collect::<String>()
+    );
+    let texts = [
+        (
+            "src/lib.rs",
+            "pub mod apart;\npub mod many;\npub mod one;\npub mod two;\n",
+        ),
+        ("src/many.rs", many.as_str()),
+        (
+            "src/one.rs",
+            "pub struct Link;\n\
+             impl Link { pub fn next(&self) -> crate::two::Link { crate::two::Link } }\n",
+        ),
+        (
+            "src/two.rs",
+            "pub struct Link;\n\
+             impl Link { pub fn next(&self) -> crate::one::Link { crate::one::Link } }\n",
+        ),
+        ("src/apart.rs", "pub fn alone() {}\n"),
+    ];
+    // How many links lead to the type of each file.
+    let found = |parsed: &[ParsedSource]| {
+        let result = resolve_all(parsed);
+        ["src/one.rs", "src/two.rs"].map(|path| {
+            let calls = result.occurrences.iter().filter(|row| {
+                let declared = row.target_binding.as_ref();
+                row.role == ReferenceRole::Call
+                    && row.binding.unit().key().as_str() == "src/many.rs"
+                    && declared.is_some_and(|declared| declared.unit().key().as_str() == path)
+            });
+            calls.count()
+        })
+    };
+    let parsed = parse_sources(&texts);
+    let itself = "pub struct Link;\nimpl Link { pub fn next(&self) -> Link { Link } }\n";
+    let nothing = "pub struct Link;\nimpl Link { pub fn next(&self) {} }\n";
+    assert_eq!(found(&parsed), [LINKS.div_ceil(2), LINKS / 2]);
+    assert_eq!(found(&with_text(&parsed, 2, itself)), [LINKS, 0]);
+    assert_eq!(found(&with_text(&parsed, 3, nothing)), [1, 1]);
+
+    let edits = [(2, itself), (3, nothing), (4, "pub fn other() {}\n")];
+    let expected = [
+        ("src/one.rs", false, true),
+        ("src/two.rs", false, true),
+        ("src/apart.rs", true, true),
+    ];
+    for workers in [1, 4] {
+        let found = with_workers(workers, || follow_large(&parsed, &edits));
+        assert_eq!(found, expected, "{workers} workers: file, stays, is alike");
+    }
+}
+
 /// Each result is charged in the turn of its pass, so the budget ends at the same pass.
 #[test]
 fn rust_passes_ahead_of_their_turns_meet_the_budget_where_they_would_in_turn() {

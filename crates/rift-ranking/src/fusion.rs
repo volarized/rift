@@ -660,7 +660,7 @@ fn accumulate<'a>(
     input: &'a RankingInput,
     share: f64,
 ) {
-    let mut ranked: Vec<&DocumentIdentity> = Vec::new();
+    let mut ranked: BTreeSet<&DocumentIdentity> = BTreeSet::new();
     for entry in input.order() {
         let held = accumulated.entry(entry.identity()).or_default();
         held.inputs = held.inputs.with(input.kind());
@@ -674,10 +674,9 @@ fn accumulate<'a>(
         if held.file_range.is_none() {
             held.file_range = entry.file_range().cloned();
         }
-        if ranked.contains(&entry.identity()) {
+        if !ranked.insert(entry.identity()) {
             continue;
         }
-        ranked.push(entry.identity());
         held.value += share * reciprocal(ranked.len());
     }
 }

@@ -11,6 +11,7 @@
 //! `<path>`.
 
 use rift_protocol::language::ShippedLanguage;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -66,14 +67,15 @@ impl CalleeRoots {
     ///
     /// Each install folder becomes one root, and a folder below the root the index reads
     /// the tree by also becomes one below each engine's own spelling of the workspace
-    /// root, since an engine names the files it reads by the root it was started at. A
-    /// Cargo cache folder without an accepted defining registry remains unresolved.
-    /// A TypeScript engine adds the `typescript` package its program resolves when an
-    /// accepted install folder establishes its owner.
+    /// root, since an engine names the files it reads by the root it was started at. An
+    /// import folder also becomes a root below the folder its `site-packages` really
+    /// stands in. A Cargo cache folder without an accepted defining registry remains
+    /// unresolved. A TypeScript engine adds the `typescript` package its program resolves
+    /// when an accepted install folder establishes its owner.
     ///
     /// The work is one directory listing per configured Rust cache and the default cache,
-    /// one program lookup and at most one ancestor walk per TypeScript engine, and one
-    /// pass over the context's bounded install folders.
+    /// one resolved path per `site-packages`, one program lookup and at most one ancestor
+    /// walk per TypeScript engine, and one pass over the context's bounded install folders.
     #[must_use]
     pub fn read(reads: &ReadService, engines: &EnginePool) -> Self {
         let context: &DependencyContext = reads.dependency_context();
@@ -93,6 +95,7 @@ impl CalleeRoots {
         let mut packages: Vec<PackageRoot> = context
             .install_folders()
             .flat_map(|folder| folder_roots(folder, &registries, spellings))
+            .chain(linked_import_roots(context.install_folders()))
             .collect();
         packages.extend(engine_typescript_roots(engines, &packages));
         packages.sort_by(|left, right| root_order(left).cmp(&root_order(right)));
@@ -357,6 +360,36 @@ fn folder_roots(
                 .collect()
         }
     }
+}
+
+/// The import folders of `folders` below the real folder their `site-packages` stands in,
+/// each `site-packages` resolved once.
+///
+/// A worktree often links its `.venv` to the one of the main checkout, and the embedded ty
+/// engine names an installed file by its real path. An environment that no link leads to
+/// repeats the roots [`folder_roots`] already names, and one that does not resolve adds none.
+fn linked_import_roots<'folder>(
+    folders: impl Iterator<Item = &'folder InstallFolder>,
+) -> Vec<PackageRoot> {
+    let mut resolved: BTreeMap<&Path, Option<TreeRoot>> = BTreeMap::new();
+    folders
+        .filter_map(|folder| {
+            let InstallLocation::ImportRoot {
+                site_packages,
+                root,
+            } = &folder.location
+            else {
+                return None;
+            };
+            let base = resolved
+                .entry(site_packages.as_path())
+                .or_insert_with(|| TreeRoot::new(&site_packages.canonicalize().ok()?).ok())
+                .as_ref()?;
+            let within = ProjectPath::new(root.as_str()).ok()?;
+            let origin = folder.origin.clone();
+            Some(PackageRoot::within_origin(base, within, origin))
+        })
+        .collect()
 }
 
 /// Cargo's crates.io source directory, directly below `registry/src`.
@@ -833,8 +866,8 @@ mod tests {
 
     use super::{
         CalleeDeclaration, CalleeFile, CalleePackage, CalleeRoots, NamedCallee, PackageCallee,
-        RootSpellings, callee_file, folder_roots, node_package_root, package_version,
-        registry_sources,
+        RootSpellings, callee_file, folder_roots, linked_import_roots, node_package_root,
+        package_version, registry_sources,
     };
     use crate::EnginePool;
     #[cfg(unix)]
@@ -1403,6 +1436,110 @@ mod tests {
             assert_eq!(file.path().as_str(), "src/lib.rs");
             assert_eq!(file.origin(), &folder.origin);
         }
+        Ok(())
+    }
+
+    /// An environment shared through a link answers by the written and by the real folder,
+    /// and the next read follows the link to another environment.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_environment_answers_by_its_real_folder() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        const SITE: &str = "lib/python3.12/site-packages";
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let (first, second) = (base.join("first"), base.join("second"));
+        for environment in [&first, &second] {
+            let site = environment.join(SITE);
+            std::fs::create_dir_all(site.join("greeting"))?;
+            std::fs::create_dir_all(site.join("greeting-1.0.0.dist-info"))?;
+            std::fs::write(site.join("greeting/__init__.py"), "")?;
+            std::fs::write(
+                site.join("greeting-1.0.0.dist-info/RECORD"),
+                "greeting/__init__.py,,\n",
+            )?;
+        }
+        let root = base.join("worktree");
+        std::fs::create_dir(&root)?;
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting']\n",
+        )?;
+        std::fs::write(
+            root.join("uv.lock"),
+            "version = 1\n[[package]]\nname = 'greeting'\nversion = '1.0.0'\n\
+             source = {registry = 'https://pypi.org/simple'}\n",
+        )?;
+        let link = root.join(".venv");
+        symlink(&first, &link)?;
+        let reads = crate::ReadService::build(
+            &root,
+            rift_index::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            rift_protocol::configuration::HistoryConfiguration::default(),
+        )?;
+        let engines = EnginePool::new(&root, BTreeMap::new(), BTreeMap::new());
+        let module = ProjectPath::new("greeting/__init__.py")?;
+        let owner = |environment: &Path| -> Result<_, Box<dyn std::error::Error>> {
+            let uri = TreeRoot::new(&environment.join(SITE))?.document_uri(&module)?;
+            let roots = CalleeRoots::read(&reads, &engines);
+            Ok(match roots.address(&[&root], &uri)? {
+                Some(EngineAddress::Package(file)) if file.path() == &module => {
+                    Some(file.origin().clone())
+                }
+                _ => None,
+            })
+        };
+        let greeting = Some(rift_core::SourceLocation::Dependency {
+            package: identity("pypi", "greeting", "1.0.0"),
+        });
+        assert_eq!(owner(&link)?, greeting, "the written folder");
+        assert_eq!(owner(&first)?, greeting, "the real folder");
+        assert_eq!(owner(&second)?, None, "a folder no link leads to");
+        std::fs::remove_file(&link)?;
+        symlink(&second, &link)?;
+        assert_eq!(owner(&link)?, greeting, "the written folder, linked anew");
+        assert_eq!(owner(&second)?, greeting, "the new real folder");
+        assert_eq!(owner(&first)?, None, "the folder it led to before");
+        Ok(())
+    }
+
+    /// An engine that resolves links names the project's own environment by the real path
+    /// although the project was opened through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_opened_through_a_link_names_its_environment_by_the_real_folder() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let site = base.join("project/.venv/lib/python3.12/site-packages");
+        std::fs::create_dir_all(&site)?;
+        std::os::unix::fs::symlink(base.join("project"), base.join("opened"))?;
+        let import_root = |environment: &str, root: &str| {
+            installed(
+                identity("pypi", "greeting", "1.0.0"),
+                InstallLocation::ImportRoot {
+                    site_packages: base.join(environment).join("lib/python3.12/site-packages"),
+                    root: root.to_owned(),
+                },
+            )
+        };
+        let folders = [
+            import_root("opened/.venv", "greeting"),
+            import_root("opened/.venv", "../escape"),
+            import_root("absent/.venv", "greeting"),
+        ];
+        assert_eq!(
+            spelled(&linked_import_roots(folders.iter())),
+            [(
+                TreeRoot::new(&site.join("greeting"))?
+                    .root_uri()?
+                    .as_str()
+                    .to_owned(),
+                "pypi/greeting@1.0.0".to_owned()
+            )]
+        );
         Ok(())
     }
 

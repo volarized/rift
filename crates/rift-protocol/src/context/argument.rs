@@ -41,6 +41,9 @@ const SERVED_PROJECT: &str = "local";
 /// Spelling of the main worktree.
 const MAIN_WORKTREE: &str = ".";
 
+/// Prefixes of the references Git keeps for each worktree, below `refs/`.
+const WORKTREE_REFERENCES: [&str; 3] = ["bisect/", "worktree/", "rewritten/"];
+
 /// Label in front of a context line in an answer.
 const LINE_LABEL: &str = "context:";
 
@@ -254,6 +257,43 @@ impl ReadContext {
         Ok(())
     }
 
+    /// Whether the written context `value` reads what each worktree has for itself and names
+    /// no worktree: the live or the staged files, or a revision such as `HEAD`. A branch, a
+    /// tag, a commit id and a package mean the same in every worktree.
+    ///
+    /// A parsed context that names no worktree reads the main one, so only the written context
+    /// tells the two apart. `false` for a context [`Self::parse`] refuses.
+    #[must_use]
+    pub fn lacks_worktree(value: &str) -> bool {
+        Self::search_lacks_worktree(value)
+            && Self::parse(value).is_ok_and(|context| context.package.is_none())
+    }
+
+    /// [`Self::lacks_worktree`] for a search, which reads the live files of the project also
+    /// under a package: a context that names only a package names no worktree for them.
+    #[must_use]
+    pub fn search_lacks_worktree(value: &str) -> bool {
+        let Ok(context) = Self::parse(value) else {
+            return false;
+        };
+        context.revision.as_deref().is_none_or(is_worktree_revision) && !Self::names_worktree(value)
+    }
+
+    /// Whether the written context `value` names a worktree, by its key or by the
+    /// [`MAIN_WORKTREE_NOTE`] of a copied line.
+    #[must_use]
+    pub fn names_worktree(value: &str) -> bool {
+        let value = value.trim();
+        let pairs = value
+            .strip_prefix(LINE_LABEL)
+            .map_or(value, str::trim_start);
+        value.ends_with(MAIN_WORKTREE_NOTE)
+            || pairs
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .any(|(key, _)| key == WORKTREE_KEY)
+    }
+
     /// The worktree the context names. Absent, the main worktree.
     #[must_use]
     pub const fn worktree(&self) -> &Worktree {
@@ -409,6 +449,26 @@ impl schemars::JsonSchema for ReadContext {
             "description": CONTEXT_DESCRIPTION,
         })
     }
+}
+
+/// Whether `revision` names what each worktree has for itself, by its text alone: `HEAD` and
+/// Git's other names in capitals such as `ORIG_HEAD`, `@` and every name that starts with it,
+/// and a reference Git keeps for one worktree, with `refs/` or without. A branch named like
+/// one of them, such as `RELEASE` or `worktree/kept`, counts as such a name, since Git looks
+/// for that name first; `refs/heads/worktree/kept` names the branch.
+fn is_worktree_revision(revision: &str) -> bool {
+    let name = revision.split(['~', '^']).next().unwrap_or_default();
+    let name = name.split("@{").next().unwrap_or_default();
+    let reference = name.strip_prefix("refs/").unwrap_or(name);
+    let capitals = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte == b'_');
+    capitals
+        || revision.starts_with('@')
+        || WORKTREE_REFERENCES
+            .iter()
+            .any(|prefix| reference.starts_with(prefix))
 }
 
 /// Refuses the revision forms Git expands into more than one commit: `a..b`, `a...b`,

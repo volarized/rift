@@ -68,7 +68,7 @@ pub(super) async fn start(
 }
 
 /// The check of the whole workspace for changes no event named, on a deadline that
-/// filesystem events and requests never move.
+/// filesystem events and requests never move. The start of the watcher owes one at once.
 ///
 /// A due check runs on a task beside the supervisor's turns, on a lane of its own: an
 /// edit's rebuild waits neither for the check nor for a worker or a turn it holds. One check
@@ -81,6 +81,8 @@ pub(super) struct BackgroundValidation {
     comparison: Comparison,
     /// The check that runs now.
     running: Option<JoinHandle<()>>,
+    /// Whether a check is due whatever the deadline says.
+    owed: bool,
     /// Whether the trees for the first edits of large sources were asked for.
     holds_ahead: bool,
 }
@@ -329,6 +331,7 @@ impl BackgroundValidation {
             deadline: Instant::now() + interval,
             comparison: Comparison::default(),
             running: None,
+            owed: false,
             holds_ahead: false,
         }
     }
@@ -365,6 +368,12 @@ impl BackgroundValidation {
         }
     }
 
+    /// Makes a check due at once. One that runs now may have read a file before the change it
+    /// is asked for, so another follows it.
+    pub(super) fn owe(&mut self) {
+        self.owed = true;
+    }
+
     /// Cancellation wins, then a due check, then an event.
     pub(super) async fn next(
         &mut self,
@@ -392,12 +401,14 @@ impl BackgroundValidation {
                 std::panic::resume_unwind(error.into_panic());
             }
         }
-        tokio::time::sleep_until(self.deadline).await;
+        if !self.owed {
+            tokio::time::sleep_until(self.deadline).await;
+        }
     }
 
     /// The trigger of a turn that starts without waiting for an event: a due check is one.
     pub(super) fn trigger_now(&self) -> Trigger {
-        if self.running.is_none() && Instant::now() >= self.deadline {
+        if self.running.is_none() && (self.owed || Instant::now() >= self.deadline) {
             Trigger::Validation
         } else {
             Trigger::Filesystem
@@ -406,6 +417,7 @@ impl BackgroundValidation {
 
     /// Starts one check beside the supervisor's turns. The supervisor's cancellation ends it.
     pub(super) fn begin(&mut self, context: &IndexSupervisorContext) {
+        self.owed = false;
         let comparison = self.comparison.clone();
         let context = context.for_check();
         self.running = Some(tokio::spawn(async move {
@@ -956,6 +968,37 @@ mod tests {
         };
         background.follow(&edited);
         assert_eq!(background.deadline, Instant::now() + Duration::from_secs(1));
+    }
+
+    /// A check owed while another runs starts right after it, and is owed once.
+    #[tokio::test(start_paused = true)]
+    async fn an_owed_check_follows_the_one_that_runs() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let cancellation = CancellationToken::new();
+        let mut background = BackgroundValidation::new(&ServerConfiguration::default());
+        assert_eq!(background.trigger_now(), Trigger::Filesystem);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        background.running = Some(tokio::spawn(async move {
+            let _ = ended.await;
+        }));
+        background.owe();
+        assert_eq!(background.trigger_now(), Trigger::Filesystem, "one runs");
+        end.send(()).expect("the check that runs waits for its end");
+        while !background
+            .running
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            tokio::task::yield_now().await;
+        }
+        sender.try_send(()).expect("an event waits");
+        let started = Instant::now();
+        assert_eq!(
+            background.next(&mut receiver, &cancellation).await,
+            Some(Trigger::Validation)
+        );
+        assert!(started.elapsed() < background.interval, "no interval");
+        assert_eq!(background.trigger_now(), Trigger::Validation);
     }
 
     /// Waits until the publication in force declares `name`.

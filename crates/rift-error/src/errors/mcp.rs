@@ -77,6 +77,14 @@ error_namespace! {
         },
     }
 
+    http_port_in_use {
+        message = "port {port} on 127.0.0.1 is in use by another process",
+        action = "stop that process, or set another port with `rift config set server.port <port>`",
+        fields = {
+            port: required(port),
+        },
+    }
+
     http_ports_exhausted {
         message = "every loopback port in the serving range is bound",
         action = "stop a process using a serving port, then retry",
@@ -168,6 +176,15 @@ error_namespace! {
         message = "MCP service ended unexpectedly",
         action = "report this internal failure with its full context",
         fields = {},
+    }
+
+    search_hits_too_large {
+        message = "the hits of {searched} do not fit {limit} bytes",
+        action = "narrow the search with `paths` or `target`, or select fewer projects with `scope`",
+        fields = {
+            limit: required(unsigned),
+            searched: required(string),
+        },
     }
 
     server_identity_mismatch {
