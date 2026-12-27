@@ -20,6 +20,7 @@ use rift_protocol::identity::{SymbolAddressNamespace, SymbolNamespace};
 use rift_protocol::read::ProjectPath;
 
 use crate::manifest::claimed_manifests;
+use crate::reading::{InputReadings, bytes_max};
 use crate::resolver::{
     ContextRequest, DependencyResolver, PACKAGES_MAX, ResolverName, StaticInputs,
 };
@@ -211,6 +212,7 @@ pub struct DependencyContext {
     typescript_version: Option<LanguageVersion>,
     environments: Vec<EnvironmentObservation>,
     files: BTreeMap<EntryKey, ProjectPath>,
+    readings: InputReadings,
 }
 
 impl DependencyContext {
@@ -307,6 +309,42 @@ impl DependencyContext {
     #[must_use]
     pub fn depends_on(&self, path: &ProjectPath) -> bool {
         self.inputs.contains(path) || (self.is_unavailable() && crate::is_context_input(path))
+    }
+
+    /// This context after an edit to its inputs at `paths`, below `root`, or `None` when the
+    /// edit moved a value the context was read from.
+    ///
+    /// Each input is read again through `inputs`, and the values its readers take are
+    /// compared with the ones this context was read from: a comment, or a key no reader
+    /// takes, leaves the context as it was, with the edited files' new identities. The values
+    /// compared are the context's own, so an edit that landed while the context was read is
+    /// judged by what that read saw. An input the context was not read from, one whose
+    /// readers take the whole file, and one past its bound answer `None`.
+    ///
+    /// The work is one bounded read and one parse per path, up to the first that moved.
+    #[must_use]
+    pub fn after_edits_to(
+        &self,
+        root: &Path,
+        paths: &[ProjectPath],
+        inputs: &mut dyn StaticInputs,
+    ) -> Option<Self> {
+        let collection = inputs.collection();
+        let mut observations = self.observations.clone()?;
+        for path in paths {
+            let held = self.readings.get(path)?;
+            let mut observed = observations::ObservedInputs::new(root, inputs);
+            let _ = observed.read_file(&root.join(&path.0), bytes_max(path, collection));
+            let observed = observed.finish();
+            if observed.readings.get(path) != Some(held) {
+                return None;
+            }
+            observations = observations.observed_again(observed.observations?.inputs());
+        }
+        Some(Self {
+            observations: Some(observations),
+            ..self.clone()
+        })
     }
 
     /// Whether this context stands for a read that failed.
@@ -476,6 +514,7 @@ impl DependencyContext {
             typescript_version: self.typescript_version.clone(),
             environments: self.environments.clone(),
             files: self.files.clone(),
+            readings: self.readings.clone(),
         }
     }
 
@@ -500,6 +539,7 @@ impl DependencyContext {
         self.entries.sort();
         self.locate(answer.install_folders);
         self.inputs.extend(answer.inputs);
+        self.readings.extend(answer.readings);
         self.libraries.extend(answer.libraries);
         self.versions.extend(answer.versions);
         if let Some(version) = answer.typescript_version {
@@ -604,10 +644,11 @@ pub fn resolve_context(
         };
         merge.answer(resolver.name(), resolver.context(&request, &mut observed));
     }
-    let (paths, observations) = observed.finish();
-    merge.inputs.extend(paths);
+    let observed = observed.finish();
+    merge.inputs.extend(observed.paths);
     let mut context = merge.build();
-    context.observations = observations;
+    context.observations = observed.observations;
+    context.readings = observed.readings;
     context
 }
 
@@ -790,6 +831,7 @@ impl ContextMerge {
             typescript_version: None,
             environments: self.environments,
             files,
+            readings: InputReadings::new(),
         };
         context.locate(self.install_folders);
         context

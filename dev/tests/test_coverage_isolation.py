@@ -67,8 +67,11 @@ class CoverageIsolationTests(unittest.TestCase):
         )
 
     def test_group_cleans_runs_and_reports_in_the_coverage_directory(self) -> None:
-        with patch("rift_dev.suites.group_selection", return_value=["-p", "rift-mcp"]):
-            suites.group_unit(suites.TestGroup.MCP, Path("target/mcp.lcov"))
+        with (
+            patch("rift_dev.suites.group_selection", return_value=["-p", "rift-mcp"]),
+            patch("rift_dev.suites.REPOSITORY", Path(self.target)),
+        ):
+            suites.groups_unit([suites.TestGroup.MCP], Path("target/mcp.lcov"))
         self.assertEqual(
             self.recorded(),
             [["llvm-cov", "clean"], ["llvm-cov", "nextest"], ["llvm-cov", "report"]],

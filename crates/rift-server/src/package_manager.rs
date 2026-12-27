@@ -97,10 +97,21 @@ fn installed_cargo_server(
     } else {
         vec!["which".to_owned(), "rust-analyzer".to_owned()]
     };
+    // A pinned toolchain is named in the arguments, so the probe needs nothing from the
+    // project and starts outside it: a version file there can't choose the `rustup` that runs.
+    let working_directory = if pinned {
+        root.ancestors().last().unwrap_or(root)
+    } else {
+        if let Err(reason) = rift_dependency::refuse_project_toolchain("rustup", root, inputs) {
+            rift_tracing::debug!(component = "server", %reason, "no Rust server recommended");
+            return None;
+        }
+        root
+    };
     let probe = ToolchainCommand {
         program: "rustup",
         arguments,
-        working_directory: root.to_path_buf(),
+        working_directory: working_directory.to_path_buf(),
         environment: vec![("RUSTUP_AUTO_INSTALL", "0"), ("MISE_AUTO_INSTALL", "0")],
         environment_removed: if pinned {
             vec!["RUSTUP_TOOLCHAIN"]
@@ -578,6 +589,10 @@ mod tests {
             inputs.asked[0].arguments,
             ["run", "nightly-1900-01-01", "rustc", "--print", "sysroot"]
         );
+        assert_eq!(
+            Some(inputs.asked[0].working_directory.as_path()),
+            root.path().ancestors().last()
+        );
         assert!(
             !inputs.asked[0]
                 .arguments
@@ -600,6 +615,43 @@ mod tests {
         assert!(installed_cargo_server(&command, root.path(), &mut inputs).is_some());
         Ok(())
     }
+
+    /// Without a pinned channel rustup is asked in the project, so nothing runs while a
+    /// file there names a tool by its folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_unpinned_probe_runs_no_tool_a_project_names_by_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        for (file, text, runs) in [
+            (".tool-versions", "rust path:./tools\n", false),
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\npath = './tools'\n",
+                false,
+            ),
+            (".tool-versions", "rust 1.98.1\n", true),
+        ] {
+            let root = tempfile::tempdir()?;
+            let search = root.path().join("bin");
+            std::fs::create_dir(&search)?;
+            let rustup = search.join("rustup");
+            std::fs::write(&rustup, "#!/bin/sh\n: > probed\n")?;
+            std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755))?;
+            symlink("rustup", search.join("rust-analyzer"))?;
+            std::fs::write(root.path().join(file), text)?;
+            let recommended = recommended_command(
+                LspPackageManager::Cargo,
+                root.path(),
+                Some(search.as_os_str()),
+                &DependenciesConfiguration::default(),
+            );
+            assert_eq!(recommended.is_some(), runs, "{file}: {text}");
+            assert_eq!(root.path().join("probed").exists(), runs, "{file}: {text}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_typescript_uses_platform_package_names() {
         for (platform, architecture, expected) in [

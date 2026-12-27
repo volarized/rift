@@ -483,7 +483,19 @@ fn capture_path_with(
         return Ok((captured, false));
     }
     before_open();
-    CapturedFile::read(path, limits, held, proof).map(|captured| (captured, true))
+    match CapturedFile::read(path, limits, held, proof) {
+        Err(error) if read_denied(&error) => Ok((
+            CapturedPath {
+                stat,
+                verdict: Verdict::LeftOut,
+                length: 0,
+                compared,
+                boundary: None,
+            },
+            true,
+        )),
+        captured => captured.map(|captured| (captured, true)),
+    }
 }
 
 /// What one capture found at a path, compared with the publication's record there.
@@ -492,7 +504,7 @@ pub(crate) enum Verdict {
     /// The file holds the identity, bytes and executable bit the publication names.
     Held,
     /// The file reads as one the index leaves out: past `file_bytes_max`, holding a NUL
-    /// byte, or not UTF-8.
+    /// byte, not UTF-8, or closed to this process.
     LeftOut,
     /// The file has another identity or bytes, or the publication holds no record there.
     Differs,
@@ -828,19 +840,44 @@ pub(crate) fn capture_io_error(path: &Path, source: std::io::Error) -> RiftError
     }
 }
 
+/// Whether `error` reports an entry still on disk that this process has no permission to
+/// read. Such an entry is left out of the index, and every other file is read.
+pub(crate) fn read_denied(error: &RiftError) -> bool {
+    use std::error::Error as _;
+
+    error.slug() == errors::index::workspace_filesystem::SLUG
+        && error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .is_some_and(|source| source.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Whether the folder of `path` lets this process look at no entry in it, so the metadata
+/// of `path` is closed as well.
+pub(crate) fn in_closed_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        && !path_was_removed(path)
+}
+
+/// Whether `path` is a folder this process has no permission to list.
+pub(crate) fn closed_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+        && fs::read_dir(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Whether `path`, a file or a folder, is closed to this process as it is on disk now.
+pub(crate) fn closed_on_disk(path: &Path) -> bool {
+    in_closed_folder(path)
+        || closed_folder(path)
+        || open_capture_file(path).is_err_and(|error| read_denied(&error))
+}
+
 /// Rechecks a denied path once the parallel capture has closed its file handles.
 #[cfg(any(windows, test))]
 pub(crate) fn recheck_denied_capture(path: &Path, error: RiftError) -> RiftError {
-    use std::error::Error as _;
-    use std::io::{Error, ErrorKind};
-
-    if error.slug() == errors::index::workspace_filesystem::SLUG
-        && error
-            .source()
-            .and_then(|source| source.downcast_ref::<Error>())
-            .is_some_and(|source| source.kind() == ErrorKind::PermissionDenied)
-        && path_was_removed(path)
-    {
+    if read_denied(&error) && path_was_removed(path) {
         return errors::index::workspace_changed_during_capture()
             .path(path)
             .source(error)

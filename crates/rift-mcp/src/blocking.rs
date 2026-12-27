@@ -15,6 +15,11 @@ use tokio_util::sync::CancellationToken;
 use crate::collection_gate::CollectionGate;
 use crate::metrics::SCOPE;
 
+/// Stack bytes of one pool thread. Name lookups at their depth limits take 192 KiB in a release
+/// build; this leaves a debug build, with its larger frames, forty times that. The memory is
+/// committed only as touched.
+pub(crate) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// One admitted blocking operation's worker permit, recorded under its lane's lock.
 pub(crate) type WorkerPermit = rift_tracing::Held<tokio::sync::OwnedSemaphorePermit>;
 
@@ -152,6 +157,7 @@ impl<Kind: LaneKind> Lane<Kind> {
         let rayon_pool = ThreadPoolBuilder::new()
             .num_threads(workers)
             .thread_name(|index| format!("{}-{index}", Kind::THREAD))
+            .stack_size(WORKER_STACK_BYTES)
             .build()
             .map_err(|error| {
                 errors::server::read_task()
@@ -620,6 +626,29 @@ mod tests {
 
     /// Failure bound on one step; never a way to order two events.
     const STEP_MAX: Duration = Duration::from_secs(10);
+
+    /// Takes more than `levels` times 4 KiB of stack. The frame is passed by reference: an
+    /// unoptimized build gives each copy of it stack of its own.
+    fn descend(levels: usize) -> usize {
+        let frame = [1_u8; 4_096];
+        let held = std::hint::black_box(&frame);
+        let below = if levels == 0 { 0 } else { descend(levels - 1) };
+        below + usize::from(std::hint::black_box(held)[levels % held.len()])
+    }
+
+    /// Both lanes run work on threads with room for more than the default 2 MiB of stack.
+    #[tokio::test]
+    async fn pool_threads_have_the_stack_of_deep_lookups() -> TestResult {
+        const LEVELS: usize = 700;
+        let lanes = WorkerLanes::isolated(1, 60_000);
+        let read = lanes.read.run("deep read", || Ok(descend(LEVELS))).await?;
+        let collection = lanes
+            .collection
+            .run("deep collection", || Ok(descend(LEVELS)))
+            .await?;
+        assert_eq!((read, collection), (LEVELS + 1, LEVELS + 1));
+        Ok(())
+    }
 
     /// With every collection permit held, a read is admitted at once and runs on the read
     /// pool.

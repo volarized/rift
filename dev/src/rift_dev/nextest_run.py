@@ -53,6 +53,9 @@ RUN_TELEMETRY_BYTES_MAX = 256 * 1024 * 1024
 # Decoded record bytes written as one gzip member. The collector shares the test
 # runner's processors, and a member per record spent a third of its time on setup.
 TELEMETRY_MEMBER_BYTES_MAX = 256 * 1024
+# Records repeat their resource and field names. The fastest level writes half as many
+# bytes again, which takes some test groups close to `RUN_TELEMETRY_BYTES_MAX`.
+TELEMETRY_COMPRESSION_LEVEL = 6
 EVENT_BYTES_MAX = 16 * 1024 * 1024
 CASES_MAX = 32_768
 RUN_SECONDS_MAX = 3_600.0
@@ -407,7 +410,9 @@ class ArtifactStore:
         self.member.clear()
         self.member_bytes = 0
         if self.path.suffix == ".gz":
-            data = zlib.compress(data, level=zlib.Z_BEST_SPEED, wbits=GZIP_WINDOW)
+            data = zlib.compress(
+                data, level=TELEMETRY_COMPRESSION_LEVEL, wbits=GZIP_WINDOW
+            )
         self.received_bytes += len(data)
         if self.written + len(data) > RUN_TELEMETRY_BYTES_MAX:
             self.omitted += records

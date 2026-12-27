@@ -46,7 +46,7 @@
 //! ready each of them is compared with its index in the background, one after the other, and
 //! lets go of its own when it lies near.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -101,6 +101,8 @@ pub(crate) struct PeerIndexes {
     /// Held while a checkout's difference is folded into a whole index, or compared with
     /// the main checkout's.
     folding: Arc<tokio::sync::Mutex<()>>,
+    /// The checkouts whose fold waits for that turn, each with one task.
+    awaiting_fold: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
 /// The commits the main checkout's `HEAD` named as two of its captures started.
@@ -141,6 +143,7 @@ impl PeerIndexes {
             heads: Arc::default(),
             whole: Arc::default(),
             folding: Arc::default(),
+            awaiting_fold: Arc::default(),
         }
     }
 
@@ -324,22 +327,11 @@ impl PeerIndexes {
     }
 
     /// Folds the difference of the checkout at `root` in the background once each edit
-    /// resolves more files for it than [`resolved_files_max`]. Does nothing while a fold
-    /// runs, or while the checkout has yet to take one: the next publication asks again.
+    /// resolves more files for it than [`resolved_files_max`]. While another fold or a
+    /// comparison runs, one task for each checkout waits for its turn and then goes by what
+    /// the checkout publishes by that time, so no later publication has to ask again.
     pub(crate) async fn fold_outgrown(&self, root: &Path, gate: &CollectionGate) {
-        let Some(current) = self.publication(root).await else {
-            return;
-        };
-        let index = current.reads.workspace_index();
-        let is_main = root == &*self.authority_root;
-        if index.resolved_file_count() <= resolved_files_max(is_main, index.file_count()) {
-            return;
-        }
-        let owes_base = self
-            .serving(root)
-            .and_then(|(validation, _)| validation.upgrade())
-            .is_some_and(|validation| validation.owes_base(&current));
-        if owes_base {
+        if !self.outgrew_base(root).await {
             return;
         }
         if let Ok(folding) = Arc::clone(&self.folding).try_lock_owned() {
@@ -347,7 +339,42 @@ impl PeerIndexes {
                 .clone()
                 .fold(root.to_path_buf(), None, gate.clone(), Some(folding));
             drop(tokio::spawn(fold));
+            return;
         }
+        if !self.locked_awaiting_fold().insert(root.to_path_buf()) {
+            return;
+        }
+        let (peers, root, gate) = (self.clone(), root.to_path_buf(), gate.clone());
+        drop(tokio::spawn(async move {
+            let folding = peers.folding_turn(&root).await;
+            // Before the publication is read: one that lands after it asks for a turn of its
+            // own.
+            peers.locked_awaiting_fold().remove(&root);
+            if folding.is_some() && peers.outgrew_base(&root).await {
+                peers.fold(root, None, gate, folding).await;
+            }
+        }));
+    }
+
+    /// Whether each edit of the checkout at `root` resolves more files than
+    /// [`resolved_files_max`], and the checkout has no base yet to take that ends this.
+    async fn outgrew_base(&self, root: &Path) -> bool {
+        let Some(current) = self.publication(root).await else {
+            return false;
+        };
+        let index = current.reads.workspace_index();
+        let is_main = root == &*self.authority_root;
+        index.resolved_file_count() > resolved_files_max(is_main, index.file_count())
+            && !self
+                .serving(root)
+                .and_then(|(validation, _)| validation.upgrade())
+                .is_some_and(|validation| validation.owes_base(&current))
+    }
+
+    fn locked_awaiting_fold(&self) -> std::sync::MutexGuard<'_, BTreeSet<PathBuf>> {
+        self.awaiting_fold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Builds the publication of the checkout at `root` as an index that holds every file,
@@ -722,6 +749,7 @@ impl Yielding {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .thread_name(|_| "rift-fold".to_owned())
+            .stack_size(crate::blocking::WORKER_STACK_BYTES)
             // Without a handler a panic in the pool ends the process. The dropped sender
             // answers for it here.
             .panic_handler(|_| {})
@@ -1475,7 +1503,7 @@ mod tests {
         context: &IndexSupervisorContext,
         asked: u64,
     ) -> TestResult<Arc<WorkspaceIndex>> {
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while context.validation.observed_epoch() <= asked {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -1499,7 +1527,7 @@ mod tests {
             rebuilt(context, build_workspace_candidate).await?,
             RebuildOutcome::Published
         );
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while context.validation.observed_epoch() <= asked {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -1600,6 +1628,111 @@ mod tests {
         Ok(())
     }
 
+    /// Writes the files of a branch far from the main checkout: more than `linked` has beside
+    /// them.
+    async fn switch_to_far_branch(linked: &IndexSupervisorContext) -> TestResult<Vec<ProjectPath>> {
+        let branch = (0..=held(linked).await.file_count())
+            .map(|number| ProjectPath::new(format!("branch{number}.rs")))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (number, path) in branch.iter().enumerate() {
+            std::fs::write(
+                linked.root.join(path.as_str()),
+                format!("pub fn branch{number}() {{}}\n"),
+            )?;
+        }
+        Ok(branch)
+    }
+
+    /// Removes the files of `branch` and answers the epoch that observed it.
+    fn switch_back(linked: &IndexSupervisorContext, branch: Vec<ProjectPath>) -> TestResult<u64> {
+        for path in &branch {
+            std::fs::remove_file(linked.root.join(path.as_str()))?;
+        }
+        Ok(linked.validation.observe_paths(branch)?)
+    }
+
+    /// A comparison that waits for the build of a branch switch has the turn of the folds when
+    /// that build publishes. The fold it asks for follows the comparison, without another
+    /// publication.
+    #[tokio::test]
+    async fn a_fold_asked_for_during_a_comparison_follows_it() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let peers = linked.peers.clone().ok_or("served beside a peer")?;
+        let comparing = peers
+            .folding_turn(&linked.root)
+            .await
+            .ok_or("the worktree is served")?;
+
+        let branch = switch_to_far_branch(&linked).await?;
+        let asked = linked.validation.observe_paths(branch)?;
+        assert_eq!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        assert_eq!(linked.validation.observed_epoch(), asked);
+
+        drop(comparing);
+        let folded = takes_the_base_it_is_asked_for(&linked, asked).await?;
+        assert!(folded.base().is_none());
+        assert!(!folded.symbols("branch0")?.is_empty());
+        Ok(())
+    }
+
+    /// A fold that waited goes by the present publication: a worktree that switched back
+    /// meanwhile stays over the main checkout's index.
+    #[tokio::test]
+    async fn a_fold_that_waited_leaves_a_worktree_that_is_near_again() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        let peers = linked.peers.clone().ok_or("served beside a peer")?;
+        let comparing = peers
+            .folding_turn(&linked.root)
+            .await
+            .ok_or("the worktree is served")?;
+
+        let branch = switch_to_far_branch(&linked).await?;
+        linked.validation.observe_paths(branch.clone())?;
+        assert_eq!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        assert!(peers.locked_awaiting_fold().contains(&linked.root));
+        let asked = switch_back(&linked, branch)?;
+        assert_eq!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+
+        drop(comparing);
+        let turn = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !peers.locked_awaiting_fold().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // The task that waited has the turn until it ends.
+            peers.folding_turn(&linked.root).await
+        })
+        .await?
+        .ok_or("the worktree is served")?;
+        drop(turn);
+        assert_eq!(linked.validation.observed_epoch(), asked);
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+        Ok(())
+    }
+
     /// A worktree that switched to a branch far from the main checkout gets a whole index of
     /// its own, over which an edit holds one file. Once it switched back it lies over the
     /// main checkout's index again.
@@ -1617,16 +1750,7 @@ mod tests {
         let first = held(&main).await;
         assert!(lies_over(held(&linked).await.as_ref(), &first));
 
-        // More files than the checkout has beside them.
-        let branch = (0..=held(&linked).await.file_count())
-            .map(|number| ProjectPath::new(format!("branch{number}.rs")))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (number, path) in branch.iter().enumerate() {
-            std::fs::write(
-                linked.root.join(path.as_str()),
-                format!("pub fn branch{number}() {{}}\n"),
-            )?;
-        }
+        let branch = switch_to_far_branch(&linked).await?;
         let asked = linked.validation.observe_paths(branch.clone())?;
         let folded = publishes_and_takes_a_base(&linked, asked).await?;
         assert!(folded.base().is_none());
@@ -1637,10 +1761,7 @@ mod tests {
         assert!(lies_over(&edited, &folded));
         assert_eq!(edited.own_file_count(), 1);
 
-        for path in &branch {
-            std::fs::remove_file(linked.root.join(path.as_str()))?;
-        }
-        let asked = linked.validation.observe_paths(branch)?;
+        let asked = switch_back(&linked, branch)?;
         let near = publishes_and_takes_a_base(&linked, asked).await?;
         assert!(lies_over(&near, &first));
         assert_eq!(near.own_file_count(), 2, "lib.rs and wide.rs differ");

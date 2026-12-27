@@ -14,7 +14,7 @@ use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBin
 use super::references::split_top_level;
 use super::{
     Method, Namespace, Namespaces, RECEIVER_DEPTH_MAX, SelfKind, is_type_binding, is_value_binding,
-    path_segments, receiver_form, self_kind, structural_owner, trait_method,
+    path_segments, receiver_form, self_kind, structural_owner,
 };
 use crate::static_resolution::external::{RUST_RUNTIME_CRATES, rust_prelude};
 use crate::static_resolution::{Binding, File, Target, Work};
@@ -73,6 +73,28 @@ struct Base {
     references: Vec<Reference>,
     /// Names under which the standard library declares its methods.
     names: Vec<String>,
+}
+
+/// How many pairs of types one comparison of generic arguments looks at. Each pair stands
+/// for one written type, and implementation headers of published crates write fewer than a
+/// hundred.
+const COMPARED_MAX: usize = 1 << 12;
+
+/// A written type.
+type Place<'index, 'source> = (&'index File<'source>, ByteRange);
+
+/// What one comparison of generic arguments has found so far.
+#[derive(Default)]
+struct Comparison<'index, 'source> {
+    /// The site type each impl parameter is bound to.
+    bindings: BTreeMap<String, Place<'index, 'source>>,
+    /// How often a type was compared with an impl parameter. What such a pair answers
+    /// depends on `bindings`.
+    parameters: usize,
+    /// The pairs without impl parameters found equal, each by its two places and the depth
+    /// left there.
+    equal: BTreeSet<(&'index str, ByteRange, &'index str, ByteRange, usize)>,
+    compared: usize,
 }
 
 /// A method the probes can take, with the type of its `self`.
@@ -140,12 +162,12 @@ impl<'source> Namespaces<'source> {
         if arguments.len() != parameters.len() {
             return Some(false);
         }
-        let mut bindings = BTreeMap::new();
+        let mut comparison = Comparison::default();
         for (&argument, &parameter) in arguments.iter().zip(&parameters) {
             if !self.same_argument(
                 (site, argument),
                 (declared, parameter),
-                &mut bindings,
+                &mut comparison,
                 work,
                 RECEIVER_DEPTH_MAX,
             )? {
@@ -155,18 +177,43 @@ impl<'source> Namespaces<'source> {
         Some(true)
     }
 
-    /// Match type structure, binding each impl parameter to one concrete site type.
+    /// Whether two written types are the same, as [`Self::compare_argument`] finds it the
+    /// first time. Aliases can write one pair of types again and again.
     fn same_argument<'index>(
         &'index self,
-        site: (&'index File<'source>, ByteRange),
-        declared: (&'index File<'source>, ByteRange),
-        bindings: &mut BTreeMap<String, (&'index File<'source>, ByteRange)>,
+        site: Place<'index, 'source>,
+        declared: Place<'index, 'source>,
+        comparison: &mut Comparison<'index, 'source>,
         work: &mut Work,
         depth: usize,
     ) -> Option<bool> {
-        if depth == 0 {
+        let path = |place: Place<'index, 'source>| place.0.document.path.as_str();
+        let pair = (path(site), site.1, path(declared), declared.1, depth);
+        if comparison.equal.contains(&pair) {
+            return Some(true);
+        }
+        if depth == 0 || comparison.compared >= COMPARED_MAX {
             return None;
         }
+        comparison.compared += 1;
+        let parameters = comparison.parameters;
+        let equal = self.compare_argument(site, declared, comparison, work, depth)?;
+        // Two types that differ end the whole comparison, so only equal ones come again.
+        if equal && comparison.parameters == parameters {
+            comparison.equal.insert(pair);
+        }
+        Some(equal)
+    }
+
+    /// Match type structure, binding each impl parameter to one concrete site type.
+    fn compare_argument<'index>(
+        &'index self,
+        site: Place<'index, 'source>,
+        declared: Place<'index, 'source>,
+        comparison: &mut Comparison<'index, 'source>,
+        work: &mut Work,
+        depth: usize,
+    ) -> Option<bool> {
         let normalized = self.argument_type(site, work)?;
         // Unknown arguments cannot select even a blanket implementation, including when
         // an alias would erase an unknown argument from the written type.
@@ -182,10 +229,11 @@ impl<'source> Namespaces<'source> {
         let declared = self.argument_type(declared, work)?;
         if type_parameter(declared.0, declared.1, work) {
             let name = declared.0.text(declared.1)?.to_owned();
-            if let Some(previous) = bindings.get(&name).copied() {
-                return self.same_argument(site, previous, bindings, work, depth - 1);
+            comparison.parameters += 1;
+            if let Some(previous) = comparison.bindings.get(&name).copied() {
+                return self.same_argument(site, previous, comparison, work, depth - 1);
             }
-            bindings.insert(name, site);
+            comparison.bindings.insert(name, site);
             return Some(true);
         }
         let (left_refs, left) = split_references(site.0.text(site.1)?);
@@ -197,7 +245,7 @@ impl<'source> Namespaces<'source> {
             return self.same_argument(
                 (site.0, subrange(site.0, site.1, left)?),
                 (declared.0, subrange(declared.0, declared.1, right)?),
-                bindings,
+                comparison,
                 work,
                 depth - 1,
             );
@@ -218,7 +266,7 @@ impl<'source> Namespaces<'source> {
                             if !self.same_argument(
                                 (site.0, argument),
                                 (declared.0, parameter),
-                                bindings,
+                                comparison,
                                 work,
                                 depth - 1,
                             )? {
@@ -445,7 +493,7 @@ impl<'source> Namespaces<'source> {
                         references,
                         base: 0,
                     },
-                    inherent: !trait_method(method)?,
+                    inherent: self.implemented_traits(method)?.next().is_none(),
                     method: Some(*method),
                 });
             }

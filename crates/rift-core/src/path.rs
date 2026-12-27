@@ -1,4 +1,5 @@
 use std::borrow::Borrow;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +24,20 @@ pub fn without_verbatim_prefix(path: &Path) -> &Path {
             matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
         })
         .map_or(path, Path::new)
+}
+
+/// Whether one path component is a name no workspace read enters: `.git`, `.rift`, or `target`.
+///
+/// `.git` and `.rift` match in every ASCII case. A file system that ignores case keeps the
+/// case a folder was created with, so a folder stored as `.Rift` holds the state written to
+/// `.rift`. Git itself refuses to track `.git` in any case on every platform. `target` holds
+/// build output, no credentials and no Rift state, and `Target` is an ordinary source folder,
+/// so only its exact spelling matches.
+#[must_use]
+pub fn is_ignored_workspace_name(name: &OsStr) -> bool {
+    name == "target"
+        || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case(RIFT_STATE_DIRECTORY)
 }
 
 /// Path vocabulary being validated.
@@ -259,7 +274,7 @@ fn is_dot_segment(segment: &str) -> bool {
 mod tests {
     use std::hash::{Hash as _, Hasher as _};
 
-    use super::{ProjectPath, SourcePath, without_verbatim_prefix};
+    use super::{ProjectPath, SourcePath, is_ignored_workspace_name, without_verbatim_prefix};
 
     #[test]
     fn a_verbatim_drive_path_has_its_ordinary_form_and_other_paths_stay() {
@@ -274,6 +289,28 @@ mod tests {
             assert_eq!(
                 without_verbatim_prefix(std::path::Path::new(path)),
                 std::path::Path::new(printed)
+            );
+        }
+    }
+
+    #[test]
+    fn git_and_rift_folders_are_ignored_in_every_case_and_target_as_written() {
+        for (name, ignored) in [
+            (".git", true),
+            (".GIT", true),
+            (".Git", true),
+            (".rift", true),
+            (".Rift", true),
+            ("target", true),
+            ("Target", false),
+            (".gitignore", false),
+            ("git", false),
+            ("rift.toml", false),
+        ] {
+            assert_eq!(
+                is_ignored_workspace_name(std::ffi::OsStr::new(name)),
+                ignored,
+                "{name}"
             );
         }
     }

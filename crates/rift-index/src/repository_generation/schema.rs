@@ -31,10 +31,12 @@ const LAYOUT: &[&str] = &[
         PRIMARY KEY(view,path)
     ) WITHOUT ROWID",
     "CREATE UNIQUE INDEX repo_live_lexical ON repo_live(view,lexical)",
+    // The files `selection` admits of each retained commit.
     "CREATE TABLE repo_commits(
-        scope BLOB NOT NULL, oid TEXT NOT NULL, generation INTEGER NOT NULL REFERENCES repo_generations,
+        scope BLOB NOT NULL, selection TEXT NOT NULL, oid TEXT NOT NULL,
+        generation INTEGER NOT NULL REFERENCES repo_generations,
         position INTEGER NOT NULL,
-        PRIMARY KEY(scope,oid)
+        PRIMARY KEY(scope,selection,oid)
     ) WITHOUT ROWID",
     "CREATE INDEX repo_commits_generation ON repo_commits(generation)",
     // Generations their writer has not published yet, with the change in lexical documents

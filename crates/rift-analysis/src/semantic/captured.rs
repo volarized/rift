@@ -11,7 +11,7 @@ use crate::analyzer::module::{
     TypeScriptModuleCache, placed_aliases, prepare_captured_context,
 };
 use crate::static_resolution::{
-    CapturedRows, ProjectSymbolOrdinals, StaticReplaySource, StaticSource,
+    CapturedRows, ProjectSymbolOrdinals, StaticReplaySource, StaticSource, each_position,
 };
 use crate::{IndexedFile, ModulePlacementInput};
 
@@ -869,29 +869,41 @@ impl RowsApart {
     /// `previous`.
     ///
     /// A file no edit reaches keeps the anchors prepared for the base, which are then one
-    /// allocation and equal without a look at them.
+    /// allocation and equal without a look at them. A file whose declarations stay where
+    /// they are is apart too when another crate, or none, answers for its coverage: a target
+    /// in a manifest takes it out of the library's files.
     fn of(
         (tree, placements): (&[&IndexedFile], &[DocumentPlacement]),
         namespace: &crate::analyzer::module::PreparedModule,
         (base, previous): (&WorkspaceSemantics, Option<&AdmittedSources>),
     ) -> Self {
-        let mut apart = Self::default();
-        for (document, placement) in tree.iter().zip(placements) {
-            let path = document.path();
+        // `Some(true)` for a file placed otherwise, `Some(false)` for other names alone.
+        let differs = |index: usize| {
+            let (path, placement) = (tree[index].path(), &placements[index]);
             let held = previous.and_then(|prior| prior.files.get(path));
             let adds_alike = base
                 .rust_module_cache
                 .as_ref()
                 .is_none_or(|cache| cache.adds_alike(namespace, path.as_str()));
-            match held.filter(|_| adds_alike) {
-                Some(held) if *held.placement == *placement => {}
-                Some(held) if held.placement.places_alike(placement) => {
-                    apart.published.insert(path.clone());
-                }
-                _ => {
-                    apart.placed.insert(path.clone());
-                }
+            let unit = placement.unit();
+            let covered_alike = base.outside_modules.contains(unit)
+                == namespace.outside_modules.contains(path.as_str())
+                && base.crate_of(unit)
+                    == namespace.rust_crates.get(path.as_str()).map(String::as_str);
+            match held.filter(|_| adds_alike && covered_alike) {
+                Some(held) if *held.placement == *placement => None,
+                Some(held) => Some(!held.placement.places_alike(placement)),
+                None => Some(true),
             }
+        };
+        let mut apart = Self::default();
+        for (document, differs) in tree.iter().zip(each_position(tree.len(), differs)) {
+            let rows = match differs {
+                Some(true) => &mut apart.placed,
+                Some(false) => &mut apart.published,
+                None => continue,
+            };
+            rows.insert(document.path().clone());
         }
         apart
     }

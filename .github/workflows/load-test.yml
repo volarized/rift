@@ -205,17 +205,24 @@ jobs:
           retention-days: 7
 
   # The unit suite on the three release targets `ci` leaves out: aarch64
-  # Linux, x86-64 macOS, and aarch64 Windows, each building every workspace
-  # target once on its own host. `ci`'s test jobs run the same suite, split in
-  # package groups, on x86-64 Linux, Apple Silicon macOS, and x86-64 Windows.
+  # Linux, x86-64 macOS, and aarch64 Windows, each on its own host and split in
+  # the same jobs as `ci`'s test jobs, which run the suite on x86-64 Linux, Apple
+  # Silicon macOS, and x86-64 Windows. A job builds only its own packages' test
+  # targets. `rift-dev test job` defines the jobs.
   native-extra:
+    name: native-extra (${{ matrix.platform.target }}, ${{ matrix.job }})
     strategy:
       fail-fast: false
+      # At most six jobs at a time, in the matrix's order. All twenty-one at once
+      # would take every macOS runner and most of the plan's twenty jobs from the
+      # `ci` runs of pull requests; `ci.yml` notes the plan's budget.
+      max-parallel: 6
       matrix:
-        include:
+        job: [mcp, analysis, cli, server, overlay-rust-angular, overlay-python-typescript, overlay-manifests]
+        platform:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          # The slowest leg runs under a global timeout of its own; the
+          # The slowest platform runs under a global timeout of its own; the
           # profile's comment in `.config/nextest.toml` derives it.
           - os: macos-15-intel
             profile: ci-macos-intel
@@ -229,7 +236,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             python: cpython-3.12-windows-x86_64-none
             rustflags: -C link-arg=/Brepro
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 45
     defaults:
       run:
@@ -244,9 +251,11 @@ jobs:
         run: git config --global core.longpaths true
       - uses: Swatinem/rust-cache@v2.9.3
         with:
-          shared-key: native-${{ matrix.target }}
+          shared-key: native-${{ matrix.platform.target }}
           cache-targets: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The jobs of a platform share one cache of Cargo's downloads, and
+          # one of them writes it.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.job == 'cli' }}
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
@@ -261,9 +270,9 @@ jobs:
       # standard library's sources to walk, as `ci`'s `rust` job's install does.
       - name: Install the toolchain for this target
         run: |
-          rustup target add "${{ matrix.target }}"
+          rustup target add "${{ matrix.platform.target }}"
           rustup component add rust-src
-          rustc --print host-tuple | grep -Fx "${{ matrix.target }}"
+          rustc --print host-tuple | grep -Fx "${{ matrix.platform.target }}"
       - name: Install Rust sources for MCP tests
         run: rustup toolchain install 1.98.1 --profile minimal --component rust-src
       # The R2 secrets reach this step alone, and the sccache server it starts
@@ -277,13 +286,17 @@ jobs:
           R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_READ_SECRET_ACCESS_KEY }}
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
-        run: uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev rift-dev build-cache
+        run: uv run --locked ${{ matrix.platform.python && format('--python {0}', matrix.platform.python) }} --project dev rift-dev build-cache
+      # Downloads and unpacks every dependency, so the cache one job writes
+      # serves them all and the build step's time is the build's.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
       # The ci profile's default filter keeps the live and corpus suites out.
       # Ignored regressions retain their issue links and do not run here.
       # The Windows publisher's ignored parent runs separately below.
       # Nextest writes each run's report under its selected profile's folder.
       - name: Report Linux ARM runner resources
-        if: ${{ matrix.os == 'ubuntu-24.04-arm' }}
+        if: ${{ matrix.platform.os == 'ubuntu-24.04-arm' }}
         run: |
           nproc
           free -m
@@ -296,28 +309,29 @@ jobs:
           done
       # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values from
       # capturing one.
-      - name: Build every target and run the unit suite
+      - name: Build and run the job's unit tests
         env:
+          JOB: ${{ matrix.job }}
+          NEXTEST_PROFILE: ${{ matrix.platform.profile || 'ci' }}
           RIFT_UPDATE_TEST_BINARY: >-
             ${{ github.workspace }}/target/debug/rift${{ runner.os == 'Windows' && '.exe' || '' }}
-          RUSTFLAGS: ${{ matrix.rustflags }}
+          RUSTFLAGS: ${{ matrix.platform.rustflags }}
           RUST_BACKTRACE: 1
           RUST_LIB_BACKTRACE: 0
         run: >-
-          ${{ matrix.os == 'ubuntu-24.04-arm' && 'env CARGO_BUILD_JOBS=2' || '' }}
-          uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
-          rift-dev test nextest run --locked
-          --workspace --all-targets --all-features --profile ${{ matrix.profile || 'ci' }} --no-tests fail
-          -E 'not test(/_probe$/)'
+          ${{ matrix.platform.os == 'ubuntu-24.04-arm' && 'env CARGO_BUILD_JOBS=2' || '' }}
+          uv run --locked ${{ matrix.platform.python && format('--python {0}', matrix.platform.python) }} --project dev
+          rift-dev test job "$JOB"
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: native-tests-${{ matrix.target }}
+          name: native-tests-${{ matrix.platform.target }}-${{ matrix.job }}
           path: |
-            target/nextest/${{ matrix.profile || 'ci' }}/junit.xml
-            target/nextest/${{ matrix.profile || 'ci' }}/failure-windows/
+            target/nextest/${{ matrix.platform.profile || 'ci' }}/*.junit.xml
+            target/nextest/${{ matrix.platform.profile || 'ci' }}/failure-windows/
             target/integration/nextest/
             !target/integration/nextest/**/archive/**
+            target/cargo-timings/
           if-no-files-found: error
           retention-days: 7
       # The parent launches its ignored child probe with the fixture environment.
@@ -325,22 +339,22 @@ jobs:
       # also enable unrelated ignored regressions. Keep both JUnit reports.
       # https://github.com/volarized/rift/issues/477
       - name: Run the Windows running binary update regression
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.job == 'cli' }}
         env:
           RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift.exe
-          RUSTFLAGS: ${{ matrix.rustflags }}
+          RUSTFLAGS: ${{ matrix.platform.rustflags }}
           RUST_BACKTRACE: 1
           RUST_LIB_BACKTRACE: 0
         run: >-
-          uv run --locked ${{ matrix.python && format('--python {0}', matrix.python) }} --project dev
+          uv run --locked ${{ matrix.platform.python && format('--python {0}', matrix.platform.python) }} --project dev
           rift-dev test nextest run --locked
-          --workspace --all-targets --all-features --profile ci-windows-update --no-tests fail
+          -p rift --all-targets --all-features --profile ci-windows-update --no-tests fail
           --run-ignored all
           -E 'binary_id(=rift) and test(=update::tests::windows_publish_replaces_running_binary_and_cleans_backup)'
       - uses: actions/upload-artifact@v7.0.2
-        if: ${{ always() && runner.os == 'Windows' }}
+        if: ${{ always() && runner.os == 'Windows' && matrix.job == 'cli' }}
         with:
-          name: native-update-tests-${{ matrix.target }}
+          name: native-update-tests-${{ matrix.platform.target }}
           path: target/nextest/ci-windows-update/junit.xml
           if-no-files-found: error
           retention-days: 7

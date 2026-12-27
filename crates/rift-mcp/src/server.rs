@@ -3037,11 +3037,14 @@ impl RiftMcp {
             &rift_analysis::analyzer_revision().0,
             &published.configuration,
         );
+        let visibility = published.configuration.source_visibility();
         let reads = Arc::clone(&published.reads);
         self.lanes
             .read
             .run("select repository generation", move || {
-                reads.repository_generation(&policy)
+                Ok(reads
+                    .repository_generation(&policy)?
+                    .map(|read| read.selecting(&visibility)))
             })
             .await
     }
@@ -3987,9 +3990,7 @@ impl RiftMcp {
                 && !self.project_environment_moved(&current, phase).await?
             {
                 current.configuration.accepted_for_tool(phase)?;
-                if let Some(old) = spent.take() {
-                    old.release();
-                }
+                spent.take().into_iter().for_each(SpentCapture::release);
                 return Ok(ResolvedWorkspace::current(current, capture.capture_elapsed));
             }
             let changes = capture.tree.changes().clone();
@@ -4022,8 +4023,9 @@ impl RiftMcp {
                 .as_ref()
                 .filter(|previous| !previous.matches(&capture.tree, &capture.configuration));
             attempts += 1;
+            let captured = (&capture.tree, &capture.configuration);
             let requested_epoch = self
-                .request_rebuild(&current, &changes, configuration_matches, phase, attempts)
+                .request_rebuild(&current, captured, phase, attempts)
                 .await?;
             if configuration_matches
                 && let Some(previous) = moved_since_previous
@@ -4146,7 +4148,8 @@ impl RiftMcp {
     /// Captures the tree one reconciliation attempt compares with `current`.
     ///
     /// A capture that fails says nothing about which files moved, so it asks for the whole
-    /// workspace before the read refuses with the capture's own failure.
+    /// workspace, unless a read's ask for it is still owed, before the read refuses with the
+    /// capture's own failure.
     async fn capture_read(
         &self,
         current: &Arc<PublishedWorkspace>,
@@ -4154,7 +4157,7 @@ impl RiftMcp {
     ) -> Result<(TreeCapture, ConfigurationFingerprint), ToolFailure> {
         self.capture_tree(current).await.map_err(|error| {
             if error.slug() != errors::server::read_cancelled::SLUG {
-                let _ = self.validation.observe_whole_workspace();
+                let _ = self.validation.ask_after_failed_capture(current.epoch);
             }
             error.mcp().tool_failure(phase)
         })
@@ -4192,28 +4195,31 @@ impl RiftMcp {
 
     /// Asks the index supervisor for the rebuild one capture found owed.
     ///
-    /// The request names the paths in `changes` when a rebuild naming them reaches what the
-    /// capture read, and asks for the whole workspace otherwise. It answers the observation
-    /// epoch the request moved the counter to.
+    /// The request names the changed paths when a rebuild naming them reaches what the
+    /// capture read, and asks for the whole workspace otherwise. It answers the epoch of the
+    /// observation that asks, which is an earlier read's when that found the same tree and
+    /// configuration and its rebuild is still owed.
     async fn request_rebuild(
         &self,
         current: &Arc<PublishedWorkspace>,
-        changes: &PathChanges,
-        configuration_matches: bool,
+        (tree, configuration): (&TreeCapture, &ConfigurationFingerprint),
         phase: wire::ErrorPhase,
         attempts: usize,
     ) -> Result<u64, ToolFailure> {
-        let observed = if configuration_matches
+        let asked = self
+            .validation
+            .asked_by_a_read(current.epoch, tree, configuration);
+        if let Some(requested_epoch) = asked {
+            return Ok(requested_epoch);
+        }
+        let names_reach = current.configuration.fingerprint == *configuration
             && self
-                .rebuild_reaches_capture(current, changes, phase)
-                .await?
-        {
-            self.validation
-                .observe_read_paths(changes.iter().map(|(path, _)| path.clone()))
-        } else {
-            self.validation.observe_whole_workspace()
-        };
-        let requested_epoch = observed.map_err(|error| error.mcp().tool_failure(phase))?;
+                .rebuild_reaches_capture(current, tree.changes(), phase)
+                .await?;
+        let requested_epoch = self
+            .validation
+            .ask_for_read(current.epoch, tree, configuration, names_reach)
+            .map_err(|error| error.mcp().tool_failure(phase))?;
         rift_tracing::debug!(
             component = "index",
             operation = "index.reconcile",
@@ -9469,8 +9475,14 @@ done
     /// does not return: it answers within its budget from the complete publication, with
     /// the `dependency_context_pending` warning. Once the context is published the same
     /// read carries no warning. The same holds for a search of another scope, for an
-    /// outgoing walk of scope `local`, and for the workspace map.
+    /// outgoing walk of scope `local`, for outgoing edges, for a symbol the project does not
+    /// hold, and for the workspace map. A symbol the project holds and its incoming edges
+    /// take nothing from the context: they answer without the wait and without the warning.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one held context read, and every kind of read before and after it"
+    )]
     async fn a_read_that_needs_the_pending_dependency_context_answers_with_its_warning()
     -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -9544,6 +9556,32 @@ done
             let pending = ReadWarning::DependencyContextPending;
             TestResult::Ok(usize::from(answer.warnings_mut().contains(&pending)))
         };
+        let symbols = |address: &str| {
+            let params = serde_json::from_value(json!({ "fqdn": address }));
+            let server = &server;
+            async move {
+                let answer = server
+                    .read_symbols(params?)
+                    .await
+                    .map_err(rmcp::ErrorData::from)?
+                    .0;
+                let pending = ReadWarning::DependencyContextPending;
+                TestResult::Ok(answer.warnings.contains(&pending))
+            }
+        };
+        let edges = |direction: &str| {
+            let params = serde_json::from_value(json!({ "fqdn": seed, "direction": direction }));
+            let server = &server;
+            async move {
+                let answer = server
+                    .read_edges(params?)
+                    .await
+                    .map_err(rmcp::ErrorData::from)?
+                    .0;
+                let pending = ReadWarning::DependencyContextPending;
+                TestResult::Ok(answer.warnings.contains(&pending))
+            }
+        };
         let pending_in_map = |published: &PublishedWorkspace| {
             published
                 .workspace_map()
@@ -9559,12 +9597,21 @@ done
         let elapsed = started.elapsed();
         let walk_during = walk().await;
         let flows_during = flows().await;
-        let map_during = pending_in_map(&*current_publication(&server).await);
+        let published_during = current_publication(&server).await;
+        let map_during = pending_in_map(&published_during);
+        let held_symbol_during = symbols(&seed).await;
+        let library_symbol_during = symbols("rift://symbol/rust/std/vec#Vec").await;
+        let incoming_during = edges("in").await;
+        let outgoing_during = edges("out").await;
         drop(release);
         let during = during?;
         assert_eq!(walk_during?, 1, "an outgoing local walk");
         assert_eq!(flows_during?, 1, "local flows");
         assert_eq!(map_during, 1, "the map of the pending publication");
+        assert!(!held_symbol_during?, "a symbol the project holds");
+        assert!(library_symbol_during?, "a symbol of the standard library");
+        assert!(!incoming_during?, "incoming edges");
+        assert!(outgoing_during?, "outgoing edges");
         assert!(elapsed < budget, "elapsed={elapsed:?}, budget={budget:?}");
         assert_eq!(pending(&during), 1, "{during:?}");
         let other_warnings = during.warnings.len() - 1;

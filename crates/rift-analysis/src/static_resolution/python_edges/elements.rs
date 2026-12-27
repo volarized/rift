@@ -9,6 +9,7 @@ use rift_syntax::{
 use super::super::{File, Index, PythonAppends, Target, Work};
 use super::annotations::{annotation_text, slice_range, top_level_parts};
 use super::classes::TYPING_MODULES;
+use super::lookups::Asked;
 use super::star_imports::StarName;
 use super::{Value, edge_python_binding};
 
@@ -188,17 +189,18 @@ impl<'source> Index<'source> {
         value: ByteRange,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        work.python_lookup(|work| {
+        let held = self.python_once(file, Asked::Class(value), work, |work| {
             if let Some(call) = call_at(file, value) {
                 let callee = self.edge_python_call(file, call, work)?;
-                return self.python_call_result(callee, work);
+                return self.python_call_result(callee, work).map(Value::Instance);
             }
             let value = self.python_name(file, value, work)?;
-            match self.python_receiver(value, work)? {
-                Value::Instance(class) => Some(class),
-                Value::Symbol(_) | Value::Member { .. } | Value::Module(_) => None,
-            }
-        })
+            self.python_receiver(value, work)
+        })?;
+        match held {
+            Value::Instance(class) => Some(class),
+            Value::Symbol(_) | Value::Member { .. } | Value::Module(_) => None,
+        }
     }
 
     fn python_element_type<'index>(

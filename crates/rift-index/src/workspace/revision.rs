@@ -423,6 +423,27 @@ impl BuildRead {
         ))
     }
 
+    /// `file` as the base holds it, when both hold the same text and executable bit: the
+    /// base's text and key under this read, so that the tree shares the file and derives
+    /// nothing from it. This covers the files [`Self::take_from_base`] can't prove equal,
+    /// such as those of a worktree whose index names only whole seconds. The text was read
+    /// already, and only texts of one length are compared.
+    pub(crate) fn share_with_base(&self, file: TextSourceFile) -> TextSourceFile {
+        let Some(base) = &self.base else {
+            return file;
+        };
+        match base.index.held_text(file.path()) {
+            Some(held)
+                if held.executable() == file.executable()
+                    && !Arc::ptr_eq(held.shared_content(), file.shared_content())
+                    && held.shared_content() == file.shared_content() =>
+            {
+                held.reread(file.read_record(), file.executable())
+            }
+            _ => file,
+        }
+    }
+
     /// The blob the Git index entry at `path` stages, when the stat of the open `file`
     /// equals the entry's under Git's racy rule and `stat` has not moved from `held`, the
     /// stat the publication proved there. A same-length rewrite that restores the

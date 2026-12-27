@@ -106,14 +106,16 @@ path = "junit.xml"
 # start computes over its own test executable has no hardware path there. Its
 # bound is the suite's 1798.9 s of summed test time, times 1.41 for the slowest
 # such runner measured, over 4 test threads, plus 42 s for `wide_syntax_element_extraction`
-# running alone: 676 s, and a third more for the suite to grow.
+# running alone: 676 s, and a third more for the suite to grow. The suite ran as one job
+# when it was measured; each test group now has this bound to itself.
 [profile.ci-macos-intel]
 inherits = "ci"
 global-timeout = "900s"
 
 # The windows-11-arm runner summed 1918.5 s of test time for 6985 of 6996 tests
 # (CI run 46468306529) over 4 test threads: 480 s, the whole `ci` bound, before the
-# last tests started. Its bound is that 480 s and a third more for the suite to grow.
+# last tests started. Its bound is that 480 s and a third more for the suite to grow. The
+# suite ran as one job then; each test group now has this bound to itself.
 [profile.ci-windows-arm]
 inherits = "ci"
 global-timeout = "640s"

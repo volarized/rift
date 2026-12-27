@@ -1,15 +1,16 @@
 use super::*;
 use crate::workspace::ProjectPath;
 use rift_core::{
-    ContributionOrigin, IndexRevision, Language, PortableSymbolFacts, ProviderId, ProviderRevision,
-    ProviderSymbolId, SourceApplicability, SourceKind, SourceRevision, TreeRevision,
+    ContributionKey, ContributionOrigin, IndexRevision, Language, PortableSymbolFacts, ProviderId,
+    ProviderRevision, ProviderSymbolId, SourceApplicability, SourceKind, SourceRevision,
+    TreeRevision,
 };
 use rift_protocol::{
     identity::SymbolAddress,
     read::{Documentation, DocumentationFormat, ExactKind},
     symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult},
 };
-use rift_provider::{Normalizer, ProviderPublication, PublicationSet};
+use rift_provider::{NormalizedGraph, Normalizer, ProviderPublication, PublicationSet};
 use std::sync::Arc;
 
 fn contributions(
@@ -18,9 +19,25 @@ fn contributions(
     positions: &[usize],
     files: &LayeredMap<Arc<IndexedFile>>,
 ) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
-    let mut groups = Vec::new();
-    let complete = record_groups(graph, request, positions, files, &|_| false, &mut groups)?;
-    Ok((candidate_rows(request, &groups)?, complete))
+    let (mut rows, mut complete) = (Vec::new(), true);
+    for &position in positions {
+        let Some((_, Some(owner))) = graph.record_state(position) else {
+            continue;
+        };
+        let held = graph.record_contributions(position).collect::<Vec<_>>();
+        let members = graph
+            .definition_ranks(&held)
+            .into_iter()
+            .zip(held)
+            .map(|(rank, contribution)| RankedMember {
+                rank,
+                graph,
+                contribution,
+            })
+            .collect::<Vec<_>>();
+        complete &= append_candidates((request, owner), &members, files, &mut rows)?;
+    }
+    Ok((rows, complete))
 }
 
 fn graph(rows: Vec<Contribution>) -> NormalizedGraph {

@@ -7,6 +7,7 @@ use rift_server::EngineInventorySelection;
 use tokio::time::Instant;
 
 use super::InventoryRead;
+use crate::server::candidates::graph_query::installed::InstalledRefusals;
 
 /// Most inventory records the cache retains across selections, each answer charged one more.
 /// An answer past it is not retained and is read from the engine again on the next request.
@@ -16,6 +17,19 @@ const RETAINED_RECORDS_MAX: usize = 200_000;
 #[derive(Debug, Default)]
 pub(crate) struct EngineInventoryCache {
     pub(super) entries: tokio::sync::Mutex<InventoryEntries>,
+    /// Packages whose refused installed sources this publication has logged.
+    pub(in crate::server::candidates::graph_query) refusals: Arc<InstalledRefusals>,
+}
+
+impl EngineInventoryCache {
+    /// A cache without answers for another snapshot over the same installed packages, whose
+    /// refusals stay logged.
+    pub(crate) fn for_snapshot(&self) -> Self {
+        Self {
+            entries: tokio::sync::Mutex::default(),
+            refusals: Arc::clone(&self.refusals),
+        }
+    }
 }
 
 #[cfg(test)]

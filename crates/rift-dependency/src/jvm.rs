@@ -2,9 +2,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
+use rift_protocol::dependencies::DependenciesCollectionConfiguration;
 use rift_protocol::read::ProjectPath;
 
+use crate::reading::{InputReading, InputReadings};
 use crate::resolver::StaticInputs;
 use crate::stdlib::{LanguageVersion, LanguageVersionKind, file_text};
 
@@ -34,22 +37,35 @@ pub(crate) struct JvmVersions {
     pub kotlin_jdk: Option<LanguageVersion>,
 }
 
-/// Reads declarations as text. No Gradle, Maven, or JVM process runs.
+/// Most bytes one version file is read within, by the bound of its kind.
+pub(crate) fn version_file_bytes_max(
+    file: &str,
+    collection: DependenciesCollectionConfiguration,
+) -> u64 {
+    if JvmBuildFile::from_name(file).is_some() {
+        collection.project_size.bytes()
+    } else {
+        collection.pin_size.bytes()
+    }
+}
+
+/// Reads declarations as text. No Gradle, Maven, or JVM process runs. `readings` takes what
+/// each file states on its own.
 pub(crate) fn declared_versions(
     root: &Path,
     inputs: &mut dyn StaticInputs,
     watched: &mut Vec<ProjectPath>,
+    readings: &mut InputReadings,
 ) -> JvmVersions {
     let files: Vec<_> = VERSION_FILES
         .into_iter()
         .map(|file| {
-            watched.push(ProjectPath(file.to_owned()));
-            let maximum = if JvmBuildFile::from_name(file).is_some() {
-                inputs.collection().project_size.bytes()
-            } else {
-                inputs.collection().pin_size.bytes()
-            };
+            let path = ProjectPath(file.to_owned());
+            let maximum = version_file_bytes_max(file, inputs.collection());
             let text = file_text(inputs, &root.join(file), maximum).unwrap_or_default();
+            let reading = InputReading::version_file(file, &text);
+            readings.insert(path.clone(), Arc::new(reading));
+            watched.push(path);
             (file, text)
         })
         .collect();
@@ -57,25 +73,59 @@ pub(crate) fn declared_versions(
 }
 
 fn versions_from_text(files: &[(&str, String)]) -> JvmVersions {
-    let mut java = Vec::new();
-    let mut kotlin = Vec::new();
-    let mut kotlin_jdk = Vec::new();
+    let mut declarations = JvmDeclarations::default();
     for (file, text) in files {
+        declarations.read(file, text);
+    }
+    let java = first(declarations.java);
+    JvmVersions {
+        kotlin_jdk: first(declarations.kotlin_jdk).or_else(|| java.clone()),
+        java,
+        kotlin: first(declarations.kotlin),
+    }
+}
+
+type Declarations = Vec<(u8, LanguageVersion)>;
+
+/// Every Java and Kotlin version declaration read, each with the rank of its source.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct JvmDeclarations {
+    java: Declarations,
+    kotlin: Declarations,
+    kotlin_jdk: Declarations,
+}
+
+impl JvmDeclarations {
+    /// The declarations `text`, the content of the version file `file`, states on its own.
+    pub(crate) fn of(file: &str, text: &str) -> Self {
+        let mut declarations = Self::default();
+        declarations.read(file, text);
+        declarations
+    }
+
+    /// Adds the declarations of one version file; one ranked behind a declaration already
+    /// held is left out.
+    fn read(&mut self, file: &str, text: &str) {
+        let Self {
+            java,
+            kotlin,
+            kotlin_jdk,
+        } = self;
         if JvmBuildFile::from_name(file).is_some_and(|file| file.system() == JvmBuildSystem::Gradle)
         {
-            gradle_versions(file, text, &mut java, &mut kotlin, &mut kotlin_jdk);
-        } else if *file == "pom.xml" {
-            maven_versions(file, text, &mut java, &mut kotlin, &mut kotlin_jdk);
-        } else if *file == ".java-version" {
+            gradle_versions(file, text, java, kotlin, kotlin_jdk);
+        } else if file == "pom.xml" {
+            maven_versions(file, text, java, kotlin, kotlin_jdk);
+        } else if file == ".java-version" {
             if let Some(value) = text
                 .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty() && !line.starts_with('#'))
             {
                 let value = value.split('#').next().unwrap_or_default().trim();
-                collect(&mut java, 7, version_kind(value), value, file);
+                collect(java, 7, version_kind(value), value, file);
             }
-        } else if *file == ".sdkmanrc" {
+        } else if file == ".sdkmanrc" {
             for line in text.lines() {
                 if let Some(("java", value)) = line
                     .split('#')
@@ -86,20 +136,12 @@ fn versions_from_text(files: &[(&str, String)]) -> JvmVersions {
                     .map(|(key, value)| (key.trim(), value.trim()))
                 {
                     let value = value.rsplit_once('-').map_or(value, |(version, _)| version);
-                    collect(&mut java, 8, version_kind(value), value, file);
+                    collect(java, 8, version_kind(value), value, file);
                 }
             }
         }
     }
-    let java = first(java);
-    JvmVersions {
-        kotlin_jdk: first(kotlin_jdk).or_else(|| java.clone()),
-        java,
-        kotlin: first(kotlin),
-    }
 }
-
-type Declarations = Vec<(u8, LanguageVersion)>;
 
 fn gradle_versions(
     file: &str,
@@ -714,7 +756,12 @@ mod tests {
             inputs = inputs.with_file(format!("{ROOT}/{file}"), *text);
         }
         let mut watched = Vec::new();
-        let versions = declared_versions(Path::new(ROOT), &mut inputs, &mut watched);
+        let versions = declared_versions(
+            Path::new(ROOT),
+            &mut inputs,
+            &mut watched,
+            &mut InputReadings::new(),
+        );
         assert_eq!(
             watched,
             VERSION_FILES.map(|file| ProjectPath(file.to_owned()))
@@ -1271,7 +1318,13 @@ mod tests {
                 },
             );
             assert_eq!(
-                declared_versions(Path::new(ROOT), &mut inputs, &mut Vec::new()).java,
+                declared_versions(
+                    Path::new(ROOT),
+                    &mut inputs,
+                    &mut Vec::new(),
+                    &mut InputReadings::new(),
+                )
+                .java,
                 Some(declared("21", fallback, LanguageVersionKind::Version)),
                 "{file}"
             );

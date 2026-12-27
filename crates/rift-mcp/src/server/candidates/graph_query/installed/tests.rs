@@ -5,7 +5,7 @@ use rift_core::{ContributionOrigin, PackageIdentity, ProjectPath, SourceKind, So
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::read::RuntimeIdentity;
 
-use super::declaration_at;
+use super::{InstalledRefusals, SourcePackage, declaration_at};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -270,5 +270,47 @@ fn an_unknown_position_inside_a_named_module_names_no_target() -> TestResult {
             .any(|declaration| declaration.range.start <= offset && offset < declaration.range.end)
     );
     assert!(declaration_at(&analysis, &path, offset).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_refused_package_is_logged_once_with_its_file_and_bound() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let package = |name: &str| {
+        SourcePackage::Installed(PackageIdentity {
+            manager: "npm".to_owned(),
+            registry: "npmjs.org".to_owned(),
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+        })
+    };
+    let first = ProjectPath::new("dist/index.d.ts")?;
+    let second = ProjectPath::new("dist/other.d.ts")?;
+    let error = rift_error::errors::syntax::too_deep()
+        .path(first.as_str())
+        .syntax_depth_max(512_u32)
+        .error();
+
+    let refusals = InstalledRefusals::default();
+    refusals.log(&package("greeting"), &first, &error);
+    refusals.log(&package("greeting"), &first, &error);
+    refusals.log(&package("greeting"), &second, &error);
+    refusals.log(&package("farewell"), &first, &error);
+    // Another publication reports the package again.
+    InstalledRefusals::default().log(&package("greeting"), &first, &error);
+
+    let records = drain
+        .queued_records()
+        .into_iter()
+        .filter(|record| record.level() == "warn")
+        .map(|record| record.fields().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 3, "{records:?}");
+    for (record, name) in records.iter().zip(["greeting", "farewell", "greeting"]) {
+        let package = format!("npm/{name}@1.0.0");
+        for expected in [package.as_str(), first.as_str(), "512"] {
+            assert!(record.contains(expected), "{expected}: {record}");
+        }
+    }
     Ok(())
 }

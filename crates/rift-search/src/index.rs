@@ -163,9 +163,8 @@ impl SearchIndex {
             .await
     }
 
-    /// The file identity each stored file's lexical rows were derived from, when those
-    /// rows were derived under `derivation_revision`; `None` when no stored row can be
-    /// kept.
+    /// What each stored file's lexical rows were derived from, when those rows were derived
+    /// under `derivation_revision`; `None` when no stored row can be kept.
     ///
     /// # Errors
     ///
@@ -177,7 +176,7 @@ impl SearchIndex {
     pub async fn recorded_lexical_files(
         &self,
         derivation_revision: &str,
-    ) -> Result<Option<rift_index::WorkspaceFileKeys>, RiftError> {
+    ) -> Result<Option<rift_index::WorkspaceFileKeys<rift_index::LexicalSource>>, RiftError> {
         self.lexical.recorded_files(derivation_revision).await
     }
 

@@ -21,17 +21,15 @@ use futures_util::FutureExt as _;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher as _};
 use rift_core::ProjectPath;
-use rift_core::constants::{
-    VCS_IGNORE_FILE, WORKSPACE_CONFIGURATION_FILE, WORKSPACE_IGNORED_DIRECTORIES,
-};
+use rift_core::constants::{VCS_IGNORE_FILE, WORKSPACE_CONFIGURATION_FILE};
 use rift_core::{LanguageFileSelections, SourceVisibility, TextFileInclusion};
 use rift_dependency::DependencyContext;
 use rift_error::{RiftError, errors};
 use rift_index::{
-    ChangeSet, FileRecord, LastCapture, LexicalChange, LexicalStamp, PathChange, PathChanges,
-    TreeCapture, TrigramBatch, WorkspaceFileKeys, WorkspaceIndexLimits, WorkspaceIndexPreparation,
-    WorkspaceRevision, WorkspaceSourcePolicy, capture_changes_with_languages_cancellable,
-    capture_selected_paths_cancellable,
+    ChangeSet, FileRecord, LastCapture, LexicalChange, LexicalSource, LexicalStamp, PathChange,
+    PathChanges, TreeCapture, TrigramBatch, WorkspaceFileKeys, WorkspaceIndexLimits,
+    WorkspaceIndexPreparation, WorkspaceRevision, WorkspaceSourcePolicy,
+    capture_changes_with_languages_cancellable, capture_selected_paths_cancellable,
 };
 use rift_protocol::configuration::{
     GlobalConfiguration, HistoryConfiguration, LanguageLspConfiguration, LogsConfiguration,
@@ -264,8 +262,8 @@ impl RebuildRequest {
     /// Resolves this observation into the change set the candidate builds from.
     ///
     /// Changed source, language, or text-search configuration reads the whole workspace.
-    /// Other accepted configuration carries forward the same source files under an empty
-    /// incremental change. A path whose bytes cannot be read for any reason other than its
+    /// Other accepted configuration moves no file, so the files named beside `rift.toml` are
+    /// the whole change. A path whose bytes cannot be read for any reason other than its
     /// absence, a directory, or the per-file byte bound asks for a whole scan, because that
     /// scan decides whether the path is a refusal or a removal.
     fn change_set(&self, root: &Path, configuration: &ConfigurationState) -> ChangeSet {
@@ -275,6 +273,7 @@ impl RebuildRequest {
         if self.work.whole_workspace {
             return ChangeSet::Full;
         }
+        let mut named = Cow::Borrowed(&self.work.paths);
         if previous.configuration.fingerprint != configuration.fingerprint {
             if previous
                 .configuration
@@ -282,17 +281,19 @@ impl RebuildRequest {
             {
                 return ChangeSet::Full;
             }
-            return ChangeSet::Incremental(PathChanges::default());
+            named
+                .to_mut()
+                .retain(|path| path.as_str() != WORKSPACE_CONFIGURATION_FILE);
         }
-        if previous.holds_files_below_a_gone_path(root, &self.work.paths) {
+        if previous.holds_files_below_a_gone_path(root, &named)
+            || previous.names_an_opened_folder(root, &named)
+        {
             return ChangeSet::Full;
         }
         let Some(source_policy) = previous.source_policy.as_deref() else {
             return ChangeSet::Full;
         };
-        let Some(observed) =
-            observed_records(root, &previous.reads, &self.work.paths, source_policy)
-        else {
+        let Some(observed) = observed_records(root, &previous.reads, &named, source_policy) else {
             return ChangeSet::Full;
         };
         let changes = PathChanges::resolve(observed, |path| previous.file_record(path));
@@ -401,7 +402,7 @@ impl PublishedWorkspace {
     pub(crate) fn at_reads(&self, reads: Arc<ReadService>) -> Self {
         let mut selected = self.under(self.configuration.clone(), self.epoch);
         selected.reads = reads;
-        selected.engine_inventory = Arc::default();
+        selected.engine_inventory = Arc::new(self.engine_inventory.for_snapshot());
         selected.map = Arc::default();
         selected.preparation = None;
         selected.source_policy = None;
@@ -503,7 +504,8 @@ impl PublishedWorkspace {
     ///
     /// A path the index `reads` holds leaves the set. The set is copied only when a
     /// named path moves it, so an edit to a file the
-    /// index holds copies nothing.
+    /// index holds copies nothing. A file the build missed is not recorded; see
+    /// [`unindexed_record`].
     fn update_visible_keys(
         &self,
         root: &Path,
@@ -528,7 +530,7 @@ impl PublishedWorkspace {
             let record = if reads.file_state(path).is_some() || below_links.contains(path) {
                 None
             } else {
-                observed_record(policy, root, reads, path)?
+                unindexed_record(policy, root, reads, path)?
             };
             let held = self
                 .visible_keys
@@ -592,6 +594,20 @@ impl PublishedWorkspace {
             })
     }
 
+    /// Whether a file parsed for this publication holds the same facts under `configuration`,
+    /// whose index bounds are laid over `limits`.
+    ///
+    /// The `[source]` rules and the `[dependencies]` table are no input of a parse. The bounds
+    /// must be equal because a rescan keeps those of the index it shares files with.
+    fn shares_parses(
+        &self,
+        configuration: &ConfigurationState,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<bool, RiftError> {
+        Ok(!self.configuration.file_facts_differ(configuration)
+            && configuration.index_limits(limits)? == self.reads.workspace_index().limits())
+    }
+
     /// Whether a rebuild naming `paths` moves every one of them: each reads, under this
     /// publication's own policy, as something other than what this publication holds.
     ///
@@ -621,6 +637,18 @@ impl PublishedWorkspace {
                 && !std::fs::symlink_metadata(root.join(path.as_str()))
                     .is_ok_and(|metadata| metadata.is_dir())
         })
+    }
+
+    /// Whether one of `paths` is a folder that was closed to the process when this
+    /// publication was read, wholly or for files in it, and is open now.
+    ///
+    /// A folder that opens again reports one event for itself and none for its files, so
+    /// only a scan of the whole workspace reads them. A folder that is still closed asks for
+    /// none.
+    fn names_an_opened_folder(&self, root: &Path, paths: &BTreeSet<ProjectPath>) -> bool {
+        paths
+            .iter()
+            .any(|path| self.reads.opened_at_or_below(path) && root.join(path.as_str()).is_dir())
     }
 }
 
@@ -951,6 +979,55 @@ struct StaleFallback {
     capture: TreeCapture,
 }
 
+/// The rebuilds reads asked for and are owed.
+///
+/// Asking for the whole workspace supersedes the capture that runs. Were each read to ask,
+/// the reads that wait for a whole capture would restart it until they gave up.
+#[derive(Debug, Default)]
+struct ReadAsks {
+    /// The last ask, for a request that captures again and every other read of its tree.
+    last: Option<ReadAsk>,
+    /// The epoch of the last ask for the whole workspace. While its rebuild is owed, a read
+    /// that found another tree names the paths it found, which stops no capture.
+    whole_epoch: Option<u64>,
+}
+
+/// The rebuild a read asked for: the tree and the configuration it captured ahead of the
+/// publication, and the epoch of its observation. Its capture is bounded as every
+/// request-time capture is.
+#[derive(Debug)]
+struct ReadAsk {
+    epoch: u64,
+    capture: TreeCapture,
+    configuration: ConfigurationFingerprint,
+}
+
+impl ReadAsks {
+    /// The epoch of the last ask, when it was made after the same capture and the publication
+    /// at `published_epoch` predates it.
+    fn owed(
+        &self,
+        published_epoch: u64,
+        capture: &TreeCapture,
+        configuration: &ConfigurationFingerprint,
+    ) -> Option<u64> {
+        self.last
+            .as_ref()
+            .filter(|ask| {
+                published_epoch < ask.epoch
+                    && ask.capture == *capture
+                    && ask.configuration == *configuration
+            })
+            .map(|ask| ask.epoch)
+    }
+
+    /// Whether the publication at `published_epoch` predates an ask for the whole workspace.
+    fn owes_whole(&self, published_epoch: u64) -> bool {
+        self.whole_epoch
+            .is_some_and(|asked| published_epoch < asked)
+    }
+}
+
 /// Filesystem observation and supervisor ownership shared with handlers.
 #[derive(Debug)]
 pub(crate) struct IndexValidation {
@@ -967,6 +1044,7 @@ pub(crate) struct IndexValidation {
     superseded_epoch: AtomicU64,
     /// The pending rebuild a read already waited out before it answered stale.
     stale_fallback: SyncMutex<Option<StaleFallback>>,
+    read_asks: SyncMutex<ReadAsks>,
     /// When the last read passed the index gate; none before the first one.
     last_read: SyncMutex<Option<Instant>>,
     /// The publication linearization point, holding the work the next rebuild owes.
@@ -1248,22 +1326,33 @@ impl ConfigurationState {
             || self.syntax_configuration() != other.syntax_configuration()
     }
 
-    /// Every configuration table the index derives its content under: the
-    /// `[source]`, `[search.text]`, `[documentation]`, `[languages]`, `[dependencies]`, and
-    /// `[providers.syntax]` tables [`Self::index_configuration_differs`] compares, and the
-    /// `[search.lexical]` bounds the lexical lane writes under. An invalid `rift.toml`
+    /// Whether `other` derives other facts from the bytes of a file both include, or reads
+    /// it as another language.
+    ///
+    /// The `[source]` table decides which files are read, and `[dependencies]` which packages
+    /// the dependency context names. Neither changes what an included file holds.
+    fn file_facts_differ(&self, other: &Self) -> bool {
+        self.text_inclusion() != other.text_inclusion()
+            || self.language_file_selections() != other.language_file_selections()
+            || self.syntax_configuration() != other.syntax_configuration()
+    }
+
+    /// Every configuration table the stored rows are derived under: the `[search.text]`,
+    /// `[documentation]`, `[languages]`, and `[providers.syntax]` tables
+    /// [`Self::index_configuration_differs`] compares, and the `[search.lexical]` bounds the
+    /// lexical lane writes under. The `[source]` table decides which files have rows and
+    /// nothing inside a row, so a file it keeps keeps its rows. No row reads the dependency
+    /// context. An invalid `rift.toml`
     /// uses the defaults, the configuration every accessor here answers while
     /// acceptance refuses the file.
     pub(crate) fn index_configuration(&self) -> serde_json::Value {
         let defaults = WorkspaceConfiguration::default();
         let configuration = self.accepted.as_ref().unwrap_or(&defaults);
         serde_json::json!({
-            "source": configuration.source,
             "text": configuration.search.text,
             "documentation": configuration.documentation,
             "lexical": configuration.search.lexical,
             "languages": configuration.languages,
-            "dependencies": configuration.dependencies,
             "syntax": configuration.providers.syntax,
         })
     }
@@ -1380,6 +1469,7 @@ impl IndexValidation {
                 read_capture: Notify::new(),
                 superseded_epoch: AtomicU64::new(0),
                 stale_fallback: SyncMutex::new(None),
+                read_asks: SyncMutex::default(),
                 last_read: SyncMutex::new(None),
                 publication_lane: SyncMutex::new(PendingWork::default()),
                 paths_max,
@@ -1917,6 +2007,86 @@ impl IndexValidation {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Asks for the rebuild owed to a read that captured `capture` and `configuration` ahead
+    /// of the publication at `published_epoch`, and answers the epoch of the observation.
+    ///
+    /// The ask names the captured paths when `names_reach` says that a rebuild naming them
+    /// reaches the capture, and is for the whole workspace otherwise. An ask for the same
+    /// capture that is still owed is answered again. While an ask for the whole workspace
+    /// is, the paths are named whatever `names_reach` says: that rebuild reads the rules
+    /// again, and what it leaves is found by the next capture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the observation cannot be recorded.
+    pub(crate) fn ask_for_read(
+        &self,
+        published_epoch: u64,
+        capture: &TreeCapture,
+        configuration: &ConfigurationFingerprint,
+        names_reach: bool,
+    ) -> Result<u64, RiftError> {
+        let mut asks = self.locked_read_asks();
+        if let Some(epoch) = asks.owed(published_epoch, capture, configuration) {
+            return Ok(epoch);
+        }
+        let epoch = if names_reach || asks.owes_whole(published_epoch) {
+            self.observe_read_paths(capture.changes().paths().cloned())?
+        } else {
+            let epoch = self.observe_whole_workspace()?;
+            asks.whole_epoch = Some(epoch);
+            epoch
+        };
+        asks.last = Some(ReadAsk {
+            epoch,
+            capture: capture.clone(),
+            configuration: configuration.clone(),
+        });
+        Ok(epoch)
+    }
+
+    /// Asks for the whole workspace after a read's capture failed, unless an ask for it that
+    /// the publication at `published_epoch` predates is still owed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when the observation cannot be recorded.
+    pub(crate) fn ask_after_failed_capture(&self, published_epoch: u64) -> Result<(), RiftError> {
+        let mut asks = self.locked_read_asks();
+        if !asks.owes_whole(published_epoch) {
+            asks.whole_epoch = Some(self.observe_whole_workspace()?);
+        }
+        Ok(())
+    }
+
+    /// The epoch of the rebuild a read already asked for after the same capture, while the
+    /// publication at `published_epoch` predates it. A superseded rebuild leaves its work
+    /// owed, so the ask holds across restarts; a recorded failure forgets it.
+    pub(crate) fn asked_by_a_read(
+        &self,
+        published_epoch: u64,
+        capture: &TreeCapture,
+        configuration: &ConfigurationFingerprint,
+    ) -> Option<u64> {
+        self.locked_read_asks()
+            .owed(published_epoch, capture, configuration)
+    }
+
+    /// Forgets the asks up to `epoch`: their rebuild ended without a publication.
+    fn forget_read_asks(&self, epoch: u64) {
+        let mut asks = self.locked_read_asks();
+        asks.last.take_if(|ask| ask.epoch <= epoch);
+        asks.whole_epoch.take_if(|asked| *asked <= epoch);
+    }
+
+    /// Enters the reads' asks. The publication lane is entered inside this lock, never
+    /// around it.
+    fn locked_read_asks(&self) -> std::sync::MutexGuard<'_, ReadAsks> {
+        self.read_asks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Records that `epoch` has no publication yet, and wakes the reads waiting on one so
     /// each captures the tree again and answers stale when it moved: the epoch of a
     /// capture that was superseded, or the observed epoch a publication landed behind.
@@ -2089,6 +2259,20 @@ impl IndexValidation {
             .as_deref()
             .and_then(|policy| policy.project_path(path))
             .is_some_and(|directory| published.reads.holds_files_below(&directory))
+    }
+
+    /// Whether the current publication left out one event path, or files below it, for want
+    /// of permission, and can read them now.
+    fn published_folder_opened(&self, path: &Path) -> bool {
+        self.current_publication()
+            .as_ref()
+            .is_some_and(|published| {
+                published
+                    .source_policy
+                    .as_deref()
+                    .and_then(|policy| policy.project_path(path))
+                    .is_some_and(|folder| published.reads.opened_at_or_below(&folder))
+            })
     }
 
     /// Whether one watched path is the workspace's own configuration file.
@@ -2988,12 +3172,9 @@ pub(crate) fn hard_floor_includes_watch_path(roots: &WatchRoots, path: &Path) ->
     let Some(relative) = roots.relative(path) else {
         return false;
     };
-    !relative.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|name| WORKSPACE_IGNORED_DIRECTORIES.contains(&name))
-    })
+    !relative
+        .components()
+        .any(|component| rift_core::is_ignored_workspace_name(component.as_os_str()))
 }
 
 /// What one event path asks for, without trusting editor-specific event shapes.
@@ -3061,13 +3242,16 @@ pub(crate) fn watch_path_impact(
             WatchImpact::None
         };
     }
-    let folder_modified = matches!(
+    let modified = matches!(
         kind,
         EventKind::Modify(
             ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other,
         )
-    ) && validation.published_holds_files_below(path);
-    if folder_modified {
+    );
+    // The files of a folder that opens report no event, so the folder is named whatever else
+    // the publication holds below it, and though the policy includes no file of its name.
+    let opened = modified && validation.published_folder_opened(path);
+    if modified && !opened && validation.published_holds_files_below(path) {
         return WatchImpact::None;
     }
     let reshapes_tree = match kind {
@@ -3086,7 +3270,7 @@ pub(crate) fn watch_path_impact(
     if reshapes_tree {
         return WatchImpact::WholeWorkspace;
     }
-    if !validation.source_path_is_relevant(path) {
+    if !opened && !validation.source_path_is_relevant(path) {
         return WatchImpact::None;
     }
     validation
@@ -3506,8 +3690,14 @@ fn build_workspace_candidate_with_cache(
     let configuration = ConfigurationState::accept(root);
     let change_set = request.change_set(root, &configuration);
     // A capture that is whole anyway takes the base the main checkout offered last. An edit
-    // does not wait for one.
-    let rebase = matches!(change_set, ChangeSet::Full)
+    // does not wait for one, and neither does one of the index configuration: it lays none of
+    // the files it holds over that base.
+    let shares_files = request.previous.as_deref().is_some_and(|previous| {
+        !previous
+            .configuration
+            .index_configuration_differs(&configuration)
+    });
+    let rebase = (shares_files && matches!(change_set, ChangeSet::Full))
         .then(|| {
             RebaseTarget::recorded(request)
                 .or_else(|| RebaseTarget::recorded_for_whole_index(request))
@@ -3538,11 +3728,10 @@ fn build_workspace_candidate_with_cache(
     };
     let captured = match &change_set {
         ChangeSet::Full => {
-            let sharing = request.previous.as_deref().filter(|previous| {
-                !previous
-                    .configuration
-                    .index_configuration_differs(&configuration)
-            });
+            let sharing = match request.previous.as_deref() {
+                Some(previous) if previous.shares_parses(&configuration, limits)? => Some(previous),
+                _ => None,
+            };
             whole_workspace_candidate(
                 root,
                 limits,
@@ -3598,8 +3787,8 @@ struct NamedChanges {
     changes: PathChanges,
     /// Every path compared, the files the index holds no record for included.
     observed: BTreeSet<ProjectPath>,
-    /// The compiled source policy, when its ignore files read otherwise than the
-    /// publication's.
+    /// The compiled source policy, when its ignore files, the `[source]` table or the
+    /// `[dependencies]` table read otherwise than the publication's.
     moved_policy: Option<Arc<WorkspaceSourcePolicy>>,
 }
 
@@ -3607,12 +3796,13 @@ struct NamedChanges {
 /// stat of every visible file with what the publication holds, with every path compared. The
 /// rebuild then reads those files and shares the others: a folder that was added, moved or
 /// removed, a commit, and a `git add` each cost what their files cost. So does an ignore file
-/// that changed: the walk follows the rules as they read now, so a file they hide compares as
-/// removed, and one they show as added.
+/// or a `[source]` table that changed: the walk follows the rules as they read now, so a file
+/// they hide compares as removed, and one they show as added. A changed `[dependencies]`
+/// table reads no source.
 ///
 /// Answers `None` when named files cannot reach the tree: the publication is a part of a
-/// preparation, the index-owned configuration, the build paths or a project environment
-/// moved, or at least half of the files did.
+/// preparation, a table that decides what a file holds, a bound, the build paths or a project
+/// environment moved, or at least half of the files did.
 ///
 /// It answers `None` as well when files kept moving while they were compared: the whole
 /// capture reads each file once and refuses no tree for that.
@@ -3626,10 +3816,7 @@ fn named_changes(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<NamedChanges>, RiftError> {
     let Some(previous) = request.previous.as_deref().filter(|previous| {
-        previous.preparation.is_none()
-            && !previous
-                .configuration
-                .index_configuration_differs(configuration)
+        previous.preparation.is_none() && !previous.configuration.file_facts_differ(configuration)
     }) else {
         return Ok(None);
     };
@@ -3637,6 +3824,9 @@ fn named_changes(
         return Ok(None);
     };
     let limits = configuration.index_limits(limits)?;
+    if limits != previous.reads.workspace_index().limits() {
+        return Ok(None);
+    }
     let visibility = configuration.source_visibility();
     let text_inclusion = configuration.text_inclusion();
     let languages = configuration.language_file_selections();
@@ -3674,6 +3864,7 @@ fn named_changes(
         .chain(PathChanges::between(&previous.visible_keys, &visible).paths())
         .chain(previous.visible_refused.keys())
         .chain(indexed.left_out())
+        .chain(index.denied_paths())
         .cloned()
         .collect();
     if observed.len().saturating_mul(2) > index.file_count() {
@@ -3691,7 +3882,11 @@ fn named_changes(
             changes.record(path.clone(), change);
         }
     }
-    let moved_policy = (!policy.same_inclusion_rules(held_policy)).then(|| Arc::new(policy));
+    let same_rules = policy.same_inclusion_rules(held_policy)
+        && !previous
+            .configuration
+            .index_configuration_differs(configuration);
+    let moved_policy = (!same_rules).then(|| Arc::new(policy));
     Ok(Some(NamedChanges {
         changes,
         observed,
@@ -3723,7 +3918,25 @@ pub(crate) fn lexical_write(
     }
 }
 
-/// Keys every visible file the index holds no record for.
+/// The record of a file on disk that the index `reads` serves leaves alone, or nothing for
+/// one the build missed: a file it is to read that appeared after it read its files.
+///
+/// Recorded as a file the index leaves alone, that one would compare as held, and no later
+/// observation would read it. A path that names no visible file is not classified, so a file
+/// two language entries match stops no rebuild once it is gone.
+fn unindexed_record(
+    policy: &WorkspaceSourcePolicy,
+    root: &Path,
+    reads: &ReadService,
+    path: &ProjectPath,
+) -> Result<Option<FileRecord>, RiftError> {
+    let record = observed_record(policy, root, reads, path)?;
+    let missed = record.is_some() && reads.file_record(path).is_none() && policy.selects(path)?;
+    Ok(record.filter(|_| !missed))
+}
+
+/// Keys every visible file the index holds no record for, except one the build missed; see
+/// [`unindexed_record`].
 fn complete_visible_keys(
     root: &Path,
     reads: &ReadService,
@@ -3735,7 +3948,7 @@ fn complete_visible_keys(
         if reads.file_state(&path).is_some() {
             continue;
         }
-        match observed_record(policy, root, reads, &path)? {
+        match unindexed_record(policy, root, reads, &path)? {
             Some(FileRecord::Identity(digest)) => digests.push((path, digest)),
             Some(FileRecord::LeftOut(warning)) => {
                 refused.insert(path, warning);
@@ -3753,10 +3966,10 @@ fn complete_visible_keys(
 /// rather than compiling a second one - one predicate per snapshot, one walk of the
 /// tree's `.gitignore` files instead of two.
 ///
-/// A publication in `sharing` was built under the same index-owned configuration, so every
-/// file whose bytes it already parsed is shared rather than parsed again: a folder event or
-/// an ignore-file write costs a walk, a read, and a digest of the tree, and a parse of the
-/// files that moved.
+/// A publication in `sharing` parsed its files as `configuration` asks for, so every file
+/// whose bytes it already parsed is shared rather than parsed again: a folder event, an
+/// ignore-file write, or a `[source]` table that moves most files costs a walk and a read of
+/// the tree, and a parse of the files that moved. The new `[dependencies]` table holds.
 ///
 /// A `rebase` target the publication's index refuses is dropped, and the capture goes on as
 /// one without a target. A target the rebuilt index does not lie over, because it shares
@@ -3797,6 +4010,9 @@ fn whole_workspace_candidate(
     if let Some(previous) = sharing
         && rebased.is_none()
         && previous.preparation.is_none()
+        && !previous
+            .configuration
+            .index_configuration_differs(&configuration)
         && unchanged_whole_workspace(root, previous, &configuration, limits, cancelled)?
     {
         return Ok(previous.under(configuration, epoch));
@@ -3808,13 +4024,10 @@ fn whole_workspace_candidate(
     );
     let reads = match (rebased, sharing) {
         (Some(reads), _) => reads,
-        (None, Some(previous)) => previous.reads.rescanned_cancellable(
-            root,
-            &visibility,
-            &text_inclusion,
-            &languages,
-            cancelled,
-        )?,
+        (None, Some(previous)) => previous
+            .reads
+            .rescanned_cancellable(root, &visibility, &text_inclusion, &languages, cancelled)?
+            .under_dependencies(dependencies_configuration),
         (None, None) => ReadService::build_awaiting_context(ReadServiceBuild {
             root,
             limits,
@@ -3935,9 +4148,11 @@ fn whole_workspace_standing(
 
 /// Replaces the files `changes` names and shares every other file with `previous`.
 ///
-/// Index-owned configuration, the dependency plan, and the dependency store carry over
-/// unchanged, and so does the compiled source policy unless `moved_policy` replaces it, whose
-/// hidden and shown files `changes` names. Other accepted configuration may change without
+/// The tables that decide what a file holds, the dependency plan, and the dependency store
+/// carry over unchanged. So does the compiled source policy unless `moved_policy` replaces
+/// it, whose hidden and shown files `changes` names; with it comes the `[dependencies]` table
+/// of `configuration`. A policy that hides and shows no file keeps the index as it is, and all
+/// that was derived from it. Other accepted configuration may change without
 /// rebuilding source files. An empty change set still produces a candidate because
 /// current-tree requests wait for its observation epoch; it shares `previous` whole unless
 /// a project environment the dependency context listed lists differently now, the one
@@ -3998,17 +4213,26 @@ fn shared_workspace_candidate(
     let source_policy = moved_policy
         .clone()
         .or_else(|| previous.source_policy.clone());
-    let reads = match (moved_policy, next_base) {
-        (Some(policy), _) => previous
-            .reads
-            .edited_under_cancellable(changes, policy, cancelled)?,
-        (None, Some(laid)) => previous
-            .reads
-            .edited_as_cancellable(laid, changes, cancelled)?,
-        (None, None) if previous.preparation.is_none() => {
-            previous.reads.edited_cancellable(changes, cancelled)?
+    let ruled = moved_policy.map(|policy| {
+        let dependencies = configuration.dependencies_configuration();
+        previous.reads.under_rules(policy, dependencies)
+    });
+    let reads = match (ruled, next_base) {
+        // The rules moved and no file did: the index stands, under the new rules.
+        (Some(ruled), laid) if changes.is_empty() => match laid {
+            Some(laid) => ruled.relaid_as(laid, cancelled)?.unwrap_or(ruled),
+            None => ruled,
+        },
+        (ruled, next_base) => {
+            let held = ruled.as_ref().unwrap_or(&previous.reads);
+            match next_base {
+                Some(laid) => held.edited_as_cancellable(laid, changes, cancelled)?,
+                None if previous.preparation.is_none() => {
+                    held.edited_cancellable(changes, cancelled)?
+                }
+                None => held.rebuilt_cancellable(changes, cancelled)?,
+            }
         }
-        (None, None) => previous.reads.rebuilt_cancellable(changes, cancelled)?,
     };
     let visible_files = rift_tracing::traced!(
         component = "index",
@@ -4133,8 +4357,8 @@ pub(crate) fn derivation_revision(
 pub(crate) enum LexicalWrite {
     /// The publication is partial and must not change stored rows.
     Hold,
-    /// Every file the publication holds, compared with the file identities the store recorded:
-    /// only a file whose identity differs, or that one side lacks, is written.
+    /// Every file the publication holds, compared with the sources the store recorded: only
+    /// a file whose source differs, or that one side lacks, is written.
     Whole,
     /// Every recorded or captured path, including paths with unchanged content.
     Refresh,
@@ -4248,12 +4472,12 @@ pub(crate) trait LexicalStore: Send + Sync + 'static {
         false
     }
 
-    /// The file identity each stored file's rows were derived from under
-    /// `derivation_revision`, or `None` when no stored row can be kept.
+    /// What each stored file's rows were derived from under `derivation_revision`, or `None`
+    /// when no stored row can be kept.
     fn recorded(
         &self,
         derivation_revision: &str,
-    ) -> impl Future<Output = Result<Option<WorkspaceFileKeys>, RiftError>> + Send;
+    ) -> impl Future<Output = Result<Option<WorkspaceFileKeys<LexicalSource>>, RiftError>> + Send;
 
     /// Deletes every row and recorded digest, and stamps no publication under
     /// `derivation_revision`.
@@ -4284,7 +4508,8 @@ impl LexicalStore for SearchIndex {
     fn recorded(
         &self,
         derivation_revision: &str,
-    ) -> impl Future<Output = Result<Option<WorkspaceFileKeys>, RiftError>> + Send {
+    ) -> impl Future<Output = Result<Option<WorkspaceFileKeys<LexicalSource>>, RiftError>> + Send
+    {
         self.recorded_lexical_files(derivation_revision)
     }
 
@@ -5189,11 +5414,11 @@ impl<Store: LexicalStore> LexicalTask<Store> {
     /// The change `write` owes the store for `published`.
     ///
     /// A change set's units were derived beside the parse. Merged paths are derived again
-    /// from the newest publication, on the worker pool. A whole write reads the digests the
+    /// from the newest publication, on the worker pool. A whole write reads the sources the
     /// store recorded under `derivation_revision` and compares every file `published` holds
-    /// with them, so only a file whose bytes moved, or that one side lacks, is derived; a
-    /// store holding rows another derivation wrote is cleared first, and every file then
-    /// reads as added.
+    /// with them, so only a file whose bytes or reading moved, or that one side lacks, is
+    /// derived; a store holding rows another derivation wrote is cleared first, and every
+    /// file then reads as added.
     async fn derived(
         &self,
         write: LexicalWrite,
@@ -5220,7 +5445,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 let recorded = self.recorded_or_cleared(derivation_revision).await?;
                 self.collection
                     .run("lexical unit derivation", move || {
-                        let current = published.reads.file_keys();
+                        let current = published.reads.lexical_sources();
                         if refresh {
                             let paths: BTreeSet<_> = recorded
                                 .iter()
@@ -5237,12 +5462,12 @@ impl<Store: LexicalStore> LexicalTask<Store> {
         }
     }
 
-    /// The digests the store recorded under `derivation_revision`, or none once a store
+    /// The sources the store recorded under `derivation_revision`, or none once a store
     /// holding rows another derivation wrote has been cleared.
     async fn recorded_or_cleared(
         &self,
         derivation_revision: &str,
-    ) -> Result<WorkspaceFileKeys, RiftError> {
+    ) -> Result<WorkspaceFileKeys<LexicalSource>, RiftError> {
         let store = Arc::clone(&self.store);
         let derivation = derivation_revision.to_owned();
         let running = tokio::spawn(async move {
@@ -5839,14 +6064,17 @@ async fn prepare_initial_workspace_steps(
              files whose bytes were not read"
         );
     }
+    // A one-shot build ends with its publication: no edit follows that another base would
+    // make cheaper.
+    let peers = context.peers.as_ref().filter(|_| validation.serves_reads);
     // The main checkout may have moved on while this worktree prepared over its old base, or
     // have become ready while it prepared over none.
-    if let Some(peers) = &context.peers {
+    if let Some(peers) = peers {
         peers.compare_with_offered(&context.root, &context.lanes.gate);
     }
     let current = Arc::clone(&read_published(&context.published).await.current);
     if current.preparation.is_none() {
-        if let Some(peers) = &context.peers {
+        if let Some(peers) = peers {
             peers
                 .main_prepared(&context.root, &context.lanes.gate)
                 .await;
@@ -6417,8 +6645,9 @@ fn publish_dependency_context_after(
 /// Rebuilds run one at a time and only the context publication lands beside one, so a
 /// pending candidate that meets a known `current` was captured from the publication
 /// `current` replaced: the same files, with the context now read. That context moves to
-/// the candidate when `change_set` names no input of it. A full rescan, or a change to an
-/// input, leaves the candidate pending, and the read starts again for it.
+/// the candidate when `change_set` moves nothing it was read from and the `[dependencies]`
+/// table is the one it was read under. A full rescan, another table, or a change to a value
+/// it was read from leaves the candidate pending, and the read starts again for it.
 fn carrying_known_context(
     candidate: Arc<PublishedWorkspace>,
     current: &PublishedWorkspace,
@@ -6427,17 +6656,22 @@ fn carrying_known_context(
     let ChangeSet::Incremental(changes) = change_set else {
         return candidate;
     };
-    let carries = candidate.preparation.is_none()
+    let comparable = candidate.preparation.is_none()
         && candidate.reads.dependency_context_state() == DependencyContextState::Pending
         && current.preparation.is_none()
         && current.reads.dependency_context_state() == DependencyContextState::Known
-        && current
-            .reads
-            .dependency_context_outlives(changes, candidate.reads.workspace_index());
-    if carries {
-        Arc::new(candidate.with_dependency_context(Arc::clone(current.reads.dependency_context())))
-    } else {
-        candidate
+        && current.configuration.dependencies_configuration()
+            == candidate.configuration.dependencies_configuration();
+    let carried = comparable
+        .then(|| {
+            current
+                .reads
+                .dependency_context_after(changes, candidate.reads.workspace_index())
+        })
+        .flatten();
+    match carried {
+        Some(context) => Arc::new(candidate.with_dependency_context(context)),
+        None => candidate,
     }
 }
 
@@ -7200,7 +7434,15 @@ pub(crate) fn capture_rebuild_with(
             work: request.work,
         });
     }
-    let write = lexical_write(&candidate, &change_set);
+    // The store keeps the rows of one derivation apart from those of another, so the first
+    // publication under a new one writes every file.
+    let write = if candidate.configuration.index_configuration()
+        == previous.configuration.index_configuration()
+    {
+        lexical_write(&candidate, &change_set)
+    } else {
+        lexical_write(&candidate, &ChangeSet::Full)
+    };
     Ok(CapturedRebuild::Candidate {
         published: candidate,
         change_set,
@@ -7427,6 +7669,7 @@ fn answered_candidate(
     if pending.is_unscoped()
         || candidate.configuration.fingerprint != configuration_fingerprint(root)
         || candidate.holds_files_below_a_gone_path(root, &pending.paths)
+        || candidate.names_an_opened_folder(root, &pending.paths)
     {
         return CandidateAnswer::Rescan;
     }
@@ -7488,6 +7731,9 @@ pub(crate) fn record_rebuild_failure(
         validation.forget_stale_fallback();
     }
     drop(publication);
+    if recorded {
+        validation.forget_read_asks(observed_epoch);
+    }
     recorded
 }
 
@@ -7544,7 +7790,7 @@ pub(crate) mod lexical_double {
     use std::time::Duration;
 
     use rift_error::{RiftError, errors};
-    use rift_index::{LexicalChange, LexicalStamp, TrigramBatch, WorkspaceFileKeys};
+    use rift_index::{LexicalChange, LexicalSource, LexicalStamp, TrigramBatch, WorkspaceFileKeys};
     use rift_search::SearchIndex;
     use tokio::sync::{Semaphore, watch};
 
@@ -7820,7 +8066,7 @@ pub(crate) mod lexical_double {
         async fn recorded(
             &self,
             derivation_revision: &str,
-        ) -> Result<Option<WorkspaceFileKeys>, RiftError> {
+        ) -> Result<Option<WorkspaceFileKeys<LexicalSource>>, RiftError> {
             if self.refuse_reads.load(Ordering::SeqCst) {
                 return errors::index::lexical_storage()
                     .source(std::io::Error::other("the double refuses reads"))
@@ -8049,7 +8295,7 @@ pub(crate) mod tests {
 
     use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind};
     use notify::{Event, EventKind};
-    use rift_index::{LexicalChange, LexicalIndexLimits, WorkspaceIndexLimits};
+    use rift_index::{LexicalChange, LexicalIndexLimits, LexicalSource, WorkspaceIndexLimits};
     use rift_protocol::configuration::{GlobalConfiguration, ServerConfiguration};
     use rift_protocol::map::WorkspaceMap;
     use rift_ranking::{
@@ -8388,6 +8634,13 @@ pub(crate) mod tests {
                 "src/lib.rs",
                 source_path("src/lib.rs")?,
                 "a visible source file names itself",
+            ),
+            (
+                EventKind::Modify(ModifyKind::Any),
+                "src/.Rift/metrics-wal",
+                super::WatchImpact::None,
+                "the server's own writes ask for no rebuild when its folder is stored in \
+                 another case",
             ),
             (
                 EventKind::Modify(ModifyKind::Any),
@@ -8857,6 +9110,108 @@ pub(crate) mod tests {
             !validation.fell_back_from(published_epoch, &second_edit),
             "a recorded failure ends the pending rebuild"
         );
+        Ok(())
+    }
+
+    /// Reads that capture the same tree share one ask, however often the capture that is to
+    /// answer them restarts. Another tree, another configuration, a publication and a
+    /// recorded failure each end it.
+    #[test]
+    fn reads_of_one_tree_ask_for_its_rebuild_once() -> TestResult {
+        let fixture = publication_fixture()?;
+        let validation = &fixture.validation;
+        let capture = || -> TestResult<_> {
+            let last = rift_index::LastCapture::default();
+            let (tree, _) =
+                super::capture_prepared_workspace(fixture.root(), &fixture.before, &last, &|| {
+                    false
+                })?;
+            Ok((tree, super::configuration_fingerprint(fixture.root())))
+        };
+        let published_epoch = fixture.before.epoch;
+        fs::write(fixture.root().join(".gitignore"), "generated.rs\n")?;
+        let (tree, configuration) = capture()?;
+        assert_eq!(
+            validation.asked_by_a_read(published_epoch, &tree, &configuration),
+            None
+        );
+        let asked = validation.ask_for_read(published_epoch, &tree, &configuration, false)?;
+        validation.restore_pending(validation.take_pending().work);
+        let (again, unchanged) = capture()?;
+        assert_eq!(
+            validation.asked_by_a_read(published_epoch, &again, &unchanged),
+            Some(asked),
+            "a restarted rebuild still owes the ask"
+        );
+        assert_eq!(
+            validation.asked_by_a_read(asked, &again, &unchanged),
+            None,
+            "a publication that covers the ask answers it"
+        );
+
+        fs::write(
+            fixture.root().join("rift.toml"),
+            "[server]\nnum_workers = 2\n",
+        )?;
+        let (moved, other) = capture()?;
+        assert_eq!(
+            validation.asked_by_a_read(published_epoch, &moved, &other),
+            None,
+            "another tree or configuration asks for itself"
+        );
+
+        assert!(record_rebuild_failure(
+            &fixture.state,
+            validation,
+            validation.observed_epoch(),
+            errors::server::read_unavailable()
+                .operation("test rebuild")
+                .detail("failed")
+                .error()
+        ));
+        assert_eq!(
+            validation.asked_by_a_read(published_epoch, &tree, &configuration),
+            None,
+            "a recorded failure ends the ask"
+        );
+        Ok(())
+    }
+
+    /// While a whole capture that a read asked for runs, no read stops it: one that finds
+    /// another tree names what it found, and one whose capture failed asks for nothing. Once
+    /// that capture published, the next read asks for the whole workspace again.
+    #[test]
+    fn reads_of_a_moving_tree_stop_no_whole_capture() -> TestResult {
+        let fixture = publication_fixture()?;
+        let validation = &fixture.validation;
+        let configuration = super::configuration_fingerprint(fixture.root());
+        let capture = |text: &str| -> TestResult<_> {
+            fs::write(fixture.root().join("lib.rs"), text)?;
+            let last = rift_index::LastCapture::default();
+            let (tree, _) =
+                super::capture_prepared_workspace(fixture.root(), &fixture.before, &last, &|| {
+                    false
+                })?;
+            Ok(tree)
+        };
+        let published_epoch = fixture.before.epoch;
+        let first = capture("pub fn maple() {}\n")?;
+        let asked = validation.ask_for_read(published_epoch, &first, &configuration, false)?;
+        let request = validation.take_pending();
+        assert_eq!(request.epoch, asked);
+        assert!(request.work.covers_whole_workspace());
+        let running = super::RunningCapture::new(&request);
+
+        let second = capture("pub fn moved_again() {}\n")?;
+        let named = validation.ask_for_read(published_epoch, &second, &configuration, false)?;
+        assert!(named > asked, "another tree is owed a later rebuild");
+        assert!(validation.locked_pending().names_files_alone());
+        validation.ask_after_failed_capture(published_epoch)?;
+        assert_eq!(validation.observed_epoch(), named);
+        assert!(!running.is_superseded());
+
+        validation.ask_for_read(asked, &first, &configuration, false)?;
+        assert!(validation.locked_pending().covers_whole_workspace());
         Ok(())
     }
 
@@ -10468,6 +10823,79 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A file that appears after a build read its files is not recorded as one the index
+    /// leaves alone, so the observation that names it reads it. One the index does leave
+    /// alone, here for the `[search.text]` patterns, is recorded.
+    #[test]
+    fn a_file_that_appears_after_the_build_is_read_by_the_next_one() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(
+            root.join("rift.toml"),
+            "[search.text]\ninclude = [\"**/*.txt\"]\n",
+        )?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let built = stable_candidate(root, 0)?;
+        fs::write(root.join("late.rs"), "pub fn late() {}\n")?;
+        fs::write(root.join("opaque.unknown"), "unclassified\n")?;
+        let late = ProjectPath::new("late.rs")?;
+        let opaque = ProjectPath::new("opaque.unknown")?;
+        let policy = built.source_policy.as_deref().ok_or("a source policy")?;
+        let named = BTreeSet::from([late.clone(), opaque.clone()]);
+        for keyed in [
+            super::complete_visible_keys(root, &built.reads, policy)?,
+            built.update_visible_keys(root, &built.reads, &named)?,
+        ] {
+            assert!(keyed.digests.get(&late).is_none());
+            assert!(keyed.digests.get(&opaque).is_some());
+        }
+
+        // The rebuild that took in another path of the same moment leaves the file to the next.
+        let (published, _) = rebuilt_naming(root, &built, &opaque)?;
+        let (published, changes) = rebuilt_naming(root, &published, &late)?;
+        assert_eq!(changed_paths(&changes), Some(vec!["late.rs".to_owned()]));
+        let index = published.reads.workspace_index();
+        assert!(!index.symbols("late")?.is_empty());
+        Ok(())
+    }
+
+    /// A file two language entries match refuses the index while it is there. Once it is gone,
+    /// a rebuild that names it beside an edited file takes the edit in.
+    #[test]
+    fn a_gone_file_two_languages_match_stops_no_rebuild() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(
+            root.join("rift.toml"),
+            "[languages.rust]\ninclude = [\"**/*.rs\", \"**/*.both\"]\n\
+             [languages.python]\ninclude = [\"**/*.py\", \"**/clash.*\"]\n",
+        )?;
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        let built = stable_candidate(root, 0)?;
+        let clash = ProjectPath::new("clash.both")?;
+        let policy = built.source_policy.as_deref().ok_or("a source policy")?;
+        assert!(
+            policy.selects(&clash).is_err(),
+            "two entries match the path"
+        );
+        fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+        let request = RebuildRequest {
+            epoch: 1,
+            work: super::PendingWork::naming([clash, ProjectPath::new("lib.rs")?]),
+            previous: Some(built),
+            cancellation: CancellationToken::new(),
+            observation: None,
+        };
+        let WorkspaceCandidate::Stable { published, .. } =
+            build_workspace_candidate(root, WorkspaceIndexLimits::default(), &request)?
+        else {
+            return Err("fixture configuration must remain stable".into());
+        };
+        let index = published.reads.workspace_index();
+        assert!(!index.symbols("lantern")?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn complete_visible_catalog_replaces_visibility_with_configuration() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -10586,6 +11014,159 @@ pub(crate) mod tests {
             request.change_set(directory.path(), &configuration),
             ChangeSet::Full
         );
+        Ok(())
+    }
+
+    /// A closed folder costs its own files alone, and keeps its warning while it stays
+    /// closed. Its files report no event of their own once it opens, so the folder's event
+    /// reads them, whether the folder could not be listed or its files could not be read,
+    /// and whether the rebuild names the files that moved or reads every file.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_folder_is_left_out_until_it_opens() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (mode, others) in [(0o000, 0), (0o000, 8), (0o444, 0), (0o444, 8)] {
+            let case = format!("{mode:o} beside {others}");
+            let directory = pinned_workspace()?;
+            let root = directory.path();
+            let folder = root.join("pkg");
+            let path = rift_core::ProjectPath::new("pkg")?;
+            fs::create_dir_all(&folder)?;
+            fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+            fs::write(folder.join("mod.rs"), "pub fn returned() {}\n")?;
+            for other in 0..others {
+                fs::write(root.join(format!("other{other}.rs")), "pub fn other() {}\n")?;
+            }
+            fs::set_permissions(&folder, fs::Permissions::from_mode(mode))?;
+            let built = (|| -> TestResult<_> {
+                let closed = stable_candidate(root, 0)?;
+                fs::write(root.join("late.rs"), "pub fn late() {}\n")?;
+                let whole = RebuildRequest {
+                    previous: Some(Arc::clone(&closed)),
+                    ..RebuildRequest::initial(1)
+                };
+                match build_workspace_candidate(root, WorkspaceIndexLimits::default(), &whole)? {
+                    WorkspaceCandidate::Stable { published, .. } => Ok((closed, published)),
+                    WorkspaceCandidate::ConfigurationChanged | WorkspaceCandidate::Superseded => {
+                        Err("the fixture stays as it is".into())
+                    }
+                }
+            })();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+            let (closed, edited) = built?;
+            for published in [&closed, &edited] {
+                assert_eq!(declarations_named(published, "beacon")?, 1, "{case}");
+                assert_eq!(declarations_named(published, "returned")?, 0, "{case}");
+                assert!(published.reads.denied_at_or_below(&path), "{case}");
+            }
+            assert_eq!(declarations_named(&edited, "late")?, 1, "{case}");
+
+            let request = RebuildRequest {
+                epoch: 2,
+                work: super::PendingWork::naming([path.clone()]),
+                previous: Some(Arc::clone(&edited)),
+                cancellation: CancellationToken::new(),
+                observation: None,
+            };
+            let configuration = ConfigurationState::accept(root);
+            assert_eq!(
+                request.change_set(root, &configuration),
+                ChangeSet::Full,
+                "{case}"
+            );
+            let (open, _) = rebuilt_naming(root, &edited, &path)?;
+            assert_eq!(declarations_named(&open, "returned")?, 1, "{case}");
+            assert!(!open.reads.denied_at_or_below(&path), "{case}");
+        }
+        Ok(())
+    }
+
+    /// A folder that opens is read at its own event: when the publication still holds another
+    /// file of it, and when the policy includes files below it and no file of its name. Named
+    /// while it is closed, it moves nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_opens_is_read_at_its_event() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (source, held) in [("", true), ("include = [\"src/**/*.rs\"]\n", false)] {
+            let directory = pinned_workspace()?;
+            let configuration = directory.path().join("rift.toml");
+            let pinned = fs::read_to_string(&configuration)?;
+            fs::write(&configuration, format!("{pinned}{source}"))?;
+            let root = directory.path().canonicalize()?;
+            let folder = root.join("src/pkg");
+            let path = rift_core::ProjectPath::new("src/pkg")?;
+            let edited = rift_core::ProjectPath::new("src/pkg/edited.rs")?;
+            fs::create_dir_all(&folder)?;
+            fs::write(root.join("src/lib.rs"), "pub fn beacon() {}\n")?;
+            fs::write(folder.join("edited.rs"), "pub fn edited() {}\n")?;
+            fs::write(folder.join("other.rs"), "pub fn other() {}\n")?;
+            let (validation, _invalidations) =
+                IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+            let before = stable_candidate(&root, 0)?;
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o000))?;
+            let closed = (|| -> TestResult<_> {
+                let closed = if held {
+                    rebuilt_naming(&root, &before, &edited)?.0
+                } else {
+                    stable_candidate(&root, 0)?
+                };
+                let (_, unmoved) = rebuilt_naming(&root, &closed, &path)?;
+                Ok((closed, unmoved))
+            })();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+            let (closed, unmoved) = closed?;
+            assert_eq!(declarations_named(&closed, "edited")?, 0, "{source}");
+            assert_eq!(
+                declarations_named(&closed, "other")?,
+                usize::from(held),
+                "{source}"
+            );
+            assert!(matches!(unmoved, ChangeSet::Incremental(_)), "{unmoved:?}");
+
+            validation.install_publication(&closed);
+            let opened = event_at(
+                EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::Any)),
+                &folder,
+            );
+            assert_eq!(
+                super::watch_event_impact(
+                    &super::WatchRoots::resolve(&root)?,
+                    &validation,
+                    &opened
+                ),
+                super::WatchImpact::Paths(vec![path.clone()]),
+                "{source}"
+            );
+            let (open, _) = rebuilt_naming(&root, &closed, &path)?;
+            for name in ["beacon", "edited", "other"] {
+                assert_eq!(declarations_named(&open, name)?, 1, "{source}: {name}");
+            }
+            assert!(!open.reads.denied_at_or_below(&path), "{source}");
+        }
+        Ok(())
+    }
+
+    /// An event that names a folder as it closes records the folder as left out.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_named_as_it_closes_is_left_out_with_a_warning() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = pinned_workspace()?;
+        let folder = directory.path().join("pkg");
+        let path = rift_core::ProjectPath::new("pkg")?;
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let previous = stable_candidate(directory.path(), 0)?;
+        fs::create_dir_all(&folder)?;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000))?;
+        let rebuilt = rebuilt_naming(directory.path(), &previous, &path);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+        let (closed, _) = rebuilt?;
+        assert_eq!(declarations_named(&closed, "beacon")?, 1);
+        assert!(closed.reads.denied_at_or_below(&path));
         Ok(())
     }
 
@@ -10760,6 +11341,57 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The `[source]` and `[dependencies]` tables move the files whose inclusion they decide,
+    /// and every other file keeps its parse. Taking the rule back brings its file back.
+    #[test]
+    fn an_edited_inclusion_rule_moves_the_files_it_decides_alone() -> TestResult {
+        let excluded = "[source]\nexclude = [\"beacon.rs\"]\n";
+        let dependencies = "[dependencies]\nresolution = \"static\"\n";
+        for (file, before, after, moves) in [
+            ("rift.toml", "", excluded, true),
+            ("rift.toml", "", dependencies, false),
+        ] {
+            let directory = tempfile::tempdir()?;
+            fs::create_dir(directory.path().join(".git"))?;
+            for name in ["beacon", "maple", "cedar", "birch", "alder"] {
+                let source = format!("pub fn {name}() {{}}\n");
+                fs::write(directory.path().join(format!("{name}.rs")), source)?;
+            }
+            fs::write(directory.path().join(file), before)?;
+            let first = stable_candidate(directory.path(), 0)?;
+            let mut previous = Arc::clone(&first);
+            for (epoch, (text, held)) in (1..).zip([(after, !moves), (before, true)]) {
+                fs::write(directory.path().join(file), text)?;
+                let request = RebuildRequest {
+                    previous: Some(Arc::clone(&previous)),
+                    ..RebuildRequest::initial(epoch)
+                };
+                let WorkspaceCandidate::Stable {
+                    published,
+                    change_set,
+                } = build_workspace_candidate(
+                    directory.path(),
+                    WorkspaceIndexLimits::default(),
+                    &request,
+                )?
+                else {
+                    return Err("an edited rule must publish".into());
+                };
+                assert!(
+                    matches!(change_set, ChangeSet::Incremental(_)),
+                    "{file}: {text}"
+                );
+                let index = published.reads.workspace_index();
+                assert_eq!(!index.symbols("beacon")?.is_empty(), held, "{file}: {text}");
+                assert!(index.sources_shared_with(first.reads.workspace_index()) >= 4);
+                let policy = published.source_policy.as_deref().ok_or("a policy")?;
+                assert_eq!(policy.visible(&directory.path().join("beacon.rs")), held);
+                previous = published;
+            }
+        }
+        Ok(())
+    }
+
     /// A path a build manifest names can appear and go while no indexed file moves: an ignored
     /// output, or an empty import root. The whole capture it asks for observes it, and the one
     /// after that finds nothing moved.
@@ -10830,6 +11462,207 @@ pub(crate) mod tests {
                 let repeated = whole(&published, epoch + 1)?;
                 assert!(Arc::ptr_eq(&repeated.reads, &published.reads), "{output}");
                 previous = repeated;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rules that hide and show no file keep the index as it is: an ignore file with a line for
+    /// no file, and a `rift.toml` that leaves itself out. The new rules hold from then on.
+    #[test]
+    fn a_rule_that_moves_no_file_keeps_the_index() -> TestResult {
+        let ignore = ".git/info/exclude";
+        let table = "[dependencies]\nresolution = \"static\"\n\
+                     [source]\nexclude = [\"rift.toml\", \"later.rs\"]\n";
+        for (file, text) in [(ignore, "later.rs\n"), ("rift.toml", table)] {
+            let directory = pinned_workspace()?;
+            let root = directory.path();
+            rift_history::fixture::init(root);
+            for name in ["beacon", "maple", "cedar"] {
+                let source = format!("pub fn {name}() {{}}\n");
+                fs::write(root.join(format!("{name}.rs")), source)?;
+            }
+            let previous = stable_candidate(root, 0)?;
+            let facts = published_facts(&previous)?;
+            fs::write(root.join(file), text)?;
+
+            let (validation, _receiver) =
+                IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+            let state = RwLock::new(IndexState {
+                current: Arc::clone(&previous),
+                failure: None,
+            });
+            validation.observe_whole_workspace()?;
+            let request = validation.take_pending();
+            let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+            let outcome = super::capture_rebuild_with(
+                root,
+                WorkspaceIndexLimits::default(),
+                &state,
+                &validation,
+                request,
+                super::workspace_capture(),
+            )?;
+            drop(recorder);
+            let published = match outcome {
+                super::CapturedRebuild::Unchanged { published, .. } if file == ignore => published,
+                super::CapturedRebuild::Candidate {
+                    published, write, ..
+                } if file != ignore => {
+                    assert!(write.is_empty(), "{file}: no row is written");
+                    published
+                }
+                _ => return Err(format!("{file}: a rule that moves no file must stand").into()),
+            };
+            assert!(
+                std::ptr::eq(
+                    published.reads.workspace_index(),
+                    previous.reads.workspace_index()
+                ),
+                "{file}"
+            );
+            let records = drain.queued_records();
+            for stage in ["index.parse", "index.semantics", "documentation.collect"] {
+                assert!(
+                    !records.iter().any(|record| record.message() == stage),
+                    "{file}: {stage}"
+                );
+            }
+            assert_eq!(published_facts(&published)?, facts, "{file}");
+            let later = root.join("later.rs");
+            for (publication, visible) in [(&previous, true), (&published, false)] {
+                let policy = publication.source_policy.as_deref().ok_or("a policy")?;
+                assert_eq!(policy.visible(&later), visible, "{file}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A `[source]` table that hides most files is a whole capture, and so is one that shows
+    /// them again. The files both hold keep their parse, and the `[dependencies]` table that
+    /// moved along holds. A `[providers.history]` table waits for the next server start.
+    #[test]
+    fn a_rule_that_moves_most_files_keeps_the_parse_of_the_others() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let kept = ["beacon", "maple"];
+        let moved = ["cedar", "birch", "alder", "hazel", "rowan", "aspen"];
+        fs::create_dir(root.join("generated"))?;
+        // Newer than every read of them, the kept files are proven by none.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        for name in kept {
+            let path = root.join(format!("{name}.rs"));
+            fs::write(&path, format!("pub fn {name}() {{}}\n"))?;
+            let file = fs::File::options().write(true).open(&path)?;
+            file.set_modified(later)?;
+        }
+        for name in moved {
+            let source = format!("pub fn {name}() {{}}\n");
+            fs::write(root.join(format!("generated/{name}.rs")), source)?;
+        }
+        fs::write(root.join("rift.toml"), "")?;
+        let mut previous = stable_candidate(root, 0)?;
+        let excluded = "[source]\nexclude = [\"generated/**\"]\n\
+                        [dependencies]\nresolution = \"static\"\n\
+                        [providers.history]\nenabled = false\n";
+        let commits: rift_protocol::read::SearchParams =
+            serde_json::from_value(serde_json::json!({"target": "commit", "query": "beacon"}))?;
+        let refusal = |published: &PublishedWorkspace| -> TestResult<String> {
+            match published.reads.search_commits(&commits) {
+                Ok(_) => Err("no history store is attached".into()),
+                Err(error) => Ok(error.to_string()),
+            }
+        };
+        let without_store = refusal(&previous)?;
+        for (epoch, (text, held)) in (1..).zip([(excluded, false), ("", true)]) {
+            fs::write(root.join("rift.toml"), text)?;
+            let request = RebuildRequest {
+                previous: Some(Arc::clone(&previous)),
+                ..RebuildRequest::initial(epoch)
+            };
+            let WorkspaceCandidate::Stable {
+                published,
+                change_set,
+            } = build_workspace_candidate(root, WorkspaceIndexLimits::default(), &request)?
+            else {
+                return Err("an edited rule must publish".into());
+            };
+            assert_eq!(change_set, ChangeSet::Full, "{text}");
+            let index = published.reads.workspace_index();
+            assert_eq!(
+                index.sources_shared_with(previous.reads.workspace_index()),
+                kept.len(),
+                "{text}"
+            );
+            for name in kept {
+                assert!(!index.symbols(name)?.is_empty(), "{name}: {text}");
+            }
+            for name in moved {
+                assert_eq!(!index.symbols(name)?.is_empty(), held, "{name}: {text}");
+            }
+            let policy = published.source_policy.as_deref().ok_or("a policy")?;
+            assert_eq!(policy.visible(&root.join("generated/cedar.rs")), held);
+            assert_eq!(
+                published.reads.dependency_configuration(),
+                &published.configuration.dependencies_configuration()
+            );
+            assert_eq!(refusal(&published)?, without_store, "{text}");
+            previous = published;
+        }
+        Ok(())
+    }
+
+    /// A file that `[source]` and an ignore file both leave out appears once neither does,
+    /// whichever lets go first, with the text it holds by then.
+    #[test]
+    fn a_file_two_rules_leave_out_appears_once_neither_does() -> TestResult {
+        let table = ("rift.toml", "[source]\nexclude = [\"beacon.rs\"]\n");
+        let ignore = (".gitignore", "beacon.rs\n");
+        for rules in [[table, ignore], [ignore, table]] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            fs::create_dir(root.join(".git"))?;
+            for name in [
+                "beacon", "maple", "cedar", "birch", "alder", "hazel", "rowan",
+            ] {
+                let source = format!("pub fn {name}() {{}}\n");
+                fs::write(root.join(format!("{name}.rs")), source)?;
+            }
+            for (file, text) in rules {
+                fs::write(root.join(file), text)?;
+            }
+            let first = stable_candidate(root, 0)?;
+            assert!(first.reads.workspace_index().symbols("beacon")?.is_empty());
+            let mut previous = Arc::clone(&first);
+            let texts = ["compass", "lantern"];
+            for (epoch, ((file, _), name)) in (1..).zip(rules.into_iter().zip(texts)) {
+                fs::write(root.join("beacon.rs"), format!("pub fn {name}() {{}}\n"))?;
+                fs::write(root.join(file), "")?;
+                let request = RebuildRequest {
+                    previous: Some(Arc::clone(&previous)),
+                    ..RebuildRequest::initial(epoch)
+                };
+                let WorkspaceCandidate::Stable {
+                    published,
+                    change_set,
+                } = build_workspace_candidate(root, WorkspaceIndexLimits::default(), &request)?
+                else {
+                    return Err("a rule taken back must publish".into());
+                };
+                assert!(
+                    matches!(change_set, ChangeSet::Incremental(_)),
+                    "{file}: {name}"
+                );
+                let index = published.reads.workspace_index();
+                let held = name == "lantern";
+                for symbol in ["beacon", "compass"] {
+                    assert!(index.symbols(symbol)?.is_empty(), "{file}: {symbol}");
+                }
+                assert_eq!(!index.symbols("lantern")?.is_empty(), held, "{file}");
+                assert!(index.sources_shared_with(first.reads.workspace_index()) >= 6);
+                let policy = published.source_policy.as_deref().ok_or("a policy")?;
+                assert_eq!(policy.visible(&root.join("beacon.rs")), held, "{file}");
+                previous = published;
             }
         }
         Ok(())
@@ -11069,6 +11902,57 @@ pub(crate) mod tests {
                 candidate.reads.tree_revision(),
                 "non-index configuration must retain the tree revision: {configuration}"
             );
+        }
+        Ok(())
+    }
+
+    /// Files that move together with a setting of `rift.toml`, as in a checkout, are taken in
+    /// by the rebuild that takes the setting.
+    #[test]
+    fn a_setting_that_moves_with_files_leaves_none_of_them_out() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(root.join("gone.rs"), "pub fn gone() {}\n")?;
+        let previous = stable_candidate(root, 0)?;
+        fs::write(root.join("rift.toml"), "[server]\nnum_workers = 2\n")?;
+        fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
+        fs::write(root.join("added.rs"), "pub fn added() {}\n")?;
+        fs::remove_file(root.join("gone.rs"))?;
+        let paths = ["added.rs", "gone.rs", "lib.rs", "rift.toml"]
+            .map(rift_core::ProjectPath::new)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        let request = RebuildRequest {
+            epoch: 1,
+            work: super::PendingWork::naming(paths),
+            previous: Some(previous),
+            cancellation: CancellationToken::new(),
+            observation: None,
+        };
+        let WorkspaceCandidate::Stable {
+            published,
+            change_set,
+        } = build_workspace_candidate(root, WorkspaceIndexLimits::default(), &request)?
+        else {
+            return Err("a stable configuration change must build a candidate".into());
+        };
+        assert_eq!(
+            changed_paths(&change_set),
+            Some(
+                ["added.rs", "gone.rs", "lib.rs"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
+        let index = published.reads.workspace_index();
+        for (name, held) in [
+            ("added", true),
+            ("lantern", true),
+            ("beacon", false),
+            ("gone", false),
+        ] {
+            assert_eq!(!index.symbols(name)?.is_empty(), held, "{name}");
         }
         Ok(())
     }
@@ -13027,6 +13911,55 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A context that arrives while a rebuild under another `[dependencies]` table is captured
+    /// was read under the table before it, so that rebuild is given a read of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_moved_dependencies_table_takes_no_context_read_under_the_old_one() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for name in ["beacon", "maple", "cedar", "birch"] {
+            let source = format!("pub fn {name}() {{}}\n");
+            fs::write(root.join(format!("{name}.rs")), source)?;
+        }
+        fs::write(root.join("rift.toml"), "")?;
+        let (mut context, _invalidations) = initial_preparation_context(root)?;
+        let reader = HeldContextReader::install(&mut context);
+        pending_complete_publication(&context).await?;
+
+        fs::write(
+            root.join("rift.toml"),
+            "[dependencies]\nresolution = \"static\"\n",
+        )?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new("rift.toml")?])?;
+        let request = context.validation.take_pending();
+        let (capture, mut started, release) = held_capture();
+        let rebuild = super::rebuild_workspace(&context, request, capture);
+        let publish_between = async {
+            // The capture holds the pending publication as its base from here on.
+            started.recv().await;
+            reader.release();
+            known_context_publication(&context).await;
+            tokio::task::spawn_blocking(move || release.send(())).await??;
+            TestResult::Ok(())
+        };
+        let (outcome, between) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(20), rebuild),
+            publish_between
+        );
+        between?;
+        assert_eq!(outcome??, RebuildOutcome::Published);
+
+        known_context_publication(&context).await;
+        assert_eq!(
+            reader.reads.load(Ordering::Acquire),
+            2,
+            "the context is read again under the table that moved"
+        );
+        Ok(())
+    }
+
     /// While the context read does not return, a full rescan that meets an added source
     /// file and a manifest edit publishes without a read of its own and stays pending.
     /// A rescan awaits a read of its own, so the held read is dropped and the context is
@@ -14394,9 +15327,9 @@ pub(crate) mod tests {
         );
 
         let path = rift_core::ProjectPath::new("grown.rs")?;
-        let digest = fixture_file_key_1.clone();
+        let source = LexicalSource::new(fixture_file_key_1, "");
         let change = LexicalChange::new(vec![path.clone()], vec![unit_of("grown.rs", "grown", 9)?])
-            .with_recorded(vec![(path.clone(), digest.clone())]);
+            .with_recorded(vec![(path.clone(), source.clone())]);
 
         let (change, left_out) = super::within_unit_bound(change, 8);
 
@@ -14408,7 +15341,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             change.recorded(),
-            [(path, digest)],
+            [(path, source)],
             "the file is not derived again until its bytes change"
         );
         assert_eq!(left_out.len(), 1);
@@ -15409,6 +16342,224 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A component that came, moved or went while no server ran decides how the unchanged page
+    /// it names is read. The next start writes that page again, writes nothing else beside the
+    /// component, and answers like a store written from the same files alone.
+    #[tokio::test]
+    async fn a_start_writes_the_page_whose_component_came_moved_or_went() -> TestResult {
+        const COMPONENT: &str = "import {Component} from '@angular/core'; \
+                                 @Component({templateUrl:'./view.html'}) export class View {}\n";
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        let stores = tempfile::tempdir()?;
+        fs::create_dir(root.join("other"))?;
+        fs::write(root.join("package.json"), "{\"name\":\"fixture\"}\n")?;
+        fs::write(
+            root.join("view.html"),
+            "<p>{{ title }}</p><script>function beaconpanel() { return 1; }</script>\n",
+        )?;
+        let index = Arc::new(search_index(&stores.path().join("kept")).await?);
+        let mut plain = Vec::new();
+        for (step, (from, to, template, written)) in [
+            (None, None, false, vec!["package.json", "view.html"]),
+            (
+                None,
+                Some("component.ts"),
+                true,
+                vec!["component.ts", "view.html"],
+            ),
+            // The page stays a template of its component under another name.
+            (
+                Some("component.ts"),
+                Some("panel.ts"),
+                true,
+                vec!["component.ts", "panel.ts"],
+            ),
+            // From there the component names a page that does not exist.
+            (
+                Some("panel.ts"),
+                Some("other/panel.ts"),
+                false,
+                vec!["other/panel.ts", "panel.ts", "view.html"],
+            ),
+            (
+                Some("other/panel.ts"),
+                Some("panel.ts"),
+                true,
+                vec!["other/panel.ts", "panel.ts", "view.html"],
+            ),
+            (Some("panel.ts"), None, false, vec!["panel.ts", "view.html"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match (from, to) {
+                (Some(from), Some(to)) => fs::rename(root.join(from), root.join(to))?,
+                (Some(from), None) => fs::remove_file(root.join(from))?,
+                (None, Some(to)) => fs::write(root.join(to), COMPONENT)?,
+                (None, None) => {}
+            }
+            let published = stable_candidate(root, 0)?;
+            let revision = published.reads.tree_revision().to_owned();
+            let started = whole_write_under(&index, &published, ANALYZER_A).await?;
+            let written = written
+                .into_iter()
+                .map(rift_core::ProjectPath::new)
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(started.applied().concat(), written, "step {step}");
+
+            let alone = Arc::new(search_index(&stores.path().join(format!("alone-{step}"))).await?);
+            whole_write_under(&alone, &published, ANALYZER_A).await?;
+            let answer = ranked_at(&index, &revision, "beaconpanel").await?;
+            assert_eq!(
+                answer,
+                ranked_at(&alone, &revision, "beaconpanel").await?,
+                "step {step}"
+            );
+            if step == 0 {
+                assert!(!answer.is_empty(), "the page declares the function");
+                plain.clone_from(&answer);
+            }
+            assert_eq!(answer != plain, template, "step {step}: {answer:?}");
+
+            let restarted = stable_candidate(root, 0)?;
+            let again = whole_write_under(&index, &restarted, ANALYZER_A).await?;
+            assert!(
+                again.applied().concat().is_empty(),
+                "step {step}: a start without a change writes no row: {:?}",
+                again.applied()
+            );
+        }
+        Ok(())
+    }
+
+    /// A `[source]` edit writes the rows of the files it moves alone, in both directions, and
+    /// the store then ranks what one written from the same files alone ranks.
+    #[test]
+    fn a_source_edit_writes_the_moved_files_and_ranks_like_a_new_store() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        let stores = tempfile::tempdir()?;
+        let everything = fs::read_to_string(root.join("rift.toml"))?;
+        let narrowed = everything.replace("\"rift.toml\"", "\"rift.toml\", \"c.rs\"");
+        assert_ne!(everything, narrowed);
+        let first = three_file_publication(root)?;
+        let (validation, _receiver) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        let mut current = Arc::clone(&first);
+        let mut writes = vec![(super::lexical_write(&first, &ChangeSet::Full), first)];
+        for (epoch, text) in (1..).zip([&narrowed, &everything]) {
+            fs::write(root.join("rift.toml"), text)?;
+            let state = RwLock::new(IndexState {
+                current: Arc::clone(&current),
+                failure: None,
+            });
+            let outcome = super::capture_rebuild_with(
+                root,
+                WorkspaceIndexLimits::default(),
+                &state,
+                &validation,
+                RebuildRequest::initial(epoch),
+                super::workspace_capture(),
+            )?;
+            let super::CapturedRebuild::Candidate {
+                published, write, ..
+            } = outcome
+            else {
+                return Err("an edited rule must publish".into());
+            };
+            current = Arc::clone(&published);
+            writes.push((write, published));
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let index = Arc::new(search_index(&stores.path().join("edited")).await?);
+            let store = StoreDouble::new();
+            store.attach(Arc::clone(&index));
+            let cancellation = CancellationToken::new();
+            let _cancel = cancellation.clone().drop_guard();
+            let lane = LexicalLane::spawn_over(
+                Arc::clone(&store),
+                super::lexical_double::UNBOUNDED,
+                WorkerLanes::isolated(2, 60_000).collection,
+                cancellation.clone(),
+                Arc::from(ANALYZER_A),
+            );
+            for (step, (write, published)) in writes.into_iter().enumerate() {
+                let revision = published.reads.tree_revision().to_owned();
+                store.release_one();
+                lane.request(write, Arc::clone(&published));
+                commit_state_within_bound(&lane, &revision, LexicalCommitState::Settled).await?;
+                let database = stores.path().join(format!("alone-{step}"));
+                let alone = Arc::new(search_index(&database).await?);
+                whole_write_under(&alone, &published, ANALYZER_A).await?;
+                for declaration in ["alphaone", "betatwo", "gammathree"] {
+                    let answer = ranked_at(&index, &revision, declaration).await?;
+                    assert_eq!(
+                        answer,
+                        ranked_at(&alone, &revision, declaration).await?,
+                        "step {step}: {declaration}"
+                    );
+                    let hidden = step == 1 && declaration == "gammathree";
+                    assert_eq!(answer.is_empty(), hidden, "step {step}: {declaration}");
+                }
+            }
+            let applied = store.applied();
+            let moved = vec![rift_core::ProjectPath::new("c.rs")?];
+            assert_eq!(applied.len(), 3, "{applied:?}");
+            assert_eq!(applied[0].len(), 3, "the first write holds every file");
+            assert_eq!(applied[1..], [moved.clone(), moved]);
+            Ok(())
+        })
+    }
+
+    /// A `[source]` edit that moves no file writes no row, so the publication answers for the
+    /// revision the store holds, also when it lies over an earlier index.
+    #[test]
+    fn a_source_edit_that_moves_no_file_keeps_the_stored_revision() -> TestResult {
+        let directory = pinned_workspace()?;
+        let root = directory.path();
+        let everything = fs::read_to_string(root.join("rift.toml"))?;
+        let mut current = three_file_publication(root)?;
+        let (validation, _receiver) =
+            IndexValidation::new(WorkspaceIndexLimits::default().files_max());
+        for (epoch, (hidden, moves)) in (1..).zip([("c.rs", true), ("c.rs\", \"absent.rs", false)])
+        {
+            let text = everything.replace("\"rift.toml\"", &format!("\"rift.toml\", \"{hidden}\""));
+            fs::write(root.join("rift.toml"), text)?;
+            let state = RwLock::new(IndexState {
+                current: Arc::clone(&current),
+                failure: None,
+            });
+            let outcome = super::capture_rebuild_with(
+                root,
+                WorkspaceIndexLimits::default(),
+                &state,
+                &validation,
+                RebuildRequest::initial(epoch),
+                super::workspace_capture(),
+            )?;
+            let super::CapturedRebuild::Candidate {
+                published, write, ..
+            } = outcome
+            else {
+                return Err("an edited rule must publish".into());
+            };
+            let index = published.reads.workspace_index();
+            assert!(index.takes_from_base(&rift_core::ProjectPath::new("a.rs")?));
+            assert_eq!(!write.is_empty(), moves, "{hidden}");
+            let kept = published.reads.tree_revision() == current.reads.tree_revision();
+            assert_eq!(kept, !moves, "{hidden}");
+            let policy = published.source_policy.as_deref().ok_or("a policy")?;
+            assert_eq!(policy.visible(&root.join("absent.rs")), moves, "{hidden}");
+            current = published;
+        }
+        Ok(())
+    }
+
     #[test]
     fn the_derivation_revision_moves_with_the_full_analyzer_and_each_index_owned_table()
     -> TestResult {
@@ -15428,7 +16579,6 @@ pub(crate) mod tests {
         assert_eq!(revision, super::derivation_revision(ANALYZER_A, &base));
         assert_ne!(revision, super::derivation_revision(ANALYZER_B, &base));
         for table in [
-            "[source]\nfiles = 1000\n",
             "[search.text]\nmax_chunk = \"2kb\"\n",
             "[search.lexical]\ntransaction_units = 200\n",
             "[providers.syntax]\nmax_file = \"60b\"\n",
@@ -15442,13 +16592,20 @@ pub(crate) mod tests {
                 "{table} decides the rows"
             );
         }
-        let server = accepted(Some("[server]\nnum_workers = 2\n"))?;
-        assert!(server.accepted.is_ok());
-        assert_eq!(
-            super::derivation_revision(ANALYZER_A, &server),
-            revision,
-            "a table that derives nothing keeps the stored rows"
-        );
+        for table in [
+            "[server]\nnum_workers = 2\n",
+            "[dependencies]\nresolution = \"static\"\n",
+            "[source]\nfiles = 1000\n",
+            "[source]\nexclude = [\"generated/**\"]\n",
+        ] {
+            let state = accepted(Some(table))?;
+            assert!(state.accepted.is_ok(), "{table} must be accepted");
+            assert_eq!(
+                super::derivation_revision(ANALYZER_A, &state),
+                revision,
+                "{table} derives no row and keeps the stored ones"
+            );
+        }
         Ok(())
     }
 

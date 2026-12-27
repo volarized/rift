@@ -239,7 +239,7 @@ fn history_query() -> String {
             CROSS JOIN repo_commits c
             WHERE repo_history_fts MATCH ?2 AND d.id=repo_history_fts.rowid
             AND v.id=d.version AND (?3 IS NULL OR v.path=?3)
-            AND c.generation=v.generation AND c.scope={SCOPE}
+            AND c.generation=v.generation AND c.scope={SCOPE} AND c.selection=?4
         ), newest AS MATERIALIZED (
             SELECT * FROM (
                 SELECT *,row_number() OVER (PARTITION BY identity ORDER BY position DESC) AS ordinal
@@ -268,7 +268,7 @@ fn history_query() -> String {
             FROM kept k
             JOIN repo_paths p ON p.path=k.path
             JOIN repo_commits w ON w.generation=p.generation
-            WHERE w.scope={SCOPE} AND w.position>k.position
+            WHERE w.scope={SCOPE} AND w.selection=?4 AND w.position>k.position
         )
         SELECT k.*,(
             SELECT min(r.position) FROM written r WHERE r.identity=k.identity
@@ -309,7 +309,8 @@ impl RepositoryRead {
                     params![
                         self.generation(),
                         query.render(phase),
-                        path.map(ProjectPath::as_str)
+                        path.map(ProjectPath::as_str),
+                        self.selection()
                     ],
                     |row| {
                         let mut fields = FieldSet::EMPTY;
@@ -340,9 +341,12 @@ impl RepositoryRead {
             // Retained commits by position, read once for the rows that are returned.
             let retained = db
                 .prepare_cached(&format!(
-                    "SELECT position,oid FROM repo_commits WHERE scope={SCOPE} ORDER BY position"
+                    "SELECT position,oid FROM repo_commits
+                     WHERE scope={SCOPE} AND selection=?2 ORDER BY position"
                 ))?
-                .query_map([self.generation()], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map(params![self.generation(), self.selection()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
             kept.into_iter()
                 .map(|(hit, replaced, generation, declaration)| {

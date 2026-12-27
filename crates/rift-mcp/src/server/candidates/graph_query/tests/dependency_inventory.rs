@@ -453,3 +453,44 @@ async fn inventory_analyzes_each_captured_stub_once_per_read() -> TestResult {
     server.engine_pool().await.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_package_source_over_the_file_bound_is_reported_by_its_publication() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    installed_python_workspace(&root)?;
+    let configuration = root.join("rift.toml");
+    std::fs::write(
+        &configuration,
+        format!(
+            "{}\n[providers.syntax]\nmax_file='4kb'\n",
+            std::fs::read_to_string(&configuration)?
+        ),
+    )?;
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    let core = root.join(site).join("greeting/core.py");
+    std::fs::write(
+        &core,
+        format!(
+            "{}\n# {}\n",
+            std::fs::read_to_string(&core)?,
+            "x".repeat(8192)
+        ),
+    )?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    targets(&server, "calls", "engine").await?;
+    let current = Arc::clone(&server.published.read().await.current);
+    let refused = current.engine_inventory.refusals.packages();
+    assert!(
+        refused
+            .iter()
+            .any(|package| package.starts_with("pypi/greeting@")),
+        "{refused:?}"
+    );
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}

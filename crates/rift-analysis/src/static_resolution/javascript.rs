@@ -580,6 +580,18 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.javascript_nested(file, (range, Some(role)), work, |work| {
+            self.read_javascript_target(file, range, role, work)
+        })
+    }
+
+    fn read_javascript_target(
+        &self,
+        file: &File<'source>,
+        range: rift_syntax::ByteRange,
+        role: rift_core::ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
         if let Some(member) = file.members.get(&range) {
             let member = (*member)?;
             let name = file.text(member.member?)?;
@@ -666,6 +678,17 @@ impl<'source> Index<'source> {
     }
 
     pub(super) fn javascript_call(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        self.javascript_nested(file, (call.range, None), work, |work| {
+            self.read_javascript_call(file, call, work)
+        })
+    }
+
+    fn read_javascript_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,

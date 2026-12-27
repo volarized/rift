@@ -3,6 +3,7 @@
 use super::{resolution, source_of, target};
 use crate::static_resolution::StaticResolution;
 use rift_core::ReferenceRole;
+use std::fmt::Write as _;
 
 const MANIFEST: (&str, &str) = (
     "Cargo.toml",
@@ -316,6 +317,37 @@ fn rust_trait_path_calls_select_the_one_implementation_of_the_argument_type() {
         call(&result, source, "external::Render::render(&page)"),
         [format!("{ROOT}#Page/render")]
     );
+}
+
+/// The argument of a trait path call can be the result of the call before it. The chain is
+/// followed as far as a chain of methods is, however long the file makes it.
+#[test]
+fn rust_trait_path_calls_follow_a_bounded_chain_of_arguments() {
+    let chain = |links: usize| {
+        let mut source = "pub struct Page;\n\
+                          impl external::Render for Page { fn render(&self) -> Page { Page } }\n\
+                          pub fn run(a0: Page) {\n"
+            .to_owned();
+        for link in 0..links {
+            let next = link + 1;
+            writeln!(
+                source,
+                "    let a{next} = external::Render::render(&a{link});"
+            )
+            .expect("source");
+        }
+        source.push_str("}\n");
+        source
+    };
+    let render = [format!("{ROOT}#Page/render")];
+    // Far past the bound, and within the source bytes a fixture may have.
+    let source = chain(600);
+    let result = rust(&source);
+    for link in 0..10 {
+        let site = format!("external::Render::render(&a{link})");
+        assert_eq!(call(&result, &source, &site), render, "{site}");
+    }
+    assert!(call(&result, &source, "external::Render::render(&a599)").is_empty());
 }
 
 #[test]

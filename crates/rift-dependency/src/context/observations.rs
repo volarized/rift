@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rift_protocol::context::{ResolverInput, ResolverInputs};
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 use rift_protocol::read::ProjectPath;
 
+use crate::reading::{InputReading, InputReadings};
 use crate::{FileObservation, StaticInputs};
 
 pub(super) struct ObservedInputs<'input> {
@@ -14,7 +16,16 @@ pub(super) struct ObservedInputs<'input> {
     input: &'input mut dyn StaticInputs,
     paths: BTreeSet<ProjectPath>,
     observations: BTreeMap<String, ResolverInput>,
+    readings: InputReadings,
     complete: bool,
+}
+
+/// What the files a context read took were: their paths, the identity or absence of each
+/// when all were observed, and the values read from each.
+pub(super) struct Observed {
+    pub(super) paths: BTreeSet<ProjectPath>,
+    pub(super) observations: Option<ResolverInputs>,
+    pub(super) readings: InputReadings,
 }
 
 impl<'input> ObservedInputs<'input> {
@@ -24,16 +35,21 @@ impl<'input> ObservedInputs<'input> {
             input,
             paths: BTreeSet::new(),
             observations: BTreeMap::new(),
+            readings: InputReadings::new(),
             complete: true,
         }
     }
 
-    pub(super) fn finish(self) -> (BTreeSet<ProjectPath>, Option<ResolverInputs>) {
+    pub(super) fn finish(self) -> Observed {
         let observations = self
             .complete
             .then(|| ResolverInputs::new(self.observations.into_values().collect()).ok())
             .flatten();
-        (self.paths, observations)
+        Observed {
+            paths: self.paths,
+            observations,
+            readings: self.readings,
+        }
     }
 
     fn record(&mut self, path: &Path, observed: &FileObservation) {
@@ -47,6 +63,16 @@ impl<'input> ObservedInputs<'input> {
         };
         let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
         let path = ProjectPath(relative.clone());
+        let reading = match observed {
+            FileObservation::Absent => Some(InputReading::absent(&path)),
+            FileObservation::Bytes { bytes, .. } => {
+                InputReading::of(&path, bytes, self.input.collection())
+            }
+            FileObservation::OverBound { .. } => None,
+        };
+        if let Some(reading) = reading {
+            self.readings.insert(path.clone(), Arc::new(reading));
+        }
         self.paths.insert(path);
         let Ok(source) =
             SourceAddress::builder(SourceNamespace::Local, SourceTarget::Path(relative)).build()
@@ -101,6 +127,39 @@ mod tests {
     use crate::fixture::RecordedInspector;
     use crate::{CargoResolver, DependencyContext, DependencyResolver, resolve_context};
 
+    /// A context outlives an edit that moves none of its values and takes the edited file's
+    /// new identity; it ends with one that does, and with a file it was not read from.
+    #[test]
+    fn a_context_outlives_an_edit_to_a_key_no_reader_takes() {
+        let root = Path::new("/workspace");
+        let path = ProjectPath("Cargo.toml".into());
+        let input = |manifest: &str| {
+            RecordedInspector::default().with_file(root.join("Cargo.toml"), manifest)
+        };
+        let read = |manifest: &str| {
+            resolve_context(
+                root,
+                std::slice::from_ref(&path),
+                &[&CargoResolver as &dyn DependencyResolver],
+                &mut input(manifest),
+                &[],
+            )
+        };
+        let manifest = "[package]\nname='beacon'\n[dependencies]\nserde='1'\n";
+        let alike =
+            "[package]\nname='beacon'\n[features]\n[dependencies]\nserde='1' # A comment.\n";
+        let context = read(manifest);
+        let after = |paths: &[ProjectPath], manifest: &str| {
+            context.after_edits_to(root, paths, &mut input(manifest))
+        };
+        let edited = std::slice::from_ref(&path);
+        assert_eq!(after(edited, alike), Some(read(alike)));
+        assert_eq!(after(edited, &manifest.replace("'1'", "'2'")), None);
+        assert_eq!(after(edited, "[package\n"), None);
+        let other = ProjectPath("tool/Cargo.toml".into());
+        assert_eq!(after(&[path.clone(), other], alike), None);
+    }
+
     #[test]
     fn failed_lockfile_and_registry_lookups_remain_context_inputs() {
         let root = Path::new("/workspace");
@@ -152,15 +211,15 @@ mod tests {
         let path = root.join("a");
         let _ = observed.read_file(&path, 100);
         observed.record(&path, &FileObservation::Absent);
-        assert!(observed.finish().1.is_none());
+        assert!(observed.finish().observations.is_none());
         let mut observed = ObservedInputs::new(root, &mut input);
         observed.record(
             &root.join("large"),
             &FileObservation::OverBound { bytes: 100 },
         );
-        assert!(observed.finish().1.is_none());
+        assert!(observed.finish().observations.is_none());
         let mut observed = ObservedInputs::new(root, &mut input);
         observed.record(Path::new("/outside/input"), &FileObservation::Absent);
-        assert!(observed.finish().1.is_none());
+        assert!(observed.finish().observations.is_none());
     }
 }

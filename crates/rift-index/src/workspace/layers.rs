@@ -213,6 +213,41 @@ impl WorkspaceIndex {
         records
     }
 
+    /// The declarations of `record` in the files each layer answers for, in the order the one
+    /// record of a whole build holds them.
+    pub(super) fn tree_members<'index>(
+        &self,
+        record: &TreeRecord<'index>,
+    ) -> Vec<RankedMember<'index>> {
+        let parts = record
+            .parts
+            .iter()
+            .map(|&(layer, position)| (layer, layer.members(position)))
+            .collect::<Vec<_>>();
+        let several = parts.iter().map(|(_, held)| held.len()).sum::<usize>() > 1;
+        let mut members = Vec::new();
+        for (layer, held) in parts {
+            // One declaration alone ranks before no other.
+            let ranks = if several {
+                self.definition_ranks(layer, &held)
+            } else {
+                vec![0; held.len()]
+            };
+            members.extend(
+                ranks
+                    .into_iter()
+                    .zip(held)
+                    .map(|(rank, contribution)| RankedMember {
+                        rank,
+                        graph: layer.graph(),
+                        contribution,
+                    }),
+            );
+        }
+        members.sort_by(|left, right| left.contribution.key().cmp(right.contribution.key()));
+        members
+    }
+
     /// The readable object of `record`, assembled from the declarations each layer answers
     /// for as a whole build assembles its one record.
     pub(super) fn tree_object(
@@ -220,24 +255,8 @@ impl WorkspaceIndex {
         identity: &SymbolAddress,
         record: &TreeRecord<'_>,
     ) -> Result<ReadableSymbol, RiftError> {
-        let members = record
-            .parts
-            .iter()
-            .flat_map(|&(layer, position)| {
-                let held = layer.members(position);
-                self.definition_ranks(layer, &held)
-                    .into_iter()
-                    .zip(held)
-                    .map(move |(rank, contribution)| RankedMember {
-                        rank,
-                        graph: layer.graph(),
-                        contribution,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
         self.semantics
-            .assembled_members(identity, members)
+            .assembled_members(identity, self.tree_members(record))
             .and_then(ReadableSymbol::new)
             .ok_or_else(|| {
                 errors::index::workspace_provider()

@@ -4,6 +4,7 @@ use rift_protocol::read::SymbolKind;
 
 use super::super::{File, Index, Target, Work};
 use super::Value;
+use super::lookups::Asked;
 
 impl<'source> Index<'source> {
     fn python_written_receiver(
@@ -13,7 +14,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Value<'source>> {
         let file = self.files.get(path)?;
-        work.python_lookup(|work| {
+        self.python_once(file, Asked::Receiver(range), work, |work| {
             let value = self.python_name(file, range, work)?;
             self.python_receiver(value, work)
         })

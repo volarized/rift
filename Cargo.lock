@@ -4451,7 +4451,6 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "tempfile",
  "toasty",
  "toasty-core",
@@ -6377,7 +6376,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-python"
 version = "0.25.0+rift.1"
-source = "git+https://github.com/volarized/tree-sitter-python?rev=e1b30d1159e155a8188e27c142053fcbe2565ecc#e1b30d1159e155a8188e27c142053fcbe2565ecc"
+source = "git+https://github.com/volarized/tree-sitter-python?rev=395814d9fe25a41551e71c2013b71c99e5be9c83#395814d9fe25a41551e71c2013b71c99e5be9c83"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -6444,8 +6443,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-yaml"
 version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53c223db85f05e34794f065454843b0668ebc15d240ada63e2b5939f43ce7c97"
+source = "git+https://github.com/volarized/tree-sitter-yaml?rev=1bdc7f35e14a370591fc8eee22f0d357a8a2f0ad#1bdc7f35e14a370591fc8eee22f0d357a8a2f0ad"
 dependencies = [
  "cc",
  "tree-sitter-language",

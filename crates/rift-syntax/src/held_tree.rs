@@ -262,20 +262,76 @@ mod tests {
         random_edits_equal_fresh_parses("src/point.ts", &declarations);
     }
 
+    /// The scanner reads `<` as an element, a type argument or an operator by what is before
+    /// it, and the text of an element up to the next brace or tag.
     #[test]
-    fn random_edits_of_python_equal_fresh_parses() {
+    fn random_edits_of_tsx_equal_fresh_parses() {
         random_edits_equal_fresh_parses(
-            "pkg/point.py",
+            "src/view.tsx",
             &[
-                "def add(left: int, right: int = 1) -> int:\n    \"\"\"Adds é.\"\"\"\n    return left + right\n\n\n",
-                "class Point(Base):\n    x: int = 0\n\n    @property\n    def y(self):\n        if self.x:\n            return f\"{self.x!r} y\"\n        return None\n\n\n",
-                "from .base import Base, other as renamed\n",
-                "try:\n    import fast\nexcept ImportError:\n    fast = None\n",
-                "VALUES = [\n    1,\n    2,\n]\n",
-                "for index in range(3):\n    total = index\n# A comment.\n",
-                "async def read(*names, **options):\n    async with open(names) as file:\n        return [line async for line in file]\n\n\n",
+                "export const View = (props: Props) => <ul className=\"a\">{props.items.map(item => <li key={item}>{`n${item}`} text</li>)}</ul>;\n",
+                "function Row({ name }: { name: string }) {\n  return (\n    <>\n      <b title='x'>é {name} &amp; more</b>\n      <input disabled />\n    </>\n  );\n}\n\n",
+                "const less = 1 < 2, more = (a: number) => a > 1;\n",
+                "export class Panel extends Base<Props> {\n  render() { return <Row.Cell {...this.props} />; }\n}\n\n",
+                "// A comment <b>.\n",
             ],
         );
+    }
+
+    #[test]
+    fn random_edits_of_python_equal_fresh_parses() {
+        let declarations = [
+            "def add(left: int, right: int = 1) -> int:\n    \"\"\"Adds é.\"\"\"\n    return left + right\n\n\n",
+            "class Point(Base):\n    x: int = 0\n\n    @property\n    def y(self):\n        if self.x:\n            return f\"{self.x!r} y\"\n        return None\n\n\n",
+            "from .base import Base, other as renamed\n",
+            "try:\n    import fast\nexcept ImportError:\n    fast = None\n",
+            "VALUES = [\n    1,\n    2,\n]\n",
+            "for index in range(3):\n    total = index\n# A comment.\n",
+            "async def read(*names, **options):\n    async with open(names) as file:\n        return [line async for line in file]\n\n\n",
+        ];
+        random_edits_equal_fresh_parses("pkg/point.py", &declarations);
+        // The scanner measures the indentation after either line end.
+        let windows = declarations.map(|text| text.replace('\n', "\r\n"));
+        random_edits_equal_fresh_parses("pkg/point.py", &windows.each_ref().map(String::as_str));
+    }
+
+    /// Two checkouts share the tree of a path, so each text follows the other's, with more than
+    /// one place edited between them. A byte order mark comes and goes with a text.
+    #[test]
+    fn texts_of_two_checkouts_equal_fresh_parses() {
+        let files = [
+            (
+                "pkg/point.py",
+                [
+                    "class Point:\n    def x(self):\n        return f\"{self}\"\n\nend = 1\n",
+                    "\u{feff}class Line:\n  if True:\n    def x(self):\n        return 1\n\nend = [\n1]\n",
+                ],
+            ),
+            (
+                "src/view.tsx",
+                [
+                    "const a = `x${b}`;\nexport const View = () => <p>{a}</p>;\n",
+                    "\u{feff}const a = /x`/;\nexport const View = () => <p title=\"`\">a</p>;\nf<T>(a);\n",
+                ],
+            ),
+            (
+                "src/lib.rs",
+                [
+                    "const A: &str = r#\"a\"#;\nfn end() {}\n",
+                    "\u{feff}const A: &str = r##\"a\"#\"##;\n/* b /* c */ */\nfn end() { A; }\n",
+                ],
+            ),
+        ];
+        for (path, texts) in files {
+            let path = ProjectPath::new(path).expect("a project path");
+            let extension = path.as_ref().extension().and_then(|name| name.to_str());
+            let provider = registry::provider_for_extension(extension.expect("an extension"))
+                .expect("a shipped provider");
+            let mut held = HeldTree::default();
+            for text in texts.repeat(2) {
+                analyzed_as_fresh(provider, &path, text, &mut held);
+            }
+        }
     }
 
     #[test]

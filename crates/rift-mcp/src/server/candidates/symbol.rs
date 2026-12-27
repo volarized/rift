@@ -77,6 +77,12 @@ impl RiftMcp {
                         crate::server::HistoryRead::Skipped,
                     )
                     .await?;
+                if let Some(held) = self
+                    .project_symbols_before_context(&resolved, &params)
+                    .await
+                {
+                    return Ok(held);
+                }
                 let resolved = self.with_known_dependency_context(resolved, deadline).await;
                 self.symbols_in_publication(&resolved, params, libraries)
                     .await?
@@ -84,6 +90,36 @@ impl RiftMcp {
             Ok(answer)
         }))
         .await
+    }
+
+    /// The candidates `params` names when the project holds each of them and `resolved` still
+    /// awaits its dependency context: such an answer takes nothing from the context, so it
+    /// does not wait for it. `None` leaves the read to one that waits: a symbol the project
+    /// does not hold can be a library's, whose release the context names.
+    async fn project_symbols_before_context(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
+        params: &SymbolsRequest,
+    ) -> Option<Json<SymbolCandidateReads>> {
+        let project = params.context.is_local()
+            && params.source.as_ref().is_none_or(|source| {
+                source.namespace() == rift_protocol::identity::SourceNamespace::Local
+            });
+        let pending = resolved.published.reads.dependency_context_state()
+            == rift_server::DependencyContextState::Pending;
+        if !project || !pending {
+            return None;
+        }
+        let answer = self
+            .symbols_in_publication(resolved, params.clone(), false)
+            .await
+            .ok()?;
+        let held = answer
+            .0
+            .symbols
+            .iter()
+            .all(|entry| entry.pagination.total > 0);
+        held.then_some(answer)
     }
 
     /// Reads the candidates of package or runtime symbols from the one release the request's
@@ -244,7 +280,7 @@ impl RiftMcp {
 
     /// Reads one page of edges as [`Self::read_edges_held`] does, without held evidence.
     #[cfg(test)]
-    async fn read_edges(
+    pub(in crate::server) async fn read_edges(
         &self,
         params: EdgesRequest,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
@@ -299,7 +335,16 @@ impl RiftMcp {
                     crate::server::HistoryRead::Skipped,
                 )
                 .await?;
-            let resolved = self.with_known_dependency_context(resolved, deadline).await;
+            // As in a search: an outgoing edge can lead into a package the context places.
+            // An incoming one waits only for the release of a symbol outside the project.
+            let outgoing = params
+                .directions()
+                .contains(&rift_protocol::read::TraversalDirection::Out);
+            let resolved = if remote || outgoing {
+                self.with_known_dependency_context(resolved, deadline).await
+            } else {
+                resolved
+            };
             if remote {
                 return remote_edges::read(self, &resolved, params, deadline)
                     .await
@@ -353,6 +398,11 @@ impl RiftMcp {
             })
             .await
             .map_err(read_failure)?;
+        let resolved = if owners.is_empty() || resolved.context_pending.is_some() {
+            resolved
+        } else {
+            self.with_known_dependency_context(resolved, deadline).await
+        };
         #[cfg(test)]
         let _ = PUBLICATIONS
             .try_with(|built| built.fetch_add(symbols.len(), std::sync::atomic::Ordering::Relaxed));

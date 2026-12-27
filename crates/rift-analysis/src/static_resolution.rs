@@ -9,6 +9,7 @@ mod javascript_callbacks;
 mod javascript_edges;
 pub(crate) use javascript_edges::commonjs_literal_require;
 mod javascript_exports;
+mod javascript_lookups;
 mod javascript_member_callbacks;
 mod javascript_members;
 mod javascript_modules;
@@ -17,6 +18,7 @@ mod javascript_reexports;
 mod javascript_scopes;
 mod javascript_stages;
 mod javascript_workspaces;
+mod kept_target;
 mod occurrence_rows;
 mod preparation;
 mod python_edges;
@@ -833,7 +835,9 @@ struct Work {
     python_appends: BTreeMap<(usize, ByteRange), Option<PythonAppends>>,
     /// Whether the assignments of one Python attribute are being compared.
     python_comparing: bool,
+    python_reads: python_edges::lookups::Reads,
     javascript_depth: u8,
+    javascript_reads: javascript_lookups::Reads,
 }
 
 impl Work {
@@ -844,7 +848,9 @@ impl Work {
             python_expressions: Vec::new(),
             python_appends: BTreeMap::new(),
             python_comparing: false,
+            python_reads: python_edges::lookups::Reads::default(),
             javascript_depth: 0,
+            javascript_reads: javascript_lookups::Reads::default(),
         }
     }
 
@@ -862,12 +868,25 @@ impl Work {
 
     fn python_lookup<T>(&mut self, lookup: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         const DEPTH_MAX: u8 = 32;
-        if self.python_depth >= DEPTH_MAX {
+        if self.python_depth >= DEPTH_MAX
+            || self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX
+        {
             return None;
         }
+        self.python_reads.run += 1;
         self.python_depth += 1;
         let result = lookup(self);
         self.python_depth -= 1;
+        if self.python_depth == 0 {
+            let is_cut = self.python_reads.run >= python_edges::lookups::LOOKUPS_MAX;
+            // The next lookup does not depend on this one.
+            self.python_reads = python_edges::lookups::Reads::default();
+            // A write of a member that was not read would count as no write of it, so a
+            // lookup that used up its bound finds nothing.
+            if is_cut {
+                return None;
+            }
+        }
         result
     }
 
@@ -881,6 +900,7 @@ impl Work {
     ) -> Option<T> {
         let expression = (file.as_ptr() as usize, range);
         if self.python_expressions.contains(&expression) {
+            self.python_reads.cycles += 1;
             return None;
         }
         self.python_expressions.push(expression);
@@ -1112,6 +1132,9 @@ struct File<'source> {
     /// The Rust implementations around a position, each by its place in the file. Built by
     /// the first lookup; a file nobody looks into has none.
     implementations: OnceLock<EnclosingDefinitions<usize>>,
+    /// The places of the heritage edges in the file, in the order of the declarations the
+    /// edges start at. Built by the first lookup, like `implementations`.
+    heritage: OnceLock<Vec<usize>>,
     /// Rust modules this file's conditional item chains declare, with their admission.
     chain_modules: BTreeMap<&'source str, Option<bool>>,
 }
@@ -1308,6 +1331,7 @@ impl<'source> File<'source> {
             unknown_member_writes: BTreeSet::new(),
             conditions: Conditions::default(),
             implementations: OnceLock::new(),
+            heritage: OnceLock::new(),
             chain_modules: BTreeMap::new(),
         };
         if file.language == Some(ShippedLanguage::Rust) {
@@ -3563,7 +3587,10 @@ impl StaticResolution {
 }
 
 /// Runs `run` for each of `count` positions, on several workers where there are any.
-fn each_position<R: Send>(count: usize, run: impl Fn(usize) -> R + Send + Sync) -> Vec<R> {
+pub(crate) fn each_position<R: Send>(
+    count: usize,
+    run: impl Fn(usize) -> R + Send + Sync,
+) -> Vec<R> {
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::IntoParallelIterator;

@@ -285,29 +285,31 @@ fn report(answer: &mut ContextAnswer, manifest: &ProjectPath, failure: &StaticFi
 
 /// The `pyproject.toml` document, the dependency lists this pass reads and the sources
 /// uv resolves them from.
-#[derive(Deserialize)]
-struct Manifest {
+#[derive(Debug, Deserialize, PartialEq)]
+pub(crate) struct Manifest {
     project: Option<Project>,
     #[serde(default, rename = "dependency-groups")]
     dependency_groups: BTreeMap<String, Vec<GroupEntry>>,
-    tool: Option<Tool>,
+    #[serde(default)]
+    tool: Tool,
 }
 
 /// The `[tool]` table, the one key this pass reads.
-#[derive(Deserialize)]
+#[derive(Debug, Default, Deserialize, PartialEq)]
 struct Tool {
-    uv: Option<UvTool>,
+    #[serde(default)]
+    uv: UvTool,
 }
 
 /// The `[tool.uv]` table, the one key this pass reads.
-#[derive(Deserialize)]
+#[derive(Debug, Default, Deserialize, PartialEq)]
 struct UvTool {
     #[serde(default)]
     sources: BTreeMap<String, Sources>,
 }
 
 /// One `[tool.uv.sources]` value: one source, or several split by marker.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
 enum Sources {
     One(Source),
@@ -315,7 +317,7 @@ enum Sources {
 }
 
 /// One uv source table, the keys naming where the distribution comes from.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 struct Source {
     workspace: Option<bool>,
     path: Option<String>,
@@ -379,7 +381,7 @@ impl Source {
 }
 
 /// The `[project]` table, the two keys this pass reads.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 struct Project {
     name: Option<String>,
     #[serde(default)]
@@ -388,18 +390,12 @@ struct Project {
 
 /// One `[dependency-groups]` element: a PEP 508 requirement, or a table including
 /// another group, whose own elements this pass already reads under that group's key.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
 enum GroupEntry {
     Requirement(String),
-    IncludedGroup(
-        #[expect(
-            dead_code,
-            reason = "the table is matched only to skip it: the group it names is read \
-                      under that group's own key"
-        )]
-        BTreeMap<String, String>,
-    ),
+    /// Matched only to skip it: the group it names is read under that group's own key.
+    IncludedGroup(BTreeMap<String, String>),
 }
 
 impl GroupEntry {
@@ -435,9 +431,9 @@ impl Manifest {
     /// The `[tool.uv.sources]` entries, keyed by normalized distribution name.
     fn sources(&self) -> BTreeMap<String, &Sources> {
         self.tool
+            .uv
+            .sources
             .iter()
-            .filter_map(|tool| tool.uv.as_ref())
-            .flat_map(|uv| uv.sources.iter())
             .map(|(name, sources)| (normalized_name(name), sources))
             .collect()
     }
@@ -445,7 +441,7 @@ impl Manifest {
 
 /// Parses `pyproject.toml` bytes, naming the parser's message when they are not its
 /// document.
-fn parse_manifest(bytes: &[u8]) -> Result<Manifest, StaticFileFailure> {
+pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest, StaticFileFailure> {
     toml::from_slice(bytes).map_err(|error| {
         StaticFileFailure::unparsable(UV_MANIFEST_FILE_NAME, error.message().to_owned())
     })

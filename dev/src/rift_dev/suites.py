@@ -225,12 +225,23 @@ def unit_report() -> None:
 
 
 class TestGroup(StrEnum):
-    """A set of workspace packages one CI test job builds and runs."""
+    """Tests that run together under one time limit: those of its workspace packages.
+
+    The four `overlay` groups run a part of the tests of a package `server` holds, and
+    `server` the rest. `analysis-edits` and `analysis-modules` run a part of the tests of
+    two packages `analysis` holds, and `analysis` the rest.
+    """
 
     MCP = "mcp"
     ANALYSIS = "analysis"
+    ANALYSIS_EDITS = "analysis-edits"
+    ANALYSIS_MODULES = "analysis-modules"
     CLI = "cli"
     SERVER = "server"
+    OVERLAY_RUST_ANGULAR = "overlay-rust-angular"
+    OVERLAY_PYTHON = "overlay-python"
+    OVERLAY_TYPESCRIPT = "overlay-typescript"
+    OVERLAY_MANIFESTS = "overlay-manifests"
 
 
 # `server` holds every workspace package no other group names, so a new crate is
@@ -243,63 +254,179 @@ GROUP_PACKAGES: dict[TestGroup, tuple[str, ...]] = {
     TestGroup.CLI: ("rift", "rift-index"),
 }
 
+# The comparisons of an index laid over another one with a whole build take more than
+# twice the time of the other tests of `server` together. Four groups share them, one
+# with the edits of manifests and three with the others by language, so that no group runs
+# all of them. `server` runs what `OVERLAY_TESTS` leaves out, and `overlay-rust-angular`
+# what the other three leave of it, so a test added or renamed there still runs in exactly
+# one of the five.
+OVERLAY_PACKAGE = "rift-server"
+OVERLAY_TESTS = f"package(={OVERLAY_PACKAGE}) and test(/^overlay_comparison::/)"
+MANIFEST_TESTS = "test(/^overlay_comparison::manifests::/)"
+LANGUAGE_TESTS = f"{OVERLAY_TESTS} and not {MANIFEST_TESTS}"
+# The trees of the large files and of the rows that read alike are Python, and the
+# exports of a function are TypeScript.
+PYTHON_TESTS = "test(/python|large_files|rows_that_read_alike/)"
+TYPESCRIPT_TESTS = "test(/typescript|every_export/)"
+OVERLAY_FILTERS: dict[TestGroup, str] = {
+    TestGroup.OVERLAY_RUST_ANGULAR: f"{LANGUAGE_TESTS} and not {PYTHON_TESTS} and not {TYPESCRIPT_TESTS}",
+    TestGroup.OVERLAY_PYTHON: f"{LANGUAGE_TESTS} and {PYTHON_TESTS}",
+    TestGroup.OVERLAY_TYPESCRIPT: f"{LANGUAGE_TESTS} and {TYPESCRIPT_TESTS} and not {PYTHON_TESTS}",
+    TestGroup.OVERLAY_MANIFESTS: f"{OVERLAY_TESTS} and {MANIFEST_TESTS}",
+}
+
+# The tests that build or parse a tree from nothing after each edit take two thirds of the
+# time of the packages of `analysis`. They are told apart by their module alone, so a test
+# added to one of these modules, or a module added below them, runs in one of the two
+# groups without an edit here: `analysis-modules` has the modules below `CAPTURED_TESTS`,
+# `analysis-edits` the tests of that module itself and `HELD_TREE_TESTS`, and `analysis`
+# every other test.
+CAPTURED_TESTS = "package(=rift-analysis) and test(/^semantic::captured::tests::/)"
+CAPTURED_MODULES = r"test(/^semantic::captured::tests::\w+::/)"
+HELD_TREE_TESTS = "package(=rift-syntax) and test(/^held_tree::/)"
+ANALYSIS_FILTERS: dict[TestGroup, str] = {
+    TestGroup.ANALYSIS_EDITS: f"({CAPTURED_TESTS} and not {CAPTURED_MODULES}) or ({HELD_TREE_TESTS})",
+    TestGroup.ANALYSIS_MODULES: f"{CAPTURED_TESTS} and {CAPTURED_MODULES}",
+}
+
+# The packages of each group that runs a part of their tests, and the filter of every
+# group that shares a package with another one.
+PART_PACKAGES: dict[TestGroup, tuple[str, ...]] = {
+    TestGroup.ANALYSIS_EDITS: ("rift-analysis", "rift-syntax"),
+    TestGroup.ANALYSIS_MODULES: ("rift-analysis",),
+} | {group: (OVERLAY_PACKAGE,) for group in OVERLAY_FILTERS}
+SHARED_FILTERS: dict[TestGroup, str] = {
+    TestGroup.ANALYSIS: f"not (({CAPTURED_TESTS}) or ({HELD_TREE_TESTS}))",
+    **ANALYSIS_FILTERS,
+    TestGroup.SERVER: f"not ({OVERLAY_TESTS})",
+    **OVERLAY_FILTERS,
+}
+
+
+class TestJob(StrEnum):
+    """One CI test job. It builds the packages of its groups once and runs the groups."""
+
+    MCP = "mcp"
+    ANALYSIS = "analysis"
+    CLI = "cli"
+    SERVER = "server"
+    OVERLAY_RUST_ANGULAR = "overlay-rust-angular"
+    OVERLAY_PYTHON_TYPESCRIPT = "overlay-python-typescript"
+    OVERLAY_MANIFESTS = "overlay-manifests"
+
+
+# The groups each job runs, one after another. A group has the time limit of its profile
+# to itself, so a job whose tests outgrow the limit gets a further group, not a further job:
+# the jobs of a run share the runners of the plan.
+JOB_GROUPS: dict[TestJob, tuple[TestGroup, ...]] = {
+    TestJob.MCP: (TestGroup.MCP,),
+    TestJob.ANALYSIS: (
+        TestGroup.ANALYSIS,
+        TestGroup.ANALYSIS_EDITS,
+        TestGroup.ANALYSIS_MODULES,
+    ),
+    TestJob.CLI: (TestGroup.CLI,),
+    TestJob.SERVER: (TestGroup.SERVER,),
+    TestJob.OVERLAY_RUST_ANGULAR: (TestGroup.OVERLAY_RUST_ANGULAR,),
+    TestJob.OVERLAY_PYTHON_TYPESCRIPT: (
+        TestGroup.OVERLAY_PYTHON,
+        TestGroup.OVERLAY_TYPESCRIPT,
+    ),
+    TestJob.OVERLAY_MANIFESTS: (TestGroup.OVERLAY_MANIFESTS,),
+}
+
 
 def group_packages(group: TestGroup, workspace: Sequence[str]) -> list[str]:
     """The packages `group` holds among the `workspace` package names.
 
-    >>> workspace = ["rift", "rift-analysis", "rift-index", "rift-mcp", "rift-ranking", "rift-search", "rift-syntax", "xtask"]
+    >>> workspace = ["rift", "rift-analysis", "rift-index", "rift-mcp", "rift-ranking", "rift-search", "rift-server", "rift-syntax", "xtask"]
     >>> [group_packages(group, workspace) for group in TestGroup]
-    [['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift', 'rift-index'], ['xtask']]
+    [['rift-mcp'], ['rift-analysis', 'rift-syntax', 'rift-search', 'rift-ranking'], ['rift-analysis', 'rift-syntax'], ['rift-analysis'], ['rift', 'rift-index'], ['rift-server', 'xtask'], ['rift-server'], ['rift-server'], ['rift-server'], ['rift-server']]
     >>> group_packages(TestGroup.CLI, ["rift-mcp"])
     Traceback (most recent call last):
     ...
-    ValueError: test groups name packages outside the workspace: rift, rift-analysis, rift-index, rift-ranking, rift-search, rift-syntax
+    ValueError: test groups name packages outside the workspace: rift, rift-analysis, rift-index, rift-ranking, rift-search, rift-server, rift-syntax
     """
     named = [package for packages in GROUP_PACKAGES.values() for package in packages]
-    unknown = sorted(set(named) - set(workspace))
+    unknown = sorted({*named, OVERLAY_PACKAGE} - set(workspace))
     if unknown:
         raise ValueError(
             f"test groups name packages outside the workspace: {', '.join(unknown)}"
         )
     if group is TestGroup.SERVER:
         return sorted(set(workspace) - set(named))
-    return list(GROUP_PACKAGES[group])
+    return list(PART_PACKAGES.get(group) or GROUP_PACKAGES[group])
 
 
-def group_selection(group: TestGroup) -> list[str]:
-    """Cargo's `-p` selection of `group`, with every target and feature."""
+def group_filter(group: TestGroup) -> list[str]:
+    """The nextest arguments that select `group`'s tests among those of its packages.
+
+    >>> group_filter(TestGroup.CLI)
+    []
+    >>> group_filter(TestGroup.SERVER) == ["-E", f"not ({OVERLAY_TESTS})"]
+    True
+    """
+    if group in SHARED_FILTERS:
+        return ["-E", SHARED_FILTERS[group]]
+    return []
+
+
+def group_selection(
+    group: TestGroup, built: Sequence[TestGroup] | None = None
+) -> list[str]:
+    """The arguments that build packages, every target and feature, and run `group`'s tests.
+
+    They build the packages of the groups in `built`, else those of `group`. The groups of
+    a job name the same packages, so Cargo builds in the first run what all of them need.
+    """
     metadata = json.loads(
         CargoCommand(
             "metadata", "--no-deps", "--format-version", "1", "--locked"
         ).output()
     )
     workspace = [package["name"] for package in metadata["packages"]]
-    selection = [
-        argument
-        for package in group_packages(group, workspace)
-        for argument in ("-p", package)
+    packages = dict.fromkeys(
+        package
+        for member in built or (group,)
+        for package in group_packages(member, workspace)
+    )
+    selection = [argument for package in packages for argument in ("-p", package)]
+    return [
+        *selection,
+        "--all-targets",
+        "--all-features",
+        "--locked",
+        *group_filter(group),
     ]
-    return [*selection, "--all-targets", "--all-features", "--locked"]
 
 
-def group_unit(group: TestGroup, lcov: Path | None) -> None:
-    """Run `group`'s unit tests, under coverage when `lcov` names where the report goes.
+def job_unit(job: TestJob, lcov: Path | None) -> None:
+    """Run the unit tests of each of `job`'s groups from one build, as `groups_unit` does."""
+    groups_unit(JOB_GROUPS[job], lcov)
 
-    The build writes Cargo's timing report, which CI keeps with the test results.
+
+def groups_unit(groups: Sequence[TestGroup], lcov: Path | None) -> None:
+    """Run the unit tests of `groups` one group after another.
+
+    A group runs whether or not the one before it passed, and the first failure is raised
+    after the last group. With `lcov` the tests run under coverage, and once every group
+    passed one report of all of them goes there.
     """
-    run = [
-        *group_selection(group),
-        "--timings",
-        "--profile",
-        os.environ.get("NEXTEST_PROFILE", "ci"),
-        "--no-tests",
-        "fail",
-    ]
+    if lcov is not None:
+        coverage_clean()
+    failures: dict[TestGroup, Exception] = {}
+    for group in groups:
+        print(f"test group {group}", flush=True)
+        try:
+            group_run(group, groups, coverage=lcov is not None)
+        except Exception as failure:  # noqa: BLE001 - raised after the last group.
+            print(f"test group {group} failed: {failure}", flush=True)
+            failures[group] = failure
+    if failures:
+        print(f"failed test groups: {', '.join(failures)}", flush=True)
+        raise next(iter(failures.values()))
     if lcov is None:
-        nextest_run.run(CargoCommand("nextest", "run", *run))
         return
-    coverage_clean()
-    nextest_run.run(coverage_command("nextest", "--no-report", *run))
     coverage_report(
         [
             "--ignore-filename-regex",
@@ -311,10 +438,42 @@ def group_unit(group: TestGroup, lcov: Path | None) -> None:
     )
 
 
+def group_run(group: TestGroup, built: Sequence[TestGroup], *, coverage: bool) -> None:
+    """Run `group`'s unit tests and keep their results as `<group>.junit.xml`.
+
+    Nextest writes each run's results to one path of the profile, where the next group of
+    the job would replace them. The build writes Cargo's timing report, which CI keeps
+    with the test results.
+    """
+    profile = os.environ.get("NEXTEST_PROFILE", "ci")
+    written = REPOSITORY / "target/nextest" / profile / "junit.xml"
+    kept = written.with_name(f"{group}.junit.xml")
+    for earlier in (written, kept):
+        earlier.unlink(missing_ok=True)
+    run = [
+        *group_selection(group, built),
+        "--timings",
+        "--profile",
+        profile,
+        "--no-tests",
+        "fail",
+    ]
+    command = (
+        coverage_command("nextest", "--no-report", *run)
+        if coverage
+        else CargoCommand("nextest", "run", *run)
+    )
+    try:
+        nextest_run.run(command)
+    finally:
+        if written.is_file():
+            written.replace(kept)
+
+
 def group_live(group: TestGroup, *, coverage: bool) -> None:
     """Run `group`'s live suites from the build its unit tests used.
 
-    `coverage` names the instrumented build `group_unit` made with a report path, so
+    `coverage` names the instrumented build `groups_unit` made with a report path, so
     no test binary compiles twice; that report is written before these suites
     run, so they add no coverage.
     """

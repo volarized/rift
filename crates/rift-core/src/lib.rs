@@ -29,7 +29,10 @@ pub use identity::{
 };
 pub use limits::{BudgetExhausted, LoopBudget};
 pub use name::is_canonical_ascii_name;
-pub use path::{PathKind, PathViolation, ProjectPath, SourcePath, without_verbatim_prefix};
+pub use path::{
+    PathKind, PathViolation, ProjectPath, SourcePath, is_ignored_workspace_name,
+    without_verbatim_prefix,
+};
 #[cfg(unix)]
 pub use rift_protocol::file_identity::UnixStatus;
 pub use rift_protocol::file_identity::{FileIdentity, FileStat, GitBlobId};

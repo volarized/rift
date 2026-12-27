@@ -798,6 +798,7 @@ use rift_syntax::DocumentPlacement;
 
 mod external_owners;
 mod javascript_values;
+mod lookup_bounds;
 mod python_aliases;
 mod python_ancestry;
 mod python_callees;
@@ -6802,6 +6803,32 @@ fn the_implementation_of_a_member_is_found_without_the_others() {
     };
     let (small, large) = (prepare(200), prepare(800));
     assert!(large < small * 6, "{large} is not in proportion to {small}");
+}
+
+#[test]
+fn the_traits_of_an_implementation_are_found_as_by_a_scan_of_all() {
+    let mut source = "pub struct Item<T>(T);\npub trait Read<T> { fn read(&self); }\n".to_owned();
+    for block in 0..20 {
+        writeln!(
+            source,
+            "impl Item<[u8; {block}]> {{ fn m{block}(&self) {{ \
+             impl Read<[u8; {block}]> for Item<[i8; {block}]> {{ fn read(&self) {{}} }} }} }}"
+        )
+        .expect("source");
+    }
+    with_rust_file(&source, &|file, _| {
+        let implementations = file.facts.inherent_impls();
+        assert_eq!(implementations.len(), 40);
+        let mut found = 0;
+        for implementation in implementations {
+            let from = implementation.type_path;
+            let edges = file.facts.heritage_edges().iter();
+            let scanned: Vec<_> = edges.filter(|edge| edge.from == from).collect();
+            assert_eq!(file.heritage_from(from).collect::<Vec<_>>(), scanned);
+            found += scanned.len();
+        }
+        assert_eq!(found, 20);
+    });
 }
 
 #[test]

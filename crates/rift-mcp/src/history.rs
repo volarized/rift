@@ -81,9 +81,10 @@ impl FillBounds {
 
 /// The derivation revision one store file is keyed on: what decides the
 /// lexical rows - the analyzer revision, corpus shape, and index-owned tables -
-/// beside the strategy and the releases it selects, since
-/// a commit analyzed under one strategy is compared with another commit than
-/// under the other.
+/// beside the `[source]` table, since a stored commit is not analyzed again and
+/// holds the files that table admitted, and beside the strategy and the releases
+/// it selects, since a commit analyzed under one strategy is compared with
+/// another commit than under the other.
 pub(crate) fn store_revision(
     analyzer_revision: &str,
     configuration: &ConfigurationState,
@@ -91,6 +92,7 @@ pub(crate) fn store_revision(
     let history = configuration.history_configuration();
     serde_json::json!([
         derivation_revision(analyzer_revision, configuration),
+        configuration.source_configuration(),
         history.strategy,
         history.releases,
     ])
