@@ -482,7 +482,7 @@ impl WorkspaceIndex {
                 Arc::clone(&language),
                 text_inclusion.clone(),
                 (cache.clone(), lineage.clone(), proof.clone()),
-                (previous, cancelled),
+                (previous, super::SnapshotDocumentation::Collected, cancelled),
             )?;
             Ok::<_, RiftError>((index, removed, reads))
         };
@@ -1063,7 +1063,11 @@ impl WorkspaceIndex {
                 self.lineage.clone(),
                 self.read_proof.clone(),
             ),
-            (base.as_deref(), cancelled),
+            (
+                base.as_deref(),
+                super::SnapshotDocumentation::Collected,
+                cancelled,
+            ),
         )?;
         folded.revision = self.revision;
         Ok(folded)

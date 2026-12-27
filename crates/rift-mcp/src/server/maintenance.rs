@@ -119,9 +119,9 @@ async fn report_files(
 
 /// The one `DocumentationWritten` step of a sync.
 ///
-/// The step names the pages of the sync's own publication: the publication of the pages
-/// its preparation read ahead of the sources, or the publication the sync hands its write
-/// for, whichever comes first. A sync that fails before either reports no step.
+/// The step names the sync's own pages: the ones its preparation read ahead of the sources,
+/// or the ones of the publication the sync hands its write for, whichever comes first. A
+/// sync that fails before either reports no step.
 #[derive(Debug, Default)]
 pub(super) struct PagesReport {
     reported: OnceLock<u64>,
@@ -140,7 +140,11 @@ impl PagesReport {
             .index()
             .sources
             .len();
-        let pages = u64::try_from(sources).unwrap_or(u64::MAX);
+        self.report_count(u64::try_from(sources).unwrap_or(u64::MAX), progress);
+    }
+
+    /// Reports `pages`, unless the sync already reported its pages.
+    fn report_count(&self, pages: u64, progress: &(impl Fn(IndexProgress) + Sync)) {
         if self.reported.set(pages).is_ok() {
             progress(IndexProgress::DocumentationWritten { pages });
         }
@@ -152,9 +156,9 @@ impl PagesReport {
     }
 }
 
-/// Reports the pages once the publication in `state` holds the pages a preparation read
-/// ahead of the sources, read every [`COUNT_INTERVAL`] beside the source step. Only a sync
-/// that runs its own preparation watches: a served sync's publication holds no such pages.
+/// Reports the pages once the preparation in `state` read them ahead of the sources, looked
+/// at every [`COUNT_INTERVAL`] beside the source step. Only a sync that runs its own
+/// preparation watches.
 async fn watch_pages(
     state: &RwLock<IndexState>,
     report: &PagesReport,
@@ -164,8 +168,12 @@ async fn watch_pages(
     loop {
         ticks.tick().await;
         let (current, _) = state.read().await.snapshot();
-        if current.reads.documentation_phase() == rift_index::DocumentationPhase::Pages {
-            report.report(&current, progress);
+        let counted = current
+            .preparation
+            .as_ref()
+            .and_then(|preparation| preparation.progress.pages());
+        if let Some(pages) = counted {
+            report.report_count(pages, progress);
         }
     }
 }
@@ -448,8 +456,17 @@ pub(crate) async fn sync_workspace(
     let work = async {
         let counted = Arc::new(std::sync::Mutex::new(Counted::default()));
         let watch = watch_published(&state, &counted);
+        let (preparing, _) = state.read().await.snapshot();
         prepare_initial_workspace(&assembled.context).await?;
         drop(watch);
+        // A preparation shorter than the interval of `watch_pages` still names its own count.
+        if let Some(read) = preparing
+            .preparation
+            .as_ref()
+            .and_then(|preparation| preparation.progress.pages())
+        {
+            pages.report_count(read, &report);
+        }
         let (published, _) = state.read().await.snapshot();
         if published.preparation.is_some() {
             return Err(unavailable(

@@ -861,14 +861,22 @@ mod tests {
 
     use rift_core::ProjectPath;
     use rift_history::fixture::{commit_all, commit_settled, git, init};
-    use rift_index::{ChangeSet, WorkspaceIndex};
+    use rift_index::repository_generation::RepositoryLexicalBounds;
+    use rift_index::{ChangeSet, LexicalIndexLimits, WorkspaceIndex};
+    use rift_ranking::{BodyTerms, ParsedQuery, QueryPhase};
+    use rift_search::SearchIndex;
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::validation::tests::initial_preparation_context;
+    use crate::blocking::{CollectionLane, WorkerLanes};
+    use crate::validation::tests::{
+        commit_state_within_bound, initial_preparation_context, owed_within_bound,
+        running_within_bound, stable_candidate,
+    };
     use crate::validation::{
-        CaptureWorkspace, IndexSupervisorContext, RebuildOutcome, RebuildRequest,
-        WorkspaceCandidate, build_workspace_candidate, compare_commits, prepare_initial_workspace,
+        CaptureWorkspace, IndexSupervisorContext, LexicalCommitState, LexicalLane,
+        PublishedWorkspace, RebuildOutcome, RebuildRequest, WorkspaceCandidate,
+        build_workspace_candidate, compare_commits, derivation_revision, prepare_initial_workspace,
         rebuild_workspace,
     };
 
@@ -1314,6 +1322,286 @@ mod tests {
         }
         let base = first.text_file(&path).ok_or("the file is indexed")?;
         assert_eq!(base.content(), committed, "the shared index is unchanged");
+        Ok(())
+    }
+
+    /// Removes `path` from the checkout and publishes that edit.
+    async fn remove(context: &IndexSupervisorContext, path: &str) -> TestResult {
+        std::fs::remove_file(context.root.join(path))?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new(path)?])?;
+        assert_eq!(
+            rebuilt(context, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        Ok(())
+    }
+
+    /// [`Checkouts`] that write the search store they share, each through a lane of its own
+    /// that runs one write at a time.
+    struct WritingCheckouts {
+        checkouts: Checkouts,
+        /// The one permit of each lane's writes. A case that holds it keeps the running write
+        /// from its rows.
+        permits: [CollectionLane; 2],
+        _stores: tempfile::TempDir,
+    }
+
+    impl WritingCheckouts {
+        /// Both checkouts prepared, with their first publication written. A write fails once it
+        /// waited `queue_timeout_ms` for its permit.
+        async fn prepared(queue_timeout_ms: u64) -> TestResult<Self> {
+            let mut checkouts = Checkouts::served()?;
+            let stores = tempfile::tempdir()?;
+            let mut permits = Vec::new();
+            for (name, context) in [
+                ("main", &mut checkouts.main),
+                ("linked", &mut checkouts.linked),
+            ] {
+                let directory = stores.path().join(name);
+                std::fs::create_dir(&directory)?;
+                let index = SearchIndex::open(&directory, LexicalIndexLimits::default()).await?;
+                let collection = WorkerLanes::isolated(1, queue_timeout_ms).collection;
+                context.lexical = Some(LexicalLane::spawn(
+                    Arc::new(index),
+                    collection.clone(),
+                    context.validation.cancellation.clone(),
+                    Arc::from(rift_analysis::analyzer_revision().0),
+                ));
+                permits.push(collection);
+            }
+            for context in [&checkouts.main, &checkouts.linked] {
+                prepare_initial_workspace(context).await?;
+                assert_store_holds_a_whole_build(context, &["wide", "extra9"], &["maple"]).await?;
+            }
+            Ok(Self {
+                checkouts,
+                permits: permits
+                    .try_into()
+                    .map_err(|_| "each checkout has one lane")?,
+                _stores: stores,
+            })
+        }
+
+        /// Each checkout with the permit of its writes.
+        fn each(&self) -> [(&IndexSupervisorContext, &CollectionLane); 2] {
+            let [main, linked] = &self.permits;
+            [
+                (&self.checkouts.main, main),
+                (&self.checkouts.linked, linked),
+            ]
+        }
+    }
+
+    fn lane_of(context: &IndexSupervisorContext) -> TestResult<&LexicalLane> {
+        Ok(context.lexical.as_ref().ok_or("the checkout writes")?)
+    }
+
+    /// The revision of the tree the checkout publishes now.
+    async fn published_revision(context: &IndexSupervisorContext) -> String {
+        let current = Arc::clone(&context.published.read().await.current);
+        current.reads.tree_revision().to_owned()
+    }
+
+    /// The names the edits below declare or remove, words every file holds, and a phrase.
+    const SEARCHED: &[&str] = &[
+        "alder",
+        "aspen",
+        "birch",
+        "elder",
+        "extra",
+        "extra0",
+        "extra1",
+        "extra9",
+        "fresh",
+        "lib",
+        "maple",
+        "wide",
+        "willow",
+        "pub fn",
+        "\"pub fn\"",
+    ];
+
+    /// For each searched word, the rows of a precise and of a broad query and the file rows.
+    type WrittenRows = BTreeMap<&'static str, [Vec<String>; 3]>;
+
+    /// What the shared store holds under `policy` for the tree `published` serves: for each
+    /// word of [`SEARCHED`] the rows of a precise and of a broad query, best first, and the
+    /// file rows that hold it.
+    fn stored_rows(published: &PublishedWorkspace, policy: &str) -> TestResult<WrittenRows> {
+        let view = published
+            .reads
+            .repository_generation(policy)?
+            .ok_or("the shared store holds the published revision")?;
+        let mut rows = BTreeMap::new();
+        for word in SEARCHED {
+            let query = ParsedQuery::parse(word)?;
+            let ranked = |phase| -> TestResult<Vec<String>> {
+                let input = view.search_lexical(&query, phase, None)?.into_input();
+                Ok(input.order().iter().map(|row| format!("{row:?}")).collect())
+            };
+            let frequencies = view.lexical_frequencies(&BodyTerms::of(&query))?;
+            rows.insert(
+                *word,
+                [
+                    ranked(QueryPhase::Precise)?,
+                    ranked(QueryPhase::Broad)?,
+                    vec![format!("{frequencies:?}")],
+                ],
+            );
+        }
+        Ok(rows)
+    }
+
+    /// The rows the lane wrote for `published`, then those written from a build of every file
+    /// at `root`, under a policy of its own.
+    fn written_and_built(
+        root: &Path,
+        published: &PublishedWorkspace,
+    ) -> TestResult<[WrittenRows; 2]> {
+        const BUILT: &str = "built whole";
+        let analyzer = rift_analysis::analyzer_revision().0;
+        let followed = derivation_revision(&analyzer, &published.configuration);
+        let whole = stable_candidate(root, 0)?;
+        let bounds = RepositoryLexicalBounds {
+            unit_bytes_max: usize::try_from(LexicalIndexLimits::default().unit_bytes_max())?,
+        };
+        let visibility = whole.configuration.source_visibility();
+        assert!(whole.reads.publish_repository_generation(
+            BUILT,
+            bounds,
+            true,
+            None,
+            (&visibility, 1),
+            &|| false
+        )?);
+        Ok([
+            stored_rows(published, &followed)?,
+            stored_rows(&whole, BUILT)?,
+        ])
+    }
+
+    /// Waits for the write of the tree `context` publishes, then asserts that the shared store
+    /// holds the rows a whole build of the same files writes: some for each word of `found`,
+    /// and none for one of `gone`.
+    async fn assert_store_holds_a_whole_build(
+        context: &IndexSupervisorContext,
+        found: &[&str],
+        gone: &[&str],
+    ) -> TestResult {
+        let published = Arc::clone(&context.published.read().await.current);
+        let revision = published.reads.tree_revision();
+        let settled = LexicalCommitState::Settled;
+        commit_state_within_bound(lane_of(context)?, revision, settled).await?;
+        let root = context.root.clone();
+        let [written, built] = tokio::task::spawn_blocking(move || {
+            written_and_built(&root, &published).map_err(|error| error.to_string())
+        })
+        .await??;
+        assert_eq!(written, built, "{}", context.root.display());
+        for (words, is_found) in [(found, true), (gone, false)] {
+            for word in words {
+                let [precise, ..] = written.get(word).ok_or("the word is searched")?;
+                assert_eq!(!precise.is_empty(), is_found, "{word}: {precise:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Edits published while a write runs merge into one write behind it: a file changed again,
+    /// a removed file, one removed and written anew, and a new file written twice. The store
+    /// then holds the last text of each, for the checkout that made them and for the other.
+    #[tokio::test]
+    async fn edits_merged_behind_a_running_write_store_their_last_text() -> TestResult {
+        let writing = WritingCheckouts::prepared(60_000).await?;
+        let found = ["birch", "aspen", "elder", "willow"];
+        let gone = ["maple", "alder", "extra9"];
+        for (context, permits) in writing.each() {
+            let running = permits
+                .admit("a held write", &CancellationToken::new())
+                .await?;
+            edit(context, "wide.rs", "pub fn maple() {}\n").await?;
+            let first = published_revision(context).await;
+            running_within_bound(lane_of(context)?, &first).await?;
+
+            edit(context, "extra0.rs", "pub fn birch() {}\n").await?;
+            remove(context, "extra1.rs").await?;
+            edit(context, "extra1.rs", "pub fn aspen() {}\n").await?;
+            remove(context, "extra9.rs").await?;
+            edit(context, "fresh.rs", "pub fn alder() {}\n").await?;
+            edit(context, "fresh.rs", "pub fn elder() {}\n").await?;
+            edit(context, "wide.rs", "pub fn willow() {}\n").await?;
+            assert_eq!(
+                lane_of(context)?.commit_state(&first),
+                LexicalCommitState::Committing,
+                "the first write still runs"
+            );
+            drop(running);
+            assert_store_holds_a_whole_build(context, &found, &gone).await?;
+        }
+        let main = &writing.checkouts.main;
+        assert_store_holds_a_whole_build(main, &found, &gone).await
+    }
+
+    /// A checkout takes another base between two edits, while the write of the first one runs:
+    /// the main checkout the fold of its own edits, the worktree the publication of a commit.
+    /// Neither moves a file, so the second edit is stored over the first.
+    #[tokio::test]
+    async fn an_edit_over_another_base_is_stored_over_the_one_before() -> TestResult {
+        let writing = WritingCheckouts::prepared(60_000).await?;
+        let [(main, main_permits), (linked, linked_permits)] = writing.each();
+        let running = main_permits
+            .admit("a held write", &CancellationToken::new())
+            .await?;
+        edit(main, "wide.rs", "pub fn maple() {}\n").await?;
+        running_within_bound(lane_of(main)?, &published_revision(main).await).await?;
+        fold(main).await?;
+        assert_eq!(
+            rebuilt(main, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        assert!(held(main).await.base().is_none(), "main holds its fold");
+        edit(main, "extra0.rs", "pub fn birch() {}\n").await?;
+        drop(running);
+        assert_store_holds_a_whole_build(main, &["maple", "birch"], &["aspen"]).await?;
+
+        let running = linked_permits
+            .admit("a held write", &CancellationToken::new())
+            .await?;
+        edit(linked, "wide.rs", "pub fn aspen() {}\n").await?;
+        running_within_bound(lane_of(linked)?, &published_revision(linked).await).await?;
+        std::fs::write(main.root.join("fresh.rs"), "pub fn fresh() {}\n")?;
+        commit_all(&main.root, "main moves");
+        main.validation.observe_whole_workspace()?;
+        assert_rebases_onto_the_complete_publication(main, linked).await?;
+        edit(linked, "extra0.rs", "pub fn elder() {}\n").await?;
+        drop(running);
+        let gone = ["maple", "birch", "fresh"];
+        assert_store_holds_a_whole_build(linked, &["aspen", "elder"], &gone).await?;
+        assert_store_holds_a_whole_build(main, &["maple", "birch", "fresh"], &["elder"]).await
+    }
+
+    /// Two writes fail, one of them of a removed file. The write of the next edit stores what
+    /// they left out.
+    #[tokio::test]
+    async fn the_write_after_failed_ones_stores_their_edits() -> TestResult {
+        let writing = WritingCheckouts::prepared(200).await?;
+        for (context, permits) in writing.each() {
+            let lane = lane_of(context)?;
+            let running = permits
+                .admit("a held write", &CancellationToken::new())
+                .await?;
+            edit(context, "wide.rs", "pub fn maple() {}\n").await?;
+            owed_within_bound(lane, &published_revision(context).await).await?;
+            remove(context, "extra9.rs").await?;
+            owed_within_bound(lane, &published_revision(context).await).await?;
+            drop(running);
+
+            edit(context, "extra0.rs", "pub fn birch() {}\n").await?;
+            assert_store_holds_a_whole_build(context, &["maple", "birch"], &["extra9"]).await?;
+            assert!(!lane.owes_whole());
+        }
         Ok(())
     }
 

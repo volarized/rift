@@ -102,12 +102,15 @@ impl RiftMcp {
         params: &EdgesParams,
     ) -> Result<EdgesToolResult, super::super::ToolFailure> {
         accept_paging(params)?;
-        self.under_one_deadline(Box::pin(self.edges_in_deadline(request, params)))
-            .await
+        self.answered_from_one_tree("edges", || {
+            Box::pin(self.edges_in_deadline(request.clone(), params))
+        })
+        .await
+        .and_then(crate::server::MovedTree::refuse)
     }
 
-    /// The body of [`Self::edges_answer`], run under the one deadline every read of the
-    /// request shares.
+    /// The body of [`Self::edges_answer`], run under the one deadline and over the one
+    /// publication every read of the request shares.
     async fn edges_in_deadline(
         &self,
         request: EdgesRequest,

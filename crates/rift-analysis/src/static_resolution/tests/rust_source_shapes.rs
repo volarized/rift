@@ -616,6 +616,165 @@ fn rust_type_arguments_select_methods_by_a_prelude_name_and_its_standard_path() 
     );
 }
 
+/// Two implementations take the `Item` of two packages. The import paths choose between them.
+#[test]
+fn rust_type_arguments_tell_equal_names_of_two_packages_apart() {
+    const SITE: &str = "crate::Holder::<Item>::make()";
+    const ONE: &str = "pub fn make() -> u8 { 1 }";
+    const TWO: &str = "pub fn make() -> u8 { 2 }";
+    const RENAMED: &str =
+        "use two::Item as Other; impl crate::Holder<Other> { pub fn make() -> u8 { 2 } }";
+    const ALIKE: &str = "use two::Item; impl crate::Holder<Item> { pub fn make() -> u8 { 2 } }";
+    let cases: [(&str, &str, &[&str]); 13] = [
+        (RENAMED, "use one::Item;", &[ONE]),
+        (RENAMED, "use two::Item;", &[TWO]),
+        (RENAMED, "use one::*;", &[ONE]),
+        (RENAMED, "use two::*;", &[TWO]),
+        (RENAMED, "use crate::named::Item;", &[TWO]),
+        // `facade` can export the type of `one`, and no other header writes the name.
+        (RENAMED, "use facade::Item;", &[ONE]),
+        (RENAMED, "use one::*; use two::*;", &[ONE]),
+        (ALIKE, "use one::Item;", &[ONE]),
+        (ALIKE, "use two::Item;", &[TWO]),
+        (ALIKE, "use two::*;", &[TWO]),
+        (ALIKE, "use crate::named::Item;", &[TWO]),
+        // Both headers write the name, and no path tells which one is meant.
+        (ALIKE, "use facade::Item;", &[]),
+        (ALIKE, "use one::*; use two::*;", &[]),
+    ];
+    for (second, uses, expected) in cases {
+        let source = format!(
+            "pub struct Holder<T>(pub T);\n\
+             mod named {{ pub use two::Item; }}\n\
+             mod a {{ use one::Item; impl crate::Holder<Item> {{ {ONE} }} }}\n\
+             mod b {{ {second} }}\n\
+             mod c {{ {uses} pub fn run() -> u8 {{ {SITE} }} }}\n"
+        );
+        let result = rust(&source);
+        let called = called_declarations(&result, &source, SITE);
+        assert_eq!(called, expected, "{second} {uses}");
+    }
+}
+
+/// One implementation alone writes the name, so an unknown or another path loses no call.
+#[test]
+fn rust_type_arguments_written_alike_keep_the_one_implementation() {
+    const SITE: &str = "crate::Holder::<Item>::make()";
+    for (header, site) in [
+        ("use one::*;", "use super::*;"),
+        ("use one::Item;", "use super::*;"),
+        ("use one::*;", "use one::Item;"),
+        ("use one::Item;", "use facade::Item;"),
+        ("use facade::prelude::*;", "use one::Item;"),
+    ] {
+        let source = format!(
+            "pub struct Holder<T>(pub T);\n\
+             impl Holder<u8> {{ pub fn make() -> u8 {{ 8 }} }}\n\
+             mod a {{\n\
+             {header}\n\
+             impl crate::Holder<Item> {{ pub fn make() -> u8 {{ 1 }} }}\n\
+             mod tests {{ {site} pub fn run() -> u8 {{ {SITE} }} }}\n\
+             }}\n"
+        );
+        let result = rust(&source);
+        assert_eq!(
+            called_declarations(&result, &source, SITE),
+            ["pub fn make() -> u8 { 1 }"],
+            "{header} {site}"
+        );
+    }
+}
+
+#[test]
+fn rust_trait_cast_arguments_tell_equal_names_of_two_packages_apart() {
+    const SITE: &str = "<crate::Holder as crate::Tr<Item>>::m(x)";
+    for (uses, expected) in [
+        ("use one::Item;", "fn m(&self) -> u8 { 1 }"),
+        ("use two::Item;", "fn m(&self) -> u8 { 2 }"),
+    ] {
+        let source = format!(
+            "pub trait Tr<T> {{ fn m(&self) -> u8; }}\n\
+             pub struct Holder;\n\
+             mod a {{ use one::Item; impl crate::Tr<Item> for crate::Holder {{ fn m(&self) -> u8 {{ 1 }} }} }}\n\
+             mod b {{ use two::Item; impl crate::Tr<Item> for crate::Holder {{ fn m(&self) -> u8 {{ 2 }} }} }}\n\
+             mod c {{ {uses} pub fn run(x: &crate::Holder) -> u8 {{ {SITE} }} }}\n"
+        );
+        let result = rust(&source);
+        assert_eq!(
+            called_declarations(&result, &source, SITE),
+            [expected],
+            "{uses}"
+        );
+    }
+}
+
+/// The implementation for `Holder<u8>` writes the trait by the path of the call, and the one
+/// for the type of the call writes it alike.
+#[test]
+fn rust_trait_cast_paths_choose_only_among_implementations_for_the_self_type() {
+    for (site, call) in [
+        (
+            "<crate::Holder<u16> as crate::Tr<Item>>::m(x)",
+            "pub fn run(x: &crate::Holder<u16>) -> u8 { SITE }",
+        ),
+        (
+            "<Self as crate::Tr<Item>>::m(self)",
+            "impl crate::Holder<u16> { pub fn run(&self) -> u8 { SITE } }",
+        ),
+    ] {
+        let source = format!(
+            "pub trait Tr<T> {{ fn m(&self) -> u8; }}\n\
+             pub struct Holder<T>(pub T);\n\
+             mod a {{ impl crate::Tr<one::Item> for crate::Holder<u8> {{ fn m(&self) -> u8 {{ 1 }} }} }}\n\
+             mod b {{ use facade::Item; impl crate::Tr<Item> for crate::Holder<u16> {{ fn m(&self) -> u8 {{ 2 }} }} }}\n\
+             mod c {{ use one::Item; {} }}\n",
+            call.replace("SITE", site)
+        );
+        let result = rust(&source);
+        assert_eq!(
+            called_declarations(&result, &source, site),
+            ["fn m(&self) -> u8 { 2 }"],
+            "{site}"
+        );
+    }
+}
+
+/// A header can name the other type through an alias, which writes no arguments.
+#[test]
+fn rust_trait_cast_paths_see_the_arguments_behind_an_alias() {
+    const SITE: &str = "<crate::Holder<u16> as crate::Tr<Item>>::m(x)";
+    let source = format!(
+        "pub trait Tr<T> {{ fn m(&self) -> u8; }}\n\
+         pub struct Holder<T>(pub T);\n\
+         pub type Small = Holder<u8>;\n\
+         mod a {{ impl crate::Tr<one::Item> for crate::Small {{ fn m(&self) -> u8 {{ 1 }} }} }}\n\
+         mod b {{ use facade::Item; impl crate::Tr<Item> for crate::Holder<u16> {{ fn m(&self) -> u8 {{ 2 }} }} }}\n\
+         mod c {{ use one::Item; pub fn run(x: &crate::Holder<u16>) -> u8 {{ {SITE} }} }}\n"
+    );
+    let result = rust(&source);
+    assert_eq!(
+        called_declarations(&result, &source, SITE),
+        ["fn m(&self) -> u8 { 2 }"]
+    );
+}
+
+/// A glob import gives neither a keyword nor a primitive type nor an associated type.
+#[test]
+fn rust_type_arguments_match_words_a_glob_import_does_not_give() {
+    const SITE: &str = "crate::Holder::<dyn Iterator<Item = u8>>::make()";
+    let source = format!(
+        "pub struct Holder<T: ?Sized>(pub T);\n\
+         impl Holder<dyn Iterator<Item = u8>> {{ pub fn make() -> u8 {{ 1 }} }}\n\
+         impl Holder<u16> {{ pub fn make() -> u8 {{ 2 }} }}\n\
+         mod user {{ use one::*; pub fn run() -> u8 {{ {SITE} }} }}\n"
+    );
+    let result = rust(&source);
+    assert_eq!(
+        called_declarations(&result, &source, SITE),
+        ["pub fn make() -> u8 { 1 }"]
+    );
+}
+
 #[test]
 fn rust_trait_cast_arguments_keep_a_local_type_that_shadows_a_prelude_name() {
     let source = "pub trait Tr<T> { fn m(&self) -> u8; }\n\

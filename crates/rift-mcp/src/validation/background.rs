@@ -26,7 +26,7 @@ pub(super) enum Trigger {
     Validation,
 }
 
-/// Freezes startup settings and resolves the worktree's control path on the worker pool.
+/// Reads the published settings and resolves the worktree's control path on the worker pool.
 pub(super) async fn start(
     context: &IndexSupervisorContext,
 ) -> Result<Option<(BackgroundValidation, VersionControlHold)>, RiftError> {
@@ -87,10 +87,21 @@ impl BackgroundValidation {
         let interval = Duration::from_millis(configuration.validation_interval.milliseconds());
         Self {
             interval,
-            unread_after: Duration::from_millis(configuration.idle_timeout.milliseconds()),
+            unread_after: crate::server_settings::idle_timeout(configuration),
             deadline: Instant::now() + interval,
             last: Arc::new(Mutex::new(LastCapture::default())),
             observed_input: None,
+        }
+    }
+
+    /// Takes over the spans of the configuration published last. Another interval counts
+    /// from now.
+    pub(super) fn follow(&mut self, configuration: &ServerConfiguration) {
+        self.unread_after = crate::server_settings::idle_timeout(configuration);
+        let interval = Duration::from_millis(configuration.validation_interval.milliseconds());
+        if interval != self.interval {
+            self.interval = interval;
+            self.deadline = Instant::now() + interval;
         }
     }
 
@@ -331,6 +342,11 @@ impl VersionControlHold {
             deadline: None,
             expiration_reported: false,
         }
+    }
+
+    /// Takes over the timeout of the configuration published last, for the next lock seen.
+    pub(super) fn follow(&mut self, configuration: &ServerConfiguration) {
+        self.timeout = Duration::from_millis(configuration.version_control_timeout.milliseconds());
     }
 
     fn decision(&mut self, present: bool, now: Instant) -> HoldDecision {
@@ -651,6 +667,28 @@ mod tests {
         );
         cancellation.cancel();
         assert_eq!(background.next(&mut receiver, &cancellation).await, None);
+    }
+
+    /// Another interval counts from the turn that takes it over, and an equal one leaves the
+    /// deadline where it was.
+    #[tokio::test(start_paused = true)]
+    async fn another_validation_interval_moves_the_deadline() {
+        let started = ServerConfiguration::default();
+        let mut background = BackgroundValidation::new(&started);
+        let deadline = background.deadline;
+        tokio::time::advance(Duration::from_secs(5)).await;
+
+        background.follow(&started);
+        assert_eq!(background.deadline, deadline, "an equal interval");
+
+        let edited = ServerConfiguration {
+            validation_interval: rift_protocol::configuration::Duration::from_millis(1_000),
+            idle_timeout: rift_protocol::configuration::Duration::from_millis(2_000),
+            ..started
+        };
+        background.follow(&edited);
+        assert_eq!(background.deadline, Instant::now() + Duration::from_secs(1));
+        assert_eq!(background.unread_after, Duration::from_secs(2));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1151,7 +1189,7 @@ mod tests {
         assert_eq!(
             context.validation.observed_epoch(),
             0,
-            "an unchanged discovered partial publication queues nothing"
+            "an unchanged discovered selection queues nothing"
         );
         assert!(Arc::ptr_eq(
             &context.published.read().await.snapshot().0,
@@ -1162,7 +1200,7 @@ mod tests {
         let request = context.validation.take_pending();
         assert!(
             request.work.covers_whole_workspace(),
-            "a partial publication reaccepts the complete discovery"
+            "a file the discovery did not find asks for the whole workspace"
         );
         assert_eq!(
             super::super::rebuild_workspace(&context, request, super::super::workspace_capture())

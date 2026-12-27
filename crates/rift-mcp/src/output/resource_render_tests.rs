@@ -65,3 +65,33 @@ fn workspace_map_names_every_language_and_collapses_unused_settings() {
     )));
     assert!(!text.contains("execution: true"), "{text}");
 }
+
+/// The text names the first symbols of the ranking and counts the other used ones.
+#[test]
+fn workspace_map_names_the_most_referenced_symbols_and_counts_the_rest() {
+    let ranked = |used: u64| -> WorkspaceMap {
+        let hubs = (0..used)
+            .map(|rank| (rank, used - rank))
+            .chain([(used, 0)])
+            .map(|(rank, references)| {
+                json!({
+                    "symbol": format!("rift://symbol/rust/example#used_{rank:02}"),
+                    "kind": "function",
+                    "references": references,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({"revision": "3f9a1c2e", "hubs": hubs}))
+            .expect("the map fixture deserializes")
+    };
+    let text = text_of(&ranked(23)).expect("map renders");
+    assert!(text.contains("most referenced:\n"), "{text}");
+    assert!(text.contains("#used_00 | 23 references\n"), "{text}");
+    assert!(
+        text.contains("#used_19 | 4 references\n\t3 more in the JSON\n"),
+        "{text}"
+    );
+    let text = text_of(&ranked(20)).expect("map renders");
+    assert!(text.contains("#used_19 | 1 reference\n"), "{text}");
+    assert!(!text.contains(" more in the JSON"), "{text}");
+}

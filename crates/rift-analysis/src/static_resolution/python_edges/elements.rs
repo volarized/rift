@@ -353,7 +353,7 @@ impl<'source> Index<'source> {
 
     /// The return type a function declares.
     fn python_returned_type(&self, callable: Target<'source>) -> Option<Type<'_, 'source>> {
-        let file = self.files.get(callable.file.path.as_str())?;
+        let file = self.files.declaring(callable)?;
         match *file.python_values.get(&callable.symbol.name_range?.end)? {
             StaticBindingKind::PythonFunction { annotation, .. } => {
                 Some(Type::Written(file, annotation))
@@ -372,7 +372,7 @@ impl<'source> Index<'source> {
             let (file, annotation) = self.python_property_annotation(declaration, work)?;
             return Some(Type::Written(file, annotation));
         }
-        let file = self.files.get(declaration.file.path.as_str())?;
+        let file = self.files.declaring(declaration)?;
         let kind = *file
             .python_values
             .get(&declaration.symbol.name_range?.end)?;

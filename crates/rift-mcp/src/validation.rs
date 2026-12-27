@@ -57,6 +57,7 @@ use crate::collection_gate::{CollectionBuild, CollectionTurn};
 use crate::failure::{McpErrorExt as _, McpErrorFailExt as _};
 use crate::metrics::SCOPE;
 use crate::server::EngineHold;
+use crate::server_settings::ServerSettings;
 
 /// Filesystem events coalesced while one rebuild is pending.
 pub(crate) const INDEX_INVALIDATIONS_MAX: usize = 1;
@@ -649,12 +650,10 @@ impl PublishedWorkspace {
 }
 
 /// Progress carried by one local publication while discovery or file preparation remains.
+/// Such a publication holds no file: the next one holds every selected file.
 #[derive(Clone, Debug)]
 pub(crate) struct LocalIndexPreparation {
-    pub(crate) prepared: usize,
     pub(crate) total: Option<usize>,
-    pub(crate) source_paths: Arc<Vec<ProjectPath>>,
-    pub(crate) other_paths: Arc<Vec<ProjectPath>>,
     pub(crate) discovered_paths: Arc<Vec<ProjectPath>>,
     /// The preparation's live counts: files found while discovering, then files
     /// prepared, and the symbols and edges counted so far. They move between publications.
@@ -675,9 +674,9 @@ pub(crate) struct LiveStatus {
 impl LocalIndexPreparation {
     /// The live counts at `now`, added to `sampler`'s rate window.
     ///
-    /// Once every file of the batch this publication is heading for is read, the batch
-    /// assembles: the phase reads `assembling` with no rate or time left, since the count
-    /// waits for the assembly rather than for files.
+    /// Once every selected file is read, the index assembles: the phase reads `assembling`
+    /// with no rate or time left, since the count waits for the assembly rather than for
+    /// files.
     pub(crate) fn live_status(
         &self,
         sampler: &mut PreparationSampler,
@@ -688,12 +687,7 @@ impl LocalIndexPreparation {
         let rate = sampler.sample(now, self.total.is_none(), files, self.total);
         let phase = match self.total {
             None => IndexPhase::Discovering,
-            Some(total)
-                if rift_index::checkpoint_after(self.prepared, total)
-                    .is_some_and(|checkpoint| files >= checkpoint) =>
-            {
-                IndexPhase::Assembling
-            }
+            Some(total) if files >= total => IndexPhase::Assembling,
             Some(_) => IndexPhase::Preparing,
         };
         let wide = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
@@ -1080,6 +1074,14 @@ pub(crate) struct IndexValidation {
     /// The engine hold each publication hands its changed files to, set once the server
     /// holds one. Absent in a test that builds no server.
     engines: std::sync::OnceLock<Arc<EngineHold>>,
+    /// Fired when the watcher reports the workspace's `rift.toml`, for the server that
+    /// follows that file. Absent for a worktree whose `rift.toml` no server reads.
+    configuration_edits: std::sync::OnceLock<Arc<Notify>>,
+    /// The `[server]` values in force of the server that holds this workspace. Absent in a
+    /// test that builds no server: the workspace's own table applies then.
+    server_settings: std::sync::OnceLock<ServerSettings>,
+    /// Fired when [`Self::server_settings`] is set.
+    server_settings_fed: Notify,
     /// The server's retained views, notified when a workspace publication becomes current.
     local_views: std::sync::OnceLock<Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>>,
     /// The watch failures recorded since the last report of their repeats.
@@ -1436,6 +1438,13 @@ pub(crate) fn configuration_fingerprint(root: &Path) -> ConfigurationFingerprint
     }
 }
 
+impl ConfigurationFingerprint {
+    /// Whether the file exists and holds at least one byte.
+    pub(crate) fn holds_text(&self) -> bool {
+        matches!(self, Self::Captured { stat, .. } if stat.length > 0)
+    }
+}
+
 impl IndexValidation {
     /// Creates one bounded invalidation stream and its receiver.
     pub(crate) fn new(paths_max: usize) -> (Arc<Self>, mpsc::Receiver<()>) {
@@ -1475,6 +1484,9 @@ impl IndexValidation {
                 cancellation: CancellationToken::new(),
                 task: AsyncMutex::new(None),
                 engines: std::sync::OnceLock::new(),
+                configuration_edits: std::sync::OnceLock::new(),
+                server_settings: std::sync::OnceLock::new(),
+                server_settings_fed: Notify::new(),
                 local_views: std::sync::OnceLock::new(),
                 watch_failures: SyncMutex::new(WatchFailures::default()),
                 preparation_rate: SyncMutex::new(PreparationSampler::default()),
@@ -1524,6 +1536,39 @@ impl IndexValidation {
     /// is the one fed, and a second is ignored.
     pub(crate) fn feed_engines(&self, engines: Arc<EngineHold>) {
         let _first_hold_stays = self.engines.set(engines);
+    }
+
+    /// Fires `moved` for each event of the workspace's `rift.toml`; the first signal stays.
+    pub(crate) fn feed_configuration_edits(&self, moved: Arc<Notify>) {
+        let _first_signal_stays = self.configuration_edits.set(moved);
+    }
+
+    /// Runs the workspace under `settings`, the values of the server that holds it; the first
+    /// ones stay.
+    pub(crate) fn feed_server_settings(&self, settings: ServerSettings) {
+        let _first_settings_stay = self.server_settings.set(settings);
+        self.server_settings_fed.notify_one();
+    }
+
+    /// The `[server]` values in force of the server that holds this workspace, once it named
+    /// them.
+    pub(crate) fn server_settings(&self) -> Option<&ServerSettings> {
+        self.server_settings.get()
+    }
+
+    /// Waits until the server's values moved past those `settings` last read, or until the
+    /// server names its values for the first time.
+    async fn server_settings_moved(
+        &self,
+        settings: &mut Option<watch::Receiver<ServerConfiguration>>,
+    ) {
+        match settings {
+            // The sender lives in `self`, so the channel never closes here.
+            Some(settings) => {
+                let _open = settings.changed().await;
+            }
+            None => self.server_settings_fed.notified().await,
+        }
     }
 
     /// Registers the view store and its initial publication before serving reads.
@@ -3215,6 +3260,9 @@ pub(crate) fn watch_path_impact(
         return impact;
     }
     if validation.is_workspace_configuration(root, path) {
+        if let Some(moved) = validation.configuration_edits.get() {
+            moved.notify_one();
+        }
         return ProjectPath::new(WORKSPACE_CONFIGURATION_FILE.to_owned())
             .map_or(WatchImpact::WholeWorkspace, |path| {
                 WatchImpact::Paths(vec![path])
@@ -3343,10 +3391,7 @@ pub(crate) fn empty_workspace_preparation_with_owner(
         configuration.dependencies_configuration(),
     );
     let preparation_state = LocalIndexPreparation {
-        prepared: 0,
         total: None,
-        source_paths: Arc::new(Vec::new()),
-        other_paths: Arc::new(Vec::new()),
         discovered_paths: Arc::new(Vec::new()),
         progress: preparation.progress(),
     };
@@ -3425,11 +3470,12 @@ pub(crate) fn capture_prepared_workspace(
             .fail();
     }
     let limits = published.reads.workspace_limits();
-    if let Some(preparation) = &published.preparation {
+    if published.preparation.is_some() {
+        // The publication of a preparation holds no file to compare.
         return capture_selected_paths_cancellable(
             root,
             limits,
-            (&preparation.source_paths, &preparation.other_paths),
+            (&[], &[]),
             (published.reads.workspace_index(), last),
             cancelled,
         );
@@ -3656,18 +3702,31 @@ impl<'request> RebaseTarget<'request> {
 /// against; a full request scans the workspace. Either way the acceptance is verified
 /// against `rift.toml` after the read, so a candidate built under configuration that moved
 /// underneath it is reported as changed rather than published.
+///
+/// The content cache is the one a server of `root` starts with.
 #[cfg(test)]
 pub(crate) fn build_workspace_candidate(
     root: &Path,
     limits: WorkspaceIndexLimits,
     request: &RebuildRequest,
 ) -> Result<WorkspaceCandidate, RiftError> {
-    build_workspace_candidate_with_cache(
-        root,
-        limits,
-        request,
-        &rift_index::WorkspaceContentCache::default(),
-    )
+    build_workspace_candidate_with_cache(root, limits, request, &served_content_cache(root)?)
+}
+
+/// The content cache a server of `root` starts with: it holds the Git repository that
+/// contains `root`, when there is one.
+///
+/// It is opened on a thread of its own, as a server opens it on a worker: the first open of a
+/// repository's index waits for the write turn of that file, which no thread of the async
+/// runtime may wait for.
+#[cfg(test)]
+fn served_content_cache(root: &Path) -> Result<rift_index::WorkspaceContentCache, RiftError> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| rift_index::WorkspaceContentCache::default().for_workspace(root))
+            .join()
+    })
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn build_workspace_candidate_with_cache(
@@ -5752,8 +5811,6 @@ pub(crate) struct InitialWorkspacePreparation {
     source_policy: Arc<WorkspaceSourcePolicy>,
     configuration: ConfigurationState,
     total: usize,
-    discovered_paths: Arc<Vec<ProjectPath>>,
-    last: LastCapture,
 }
 
 /// Discovers visible paths and publishes their names before reading and parsing files.
@@ -5812,12 +5869,10 @@ pub(crate) async fn discover_initial_workspace(
                 }
                 let total = preparation.discover(&visibility, &cancelled)?;
                 let discovered_paths = preparation.discovered_paths()?;
-                // Read documentation pages before sources so attachment can reuse them.
-                let empty_index = if total > 0 {
-                    preparation.read_pages(&cancelled)?
-                } else {
-                    empty_index
-                };
+                // `rift index sync` counts the pages while the sources are still read.
+                if total > 0 {
+                    preparation.read_pages(&cancelled)?;
+                }
                 Ok((
                     preparation,
                     Arc::new(policy),
@@ -5833,8 +5888,6 @@ pub(crate) async fn discover_initial_workspace(
         source_policy,
         configuration: configuration.clone(),
         total,
-        discovered_paths,
-        last: LastCapture::default(),
     };
     // Boxed: the publication future holds the discovery result, the empty index, and the
     // configuration by value (9,416 bytes on aarch64), and every startup caller and the
@@ -5842,7 +5895,7 @@ pub(crate) async fn discover_initial_workspace(
     Box::pin(publish_initial_empty(
         context,
         initial,
-        empty_index,
+        (empty_index, discovered_paths),
         configuration,
     ))
     .await
@@ -5851,23 +5904,15 @@ pub(crate) async fn discover_initial_workspace(
 async fn publish_initial_empty(
     context: &IndexSupervisorContext,
     initial: InitialWorkspacePreparation,
-    empty_index: rift_index::WorkspaceIndex,
+    (empty_index, discovered_paths): (rift_index::WorkspaceIndex, Arc<Vec<ProjectPath>>),
     configuration: ConfigurationState,
 ) -> Result<Option<InitialWorkspacePreparation>, RiftError> {
-    let InitialWorkspacePreparation {
-        preparation,
-        source_policy,
-        configuration: initial_configuration,
-        total,
-        discovered_paths,
-        last,
-    } = initial;
+    let total = initial.total;
     let root = context.root.clone();
     let state = Arc::clone(&context.published);
     let validation = Arc::clone(&context.validation);
-    let source_policy_for_publish = Arc::clone(&source_policy);
-    let discovered_paths_for_publish = Arc::clone(&discovered_paths);
-    let progress = preparation.progress();
+    let source_policy = Arc::clone(&initial.source_policy);
+    let progress = initial.preparation.progress();
     let lexical = context.lexical.clone();
     let cancellation = validation.cancellation.clone();
     let empty = context
@@ -5879,17 +5924,14 @@ async fn publish_initial_empty(
             move |token| {
                 let cancelled = || token.is_cancelled();
                 let preparation_state = (total > 0).then(|| LocalIndexPreparation {
-                    prepared: 0,
                     total: Some(total),
-                    source_paths: Arc::new(Vec::new()),
-                    other_paths: Arc::new(Vec::new()),
-                    discovered_paths: Arc::clone(&discovered_paths_for_publish),
+                    discovered_paths,
                     progress: Arc::clone(&progress),
                 });
                 let candidate = preparation_publication(
                     &root,
                     empty_index,
-                    source_policy_for_publish,
+                    source_policy,
                     &configuration,
                     preparation_state,
                     validation.observed_epoch(),
@@ -5916,17 +5958,10 @@ async fn publish_initial_empty(
     if empty == RebuildOutcome::Cancelled {
         return Ok(None);
     }
-    Ok(Some(InitialWorkspacePreparation {
-        preparation,
-        source_policy,
-        configuration: initial_configuration,
-        total,
-        discovered_paths,
-        last,
-    }))
+    Ok(Some(initial))
 }
 
-/// Reads bounded batches from one discovery result, preserving its visibility policy.
+/// Reads and publishes the files of one discovery result, preserving its visibility policy.
 #[cfg(test)]
 pub(crate) async fn prepare_initial_workspace_from(
     context: &IndexSupervisorContext,
@@ -5941,9 +5976,9 @@ async fn prepare_initial_workspace_from_with_epoch(
     context: &IndexSupervisorContext,
     initial: InitialWorkspacePreparation,
 ) -> Result<(), Box<InitialPreparationFailure>> {
-    // Boxed: the batch loop holds the discovery result across each batch's blocking read
-    // (10,656 bytes on aarch64), and every startup caller and the supervisor would otherwise
-    // embed it in their own state. One allocation per startup, outside the batch loop.
+    // Boxed: the build holds the discovery result across its blocking read (10,656 bytes on
+    // aarch64), and every startup caller and the supervisor would otherwise embed it in
+    // their own state. One allocation per startup.
     let result = Box::pin(prepare_initial_workspace_steps(context, initial)).await;
     result.map_err(|error| Box::new(initial_preparation_failure(context, error)))
 }
@@ -5979,8 +6014,8 @@ async fn prepare_initial_workspace_steps(
     let cancellation = validation.cancellation.clone();
     let total = initial.total;
     // Registered before the wait for the peers' index, so the line for the collection lane
-    // counts this build while it waits; it keeps the lane between its batches and pauses
-    // before a batch while a read or a build of higher priority waits.
+    // counts this build while it waits; it starts once no read and no build of higher
+    // priority waits.
     let build = context.collection_build();
     // Held until this preparation ends: while it derives its whole index, the other
     // checkouts of the repository wait for that index instead of deriving their own.
@@ -6007,19 +6042,15 @@ async fn prepare_initial_workspace_steps(
         phase = "start",
         "index preparation started"
     );
-    while let Some(target) = initial.preparation.next_checkpoint() {
+    // How many files the build took from its base.
+    let mut taken = 0;
+    if total > 0 {
         let Some(turn) = build.turn(&cancellation).await else {
             return Ok(());
         };
-        let (next_initial, outcome) = Box::pin(prepare_initial_workspace_batch(
-            context,
-            initial,
-            target,
-            cancellation.clone(),
-            turn,
-        ))
-        .await?;
-        initial = next_initial;
+        let (outcome, from_base) =
+            build_initial_workspace(context, initial, cancellation.clone(), turn).await?;
+        taken = from_base;
         if outcome == RebuildOutcome::Cancelled {
             return Ok(());
         }
@@ -6029,7 +6060,7 @@ async fn prepare_initial_workspace_steps(
         rift_tracing::info!(
             component = "index",
             operation = "index.build",
-            prepared = target,
+            prepared = total,
             total,
             "index preparation progressed"
         );
@@ -6040,7 +6071,7 @@ async fn prepare_initial_workspace_steps(
             component = "index",
             operation = "index.build",
             total,
-            taken = initial.preparation.files_taken_from_base(),
+            taken,
             "index prepared over another checkout of the repository; taken counts the \
              files whose bytes were not read"
         );
@@ -6114,91 +6145,56 @@ fn offer_base(
     overlaid
 }
 
-async fn prepare_initial_workspace_batch(
+/// Builds the whole index of one discovery result in one turn of the collection lane, and
+/// answers how many files it took from its base.
+async fn build_initial_workspace(
     context: &IndexSupervisorContext,
-    mut initial: InitialWorkspacePreparation,
-    target: usize,
+    initial: InitialWorkspacePreparation,
     cancellation: CancellationToken,
     turn: CollectionTurn,
-) -> Result<(InitialWorkspacePreparation, RebuildOutcome), RiftError> {
-    let root = context.root.clone();
-    let state = Arc::clone(&context.published);
-    let validation = Arc::clone(&context.validation);
-    let configuration = initial.configuration.clone();
-    let source_policy = Arc::clone(&initial.source_policy);
-    let previous_capture = std::mem::take(&mut initial.last);
-    let complete = target == initial.total;
-    let lexical = context.lexical.clone();
-    let discovered_paths = Arc::clone(&initial.discovered_paths);
+) -> Result<(RebuildOutcome, usize), RiftError> {
     let batch = InitialWorkspaceBatch {
-        preparation: initial.preparation,
-        target,
-        complete,
-        total: initial.total,
-        root,
-        state,
-        validation,
-        configuration,
-        source_policy,
-        previous_capture,
-        discovered_paths,
-        lexical,
+        initial,
+        root: context.root.clone(),
+        state: Arc::clone(&context.published),
+        validation: Arc::clone(&context.validation),
+        lexical: context.lexical.clone(),
     };
-    let (preparation, last, outcome) = context
+    context
         .lanes
         .collection
         .run_with_cancellation("initial index preparation", cancellation, move |token| {
-            // The turn ends with the batch, not with a caller that stops waiting on it.
+            // The turn ends with the build, not with a caller that stops waiting on it.
             let _turn = turn;
             prepare_initial_batch(token, batch)
         })
-        .await?;
-    initial.preparation = preparation;
-    initial.last = last;
-    Ok((initial, outcome))
+        .await
 }
 
 struct InitialWorkspaceBatch {
-    preparation: WorkspaceIndexPreparation,
-    target: usize,
-    complete: bool,
-    total: usize,
+    initial: InitialWorkspacePreparation,
     root: PathBuf,
     state: Arc<RwLock<IndexState>>,
     validation: Arc<IndexValidation>,
-    configuration: ConfigurationState,
-    source_policy: Arc<WorkspaceSourcePolicy>,
-    previous_capture: LastCapture,
-    discovered_paths: Arc<Vec<ProjectPath>>,
     lexical: Option<LexicalLane>,
 }
 
+/// Reads every selected file, assembles the index over all of them, and publishes it.
 fn prepare_initial_batch(
     token: &CancellationToken,
     batch: InitialWorkspaceBatch,
-) -> Result<(WorkspaceIndexPreparation, LastCapture, RebuildOutcome), RiftError> {
+) -> Result<(RebuildOutcome, usize), RiftError> {
     let cancelled = || token.is_cancelled();
     let epoch = batch.validation.observed_epoch();
-    let mut preparation = batch.preparation;
-    let current = batch.state.blocking_read().snapshot().0;
-    let mut index = {
-        let current = &current;
-        if current.configuration.fingerprint == batch.configuration.fingerprint
-            && current
-                .source_policy
-                .as_ref()
-                .is_some_and(|policy| Arc::ptr_eq(policy, &batch.source_policy))
-        {
-            current
-                .reads
-                .advance_workspace_preparation(&mut preparation, batch.target, &cancelled)
-        } else {
-            preparation.advance_to(batch.target, &cancelled)
-        }
-    }?;
-    drop(current);
+    let InitialWorkspacePreparation {
+        mut preparation,
+        source_policy,
+        configuration,
+        total,
+    } = batch.initial;
+    let mut index = preparation.advance_to(total, &cancelled)?;
     let (captured, mut last) =
-        preparation.capture_prepared_paths(&index, &batch.previous_capture, &cancelled)?;
+        preparation.capture_prepared_paths(&index, &LastCapture::default(), &cancelled)?;
     let changes = captured.into_changes();
     if !changes.is_empty() {
         index = index.rebuilt_cancellable(&changes, &cancelled)?;
@@ -6221,39 +6217,27 @@ fn prepare_initial_batch(
     if !pending.is_empty() {
         batch.validation.observe_paths(pending)?;
     }
-    let (source_paths, other_paths) = preparation.prepared_path_classes()?;
-    let candidate_state = (!batch.complete).then(|| LocalIndexPreparation {
-        prepared: preparation.prepared(),
-        total: Some(batch.total),
-        source_paths: Arc::new(source_paths),
-        other_paths: Arc::new(other_paths),
-        discovered_paths: batch.discovered_paths,
-        progress: preparation.progress(),
-    });
     let mut candidate = preparation_publication(
         &batch.root,
         index,
-        Arc::clone(&batch.source_policy),
-        &batch.configuration,
-        candidate_state,
+        Arc::clone(&source_policy),
+        &configuration,
+        None,
         epoch,
         &cancelled,
     )?;
-    let selection = if batch.complete {
-        finish_initial_capture(
-            &batch.root,
-            &mut candidate,
-            &preparation,
-            &batch.source_policy,
-            &batch.validation,
-            &mut last,
-            &cancelled,
-        )?
-    } else {
-        CompleteSelection::Kept
-    };
+    let selection = finish_initial_capture(
+        &batch.root,
+        &mut candidate,
+        &preparation,
+        &source_policy,
+        &batch.validation,
+        &mut last,
+        &cancelled,
+    )?;
+    let from_base = preparation.files_taken_from_base();
     if selection == CompleteSelection::RulesChanged {
-        return Ok((preparation, last, RebuildOutcome::Superseded));
+        return Ok((RebuildOutcome::Superseded, from_base));
     }
     let selection_moved = selection == CompleteSelection::Moved;
     if selection_moved {
@@ -6263,13 +6247,9 @@ fn prepare_initial_batch(
         candidate.visible_keys = Arc::new(WorkspaceFileKeys::default());
         candidate.visible_refused = Arc::new(BTreeMap::new());
     }
-    let handoff = if batch.complete {
-        batch
-            .lexical
-            .map(|lane| LexicalHandoff::new(lane, LexicalWrite::Whole))
-    } else {
-        None
-    };
+    let handoff = batch
+        .lexical
+        .map(|lane| LexicalHandoff::new(lane, LexicalWrite::Whole));
     let outcome = publish_preparation(
         &batch.root,
         &batch.state,
@@ -6283,7 +6263,7 @@ fn prepare_initial_batch(
         // a whole capture.
         batch.validation.observe_whole_workspace()?;
     }
-    Ok((preparation, last, outcome))
+    Ok((outcome, from_base))
 }
 
 /// Where the complete batch stands against the paths and inclusion rules it captured.
@@ -6375,12 +6355,12 @@ fn complete_preparation_matches(
     })
 }
 
-/// Builds the publication of one preparation batch: the dependency context and every
-/// visible digest for the complete batch, the prepared counts alone for a partial one.
+/// Builds one publication of the startup preparation: the preparation counts alone while
+/// `preparation` is given, and every visible digest for the complete index without it.
 ///
-/// No batch reads the dependency context: a version probe that hangs must not keep
-/// prepared files from being served. Every batch publishes with the empty context, and the
-/// complete one marks it [`DependencyContextState::Pending`];
+/// Neither reads the dependency context: a version probe that hangs must not keep
+/// prepared files from being served. Both publish with the empty context, and the
+/// complete index marks it [`DependencyContextState::Pending`];
 /// [`publish_dependency_context_after`] reads the context after that publication.
 ///
 /// `cancelled` is read before the build starts and before the visible digests are read. A
@@ -6863,10 +6843,6 @@ async fn run_index_supervisor_loop(
 
 /// The supervisor's work: background preparation, the initial publication, then one
 /// rebuild per coalesced batch of invalidations until cancellation.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one loop holds the state every turn of the supervisor reads"
-)]
 async fn supervise(
     mut invalidations: mpsc::Receiver<()>,
     context: IndexSupervisorContext,
@@ -6875,21 +6851,10 @@ async fn supervise(
 ) {
     let validation = Arc::clone(&context.validation);
     let published = Arc::clone(&context.published);
-    let (mut background, mut version_control) = match background::start(&context).await {
-        Ok(Some(scheduling)) => scheduling,
-        Ok(None) => return,
-        Err(error) => {
-            if !validation.cancellation.is_cancelled() {
-                publish_rebuild_failure(&context, validation.observed_epoch(), error).await;
-            }
-            return;
-        }
+    let Some((mut background, mut version_control)) = start_background(&context).await else {
+        return;
     };
-    if let Err(failure) = prepare_initial_workspace_with_epoch(&context).await
-        && let Some(epoch) = failure.queued_epoch
-    {
-        publish_rebuild_failure(&context, epoch, failure.error).await;
-    }
+    prepare_supervised(&context).await;
     // A closed receiver means the watcher task ended, which needs no start.
     let _ = prepared.send(());
     // Whether the last rebuild turn ended superseded, so its work is owed again.
@@ -6897,14 +6862,25 @@ async fn supervise(
     // Whether the last turn rebuilt named files while Git held its index lock. What waits for
     // the lock is owed then, and its signal is taken.
     let mut lock_held = false;
+    // The values of the server that holds the workspace: main's, also in a linked worktree.
+    let mut settings = None;
     loop {
+        follow_server_settings(
+            &context,
+            &mut settings,
+            &mut background,
+            &mut version_control,
+        )
+        .await;
         let trigger = if std::mem::take(&mut lock_held) {
             background.trigger_now()
         } else {
-            let Some(trigger) = background
-                .next(&mut invalidations, &validation.cancellation)
-                .await
-            else {
+            let next = tokio::select! {
+                biased;
+                next = background.next(&mut invalidations, &validation.cancellation) => next,
+                () = validation.server_settings_moved(&mut settings) => continue,
+            };
+            let Some(trigger) = next else {
                 return;
             };
             trigger
@@ -6940,33 +6916,10 @@ async fn supervise(
         // The bounded signal may remain after a timer took the work it announced.
         // Drain before taking pending work, so a later observation retains its signal.
         let _ = invalidations.try_recv();
-        if !lock_held && let Err(error) = git_position::compare_commits(&context).await {
-            if validation.cancellation.is_cancelled() {
-                return;
-            }
-            // The comparison stays owed for the next turn, and named work goes on.
-            rift_tracing::warn!(
-                component = "index",
-                operation = "index.git.compare",
-                error.slug = error.slug().as_str(),
-                error = %error,
-                "the comparison after a Git command failed"
-            );
+        if !lock_held && compare_commits_owed(&context).await {
+            return;
         }
-        let pending_is_empty = {
-            let pending = validation.locked_pending();
-            !pending.covers_whole_workspace() && pending.paths.is_empty()
-        };
-        let state = read_published(&published).await;
-        let current = state.snapshot().0;
-        // A publication answers for a base asked for while it was built, and did not take it.
-        let skip = (pending_is_empty
-            && validation.observed_epoch() <= current.epoch
-            && !validation.owes_base(&current))
-            || state.retains_source_limit_failure(validation.observed_epoch());
-        drop(current);
-        drop(state);
-        if skip {
+        if owes_no_rebuild(&context).await {
             continue;
         }
         let request = if lock_held {
@@ -6981,22 +6934,7 @@ async fn supervise(
             validation.take_pending()
         };
         let epoch = request.epoch;
-        rift_tracing::debug!(
-            component = "index",
-            operation = "watch.batch",
-            epoch,
-            whole_workspace = request.work.covers_whole_workspace(),
-            "filesystem invalidations coalesced"
-        );
-        let result = rift_tracing::info_span!(
-            "index.build",
-            component = "index",
-            workspace = %context.root.display(),
-            trigger = request.work.rebuild_trigger(),
-            epoch
-        )
-        .instrument(rebuild_workspace(&context, request, capture.clone()))
-        .await;
+        let result = rebuild_observed(&context, request, capture.clone()).await;
         // A publication behind the observation leaves the paths it did not read owed,
         // exactly as a superseded rebuild leaves its own.
         superseded = matches!(result, Ok(RebuildOutcome::Superseded))
@@ -7021,6 +6959,123 @@ async fn supervise(
             }
         }
     }
+}
+
+/// Starts the background preparation. A failure is published; the supervisor ends with it, and
+/// with a stop.
+async fn start_background(
+    context: &IndexSupervisorContext,
+) -> Option<(
+    background::BackgroundValidation,
+    background::VersionControlHold,
+)> {
+    match background::start(context).await {
+        Ok(started) => started,
+        Err(error) => {
+            let validation = &context.validation;
+            if !validation.cancellation.is_cancelled() {
+                publish_rebuild_failure(context, validation.observed_epoch(), error).await;
+            }
+            None
+        }
+    }
+}
+
+/// The initial publication; a failure is published under the epoch the preparation queued.
+async fn prepare_supervised(context: &IndexSupervisorContext) {
+    if let Err(failure) = prepare_initial_workspace_with_epoch(context).await
+        && let Some(epoch) = failure.queued_epoch
+    {
+        publish_rebuild_failure(context, epoch, failure.error).await;
+    }
+}
+
+/// Takes over the `[server]` values in force: those of the server that holds the workspace
+/// once it named them, else those of the accepted configuration published last.
+async fn follow_server_settings(
+    context: &IndexSupervisorContext,
+    settings: &mut Option<watch::Receiver<ServerConfiguration>>,
+    background: &mut background::BackgroundValidation,
+    version_control: &mut background::VersionControlHold,
+) {
+    if settings.is_none() {
+        *settings = context
+            .validation
+            .server_settings()
+            .map(ServerSettings::subscribe);
+    }
+    if let Some(settings) = settings {
+        let server = settings.borrow_and_update();
+        background.follow(&server);
+        version_control.follow(&server);
+        return;
+    }
+    let (current, _) = read_published(&context.published).await.snapshot();
+    if current.configuration.is_accepted() {
+        let server = current.configuration.server_configuration();
+        background.follow(&server);
+        version_control.follow(&server);
+    }
+}
+
+/// Compares the commits after a Git command. A failure stays owed for the next turn, and named
+/// work goes on. Answers whether the supervisor stopped meanwhile.
+async fn compare_commits_owed(context: &IndexSupervisorContext) -> bool {
+    let Err(error) = git_position::compare_commits(context).await else {
+        return false;
+    };
+    if context.validation.cancellation.is_cancelled() {
+        return true;
+    }
+    rift_tracing::warn!(
+        component = "index",
+        operation = "index.git.compare",
+        error.slug = error.slug().as_str(),
+        error = %error,
+        "the comparison after a Git command failed"
+    );
+    false
+}
+
+/// Whether the publication in force leaves nothing to rebuild.
+async fn owes_no_rebuild(context: &IndexSupervisorContext) -> bool {
+    let validation = &context.validation;
+    let pending_is_empty = {
+        let pending = validation.locked_pending();
+        !pending.covers_whole_workspace() && pending.paths.is_empty()
+    };
+    let state = read_published(&context.published).await;
+    let current = state.snapshot().0;
+    // A publication answers for a base asked for while it was built, and did not take it.
+    (pending_is_empty
+        && validation.observed_epoch() <= current.epoch
+        && !validation.owes_base(&current))
+        || state.retains_source_limit_failure(validation.observed_epoch())
+}
+
+/// Rebuilds what `request` took, under the span that names its trigger.
+async fn rebuild_observed(
+    context: &IndexSupervisorContext,
+    request: RebuildRequest,
+    capture: impl CaptureWorkspace + Send + 'static,
+) -> Result<RebuildOutcome, RiftError> {
+    let epoch = request.epoch;
+    rift_tracing::debug!(
+        component = "index",
+        operation = "watch.batch",
+        epoch,
+        whole_workspace = request.work.covers_whole_workspace(),
+        "filesystem invalidations coalesced"
+    );
+    let span = rift_tracing::info_span!(
+        "index.build",
+        component = "index",
+        workspace = %context.root.display(),
+        trigger = request.work.rebuild_trigger(),
+        epoch
+    );
+    span.instrument(rebuild_workspace(context, request, capture))
+        .await
 }
 
 /// Waits for a quiet observation window before taking the work announced by a burst.
@@ -8356,7 +8411,7 @@ pub(crate) mod tests {
         Ok(directory)
     }
 
-    pub(super) fn stable_candidate(
+    pub(crate) fn stable_candidate(
         root: &std::path::Path,
         epoch: u64,
     ) -> TestResult<Arc<PublishedWorkspace>> {
@@ -8387,7 +8442,7 @@ pub(crate) mod tests {
             limits,
             ConfigurationState::accept(root),
             0,
-            &rift_index::WorkspaceContentCache::default(),
+            &super::served_content_cache(root)?,
         )?;
         validation.prepare_initial(preparation);
         let published = Arc::new(RwLock::new(IndexState {
@@ -11276,23 +11331,16 @@ pub(crate) mod tests {
 
     /// What the rebuild of an edited `lib.rs` below `root` owes the lexical index.
     fn write_of_an_edit(root: &std::path::Path) -> TestResult<super::LexicalWrite> {
-        // The server attaches the repository when it starts; a default cache holds none.
-        let content_cache = rift_index::WorkspaceContentCache::default().for_workspace(root)?;
-        let capture = super::workspace_capture_with_cache(content_cache);
         let limits = WorkspaceIndexLimits::default();
-        let initial = super::RebuildRequest::initial(0);
-        let super::WorkspaceCandidate::Stable { published, .. } = capture(root, limits, &initial)?
-        else {
-            return Err("a stable fixture must build a stable candidate".into());
-        };
         let (validation, _receiver) = IndexValidation::new(limits.files_max());
         let state = RwLock::new(IndexState {
-            current: with_read_context(root, published)?,
+            current: stable_candidate(root, 0)?,
             failure: None,
         });
         fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
         validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
         let request = validation.take_pending();
+        let capture = super::workspace_capture();
         let outcome =
             super::capture_rebuild_with(root, limits, &state, &validation, request, capture)?;
         let super::CapturedRebuild::Candidate { write, .. } = outcome else {
@@ -12923,7 +12971,7 @@ pub(crate) mod tests {
         let prepared =
             tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
                 .await?;
-        let outcome = prepared?.2;
+        let outcome = prepared?.0;
         assert_eq!(
             rewrites.load(Ordering::SeqCst),
             1,
@@ -13441,7 +13489,7 @@ pub(crate) mod tests {
                 assert!(context.published.read().await.current.preparation.is_some());
                 assert!(publications.is_empty());
             } else {
-                assert_eq!(outcome?.2, RebuildOutcome::Published);
+                assert_eq!(outcome?.0, RebuildOutcome::Published);
                 assert!(context.published.read().await.current.preparation.is_none());
                 assert_eq!(publications.len(), 1);
                 let fields: serde_json::Value = serde_json::from_str(publications[0].fields())?;
@@ -13514,7 +13562,7 @@ pub(crate) mod tests {
                 .filter(|record| matches!(record.operation(), "index.build" | "index.publish"))
                 .map(|record| record.message().to_owned())
                 .collect::<Vec<_>>();
-            assert_eq!(outcome?.2, RebuildOutcome::Published);
+            assert_eq!(outcome?.0, RebuildOutcome::Published);
             assert_eq!(records, ["index snapshot published"]);
 
             let watcher = super::unwatched(root, &validation)?;
@@ -13566,7 +13614,7 @@ pub(crate) mod tests {
         let outcome =
             tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
                 .await??
-                .2;
+                .0;
         assert_eq!(outcome, RebuildOutcome::Published);
         let behind = Arc::clone(&state.read().await.current);
         assert_eq!(behind.epoch, epoch, "the batch publishes its own epoch");
@@ -13609,7 +13657,7 @@ pub(crate) mod tests {
         let outcome =
             tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
                 .await??
-                .2;
+                .0;
         assert_eq!(outcome, RebuildOutcome::Published);
         let current = Arc::clone(&state.read().await.current);
         assert_eq!(current.epoch, epoch, "the batch publishes its own epoch");
@@ -13685,7 +13733,7 @@ pub(crate) mod tests {
         let outcome =
             tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
                 .await??
-                .2;
+                .0;
         assert_eq!(outcome, RebuildOutcome::Superseded);
         let watcher = super::unwatched(root, &validation)?;
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
@@ -14633,25 +14681,18 @@ pub(crate) mod tests {
         initial: super::InitialWorkspacePreparation,
     ) -> super::InitialWorkspaceBatch {
         super::InitialWorkspaceBatch {
-            preparation: initial.preparation,
-            target: initial.total,
-            complete: true,
-            total: initial.total,
+            initial,
             root: context.root.clone(),
             state: Arc::clone(&context.published),
             validation: Arc::clone(&context.validation),
-            configuration: initial.configuration,
-            source_policy: initial.source_policy,
-            previous_capture: initial.last,
-            discovered_paths: initial.discovered_paths,
             lexical: None,
         }
     }
 
-    /// Startup preparation records its start with the selected file count, and each
-    /// checkpoint it publishes with the files prepared so far.
+    /// Startup preparation records its start with the selected file count, and its one
+    /// publication with the files it holds.
     #[tokio::test]
-    async fn initial_preparation_records_its_start_and_each_checkpoint() -> TestResult {
+    async fn initial_preparation_records_its_start_and_its_publication() -> TestResult {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
@@ -14676,11 +14717,37 @@ pub(crate) mod tests {
         let fields: serde_json::Value = serde_json::from_str(started.fields())?;
         assert_eq!(fields["total"], total.to_string(), "{fields}");
         assert_eq!(fields["phase"], "start", "{fields}");
-        let last = records.last().ok_or("a checkpoint is recorded")?;
+        let last = records.last().ok_or("the publication is recorded")?;
         assert_eq!(last.message(), "index preparation progressed");
         let fields: serde_json::Value = serde_json::from_str(last.fields())?;
         assert_eq!(fields["prepared"], total.to_string(), "{fields}");
         assert_eq!(fields["total"], total.to_string(), "{fields}");
+        Ok(())
+    }
+
+    /// A folder that holds documentation pages alone prepares to its complete index: every
+    /// one of its files is read ahead of the build.
+    #[tokio::test]
+    async fn a_folder_of_pages_alone_publishes_its_complete_index() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("guide.md"), "# Beacon guide\n")?;
+        let (context, _invalidations) = initial_preparation_context(root)?;
+        let initial = super::discover_initial_workspace(&context)
+            .await?
+            .ok_or("initial discovery was cancelled")?;
+        assert_eq!(initial.total, 1);
+        assert_eq!(initial.preparation.prepared(), 1, "the page is read ahead");
+        let discovered = Arc::clone(&context.published.read().await.current);
+        assert_eq!(
+            discovered.reads.workspace_index().text_file_count(),
+            0,
+            "nothing is published before the complete index"
+        );
+        super::prepare_initial_workspace_from(&context, initial).await?;
+        let complete = Arc::clone(&context.published.read().await.current);
+        assert!(complete.preparation.is_none());
+        assert_eq!(complete.reads.workspace_index().text_file_count(), 1);
         Ok(())
     }
 
@@ -15621,7 +15688,7 @@ pub(crate) mod tests {
     }
 
     /// Waits under a bound until `lane` reports `tree_revision` as `state`.
-    async fn commit_state_within_bound(
+    pub(crate) async fn commit_state_within_bound(
         lane: &LexicalLane,
         tree_revision: &str,
         state: LexicalCommitState,
@@ -15639,9 +15706,31 @@ pub(crate) mod tests {
         .into())
     }
 
+    /// Waits under a bound until `lane` runs the write for `tree_revision`: every write handed
+    /// from then on waits behind it.
+    pub(crate) async fn running_within_bound(
+        lane: &LexicalLane,
+        tree_revision: &str,
+    ) -> TestResult {
+        for _attempt in 0..LANE_ATTEMPTS_MAX {
+            if lane.commit_report(tree_revision).write == Some("running") {
+                return Ok(());
+            }
+            tokio::time::sleep(LANE_POLL).await;
+        }
+        Err(format!(
+            "the lane never ran the write for {tree_revision}: {:?}",
+            lane.commit_report(tree_revision)
+        )
+        .into())
+    }
+
     /// Waits under a bound until `lane` reports `tree_revision` as owed, and answers the
     /// cause it is owed for.
-    async fn owed_within_bound(lane: &LexicalLane, tree_revision: &str) -> TestResult<String> {
+    pub(crate) async fn owed_within_bound(
+        lane: &LexicalLane,
+        tree_revision: &str,
+    ) -> TestResult<String> {
         for _attempt in 0..LANE_ATTEMPTS_MAX {
             if let LexicalCommitState::Owed { cause } = lane.commit_state(tree_revision) {
                 return Ok(cause);

@@ -29,6 +29,15 @@ impl StaticOccurrence {
         )
     }
 
+    /// The place of the token that names the target. A later pass can state a use again.
+    pub(crate) const fn place(&self) -> (&rift_core::SourceUnitId, u64, u64) {
+        (
+            self.binding.unit(),
+            self.callee_range.start,
+            self.callee_range.end,
+        )
+    }
+
     pub(crate) fn retained_heap<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (binding, tracker) = self.binding.get_heap_size_with_tracker(tracker);
         let (target_binding, tracker) = self.target_binding.get_heap_size_with_tracker(tracker);

@@ -1,226 +1,490 @@
-//! Return-type owners rebound from a checked complete Rust source set.
+//! The types that callables declare, and the types a file names in each other crate that
+//! compiles it.
+//!
+//! The step of a file ([`super::members`]) finds these types with those its implementations
+//! and fields name, and they are held and run again together. A lookup reads the result of
+//! the file that declares the callable or the field it names.
 
-use rift_syntax::ShippedLanguage;
-use std::collections::BTreeMap;
-use std::mem::{size_of, size_of_val};
-use std::sync::Arc;
+use std::mem::size_of;
 
-use get_size2::GetSizeTracker;
-use rift_syntax::ByteRange;
+use rift_protocol::identity::SymbolAddress;
+use rift_protocol::read::SymbolKind;
+use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticFacts, SyntaxFacts, SyntaxSymbol};
 
-use super::edited_bodies::EditedBodies;
-use super::{CallableReturn, File, Namespaces, PriorTables, ReadCrate, Target, Work};
+use super::super::replay::lookups::{Asked, declaration_key, record_row};
+use super::members::{Implemented, TypeOwner, TypePlace};
+use super::stated_rows::second_address;
+use super::{
+    CallableReturn, FieldType, File, NamedType, Namespaces, ReadCrate, TableName, Target, Work,
+    inherent_member,
+};
+use crate::analyzer::module::RustConfigurations;
+use crate::static_resolution::{StaticSource, admitted_facts};
 
-// Return owners share the overall replay budget with primary and namespace tables.
-const RETAINED_BYTES_MAX: usize = 2 * 1024 * 1024;
-
-/// Physical endpoint ordinals from one accepted Rust file sequence.
-#[derive(Debug)]
-struct Row {
-    file: u32,
-    name: ByteRange,
-    owner_file: u32,
-    /// The position among the other placements of the owner's file, plus one; zero for its
-    /// own one.
-    owner_placement: u32,
-    owner_symbol: u32,
-    written: ByteRange,
-    ended: Ended,
+/// Opens a file as another crate that compiles it reads it.
+pub(super) struct Opening<'a, 'source> {
+    configurations: RustConfigurations<'a>,
+    admitted: &'a (dyn Fn(Target<'source>) -> bool + Sync),
 }
 
-/// The crate a declared type resolves in, among those that compile the owner's file.
-#[derive(Debug, Clone, Copy)]
-enum Ended {
-    /// The crate that reads the declared type.
-    Reader,
-    /// The own crate of the owner's file.
-    Own,
-    /// The crate at this position among the crate contexts of the owner's file.
-    Context(u32),
-}
-
-#[derive(Debug)]
-pub(in crate::static_resolution) struct PreparedReturns {
-    rows: Box<[Row]>,
-    file_count: usize,
-    used: usize,
-}
-
-impl PreparedReturns {
-    pub(super) fn prepare<'source>(
-        namespaces: &mut Namespaces<'source>,
-        files: &BTreeMap<&'source str, File<'source>>,
-        work: &mut Work,
-        tables: &PriorTables<'_>,
-        capture: bool,
-    ) -> (Option<Arc<Self>>, bool) {
-        let before = work.used;
-        let bodies = &tables.bodies;
-        if let Some(previous) = tables.returns
-            && previous.restore(namespaces, files, bodies)
-        {
-            work.used = work.used.saturating_add(previous.used);
-            let saved = if bodies.is_empty() {
-                Some(Arc::clone(previous))
-            } else {
-                capture
-                    .then(|| Self::capture(namespaces, files, previous.used))
-                    .flatten()
-                    .map(Arc::new)
-            };
-            return (saved, true);
+impl<'a, 'source> Opening<'a, 'source> {
+    pub(super) fn new(
+        configurations: RustConfigurations<'a>,
+        admitted: &'a (dyn Fn(Target<'source>) -> bool + Sync),
+    ) -> Self {
+        Self {
+            configurations,
+            admitted,
         }
-        namespaces.index_returns(files, work);
-        let saved = (capture && work.used > before)
-            .then(|| Self::capture(namespaces, files, work.used - before))
-            .flatten()
-            .map(Arc::new);
-        (saved, false)
     }
 
-    fn capture<'source>(
-        namespaces: &Namespaces<'_>,
-        files: &BTreeMap<&'source str, File<'source>>,
-        used: usize,
-    ) -> Option<Self> {
-        if namespaces.return_owners.prepared_rows().len()
-            > (RETAINED_BYTES_MAX - Self::header_size()) / size_of::<Row>()
-        {
-            return None;
+    fn open(
+        &self,
+        document: &'source StaticSource<'source>,
+        facts: &'source StaticFacts,
+        work: &mut Work,
+    ) -> Option<File<'source>> {
+        let configuration = self.configurations.file(document.path.as_str());
+        File::new(document, facts, Some(&configuration), &self.admitted, work)
+    }
+
+    /// The file `primary` in the crate at `context` among its crate contexts.
+    fn context(
+        &self,
+        primary: &File<'source>,
+        context: usize,
+        work: &mut Work,
+    ) -> Option<File<'source>> {
+        let mut file = self.open(primary.document, primary.facts, work)?;
+        file.rust_crate_context = Some(context);
+        Some(file)
+    }
+
+    /// The file `document` at the placement it states.
+    fn placed(
+        &self,
+        document: &'source StaticSource<'source>,
+        work: &mut Work,
+    ) -> Option<File<'source>> {
+        self.open(document, admitted_facts(document)?, work)
+    }
+}
+
+/// The types the fields and the callables of a file declare, read in one crate.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReadRows {
+    /// By the place among the declarations of the file, in order.
+    fields: Box<[(usize, TypeOwner)]>,
+    /// By the place among the declared types of the file, in the order of the names these
+    /// belong to. No two have one name.
+    returns: Box<[(usize, TypeOwner)]>,
+}
+
+/// A held type with its place in the results, which stay as they are while a publication is
+/// read.
+type HeldOwner<'rows> = &'rows (usize, TypeOwner);
+
+impl ReadRows {
+    pub(super) fn of<'source>(
+        namespaces: &Namespaces<'source>,
+        file: &File<'source>,
+        work: &mut Work,
+    ) -> Self {
+        Self {
+            fields: namespaces.field_owners(file, work),
+            returns: namespaces.return_owners_of(file, work),
         }
-        let files = rust_files(files);
-        let ordinal = |path: &str| {
-            let position = files
-                .binary_search_by(|file| file.document.path.as_str().cmp(path))
-                .ok()?;
-            u32::try_from(position).ok()
+    }
+
+    /// The type of the field at `ordinal` among the declarations of the file.
+    pub(super) fn field(&self, ordinal: usize) -> Option<&TypeOwner> {
+        let at = self.fields.binary_search_by_key(&ordinal, |row| row.0);
+        Some(&self.fields[at.ok()?].1)
+    }
+
+    /// The type of the field named at `name`.
+    fn field_named(&self, facts: &SyntaxFacts, name: ByteRange) -> Option<HeldOwner<'_>> {
+        let symbols = facts.symbols();
+        let is_named = |(ordinal, _): &HeldOwner<'_>| {
+            let symbol = symbols.get(*ordinal);
+            symbol.is_some_and(|symbol| symbol.name_range == Some(name))
         };
-        let sources = namespaces.sources();
-        let rows = namespaces
-            .return_owners
-            .prepared_rows()
-            .iter()
-            .map(|(&(path, name), returned)| {
-                let owner_symbol = returned
-                    .owner
-                    .file
-                    .facts
-                    .symbols()
-                    .element_offset(returned.owner.symbol)?;
-                let ended = match returned.ended {
-                    None => Ended::Reader,
-                    Some(ended) if ended.path != returned.owner.file.path.as_str() => return None,
-                    Some(ended) => ended.context.map_or(Some(Ended::Own), |context| {
-                        u32::try_from(context).ok().map(Ended::Context)
-                    })?,
-                };
-                let placement = sources.placement(returned.owner.file)?;
-                let placement = placement.map_or(0, |other| other.saturating_add(1));
-                Some(Row {
-                    file: ordinal(path)?,
-                    name,
-                    owner_file: ordinal(returned.owner.file.path.as_str())?,
-                    owner_placement: u32::try_from(placement).ok()?,
-                    owner_symbol: u32::try_from(owner_symbol).ok()?,
-                    written: returned.written,
-                    ended,
-                })
-            })
-            .collect::<Option<Box<[_]>>>()?;
-        Some(Self {
-            rows,
-            file_count: files.len(),
-            used,
+        self.fields.iter().find(is_named)
+    }
+
+    /// The type the callable or field named at `name` declares, and where it is written.
+    fn returned(&self, facts: &StaticFacts, name: ByteRange) -> Option<(HeldOwner<'_>, ByteRange)> {
+        let declared = facts.declared_types();
+        let named = |at: usize| declared.get(at).map(|(name, _)| *name);
+        let at = self
+            .returns
+            .binary_search_by(|(at, _)| named(*at).cmp(&Some(name)));
+        let row = &self.returns[at.ok()?];
+        declared.get(row.0).map(|(_, written)| (row, *written))
+    }
+
+    /// The fields with a type, and the types.
+    pub(super) fn fields<'rows, 'facts>(
+        &'rows self,
+        facts: &'facts SyntaxFacts,
+    ) -> impl Iterator<Item = (&'facts SyntaxSymbol, &'rows TypeOwner)> {
+        let symbols = facts.symbols();
+        let fields = self.fields.iter();
+        fields.filter_map(move |(ordinal, owner)| Some((symbols.get(*ordinal)?, owner)))
+    }
+
+    /// The callables and fields whose declared type names something, and the types.
+    pub(super) fn returns<'rows, 'facts>(
+        &'rows self,
+        facts: &'facts SyntaxFacts,
+    ) -> impl Iterator<Item = (&'facts SyntaxSymbol, &'rows TypeOwner)> {
+        let declared = facts.static_facts();
+        // The declarations are gone through only for a file with such a type.
+        let symbols = if self.returns.is_empty() {
+            &[][..]
+        } else {
+            facts.symbols()
+        };
+        symbols.iter().filter_map(move |symbol| {
+            let ((_, owner), _) = self.returned(declared?, symbol.name_range?)?;
+            Some((symbol, owner))
         })
     }
 
-    /// Fills the tables with the earlier rows, and reads the types again that a file of
-    /// `bodies` declares.
-    fn restore<'source>(
-        &self,
-        namespaces: &mut Namespaces<'source>,
-        files: &BTreeMap<&'source str, File<'source>>,
-        bodies: &EditedBodies,
-    ) -> bool {
-        let files = rust_files(files);
-        if files.len() != self.file_count {
-            return false;
-        }
-        let edited = |row: &&Row| {
-            let file = files.get(row.file as usize);
-            file.is_some_and(|file| bodies.contains(file.document.path.as_str()))
-        };
-        let sources = namespaces.sources();
-        let Some(returns) = self
-            .rows
-            .iter()
-            .filter(|row| !edited(row))
-            .map(|row| {
-                let path = files.get(row.file as usize)?.document.path.as_str();
-                let owner = files.get(row.owner_file as usize)?.document.path.as_str();
-                let other = (row.owner_placement as usize).checked_sub(1);
-                let file = sources.source(owner, other)?;
-                let place = bodies.place(owner, row.owner_symbol as usize)?;
-                let symbol = file.facts.symbols().get(place)?;
-                Some((
-                    (path, row.name),
-                    CallableReturn {
-                        owner: Target { file, symbol },
-                        written: row.written,
-                        ended: match row.ended {
-                            Ended::Reader => None,
-                            Ended::Own => Some(None),
-                            Ended::Context(context) => Some(Some(context as usize)),
-                        }
-                        .map(|context| ReadCrate {
-                            path: file.path.as_str(),
-                            context,
-                        }),
-                    },
-                ))
-            })
-            .collect::<Option<BTreeMap<_, _>>>()
-        else {
-            return false;
-        };
-        // Every endpoint is rebound before replacing the namespace tables. The caller
-        // proved the complete Rust sequence, placement, configuration and admissions.
-        namespaces.return_owners.set_rows(returns);
-        namespaces.calls = files
-            .iter()
-            .filter(|file| !file.facts.calls().is_empty())
-            .map(|file| (file.document.path.as_str(), file.facts.call_lookup()))
-            .collect();
-        for file in files {
-            if bodies.contains(file.document.path.as_str()) {
-                // The count of the earlier work stands for these as well.
-                namespaces.index_file_returns(file, &mut Work::new());
-            }
-        }
-        true
+    /// Every type with the place of the declaration that names it.
+    #[cfg(test)]
+    pub(super) fn lists(&self) -> impl Iterator<Item = &(usize, TypeOwner)> {
+        self.fields.iter().chain(&self.returns)
     }
 
-    const fn header_size() -> usize {
-        size_of::<Self>() + 2 * size_of::<usize>()
+    pub(super) fn owners(&self) -> impl Iterator<Item = &TypeOwner> {
+        let rows = self.fields.iter().chain(&self.returns);
+        rows.map(|(_, owner)| owner)
     }
 
-    pub(in crate::static_resolution) fn measured_size(&self) -> usize {
-        Self::header_size() + size_of_val(self.rows.as_ref())
+    pub(super) fn owners_mut(&mut self) -> impl Iterator<Item = &mut TypeOwner> {
+        let rows = self.fields.iter_mut().chain(&mut self.returns);
+        rows.map(|(_, owner)| owner)
     }
 
-    pub(in crate::static_resolution) fn retained_size<T: GetSizeTracker>(
-        &self,
-        tracker: T,
-    ) -> (usize, T) {
-        (size_of_val(self.rows.as_ref()), tracker)
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.owners().fold(0, |bytes, owner| {
+            bytes
+                .saturating_add(size_of::<(usize, TypeOwner)>())
+                .saturating_add(owner.heap_bytes())
+        })
     }
 }
 
-fn rust_files<'a, 'source>(
-    files: &'a BTreeMap<&'source str, File<'source>>,
-) -> Vec<&'a File<'source>> {
-    files
-        .values()
-        .filter(|file| file.language == Some(ShippedLanguage::Rust))
-        .collect()
+/// A method of an implementation at another placement of its file.
+#[derive(Clone, Debug)]
+pub(super) struct PlacedMethod {
+    /// The place among the declarations of the file.
+    pub(super) ordinal: usize,
+    pub(super) name: Box<str>,
+    /// The place among the implementations of the file.
+    pub(super) implementation: usize,
+    pub(super) implemented: Implemented,
+}
+
+impl PlacedMethod {
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.name.len())
+            .saturating_add(self.implemented.heap_bytes())
+    }
+}
+
+/// What a file names at one of its other placements.
+#[derive(Default)]
+pub(super) struct PlacedTypes {
+    pub(super) methods: Box<[PlacedMethod]>,
+    /// The fields are left out: no lookup asks for their types at another placement.
+    pub(super) read: ReadRows,
+}
+
+impl PlacedTypes {
+    pub(super) fn of<'source>(
+        namespaces: &Namespaces<'source>,
+        document: &'source StaticSource<'source>,
+        opening: &Opening<'_, 'source>,
+        work: &mut Work,
+    ) -> Self {
+        let Some(file) = opening.placed(document, work) else {
+            return Self::default();
+        };
+        let written = file.facts.inherent_impls();
+        let mut methods = Vec::new();
+        for (ordinal, symbol) in document.facts.symbols().iter().enumerate() {
+            work.charge();
+            if !symbol.kinds.contains(&SymbolKind::Callable) || file.conditional(symbol.item_range)
+            {
+                continue;
+            }
+            let place = inherent_member(&file, symbol)
+                .and_then(|implementation| written.element_offset(implementation));
+            let target = Target {
+                file: document,
+                symbol,
+            };
+            let Some(place) = place.filter(|_| (opening.admitted)(target)) else {
+                continue;
+            };
+            methods.push(PlacedMethod {
+                ordinal,
+                name: symbol.name.as_str().into(),
+                implementation: place,
+                implemented: namespaces.implemented_type(&file, &written[place], work),
+            });
+        }
+        let mut read = ReadRows::default();
+        if document.placement.module().is_some() {
+            read.returns = namespaces.return_owners_of(&file, work);
+        }
+        Self {
+            methods: methods.into(),
+            read,
+        }
+    }
+}
+
+/// The types `file` names in each other crate that compiles it, by the position of that
+/// crate among its crate contexts.
+pub(super) fn context_rows<'source>(
+    namespaces: &Namespaces<'source>,
+    file: &File<'source>,
+    opening: &Opening<'_, 'source>,
+    work: &mut Work,
+) -> Box<[ReadRows]> {
+    let count = namespaces.crate_contexts_of(file.document.path.as_str());
+    let read = |context| {
+        let opened = opening.context(file, context, work);
+        opened.map_or_else(ReadRows::default, |file| {
+            ReadRows::of(namespaces, &file, work)
+        })
+    };
+    (0..count).map(read).collect()
+}
+
+impl<'source> Namespaces<'source> {
+    /// What the types of the fields of `file` name.
+    fn field_owners(&self, file: &File<'source>, work: &mut Work) -> Box<[(usize, TypeOwner)]> {
+        let mut owners = Vec::new();
+        for (ordinal, symbol) in file.document.facts.symbols().iter().enumerate() {
+            let field = Target {
+                file: file.document,
+                symbol,
+            };
+            if !RustSymbolKind::Field.matches(symbol.kind) || !self.available(field) {
+                continue;
+            }
+            let named = self.named_field_type(file, field, work);
+            let owner = named.map(|named| TypeOwner::capture(named, file, self.sources()));
+            owners.extend(owner.map(|owner| (ordinal, owner)));
+        }
+        owners.into()
+    }
+
+    /// What the declared types of the callables and fields of `file` name.
+    fn return_owners_of(&self, file: &File<'source>, work: &mut Work) -> Box<[(usize, TypeOwner)]> {
+        let sources = self.sources();
+        let mut owners = Vec::new();
+        for (at, &(name, written)) in file.facts.declared_types().iter().enumerate() {
+            work.charge();
+            let Some((named, own_trait)) = self.named_return(file, name, written, work) else {
+                continue;
+            };
+            let named = named.map(|named| TypeOwner::capture(named, file, sources));
+            let own_trait = own_trait.map(|target| TypePlace::capture((target, None), sources));
+            let owner = match (named, own_trait) {
+                (Some(TypeOwner::Member(path)), Some(Some(own_trait))) => {
+                    Some(TypeOwner::MemberOr(Box::new((path, own_trait))))
+                }
+                (None, Some(Some(own_trait))) => Some(TypeOwner::Declared(own_trait)),
+                (_, Some(None)) => Some(TypeOwner::Unplaced),
+                (named, _) => named,
+            };
+            owners.extend(owner.map(|owner| (at, owner)));
+        }
+        let declared = file.facts.declared_types();
+        owners.sort_unstable_by_key(|(at, _)| declared[*at].0);
+        owners.into()
+    }
+
+    /// What the type `written` of the callable or field named at `name` names in the crate
+    /// `file` is read in. Unless that is an item, the trait around a callable that returns
+    /// `Self` stands beside it.
+    fn named_return(
+        &self,
+        file: &File<'source>,
+        name: ByteRange,
+        written: ByteRange,
+        work: &mut Work,
+    ) -> Option<(Option<NamedType<'source>>, Option<Target<'source>>)> {
+        if file.declared_types.get(&name).copied().flatten() != Some(written)
+            || file.conditional(written)
+        {
+            return None;
+        }
+        let callable = file.target_at(name).filter(|target| {
+            target.symbol.kinds.contains(&SymbolKind::Callable)
+                || RustSymbolKind::Field.matches(target.symbol.kind)
+        })?;
+        let named = self.named_edge_type(file, written, work);
+        let returns_self = file
+            .text(written)
+            .is_some_and(|text| RustKeyword::SelfType.matches(text));
+        if matches!(named, Some(NamedType::Item(..))) || !returns_self {
+            return Some((named, None));
+        }
+        let own_trait = callable.symbol.container.as_deref();
+        let own_trait = own_trait.and_then(|container| file.qualified_target(container));
+        let own_trait = own_trait.filter(|target| {
+            RustSymbolKind::Trait.matches(target.symbol.kind) && self.available(*target)
+        });
+        Some((named, own_trait))
+    }
+
+    /// The return owner found without the held rows. The count of the step stands for this
+    /// work as well.
+    fn declared_return(
+        &self,
+        file: &File<'source>,
+        name: ByteRange,
+        written: ByteRange,
+    ) -> Option<CallableReturn<'source>> {
+        let (named, own_trait) = self.named_return(file, name, written, &mut Work::new())?;
+        let reader = ReadCrate::reader(file);
+        let (owner, ended) = named
+            .and_then(|named| self.named_target(file, named))
+            .or_else(|| own_trait.map(|target| (target, reader)))?;
+        Some(CallableReturn {
+            owner,
+            written,
+            ended: (ended != reader).then_some(ended),
+        })
+    }
+
+    /// The answer to a lookup of `key` in the return owners `table`, which held results give as
+    /// `found`. `again` looks up a type without a place.
+    fn read_return<Q: Asked + ?Sized>(
+        &self,
+        (table, key): (TableName, &Q),
+        found: Option<(HeldOwner<'_>, ByteRange)>,
+        again: impl FnOnce(ByteRange) -> Option<CallableReturn<'source>>,
+    ) -> Option<CallableReturn<'source>> {
+        let returned = found.and_then(|(row, written)| match self.bind_owner(&row.1) {
+            Ok(named) => named.map(|FieldType { owner, ended }| CallableReturn {
+                owner,
+                written,
+                ended,
+            }),
+            Err(_) => again(written),
+        });
+        let held = found.filter(|_| returned.is_some());
+        let held = held.map(|(row, _)| std::ptr::from_ref(row).addr());
+        record_row(table.into(), key, held, |state| {
+            if let Some(returned) = &returned {
+                state(returned.owner.file.path.as_str());
+            }
+        });
+        returned
+    }
+
+    /// The return owner of `callable`, read in the own crate of its file.
+    pub(super) fn own_return(&self, callable: Target<'source>) -> Option<CallableReturn<'source>> {
+        let path = callable.file.path.as_str();
+        let name = callable.symbol.name_range?;
+        let file = self.source_files.0.get(path);
+        let rows = file.zip(self.types.rows(path));
+        let found = rows.and_then(|(file, rows)| rows.own.returned(file.facts, name));
+        let key = declaration_key(path, callable.symbol);
+        self.read_return((TableName::ReturnOwners, &key), found, |written| {
+            self.declared_return(file?, name, written)
+        })
+    }
+
+    /// The return owner of the same callable at the other placement of the file in `module`.
+    pub(super) fn shared_return(
+        &self,
+        callable: Target<'source>,
+        module: &'source SymbolAddress,
+    ) -> Option<CallableReturn<'source>> {
+        let path = callable.file.path.as_str();
+        let name = callable.symbol.name_range?;
+        let placed = self.placed.get(path).map_or(&[][..], Vec::as_slice);
+        let is_at = |document: &&StaticSource<'_>| document.placement.module() == Some(module);
+        let found = placed.iter().rposition(is_at).and_then(|at| {
+            let rows = self.types.rows(path)?.placed.get(at)?;
+            rows.returned(placed[at].facts.static_facts()?, name)
+        });
+        let key = (declaration_key(path, callable.symbol), module);
+        self.read_return((TableName::SharedReturnOwners, &key), found, |_| None)
+    }
+
+    /// The return owner of the same callable in the other crate at `context` that compiles the
+    /// file: a library and the binary named after its package share one crate name, and each
+    /// resolves the type in its own module tree.
+    pub(super) fn context_return(
+        &self,
+        callable: Target<'source>,
+        context: usize,
+    ) -> Option<CallableReturn<'source>> {
+        let path = callable.file.path.as_str();
+        let name = callable.symbol.name_range?;
+        let rows = self.source_files.0.get(path).zip(self.types.rows(path));
+        let found = rows.and_then(|(file, rows)| {
+            let rows = rows.contexts.get(context)?;
+            rows.returned(file.facts, name)
+        });
+        let key = (declaration_key(path, callable.symbol), context);
+        self.read_return((TableName::ContextReturnOwners, &key), found, |_| None)
+    }
+
+    /// The type of `field` in the other crate at `context` that compiles its file.
+    pub(super) fn context_field(
+        &self,
+        field: Target<'source>,
+        context: usize,
+    ) -> Option<FieldType<'source>> {
+        let path = field.file.path.as_str();
+        let name = field.symbol.name_range?;
+        let rows = self.source_files.0.get(path).zip(self.types.rows(path));
+        let found = rows.and_then(|(file, rows)| {
+            let rows = rows.contexts.get(context)?;
+            rows.field_named(file.document.facts, name)
+        });
+        let declared = found.and_then(|row| self.bind_owner(&row.1).ok().flatten());
+        let held = found.filter(|_| declared.is_some());
+        let held = held.map(|row| std::ptr::from_ref(row).addr());
+        let form = TableName::ContextFieldTypes.into();
+        let key = (declaration_key(path, field.symbol), context);
+        record_row(form, &key, held, |state| {
+            if let Some(declared) = &declared {
+                state(declared.owner.file.path.as_str());
+            }
+        });
+        declared
+    }
+
+    /// The type of the field at `path`, read in the own crate of the file that declares it.
+    pub(super) fn own_field(&self, path: &[String]) -> Option<FieldType<'source>> {
+        let row = self.stated.row(TableName::Fields, path);
+        let declared = row.and_then(|(_, by)| {
+            let by = by.named()?;
+            let owner = self.types.rows(by.path.as_str())?.own.field(by.ordinal())?;
+            self.bind_owner(owner).unwrap_or_else(|_| {
+                let field = self.bind(TableName::Fields, by)?;
+                let file = self.source_files.0.get(by.path.as_str())?;
+                self.declared_field_type(file, field, &mut Work::new())
+            })
+        });
+        let held = row.filter(|_| declared.is_some()).map(second_address);
+        record_row(TableName::FieldTypes.into(), path, held, |state| {
+            if let Some(declared) = &declared {
+                state(declared.owner.file.path.as_str());
+            }
+        });
+        declared
+    }
 }

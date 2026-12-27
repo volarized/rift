@@ -8,46 +8,122 @@
 //! what it meets. Only a tree without one is held, and only an edited parse without one is
 //! taken. Any other text is parsed whole, so the facts of a text never depend on the texts
 //! before it.
+//!
+//! The walk of a held tree is kept beside it, and the next one follows it from the bytes the
+//! edit and the parse changed. The walk of a text with a syntax error follows it as well, over
+//! a tree parsed whole, and leaves it for the texts after it.
 
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 use crate::EditShift;
+use crate::extract::{Change, EditedWalk, KeptWalk, Walks};
 
 /// The last tree without a syntax error that one file's sources were parsed to.
 ///
 /// The value starts empty. [`SyntaxProvider::analyze_held`](crate::SyntaxProvider::analyze_held)
 /// fills it and reads it back.
 #[derive(Debug, Default)]
-pub struct HeldTree(Option<ParsedText>);
+pub struct HeldTree {
+    parsed: Option<ParsedText>,
+    /// Whether the text parsed last is the held one.
+    current: bool,
+    /// The walk of the text held before that one, until the held one is walked.
+    previous: Option<KeptWalk>,
+    /// What changed between the last walked text and the one parsed last.
+    change: Option<Change>,
+    /// Whether the walk of the text parsed last followed an earlier one.
+    #[cfg(test)]
+    followed: bool,
+}
 
 /// One tree and the text the parser read for it.
 #[derive(Debug)]
 struct ParsedText {
     text: Box<str>,
     tree: Tree,
+    walk: Option<KeptWalk>,
 }
 
 impl HeldTree {
     /// Whether no tree is held.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.parsed.is_none()
+    }
+
+    /// Bytes of the rows kept to walk the next text.
+    #[must_use]
+    pub fn row_bytes(&self) -> usize {
+        let walk = self.parsed.as_ref().and_then(|parsed| parsed.walk.as_ref());
+        walk.map_or(0, KeptWalk::retained_bytes)
+    }
+
+    /// Drops the kept rows. The next text is walked whole.
+    pub fn drop_rows(&mut self) {
+        if let Some(parsed) = &mut self.parsed {
+            parsed.walk = None;
+        }
+    }
+
+    /// Forgets what the text parsed last kept of the one before it, and keeps no rows of its
+    /// own: its walk reads another text or tree than the one parsed here.
+    pub(crate) fn leave_walk(&mut self) {
+        self.previous = None;
+        self.change = None;
+        self.current = false;
+    }
+
+    /// The walk the text parsed last can follow, and the place for its own when it is held.
+    pub(crate) fn walks(&mut self) -> Option<Walks<'_>> {
+        let change = self.change.take();
+        let parsed = self.parsed.as_mut()?;
+        let (walk, kept) = if self.current {
+            (self.previous.take(), Some(&mut parsed.walk))
+        } else {
+            // A later text without an error follows the kept walk again.
+            (change.and_then(|_| parsed.walk.clone()), None)
+        };
+        Some(Walks {
+            edited: change
+                .zip(walk)
+                .map(|(change, walk)| EditedWalk { change, walk }),
+            kept,
+            #[cfg(test)]
+            followed: &mut self.followed,
+        })
     }
 
     /// Parses `text`, reusing what the edit since the held tree left unchanged.
     fn parse(&mut self, parser: &mut Parser, text: &str) -> Option<Tree> {
-        let tree = match self
-            .0
+        self.previous = None;
+        self.change = None;
+        self.current = false;
+        #[cfg(test)]
+        {
+            self.followed = false;
+        }
+        let (tree, change) = if let Some((tree, change)) = self
+            .parsed
             .as_ref()
             .and_then(|parsed| parsed.reparse(parser, text))
         {
-            Some(tree) => tree,
-            None => parser.parse(text, None)?,
+            (tree, Some(change))
+        } else {
+            let tree = parser.parse(text, None)?;
+            let change = self
+                .parsed
+                .as_ref()
+                .and_then(|parsed| parsed.change_to(&tree, text));
+            (tree, change)
         };
+        self.change = change;
         if !tree.root_node().has_error() {
-            self.0 = Some(ParsedText {
+            self.previous = self.parsed.take().and_then(|parsed| parsed.walk);
+            self.current = true;
+            self.parsed = Some(ParsedText {
                 text: text.into(),
                 tree: tree.clone(),
+                walk: None,
             });
         }
         Some(tree)
@@ -55,24 +131,63 @@ impl HeldTree {
 }
 
 impl ParsedText {
-    /// The tree of `text` parsed from this one; `None` when it holds a syntax error or
-    /// `parser` reads another grammar.
-    fn reparse(&self, parser: &mut Parser, text: &str) -> Option<Tree> {
+    /// The tree of `text` parsed from this one, with what changed in it; `None` when it holds
+    /// a syntax error or `parser` reads another grammar.
+    fn reparse(&self, parser: &mut Parser, text: &str) -> Option<(Tree, Change)> {
         if !parser
             .language()
             .is_some_and(|language| *language == *self.tree.language())
         {
             return None;
         }
-        let Some(edit) = input_edit(&self.text, text) else {
-            return Some(self.tree.clone());
+        let Some((edited, edit)) = self.edited(text) else {
+            // An equal text changed nothing up to its end.
+            let end = text.len();
+            let change = Change {
+                start: end,
+                old_end: end,
+                new_end: end,
+            };
+            return Some((self.tree.clone(), change));
         };
+        let tree = parser
+            .parse(text, Some(&edited))
+            .filter(|tree| !tree.root_node().has_error())?;
+        let change = changed(&edited, &edit, &tree);
+        Some((tree, change))
+    }
+
+    /// What changed between this tree and `tree`, which `text` was parsed to whole. `None` for
+    /// a tree of another grammar and for equal texts.
+    fn change_to(&self, tree: &Tree, text: &str) -> Option<Change> {
+        if *tree.language() != *self.tree.language() {
+            return None;
+        }
+        let (edited, edit) = self.edited(text)?;
+        Some(changed(&edited, &edit, tree))
+    }
+
+    /// This tree with the places of `text`; `None` for the text it was parsed from.
+    fn edited(&self, text: &str) -> Option<(Tree, InputEdit)> {
+        let edit = input_edit(&self.text, text)?;
         let mut edited = self.tree.clone();
         edited.edit(&edit);
-        parser
-            .parse(text, Some(&edited))
-            .filter(|tree| !tree.root_node().has_error())
+        Some((edited, edit))
     }
+}
+
+/// The bytes of `edit` and of the ranges whose structure differs between the edited tree and
+/// the one of the new text.
+fn changed(edited: &Tree, edit: &InputEdit, tree: &Tree) -> Change {
+    let mut change = Change {
+        start: edit.start_byte,
+        old_end: edit.old_end_byte,
+        new_end: edit.new_end_byte,
+    };
+    for range in edited.changed_ranges(tree) {
+        change.cover(&(range.start_byte..range.end_byte));
+    }
+    change
 }
 
 /// Parses `text` whole, or through the tree `held` keeps.
@@ -124,8 +239,9 @@ fn point_after(from: Point, text: &str) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SyntaxLimits, SyntaxProvider, SyntaxSource, registry};
+    use crate::{SyntaxDocument, SyntaxLimits, SyntaxProvider, SyntaxSource, registry};
     use rift_core::ProjectPath;
+    use std::ops::Range;
 
     /// Rounds of random edits per language. Each changes one declaration and then breaks the
     /// result in a few places.
@@ -157,6 +273,40 @@ mod tests {
         }
     }
 
+    /// What a text gives without a held tree. A test that comes back to a text keeps it.
+    struct Fresh {
+        text: String,
+        structure: String,
+        facts: SyntaxDocument,
+    }
+
+    impl Fresh {
+        fn of(provider: &dyn SyntaxProvider, path: &ProjectPath, text: &str) -> Self {
+            let whole = parser_of(provider).parse(text, None).expect("a parse");
+            let source = SyntaxSource {
+                path,
+                text,
+                identity: None,
+            };
+            Self {
+                text: text.to_owned(),
+                structure: whole.root_node().to_sexp(),
+                facts: provider
+                    .analyze(source, SyntaxLimits::DEFAULT)
+                    .expect("facts"),
+            }
+        }
+    }
+
+    fn parser_of(provider: &dyn SyntaxProvider) -> Parser {
+        let grammar = crate::SyntaxNames::new(provider.language())
+            .expect("a shipped language")
+            .grammar();
+        let mut parser = Parser::new();
+        parser.set_language(grammar).expect("a shipped grammar");
+        parser
+    }
+
     /// Analyzes `text` through `held` and checks the answer against a parse without it.
     /// Returns whether the held tree answered.
     fn analyzed_as_fresh(
@@ -165,38 +315,58 @@ mod tests {
         text: &str,
         held: &mut HeldTree,
     ) -> bool {
-        let source = SyntaxSource {
-            path,
-            text,
-            identity: None,
-        };
-        let grammar = crate::SyntaxNames::new(provider.language())
-            .expect("a shipped language")
-            .grammar();
-        let mut parser = Parser::new();
-        parser.set_language(grammar).expect("a shipped grammar");
+        analyzed_as(provider, path, &Fresh::of(provider, path, text), held)
+    }
+
+    /// The same for a text whose parse without a held tree is known.
+    fn analyzed_as(
+        provider: &dyn SyntaxProvider,
+        path: &ProjectPath,
+        fresh: &Fresh,
+        held: &mut HeldTree,
+    ) -> bool {
+        let text = fresh.text.as_str();
+        let mut parser = parser_of(provider);
         let edited = held
-            .0
+            .parsed
             .as_ref()
-            .and_then(|parsed| parsed.reparse(&mut parser, text));
-        let whole = parser.parse(text, None).expect("a parse");
+            .and_then(|parsed| parsed.reparse(&mut parser, text))
+            .map(|(tree, _)| tree);
         if let Some(edited) = &edited {
             assert_eq!(
                 edited.root_node().to_sexp(),
-                whole.root_node().to_sexp(),
+                fresh.structure,
                 "{path:?}:\n{text}"
             );
         }
-        let limits = SyntaxLimits::DEFAULT;
         assert_eq!(
-            provider.analyze_held(source, limits, held).expect("facts"),
-            provider.analyze(source, limits).expect("facts"),
+            analyzed_held(provider, path, text, held),
+            fresh.facts,
             "{path:?}:\n{text}"
         );
         edited.is_some()
     }
 
-    fn random_edits_equal_fresh_parses(path: &str, declarations: &[&str]) {
+    /// The facts of `text` through `held`.
+    fn analyzed_held(
+        provider: &dyn SyntaxProvider,
+        path: &ProjectPath,
+        text: &str,
+        held: &mut HeldTree,
+    ) -> SyntaxDocument {
+        let source = SyntaxSource {
+            path,
+            text,
+            identity: None,
+        };
+        provider
+            .analyze_held(source, SyntaxLimits::DEFAULT, held)
+            .expect("facts")
+    }
+
+    /// Returns how many of the [`ROUNDS`] valid sources followed the walk before them, and how
+    /// many sources broken after them did.
+    fn random_edits_equal_fresh_parses(path: &str, declarations: &[&str]) -> (usize, usize) {
         let path = ProjectPath::new(path).expect("a project path");
         let extension = path.as_ref().extension().and_then(|name| name.to_str());
         let provider = registry::provider_for_extension(extension.expect("an extension"))
@@ -204,7 +374,7 @@ mod tests {
         let mut sequence = Sequence(88_172_645_463_325_252);
         let mut held = HeldTree::default();
         let mut file: Vec<&str> = declarations.repeat(3);
-        let mut reused = 0;
+        let (mut reused, mut follows, mut broken_follows) = (0, 0, 0);
         analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
         for _ in 0..ROUNDS {
             let piece = declarations[sequence.below(declarations.len())];
@@ -220,20 +390,223 @@ mod tests {
             }
             let valid = file.concat();
             reused += usize::from(analyzed_as_fresh(provider, &path, &valid, &mut held));
+            follows += usize::from(held.followed);
             let mut broken = valid;
             for _ in 0..sequence.below(BROKEN_EDITS_MAX + 1) {
                 let start = broken.floor_char_boundary(sequence.place(broken.len()));
                 let end = broken.floor_char_boundary(start + sequence.below(12));
                 broken.replace_range(start..end, BROKEN[sequence.below(BROKEN.len())]);
                 analyzed_as_fresh(provider, &path, &broken, &mut held);
+                broken_follows += usize::from(held.followed);
             }
         }
         assert_eq!(reused, ROUNDS, "every valid source follows a held tree");
+        (follows, broken_follows)
+    }
+
+    /// Statements of a file with more of them than a walk has blocks.
+    const STATEMENTS: usize = 700;
+    /// The statements that are edited one after the other, each in the file as it was.
+    const PLACES: [usize; 9] = [0, 1, 2, 299, 300, 301, 302, 303, STATEMENTS - 1];
+    /// New statements the edits of one place write.
+    const NEW_STATEMENTS: usize = 6;
+
+    /// One of the tests the edits of a file with many statements are divided into, by positions
+    /// in [`PLACES`]. The blocks of a held walk follow the edits before, so a part repeats the
+    /// edits of the places right before its own, whose answers another part compares.
+    struct Part {
+        repeated: Range<usize>,
+        compared: Range<usize>,
+        /// Whether the edits of a broken text come after the places.
+        errors: bool,
+    }
+
+    const START: Part = Part {
+        repeated: 0..0,
+        compared: 0..3,
+        errors: false,
+    };
+    const MIDDLE: Part = Part {
+        repeated: 0..0,
+        compared: 3..6,
+        errors: false,
+    };
+    const BEHIND_THE_MIDDLE: Part = Part {
+        repeated: 3..6,
+        compared: 6..8,
+        errors: false,
+    };
+    const END: Part = Part {
+        repeated: 0..0,
+        compared: 8..9,
+        errors: true,
+    };
+
+    /// The last place and the broken text behind the edits of every other place, as one chain. A
+    /// block an earlier edit divided stays so while the edits far from it move its rows.
+    const ONE_CHAIN: Part = Part {
+        repeated: 0..8,
+        compared: 8..9,
+        errors: true,
+    };
+
+    /// Divides the edits of each file among tests: a module of its name with one for each part.
+    macro_rules! in_parts {
+        ($($name:ident: $edits:expr;)+) => {
+            $(mod $name {
+                #[test]
+                fn start() {
+                    $edits(&super::START);
+                }
+
+                #[test]
+                fn middle() {
+                    $edits(&super::MIDDLE);
+                }
+
+                #[test]
+                fn behind_the_middle() {
+                    $edits(&super::BEHIND_THE_MIDDLE);
+                }
+
+                #[test]
+                fn end() {
+                    $edits(&super::END);
+                }
+            })+
+        };
+    }
+
+    in_parts! {
+        edits_of_many_rust_items_follow: super::edits_of_rust_items_follow;
+        edits_of_many_javascript_statements_follow: super::edits_of_javascript_statements_follow;
+        edits_of_many_typescript_statements_follow: super::edits_of_typescript_statements_follow;
+        edits_of_many_tsx_statements_follow: super::edits_of_tsx_statements_follow;
+        edits_of_many_python_statements_follow: super::edits_of_python_statements_follow;
+    }
+
+    #[test]
+    fn edits_of_many_rust_items_follow_in_one_chain() {
+        edits_of_rust_items_follow(&ONE_CHAIN);
+    }
+
+    #[test]
+    fn the_parts_compare_every_place_once() {
+        let parts = [START, MIDDLE, BEHIND_THE_MIDDLE, END];
+        assert_eq!(parts.iter().filter(|part| part.errors).count(), 1);
+        let compared = parts.into_iter().flat_map(|part| part.compared);
+        assert!(compared.eq(0..PLACES.len()));
+    }
+
+    /// Each edit of a file with more statements than blocks moves the rows it leaves unchanged:
+    /// at the start, in the middle and at the end of the file, inside a statement and across
+    /// its borders. So does the first text without an error after edits of a `broken` one.
+    fn edits_of_many_statements_follow(
+        part: &Part,
+        path: &str,
+        comment: &str,
+        broken: &str,
+        statement: fn(usize) -> String,
+    ) {
+        let path = ProjectPath::new(path).expect("a project path");
+        let extension = path.as_ref().extension().and_then(|name| name.to_str());
+        let provider = registry::provider_for_extension(extension.expect("an extension"))
+            .expect("a shipped provider");
+        let mut held = HeldTree::default();
+        let mut file: Vec<String> = (0..STATEMENTS).map(statement).collect();
+        let mut whole = Fresh::of(provider, &path, &file.concat());
+        analyzed_as(provider, &path, &whole, &mut held);
+        for index in part.repeated.clone().chain(part.compared.clone()) {
+            let place = PLACES[index];
+            let mut next = STATEMENTS + NEW_STATEMENTS * index;
+            let mut edited = file.clone();
+            for edit in 0..5 {
+                next += 1;
+                match edit {
+                    0 => edited[place] = statement(next),
+                    1 => edited.insert(place, statement(next)),
+                    2 => drop(edited.remove(place)),
+                    3 => edited[place].push_str(comment),
+                    _ => {
+                        let last = (place + 4).min(edited.len());
+                        drop(edited.splice(place..last, [statement(next), statement(next + 1)]));
+                    }
+                }
+                let text = edited.concat();
+                if part.compared.contains(&index) {
+                    analyzed_as_fresh(provider, &path, &text, &mut held);
+                } else {
+                    drop(analyzed_held(provider, &path, &text, &mut held));
+                }
+                assert!(held.followed, "edit {edit} of statement {place}");
+            }
+            analyzed_as(provider, &path, &whole, &mut held);
+            assert!(held.followed, "all edits of statement {place} undone");
+        }
+        if !part.errors {
+            return;
+        }
+        // The rows of the statements before, between and after two places stay.
+        let mut next = STATEMENTS + NEW_STATEMENTS * PLACES.len();
+        for [first, second] in [[10, 400], [400, 10], [STATEMENTS - 1, 0]] {
+            file.insert(first, broken.to_owned());
+            let with_error = Fresh::of(provider, &path, &file.concat());
+            analyzed_as(provider, &path, &with_error, &mut held);
+            analyzed_as(provider, &path, &whole, &mut held);
+            assert!(
+                held.followed,
+                "the text before the error at {first} is back"
+            );
+            analyzed_as(provider, &path, &with_error, &mut held);
+            next += 1;
+            file.insert(second, statement(next));
+            analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
+            file.retain(|statement| statement != broken);
+            whole = Fresh::of(provider, &path, &file.concat());
+            analyzed_as(provider, &path, &whole, &mut held);
+            assert!(held.followed, "the error at {first} is gone");
+        }
+    }
+
+    /// Puts each piece at every border of `file`, with a line end at the end of the text and
+    /// without, and takes it out again. Every text starts with `mark`. The rows of the others
+    /// are moved, unless the piece `decides` them.
+    fn pieces_at_every_border_equal_fresh_parses(
+        (path, mark): (&str, &str),
+        file: &[&str],
+        pieces: &[(&str, bool)],
+    ) {
+        let path = ProjectPath::new(path).expect("a project path");
+        let extension = path.as_ref().extension().and_then(|name| name.to_str());
+        let provider = registry::provider_for_extension(extension.expect("an extension"))
+            .expect("a shipped provider");
+        let whole = format!("{mark}{}", file.concat());
+        for (piece, decides) in pieces {
+            let mut held = HeldTree::default();
+            let mut follows = 0;
+            analyzed_as_fresh(provider, &path, &whole, &mut held);
+            for place in 0..=file.len() {
+                let (before, after) = file.split_at(place);
+                let text = format!("{mark}{}{piece}{}", before.concat(), after.concat());
+                analyzed_as_fresh(provider, &path, &text, &mut held);
+                analyzed_as_fresh(provider, &path, &whole, &mut held);
+                follows += usize::from(held.followed);
+                for text in [&text, &whole] {
+                    let text = text.trim_end_matches('\n');
+                    analyzed_as_fresh(provider, &path, text, &mut held);
+                }
+                analyzed_as_fresh(provider, &path, &whole, &mut held);
+            }
+            assert!(
+                *decides || follows > file.len() / 2,
+                "{path:?}, {piece:?}: {follows} edits moved rows"
+            );
+        }
     }
 
     #[test]
     fn random_edits_of_rust_equal_fresh_parses() {
-        random_edits_equal_fresh_parses(
+        let (follows, broken) = random_edits_equal_fresh_parses(
             "src/lib.rs",
             &[
                 "/// Adds é.\npub fn add(left: u32, right: u32) -> u32 {\n    left + right\n}\n\n",
@@ -245,6 +618,155 @@ mod tests {
                 "// A comment 'a.\ntrait Area: Sized {\n    fn area(&self) -> f64;\n}\n\n",
             ],
         );
+        assert!(follows > ROUNDS / 2, "{follows} edits moved rows");
+        assert!(broken > 0, "sources with an error moved rows too");
+    }
+
+    fn edits_of_rust_items_follow(part: &Part) {
+        edits_of_many_statements_follow(part, "src/many.rs", "// é\n", "fn open() {\n", |number| {
+            match number % 4 {
+                0 => format!("use module{number}::{{Name{number}, vec}};\n"),
+                1 => format!(
+                    "/// Text é.\n#[derive(Debug)]\npub struct Item{number} {{\n    field: u8,\n}}\n\n"
+                ),
+                2 => format!(
+                    "impl Area for Item{} {{\n    fn method(&self, value: u8) -> u8 {{\n        let other = value + self.field;\n        other\n    }}\n}}\n\n",
+                    number - 1
+                ),
+                _ => format!(
+                    "#[cfg(unix)]\npub fn function{number}(left: u8) -> u8 {{\n    call!(left);\n    left\n}}\n\n"
+                ),
+            }
+        });
+    }
+
+    /// Pieces that belong to the item after them, wherever it stands, that change what macros
+    /// and impls elsewhere mean, or whose text the walk reads apart from its tree.
+    #[test]
+    fn rust_pieces_at_every_border_equal_fresh_parses() {
+        let file = [
+            "#![allow(dead_code)]\n",
+            "use std::fmt;\n",
+            "#[cfg(test)]\n#[path = \"x.rs\"]\n\n// A note.\n\nmod outside;\n",
+            "pub trait Area {\n    fn area(&self) -> f64;\n}\n",
+            "// A note.\nmacro_rules! keep {\n    ($value:ident) => { $value };\n}\n",
+            "fn read(value: u8, other: u8) -> u8 {\n    keep!(value);\n    value + other\n}\n",
+            "#[derive(Debug, Clone)]\npub struct Dot {\n    size: f64,\n}\n",
+            "impl Area for Dot {\n    fn area(&self) -> f64 { self.size }\n}\n",
+            "#[global_allocator]\nstatic HEAP: Dot = Dot { size: 1.0 };\n",
+        ];
+        // Each with whether other items read it, or it leaves no rows.
+        let pieces = [
+            ("#[cfg(unix)]\n", false),
+            ("#[macro_use]\n\n", false),
+            ("#![cfg(unix)]\n", false),
+            ("// A note.\n\n", false),
+            ("/// Documents é.\n", false),
+            ("mod inside;\n", false),
+            ("use other::vec::*;\n", false),
+            ("use other::{derive, a::{b, c::{self, d}}};\n", false),
+            ("#[macro_use]\nextern crate other;\n", false),
+            ("macro_rules! derive {\n    () => {};\n}\n", false),
+            (
+                "macro_rules! keep {\n    ($value:ident) => { let $value = other; };\n}\n",
+                true,
+            ),
+            ("trait Extra {\n    fn extra(&self);\n}\n", false),
+            ("trait Area {}\n", true),
+            (
+                "impl Area for u8 {\n    fn area(&self) -> f64 { 1.0 }\n}\n",
+                false,
+            ),
+            (
+                "const impl Area for u16 {\n    fn area(&self) -> f64 { 1.0 }\n}\n",
+                true,
+            ),
+            ("trait Bound: where u8: Copy {}\n", true),
+            (
+                "mod tests {\n    use super::*;\n    macro_rules! test { () => {}; }\n}\n",
+                false,
+            ),
+            ("struct Open {\n", false),
+            ("}\n", false),
+        ];
+        for mark in ["", "\u{feff}"] {
+            pieces_at_every_border_equal_fresh_parses(("src/lib.rs", mark), &file, &pieces);
+        }
+    }
+
+    #[test]
+    fn the_items_of_an_impl_follow_the_visibility_of_its_trait() {
+        let path = ProjectPath::new("src/lib.rs").expect("a project path");
+        let provider = registry::provider_for_extension("rs").expect("the Rust provider");
+        let text = |first: &str| {
+            format!(
+                "{first}\nstruct Dot;\n\nfn end() {{}}\n\nimpl Area for Dot {{\n    fn area(&self) {{}}\n}}\n"
+            )
+        };
+        let mut held = HeldTree::default();
+        for (first, follows) in [
+            ("trait Area { fn area(&self); }", false),
+            ("trait Area { fn area(&self); fn more(&self) {} }", true),
+            ("trait Area { fn area(&self); }\ntrait Other {}", true),
+            ("pub trait Area { fn area(&self); }\ntrait Other {}", false),
+            ("pub trait Area { fn area(&self); }", true),
+            ("", false),
+        ] {
+            analyzed_as_fresh(provider, &path, &text(first), &mut held);
+            assert_eq!(held.followed, follows, "{first}");
+        }
+    }
+
+    /// The keywords the parser never sees are blank in the text it reads.
+    #[test]
+    fn an_edit_of_blanked_keywords_equals_a_fresh_parse() {
+        let path = ProjectPath::new("src/lib.rs").expect("a project path");
+        let provider = registry::provider_for_extension("rs").expect("the Rust provider");
+        let mut held = HeldTree::default();
+        for bound in [
+            "[const] Area",
+            "~const  Area",
+            "        Area",
+            "[const] Area",
+        ] {
+            let text =
+                format!("struct Dot;\n\nfn read<T: {bound}>(value: T) {{}}\n\nfn end() {{}}\n");
+            analyzed_as_fresh(provider, &path, &text, &mut held);
+        }
+    }
+
+    /// Imports are charged for each level of their groups, over the whole file.
+    #[test]
+    fn a_followed_walk_refuses_the_imports_a_fresh_one_refuses() {
+        let path = ProjectPath::new("src/lib.rs").expect("a project path");
+        let provider = registry::provider_for_extension("rs").expect("the Rust provider");
+        let import = "use a::{b::{c::{d::{e::{f, g, h, i, j}}}}};\n";
+        let texts = [
+            format!("{import}\nfn one() {{}}\n"),
+            format!("{import}\nfn one() {{}}\n\n{import}"),
+            format!("{import}\nfn two() {{}}\n\n{import}"),
+            format!("{import}{import}\nfn two() {{}}\n\n{import}"),
+        ];
+        let mut refused = 0;
+        for elements_max in 1..200 {
+            let limits = SyntaxLimits::new(1 << 10, elements_max, 64).expect("bounds");
+            let mut held = HeldTree::default();
+            for text in &texts {
+                let source = SyntaxSource {
+                    path: &path,
+                    text,
+                    identity: None,
+                };
+                let fresh = provider.analyze(source, limits).ok();
+                refused += usize::from(fresh.is_none());
+                assert_eq!(
+                    provider.analyze_held(source, limits, &mut held).ok(),
+                    fresh,
+                    "{elements_max} elements:\n{text}"
+                );
+            }
+        }
+        assert!(refused > 0, "small bounds refuse the text");
     }
 
     #[test]
@@ -259,7 +781,263 @@ mod tests {
             "export default (value: unknown) => value as string;\n",
             "namespace Inner {\n  export const value = { a: 1, get b() { return 2; } };\n}\n",
         ];
-        random_edits_equal_fresh_parses("src/point.ts", &declarations);
+        let (follows, broken) = random_edits_equal_fresh_parses("src/point.ts", &declarations);
+        assert!(follows > ROUNDS / 2, "{follows} edits moved rows");
+        assert!(broken > 0, "sources with an error moved rows too");
+        random_edits_equal_fresh_parses("src/point.d.ts", &declarations);
+        let windows = declarations.map(|text| text.replace('\n', "\r\n"));
+        let windows = windows.each_ref().map(String::as_str);
+        random_edits_equal_fresh_parses("src/point.ts", &windows);
+    }
+
+    /// Exports, members and documentation that another statement of the file decides.
+    #[test]
+    fn random_edits_of_javascript_equal_fresh_parses() {
+        let (follows, broken) = random_edits_equal_fresh_parses(
+            "src/index.js",
+            &[
+                "/** @param {Box} size */\nfunction Box(size) {\n  this.size = size;\n}\n\n",
+                "Box.prototype.grow = function grow(step) {\n  return this.size + step;\n};\n",
+                "Box.empty = Box.none = function () { return new Box(0); };\n",
+                "const area = require(\"./area\"), { limit, ...rest } = require(\"./é\");\n",
+                "exports.area = area;\n",
+                "exports.limit = 10;\n",
+                "exports.read = function (value) { return value; };\n",
+                "module.exports = { area, Box, read() {} };\n",
+                "var app = exports = module.exports = {};\napp.use = function use(path) {};\n",
+                "Object.defineProperty(exports, \"late\", { enumerable: true, get: function () { return area; } });\n",
+                "class Shape extends Box {\n  static count = 0;\n  read() { this.kept = new Box(1); return function inner() {}; }\n}\n",
+                "/** @type {Shape} */\nlet shape = 1\n",
+                "(function () {\n  if (area) return;\n  shape = area;\n})();\n",
+                "if (!area) return;\n",
+                "import other from \"./other.js\";\n",
+                "export { area as size };\n",
+                "await shape;\n",
+                "const view = <Shape kind=\"a\">{area} text</Shape>;\n",
+            ],
+        );
+        assert!(follows > 0, "edits moved rows");
+        assert!(broken > 0, "sources with an error moved rows too");
+    }
+
+    fn edits_of_javascript_statements_follow(part: &Part) {
+        edits_of_many_statements_follow(
+            part,
+            "src/many.js",
+            "// é\n",
+            "limit = (1 +;\n",
+            |number| match number % 5 {
+                0 => format!("const module{number} = require(\"./module{number}\");\n"),
+                1 => format!(
+                    "/** @param {{Item}} value */\nfunction Item{number}(value) {{\n  this.value = value;\n}}\n\n"
+                ),
+                2 => format!(
+                    "Item{}.prototype.read = function read(step) {{\n  return this.value + step;\n}};\n",
+                    number - 1
+                ),
+                3 => format!("exports.name{number} = function (value) {{ return value; }};\n"),
+                _ => format!(
+                    "class Class{number} extends Base {{\n  field = 1;\n  read() {{ this.kept = new Base(); return this.field; }}\n}}\n\n"
+                ),
+            },
+        );
+    }
+
+    fn edits_of_typescript_statements_follow(part: &Part) {
+        edits_of_typed_statements_follow(part, "src/many.ts");
+    }
+
+    fn edits_of_tsx_statements_follow(part: &Part) {
+        edits_of_typed_statements_follow(part, "src/many.tsx");
+    }
+
+    fn edits_of_typed_statements_follow(part: &Part, path: &str) {
+        edits_of_many_statements_follow(part, path, "// é\n", "const open = (1 +;\n", |number| {
+            match number % 5 {
+                0 => format!("import {{ type Name{number} }} from \"./module{number}\";\n"),
+                1 => format!(
+                    "/** Text é. */\nexport function read{number}<T>(value: T): T;\nexport function read{number}(value: unknown) {{\n  return value;\n}}\n\n"
+                ),
+                2 => format!(
+                    "export class Class{number}<T> extends Base {{\n  constructor(private size: T) {{ super(); this.extra = 1; }}\n  area = (step: number) => step;\n}}\n\n"
+                ),
+                3 => {
+                    format!("interface Shape {{\n  side{number}(value: string): number;\n}}\n")
+                }
+                _ => format!(
+                    "namespace Inner{number} {{\n  function hidden() {{}}\n  export {{ hidden }};\n}}\n"
+                ),
+            }
+        });
+    }
+
+    /// Pieces that continue the statement before them, describe the one after them, or change
+    /// what the file exports and how it runs.
+    #[test]
+    fn javascript_pieces_at_every_border_equal_fresh_parses() {
+        let file = [
+            "'use strict';\n",
+            "const { first, second: renamed } = require('./leaf');\n",
+            "/** @param {Shape} shape */\nfunction area(shape) {\n  return shape.size;\n}\n",
+            "function Box(size) {\n  this.size = size;\n}\n",
+            "Box.prototype.grow = function grow(step) {\n  return this.size + step;\n};\n",
+            "let limit = 1\n",
+            "class Shape extends Box {\n  static count = 0;\n  read() { this.kept = new Box(1); return function inner() {}; }\n}\n",
+            "exports.area = area;\n",
+            "exports.limit = 10;\n",
+            "exports.read = function (value) { return value; };\n",
+            "(function () {\n  if (limit) return;\n  limit = 2;\n})();\n",
+        ];
+        // Each with whether it can decide the rows of another statement.
+        let pieces = [
+            ("/** @type {Shape} */\n", false),
+            ("// A note.\n", false),
+            ("/** @param {Box} size */ let late\n", false),
+            ("/** @param {Box} size */ let late // x\u{2028};\n", false),
+            ("/** @template T */\n\n", false),
+            ("(late)\n", false),
+            ("[limit].length\n", false),
+            ("`text`\n", false),
+            ("++\n", false),
+            ("return;\n", false),
+            ("await limit;\n", false),
+            (
+                "function late(size) { return function inner() {}; }\n",
+                false,
+            ),
+            ("function Box() {}\n", true),
+            ("Box.prototype = {};\n", false),
+            ("limit = 3;\n", false),
+            ("let require;\n", true),
+            ("exports.late = function (value) {};\n", false),
+            ("exports.limit = area;\n", true),
+            ("module.exports = { area, read() {} };\n", true),
+            (
+                "module.exports = limit ? require('./a') : require('./b');\n",
+                true,
+            ),
+            ("exports = module.exports = area;\n", true),
+            (
+                "var app = module.exports = { open() {} };\napp.late = function () {};\n",
+                true,
+            ),
+            ("module[limit] = 1;\n", true),
+            (
+                "Object.defineProperty(exports, 'late', { get: function () { return area; } });\n",
+                true,
+            ),
+            ("import other from './other.js';\n", true),
+            ("export {};\n", true),
+            ("export { limit };\n", true),
+            ("function open() {\n", false),
+            ("class Open {\n  read( {\n", false),
+            ("}\n", false),
+        ];
+        for mark in ["", "\u{feff}"] {
+            pieces_at_every_border_equal_fresh_parses(("src/index.js", mark), &file, &pieces);
+        }
+    }
+
+    #[test]
+    fn typescript_pieces_at_every_border_equal_fresh_parses() {
+        let file = [
+            "import { type Base } from './base';\n",
+            "/** Doc é. */\nexport function read(value: string): string;\n",
+            "export function read(value: unknown) { return value as string; }\n",
+            "interface Point { x: number }\n",
+            "interface Point { y: number }\n",
+            "namespace Inner { export const value = 1; function hidden() {} export { hidden }; }\n",
+            "@sealed\nexport class Shape<T> extends Base {\n  constructor(private size: T) { super(); this.extra = 1; }\n  area = (step: number) => step;\n}\n",
+            "const limit = 1\n",
+            "enum Kind { A = 1, B }\n",
+            "type Names = keyof Point;\n",
+        ];
+        let pieces = [
+            ("/** Doc. */\n", false),
+            ("// A note.\n", false),
+            ("(limit)\n", false),
+            ("@late\n", false),
+            ("export function read(value: number): number;\n", false),
+            ("function Inner() {}\n", false),
+            (
+                "declare module 'other' { export const x: number; }\n",
+                false,
+            ),
+            (
+                "declare global { interface Window { late: string } }\n",
+                false,
+            ),
+            ("export {};\n", false),
+            ("export { far };\n", false),
+            ("export { limit };\n", true),
+            ("export default limit;\n", true),
+            ("export = read;\n", true),
+            ("export { type, as } from './words';\n", false),
+            ("class Open {\n  read() {\n", false),
+            ("}\n", false),
+        ];
+        pieces_at_every_border_equal_fresh_parses(("src/index.ts", ""), &file, &pieces);
+
+        let declarations = [
+            "export declare function read(value: string): string;\n",
+            "interface Point { x: number }\n",
+            "declare const limit: number;\n",
+            "declare namespace Inner { const value: number; }\n",
+            "type Later = import('./later').Later;\n",
+        ];
+        let pieces = [
+            ("declare class Late { read(value: number): void }\n", false),
+            ("export declare const late: number;\n", false),
+            ("export {};\n", true),
+            ("export { limit };\n", true),
+            ("export = limit;\n", true),
+            ("declare function open(\n", false),
+        ];
+        pieces_at_every_border_equal_fresh_parses(("src/index.d.ts", ""), &declarations, &pieces);
+    }
+
+    /// A tag that opens or closes an element takes the statements after it into its text.
+    #[test]
+    fn elements_at_every_border_equal_fresh_parses() {
+        let file = [
+            "import { Row } from './row';\n",
+            "export const View = (props) => <ul>{props.items.map(item => <li key={item}>text</li>)}</ul>;\n",
+            "function Panel() {\n  return (\n    <Row>\n      <b>é</b>\n    </Row>\n  );\n}\n",
+            "const less = 1 < 2;\n",
+        ];
+        let pieces = [
+            ("<b>\n", false),
+            ("</b>\n", false),
+            ("const open = <b>\n", false),
+            ("const text = <b>{/** @type {Row} */ less}</b>;\n", false),
+        ];
+        for path in ["src/view.jsx", "src/view.tsx"] {
+            pieces_at_every_border_equal_fresh_parses((path, ""), &file, &pieces);
+        }
+    }
+
+    /// An export moves the rows of the statements that do not hold the name it exports.
+    #[test]
+    fn a_new_export_follows_unless_another_statement_declares_it() {
+        let path = ProjectPath::new("src/index.js").expect("a project path");
+        let provider = registry::provider_for_extension("js").expect("the JavaScript provider");
+        let mut held = HeldTree::default();
+        for (exports, follows) in [
+            ("exports.one = function () {};", false),
+            (
+                "exports.one = function () {};\nexports.two = function () {};",
+                true,
+            ),
+            ("exports.one = far;", true),
+            ("exports.one = area;", false),
+            ("exports.one = 1;", false),
+            ("", true),
+            ("import \"./other.js\";", true),
+        ] {
+            let text = format!("'use strict';\n{exports}\nlet limit = 1;\nfunction area() {{}}\n");
+            analyzed_as_fresh(provider, &path, &text, &mut held);
+            assert_eq!(held.followed, follows, "{exports}");
+        }
     }
 
     /// The scanner reads `<` as an element, a type argument or an operator by what is before
@@ -289,10 +1067,153 @@ mod tests {
             "for index in range(3):\n    total = index\n# A comment.\n",
             "async def read(*names, **options):\n    async with open(names) as file:\n        return [line async for line in file]\n\n\n",
         ];
-        random_edits_equal_fresh_parses("pkg/point.py", &declarations);
+        let (follows, broken) = random_edits_equal_fresh_parses("pkg/point.py", &declarations);
+        assert!(follows > ROUNDS / 2, "{follows} edits moved rows");
+        assert!(broken > 0, "sources with an error moved rows too");
         // The scanner measures the indentation after either line end.
         let windows = declarations.map(|text| text.replace('\n', "\r\n"));
-        random_edits_equal_fresh_parses("pkg/point.py", &windows.each_ref().map(String::as_str));
+        let windows = windows.each_ref().map(String::as_str);
+        let (follows, _) = random_edits_equal_fresh_parses("pkg/point.py", &windows);
+        assert!(
+            follows > ROUNDS / 2,
+            "{follows} edits of CRLF text moved rows"
+        );
+    }
+
+    fn edits_of_python_statements_follow(part: &Part) {
+        edits_of_many_statements_follow(part, "pkg/many.py", "# é\n", "limit = (1 +\n", |number| {
+            match number % 4 {
+                0 => format!("import module{number} as name{number}\n"),
+                1 => format!("LIMIT{number} = name{}\n\"\"\"Text é.\"\"\"\n", number - 1),
+                2 => format!(
+                    "class Class{number}(Base):\n    field: int = 0\n\n    def method(self, value=None):\n        self.kept = [item for item in value]\n        return self.kept\n\n\n"
+                ),
+                _ => format!(
+                    "def function{number}(left, *rest):\n    total = left\n    del left\n    return total, rest\n\n\n"
+                ),
+            }
+        });
+    }
+
+    /// Names that another statement of the file binds, hides, deletes or documents, and
+    /// overloads, which depend on the import of their decorator.
+    #[test]
+    fn random_edits_of_python_names_equal_fresh_parses() {
+        for path in ["pkg/names.py", "pkg/names.pyi"] {
+            let (follows, _) = random_edits_equal_fresh_parses(
+                path,
+                &[
+                    "from typing import TYPE_CHECKING, overload\n",
+                    "import typing as t\n",
+                    "from os.path import *\n",
+                    "from .shape import Shape as Shape\n",
+                    "overload = None\n",
+                    "@overload\ndef area(shape: int) -> int: ...\n",
+                    "@t.overload\ndef area(shape: str) -> str: ...\n",
+                    "def area(shape): return shape\n",
+                    "if TYPE_CHECKING:\n    def hidden(shape: int) -> int: ...\n",
+                    "shape = 1\n\"\"\"The shape é.\"\"\"\n",
+                    "area.__doc__ = \"Measures é.\"\n",
+                    "del shape\n",
+                    "shape += 1; total = [shape for shape in range(shape)]\n",
+                    "__all__ = [\"area\", \"shape\"]\n",
+                    "__all__ += [\"grow\"]\n",
+                    "def grow(step=shape, *names):\n    global shape\n    total = step\n    def inner():\n        return total, names\n    shape = total\n    del total\n    return inner\n",
+                    "class Box(Shape):\n    size = shape\n    def fill(self, amount: int):\n        self.amount = amount\n        if amount is not None:\n            return self.amount\n",
+                    "type Pair[T] = tuple[T, shape]\n",
+                    "items = []\nitems.append(Box())\n",
+                    "match shape:\n    case Box(size=size) as box:\n        pass\n",
+                    "with open(shape) as shape, area(1) as other:\n    lambda shape: other\n",
+                ],
+            );
+            assert!(follows > ROUNDS / 3, "{path}: {follows} edits moved rows");
+        }
+    }
+
+    /// Pieces that join, swallow or break the statements beside them, or change what the
+    /// others mean, at every border of a file: with a line end at its end and without, and
+    /// with a byte order mark in every text.
+    #[test]
+    fn python_pieces_at_every_border_equal_fresh_parses() {
+        let file = [
+            "import typing as t\n",
+            "from typing import TYPE_CHECKING, overload\n",
+            "shape = 1\n",
+            "\"\"\"The shape é.\"\"\"\n",
+            // What these establish holds up to the end of the file.
+            "if not isinstance(shape, int):\n    raise TypeError\n",
+            "assert isinstance(shape, int)\n",
+            "if TYPE_CHECKING:\n    def hidden(shape: int) -> int: ...\n",
+            "class Box:\n    @staticmethod\n    def size(amount: int): return amount\n",
+            "@overload\ndef area(shape: int) -> int: ...\n",
+            "@overload\ndef area(shape: str) -> str: ...\n",
+            "def area(shape): return shape\n",
+            "__all__ = [\"area\"]\n",
+            "def grow(step):\n    \"\"\"Grows.\"\"\"\n    return step\n",
+            // Without a line end after it nothing follows this one.
+            "if not isinstance(shape, int):\n    raise TypeError\n",
+        ];
+        // Each with whether it decides the overload states of the whole file.
+        let pieces = [
+            ("    late = 1\n", false),
+            ("else:\n    pass\n", false),
+            ("    # A note.\n", false),
+            ("\"\"\"\n", false),
+            ("@overload\n", false),
+            ("@staticmethod\n\n", false),
+            ("@overload\ndef area(shape: bytes) -> bytes: ...\n", false),
+            ("def area(shape): return shape\n", false),
+            ("import os, sys\n", false),
+            ("__all__ += [\"grow\"]\n", false),
+            (
+                "if not isinstance(shape, int):\n    raise TypeError\n",
+                false,
+            ),
+            ("type Pack[*Ts = *int] = int\n", false),
+            (
+                "def outer():\n    count = 0\n    def inner():\n        nonlocal count\n        count += 1\n",
+                false,
+            ),
+            ("size = shape  # A note.\n", false),
+            ("total = shape + \\\n    1\n", false),
+            ("staticmethod = None\n", true),
+            ("t.TYPE_CHECKING = True\n", true),
+        ];
+        for (path, mark) in [
+            ("pkg/shape.py", ""),
+            ("pkg/shape.pyi", ""),
+            ("pkg/shape.py", "\u{feff}"),
+        ] {
+            pieces_at_every_border_equal_fresh_parses((path, mark), &file, &pieces);
+        }
+    }
+
+    #[test]
+    fn an_overload_follows_the_import_of_its_decorator() {
+        let path = ProjectPath::new("pkg/shape.py").expect("a project path");
+        let provider = registry::provider_for_extension("py").expect("the Python provider");
+        let source = |import: &str, value: &str| {
+            format!(
+                "import os\n\n{import}\nlimit = {value}\n\n@overload\ndef area(shape: int) -> int: ...\n@overload\ndef area(shape: str) -> str: ...\ndef area(shape): return shape\n"
+            )
+        };
+        let import = "from typing import overload\n";
+        let mut held = HeldTree::default();
+        analyzed_as_fresh(provider, &path, &source(import, "1"), &mut held);
+        analyzed_as_fresh(provider, &path, &source(import, "[1, 2]"), &mut held);
+        assert!(
+            held.followed,
+            "an edit beside the import moves the overloads"
+        );
+        for changed in [
+            "",
+            import,
+            "from typing import Any, overload\n",
+            "from shapes import overload\n",
+            "from typing import overload\noverload = None\n",
+        ] {
+            analyzed_as_fresh(provider, &path, &source(changed, "[1, 2]"), &mut held);
+        }
     }
 
     /// Two checkouts share the tree of a path, so each text follows the other's, with more than

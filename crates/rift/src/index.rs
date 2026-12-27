@@ -1318,13 +1318,7 @@ impl WorktreeSyncReport {
                 .plain("    ")
                 .command(format!("rift config set server.workspaces {}", self.total)),
             text(""),
-            text("  This restarts the server, so that it uses the new limit, and reads in progress fail."),
-            StatusLine::bare()
-                .plain("  To restart later, add ")
-                .command("--no-restart")
-                .plain(" and run ")
-                .command("rift server restart")
-                .plain(" when it suits you."),
+            text("  The running server uses the new limit at once. It does not restart."),
             text(""),
         ]);
         match rift_core::index_sync_command(next) {

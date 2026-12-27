@@ -64,6 +64,7 @@ use crate::metrics::{
 use crate::output::{Json, ToolFailure};
 use crate::parameters::{ParameterFailure, Parameters, SymbolExamples};
 use crate::resource;
+use crate::server_settings::ServerSettings;
 use crate::storage::WorkspaceStorage;
 use crate::validation::{
     ConfigurationFingerprint, ConfigurationState, INDEX_CAPTURE_ATTEMPTS_MAX, IndexState,
@@ -77,6 +78,15 @@ fn deadline_failure(operation: &str) -> ToolFailure {
     errors::server::read_unavailable()
         .operation(operation)
         .detail("the request readiness deadline elapsed")
+        .mcp()
+        .tool_failure(wire::ErrorPhase::Read)
+}
+
+/// The failure of an answer whose tree moved under every read of its language engines.
+fn moving_tree_failure() -> ToolFailure {
+    errors::server::read_unavailable()
+        .operation("engine references")
+        .detail("source or configuration kept changing during the bounded reference reads")
         .mcp()
         .tool_failure(wire::ErrorPhase::Read)
 }
@@ -209,6 +219,7 @@ struct RevisionRead {
 /// One current-tree request's publication, the warning it carries when that
 /// publication is served in spite of a recorded rebuild failure, and how long the
 /// request-time capture that resolved it took.
+#[derive(Clone)]
 struct ResolvedWorkspace {
     published: Arc<PublishedWorkspace>,
     stale: Option<ReadWarning>,
@@ -1109,16 +1120,66 @@ tokio::task_local! {
     /// The deadline a list read set for every entry it reads, or a graph query for its
     /// searches.
     static LIST_DEADLINE: RequestDeadline;
+
+    /// What the reads of one answer share.
+    static ANSWER_READS: AnswerReads;
+
     /// The last snapshot of committed source the answer in progress built, set by
     /// [`one_source_state`].
     static SOURCE_STATE: Arc<tokio::sync::Mutex<Option<HeldSourceState>>>;
 }
 
-/// A snapshot of committed source with the checkout and the state it was built from.
+/// The snapshot of committed source an answer reads, with the checkout and the state the
+/// answer names.
 struct HeldSourceState {
     root: PathBuf,
     selection: rift_server::SourceStateSelection,
-    reads: Arc<ReadService>,
+    snapshot: Arc<CommitSnapshot>,
+}
+
+/// A snapshot of one commit, built by the first answer that reads it.
+struct CommitSnapshot {
+    /// The state, its revision named by the commit.
+    selection: rift_server::SourceStateSelection,
+    /// The publication whose configuration and ignore rules the snapshot was built under.
+    epoch: u64,
+    configuration: ConfigurationFingerprint,
+    /// The documentation the snapshot holds: a search asks for it, and a read of symbols,
+    /// edges or flows for none.
+    documentation: rift_index::SnapshotDocumentation,
+    reads: tokio::sync::OnceCell<Arc<ReadService>>,
+}
+
+/// The snapshots of commits that answers in progress read. Each goes with the last answer
+/// that holds it, so there are never more than such answers.
+#[derive(Debug, Default)]
+struct CommitSnapshots(std::sync::Mutex<Vec<std::sync::Weak<CommitSnapshot>>>);
+
+impl CommitSnapshots {
+    /// The snapshot of the state `wanted` names that an answer in progress holds, else
+    /// `wanted` itself, held for the answers to come.
+    fn shared(&self, wanted: CommitSnapshot) -> Arc<CommitSnapshot> {
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.retain(|snapshot| snapshot.strong_count() > 0);
+        if let Some(snapshot) = held
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|held| {
+                held.selection == wanted.selection
+                    && held.epoch == wanted.epoch
+                    && held.configuration == wanted.configuration
+                    && held.documentation.serves(wanted.documentation)
+            })
+        {
+            return snapshot;
+        }
+        let snapshot = Arc::new(wanted);
+        held.push(Arc::downgrade(&snapshot));
+        snapshot
+    }
 }
 
 /// Runs `answer` so that its reads of one commit share one snapshot, which goes with it.
@@ -1130,6 +1191,70 @@ async fn one_source_state<T>(answer: impl std::future::Future<Output = T>) -> T 
 thread_local! {
     /// The snapshots of committed source the tasks of this thread built.
     static SOURCE_STATE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What the reads of one answer share.
+#[derive(Default)]
+struct AnswerReads {
+    /// The publication every read uses, once the first of them resolved it: an edit
+    /// published between two of them reaches the next answer, not a part of this one.
+    publication: std::sync::OnceLock<ResolvedWorkspace>,
+    /// Whether a language engine was asked. It reads the files of the tree, which can move
+    /// away from the publication.
+    asked_engine: std::sync::atomic::AtomicBool,
+    /// Whether the reads answer from the publication alone and ask no language engine.
+    engines_left_out: bool,
+}
+
+impl AnswerReads {
+    /// Reads over `publication` that ask no language engine.
+    fn without_engines(publication: Option<ResolvedWorkspace>) -> Self {
+        Self {
+            publication: publication.map_or_else(std::sync::OnceLock::new, Into::into),
+            engines_left_out: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Runs `read` over the publication of the running answer and asks no language engine.
+async fn without_engines<T>(read: impl std::future::Future<Output = T>) -> T {
+    let publication = ANSWER_READS
+        .try_with(|reads| reads.publication.get().cloned())
+        .ok()
+        .flatten();
+    ANSWER_READS
+        .scope(AnswerReads::without_engines(publication), read)
+        .await
+}
+
+/// Whether the running answer asks no language engine.
+fn engines_left_out() -> bool {
+    ANSWER_READS
+        .try_with(|reads| reads.engines_left_out)
+        .unwrap_or(false)
+}
+
+/// Why the language engines may have read another tree than the publication of the answer
+/// they took part in.
+struct MovedTree {
+    /// The tree kept moving, or the deadline ended before it could be compared.
+    failure: ToolFailure,
+    /// The publication the answer reads.
+    publication: Option<ResolvedWorkspace>,
+    /// The deadline of the request.
+    deadline: RequestDeadline,
+}
+
+impl MovedTree {
+    /// The answer beside `moved`, for an answer that is nothing without its engines.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the engines may have read another tree.
+    fn refuse<T>((answer, moved): (T, Option<Self>)) -> Result<T, ToolFailure> {
+        moved.map_or(Ok(answer), |moved| Err(moved.failure))
+    }
 }
 
 /// The instant every readiness wait inside one request must end by.
@@ -1417,6 +1542,7 @@ pub struct RiftMcp {
     forced_capture: ForcedCapture,
     tool_router: ToolRouter<Self>,
     local_views: Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>,
+    commit_snapshots: Arc<CommitSnapshots>,
     candidate_responses: Arc<candidates::CandidateResponses>,
     /// The index supervisor's parts while no request has needed the index yet.
     deferred_supervisor: Arc<DeferredSupervisor>,
@@ -1930,6 +2056,7 @@ impl RiftMcp {
             forced_capture: ForcedCapture::default(),
             tool_router: Self::tool_router(),
             local_views,
+            commit_snapshots: Arc::default(),
             candidate_responses: Arc::default(),
             deferred_supervisor: Arc::default(),
             streams,
@@ -2100,6 +2227,22 @@ impl RiftMcp {
         }
     }
 
+    /// Fires `moved` each time the file watcher reports the workspace's `rift.toml`.
+    pub(crate) fn report_configuration_edits(&self, moved: Arc<tokio::sync::Notify>) {
+        self.validation.feed_configuration_edits(moved);
+    }
+
+    /// Runs the workspace under `settings`: its background work and its requests follow them
+    /// as the server takes values over.
+    pub(crate) fn follow_server_settings(&self, settings: ServerSettings) {
+        self.validation.feed_server_settings(settings);
+    }
+
+    /// The lanes the server's blocking work runs on.
+    pub(crate) fn worker_lanes(&self) -> WorkerLanes {
+        self.lanes.clone()
+    }
+
     /// The `[server]` table from the currently published acceptance, or the
     /// default table while `rift.toml` is invalid.
     pub(crate) async fn server_configuration(&self) -> ServerConfiguration {
@@ -2195,28 +2338,40 @@ impl RiftMcp {
             .and_then(|(commit, context)| Ok((params.request(commit)?, context)))
         {
             Ok((request, context)) => {
-                let selected = request.clone();
-                // The symbol read and the placing of its edges share one readiness budget.
-                self.under_one_deadline(Box::pin(async {
-                    match Box::pin(self.read_symbols_with_libraries(request)).await {
-                        Ok(Json(mut answer)) => {
-                            answer.context = Some(context);
-                            let mut result =
-                                rift_protocol::mcp_symbol::SymbolsResult::present(answer, &params);
-                            self.attach_source_edges(&mut result, &params, &selected)
-                                .await;
-                            Ok(Json(result))
+                // The symbol read and the placing of its edges share one readiness budget and
+                // one publication.
+                let answer = || {
+                    Box::pin(async {
+                        match Box::pin(self.read_symbols_with_libraries(request.clone())).await {
+                            Ok(Json(mut answer)) => {
+                                answer.context = Some(context.clone());
+                                let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(
+                                    answer, &params,
+                                );
+                                self.attach_source_edges(&mut result, &params, &request)
+                                    .await;
+                                Ok(result)
+                            }
+                            Err(failure) => Err(candidates::naming_context(
+                                failure,
+                                "symbols",
+                                &params.symbol,
+                                params.source.as_ref(),
+                                &context,
+                            )),
                         }
-                        Err(failure) => Err(candidates::naming_context(
-                            failure,
-                            "symbols",
-                            &params.symbol,
-                            params.source.as_ref(),
-                            &context,
-                        )),
+                    })
+                };
+                match self.answered_from_one_tree("symbols", answer).await {
+                    Ok((mut result, moved)) => {
+                        if let Some(moved) = moved {
+                            self.leave_engines_out(&mut result, &params, &request, moved)
+                                .await;
+                        }
+                        Ok(Json(result))
                     }
-                }))
-                .await
+                    Err(failure) => Err(failure),
+                }
             }
             Err(error) => Err(candidates::read_failure(error)),
         };
@@ -2403,7 +2558,8 @@ impl RiftMcp {
         };
         // The search index only ever holds the current tree, so a revision-addressed
         // search never consults it.
-        self.read_at(Some(git), move |reads| {
+        let documentation = rift_index::SnapshotDocumentation::Collected;
+        self.read_at((Some(git), documentation), move |reads| {
             reads.search(&params, &StoreAnswer::identifier_only())
         })
         .await
@@ -2820,12 +2976,7 @@ impl RiftMcp {
                 ranking = self.ranking(params, &resolved.published).await?;
             }
         }
-        errors::server::read_unavailable()
-            .operation("engine references")
-            .detail("source or configuration kept changing during the bounded reference reads")
-            .mcp()
-            .tool_failure(wire::ErrorPhase::Read)
-            .fail()
+        Err(moving_tree_failure())
     }
 
     /// Resolves references against one unchanged current-tree publication.
@@ -3354,10 +3505,14 @@ impl RiftMcp {
     ///
     /// A revision snapshot is built per request from the workspace's git
     /// objects, under the same `[source]` policy and bounds as the current
-    /// one; `[providers.history] enabled = false` refuses it.
+    /// one; `[providers.history] enabled = false` refuses it. It holds the documentation
+    /// `documentation` names.
     async fn read_at<Answer>(
         &self,
-        git: Option<rift_protocol::read::RevisionId>,
+        (git, documentation): (
+            Option<rift_protocol::read::RevisionId>,
+            rift_index::SnapshotDocumentation,
+        ),
         operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
     ) -> Result<Json<Answer>, ToolFailure>
     where
@@ -3379,13 +3534,14 @@ impl RiftMcp {
             cached: false,
             submodule: None,
         };
-        self.source_state_read(&resolved, selection, operation)
+        self.source_state_read(&resolved, (selection, documentation), operation)
             .await
     }
 
     /// Runs one read against the Git state a local source address selects - a commit,
     /// the index, or a submodule's child commit - built per request from Git objects
-    /// under the same `[source]` policy and bounds as the current tree.
+    /// under the same `[source]` policy and bounds as the current tree, and without
+    /// documentation.
     async fn read_in_source_state<Answer>(
         &self,
         selection: rift_server::SourceStateSelection,
@@ -3398,20 +3554,26 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
             .await?;
-        self.source_state_read(&resolved, selection, operation)
+        let documentation = rift_index::SnapshotDocumentation::LeftOut;
+        self.source_state_read(&resolved, (selection, documentation), operation)
             .await
     }
 
     async fn source_state_read<Answer>(
         &self,
         resolved: &ResolvedWorkspace,
-        selection: rift_server::SourceStateSelection,
+        (selection, documentation): (
+            rift_server::SourceStateSelection,
+            rift_index::SnapshotDocumentation,
+        ),
         operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
     ) -> Result<Json<Answer>, ToolFailure>
     where
         Answer: ReadAnswer + Send + 'static,
     {
-        let reads = self.source_state_snapshot(resolved, selection).await?;
+        let reads = self
+            .source_state_snapshot(resolved, selection, documentation)
+            .await?;
         self.lanes
             .read
             .run("revision workspace read", move || operation(&reads))
@@ -3420,38 +3582,106 @@ impl RiftMcp {
             .map_err(candidates::read_failure)
     }
 
-    /// The snapshot of the Git state `selection` names: the one the answer in progress holds,
-    /// else one built now. An answer holds one snapshot at a time, because a request can name
-    /// many commits.
+    /// The snapshot of the Git state `selection` names: the one this answer holds, else for
+    /// a commit the one another answer holds, else one built now. An answer holds one
+    /// snapshot at a time, because a request can name many commits. The snapshot holds at
+    /// least the documentation asked for.
     async fn source_state_snapshot(
         &self,
         resolved: &ResolvedWorkspace,
         selection: rift_server::SourceStateSelection,
+        documentation: rift_index::SnapshotDocumentation,
     ) -> Result<Arc<ReadService>, ToolFailure> {
         let Ok(answer) = SOURCE_STATE.try_with(Arc::clone) else {
-            return self.build_source_state(resolved, selection).await;
+            let snapshot = self
+                .commit_snapshot(resolved, selection, documentation)
+                .await?;
+            return self.snapshot_reads(resolved, &snapshot).await;
         };
         let mut held = answer.lock().await;
-        if let Some(state) = held
-            .as_ref()
-            .filter(|state| state.root == self.root && state.selection == selection)
-        {
-            return Ok(Arc::clone(&state.reads));
+        if let Some(state) = held.as_ref().filter(|state| {
+            state.root == self.root
+                && state.selection == selection
+                && state.snapshot.documentation.serves(documentation)
+        }) {
+            return self.snapshot_reads(resolved, &state.snapshot).await;
         }
+        // The state held may be the same commit under another name, so it goes after the search.
+        let snapshot = self
+            .commit_snapshot(resolved, selection.clone(), documentation)
+            .await?;
         *held = None;
-        let reads = self.build_source_state(resolved, selection.clone()).await?;
+        let reads = self.snapshot_reads(resolved, &snapshot).await?;
         *held = Some(HeldSourceState {
             root: self.root.clone(),
             selection,
-            reads: Arc::clone(&reads),
+            snapshot,
         });
         Ok(reads)
+    }
+
+    /// The snapshot to read `selection` from, built or not. Only a commit is shared with
+    /// other answers: the index and a child checkout move without a publication.
+    async fn commit_snapshot(
+        &self,
+        resolved: &ResolvedWorkspace,
+        mut selection: rift_server::SourceStateSelection,
+        documentation: rift_index::SnapshotDocumentation,
+    ) -> Result<Arc<CommitSnapshot>, ToolFailure> {
+        let commit = if let Some(revision) = selection.revision.take() {
+            let RevisionRead { root, .. } = self.revision_read(&resolved.published)?;
+            let commit = self
+                .lanes
+                .read
+                .run("revision resolution", move || {
+                    ReadService::commit_of(&root, &revision)
+                })
+                .await
+                .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+            Some(commit)
+        } else {
+            None
+        };
+        let shared = commit.is_some();
+        selection.revision = commit;
+        let snapshot = CommitSnapshot {
+            selection,
+            epoch: resolved.published.epoch,
+            configuration: resolved.published.configuration.fingerprint.clone(),
+            documentation,
+            reads: tokio::sync::OnceCell::new(),
+        };
+        Ok(if shared {
+            self.commit_snapshots.shared(snapshot)
+        } else {
+            Arc::new(snapshot)
+        })
+    }
+
+    /// The reads of `snapshot`, built by the first answer that asks for them.
+    async fn snapshot_reads(
+        &self,
+        resolved: &ResolvedWorkspace,
+        snapshot: &CommitSnapshot,
+    ) -> Result<Arc<ReadService>, ToolFailure> {
+        snapshot
+            .reads
+            .get_or_try_init(|| {
+                self.build_source_state(
+                    resolved,
+                    snapshot.selection.clone(),
+                    snapshot.documentation,
+                )
+            })
+            .await
+            .map(Arc::clone)
     }
 
     async fn build_source_state(
         &self,
         resolved: &ResolvedWorkspace,
         selection: rift_server::SourceStateSelection,
+        documentation: rift_index::SnapshotDocumentation,
     ) -> Result<Arc<ReadService>, ToolFailure> {
         #[cfg(test)]
         SOURCE_STATE_BUILDS.set(SOURCE_STATE_BUILDS.get() + 1);
@@ -3465,6 +3695,7 @@ impl RiftMcp {
         } = self.revision_read(&resolved.published)?;
         let stored = self.history.as_ref().map(|lane| lane.stored().clone());
         let cache = self.lanes.content_cache();
+        let views = Arc::clone(&self.local_views);
         self.lanes
             .read
             .run("revision workspace read", move || {
@@ -3475,12 +3706,16 @@ impl RiftMcp {
                     &visibility,
                     (&text_inclusion, &languages),
                     history,
-                    cache,
+                    (cache, documentation),
                 )?;
                 if let Some(stored) = &stored {
                     reads.attach_history_store(stored);
                 }
-                Ok(Arc::new(reads))
+                let reads = Arc::new(reads);
+                if let Some(views) = views.get() {
+                    views.charge_source_state(&reads);
+                }
+                Ok(reads)
             })
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
@@ -3653,16 +3888,31 @@ impl RiftMcp {
     /// failure itself is what a request meets once the wait ends. Index
     /// validation and a specific engine's readiness spend that one budget, never a fresh
     /// one each.
+    ///
+    /// The reads of the published tree alone that [`Self::under_one_deadline`] runs together
+    /// all take the publication the first of them resolved.
     async fn published_workspace(
         &self,
         phase: wire::ErrorPhase,
         deadline: RequestDeadline,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
+        let shares = read == StoreRead::Unread;
+        if shares
+            && let Ok(Some(held)) = ANSWER_READS.try_with(|reads| reads.publication.get().cloned())
+        {
+            return Ok(held);
+        }
         // The reconciliation future is large; boxing it keeps every caller's future small.
         let resolved = Box::pin(self.published_for_revisions(phase, deadline, read)).await?;
         if let Some(refusal) = &resolved.current_tree_refusal {
             return refusal.as_ref().mcp().tool_failure(phase).fail();
+        }
+        if shares
+            && let Ok(held) = ANSWER_READS
+                .try_with(|reads| reads.publication.get_or_init(|| resolved.clone()).clone())
+        {
+            return Ok(held);
         }
         Ok(resolved)
     }
@@ -3909,17 +4159,101 @@ impl RiftMcp {
         RequestDeadline::starting(self.readiness_timeout().await)
     }
 
-    /// Runs `read`, a read of each entry of one list, under one deadline every entry shares.
+    /// Runs `read`, the reads one answer is made of, under one deadline and over one
+    /// publication they share. A call inside another joins it.
     async fn under_one_deadline<T>(&self, read: impl std::future::Future<Output = T>) -> T {
+        if ANSWER_READS.try_with(|_reads| ()).is_ok() {
+            return read.await;
+        }
         let deadline = self.request_deadline().await;
+        let read = ANSWER_READS.scope(AnswerReads::default(), read);
         LIST_DEADLINE.scope(deadline, read).await
     }
 
-    /// The `[server] readiness_timeout` this request's waits are bounded by,
-    /// read from whatever configuration is currently published - stale or
+    /// Runs `answer` over one publication, and again over the newer one when the tree moved
+    /// under the language engines it asked: at most [`INDEX_CAPTURE_ATTEMPTS_MAX`] times in
+    /// all, within the one deadline of the request.
+    ///
+    /// The second value says why what the engines said beside that answer may be of another
+    /// state: the tree kept moving, or the deadline ended before it could be compared. An
+    /// attempt the deadline cut short leaves the answer of the attempt before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of the answer.
+    async fn answered_from_one_tree<T, Answer>(
+        &self,
+        operation: &str,
+        answer: impl Fn() -> Answer,
+    ) -> Result<(T, Option<MovedTree>), ToolFailure>
+    where
+        Answer: std::future::Future<Output = Result<T, ToolFailure>>,
+    {
+        let deadline = self.request_deadline().await;
+        let mut attempts = 1;
+        let mut earlier = None;
+        let (answered, failure) = loop {
+            let attempt = ANSWER_READS.scope(AnswerReads::default(), async {
+                let answered = answer().await;
+                let publication = ANSWER_READS.with(|reads| reads.publication.get().cloned());
+                (
+                    answered.map(|answer| (answer, publication)),
+                    self.engines_saw_publication(operation, deadline).await,
+                )
+            });
+            let (answered, stands) = LIST_DEADLINE.scope(deadline, attempt).await;
+            let cut_short = answered.is_err() && earlier.is_some() && deadline.is_spent();
+            match stands {
+                Ok(false) if attempts < INDEX_CAPTURE_ATTEMPTS_MAX => {
+                    attempts += 1;
+                    earlier = answered.ok().or(earlier);
+                }
+                Ok(true) if !cut_short => return answered.map(|(answer, _)| (answer, None)),
+                Err(failure) if !cut_short => break (answered, failure),
+                _ => {
+                    let answered = answered.or_else(|failure| earlier.ok_or(failure));
+                    break (answered, moving_tree_failure());
+                }
+            }
+        };
+        let (answer, publication) = answered?;
+        let moved = MovedTree {
+            failure,
+            publication,
+            deadline,
+        };
+        Ok((answer, Some(moved)))
+    }
+
+    /// Whether the tree is still the one of the publication the running answer reads, for an
+    /// answer that asked a language engine.
+    async fn engines_saw_publication(
+        &self,
+        operation: &str,
+        deadline: RequestDeadline,
+    ) -> Result<bool, ToolFailure> {
+        let asked = ANSWER_READS.try_with(|reads| {
+            let asked = reads.asked_engine.load(Ordering::Relaxed);
+            reads.publication.get().filter(|_| asked).cloned()
+        });
+        let Ok(Some(asked)) = asked else {
+            return Ok(true);
+        };
+        let matches = Box::pin(self.engine_tree_matches(&asked.published));
+        tokio::time::timeout_at(deadline.at(), matches)
+            .await
+            .unwrap_or_else(|_elapsed| Err(deadline_failure(operation)))
+    }
+
+    /// The `[server] readiness_timeout` this request's waits are bounded by: the one in force
+    /// of the server that holds the workspace. A workspace no server holds yet reads it from
+    /// whatever configuration is currently published - stale or
     /// not, since a deadline this call needs before validation can even
     /// begin cannot itself wait on that validation.
-    async fn readiness_timeout(&self) -> Duration {
+    pub(crate) async fn readiness_timeout(&self) -> Duration {
+        if let Some(settings) = self.validation.server_settings() {
+            return settings.readiness_timeout();
+        }
         rift_tracing::debug!(
             component = "index",
             operation = "index.readiness",
@@ -3957,8 +4291,8 @@ impl RiftMcp {
     /// publication whose rebuild failed returns that failure for Git workspaces. In an
     /// unversioned workspace it serves the previous publication with a warning. The next
     /// filesystem event retries the rebuild in either case. A failed startup
-    /// preparation cannot answer the whole workspace from its empty or partial publication,
-    /// so the read returns the recorded failure.
+    /// preparation cannot answer the whole workspace from its empty publication, so the read
+    /// returns the recorded failure.
     ///
     /// The first is the filesystem epoch, which counts observations rather than content.
     /// [`IndexValidation::observe_locked`] increments it for every classified event, and
@@ -4397,8 +4731,8 @@ impl RiftMcp {
         .await
     }
 
-    /// Validates only the selected paths represented by this immutable partial publication.
-    /// A later batch cannot expand the scope while this request holds the earlier answer.
+    /// Captures the tree beside the publication of a preparation, which holds no file: the
+    /// capture names none of the files the preparation still reads.
     async fn capture_prepared_tree(
         &self,
         current: &Arc<PublishedWorkspace>,
@@ -4657,7 +4991,11 @@ impl RiftMcp {
         };
         map.worktrees = map_worktree_rows(worktrees, stored, &indexed);
         if !map.worktrees.is_empty() {
-            map.worktree_limit = u32::try_from(self.server_configuration().await.workspaces).ok();
+            let server = match self.validation.server_settings() {
+                Some(settings) => settings.current(),
+                None => self.server_configuration().await,
+            };
+            map.worktree_limit = u32::try_from(server.workspaces).ok();
         }
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
             return resource::map_answer(uri, &map);
@@ -6263,111 +6601,6 @@ done
         Ok(())
     }
 
-    async fn publish_first_matching_source_for_preparation(
-        context: &crate::validation::IndexSupervisorContext,
-    ) -> TestResult {
-        let current = Arc::clone(&context.published.read().await.current);
-        let (mut partial, mut preparation) = crate::validation::empty_workspace_preparation(
-            &context.root,
-            context.limits,
-            current.configuration.clone(),
-            current.epoch,
-            &context.lanes.content_cache(),
-        )?;
-        preparation.discover(&current.configuration.source_visibility(), &|| false)?;
-        let index = preparation.advance_to(2, &|| false)?;
-        let (source_paths, other_paths) = preparation.prepared_path_classes()?;
-        assert_eq!(
-            source_paths,
-            [
-                CoreProjectPath::new("rift.toml")?,
-                CoreProjectPath::new("src/lib.rs")?,
-            ]
-        );
-        assert!(other_paths.is_empty());
-        assert_eq!(preparation.prepared(), 2);
-        assert_eq!(preparation.total(), Some(3));
-        let reads = rift_server::ReadService::from_prepared_index(
-            index,
-            current.source_policy.as_ref().map(Arc::clone),
-            Arc::new(rift_dependency::DependencyContext::default()),
-            current.configuration.history_configuration(),
-            current.configuration.dependencies_configuration(),
-        );
-        let mut progress = current
-            .preparation
-            .clone()
-            .ok_or("discovery retains preparation")?;
-        progress.prepared = preparation.prepared();
-        progress.source_paths = Arc::new(source_paths);
-        progress.other_paths = Arc::new(other_paths);
-        let publication = Arc::get_mut(&mut partial).ok_or("fixture owns partial publication")?;
-        publication.revision = *reads.workspace_revision();
-        publication.reads = Arc::new(reads);
-        publication.source_policy = current.source_policy.as_ref().map(Arc::clone);
-        publication.preparation = Some(progress);
-        publication.map = Arc::default();
-        context.published.write().await.current = partial;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_partial_preparation_fails_reads_until_every_matching_file_is_prepared() -> TestResult
-    {
-        let (directory, assembled) = starting_fixture().await?;
-        fs::write(directory.path().join("src/more.rs"), "pub fn beacon() {}\n")?;
-        crate::validation::discover_initial_workspace(&assembled.context)
-            .await?
-            .ok_or("initial discovery was cancelled")?;
-        // Issue #491: TOML configuration is a selected source before either Rust file.
-        publish_first_matching_source_for_preparation(&assembled.context).await?;
-        let server = assembled.server.clone();
-        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-        let serving = tokio::spawn(async move {
-            let service = server
-                .serve(server_transport)
-                .await
-                .expect("server initializes");
-            service.waiting().await.expect("server stops")
-        });
-        let client = ().serve(client_transport).await?;
-        let request =
-            CallToolRequestParams::new("search_retrieval").with_arguments(arguments(&json!({
-                "pattern": "beacon", "target": "symbol", "scope": "local", "include": {"source": true}
-            }))?);
-        assert_indexing_failure(&client.call_tool(request.clone()).await?);
-        assembled.context.validation.observe_whole_workspace()?;
-        let pending = assembled.context.validation.take_pending();
-        assert_eq!(
-            rebuild_workspace(&assembled.context, pending, workspace_capture()).await?,
-            RebuildOutcome::Published
-        );
-        let answer = client.call_tool(request).await?;
-        let complete: SearchResult = serde_json::from_value(
-            answer
-                .structured_content
-                .ok_or("structured complete symbol answer")?,
-        )?;
-        let mut paths: Vec<_> = complete
-            .results
-            .iter()
-            .filter_map(|hit| hit.path.as_ref())
-            .map(|path| path.0.as_str())
-            .collect();
-        paths.sort_unstable();
-        assert_eq!(paths, ["src/lib.rs", "src/more.rs"]);
-        assert!(
-            complete
-                .results
-                .iter()
-                .all(|hit| hit.source.as_deref() == Some("pub fn beacon() {}"))
-        );
-        assert_ne!(complete.results[0].path, complete.results[1].path);
-        client.cancel().await?;
-        serving.await?;
-        Ok(())
-    }
-
     #[test]
     fn package_and_runtime_symbols_are_release_symbols_and_project_symbols_are_not() {
         for (id, _released) in [
@@ -6568,10 +6801,11 @@ done
             rift_protocol::error::RetryDirective::SameRequest
         );
         let partial = Arc::clone(&assembled.server.published.read().await.current);
+        assert!(partial.preparation.is_some());
         assert_eq!(
-            partial.preparation.as_ref().map(|state| state.prepared),
-            Some(512),
-            "the first checkpoint remains published after the second batch fails"
+            partial.reads.workspace_index().file_count(),
+            0,
+            "a build that fails publishes no part of the files"
         );
 
         fs::write(&changed_file, "pub fn marker_0512() {}\n")?;
@@ -7197,7 +7431,7 @@ done
         super::hermetic_workspace(directory.path(), configured)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert_eq!(server.lanes.read.queue_timeout_ms, 1_250);
+        assert_eq!(server.lanes.read.queue_timeout_ms(), 1_250);
         // Work of the new server may hold the permits; how long is not the claim here.
         let held = tokio::time::timeout(
             Duration::from_secs(30),
@@ -7215,7 +7449,7 @@ done
         let (_directory, server) = fixture().await?;
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
         assert_eq!(
-            server.lanes.read.queue_timeout_ms,
+            server.lanes.read.queue_timeout_ms(),
             default_table.worker_queue_timeout.milliseconds()
         );
         assert_eq!(
@@ -8598,6 +8832,231 @@ done
             .map(|hit| hit["hit"]["symbol"]["name"].as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, [Some("main"), Some("caller")], "{rendered:#}");
+        server.engine_pool().await.shutdown().await;
+        Ok(())
+    }
+
+    /// `main.py` after `edit` edits: `caller` calls `serve` after an odd one, and names the
+    /// edit either way.
+    fn main_module(edit: usize) -> String {
+        if edit % 2 == 1 {
+            format!("from service import serve\n\ndef caller() -> int:\n    return serve({edit})\n")
+        } else {
+            format!("def caller() -> int:\n    return {edit}\n")
+        }
+    }
+
+    /// A Python workspace with its language engine, `main.py` as before every edit.
+    async fn engine_server() -> TestResult<(tempfile::TempDir, RiftMcp)> {
+        engine_server_within("30s").await
+    }
+
+    /// [`engine_server`] with `readiness_timeout` as the deadline of each request.
+    async fn engine_server_within(
+        readiness_timeout: &str,
+    ) -> TestResult<(tempfile::TempDir, RiftMcp)> {
+        let directory = tempfile::tempdir()?;
+        fs::write(
+            directory.path().join("service.py"),
+            "def serve(port: int) -> int:\n    return port\n",
+        )?;
+        fs::write(directory.path().join("main.py"), main_module(0))?;
+        captured_python_traversal_metadata(directory.path())?;
+        super::hermetic_workspace(
+            directory.path(),
+            &format!(
+                "[server]\nreadiness_timeout = '{readiness_timeout}'\n\
+                 [languages.python.lsp]\nembedded = 'ty'\n\
+                 retry = {{ attempts = 2, delay = '1ms', delay_limit = '1ms' }}\n"
+            ),
+        )?;
+        let server = Box::pin(RiftMcp::build_settled(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+        ))
+        .await?;
+        Ok((directory, server))
+    }
+
+    /// Edits `main.py` right before each look a read takes at the tree that `edits` accepts;
+    /// it is told whether the look before found the tree of the publication. Counts the
+    /// edits.
+    fn edit_under_reads(
+        server: &RiftMcp,
+        root: &std::path::Path,
+        edits: impl Fn(bool) -> bool + Send + Sync + 'static,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (counted, root) = (Arc::clone(&count), root.to_path_buf());
+        let matched = std::sync::atomic::AtomicBool::new(false);
+        server.force_capture(move |current| {
+            if edits(matched.load(Ordering::SeqCst)) {
+                let edit = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                fs::write(root.join("main.py"), main_module(edit))
+                    .expect("the fixture's folder is writable");
+            }
+            let (tree, configuration) = captured_tree(&root, current)?;
+            matched.store(tree.is_current(), Ordering::SeqCst);
+            Ok((tree, configuration))
+        });
+        count
+    }
+
+    /// An edit at any point of an answer a language engine takes part in starts the answer
+    /// over: no source loses its edges, and text and edges are those of the edited tree. The
+    /// rounds put the edit before the first look at the tree, the second, and so on, until an
+    /// answer ends before its edit.
+    async fn edit_at_every_look_of(tool: &str) -> TestResult {
+        use std::sync::atomic::AtomicUsize;
+
+        /// More looks than one answer takes at the tree.
+        const LOOKS_MAX: usize = 64;
+
+        let (directory, server) = engine_server().await?;
+        let reads = Arc::clone(&current_publication(&server).await.reads);
+        let caller = captured_traversal_seed(&reads, "caller")?;
+        let serve = captured_traversal_seed(&reads, "serve")?;
+        let looks_left = Arc::new(AtomicUsize::new(0));
+        let left = Arc::clone(&looks_left);
+        let edits = edit_under_reads(&server, directory.path(), move |_matched| {
+            left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            }) == Ok(1)
+        });
+        for look in 1..=LOOKS_MAX {
+            current_publication(&server)
+                .await
+                .engine_inventory
+                .clear()
+                .await;
+            looks_left.store(look, Ordering::SeqCst);
+            // Both symbols have edges of their own, so an edit can fall between them.
+            let symbols = json!({"symbol": [caller, serve]});
+            let outgoing = if tool == "symbols" {
+                let answer = server
+                    .symbols(
+                        Parameters(serde_json::from_value(symbols)?),
+                        rmcp::model::Extensions::new(),
+                    )
+                    .await?
+                    .0;
+                let sources = answer
+                    .symbols
+                    .iter()
+                    .flat_map(|entry| &entry.sources)
+                    .collect::<Vec<_>>();
+                assert_eq!(sources.len(), 2, "{answer:#?}");
+                assert!(
+                    sources.iter().all(|source| source.edges.is_some()),
+                    "look {look}: {answer:#?}"
+                );
+                let preview = sources[0].preview.as_deref().ok_or("a preview")?;
+                let text = main_module(edits.load(Ordering::SeqCst));
+                let last = text.lines().last().ok_or("a line")?;
+                assert!(preview.contains(last.trim()), "look {look}: {preview}");
+                serde_json::to_value(&sources[0].edges)?
+            } else {
+                let answer = server
+                    .edges(Parameters(serde_json::from_value(symbols)?))
+                    .await?
+                    .0;
+                serde_json::to_value(&answer.symbols[0].edges)?
+            };
+            assert_eq!(
+                outgoing.to_string().contains(&serve),
+                edits.load(Ordering::SeqCst) % 2 == 1,
+                "{tool}, look {look}: {outgoing}"
+            );
+            if looks_left.load(Ordering::SeqCst) > 0 {
+                assert!(look > 2, "{tool}: an edit fell into the answer");
+                break;
+            }
+        }
+        assert!(
+            looks_left.load(Ordering::SeqCst) > 0,
+            "{tool}: the rounds reach the end of an answer"
+        );
+        server.engine_pool().await.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edit_under_an_engine_starts_the_symbols_over() -> TestResult {
+        Box::pin(edit_at_every_look_of("symbols")).await
+    }
+
+    #[tokio::test]
+    async fn an_edit_under_an_engine_starts_the_edges_over() -> TestResult {
+        Box::pin(edit_at_every_look_of("edges")).await
+    }
+
+    /// Reads `caller` through `symbols` and requires the edges the index knows without an
+    /// engine beside the text they belong to: `serve` exactly when that text calls it.
+    async fn symbols_hold_static_edges(server: &RiftMcp, caller: &str, serve: &str) -> TestResult {
+        let params = serde_json::from_value(json!({"symbol": caller}))?;
+        let answer = server
+            .symbols(Parameters(params), rmcp::model::Extensions::new())
+            .await?
+            .0;
+        let [entry] = answer.symbols.as_slice() else {
+            return Err(format!("one symbol: {answer:#?}").into());
+        };
+        let [source] = entry.sources.as_slice() else {
+            return Err(format!("one source: {answer:#?}").into());
+        };
+        let edges = source.edges.as_ref().ok_or("the static edges stay")?;
+        let outgoing = edges.outgoing.as_ref().ok_or("outgoing edges")?;
+        let preview = source.preview.as_deref().ok_or("a preview")?;
+        assert_eq!(
+            outgoing
+                .items
+                .iter()
+                .any(|edge| edge.symbol.as_str() == serve),
+            preview.contains("serve("),
+            "{answer:#?}"
+        );
+        Ok(())
+    }
+
+    /// A tree that moves under every attempt ends `edges` and `flows` with a failure, and
+    /// leaves the static edges in `symbols`, after the bounded attempts and within the
+    /// readiness timeout.
+    #[tokio::test]
+    async fn edits_under_every_attempt_end_the_answer_in_time() -> TestResult {
+        let (directory, server) = engine_server().await?;
+        let reads = Arc::clone(&current_publication(&server).await.reads);
+        let caller = captured_traversal_seed(&reads, "caller")?;
+        let serve = captured_traversal_seed(&reads, "serve")?;
+        // The look after one that matched is a look at the tree under the engine's answer.
+        let edits = edit_under_reads(&server, directory.path(), |matched| matched);
+        let limit = Duration::from_secs(30);
+        // The last attempts of the two reads of `symbols` meet an even and an odd edit.
+        for tool in ["symbols", "symbols", "edges", "flows"] {
+            let before = edits.load(Ordering::SeqCst);
+            let unmixed = match tool {
+                "symbols" => {
+                    let read = symbols_hold_static_edges(&server, &caller, &serve);
+                    tokio::time::timeout(limit, read).await??;
+                    true
+                }
+                "edges" => {
+                    let params = serde_json::from_value(json!({"symbol": caller}))?;
+                    let read = server.edges(Parameters(params));
+                    tokio::time::timeout(limit, read).await?.is_err()
+                }
+                _ => {
+                    let params = serde_json::from_value(json!({"from": caller, "to": serve}))?;
+                    let read = server.flows(Parameters(params));
+                    tokio::time::timeout(limit, read).await?.is_err()
+                }
+            };
+            assert!(unmixed, "{tool}: no answer mixes two states");
+            assert_eq!(
+                edits.load(Ordering::SeqCst) - before,
+                super::INDEX_CAPTURE_ATTEMPTS_MAX,
+                "{tool}: each attempt met one edit"
+            );
+        }
         server.engine_pool().await.shutdown().await;
         Ok(())
     }

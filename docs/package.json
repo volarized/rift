@@ -7,7 +7,7 @@
     "artifacts": "cd .. && cargo xtask docs",
     "build": "bun run artifacts && bun run build:static",
     "build:static": "bun run test && next build",
-    "test": "bun test",
+    "test": "node scripts/require-examples.mjs && bun test",
     "pack": "node scripts/pack.mjs",
     "deploy": "bun run build && bun run pack && wrangler deploy",
     "dev": "bun run artifacts && next dev --turbo --disable-source-maps",

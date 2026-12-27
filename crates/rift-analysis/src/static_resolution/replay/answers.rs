@@ -13,8 +13,6 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rift_core::ProjectPath;
-
 use super::askers::{AskerId, Askers, Form, Question, Stage};
 use super::changed_rows::ChangedRows;
 use super::lookups::{Answering, Cell, TableName, written_out};
@@ -75,6 +73,12 @@ fn answer<'table>(
         Question::Whole(_) => Answer::Found(table.every_row().into()),
         Question::Package(_)
         | Question::File(_)
+        | Question::Part(_)
+        | Question::Tree(_)
+        | Question::Export(..)
+        | Question::Module(..)
+        | Question::Declaration(..)
+        | Question::Bindings(_)
         | Question::Unit(_)
         | Question::Unplaced(_)
         | Question::Unlisted(_) => {
@@ -114,28 +118,6 @@ pub(super) struct Differing {
     questions: BTreeSet<usize>,
     /// The forms that were left out, when the tables were compared at all.
     covered: Option<BTreeSet<Form>>,
-}
-
-impl Differing {
-    /// Adds the questions of `asked` that name a position in a file of `changed`. Another
-    /// row can stand there now. The steps that asked them read the file, so they run again
-    /// already.
-    pub(super) fn add_moved(
-        &mut self,
-        askers: &Askers,
-        asked: &[Arc<Question>],
-        changed: &BTreeSet<ProjectPath>,
-    ) {
-        for question in asked {
-            let (Question::Row(_, key) | Question::Present(_, key)) = question.as_ref() else {
-                continue;
-            };
-            if key.placed_in().is_some_and(|path| changed.contains(path)) {
-                self.parts.insert(askers.asked().part_of(&**question));
-                self.questions.insert(address(question));
-            }
-        }
-    }
 }
 
 fn address(question: &Arc<Question>) -> usize {
@@ -401,6 +383,8 @@ pub(super) fn each_part<R: Send>(count: usize, run: impl Fn(usize) -> R + Send +
 
 #[cfg(test)]
 mod tests {
+    use rift_core::ProjectPath;
+
     use super::super::askers::{Asker, Step};
     use super::super::lookups::{Key, Table};
     use super::*;

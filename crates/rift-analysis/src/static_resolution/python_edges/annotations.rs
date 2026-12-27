@@ -37,7 +37,7 @@ impl<'source> Index<'source> {
             work.charge();
             value = match value {
                 Value::Module(name) => {
-                    let file = self.files.get(self.python.module_path(&name)?)?;
+                    let file = self.files.names(self.python.module_path(&name)?)?;
                     self.export_value(file, member, work)?
                 }
                 Value::Symbol(class) => Value::Symbol(self.python_own_member(class, member, work)?),
@@ -54,7 +54,7 @@ impl<'source> Index<'source> {
         target: Target<'source>,
         work: &mut Work,
     ) -> bool {
-        let Some(file) = self.files.get(target.file.path.as_str()) else {
+        let Some(file) = self.files.declaring(target) else {
             return false;
         };
         let symbol = target.symbol;

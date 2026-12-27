@@ -369,6 +369,16 @@ fn record_type_references(
     Ok(())
 }
 
+/// The characters that end a line, and a line comment with it.
+const LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
+/// Whether a documentation comment still describes the function after `character`.
+pub(crate) fn keeps_documentation(character: char) -> bool {
+    character.is_whitespace()
+        || character.is_alphanumeric()
+        || matches!(character, '_' | '$' | '.' | '=' | ':')
+}
+
 /// Whether only spaces, names, line comments, `.`, `=` and `:` stand between `from` and
 /// `to`.
 fn adjacent(source: &str, from: u64, to: u64) -> bool {
@@ -377,13 +387,9 @@ fn adjacent(source: &str, from: u64, to: u64) -> bool {
         .zip(usize::try_from(to).ok())
         .and_then(|(start, end)| source.get(start..end));
     gap.is_some_and(|gap| {
-        gap.lines().all(|line| {
+        gap.split(LINE_ENDS).all(|line| {
             let code = line.find("//").map_or(line, |comment| &line[..comment]);
-            code.chars().all(|character| {
-                character.is_whitespace()
-                    || character.is_alphanumeric()
-                    || matches!(character, '_' | '$' | '.' | '=' | ':')
-            }) && !code.contains(EcmaScriptToken::Arrow.as_str())
+            code.chars().all(keeps_documentation) && !code.contains(EcmaScriptToken::Arrow.as_str())
         })
     })
 }

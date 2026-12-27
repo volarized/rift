@@ -645,7 +645,9 @@ impl SyntaxPublicationBuilder {
     ///
     /// The caller compares the captured syntax and complete placement before offering
     /// the block. The builder checks its provider, physical unit, and revisions.
-    /// A refused block leaves this builder unchanged.
+    /// A refused block leaves this builder unchanged. `held` is the publication
+    /// [`Self::build_reusing`] is given; a block of another one is added by
+    /// [`Self::add_shared_source`].
     pub fn add_unchanged_source(
         &mut self,
         held: &ProviderPublication,
@@ -653,21 +655,9 @@ impl SyntaxPublicationBuilder {
         unit: &SourceUnitId,
         revision: (SourceRevision, TreeRevision),
     ) -> bool {
-        if held.provider() != &self.provider || range.start > range.end {
-            return false;
-        }
         let start = self.admitted;
-        let Some(block) = held.carry_source(
-            range.clone(),
-            unit,
-            revision,
-            (self.publication, self.source_revision, self.tree_revision),
-        ) else {
+        if !self.add_shared_source(held, range.clone(), unit, revision) {
             return false;
-        };
-        self.admitted += block.len();
-        if !block.is_empty() {
-            self.blocks.push(block);
         }
         if !range.is_empty() {
             if let Some((prior, target)) = self.carried.last_mut()
@@ -678,6 +668,34 @@ impl SyntaxPublicationBuilder {
             } else {
                 self.carried.push((range, start));
             }
+        }
+        true
+    }
+
+    /// Copies a source block of `other`, under the same comparison by the caller and the
+    /// same checks as [`Self::add_unchanged_source`]. `other` can be any publication of this
+    /// provider: its ordinals are not reused.
+    pub fn add_shared_source(
+        &mut self,
+        other: &ProviderPublication,
+        range: std::ops::Range<usize>,
+        unit: &SourceUnitId,
+        revision: (SourceRevision, TreeRevision),
+    ) -> bool {
+        if other.provider() != &self.provider || range.start > range.end {
+            return false;
+        }
+        let Some(block) = other.carry_source(
+            range,
+            unit,
+            revision,
+            (self.publication, self.source_revision, self.tree_revision),
+        ) else {
+            return false;
+        };
+        self.admitted += block.len();
+        if !block.is_empty() {
+            self.blocks.push(block);
         }
         true
     }

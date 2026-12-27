@@ -8,7 +8,7 @@ use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticBindingKind, StaticRustValueRead};
 
 use super::{
-    Namespace, Namespaces, TableName, is_value_binding, path_segments, record_declarations,
+    Namespace, Namespaces, TableName, is_value_binding, path_segments, record_declaration,
     replaced_item_use,
 };
 use crate::static_resolution::{Binding, File, Index, StaticResolution, Target, Work};
@@ -364,7 +364,7 @@ fn shadows_value(kind: StaticBindingKind) -> bool {
 }
 
 fn value_constructor(target: Target<'_>) -> bool {
-    record_declarations(target.file.path.as_str());
+    record_declaration(target);
     target.symbol.body_range.is_none_or(|body| {
         usize::try_from(body.start)
             .ok()

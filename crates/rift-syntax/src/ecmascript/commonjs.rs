@@ -269,13 +269,76 @@ pub(super) struct CommonJsExports<'tree> {
     /// A single root wrapper assignment with a written callable expression.
     pub(super) expression_export: bool,
     /// Assignments that declare their own export at module scope.
-    pub(super) declared: BTreeSet<usize>,
+    pub(super) declared: Vec<Node<'tree>>,
     /// Identifiers an export names, whose declarations the module exports.
     pub(super) named: Vec<Node<'tree>>,
     /// Object literals a module value or an export holds: their members are exported.
-    pub(super) objects: BTreeSet<usize>,
+    pub(super) objects: Vec<Node<'tree>>,
     /// Assignments that declare a value under a name a module-scope declaration takes.
-    pub(super) shadowing: BTreeSet<usize>,
+    pub(super) shadowing: Vec<Node<'tree>>,
+}
+
+/// What the writes of a module body decide about its statements, in the order of the source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct CommonJsState {
+    bindings: Vec<SyntaxExportBinding>,
+    /// Places of [`CommonJsExports::declared`], `objects` and `shadowing`.
+    declared: Vec<ByteRange>,
+    objects: Vec<ByteRange>,
+    shadowing: Vec<ByteRange>,
+}
+
+impl CommonJsState {
+    /// Whether the statements `place` keeps have the same state here and in `old`.
+    pub(super) fn agrees(&self, old: &Self, place: extract::Place) -> bool {
+        place.agrees(&old.bindings, &self.bindings, |binding| binding.range)
+            && [
+                (&old.declared, &self.declared),
+                (&old.objects, &self.objects),
+                (&old.shadowing, &self.shadowing),
+            ]
+            .iter()
+            .all(|(old, new)| place.agrees(old, new, |range| *range))
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        let places = [&self.declared, &self.objects, &self.shadowing];
+        std::mem::size_of_val(self.bindings.as_slice())
+            + places
+                .iter()
+                .map(|places| std::mem::size_of_val(places.as_slice()))
+                .sum::<usize>()
+    }
+}
+
+impl CommonJsExports<'_> {
+    /// The state behind these exports and the recorded `bindings`, by value.
+    pub(super) fn state(
+        &self,
+        bindings: &BTreeMap<usize, SyntaxExportBinding>,
+    ) -> Result<CommonJsState, RiftError> {
+        let places = |nodes: &[Node<'_>]| {
+            nodes
+                .iter()
+                .map(|node| extract::byte_range(*node))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let mut bindings = bindings.values().cloned().collect::<Vec<_>>();
+        bindings.sort_unstable_by_key(|binding| {
+            (
+                binding.range,
+                binding.local,
+                binding.exported,
+                binding.source,
+            )
+        });
+        Ok(CommonJsState {
+            bindings,
+            declared: places(&self.declared)?,
+            objects: places(&self.objects)?,
+            shadowing: places(&self.shadowing)?,
+        })
+    }
 }
 
 pub(super) fn record<'tree>(
@@ -307,7 +370,7 @@ pub(super) fn record<'tree>(
     let mut closed_export = None;
     let mut direct_callable = None;
     let mut direct_arrow = None;
-    let mut shadowing = BTreeSet::new();
+    let mut shadowing = Vec::new();
     for &syntax_element in &captured.assignments {
         if synchronized != Some(syntax_element)
             && !module_execution(syntax_element, &captured.blocked)
@@ -347,7 +410,7 @@ pub(super) fn record<'tree>(
             kinds,
             &captured.names,
         ) {
-            shadowing.insert(syntax_element.id());
+            shadowing.push(syntax_element);
         }
         bindings.insert(syntax_element.id(), binding);
     }
@@ -619,9 +682,9 @@ fn exported<'tree>(
             exports.named.extend(value);
             continue;
         }
-        exports.declared.insert(assignment.id());
+        exports.declared.push(assignment);
         if let Some(object) = value.filter(|value| value.kind_id() == kinds.object_literal) {
-            exports.objects.insert(object.id());
+            exports.objects.push(object);
         }
     }
     for alias in captured
@@ -631,7 +694,7 @@ fn exported<'tree>(
     {
         exports.named.push(alias.name);
         if alias.value.kind_id() == kinds.object_literal {
-            exports.objects.insert(alias.value.id());
+            exports.objects.push(alias.value);
         }
     }
     for &call in captured

@@ -548,6 +548,7 @@ text_enum! {
         ClassPattern => "class_pattern",
         Comment => "comment",
         ComparisonOperator => "comparison_operator",
+        ConditionalExpression => "conditional_expression",
         DecoratedDefinition => "decorated_definition",
         Decorator => "decorator",
         DefaultParameter => "default_parameter",

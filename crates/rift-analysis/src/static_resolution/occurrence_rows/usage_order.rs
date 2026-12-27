@@ -1,7 +1,7 @@
 //! Canonical usage positions ordered by target and occurrence order.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use get_size2::GetSizeTracker;
 use rift_protocol::identity::SymbolAddress;
@@ -51,12 +51,16 @@ impl UsageRow for ExternalOccurrence {
 #[derive(Debug)]
 pub(crate) struct UsageOrder<T = StaticOccurrence> {
     positions: Positions<T>,
+    /// Where the rows of each target start, in target order, and in how many places it is
+    /// used: made on the first read.
+    counts: OnceLock<Vec<(usize, u64)>>,
 }
 
 impl<T> Default for UsageOrder<T> {
     fn default() -> Self {
         Self {
             positions: Positions::Flat(Vec::new()),
+            counts: OnceLock::new(),
         }
     }
 }
@@ -114,6 +118,7 @@ impl<T: UsageRow> UsageOrder<T> {
                 positions: Positions::Flat(
                     keyed.into_iter().map(|(_, position)| position).collect(),
                 ),
+                counts: OnceLock::new(),
             });
         }
         if let Some(previous) = previous
@@ -160,6 +165,7 @@ impl<T: UsageRow> UsageOrder<T> {
                 tail: !rows.open.is_empty(),
                 sorted,
             },
+            counts: OnceLock::new(),
         })
     }
 
@@ -190,23 +196,82 @@ impl<T: UsageRow> UsageOrder<T> {
                     .cmp(wanted)
             }),
         };
-        range.map(|i| match &self.positions {
-            Positions::Flat(sorted) => &rows[sorted[i]],
-            Positions::Chunked { sorted, .. } => sorted[i].row(rows),
-        })
+        range.map(move |i| self.row(rows, i))
+    }
+}
+
+impl UsageOrder {
+    /// Each used target with the number of places that use it, in target order. The rows are
+    /// counted once, on the first read, and the counts are held with the order.
+    pub(crate) fn counts<'rows>(
+        &'rows self,
+        rows: &'rows OccurrenceRows,
+    ) -> impl Iterator<Item = (&'rows SymbolAddress, u64)> {
+        self.counts
+            .get_or_init(|| self.counted(rows))
+            .iter()
+            .filter_map(move |(start, count)| {
+                Some((self.row(rows, *start).usage_target()?, *count))
+            })
+    }
+
+    fn counted(&self, rows: &OccurrenceRows) -> Vec<(usize, u64)> {
+        let mut counts = Vec::new();
+        let mut places = Vec::new();
+        let mut start = 0;
+        while start < self.len() {
+            let wanted = self.row(rows, start).usage_target();
+            places.clear();
+            let mut next = start;
+            while next < self.len() {
+                let row = self.row(rows, next);
+                if row.usage_target() != wanted {
+                    break;
+                }
+                places.push(row.place());
+                next += 1;
+            }
+            places.sort_unstable();
+            places.dedup();
+            counts.push((start, u64::try_from(places.len()).unwrap_or(u64::MAX)));
+            start = next;
+        }
+        counts.shrink_to_fit();
+        counts
     }
 }
 
 impl<T> UsageOrder<T> {
+    fn row<'rows>(&self, rows: &'rows OccurrenceRows<T>, position: usize) -> &'rows T {
+        match &self.positions {
+            Positions::Flat(sorted) => &rows[sorted[position]],
+            Positions::Chunked { sorted, .. } => sorted[position].row(rows),
+        }
+    }
+
+    const fn len(&self) -> usize {
+        match &self.positions {
+            Positions::Flat(sorted) => sorted.len(),
+            Positions::Chunked { sorted, .. } => sorted.len(),
+        }
+    }
+
     pub(crate) fn retained_size<S: GetSizeTracker>(&self, mut tracker: S) -> (usize, S) {
+        let counts = self.counts.get().map_or(0, |counts| {
+            counts.capacity().saturating_mul(size_of::<(usize, u64)>())
+        });
         match &self.positions {
             Positions::Flat(sorted) => (
-                sorted.capacity().saturating_mul(size_of::<usize>()),
+                sorted
+                    .capacity()
+                    .saturating_mul(size_of::<usize>())
+                    .saturating_add(counts),
                 tracker,
             ),
             Positions::Chunked { chunks, sorted, .. } => {
                 let mut bytes = size_of_val(chunks.as_ref())
-                    .saturating_add(sorted.capacity().saturating_mul(size_of::<Position>()));
+                    .saturating_add(sorted.capacity().saturating_mul(size_of::<Position>()))
+                    .saturating_add(counts);
                 for weak in chunks {
                     if weak.strong_count() == 0 && tracker.track(weak.as_ptr().cast::<()>()) {
                         bytes = bytes.saturating_add(PRIMARY_ROWS_HEADER);

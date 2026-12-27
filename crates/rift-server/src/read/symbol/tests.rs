@@ -1893,7 +1893,10 @@ fn state_service(
             &rift_core::LanguageFileSelections::default(),
         ),
         HistoryConfiguration::default(),
-        rift_index::WorkspaceContentCache::default(),
+        (
+            rift_index::WorkspaceContentCache::default(),
+            rift_index::SnapshotDocumentation::LeftOut,
+        ),
     )?)
 }
 

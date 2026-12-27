@@ -99,6 +99,29 @@ fn exact_chunks_share_the_whole_order_and_reordered_or_duplicate_chunks_fall_bac
 }
 
 #[test]
+fn a_target_counts_each_place_that_uses_it_once() {
+    let run = occurrence(0).usage_target().expect("usage").clone();
+    let other = SymbolAddress::parse("rift://symbol/typescript/file.ts#other").expect("target");
+    let mut contained = occurrence(9);
+    contained.edge_kind = Some(rift_protocol::read::EdgeKind::Contains);
+    let mut single = occurrence(7);
+    single.target = NormalizedTarget::Symbol(other.clone());
+    let mut rows = OccurrenceRows::default();
+    rows.extend(vec![occurrence(3), occurrence(5)]);
+    let _ = rows.seal();
+    rows.extend(vec![occurrence(3), contained, single]);
+    let order = UsageOrder::build(&rows, None);
+    for _ in 0..2 {
+        assert_eq!(
+            order.counts(&rows).collect::<Vec<_>>(),
+            [(&other, 1), (&run, 2)]
+        );
+    }
+    let none = OccurrenceRows::default();
+    assert_eq!(UsageOrder::build(&none, None).counts(&none).count(), 0);
+}
+
+#[test]
 fn flat_tail_matches_checked_canonical_order() {
     let wanted = occurrence(0).usage_target().expect("usage").clone();
     let rows = OccurrenceRows::from(vec![occurrence(6), occurrence(3)]);

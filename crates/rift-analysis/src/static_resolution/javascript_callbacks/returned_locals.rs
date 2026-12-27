@@ -12,6 +12,7 @@ use rift_syntax::{
 };
 
 use super::super::javascript::js_binding;
+use super::super::replay::record_tree;
 use super::{File, Index, StaticOccurrence, StaticResolution, Target, Work};
 
 #[derive(Clone, Copy)]
@@ -218,6 +219,7 @@ fn binding_token(kind: &str) -> bool {
 
 /// The syntax elements of `file`, read once for every pass of the publication.
 fn tree<'file>(file: &'file File<'_>) -> Option<&'file SourceTree> {
+    record_tree(file.document.path.as_str());
     let held = file
         .callbacks
         .source_tree
@@ -345,7 +347,7 @@ impl<'source> Index<'source> {
         }
         self.checked_lexical_binding(file, member.symbol.name_range?, work)?;
         let target = self.javascript_shorthand_target(member, work)?;
-        let origin = self.files.get(target.file.path.as_str())?;
+        let origin = self.files.of(target)?;
         self.checked_function_binding(origin, target, work)
             .then_some(member)
     }

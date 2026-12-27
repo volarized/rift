@@ -84,7 +84,8 @@ impl RiftMcp {
 
     /// Reads language-engine and server claims for the candidates each request selects, in
     /// `directions`, retaining every original row at its physical occurrence. Engine failures
-    /// propagate through the shared read deadline.
+    /// propagate through the shared read deadline. An answer that leaves the engines out gets
+    /// no claims, with the engines as not covering the read.
     pub(in crate::server) async fn provider_claims(
         &self,
         resolved: &ResolvedWorkspace,
@@ -105,6 +106,16 @@ impl RiftMcp {
         if requests.is_empty() {
             return Ok(claims);
         }
+        if crate::server::engines_left_out() {
+            claims.coverage.insert(EdgeProvider::Engine, false);
+            return Ok(claims);
+        }
+        // Outside an answer that starts over there is nothing to note it in.
+        let _ = crate::server::ANSWER_READS.try_with(|reads| {
+            reads
+                .asked_engine
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        });
         let reads = Arc::clone(&resolved.published.reads);
         let served = self
             .lanes

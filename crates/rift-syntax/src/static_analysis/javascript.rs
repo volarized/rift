@@ -21,6 +21,41 @@ mod documentation;
 mod member_callbacks;
 
 pub(super) use documentation::Documentation;
+pub(crate) use documentation::keeps_documentation;
+
+/// One syntax element that makes its file a module.
+#[derive(Debug, Clone, Copy)]
+struct ModuleMark;
+
+crate::extract::unmoved!(ModuleMark);
+
+/// What makes a file a module, with a row for every syntax element that does.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ModuleRows {
+    syntax: Vec<ModuleMark>,
+    statements: Vec<ModuleMark>,
+}
+
+crate::extract::row_lists! {
+    ModuleRows { syntax, statements } values {}
+}
+
+impl ModuleRows {
+    /// Takes what the syntax element recorded last says of its file.
+    pub(super) fn take(&mut self, facts: &mut StaticFactsParts) {
+        if std::mem::take(&mut facts.javascript_module_syntax) {
+            self.syntax.push(ModuleMark);
+        }
+        if std::mem::take(&mut facts.javascript_module_statement) {
+            self.statements.push(ModuleMark);
+        }
+    }
+
+    pub(super) fn settle(&self, facts: &mut StaticFactsParts) {
+        facts.javascript_module_syntax = !self.syntax.is_empty();
+        facts.javascript_module_statement = !self.statements.is_empty();
+    }
+}
 
 pub(super) struct Kinds {
     identifier: u16,
@@ -1026,8 +1061,8 @@ impl Kinds {
         Ok(())
     }
 
-    /// Records the source that the first `return` of the file or of an immediately called
-    /// function can skip.
+    /// Records the source that a `return` of the file or of an immediately called function can
+    /// skip. Only the first one of each stays when the walk is finished.
     fn record_skippable(
         &self,
         visited: Visited<'_, '_>,
@@ -1058,13 +1093,7 @@ impl Kinds {
             start: byte_range(element)?.start,
             end: byte_range(function.syntax_element())?.end,
         };
-        if facts
-            .skippable
-            .last()
-            .is_none_or(|last| !last.encloses(skipped))
-        {
-            facts.skippable.push(skipped);
-        }
+        facts.skippable.push(skipped);
         Ok(())
     }
 
@@ -1139,9 +1168,6 @@ impl Kinds {
         source: &str,
         facts: &mut StaticFactsParts,
     ) {
-        if facts.javascript_module_syntax {
-            return;
-        }
         let element = visited.syntax_element();
         let id = element.kind_id();
         if [self.import, self.export].contains(&id)

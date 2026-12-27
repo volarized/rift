@@ -1234,6 +1234,7 @@ mod tests {
                     super::server::ServerCommand::Start {
                         foreground: parsed_flag,
                         auth,
+                        ..
                     },
             }) = parsed.command
             else {
@@ -1303,6 +1304,7 @@ mod tests {
                 super::server::ServerCommand::Start {
                     foreground: true,
                     auth: super::server::AuthMode::Skip,
+                    ..
                 },
         }) = parsed.command
         else {

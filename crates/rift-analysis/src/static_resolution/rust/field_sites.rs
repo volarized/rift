@@ -4,7 +4,7 @@ use rift_core::ReferenceRole;
 use rift_protocol::read::{EdgeKind, SymbolKind};
 use rift_syntax::{RustKeyword, RustSymbolKind, StaticCallee, StaticRustFieldSite};
 
-use super::{Namespace, Namespaces, TableName, path_segments, record_declarations};
+use super::{Namespace, Namespaces, TableName, path_segments, record_declaration};
 use crate::static_resolution::{File, Index, StaticResolution, Target, Work};
 
 impl<'source> Index<'source> {
@@ -72,7 +72,7 @@ impl<'source> Namespaces<'source> {
         let name = owner.symbol.name_range?;
         // The stored local declaration is usable only in its actual textual block.
         // A same-name declaration from a sibling block must not supply its fields.
-        record_declarations(owner.file.path.as_str());
+        record_declaration(owner);
         if owner.file.facts.static_facts().is_some_and(|facts| {
             facts.rust_local_types().iter().any(|(item, scope)| {
                 item.encloses(name)

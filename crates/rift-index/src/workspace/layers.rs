@@ -377,6 +377,36 @@ impl WorkspaceIndex {
         omitted
     }
 
+    /// Each declaration this tree uses with the number of places that use it. A use of a
+    /// package or runtime declaration counts nowhere.
+    ///
+    /// An overlay corrects its base's counts for the files it answers for, so a read never
+    /// walks the uses of the other files.
+    #[must_use]
+    pub fn usage_counts(&self) -> BTreeMap<&SymbolAddress, u64> {
+        let (Some(base), Some(invalidated)) = (self.base(), self.invalidated()) else {
+            return self.semantics.usage_counts().collect();
+        };
+        let below = &base.index().semantics;
+        let units = invalidated
+            .iter()
+            .filter_map(|path| SourceUnitId::for_project(path).ok())
+            .collect::<Vec<_>>();
+        let mut counts = below.usage_counts().collect::<BTreeMap<_, _>>();
+        for (target, count) in units.iter().flat_map(|unit| below.usage_counts_in(unit)) {
+            if let Some(total) = counts.get_mut(target) {
+                *total = total.saturating_sub(count);
+            }
+        }
+        let own = self.own_resolution();
+        for (target, count) in units.iter().flat_map(|unit| own.usage_counts_in(unit)) {
+            let total = counts.entry(target).or_default();
+            *total = total.saturating_add(count);
+        }
+        counts.retain(|_, count| *count > 0);
+        counts
+    }
+
     /// Whether captured static calls cover the selected declaration or incoming language set.
     #[must_use]
     pub fn static_edge_calls_complete(&self, path: &ProjectPath, range: Option<ByteRange>) -> bool {
@@ -574,16 +604,16 @@ mod tests {
         std::fs::write(path, text).expect("fixture file");
     }
 
-    /// The main checkout of [`MAIN`], and the linked worktree `edits` makes of it with the
+    /// The main checkout of `files`, and the linked worktree `edits` makes of it with the
     /// folder that holds it. Every file is older than the Git index of its checkout, so Git
     /// proves each one no edit names to be the blob of the main checkout.
-    fn checkouts(edits: &[Edit]) -> ([tempfile::TempDir; 2], PathBuf) {
+    fn checkouts(files: &[(&str, &str)], edits: &[Edit]) -> ([tempfile::TempDir; 2], PathBuf) {
         use rift_history::fixture::{commit_settled, git, init};
 
         let [main, parent] = [(); 2].map(|()| tempfile::tempdir().expect("root"));
         let linked = parent.path().join("linked");
-        let paths = MAIN.iter().map(|(path, _)| path);
-        for (path, text) in MAIN {
+        let paths = files.iter().map(|(path, _)| path);
+        for (path, text) in files {
             write(main.path(), path, text);
         }
         init(main.path());
@@ -621,7 +651,15 @@ mod tests {
     fn layered_and_whole(
         edits: &[Edit],
     ) -> (WorkspaceIndex, WorkspaceIndex, [tempfile::TempDir; 2]) {
-        let (roots, linked) = checkouts(edits);
+        layered_and_whole_of(MAIN, edits)
+    }
+
+    /// The tree `edits` makes of `files`, built over the index of `files` and built whole.
+    fn layered_and_whole_of(
+        files: &[(&str, &str)],
+        edits: &[Edit],
+    ) -> (WorkspaceIndex, WorkspaceIndex, [tempfile::TempDir; 2]) {
+        let (roots, linked) = checkouts(files, edits);
         let limits = WorkspaceIndexLimits::default();
         let inclusion = TextFileInclusion::default();
         let visibility = SourceVisibility::default();
@@ -678,6 +716,19 @@ mod tests {
             let (index, whole, _roots) = layered_and_whole(edits);
             assert!(!usages(&whole, "callee").is_empty(), "{tree}");
             assert_eq!(usages(&index, "callee"), usages(&whole, "callee"), "{tree}");
+            assert!(!whole.usage_counts().is_empty(), "{tree}");
+            assert_eq!(index.usage_counts(), whole.usage_counts(), "{tree}");
+            for (target, count) in index.usage_counts() {
+                let places = index
+                    .static_usages(target)
+                    .map(|(binding, range, ..)| (binding.unit(), range))
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    count,
+                    u64::try_from(places.len()).expect("count"),
+                    "{target:?}"
+                );
+            }
             assert!(!whole.static_targets_omitted().is_empty(), "{tree}");
             assert_eq!(
                 index.static_targets_omitted(),
@@ -738,6 +789,87 @@ mod tests {
                     covered,
                     "{tree}"
                 );
+            }
+        }
+    }
+
+    /// The files that call `late` are the same in both trees; only the file that declares it
+    /// differs.
+    #[test]
+    fn an_unchanged_call_is_open_as_long_as_no_layer_declares_its_name() {
+        const DECLARED: [(&str, &str, &str); 3] = [
+            (
+                "pkg/other.py",
+                "def kept():\n    return 1\n",
+                "def kept():\n    return 1\n\n\ndef late():\n    return 2\n",
+            ),
+            (
+                "web/other.ts",
+                "export function kept() { return 1; }\n",
+                "export function kept() { return 1; }\nexport function late() { return 2; }\n",
+            ),
+            (
+                "src/other.rs",
+                "pub fn kept() {}\n",
+                "pub fn kept() {}\npub fn late() {}\n",
+            ),
+        ];
+        // A tree that answers for more than half of its files is built whole. The edits reach
+        // no `alone` file, so the tree stays laid over main.
+        const CALLERS: [(&str, &str); 14] = [
+            ("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n"),
+            ("src/lib.rs", "pub mod other;\npub mod user;\n"),
+            (
+                "src/user.rs",
+                "use crate::other::{kept, late};\npub fn caller() {\n    kept();\n    late();\n}\n",
+            ),
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/user.py",
+                "from pkg.other import kept, late\n\n\ndef caller():\n    return kept() + late()\n",
+            ),
+            (
+                "web/user.ts",
+                "import { kept, late } from \"./other\";\nexport function caller() { return kept() + late(); }\n",
+            ),
+            ("pkg/alone0.py", "def alone0():\n    return 0\n"),
+            ("pkg/alone1.py", "def alone1():\n    return 1\n"),
+            ("pkg/alone2.py", "def alone2():\n    return 2\n"),
+            ("pkg/alone3.py", "def alone3():\n    return 3\n"),
+            ("pkg/alone4.py", "def alone4():\n    return 4\n"),
+            ("pkg/alone5.py", "def alone5():\n    return 5\n"),
+            ("pkg/alone6.py", "def alone6():\n    return 6\n"),
+            ("pkg/alone7.py", "def alone7():\n    return 7\n"),
+        ];
+        for declared in [true, false] {
+            let mut main = CALLERS.to_vec();
+            let mut edits = Vec::<Edit>::new();
+            for (path, without, with) in DECLARED {
+                let (before, after) = if declared {
+                    (without, with)
+                } else {
+                    (with, without)
+                };
+                main.push((path, before));
+                edits.push((path, Some(after)));
+            }
+            let (index, whole, _roots) = layered_and_whole_of(&main, &edits);
+            assert_eq!(usages(&index, "kept"), usages(&whole, "kept"));
+            assert_eq!(index.usage_counts(), whole.usage_counts());
+            assert_eq!(
+                index.static_targets_omitted(),
+                whole.static_targets_omitted()
+            );
+            for (path, ..) in DECLARED {
+                let path = ProjectPath::new(path).expect("path");
+                for index in [&index, &whole] {
+                    assert_eq!(
+                        index.static_edge_calls_complete(&path, None),
+                        declared,
+                        "{}",
+                        path.as_str()
+                    );
+                }
             }
         }
     }

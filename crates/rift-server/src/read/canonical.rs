@@ -571,9 +571,53 @@ struct State {
     uses: u64,
     current: Weak<ReadService>,
     current_limits: Option<RetainedViewLimits>,
+    /// Snapshots of committed source that answers in progress read.
+    source_states: Vec<SourceStateCharge>,
+}
+
+/// A snapshot of committed source, charged while an answer holds it.
+#[derive(Debug)]
+struct SourceStateCharge {
+    reads: Weak<ReadService>,
+    /// Bytes of its source text, the charge until a read builds the measured symbol view.
+    source_bytes: usize,
 }
 
 impl State {
+    /// Material of the snapshots that answers in progress hold beyond the retained views.
+    fn source_state_bytes(&mut self) -> usize {
+        self.source_states
+            .retain(|state| state.reads.strong_count() > 0);
+        self.source_states
+            .iter()
+            .filter_map(|state| Some((state.reads.upgrade()?, state.source_bytes)))
+            .map(
+                |(reads, source_bytes)| match reads.index().cached_symbol_view() {
+                    Some(view)
+                        if self
+                            .views
+                            .values()
+                            .any(|held| Arc::ptr_eq(&held.material.index, view)) =>
+                    {
+                        0
+                    }
+                    Some(view) => view.retained_material_bytes(),
+                    None => source_bytes,
+                },
+            )
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Releases least recently used views until the rest fits `bytes_max` together with the
+    /// snapshots that answers in progress hold.
+    fn release_to_fit(&mut self, bytes_max: usize) {
+        let bytes_max = bytes_max.saturating_sub(self.source_state_bytes());
+        let (_, settled) = self.release_measured(None, bytes_max);
+        if !settled {
+            while self.exceeds(bytes_max) && self.release_least_recent(None) {}
+        }
+    }
+
     fn expire(&mut self, now: SystemTime) {
         let expired: Vec<_> = self
             .views
@@ -867,12 +911,27 @@ impl LocalSymbolViews {
                 component = "server",
                 operation = "retained_views.publish",
                 {
-                    let (_, settled) = state.release_measured(None, limits.bytes_max);
-                    if !settled {
-                        while state.exceeds(limits.bytes_max) && state.release_least_recent(None) {}
-                    }
+                    state.release_to_fit(limits.bytes_max);
                 }
             );
+        }
+    }
+
+    /// Charges a snapshot of committed source to the retained bound while an answer holds
+    /// it: least recently used views make room for it. The snapshot itself is not refused,
+    /// because the answer in progress reads it.
+    pub fn charge_source_state(&self, reads: &Arc<ReadService>) {
+        let source_bytes = reads.index().files().map(|file| file.source().len()).sum();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.source_states.push(SourceStateCharge {
+            reads: Arc::downgrade(reads),
+            source_bytes,
+        });
+        if let Some(limits) = state.current_limits {
+            state.release_to_fit(limits.bytes_max);
         }
     }
 
@@ -1035,14 +1094,17 @@ impl LocalSymbolViews {
             released += 1;
         }
         state.views.insert(id.to_owned(), held);
-        let (measured, settled) = state.release_measured(Some(id), limits.bytes_max);
+        let bytes_max = limits.bytes_max.saturating_sub(state.source_state_bytes());
+        let (measured, settled) = state.release_measured(Some(id), bytes_max);
         released += measured;
         if settled {
             return (released, true);
         }
-        while state.exceeds(limits.bytes_max) {
+        while state.exceeds(bytes_max) {
             if !state.release_least_recent(Some(id)) {
-                return (released, false);
+                // The snapshots answers in progress hold release other views, but refuse none:
+                // a view that fits alone is kept beside them.
+                return (released, !state.exceeds(limits.bytes_max));
             }
             released += 1;
         }

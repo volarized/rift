@@ -1303,7 +1303,7 @@ impl ReadService {
             visibility,
             (text_inclusion, languages),
             history,
-            cache,
+            (cache, rift_index::SnapshotDocumentation::Collected),
         )
     }
 
@@ -1315,7 +1315,9 @@ impl ReadService {
     /// state is the child commit the parent records in the selected commit or index, or,
     /// with neither selected, the commit the child checkout has checked out. Child files
     /// pass the workspace's `[source]` policy at their parent path. The service serves the
-    /// workspace commit when one is selected, else the tree it built.
+    /// workspace commit when one is selected, else the tree it built. It holds the
+    /// documentation `documentation` names: a search asks for all of it, and a read of symbols,
+    /// edges or flows for none.
     ///
     /// # Errors
     /// Returns an error for an invalid owner or revision, an unavailable submodule, or a
@@ -1327,7 +1329,7 @@ impl ReadService {
         visibility: &SourceVisibility,
         (text_inclusion, languages): (&TextFileInclusion, &LanguageFileSelections),
         history: HistoryConfiguration,
-        cache: WorkspaceContentCache,
+        (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
     ) -> Result<Self, RiftError> {
         rift_index::validate_project_owner(&owner)?;
         let repository = Repository::open(root)?;
@@ -1347,17 +1349,11 @@ impl ReadService {
                     (&state, None, selection),
                     (&visible, limits, text_inclusion, languages),
                     history,
-                    cache,
+                    (cache, documentation),
                 );
             }
             Some(rev) => {
-                if let Some(violation) = rev.violation() {
-                    return errors::server::read_invalid()
-                        .field("revision")
-                        .violation(violation.as_str())
-                        .fail();
-                }
-                let resolved = repository.resolve(&rev.0)?;
+                let resolved = resolved_commit(&repository, rev)?;
                 let commit = RevisionId(resolved.commit_id());
                 (rift_history::GitSourceState::Commit(resolved), Some(commit))
             }
@@ -1373,8 +1369,18 @@ impl ReadService {
             (&state, revision, selection),
             (&visible, limits, text_inclusion, languages),
             history,
-            cache,
+            (cache, documentation),
         )
+    }
+
+    /// The commit `rev` names now in the workspace at `root`: a branch or `HEAD` names
+    /// another one after a commit.
+    ///
+    /// # Errors
+    /// Returns an error for a workspace without a repository or an invalid revision.
+    pub fn commit_of(root: &Path, rev: &RevisionId) -> Result<RevisionId, RiftError> {
+        let repository = Repository::open(root)?;
+        Ok(RevisionId(resolved_commit(&repository, rev)?.commit_id()))
     }
 
     /// Builds the snapshot of `state` in `repository`, the workspace's or a child's,
@@ -1393,7 +1399,7 @@ impl ReadService {
             &LanguageFileSelections,
         ),
         history: HistoryConfiguration,
-        cache: WorkspaceContentCache,
+        (cache, documentation): (WorkspaceContentCache, rift_index::SnapshotDocumentation),
     ) -> Result<Self, RiftError> {
         let index = WorkspaceIndex::at_revision_with_owner_and_cache(
             (repository, owner),
@@ -1403,7 +1409,7 @@ impl ReadService {
             (text_inclusion, languages),
             &|_| true,
             &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
-            cache,
+            (cache, documentation),
         )?;
         let revisions = captured_revisions(&index);
         Ok(Self {
@@ -1803,13 +1809,6 @@ impl ReadService {
     #[must_use]
     pub fn documentation_snapshot(&self) -> Arc<rift_index::DocumentationCollection> {
         self.index.documentation_snapshot()
-    }
-
-    /// Whether this captured tree's documentation holds the pages alone or the blocks
-    /// declarations attach.
-    #[must_use]
-    pub fn documentation_phase(&self) -> rift_index::DocumentationPhase {
-        self.index.documentation_phase()
     }
 
     /// Returns each baseline text file split into more than one lexical
@@ -2342,6 +2341,20 @@ fn path_library(source_policy: &WorkspaceSourcePolicy, path: &str) -> Option<Sta
         .flatten()
         .filter(|language| language.enabled() && language.stdlib())
         .and_then(|language| StandardLibrary::for_language(language.identity()))
+}
+
+/// The commit `rev` names in `repository`.
+fn resolved_commit(
+    repository: &Repository,
+    rev: &RevisionId,
+) -> Result<rift_history::ResolvedRevision, RiftError> {
+    if let Some(violation) = rev.violation() {
+        return errors::server::read_invalid()
+            .field("revision")
+            .violation(violation.as_str())
+            .fail();
+    }
+    repository.resolve(&rev.0)
 }
 
 /// The revisions one read service captures at build time. The captured tree

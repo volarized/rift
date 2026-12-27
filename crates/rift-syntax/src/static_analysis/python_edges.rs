@@ -5,7 +5,7 @@ mod initializers;
 mod lists;
 mod names;
 
-pub(super) use names::Names;
+pub(super) use names::{NameRows, Names};
 
 use std::sync::OnceLock;
 
@@ -69,6 +69,7 @@ pub(super) struct EdgePythonKinds {
     right: u16,
     guards: guards::TypeGuards,
     names: names::NameKinds,
+    alternative: u16,
     return_type: u16,
     parameter_list: u16,
     default_value: u16,
@@ -156,6 +157,7 @@ pub(super) fn edge_python_kinds() -> &'static EdgePythonKinds {
             right: field("right"),
             guards: guards::TypeGuards::new(&grammar),
             names: names::NameKinds::new(&grammar),
+            alternative: field("alternative"),
             return_type: field("return_type"),
             parameter_list: field("parameters"),
             default_value: field("value"),
@@ -188,7 +190,7 @@ impl EdgePythonKinds {
         let syntax_element = visited.syntax_element();
         let id = syntax_element.kind_id();
         if self.loops.contains(&id) {
-            facts.loops.push(byte_range(syntax_element)?);
+            self.edge_loop(syntax_element, facts)?;
         } else if self.scopes[3..].contains(&id) {
             let scope = byte_range(syntax_element)?;
             facts.expression_scopes.push(scope);
@@ -297,11 +299,14 @@ impl EdgePythonKinds {
             facts.unsupported_bindings.push(byte_range(value)?);
             // The upstream expression grammar can admit a leading splat. Only a tuple of
             // type variables has the starred default form.
-            names.invalid_type_parameter_default |= source.as_bytes().get(value.start_byte())
-                == Some(&b'*')
+            if source.as_bytes().get(value.start_byte()) == Some(&b'*')
                 && parameter
                     .child(0)
-                    .is_none_or(|prefix| !PythonNodeKind::Star.matches(prefix.kind()));
+                    .is_none_or(|prefix| !PythonNodeKind::Star.matches(prefix.kind()))
+            {
+                let defaults = &mut names.rows.invalid_type_parameter_defaults;
+                defaults.push(byte_range(value)?);
+            }
         }
         Ok(())
     }
@@ -330,6 +335,23 @@ impl EdgePythonKinds {
             available_from,
             kind,
         })
+    }
+
+    /// A loop, with the iterable and the `else` that run once for it.
+    fn edge_loop(
+        &self,
+        statement: Node<'_>,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let range = byte_range(statement)?;
+        facts.loops.push(range);
+        for field in [self.right, self.alternative] {
+            let once = statement.child_by_field_id(field);
+            if let Some(once) = once.filter(|once| !once.is_missing()) {
+                facts.evaluated_outside.push((range, byte_range(once)?));
+            }
+        }
+        Ok(())
     }
 
     /// The iterable of a comprehension's first clause, which the enclosing scope evaluates.

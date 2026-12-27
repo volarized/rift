@@ -897,8 +897,9 @@ pub struct ResolvedLspConfiguration<'configuration> {
 /// The `[server]` table. Filesystem scans and parses run on a bounded
 /// worker pool; this table sets the worker count, bounds the queue wait,
 /// sets how long the server serves with no request before it stops, and
-/// selects the loopback port. The server reads the table at startup, so a
-/// change applies on the next start.
+/// selects the loopback port. The running server applies an edit of the
+/// table; `num_workers`, `port` and `port_range` apply when the server
+/// starts.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(transform = crate::schema::declare_server_ranges)]

@@ -114,6 +114,18 @@ pub fn spawn_detached_server(root: &Path) -> Result<SpawnedServer, io::Error> {
     spawn_with_stderr_file(detached_command(root)?, root)
 }
 
+/// [`spawn_detached_server`] for a server that replaces this process on its own decision: the
+/// new server ends again when a stop was asked meanwhile.
+///
+/// # Errors
+///
+/// The failures of [`spawn_detached_server`].
+pub fn spawn_replacement_server(root: &Path) -> Result<SpawnedServer, io::Error> {
+    let mut command = detached_command(root)?;
+    command.arg("--replacement");
+    spawn_with_stderr_file(command, root)
+}
+
 /// Launches a one-shot index sync through the same platform process adapter as the server.
 pub(crate) fn spawn_detached_index(
     root: &Path,
@@ -506,6 +518,9 @@ enum SpawnWatch<Spawned: StartedServer> {
     /// No spawned server is outstanding: none was spawned, the spawn could
     /// not launch, or the spawn count is spent.
     Idle,
+    /// Another start's server held the election when this start began, so nothing was
+    /// spawned yet.
+    Holder,
     /// The spawned server has not exited yet, as far as the poll saw.
     Running(Spawned),
     /// The spawned server exited; a later poll weighs how.
@@ -529,6 +544,16 @@ pub enum SpawnPollOutcome<Adopted, Failure> {
 }
 
 impl<Spawned: StartedServer> StartSpawns<Spawned> {
+    /// A start that waits for the server another start elected. The poll names an unheld
+    /// election when that server leaves before it serves.
+    #[must_use]
+    pub fn behind_holder() -> Self {
+        Self {
+            latest: SpawnWatch::Holder,
+            spawn_count: 0,
+        }
+    }
+
     /// Spawns one more server through `launch`, unless
     /// [`START_SPAWN_COUNT_MAX`] spawns already ran; a spent count spawns
     /// nothing, and the caller's poll waits out its window.
@@ -566,13 +591,13 @@ impl<Spawned: StartedServer> StartSpawns<Spawned> {
         self.spawn_count >= START_SPAWN_COUNT_MAX
     }
 
-    /// Whether this start can replace a child that lost the election.
+    /// Whether this start can replace a child that lost the election, or a holder that left.
     #[must_use]
     pub fn can_replace_lost_child(&self) -> bool {
         !self.is_spent()
             && matches!(
                 self.latest,
-                SpawnWatch::Exited(StartExit::LostElection { .. })
+                SpawnWatch::Holder | SpawnWatch::Exited(StartExit::LostElection { .. })
             )
     }
 
@@ -580,7 +605,7 @@ impl<Spawned: StartedServer> StartSpawns<Spawned> {
     pub fn running(&mut self) -> Option<&mut Spawned> {
         match &mut self.latest {
             SpawnWatch::Running(spawned) => Some(spawned),
-            SpawnWatch::Idle | SpawnWatch::Exited(_) => None,
+            SpawnWatch::Idle | SpawnWatch::Holder | SpawnWatch::Exited(_) => None,
         }
     }
 
@@ -608,6 +633,11 @@ impl<Spawned: StartedServer> StartSpawns<Spawned> {
                 };
                 SpawnPollOutcome::Waiting
             }
+            SpawnWatch::Holder if election_blocked => {
+                self.latest = SpawnWatch::Holder;
+                SpawnPollOutcome::Waiting
+            }
+            SpawnWatch::Holder => SpawnPollOutcome::ElectionUnheld,
             SpawnWatch::Exited(exit) if election_blocked => {
                 self.latest = SpawnWatch::Exited(exit);
                 SpawnPollOutcome::Waiting
@@ -1077,6 +1107,22 @@ mod tests {
             ),
             "a later probe that finds the election unheld must send the start to spawn again"
         );
+    }
+
+    /// A start that found another start's server waits for it, and spawns its own once that
+    /// server left without serving.
+    #[test]
+    fn spawn_poll_names_an_unheld_election_once_the_awaited_holder_left() {
+        let mut spawns = StartSpawns::<StartupCapture>::behind_holder();
+        assert!(spawns.can_replace_lost_child());
+        assert!(matches!(
+            spawns.poll::<u32>(None, true),
+            SpawnPollOutcome::Waiting
+        ));
+        assert!(matches!(
+            spawns.poll::<u32>(None, false),
+            SpawnPollOutcome::ElectionUnheld
+        ));
     }
 
     /// Below the bound a spawn counts even when it cannot launch; at the bound

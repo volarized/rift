@@ -5,6 +5,7 @@ pub(super) mod askers;
 pub(super) mod changed_rows;
 pub(super) mod codec;
 mod ecmascript_tier;
+mod edited;
 pub(super) mod lookups;
 mod occurrences;
 pub(super) mod packages;
@@ -21,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 use rift_core::{ContributionReference, DeclarationBinding, FileKey, ProjectPath, SourceUnitId};
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget, PublicationSet};
 use rift_syntax::{
@@ -38,8 +40,9 @@ use super::manifest_files::{HeldManifests, ManifestFiles};
 use super::occurrence_rows::{PRIMARY_ROWS_HEADER, PrimaryRows, hidden_usage_charge, shrink_spare};
 use super::python_edges::{PythonPasses, PythonStep};
 use super::rust::{
-    AliasRows, EditedBodies, Imports, ModuleSelection, PreparedMembers, PreparedReturns,
-    PreparedRust, PriorModules, PriorTables, RustLate, RustLateInputs, StatedRows,
+    AliasRows, CrateRows, EditedBodies, FileTypes, Imports, Landings, ModuleSelection,
+    PreparedRust, PriorModules, PriorTables, RustLate, RustLateInputs, StatedRows, WrapperRows,
+    lists_members,
 };
 use super::{
     Declarations, DeferredReferences, EdgeCallCoverage, ExternalOccurrence, File, FileResolution,
@@ -51,15 +54,13 @@ use answers::{Answers, Differing};
 use askers::{Asker, AskerId, Askers, Question, Questions, Step};
 use changed_rows::ChangedRows;
 use ecmascript_tier::EcmascriptTier;
-use lookups::{Asking, Interned, TableGroup, TableName};
+use edited::{EditedFile, Known, ReadAlike, Readers};
+use lookups::{Asking, Interned, QUESTIONS_MAX, TableGroup, TableName};
 use occurrences::Occurrences;
 use packages::{JavaScriptContext, PackageQuestion};
 use probes::Probes;
 use serde::{Deserialize, Serialize};
 use units::{UnitClaim, UnitLedger, UnitStamp, Units};
-
-/// One file can own this many distinct lookups. A longer read set is resolved normally.
-const READS_MAX: usize = 4096;
 
 /// An unrecorded pass can still share the first target lookups within its own file.
 const SCRATCH_LOCATIONS_MAX: usize = 128;
@@ -74,21 +75,28 @@ const RETAINED_DECLARATION_BYTES_MAX: usize = 16 * 1024 * 1024;
 /// ECMAScript scope tables have their own share of the same replay budget.
 const RETAINED_SCOPE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
-/// The Rust import tables share the overall replay budget.
-const RETAINED_RUST_IMPORT_BYTES_MAX: usize = 16 * 1024 * 1024;
-
-/// Sparse member rewrites and nominal field owners share the overall replay budget.
-const RETAINED_RUST_MEMBER_BYTES_MAX: usize = 4 * 1024 * 1024;
-
+/// What one step read. The step itself bounds the record: each declaration in the graph
+/// belongs to a reference the step resolves, and each path to a file it looked for. So a step
+/// over a large file is recorded like any other, and the retained budget decides whether its
+/// result stays ([`Replay::admit`]).
 #[derive(Default)]
 struct Reads {
     path: String,
     files: BTreeSet<String>,
+    /// The files of which the step reads single declarations or names, which its questions
+    /// state. None of them is in `files`.
+    parts: BTreeSet<String>,
+    /// Those of `files` whose syntax tree the step reads beside their facts.
+    trees: BTreeSet<String>,
     targets: BTreeMap<ContributionReference, Observed>,
     locations: BTreeMap<(usize, usize), Option<TargetBinding>>,
     location_hits: usize,
     /// The questions put to the tables, which have their own bound.
     asking: Asking,
+    /// Whether the step looks for the identity of a module, for which it reads which
+    /// declaration of the file has one and nothing of that declaration.
+    names_module: bool,
+    /// Whether the step keeps no record, because it goes through all files.
     uncached: bool,
 }
 
@@ -130,25 +138,93 @@ impl Reads {
     fn file(&mut self, path: &str) {
         if path != self.path && !self.files.contains(path) {
             self.files.insert(path.to_owned());
+            self.parts.remove(path);
         }
     }
 
-    /// Everything the step read, for the index of askers.
+    /// The step reads a declaration or a name of the file at `path`, which its questions
+    /// state. A step that fills the tables keeps places of the file in its rows, so it reads
+    /// the file.
+    fn part(&mut self, path: &str) {
+        if self.asking.fills() {
+            self.file(path);
+        } else if path != self.path && !self.files.contains(path) && !self.parts.contains(path) {
+            self.parts.insert(path.to_owned());
+        }
+    }
+
+    fn tree(&mut self, path: &str) {
+        self.file(path);
+        if path != self.path && !self.trees.contains(path) {
+            self.trees.insert(path.to_owned());
+        }
+    }
+
+    /// The step asks the module at `path` something that `question` states.
+    fn of_module(&mut self, path: &str, question: impl FnOnce(Arc<str>) -> Question) {
+        self.part(path);
+        if self.parts.contains(path) {
+            self.asking.module(question(path.into()));
+        }
+    }
+
+    fn declaration(&mut self, target: Target<'_>) {
+        let path = target.file.path.as_str();
+        self.part(path);
+        if self.names_module {
+            return;
+        }
+        if self.parts.contains(path) {
+            self.asking.declaration(path, target.symbol);
+        }
+    }
+
+    /// The step asks what the Python file at `path` states of `name`. A qualified name counts
+    /// by its last part, and the module itself is no name of the file.
+    fn name(&mut self, path: &str, name: &str) {
+        if path == self.path || self.files.contains(path) {
+            return;
+        }
+        self.part(path);
+        let name = name.rsplit('.').next().map_or("", str::trim);
+        if !name.is_empty() && self.parts.contains(path) {
+            self.asking.name(path, name);
+        }
+    }
+
+    /// The step reads a declaration and looks up what the types written there name.
+    fn naming(&mut self, target: Target<'_>) {
+        self.declaration(target);
+        let path = target.file.path.as_str();
+        if self.parts.contains(path) {
+            self.asking.bindings(path);
+        }
+    }
+
+    /// Everything the step read, for the index of askers. Without a full list of questions
+    /// nothing names what it read of a file, so it counts as a reader of the whole file.
     fn questions(&mut self) -> Questions {
+        if !self.asking.is_complete() {
+            self.files.append(&mut self.parts);
+        }
         let files = self.files.iter().map(|path| path.as_str().into());
+        let trees = self.trees.iter().map(|path| path.as_str().into());
         let targets = self
             .targets
             .iter()
             .map(|(reference, read)| (reference, read.state.as_ref()));
-        let mut questions = read_questions(files, targets);
+        let mut questions = read_questions(files, trees, targets);
+        let parts = self.parts.iter().map(|path| path.as_str().into());
+        questions.extend(parts.map(Question::Part).map(Arc::new));
         questions.extend(std::mem::take(&mut self.asking).finish());
         questions.into()
     }
 }
 
-/// The questions that stand for files and for declarations in the graph.
+/// The questions that stand for files, for their trees and for declarations in the graph.
 fn read_questions<'read>(
     files: impl Iterator<Item = Arc<str>>,
+    trees: impl Iterator<Item = Arc<str>>,
     targets: impl Iterator<Item = (&'read ContributionReference, Option<&'read TargetBinding>)>,
 ) -> Vec<Arc<Question>> {
     let mut units = BTreeSet::new();
@@ -162,8 +238,8 @@ fn read_questions<'read>(
         }
     }
     let units = units.into_iter().map(|unit| Question::Unit(unit.clone()));
-    let questions = files.map(Question::File).chain(units).chain(unplaced);
-    questions.map(Arc::new).collect()
+    let files = files.map(Question::File).chain(trees.map(Question::Tree));
+    files.chain(units).chain(unplaced).map(Arc::new).collect()
 }
 
 fn record<R>(
@@ -186,8 +262,8 @@ fn record<R>(
 /// it read or whose declaration a row it got names. The file at `path` itself is left out,
 /// since each of its steps runs again after an edit of it.
 ///
-/// There is no list for a step that went through all files or read more files than one
-/// step can list. Such a step runs in every publication.
+/// There is no list for a step that went through all files. Such a step runs in every
+/// publication.
 ///
 /// The tables must not change while steps of one stage run, and `interned` is that stage's.
 pub(super) fn record_step<R>(
@@ -195,10 +271,28 @@ pub(super) fn record_step<R>(
     interned: &Arc<Interned>,
     run: impl FnOnce() -> R,
 ) -> (R, Option<Questions>) {
+    record_table_step(path, Asking::filling(interned), run)
+}
+
+/// [`record_step`] for a step whose rows hold no place of another file. It names what it
+/// read of one, like a pass, instead of the file.
+pub(super) fn record_placeless_step<R>(
+    path: &str,
+    interned: &Arc<Interned>,
+    run: impl FnOnce() -> R,
+) -> (R, Option<Questions>) {
+    record_table_step(path, Asking::of(Some(interned)), run)
+}
+
+fn record_table_step<R>(
+    path: &str,
+    asking: Asking,
+    run: impl FnOnce() -> R,
+) -> (R, Option<Questions>) {
     let (result, mut reads) = Recording::run(
         Reads {
             path: path.to_owned(),
-            asking: Asking::filling(interned),
+            asking,
             ..Reads::default()
         },
         run,
@@ -236,13 +330,58 @@ fn reads(update: impl FnOnce(&mut Reads)) {
     READS.with_borrow_mut(|slot| {
         if let Some(reads) = slot.as_mut().filter(|reads| !reads.uncached) {
             update(reads);
-            reads.uncached |= reads.files.len().saturating_add(reads.targets.len()) > READS_MAX;
         }
     });
 }
 
 pub(super) fn record_file(path: &str) {
     reads(|reads| reads.file(path));
+}
+
+/// Records that the step asks what the Python file at `path` states of `name`, in whatever
+/// scope, and that it can state nothing.
+///
+/// An edit of the file runs the step again when it reaches the name
+/// (`SyntaxFacts::python_name_edit`), and always when it is not known what it reaches.
+pub(super) fn record_name(path: &str, name: &str) {
+    reads(|reads| reads.name(path, name));
+}
+
+/// Records that the step reads the syntax tree of the file at `path`, which its facts do
+/// not state in full: every edit can answer it differently.
+pub(super) fn record_tree(path: &str) {
+    reads(|reads| reads.tree(path));
+}
+
+/// Records that the step asks the ECMAScript module at `path` what it exports as `name`,
+/// and gets an answer or none from the statements of that module alone. What it reads of
+/// another module that these lead to, it records there.
+///
+/// An edit of the file runs the step again when it reaches the name
+/// (`SyntaxFacts::module_edit`), and always when it is not known what it reaches.
+pub(super) fn record_export(path: &str, name: &str) {
+    reads(|reads| reads.of_module(path, |path| Question::Export(path, name.into())));
+}
+
+/// Records that the step reads whether the statements of the JavaScript file at `path` make it
+/// a module. An edit of a function body, or one known by the names it reaches, keeps that.
+pub(super) fn record_module_form(path: &str) {
+    reads(|reads| reads.part(path));
+}
+
+/// Runs `find`, which looks for the identity of the ECMAScript module at `path`, and records
+/// the answer in place of what `find` reads of that file.
+pub(super) fn module_name(
+    path: &str,
+    find: impl FnOnce() -> Option<SymbolAddress>,
+) -> Option<SymbolAddress> {
+    reads(|reads| reads.names_module = true);
+    let name = find();
+    reads(|reads| {
+        reads.names_module = false;
+        reads.of_module(path, |path| Question::Module(path, name.clone()));
+    });
+    name
 }
 
 type TargetBinding = (NormalizedTarget, DeclarationBinding);
@@ -269,6 +408,11 @@ pub(super) fn occurrence_target(index: &Index<'_>, target: Target<'_>) -> Option
             let (_, state) = index.observe_target(target)?;
             return validate(state);
         };
+        let language = target.file.facts.shipped_language();
+        // A target found before may have been found for the name of its module.
+        if !reads.uncached && language.is_some_and(ShippedLanguage::is_ecmascript) {
+            reads.declaration(target);
+        }
         let location = (
             std::ptr::from_ref(target.file).addr(),
             std::ptr::from_ref(target.symbol).addr(),
@@ -294,15 +438,16 @@ pub(super) fn occurrence_target(index: &Index<'_>, target: Target<'_>) -> Option
             bound
         });
         if !reads.uncached && !follows {
-            reads.file(target.file.path.as_str());
+            let path = target.file.path.as_str();
+            match language {
+                Some(ShippedLanguage::Rust) => reads.declaration(target),
+                Some(ShippedLanguage::Python) => reads.name(path, &target.symbol.qualified_name),
+                Some(language) if language.is_ecmascript() => {}
+                // The steps over the other languages read what they name through the whole file.
+                _ => reads.file(path),
+            }
         }
-        reads.uncached |= reads.files.len().saturating_add(reads.targets.len()) > READS_MAX;
-        let limit = if reads.uncached {
-            SCRATCH_LOCATIONS_MAX
-        } else {
-            READS_MAX
-        };
-        if reads.locations.len() < limit {
+        if !reads.uncached || reads.locations.len() < SCRATCH_LOCATIONS_MAX {
             reads.locations.insert(location, binding.clone());
         }
         binding
@@ -333,6 +478,55 @@ impl<'source> Files<'source> {
     pub(super) fn get(&self, path: &str) -> Option<&File<'source>> {
         record_file(path);
         self.0.get(path)
+    }
+
+    /// The Python file at `path`, for a step that reads it by names: its tables list which
+    /// ([`super::Named`]), and a place in it comes from a row one of them gave. A step that
+    /// goes through rows of the file, or reads what it states as a whole, takes it from
+    /// [`Self::get`].
+    pub(super) fn names(&self, path: &str) -> Option<&File<'source>> {
+        let file = self.0.get(path);
+        if file.is_none_or(|file| file.language == Some(ShippedLanguage::Python)) {
+            reads(|reads| reads.part(path));
+        } else {
+            record_file(path);
+        }
+        file
+    }
+
+    /// The Python file that declares `target`, of which the step reads what is stated of the
+    /// name of `target` and of the names that leads to.
+    pub(super) fn declaring(&self, target: Target<'_>) -> Option<&File<'source>> {
+        let path = target.file.path.as_str();
+        let file = self.names(path)?;
+        record_name(path, &target.symbol.qualified_name);
+        Some(file)
+    }
+
+    /// The file at `path` for a step that records by itself what it reads of it: which names
+    /// it asks an ECMAScript module for, a declaration, or the name of the module. That there
+    /// is no file is recorded as such, so one that comes there runs the step again.
+    pub(super) fn place(&self, path: &str) -> Option<&File<'source>> {
+        let file = self.0.get(path);
+        match file {
+            Some(_) => reads(|reads| reads.part(path)),
+            None => record_file(path),
+        }
+        file
+    }
+
+    /// The file of `target`, of which the step reads this declaration and the headers around
+    /// it. In an ECMAScript file it reads on from there by the names the declaration leads to.
+    pub(super) fn of(&self, target: Target<'_>) -> Option<&File<'source>> {
+        reads(|reads| reads.declaration(target));
+        self.0.get(target.file.path.as_str())
+    }
+
+    /// The Rust file of `target`, for a step that also looks up what the types written in
+    /// this declaration and in the headers around it name.
+    pub(super) fn naming(&self, target: Target<'_>) -> Option<&File<'source>> {
+        lookups::record_naming(target);
+        self.0.get(target.file.path.as_str())
     }
 
     pub(super) fn values(&self) -> impl ExactSizeIterator<Item = &File<'source>> {
@@ -483,8 +677,8 @@ impl Source {
         (held == now).then_some(edit.shift())
     }
 
-    /// How `file` moved against the source this was captured from, when nothing else
-    /// differs that a pass over another file reads of it.
+    /// How the Rust or Python file `file` moved against the source this was captured from,
+    /// when nothing else differs that a pass over another file reads of it.
     fn shifted(&self, file: &File<'_>) -> Option<ShiftedFile> {
         let is_python = file.language == Some(ShippedLanguage::Python);
         let edit = if self.moved_aliases(file) {
@@ -497,7 +691,6 @@ impl Source {
         let has_item = |edit: EditShift| item_beside(file.document.facts, edit.new_inside());
         Some(ShiftedFile {
             unit: file.document.placement.unit().clone(),
-            start: edit.map(EditShift::prefix),
             has_item: !is_python && edit.is_some_and(has_item),
             is_python,
         })
@@ -545,7 +738,11 @@ impl Source {
     /// manifest edit that leaves them alone changes nothing a pass reads of the file.
     fn same_conditions(&self, file: &File<'_>) -> bool {
         self.conditions.as_ref() == file.conditions.items.as_slice()
-            && self.chain_modules.len() == file.chain_modules.len()
+            && self.same_chain_modules(file)
+    }
+
+    fn same_chain_modules(&self, file: &File<'_>) -> bool {
+        self.chain_modules.len() == file.chain_modules.len()
             && self
                 .chain_modules
                 .iter()
@@ -577,9 +774,6 @@ fn admissions_outside(
 #[derive(Clone, Debug)]
 pub(super) struct ShiftedFile {
     unit: SourceUnitId,
-    /// Where the edit of a function body starts, as the earlier source counts. `None` when
-    /// the text is as it was, and only declarations its aliases name moved.
-    start: Option<u64>,
     /// Whether the edited body holds an item. The text of the item can differ, and an
     /// implementation there gives its type the same methods in every file.
     has_item: bool,
@@ -597,21 +791,6 @@ fn item_beside(facts: &SyntaxFacts, inside: ByteRange) -> bool {
         .filter_map(|function| function.body_range)
         .filter(|body| body.encloses(inside))
         .any(|body| items().any(|item| body.encloses(item.item_range)))
-}
-
-impl ShiftedFile {
-    /// Whether a step with these `questions` asked a table for a position of the file at
-    /// `path` that the edit may have moved. A step without a full list may have.
-    fn reaches(&self, path: &str, questions: &[Arc<Question>]) -> bool {
-        questions.iter().any(|question| match question.as_ref() {
-            Question::Row(_, key) | Question::Present(_, key) => key
-                .site()
-                .zip(self.start)
-                .is_some_and(|((file, range), start)| file == path && range.end >= start),
-            Question::Unlisted(_) => true,
-            _ => false,
-        })
-    }
 }
 
 /// Rust resolution indexes crate names and members across the selected Rust files. Reuse
@@ -790,6 +969,8 @@ impl GraphRead {
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry {
     files: Box<[Arc<str>]>,
+    /// Those of `files` whose syntax tree the pass read.
+    trees: Box<[Arc<str>]>,
     targets: Box<[Arc<GraphRead>]>,
     primary: Arc<Primary>,
     used: usize,
@@ -826,6 +1007,9 @@ impl Entry {
             return None;
         }
         let questions = reads.questions();
+        // A stored pass keeps no questions, so it names each file it read anything of.
+        let mut files = std::mem::take(&mut reads.files);
+        files.append(&mut reads.parts);
         let targets = reads
             .targets
             .into_iter()
@@ -839,7 +1023,8 @@ impl Entry {
             .collect::<Box<_>>();
         let primary = Arc::new(Primary::capture(file, result, &targets)?);
         let mut entry = Self {
-            files: reads.files.into_iter().map(Arc::from).collect(),
+            files: files.into_iter().map(Arc::from).collect(),
+            trees: reads.trees.into_iter().map(Arc::from).collect(),
             targets,
             primary,
             used: result.used,
@@ -860,7 +1045,15 @@ impl Entry {
         for question in self.questions.as_slice() {
             match question.as_ref() {
                 Question::Package(question) => asked.push(question.clone()),
-                Question::File(_) | Question::Unit(_) | Question::Unplaced(_) => {}
+                Question::File(_)
+                | Question::Part(_)
+                | Question::Tree(_)
+                | Question::Declaration(..)
+                | Question::Bindings(_)
+                | Question::Export(..)
+                | Question::Module(..)
+                | Question::Unit(_)
+                | Question::Unplaced(_) => {}
                 Question::Row(..)
                 | Question::Present(..)
                 | Question::Below(..)
@@ -879,11 +1072,12 @@ impl Entry {
         language: Option<ShippedLanguage>,
     ) {
         let files = self.files.iter().map(Arc::clone);
+        let trees = self.trees.iter().map(Arc::clone);
         let targets = self
             .targets
             .iter()
             .map(|read| (&read.reference, read.expected.as_ref()));
-        let mut questions = read_questions(files, targets);
+        let mut questions = read_questions(files, trees, targets);
         if let Some(packages) = packages {
             questions.extend(packages.into_iter().map(Question::Package).map(Arc::new));
         } else {
@@ -920,12 +1114,13 @@ impl Entry {
 
     /// Shares the list of questions and the paths with the index of askers.
     fn adopt(entry: &mut Arc<Self>, questions: Questions, askers: &Askers) {
-        let shared = |path: &Arc<str>| match askers.held(&Question::File(Arc::clone(path))) {
-            Some(held) => match held.as_ref() {
-                Question::File(held) => Arc::clone(held),
+        let shared = |path: &Arc<str>| {
+            let whole = askers.held(&Question::File(Arc::clone(path)));
+            let held = whole.or_else(|| askers.held(&Question::Part(Arc::clone(path))));
+            match held.map(|held| &**held) {
+                Some(Question::File(held) | Question::Part(held)) => Arc::clone(held),
                 _ => Arc::clone(path),
-            },
-            None => Arc::clone(path),
+            }
         };
         let files = entry.files.iter().map(shared).collect::<Box<[_]>>();
         let same = files
@@ -1153,6 +1348,29 @@ impl Entry {
         }
     }
 
+    /// This pass with `more` questions, which leave its result as it is. A stored pass keeps
+    /// no questions, so it names their files too. `None` beyond what one pass can ask.
+    fn asking(&self, more: Vec<Arc<Question>>) -> Option<Self> {
+        let named = more.iter().filter_map(|question| match question.as_ref() {
+            Question::File(path) | Question::Part(path) => Some(Arc::clone(path)),
+            _ => None,
+        });
+        let files = self.files.iter().cloned().chain(named);
+        let files = files.collect::<BTreeSet<_>>();
+        let asked = self.questions.as_slice().iter().cloned();
+        let questions = Questions::from(asked.chain(more).collect::<Vec<_>>());
+        if questions.as_slice().len() > QUESTIONS_MAX {
+            return None;
+        }
+        let mut entry = Self {
+            files: files.into_iter().collect(),
+            questions,
+            ..self.clone()
+        };
+        entry.measure();
+        Some(entry)
+    }
+
     /// This pass with the present places of the declarations that `moved`, and its primary
     /// rows where one of them names such a declaration.
     fn following(&self, moved: &[MovedTarget<'_>]) -> (Self, Option<PrimaryRows>) {
@@ -1181,8 +1399,8 @@ struct DifferingUnits<'units> {
     moved: Option<&'units BTreeSet<SourceUnitId>>,
     /// The claimed units that are not as they were.
     invalid: BTreeSet<&'units SourceUnitId>,
-    /// The units of the files that only shifted. A pass over another file reads the same of
-    /// them as before, but for places.
+    /// The units of the files a pass over another file reads the same of as before, but for
+    /// places, unless the edit reaches it.
     shifted: BTreeSet<&'units SourceUnitId>,
 }
 
@@ -1204,12 +1422,18 @@ impl Follower<'_> {
     /// identity and the place of its target. When two declarations have both in common, it
     /// does not tell which of them it names.
     fn tells_apart(&self, targets: &[Arc<GraphRead>]) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let named = targets.iter().filter_map(|read| read.expected.as_ref());
+        let named = named.chain(self.opened.iter().map(|read| &read.before));
+        let mut placed = BTreeMap::<_, Vec<_>>::new();
+        for state in named {
+            placed.entry(span(&state.1)).or_default().push(state);
+        }
         let named_once = |state: &TargetBinding| {
-            let named = targets
-                .iter()
-                .filter(|read| read.expected.as_ref() == Some(state));
-            let opened = self.opened.iter().filter(|read| read.before == *state);
-            named.count() + opened.count() == 1
+            let there = placed.get(&span(&state.1)).into_iter().flatten();
+            there.filter(|named| **named == state).count() == 1
         };
         let moved = self.moved.iter().filter_map(|read| read.expected.as_ref());
         let opened = self.opened.iter().filter(|read| read.has_moved());
@@ -1233,15 +1457,28 @@ pub(super) struct MovedTarget<'read> {
     now: &'read Arc<GraphRead>,
 }
 
+/// Where a declaration lies in its source, to find it among others.
+const fn span(binding: &DeclarationBinding) -> (u64, u64) {
+    (binding.range().start(), binding.range().end())
+}
+
 /// `rows` with the present places of the declarations that `moved`; `None` when no row names
 /// one.
 pub(super) fn following_rows(
     rows: &[StaticOccurrence],
     moved: &[MovedTarget<'_>],
 ) -> Option<PrimaryRows> {
+    let mut placed = BTreeMap::<_, Vec<_>>::new();
+    for target in moved {
+        placed
+            .entry(span(&target.before.1))
+            .or_default()
+            .push(target);
+    }
     let place = |row: &StaticOccurrence| {
         let binding = row.target_binding.as_ref()?;
-        let target = moved
+        let target = placed
+            .get(&span(binding))?
             .iter()
             .find(|target| target.before.1 == *binding && target.before.0 == row.target)?;
         target.now.expected.as_ref().map(|(_, binding)| binding)
@@ -1386,9 +1623,10 @@ impl Rank {
 /// Which Rust preparations this publication reused. Carried namespaces reuse every
 /// table the earlier publication retained.
 struct RustReuse {
-    imports: bool,
-    member_types: bool,
-    returns: bool,
+    /// How many files had their `use` items read, or are gone.
+    import_steps: usize,
+    /// How many files looked up the types their declarations name.
+    member_steps: usize,
     module_files: usize,
     module_bytes: usize,
 }
@@ -1397,18 +1635,16 @@ impl RustReuse {
     fn of(index: &Index<'_>, carried: &RustTables) -> Self {
         if let Some(rust) = index.rust_namespaces.get() {
             Self {
-                imports: rust.reused_imports,
-                member_types: rust.reused_member_types,
-                returns: rust.reused_returns,
+                import_steps: rust.import_steps,
+                member_steps: rust.member_steps,
                 module_files: rust.reused_module_files,
                 module_bytes: rust.stated.bytes(),
             }
         } else {
             let stated = carried.modules.as_ref().map(|modules| &modules.stated);
             Self {
-                imports: carried.imports.is_some(),
-                member_types: carried.member_types.is_some(),
-                returns: carried.returns.is_some(),
+                import_steps: 0,
+                member_steps: 0,
                 module_files: stated.map_or(0, |stated| stated.file_count()),
                 module_bytes: stated.map_or(0, |stated| stated.bytes()),
             }
@@ -1451,46 +1687,59 @@ impl RustModules {
 pub(super) struct RustTables {
     modules: Option<RustModules>,
     imports: Option<Arc<Imports>>,
-    member_types: Option<Arc<PreparedMembers>>,
-    returns: Option<Arc<PreparedReturns>>,
-    import_bytes: usize,
-    member_bytes: usize,
+    crates: Option<Arc<CrateRows>>,
+    member_types: Option<Arc<FileTypes>>,
+    landings: Option<Arc<Landings>>,
+    wrappers: Option<Arc<WrapperRows>>,
 }
 
 impl RustTables {
     /// The earlier preparations for a Rust selection equal to the one they were built from.
+    /// A file pass asks for them.
     pub(super) fn prepared(&self) -> PreparedRust<'_> {
         PreparedRust {
             modules: self
                 .modules
                 .as_ref()
                 .map(|modules| modules.prior(Vec::new(), ManifestChanges::default())),
-            tables: Some(self.prior(EditedBodies::default())),
+            tables: Some(self.prior(Vec::new(), EditedBodies::default())),
+            is_in_pass: true,
         }
     }
 
-    fn prior(&self, bodies: EditedBodies) -> PriorTables<'_> {
+    /// These tables for an update over the files of `changed` and the edited `bodies`.
+    fn prior(&self, changed: Vec<ProjectPath>, bodies: EditedBodies) -> PriorTables<'_> {
         PriorTables {
+            crates: self.crates.as_ref(),
             imports: self.imports.as_ref(),
             member_types: self.member_types.as_ref(),
-            returns: self.returns.as_ref(),
+            landings: self.landings.as_ref(),
+            wrappers: self.wrappers.as_ref(),
+            changed,
             bodies,
         }
     }
 
     /// The bytes a publication is charged for the tables it retains.
     fn retained_bytes(&self) -> usize {
-        let imports = self.imports.as_ref().map_or(0, |_| self.import_bytes);
-        let members = self.member_types.as_ref().map_or(0, |_| self.member_bytes);
-        let returns = self
-            .returns
+        let imports = self.imports.as_ref().map_or(0, |imports| imports.bytes());
+        let members = self.member_types.as_ref().map_or(0, |types| types.bytes());
+        let landings = self
+            .landings
             .as_ref()
-            .map_or(0, |returns| returns.measured_size());
+            .map_or(0, |landings| landings.bytes());
+        let wrappers = self
+            .wrappers
+            .as_ref()
+            .map_or(0, |wrappers| wrappers.bytes());
+        let crates = self.crates.as_ref().map_or(0, |crates| crates.bytes());
         let modules = self.modules.as_ref().map_or(0, RustModules::bytes);
         imports
             .saturating_add(modules)
+            .saturating_add(crates)
+            .saturating_add(landings)
+            .saturating_add(wrappers)
             .saturating_add(members)
-            .saturating_add(returns)
     }
 }
 
@@ -1558,13 +1807,6 @@ fn base_of<'index>(index: &'index Index<'_>) -> Option<&'index StaticReplay> {
 
 /// Results retained from one immutable workspace snapshot.
 #[derive(Debug, Default)]
-#[cfg_attr(
-    test,
-    expect(
-        clippy::struct_excessive_bools,
-        reason = "test builds also count which Rust preparations a publication reused"
-    )
-)]
 pub(crate) struct StaticReplay {
     publication: Option<Weak<PublicationSet>>,
     /// Set when this is the publication of an overlay's tree.
@@ -1626,13 +1868,11 @@ pub(crate) struct StaticReplay {
     #[cfg(test)]
     pub(crate) built_rust_imports: usize,
     #[cfg(test)]
-    pub(super) reused_rust_imports: bool,
+    pub(super) rust_import_steps: usize,
     #[cfg(test)]
-    pub(super) reused_rust_member_types: bool,
+    pub(super) rust_member_steps: usize,
     #[cfg(test)]
     pub(crate) reused_rust_module_files: usize,
-    #[cfg(test)]
-    pub(super) reused_rust_returns: bool,
     #[cfg(test)]
     pub(super) unrecorded_typescript_location_hits: usize,
     #[cfg(test)]
@@ -1710,7 +1950,7 @@ pub(super) struct Replay<'index, 'source> {
     reused_work: usize,
     recomputed_work: usize,
     /// The largest count of files and graph targets one evaluated file pass recorded,
-    /// before its positive reads are compacted. Bounded by `READS_MAX`.
+    /// before its positive reads are compacted.
     recorded_file_reads_max: usize,
     primary: PrimaryLanguages,
     index: &'index Index<'source>,
@@ -1737,6 +1977,10 @@ pub(super) struct Succession {
     /// (`StaticReplay::shares_rust_context`), and with it the passes over other files that
     /// read them.
     pub(super) shifted: BTreeMap<ProjectPath, ShiftedFile>,
+    /// The changed files whose edit is known by what it touches: Rust files by declarations,
+    /// those of `shifted` among them, the Python files that are not in `shifted` by names, and
+    /// ECMAScript files by the names it reaches.
+    edited: BTreeMap<ProjectPath, EditedFile>,
     /// The index of the previous publication. A step that fills the tables registers here
     /// what it asked.
     pub(super) askers: Askers,
@@ -1779,6 +2023,8 @@ struct GraphChecks<'index, 'source> {
     units: Units<'index, 'source>,
     /// The steps that keep their results but take something from the present graph.
     followers: Vec<(AskerId, Follower<'index>)>,
+    /// What steps that keep their results ask from now on beside what they asked.
+    asking: BTreeMap<AskerId, Vec<Arc<Question>>>,
     /// Declarations found in another state than a step read.
     invalid_reads: usize,
     invalid_units: usize,
@@ -1795,15 +2041,12 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
     /// compared, and of their reads only those there. A declaration without a place is in no
     /// unit; each is looked up.
     ///
-    /// A step that read a file of `shifted` keeps its result when it can take the present
+    /// A step that read a file of `alike` keeps its result when it can take the present
     /// places from the graph. That needs a graph that continues the earlier one.
     fn new(
         index: &'index Index<'source>,
         previous: Option<&'index StaticReplay>,
-        (changed, shifted): (
-            &BTreeSet<ProjectPath>,
-            &BTreeMap<&ProjectPath, &ShiftedFile>,
-        ),
+        (changed, alike): (&BTreeSet<ProjectPath>, &ReadAlike<'_>),
         stale: &mut BTreeSet<AskerId>,
     ) -> Self {
         let units = Units::new(index, previous);
@@ -1811,6 +2054,7 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
             return Self {
                 units,
                 followers: Vec::new(),
+                asking: BTreeMap::new(),
                 invalid_reads: 0,
                 invalid_units: 0,
                 carried_graph_reads: 0,
@@ -1823,9 +2067,10 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                 let askers = &previous.askers;
                 let moved = previous.moved_units(index.graph);
                 let moved = moved.as_deref();
-                let none = BTreeMap::new();
-                let shifted = if moved.is_some() { shifted } else { &none };
-                stale.extend(readers(askers, changed, shifted));
+                let none = ReadAlike::default();
+                let alike = if moved.is_some() { alike } else { &none };
+                let Readers { again, asking } = alike.readers(Some(index), askers, changed);
+                stale.extend(again);
                 let mut differing = BTreeSet::new();
                 for reference in askers.unplaced() {
                     if index.target_state(reference).is_some() {
@@ -1836,7 +2081,7 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                 let differing_units = DifferingUnits {
                     moved,
                     invalid: units.invalid(previous),
-                    shifted: shifted.values().map(|file| &file.unit).collect(),
+                    shifted: alike.units(),
                 };
                 let invalid = &differing_units.invalid;
                 let candidates = match moved {
@@ -1883,6 +2128,7 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                     invalid_units,
                     carried_graph_reads: moved.map_or(0, |_| claims.saturating_sub(reads)),
                     followers,
+                    asking,
                     units,
                 }
             }
@@ -1909,25 +2155,6 @@ fn read_alike<'files>(
         }
     };
     shifted.iter().filter(alike).collect()
-}
-
-/// The steps that read one of the `changed` files and have to run again: all but those that
-/// read only `shifted` ones and asked no table for a position there that moved.
-fn readers(
-    askers: &Askers,
-    changed: &BTreeSet<ProjectPath>,
-    shifted: &BTreeMap<&ProjectPath, &ShiftedFile>,
-) -> BTreeSet<AskerId> {
-    let others = changed.iter().filter(|path| !shifted.contains_key(path));
-    let mut found = askers.of_files(others.map(ProjectPath::as_str));
-    for (path, file) in shifted {
-        let path = path.as_str();
-        found.extend(askers.of_files([path]).into_iter().filter(|number| {
-            let asker = askers.name(*number);
-            asker.is_none_or(|asker| file.reaches(path, askers.questions(asker)))
-        }));
-    }
-    found
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2035,6 +2262,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         let Succession {
             changed,
             shifted,
+            edited,
             askers,
             rows,
             python,
@@ -2081,8 +2309,15 @@ impl<'index, 'source> Replay<'index, 'source> {
             })
             .collect();
         let (scopes, scope_bytes) = StaticReplay::retain_scopes(index, &sources);
+        #[cfg(not(test))]
+        let retained_bytes_max = RETAINED_BYTES_MAX;
+        #[cfg(test)]
+        let retained_bytes_max = namespace.retained_bytes_max().unwrap_or(RETAINED_BYTES_MAX);
+        let room = retained_bytes_max
+            .saturating_sub(declaration_bytes)
+            .saturating_sub(scope_bytes);
         let (rust_tables, table_bytes) =
-            StaticReplay::retain_rust_tables(index, rust.as_ref(), previous);
+            StaticReplay::retain_rust_tables(index, rust.as_ref(), previous, room);
         let base = base_of(index);
         let differing_packages = previous.and_then(|previous| {
             let earlier = previous.javascript.as_ref()?;
@@ -2103,8 +2338,9 @@ impl<'index, 'source> Replay<'index, 'source> {
                 .is_some_and(|previous| {
                     // The rows the files state are read without a table that could answer
                     // again, so only their list tells which of them differ.
-                    let comparable =
-                        rows.covers(TableName::Files) && previous.has_rust_inputs(rust.as_ref());
+                    let comparable = rows.covers(TableName::Files)
+                        && lists_members(&rows)
+                        && previous.has_rust_inputs(rust.as_ref());
                     if comparable {
                         differing = previous
                             .answers
@@ -2116,10 +2352,26 @@ impl<'index, 'source> Replay<'index, 'source> {
                     }
                     comparable
                 });
+        // With no row but those of moved declarations the list can still name one of which
+        // it is not known what it was.
+        if rust_matches && let Some(previous) = previous {
+            stale.extend(previous.askers.of_rows(&rows, |_, _| None));
+        }
         // A Rust row that differs after all is a declaration that is another now. The steps
         // that asked for a Python row that differs are stale by themselves.
         let matches = (rust_matches && rows.len() == 0, python_matches);
         let read_alike = read_alike(&shifted, rust.as_ref(), matches);
+        let before = previous.and_then(|previous| previous.rust.as_ref());
+        let read_alike = ReadAlike::new(
+            read_alike,
+            &edited,
+            Known {
+                rust: rust_replays && !rust_matches,
+                python: python_matches,
+                ecmascript: javascript_replays,
+            },
+            (before, rust.as_ref()),
+        );
         let shifted_python = shifted.values().filter(|file| file.is_python).count();
         let checks = GraphChecks::new(
             index,
@@ -2134,10 +2386,6 @@ impl<'index, 'source> Replay<'index, 'source> {
             .len()
             .saturating_add(checks.invalid_reads)
             .saturating_add(checks.invalid_units);
-        #[cfg(not(test))]
-        let retained_bytes_max = RETAINED_BYTES_MAX;
-        #[cfg(test)]
-        let retained_bytes_max = namespace.retained_bytes_max().unwrap_or(RETAINED_BYTES_MAX);
         let reuse_primary_selection = previous.is_some_and(|previous| {
             let files = index.files.0.len();
             previous.can_reuse_primary_selection(files, changed_inputs, retained_bytes_max)
@@ -2273,21 +2521,36 @@ impl<'index, 'source> Replay<'index, 'source> {
                 Step::Table(_) => continue,
             };
             if self.current.take(&asker.path, pass).is_some() {
-                self.run_again(previous, asker);
+                self.pending.insert(asker);
             }
         }
         self.follow(previous);
+        self.ask_more(previous);
         // When this publication leaves the results less room, they give way together with
         // their answers, not one by one to each new result.
         self.trim();
     }
 
-    /// Lists a step that was taken out among those that run again.
-    fn run_again(&mut self, previous: &StaticReplay, asker: Asker) {
-        let questions = previous.askers.questions(&asker);
-        self.differing
-            .add_moved(&previous.askers, questions, &self.changed);
-        self.pending.insert(asker);
+    /// Lists the held passes with what they ask from now on beside what they asked. One that
+    /// asks more than a pass can hold runs again.
+    #[rift_tracing::timed("analysis.static_replay_ask_more", component = "analysis")]
+    fn ask_more(&mut self, previous: &StaticReplay) {
+        for (number, more) in std::mem::take(&mut self.checks.asking) {
+            // The passes taken out above run again and state themselves what they ask.
+            let asker = previous.askers.name(number);
+            let Some(asker) = asker.filter(|asker| asker.step == Step::Primary) else {
+                continue;
+            };
+            let Some(held) = self.current.take(&asker.path, Pass::Primary) else {
+                continue;
+            };
+            let entry = held.entry().asking(more).map(Arc::new);
+            let is_held =
+                entry.is_some_and(|entry| self.current.hold(&asker.path, HeldPass::Primary(entry)));
+            if !is_held {
+                self.pending.insert(asker.clone());
+            }
+        }
     }
 
     /// Gives the held passes that name a declaration with another place now its present
@@ -2376,7 +2639,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 self.following_rows.extend(rows);
                 self.following.insert(asker.path.clone());
             } else {
-                self.run_again(previous, asker.clone());
+                self.pending.insert(asker.clone());
             }
         }
         // No other pass has a claim on these units. One that has it all the same runs again,
@@ -2391,9 +2654,8 @@ impl<'index, 'source> Replay<'index, 'source> {
                 self.checks.units.is_unproven(ledger, unit)
             })
             .collect::<Vec<_>>();
-        for asker in self.take_unproven(&previous.askers, &unproven) {
-            self.run_again(previous, asker);
-        }
+        let unproven = self.take_unproven(&previous.askers, &unproven);
+        self.pending.extend(unproven);
     }
 
     /// Takes out the passes with a claim on one of these units, which do not have the key
@@ -3166,6 +3428,10 @@ impl<'index, 'source> Replay<'index, 'source> {
         let compressed_positive_reads = self.current.proofs.units.positive_reads();
         let standalone_bytes = self.current.standalone_charge();
         let rust = RustReuse::of(self.index, &self.current.rust_tables);
+        let imports = self.current.rust_tables.imports.as_ref();
+        let member_types = self.current.rust_tables.member_types.as_ref();
+        let landings = self.current.rust_tables.landings.as_ref();
+        let (held_members, unheld_members) = member_types.map_or((0, 0), |types| types.counts());
         rift_tracing::info!(
             component = "analysis",
             operation = "analysis.static_replay",
@@ -3180,15 +3446,17 @@ impl<'index, 'source> Replay<'index, 'source> {
             retained_declaration_files = self.current.declarations.len(),
             reused_scope_files = self.index.javascript.reused_scopes,
             retained_scope_files = self.current.scopes.len(),
-            reused_rust_imports = rust.imports,
-            retained_rust_imports = self.current.rust_tables.imports.is_some(),
-            offered_rust_import_bytes = self.current.rust_tables.import_bytes,
-            reused_rust_member_types = rust.member_types,
+            rust_import_steps = rust.import_steps,
+            unheld_rust_import_files = imports.map_or(0, |imports| imports.unlisted()),
+            retained_rust_import_bytes = imports.map_or(0, |imports| imports.bytes()),
+            rust_member_steps = rust.member_steps,
+            held_rust_member_files = held_members,
+            unheld_rust_member_files = unheld_members,
             retained_rust_member_types = self.current.rust_tables.member_types.is_some(),
-            offered_rust_member_bytes = self.current.rust_tables.member_bytes,
+            retained_rust_member_bytes = member_types.map_or(0, |types| types.bytes()),
+            retained_rust_landing_bytes = landings.map_or(0, |landings| landings.bytes()),
             rust_module_files_reused = rust.module_files,
             rust_module_bytes = rust.module_bytes,
-            reused_rust_returns = rust.returns,
             rust_namespaces_built = self.index.rust_namespaces.get().is_some(),
             recomputed_rust_files = self.rust_recomputed,
             shifted_rust_files = self.shifted,
@@ -3198,7 +3466,6 @@ impl<'index, 'source> Replay<'index, 'source> {
             recomputed_rust_late_files = self.recomputed_rust_late,
             following_files = self.following.len(),
             rust_carried = self.index.rust_carried,
-            retained_rust_return_bytes = self.current.rust_tables.returns.as_ref().map_or(0, |returns| returns.measured_size()),
             retained_rust_path_files = self.current.rust_references.len(),
             recomputed_files = self.recomputed,
             reused_work = self.reused_work,
@@ -3266,13 +3533,11 @@ impl<'index, 'source> Replay<'index, 'source> {
                     .count()
             },
             #[cfg(test)]
-            reused_rust_imports: rust.imports,
+            rust_import_steps: rust.import_steps,
             #[cfg(test)]
-            reused_rust_member_types: rust.member_types,
+            rust_member_steps: rust.member_steps,
             #[cfg(test)]
             reused_rust_module_files: rust.module_files,
-            #[cfg(test)]
-            reused_rust_returns: rust.returns,
             #[cfg(test)]
             unrecorded_typescript_location_hits: self.primary.typescript.unrecorded_location_hits,
             #[cfg(test)]
@@ -3361,8 +3626,8 @@ impl StaticReplay {
     }
 
     /// Whether the primary pass of the Rust file at `path`, every deferred pass that follows
-    /// it, and the late ones are held here and are those `base` holds. A pass that read too
-    /// much, or that the retained bytes did not admit, is not held.
+    /// it, and the late ones are held here and are those `base` holds. A pass that went
+    /// through all files, or that the retained bytes did not admit, is not held.
     fn holds_rust_of(&self, base: &Self, path: &ProjectPath) -> bool {
         if !self.holds_primary_of(base, path) {
             return false;
@@ -3468,6 +3733,7 @@ impl StaticReplay {
         index: &Index<'_>,
         context: Option<&RustContext>,
         previous: Option<&Self>,
+        room: usize,
     ) -> (RustTables, usize) {
         let mut tables = RustTables::default();
         if context.is_none() {
@@ -3482,33 +3748,24 @@ impl StaticReplay {
             });
         };
 
-        if let Some(size) = rust.imports.measured_size() {
-            tables.import_bytes = size;
-            if size <= RETAINED_RUST_IMPORT_BYTES_MAX {
-                tables.imports = Some(Arc::clone(&rust.imports));
-            }
-        }
-        if let Some(members) = rust.member_types.as_ref() {
-            tables.member_bytes = members.measured_size();
-            if tables.member_bytes <= RETAINED_RUST_MEMBER_BYTES_MAX {
-                tables.member_types = Some(Arc::clone(members));
-            }
-        }
+        tables.imports = Some(Arc::clone(&rust.imports));
+        tables.crates = Some(Arc::clone(&rust.crate_rows));
+        tables.landings = Some(Arc::clone(&rust.landings));
+        tables.wrappers = Some(Arc::clone(&rust.wrapper_rows));
         tables.modules = Some(RustModules {
             selection: Arc::clone(&rust.module_selection),
             targets: Arc::clone(&rust.cargo_targets),
             stated: Arc::clone(&rust.stated),
             aliases: Arc::clone(&rust.aliases),
         });
-        tables.returns = rust.returns.as_ref().map(Arc::clone);
+        let room = room.saturating_sub(tables.retained_bytes());
+        tables.member_types = rust.held_types().map(|types| types.within(room));
         let bytes = tables.retained_bytes();
         (tables, bytes)
     }
 
-    /// The import, member and return tables follow from the stated rows, the manifests and
-    /// what the files write beside their function bodies, so they are taken over when only
-    /// bodies were edited; the build drops them when a stated row differs after all. The
-    /// module selection and the stated rows are updated from the files that
+    /// The imports of a file and the types its declarations name are kept by file, whatever
+    /// was edited. The module selection and the stated rows are updated from the files that
     /// differ in these or have other placements among the `shared` sources: a manifest that
     /// gives its package other features changes the files whose conditional items it admits
     /// otherwise ([`Source::matches`]).
@@ -3530,6 +3787,7 @@ impl StaticReplay {
             .iter()
             .filter(|path| !files.get(path.as_str()).is_some_and(rust));
         let moved = self.moved_units(graph);
+        let replaced = held.replaced_placements(shared, moved.as_deref());
         let changed = files
             .values()
             .filter(|file| rust(file))
@@ -3542,47 +3800,57 @@ impl StaticReplay {
             .map(|file| file.document.path)
             .chain(removed)
             .cloned()
-            .chain(held.replaced_placements(shared, moved.as_deref()))
+            .chain(replaced)
             .collect::<BTreeSet<_>>();
-        // The crates and their dependencies follow from every manifest.
-        let tables = (held.manifests == context.manifests)
-            .then(|| self.edited_bodies(files, (held, shared), &changed))
-            .flatten()
-            .map(|bodies| self.rust_tables.prior(bodies));
+        // The crates and their dependencies follow from every manifest, and so do the items
+        // of a file that its features admit.
+        let same_manifests = held.manifests == context.manifests;
+        let (others, bodies) = if same_manifests {
+            self.split_changes(files, (held, shared), &changed)
+        } else {
+            (changed.iter().cloned().collect(), EditedBodies::default())
+        };
         Some(PreparedRust {
             modules: self
                 .rust_tables
                 .modules
                 .as_ref()
                 .map(|modules| modules.prior(changed.into_iter().collect(), manifests)),
-            tables,
+            tables: Some(self.rust_tables.prior(others, bodies)),
+            is_in_pass: false,
         })
     }
 
-    /// The files with an edited function body among the `changed` ones, when every changed
-    /// file still declares what it declared: it has such an edit, or only declarations its
-    /// aliases name moved. `None` when another file changed.
-    fn edited_bodies(
+    /// Tells the files of `changed` with an edited function body from the other ones. A file
+    /// in neither part declares what it declared at the same places, and at most the
+    /// declarations moved that its aliases name.
+    ///
+    /// A file whose earlier facts are gone, or that has other placements, does not count as
+    /// one with an edited body.
+    fn split_changes(
         &self,
         files: &BTreeMap<&str, File<'_>>,
         (held, shared): (&RustContext, &[StaticSource<'_>]),
         changed: &BTreeSet<ProjectPath>,
-    ) -> Option<EditedBodies> {
+    ) -> (Vec<ProjectPath>, EditedBodies) {
+        let mut others = Vec::new();
         let mut bodies = EditedBodies::default();
         for path in changed {
-            let file = files.get(path.as_str())?;
-            let source = self.sources.get(path)?.as_ref()?;
-            if source.body_edit(file).is_some() {
-                let before = source.facts.upgrade()?;
+            let source = self.sources.get(path).and_then(Option::as_ref);
+            let Some((file, source)) = files.get(path.as_str()).zip(source) else {
+                others.push(path.clone());
+                continue;
+            };
+            let edit = source.body_edit(file);
+            let before = edit.and_then(|_| source.facts.upgrade());
+            let is_alike = before.is_some() || source.matches(file) || source.moved_aliases(file);
+            if !is_alike || !held.keeps_placements(shared, path, before.is_some()) {
+                others.push(path.clone());
+            } else if let Some(before) = before {
                 bodies.insert(path.clone(), &before, file.document.facts);
-            } else if !source.matches(file) && !source.moved_aliases(file) {
-                return None;
-            }
-            if !held.keeps_placements(shared, path, bodies.contains(path.as_str())) {
-                return None;
             }
         }
-        Some(bodies)
+        (others, bodies)
     }
 
     /// The tables a namespace build on first use reuses.
@@ -3734,15 +4002,42 @@ impl StaticReplay {
         let files = index.files.0.as_ref();
         let mut changed = BTreeSet::new();
         let mut shifted = BTreeMap::new();
+        let mut edited = BTreeMap::new();
+        let mut modules = Vec::new();
         for (path, file) in files {
             let held = self.sources.get(*path).and_then(Option::as_ref);
             if held.is_some_and(|held| held.matches(file)) {
                 continue;
             }
-            if let Some(shift) = held.and_then(|held| held.shifted(file)) {
+            let is_ecmascript = file.language.is_some_and(ShippedLanguage::is_ecmascript);
+            let shift = held.filter(|_| !is_ecmascript);
+            let shift = shift.and_then(|held| held.shifted(file));
+            let edit = match file.language {
+                Some(ShippedLanguage::Rust) => held.and_then(|held| held.edited(file)),
+                Some(ShippedLanguage::Python) if shift.is_none() => {
+                    held.and_then(|held| held.edited_python(file))
+                }
+                _ => None,
+            };
+            if let Some(shift) = shift {
                 shifted.insert(file.document.path.clone(), shift);
             }
+            if let Some(edit) = edit {
+                edited.insert(file.document.path.clone(), edit);
+            }
+            if is_ecmascript
+                && let Some(held) = held
+                && !self.askers.of_files([*path]).is_empty()
+            {
+                modules.push((held, file));
+            }
             changed.insert(file.document.path.clone());
+        }
+        let compares_names = modules.len() <= edited::COMPARED_MODULES_MAX;
+        for (held, file) in modules {
+            if let Some(edit) = held.edited_module(file, compares_names) {
+                edited.insert(file.document.path.clone(), edit);
+            }
         }
         let removed = self.sources.keys();
         changed.extend(
@@ -3758,6 +4053,7 @@ impl StaticReplay {
         Succession {
             changed,
             shifted,
+            edited,
             askers: self.askers.clone(),
             rows: index
                 .rust_namespaces
@@ -3819,15 +4115,24 @@ impl StaticReplay {
         self.bytes >= maximum - maximum / 16 && changed_inputs <= (files / INPUTS_PER_CHANGE).max(1)
     }
 
-    /// Whether this publication took over the imports, the members and the returns of the
-    /// Rust files.
+    /// How many Rust files had their `use` items read, or are gone.
     #[cfg(test)]
-    pub(crate) const fn reused_rust_tables(&self) -> (bool, bool, bool) {
-        (
-            self.reused_rust_imports,
-            self.reused_rust_member_types,
-            self.reused_rust_returns,
-        )
+    pub(crate) const fn rust_import_steps(&self) -> usize {
+        self.rust_import_steps
+    }
+
+    /// How many Rust files looked up the types their declarations name.
+    #[cfg(test)]
+    pub(crate) const fn rust_member_steps(&self) -> usize {
+        self.rust_member_steps
+    }
+
+    /// How many Rust files have these types held, and how many look them up in every
+    /// publication.
+    #[cfg(test)]
+    pub(crate) fn rust_member_files(&self) -> (usize, usize) {
+        let types = self.rust_tables.member_types.as_ref();
+        types.map_or((0, 0), |types| types.counts())
     }
 
     /// How many member writes of a file have a receiver to look up, and how many members its
@@ -4016,7 +4321,7 @@ impl StaticReplay {
 struct Primary {
     source_identity: FileKey,
     occurrences: Occurrences,
-    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
+    rust_pattern_locals: BTreeSet<SymbolAddress>,
     #[serde(with = "codec::shared_rows")]
     external: Arc<Vec<ExternalOccurrence>>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,

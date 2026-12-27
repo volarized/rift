@@ -38,9 +38,10 @@ pub use contribution::{
 };
 pub use css::CssSyntaxProvider;
 pub use document::{
-    ByteRange, EditShift, MacroInvocation, Mapped, PythonBodyEdit, PythonOverload, RustModulePath,
-    Scope, ScopeRange, SyntaxDocument, SyntaxElement, SyntaxExportBinding, SyntaxExportKind,
-    SyntaxFacts, SyntaxHolder, SyntaxMatch, SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
+    ByteRange, DeclarationEdit, EditShift, MacroInvocation, Mapped, ModuleEdit, PythonBodyEdit,
+    PythonOverload, RustModulePath, Scope, ScopeRange, SyntaxDocument, SyntaxElement,
+    SyntaxExportBinding, SyntaxExportKind, SyntaxFacts, SyntaxHolder, SyntaxMatch, SyntaxOrigin,
+    SyntaxPlace, SyntaxSymbol,
 };
 pub use ecmascript::{
     CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDirective,
@@ -70,13 +71,14 @@ pub use rust::{
     RustToolNamespace,
 };
 pub use static_analysis::{
-    HeritageEdge, PythonDeletion, PythonPosition, RustPreludeMacros, StaticAssignedCall,
-    StaticAssignedObject, StaticBinding, StaticBindingKind, StaticBodyMember, StaticCall,
-    StaticCallLookup, StaticCallMatch, StaticCallee, StaticCommonJsExport, StaticConditionalItem,
-    StaticDeclaredReturn, StaticFacts, StaticFactsParts, StaticFunctionContext, StaticInherentImpl,
-    StaticMember, StaticMemberAlias, StaticMemberCallback, StaticMemberCopy, StaticParameter,
-    StaticPythonInitializer, StaticPythonInitializerField, StaticReexport, StaticReference,
-    StaticRustFieldSite, StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
+    HeritageEdge, PythonClassCheck, PythonDeletion, PythonPosition, RustPreludeMacros,
+    StaticAssignedCall, StaticAssignedObject, StaticBinding, StaticBindingKind, StaticBodyMember,
+    StaticCall, StaticCallLookup, StaticCallMatch, StaticCallee, StaticCommonJsExport,
+    StaticConditionalItem, StaticDeclaredReturn, StaticFacts, StaticFactsParts,
+    StaticFunctionContext, StaticInherentImpl, StaticMember, StaticMemberAlias,
+    StaticMemberCallback, StaticMemberCopy, StaticParameter, StaticPythonInitializer,
+    StaticPythonInitializerField, StaticReexport, StaticReference, StaticRustFieldSite,
+    StaticRustGenericReference, StaticRustMacroBarrier, StaticRustMacroCall,
     StaticRustMacroDefinition, StaticRustUse, StaticRustValueRead, StaticTypeUnionBranch,
 };
 pub use toml::TomlSyntaxProvider;

@@ -514,6 +514,54 @@ fn publishing_many_pages_of_one_old_index_can_prove_they_fit_without_a_publicati
 }
 
 #[test]
+fn retained_views_make_room_for_the_snapshot_an_answer_holds() {
+    let (_directory, mut indexes, _) = distinct_text_generations();
+    let current = prepared_reads(indexes.pop().expect("third generation"));
+    let now = SystemTime::now();
+    let store = BoundedViews::new(usize::MAX, [67; 32]);
+    store.publish_at(&current, now);
+    store
+        .capture_at(text_generation_input(&indexes[0]), now)
+        .expect("capture")
+        .expect("fits");
+    let bytes_max = store.state.lock().expect("state").material_bytes();
+    let limits = RetainedViewLimits::new(VIEWS_DEFAULT, bytes_max);
+    store.publish_current_at(&current, Some(limits), now);
+    assert_eq!(store.state.lock().expect("state").views.len(), 1);
+
+    let (_snapshot_directory, snapshot, _) = fixture(false);
+    store.charge_source_state(&snapshot);
+    {
+        let mut state = store.state.lock().expect("state");
+        assert!(state.views.is_empty(), "the view made room");
+        assert!(state.source_state_bytes() > 0);
+    }
+    drop(snapshot);
+    let mut state = store.state.lock().expect("state");
+    assert_eq!(state.source_state_bytes(), 0, "the charge goes with it");
+}
+
+#[test]
+fn the_snapshot_an_answer_holds_refuses_no_view_that_fits_alone() {
+    let (_directory, mut indexes, _) = distinct_text_generations();
+    let snapshot = prepared_reads(indexes.pop().expect("third generation"));
+    snapshot.index().symbol_view().expect("measured view");
+    let now = SystemTime::now();
+    let captured = |store: &BoundedViews| {
+        store
+            .capture_at(text_generation_input(&indexes[0]), now)
+            .expect("capture")
+    };
+    let measured = BoundedViews::new(usize::MAX, [68; 32]);
+    captured(&measured).expect("fits");
+    let bytes_max = measured.state.lock().expect("state").material_bytes();
+
+    let store = BoundedViews::new(bytes_max, [69; 32]);
+    store.charge_source_state(&snapshot);
+    assert!(captured(&store).is_some(), "the view fits alone");
+}
+
+#[test]
 fn a_cached_upper_bound_over_budget_uses_the_exact_shared_charge() {
     let (_directory, mut indexes, _) = distinct_text_generations();
     let current = prepared_reads(indexes.pop().expect("third generation"));

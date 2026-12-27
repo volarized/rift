@@ -1356,7 +1356,7 @@ fn python_imports_module(
             && let StaticBindingKind::PythonModule { module: imported } = candidate.kind
             && let Some(imported) = file.text(imported)
             && imported.split('.').eq(module.iter().copied())
-            && file.python_guard_available(candidate, position)
+            && file.python_guard_available(candidate, position, work)
         {
             return true;
         }

@@ -626,7 +626,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         "all proxies adopt one repository process"
     );
     let changed = fs::read_to_string(main.path().join("rift.toml"))?
-        .replace("[server]\n", "[server]\nnum_workers = 2\n");
+        .replace("[server]\n", "[server]\nworkspaces = 5\n");
     fs::write(main.path().join("rift.toml"), &changed)?;
     let pinned = harness::in_worktree(
         &roots[3],
@@ -651,7 +651,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         fs::write(root.join("rift.toml"), &changed)?;
     }
     let (mut reopened, serving) = repository_foreground(&roots[1], &state_directory).await?;
-    assert_eq!(serving.server.num_workers, 2);
+    assert_eq!(serving.server.workspaces, 5);
     stop_repository_foreground(&roots[1], &mut reopened).await?;
     failure_window.passed();
     Ok(())

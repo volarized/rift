@@ -19,11 +19,35 @@ const EDGES_PER_DIRECTION: usize = 5;
 /// The most edges of one direction placed by a lookup; the rest stay listed without a place.
 pub(super) const EDGES_EXAMINED_MAX: usize = 2 * SYMBOL_FQDNS_MAX;
 
-/// The most pages of edge entries read to count the edges of one source.
-const EDGE_PAGES_MAX: usize = 64;
-
 impl RiftMcp {
-    /// Adds the nearest edges to each local source of `result`, when `params` includes them.
+    /// Replaces the edges of each source of the project in `result` with those the publication
+    /// of the answer knows without a language engine, and logs why. The text, and the edges of
+    /// library sources, hold nothing an engine said and stay.
+    pub(in crate::server) async fn leave_engines_out(
+        &self,
+        result: &mut SymbolsResult,
+        params: &SymbolsParams,
+        request: &SymbolsRequest,
+        moved: crate::server::MovedTree,
+    ) {
+        rift_tracing::warn!(
+            component = "mcp",
+            operation = "symbols",
+            error = %moved.failure,
+            "the edges of the sources leave the language engines out"
+        );
+        let reads = crate::server::AnswerReads::without_engines(moved.publication);
+        let edges = Box::pin(self.attach_source_edges(result, params, request));
+        crate::server::LIST_DEADLINE
+            .scope(
+                moved.deadline,
+                crate::server::ANSWER_READS.scope(reads, edges),
+            )
+            .await;
+    }
+
+    /// Adds the nearest edges to each local source of `result`, when `params` includes them;
+    /// an answer that leaves the language engines out reads the sources of the project alone.
     /// A source whose edges cannot be read keeps none, and the server log names it.
     pub(in crate::server) async fn attach_source_edges(
         &self,
@@ -38,11 +62,10 @@ impl RiftMcp {
             let deadline = self.request_deadline().await;
             for entry in &mut result.symbols {
                 for source in &mut entry.sources {
-                    if !matches!(
-                        source.source.namespace(),
-                        SourceNamespace::Local | SourceNamespace::Stdlib
-                    ) {
-                        continue;
+                    match source.source.namespace() {
+                        SourceNamespace::Local => {}
+                        SourceNamespace::Stdlib if !crate::server::engines_left_out() => {}
+                        _ => continue,
                     }
                     match self
                         .edges_of_source(request, &entry.symbol, &source.source, deadline)
@@ -50,6 +73,7 @@ impl RiftMcp {
                     {
                         Ok(edges) => source.edges = Some(edges),
                         Err(error) => {
+                            source.edges = None;
                             rift_tracing::warn!(
                                 component = "mcp",
                                 operation = "symbols",
@@ -68,17 +92,14 @@ impl RiftMcp {
 
     /// Every edge of `source`, counted, with the nearest ones of each direction. A standard
     /// library source whose edges the global index did not give keeps the uses of the project
-    /// alone, has no outgoing direction, and the server log says why.
+    /// alone, has no outgoing direction, and the server log says why. A local source whose
+    /// language engine failed or passed `deadline` keeps the edges the publication knows
+    /// without it, and the server log says why.
     ///
     /// # Errors
     ///
-    /// Returns the failure of a page read, and `read_unavailable` when pages remain after
-    /// `deadline` or [`EDGE_PAGES_MAX`]: a count of some pages is no count of the edges.
-    /// Returns the failure of the global index for a library source the project does not use.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one loop reads the pages of a source"
-    )]
+    /// Returns the failure of a read, and of the global index for a library source the project
+    /// does not use.
     async fn edges_of_source(
         &self,
         request: &SymbolsRequest,
@@ -89,10 +110,9 @@ impl RiftMcp {
         let mut incoming = BTreeMap::new();
         let mut outgoing = BTreeMap::new();
         let mut cursor: Option<String> = None;
-        let mut held = None;
         let library = source.namespace() == SourceNamespace::Stdlib;
         let mut index_failure = None;
-        for _ in 0..EDGE_PAGES_MAX {
+        loop {
             let edges: EdgesRequest = serde_json::from_value(serde_json::json!({
                 "fqdn": symbol,
                 "source": source,
@@ -108,18 +128,13 @@ impl RiftMcp {
                         .error(),
                 )
             })?;
-            let read = if deadline.is_spent() {
-                Err(crate::server::deadline_failure("symbols"))
-            } else {
-                Box::pin(self.read_edges_held(edges, &mut held)).await
-            };
+            let read = self.edges_page(edges, source, deadline).await;
             let Json(EdgesResult { symbols, .. }) = match read {
                 Ok(read) => read,
                 // The edges of the pages before the failure are no count of all edges.
                 Err(error) if library => {
                     incoming.clear();
                     outgoing.clear();
-                    cursor = None;
                     index_failure = Some(error);
                     break;
                 }
@@ -153,14 +168,6 @@ impl RiftMcp {
             if cursor.is_none() {
                 break;
             }
-        }
-        if cursor.is_some() {
-            return Err(super::super::read_failure(
-                rift_error::errors::server::read_unavailable()
-                    .operation("symbols")
-                    .detail("the source has more edges than one read counts")
-                    .error(),
-            ));
         }
         if library {
             for used in self.project_uses(symbol, source).await? {
@@ -198,11 +205,50 @@ impl RiftMcp {
         Ok(SourceEdges { incoming, outgoing })
     }
 
+    /// Reads the edges of `source`: all at once for a source of the project, else the page
+    /// `edges` names, until `deadline`. When the language engine of a source of the current
+    /// tree fails or `deadline` ended, the read gives what the publication knows without
+    /// engines, and waits for nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of the read without engines, or of the global index.
+    async fn edges_page(
+        &self,
+        edges: EdgesRequest,
+        source: &SourceAddress,
+        deadline: crate::server::RequestDeadline,
+    ) -> Result<Json<EdgesResult>, super::super::ToolFailure> {
+        let current = super::reads_current_tree(edges.revision.as_ref(), source);
+        let asks_engines = current && !crate::server::engines_left_out();
+        let read = if (asks_engines || !current) && deadline.is_spent() {
+            Err(crate::server::deadline_failure("symbols"))
+        } else {
+            Box::pin(self.read_edges_cut(edges.clone(), &mut None, super::EdgeCut::Every)).await
+        };
+        match read {
+            Err(error) if asks_engines => {
+                rift_tracing::warn!(
+                    component = "mcp",
+                    operation = "symbols",
+                    source = %source,
+                    %error,
+                    "the edges of a source leave the language engines out"
+                );
+                let mut held = None;
+                let read = self.read_edges_cut(edges, &mut held, super::EdgeCut::Every);
+                crate::server::without_engines(Box::pin(read)).await
+            }
+            read => read,
+        }
+    }
+
     /// The first edges of one direction in the order of `edges`: by kind, then edges whose
     /// symbol has a file before those without, then address.
     ///
     /// The lookups are bounded, not only the output: at most [`EDGES_EXAMINED_MAX`] edges are
-    /// placed by a lookup, in batches of one list each, and none once `deadline` is spent.
+    /// placed by a lookup, in batches of one list each. A lookup in the current tree reads the
+    /// publication of the answer and is always made; any other one ends with `deadline`.
     /// The edges past that stay listed without a place. Also gives how many edges were
     /// looked up.
     pub(super) async fn edge_group(
@@ -217,6 +263,7 @@ impl RiftMcp {
         let edges: Vec<_> = edges.into_iter().collect();
         let mut items = Vec::new();
         let mut examined = 0_usize;
+        let at_hand = !library && super::reads_current_tree(request.revision.as_ref(), near);
         for kind in edges.chunk_by(|left, right| left.0.0 == right.0.0) {
             let wanted = EDGES_PER_DIRECTION.saturating_sub(items.len());
             if wanted == 0 {
@@ -224,9 +271,11 @@ impl RiftMcp {
             }
             let mut ordered = PlacedFirst::default();
             for batch in kind.chunks(SYMBOL_FQDNS_MAX) {
-                // The cap and the deadline decide before any lookup, the place cache included.
+                // The cap decides before any lookup. The publication holds the places in the
+                // current tree; a library waits for the global index, and a Git revision for
+                // an index of its own.
                 let room = EDGES_EXAMINED_MAX.saturating_sub(examined);
-                let allowed = if deadline.is_spent() {
+                let allowed = if !at_hand && deadline.is_spent() {
                     0
                 } else {
                     room.min(batch.len())

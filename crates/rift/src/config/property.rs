@@ -19,6 +19,8 @@ const USER_TABLE: &str = "telemetry";
 pub(crate) enum Application {
     /// Read before every request: nothing to apply.
     EveryRequest,
+    /// The running server takes it over from the `rift.toml` it follows; the index stays.
+    ServerLive,
     /// The running server applies it and rebuilds the index.
     Live,
     /// `rift mcp` reads it when it starts: each agent reconnects its MCP client. A server
@@ -35,6 +37,7 @@ pub(crate) enum Application {
 /// [`SERVER_START_PROPERTIES`](rift_mcp::repository::SERVER_START_PROPERTIES), the properties
 /// whose change in the main worktree restarts it.
 const APPLICATIONS: &[(&[&str], Application)] = &[
+    (&["server"], Application::ServerLive),
     (&["search"], Application::Live),
     (&["source"], Application::Live),
     (&["languages"], Application::Live),
@@ -344,10 +347,13 @@ mod tests {
     }
 
     #[test]
-    fn test_server_and_logs_apply_at_server_start() {
+    fn test_pools_ports_and_logs_apply_at_server_start() {
         for property in [
-            "server.workspaces",
-            "server.idle_timeout",
+            "server.num_workers",
+            "server.port",
+            "server.port_range",
+            "server.port_range.min",
+            "server",
             "logs.retention_records",
             "search.pool_slots",
             "search.lexical.mmap_size",
@@ -360,6 +366,20 @@ mod tests {
             "providers",
         ] {
             assert_eq!(class(property), Application::ServerStart, "{property}");
+        }
+    }
+
+    #[test]
+    fn test_the_running_server_takes_over_its_limits_and_timeouts() {
+        for property in [
+            "server.workspaces",
+            "server.worker_queue_timeout",
+            "server.idle_timeout",
+            "server.readiness_timeout",
+            "server.validation_interval",
+            "server.version_control_timeout",
+        ] {
+            assert_eq!(class(property), Application::ServerLive, "{property}");
         }
     }
 

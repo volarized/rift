@@ -11,6 +11,7 @@ use super::{
     UnfilledVersion,
 };
 use crate::repository_content::{WRITE_WAIT, open_connection, storage_error};
+use crate::repository_lexical::{FormerProjection, KEPT_SOURCE_BYTES_MIN, LargeFile};
 
 /// Whether another connection held the lock `error` names.
 fn busy(error: &rusqlite::Error) -> bool {
@@ -103,7 +104,7 @@ impl<'a> Delta<'a> {
             "SELECT id FROM repo_semantic_contexts WHERE scope=?1 AND language=?2 AND bytes=?3",
         )?;
         let mut replaced = tx.prepare_cached(&format!(
-            "{} SELECT coalesce(v.documents,0) FROM ancestors a
+            "{} SELECT coalesce(v.documents,0),v.id,p.source FROM ancestors a
              JOIN repo_paths p ON p.generation=a.id AND p.path=?2
              LEFT JOIN repo_lexical_projections v ON v.id=p.lexical ORDER BY a.depth LIMIT 1",
             super::read::ANCESTORS
@@ -111,11 +112,17 @@ impl<'a> Delta<'a> {
         let mut projections = None;
         let mut documents = 0i64;
         for (path, file) in &self.paths {
-            if let Some(base) = base {
-                documents -= replaced
-                    .query_row(params![base, path], |row| row.get::<_, i64>(0))
+            let mut former = None;
+            if let Some(base) = base
+                && let Some((count, held)) = replaced
+                    .query_row(params![base, path], |row| {
+                        let held = row.get::<_, Option<i64>>(1)?.zip(row.get(2)?);
+                        Ok((row.get::<_, i64>(0)?, held))
+                    })
                     .optional()?
-                    .unwrap_or(0);
+            {
+                documents -= count;
+                former = held;
             }
             let lexical = match file.payload.as_ref().and_then(|value| value.lexical) {
                 Some(bytes) => {
@@ -124,7 +131,8 @@ impl<'a> Delta<'a> {
                         None => projections
                             .insert(crate::repository_lexical::ProjectionWriter::new(tx)?),
                     };
-                    let (projection, count) = writer.stage(path, bytes)?;
+                    let large = large_file(tx, file, former)?;
+                    let (projection, count) = writer.stage(path, bytes, large.as_ref())?;
                     documents += count;
                     Some(projection)
                 }
@@ -198,6 +206,32 @@ impl<'a> Delta<'a> {
         }
         Ok(())
     }
+}
+
+/// The text of `file` when its rows are compared with those of `former`, the projection and
+/// the source its path held before.
+fn large_file<'a>(
+    tx: &Transaction<'_>,
+    file: &File<'a>,
+    former: Option<(i64, String)>,
+) -> rusqlite::Result<Option<LargeFile<'a>>> {
+    let Some(source) = file
+        .payload
+        .as_ref()
+        .map(|payload| payload.source)
+        .filter(|source| source.len() >= KEPT_SOURCE_BYTES_MIN)
+    else {
+        return Ok(None);
+    };
+    let former = match former {
+        Some((id, key)) => tx
+            .prepare_cached("SELECT bytes FROM repo_payloads WHERE source_key=?1")?
+            .query_row([key], |row| row.get(0))
+            .optional()?
+            .map(|source| FormerProjection { id, source }),
+        None => None,
+    };
+    Ok(Some(LargeFile { source, former }))
 }
 
 impl RepositoryView {

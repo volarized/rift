@@ -572,10 +572,10 @@ again after it.
 <VersionBadge version="v0.0.47" />
 
 The initial publication answers reads before discovery finishes. The supervisor discovers visible
-paths, publishes their map counts, and then captures and analyzes bounded batches. It publishes
-the first batch of 512 files, then the complete index. Semantic facts, documentation, and the
-declaration inventory are built over every prepared file of a publication, so a publication of
-each larger part of the files would build them again for the files already published. Each
+paths and publishes how many files it selected. It then reads every selected file in bounded
+batches across the worker pool, and builds and publishes the complete index once. No publication
+holds a part of the files: every read waits for the complete index, and semantic facts,
+documentation, and the declaration inventory are built over all files of a publication. Each
 publication owns its map, source catalog, configuration, and preparation counts.
 
 The complete index publishes before the dependency context is read, so a version probe that
@@ -1243,6 +1243,10 @@ Retained cache entries report `cache.entry.count` by `cache.name`: `WorkspaceCon
 `symbol_documents`, and `prepared_resolution`, plus the global client's `CachedContext`,
 `CachedResolution`, and `CachedFailure`. Each observation follows its owner, so clones share
 one reading and the last owner removes it. A global client slot retains at most one entry.
+
+`cache.held.size` reports the bytes the files edited last keep for their next edit, by
+`cache.name`: `HeldSources` for their source text and `HeldRows` for the rows of their walks. The
+memory of the parse trees has no reading.
 
 Independent owners with identical labels contribute to one sum per collection. Expiry stops
 reuse but leaves the retained entry counted until replacement, clearing, or drop.

@@ -9,6 +9,7 @@ pub use layers::GraphLayer;
 pub use overlay::WorkspaceBase;
 use overlay::{DeclarationsUnder, IndexLayer, LayeredMap};
 pub use revision::WorkspaceRevision;
+use revision::read_in_turn;
 pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
 pub use symbol_view::WorkspaceSymbolView;
 pub(crate) use symbol_view::module_identity;
@@ -285,14 +286,29 @@ impl Default for WorkspaceIndexLimits {
     }
 }
 
-/// The documentation and notebooks of `previous` a build may reuse: none when `previous`
-/// holds pages alone, because its references were resolved against no declaration.
+/// What an index of a commit holds of the documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotDocumentation {
+    /// The pages, the blocks declarations attach and the references they resolve.
+    Collected,
+    /// Nothing, for reads that ask for none, as those of symbols, edges and flows. No search
+    /// reads such an index, and no build takes it as its base or its previous index.
+    LeftOut,
+}
+
+impl SnapshotDocumentation {
+    /// Whether an index that holds this answers a read that asks for `wanted`.
+    #[must_use]
+    pub fn serves(self, wanted: Self) -> bool {
+        self == Self::Collected || self == wanted
+    }
+}
+
+/// The documentation and notebooks of `previous` a build may reuse.
 fn reusable_documentation(
     previous: Option<&WorkspaceIndex>,
 ) -> Option<(&DocumentationCollection, &NotebookFiles)> {
-    previous
-        .filter(|index| index.documentation_phase == DocumentationPhase::Attached)
-        .map(|index| (&*index.documentation, index.notebooks.own()))
+    previous.map(|index| (&*index.documentation, index.notebooks.own()))
 }
 
 /// Whether the source of `block` is a project file `shadowed` names.
@@ -1866,16 +1882,6 @@ fn framework_warnings(
         .collect()
 }
 
-/// What one index's documentation holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocumentationPhase {
-    /// The pages alone, built before any declaration: no block is attached to a
-    /// declaration and no reference is resolved.
-    Pages,
-    /// The pages with the blocks declarations attach and the references they resolve.
-    Attached,
-}
-
 /// One cancellable workspace preparation, retaining every completed file for later
 /// immutable snapshots.
 pub struct WorkspaceIndexPreparation {
@@ -1899,11 +1905,9 @@ pub struct WorkspaceIndexPreparation {
     /// Prepared files a capture found rewritten while it read them. Each keeps the bytes
     /// this preparation read, and later captures of this preparation leave it out.
     pending: BTreeSet<PathBuf>,
-    /// The documentation of the pages [`Self::read_pages`] read ahead, which every
-    /// publication before the complete one carries.
-    pages: Option<Arc<DocumentationCollection>>,
-    /// How many pages [`Self::read_pages`] read ahead of the sources.
-    pages_ahead: usize,
+    /// Whether the selection holds the documentation pages ahead of the other files of
+    /// their kind, as [`Self::read_pages`] orders it.
+    pages_ahead: bool,
     /// The publication of the main checkout this preparation lays its tree over, when
     /// [`Self::overlay_on`] accepted one.
     base: Option<WorkspaceBase>,
@@ -1914,23 +1918,26 @@ pub struct WorkspaceIndexPreparation {
 /// `files` counts files found while discovery runs, then files prepared, per file.
 /// `symbols` grows per parsed batch by the batch's syntax symbols. Each assembled snapshot
 /// sets `files`, `symbols` and `edges` to its own true values; edges exist only once a
-/// snapshot resolved them.
+/// snapshot resolved them. `pages` is the documentation pages held, once every one is read.
 #[derive(Debug)]
 pub struct PreparationProgress {
     files: AtomicUsize,
     symbols: AtomicU64,
     edges: AtomicU64,
+    pages: AtomicU64,
 }
 
-/// The `edges` value before any snapshot was assembled.
-const EDGES_UNCOUNTED: u64 = u64::MAX;
+/// The `edges` value before any snapshot was assembled, and the `pages` value before every
+/// page was read.
+const UNCOUNTED: u64 = u64::MAX;
 
 impl Default for PreparationProgress {
     fn default() -> Self {
         Self {
             files: AtomicUsize::new(0),
             symbols: AtomicU64::new(0),
-            edges: AtomicU64::new(EDGES_UNCOUNTED),
+            edges: AtomicU64::new(UNCOUNTED),
+            pages: AtomicU64::new(UNCOUNTED),
         }
     }
 }
@@ -1953,7 +1960,14 @@ impl PreparationProgress {
     #[must_use]
     pub fn edges(&self) -> Option<u64> {
         let edges = self.edges.load(Ordering::Relaxed);
-        (edges != EDGES_UNCOUNTED).then_some(edges)
+        (edges != UNCOUNTED).then_some(edges)
+    }
+
+    /// The documentation pages the preparation holds; `None` until every page is read.
+    #[must_use]
+    pub fn pages(&self) -> Option<u64> {
+        let pages = self.pages.load(Ordering::Relaxed);
+        (pages != UNCOUNTED).then_some(pages)
     }
 
     fn found_file(&self) {
@@ -1962,6 +1976,11 @@ impl PreparationProgress {
 
     fn set_files(&self, files: usize) {
         self.files.store(files, Ordering::Relaxed);
+    }
+
+    fn set_pages(&self, pages: usize) {
+        self.pages
+            .store(u64::try_from(pages).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     fn add_symbols(&self, symbols: usize) {
@@ -2053,8 +2072,7 @@ impl WorkspaceIndexPreparation {
             lockfile_position: 0,
             progress: Arc::default(),
             pending: BTreeSet::new(),
-            pages: None,
-            pages_ahead: 0,
+            pages_ahead: false,
             base: None,
         })
     }
@@ -2172,39 +2190,9 @@ impl WorkspaceIndexPreparation {
         Ok(self.total().expect("discovery has completed"))
     }
 
-    /// Next bounded publication count: the first completed batch, then the selected file
-    /// total.
-    ///
-    /// Every publication builds semantic facts, documentation, and the declaration
-    /// inventory over all of its prepared files. A publication of a growing part of the
-    /// files builds them again for the files the one before it held, so preparation
-    /// publishes the first batch for early reads and then the complete index.
-    #[must_use]
-    pub fn next_checkpoint(&self) -> Option<usize> {
-        if self.base.is_some() {
-            // An overlay derives little, so it publishes once, complete.
-            let total = self.total()?;
-            return (self.prepared() < total).then_some(total);
-        }
-        let ahead = self.pages_read_ahead();
-        checkpoint_after(
-            self.prepared().saturating_sub(ahead),
-            self.total()?.saturating_sub(ahead),
-        )
-        .map(|checkpoint| checkpoint.saturating_add(ahead))
-    }
-
-    /// The documentation pages [`Self::read_pages`] read ahead of every source.
-    fn pages_read_ahead(&self) -> usize {
-        self.pages.as_ref().map_or(0, |_| self.pages_ahead)
-    }
-
-    /// Reads every discovered documentation page ahead of the sources and answers an index
-    /// over those pages alone: their documentation is built with no declaration, so it
-    /// carries the pages and none of the blocks a declaration attaches. Every publication
-    /// before the complete one keeps this documentation, and the complete one replaces it.
-    ///
-    /// The pages stay prepared: the preparation reads each of them once.
+    /// Reads every discovered documentation page ahead of the other files, so the count
+    /// [`PreparationProgress::pages`] answers is known while the sources are still read. The
+    /// pages stay prepared: the preparation reads each of them once.
     ///
     /// # Errors
     ///
@@ -2213,52 +2201,31 @@ impl WorkspaceIndexPreparation {
     /// # Panics
     ///
     /// Panics before discovery or after any file was prepared.
-    pub fn read_pages(
-        &mut self,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<WorkspaceIndex, RiftError> {
+    pub fn read_pages(&mut self, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), RiftError> {
         assert_eq!(self.prepared(), 0, "pages are read before any other file");
         let mut paths = self.discovered.take().unwrap_or_else(|| {
             unreachable!("documentation pages cannot be read before discovery completes")
         });
-        let (source_count, text_count) = match self.pages_first(&mut paths) {
-            Ok(counts) => counts,
-            Err(error) => {
-                self.discovered = Some(paths);
-                return Err(error);
-            }
-        };
-        let read = (|| {
-            let completed = self.contents.hold_parsed_sources_progress(
-                &self.root,
-                &paths.source[..source_count],
-                (self.limits, &self.read),
-                &mut self.workspace_bytes,
-                None,
-                &self.content_cache,
-                (&*self.progress, cancelled),
-            );
-            self.source_position = batch_completed(&completed);
-            completed.map(|_| ()).map_err(|(_, error)| error)?;
-            let completed = self.contents.hold_read_texts_progress(
-                &self.root,
-                &paths.text[..text_count],
-                (self.limits, &self.read),
-                &mut self.workspace_bytes,
-                (None, &self.content_cache),
-                (&*self.progress, cancelled),
-            );
-            self.text_position = batch_completed(&completed);
-            completed.map(|_| ()).map_err(|(_, error)| error)?;
-            self.snapshot(None, false)
-        })();
+        let read = self
+            .pages_first(&mut paths)
+            .and_then(|(source_count, text_count)| {
+                self.pages_ahead = true;
+                while self.source_position < source_count {
+                    check_cancelled(cancelled)?;
+                    self.advance_sources(&paths, source_count, cancelled)?;
+                }
+                let pages = source_count.saturating_add(text_count);
+                while self.text_position < text_count {
+                    check_cancelled(cancelled)?;
+                    self.advance_text(&paths, pages, cancelled)?;
+                }
+                Ok(())
+            });
         self.discovered = Some(paths);
         self.progress.set_files(self.prepared());
-        let index = read?;
-        let pages = index.documentation_snapshot();
-        self.pages_ahead = source_count.saturating_add(text_count);
-        self.pages = Some(Arc::clone(&pages));
-        Ok(index.with_pages(pages))
+        read?;
+        self.progress.set_pages(self.contents.text_files.len());
+        Ok(())
     }
 
     /// Moves the documentation pages of `paths` ahead of the other files of their kind and
@@ -2445,37 +2412,6 @@ impl WorkspaceIndexPreparation {
         }
     }
 
-    /// Project-relative paths whose completed reads form this snapshot, split by index class.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when a discovered path cannot be made project-relative.
-    pub fn prepared_path_classes(&self) -> Result<(Vec<ProjectPath>, Vec<ProjectPath>), RiftError> {
-        let Some(paths) = &self.discovered else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let (source_count, text_count, lockfile_count) = self.prepared_of_each_kind();
-        let project_path = |path: &PathBuf| {
-            let relative = path.strip_prefix(&self.root).map_err(|error| {
-                errors::index::workspace_invalid_path()
-                    .path(path)
-                    .source(error)
-                    .error()
-            })?;
-            relative_path(relative)
-        };
-        let source = paths.source[..source_count]
-            .iter()
-            .map(|(path, _)| project_path(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        let other = paths.text[..text_count]
-            .iter()
-            .chain(&paths.lockfiles[..lockfile_count])
-            .map(project_path)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((source, other))
-    }
-
     /// Verifies the complete preparation's selected paths and retains its discovery inputs.
     /// The first request still checks current root, policy inputs and every selected path.
     ///
@@ -2533,7 +2469,7 @@ impl WorkspaceIndexPreparation {
             &self.language,
             cancelled,
         )?;
-        if self.pages.is_some() {
+        if self.pages_ahead {
             // The preparation holds its selection with the pages read ahead of the
             // sources, so the current one is compared in that order.
             self.pages_first(&mut current)?;
@@ -2760,7 +2696,7 @@ impl WorkspaceIndexPreparation {
                 self.read.proof(),
             ),
         );
-        let index = match &self.base {
+        match &self.base {
             Some(base) if complete => WorkspaceIndex::built_over(
                 base,
                 (self.root.clone(), self.owner.clone()),
@@ -2768,7 +2704,7 @@ impl WorkspaceIndexPreparation {
                 parts,
                 (previous, None),
                 &|| false,
-            )?,
+            ),
             _ => WorkspaceIndex::from_parts_with_owner(
                 (self.root.clone(), self.owner.clone()),
                 contents,
@@ -2778,12 +2714,8 @@ impl WorkspaceIndexPreparation {
                 parts.3,
                 parts.4,
                 previous.filter(|index| self.accepts_previous(index)),
-            )?,
-        };
-        Ok(match (&self.pages, complete) {
-            (Some(pages), false) => index.with_pages(Arc::clone(pages)),
-            _ => index,
-        })
+            ),
+        }
     }
 
     fn accepts_previous(&self, previous: &WorkspaceIndex) -> bool {
@@ -2806,7 +2738,6 @@ impl WorkspaceIndexPreparation {
             && self.language.selects_as(&base.language)
             && self.composition.id() == base.composition.id()
             && self.composition.steps() == base.composition.steps()
-            && base.documentation_phase == DocumentationPhase::Attached
             && base.under().is_none()
     }
 }
@@ -3037,8 +2968,8 @@ impl IndexContents {
     /// Each batch of [`SOURCE_BATCH_FILES`] paths is read and parsed across the rayon
     /// pool, then held in walk order: `workspace_bytes` counts each kept file before its
     /// parse outcome is held, so the `workspace_bytes_max` refusal and every other failure
-    /// name the path a sequential read would name. The refusal stops the build after the
-    /// batch that crossed it, so at most one batch is read past the bound.
+    /// name the path a sequential read would name. The workers of a batch together read no
+    /// more bytes than the bound leaves, and the fold reads each file they left in its turn.
     #[expect(
         clippy::too_many_arguments,
         reason = "Inputs carry one bounded source-read operation through the batch."
@@ -3082,29 +3013,33 @@ impl IndexContents {
         content_cache: &WorkspaceContentCache,
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
-        let read: Vec<Result<IndexRead<ParsedSource>, RiftError>> = sources
+        let parse = |path: &Path, provider: &dyn SyntaxProvider, read: &BuildRead| {
+            ParsedSource::read(
+                root,
+                path,
+                provider,
+                (limits, read),
+                previous,
+                content_cache,
+            )
+        };
+        let ahead = read.ahead(bytes_left(*workspace_bytes, limits));
+        let parsed: Vec<Result<IndexRead<ParsedSource>, RiftError>> = sources
             .par_iter()
             .map(|(path, provider)| {
                 check_cancelled(cancelled)?;
-                let parsed = ParsedSource::read(
-                    root,
-                    path,
-                    *provider,
-                    (limits, read),
-                    previous,
-                    content_cache,
-                );
+                let parsed = parse(path, *provider, &ahead);
                 progress.found_file();
                 parsed
             })
             .collect();
         let mut completed = 0;
         let mut symbols = 0_usize;
-        for ((path, _), read) in sources.iter().zip(read) {
+        for ((path, provider), parsed) in sources.iter().zip(parsed) {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
-            let read = match read {
+            let read = match read_in_turn(parsed, || parse(path, *provider, read)) {
                 Ok(read) => read,
                 Err(error) => return Err((completed, error)),
             };
@@ -3170,21 +3105,26 @@ impl IndexContents {
         (previous, content_cache): (Option<&WorkspaceIndex>, &WorkspaceContentCache),
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
-        let read: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
+        let catalog = |path: &Path, read: &BuildRead| {
+            catalog_file_beside(root, path, (limits, read), previous, content_cache)
+                .map(|file| file.map(|file| read.share_with_base(file)))
+        };
+        let ahead = read.ahead(bytes_left(*workspace_bytes, limits));
+        let files: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
-                let file = catalog_file_beside(root, path, (limits, read), previous, content_cache);
+                let file = catalog(path, &ahead);
                 progress.found_file();
-                file.map(|file| file.map(|file| read.share_with_base(file)))
+                file
             })
             .collect();
         let mut completed = 0;
-        for (path, read) in texts.iter().zip(read) {
+        for (path, file) in texts.iter().zip(files) {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
-            let read = match read {
+            let read = match read_in_turn(file, || catalog(path, read)) {
                 Ok(read) => read,
                 Err(error) => return Err((completed, error)),
             };
@@ -3439,8 +3379,6 @@ pub struct WorkspaceIndex {
     read_proof: ReadProof,
     semantics: Arc<WorkspaceSemantics>,
     documentation: Arc<DocumentationCollection>,
-    /// Whether `documentation` holds the pages alone or the blocks declarations attach.
-    documentation_phase: DocumentationPhase,
     documentation_declarations: DeclarationFiles,
     /// The documentation layer over `documentation`, built by the first read that projects
     /// onto it; the next publication is a new index and builds its own.
@@ -3795,7 +3733,6 @@ impl WorkspaceIndex {
             && self.language.selects_as(&base.language)
             && self.composition.id() == base.composition.id()
             && self.composition.steps() == base.composition.steps()
-            && base.documentation_phase == DocumentationPhase::Attached
             && base.under().is_none()
     }
 
@@ -3905,7 +3842,6 @@ impl WorkspaceIndex {
             read_proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
-            documentation_phase: DocumentationPhase::Attached,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
@@ -4150,12 +4086,8 @@ impl WorkspaceIndex {
             Some(&self.documentation_declarations),
         );
         check_cancelled(cancelled)?;
-        let (documentation, notebooks) = match self.documentation_phase {
-            DocumentationPhase::Pages => self.rebuild_pages(&files, &text_files, changes)?,
-            DocumentationPhase::Attached => {
-                self.rebuild_documentation(&files, &text_files, &declarations)?
-            }
-        };
+        let (documentation, notebooks) =
+            self.rebuild_documentation(&files, &text_files, &declarations)?;
         let documentation_declarations = declarations.into_filed();
         check_cancelled(cancelled)?;
         let lexical_projection_changes = self.projection_changes(&files, &raw_syntax, &frameworks);
@@ -4185,7 +4117,6 @@ impl WorkspaceIndex {
             read_proof,
             semantics: Arc::new(semantics),
             documentation,
-            documentation_phase: self.documentation_phase,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
@@ -4207,8 +4138,7 @@ impl WorkspaceIndex {
     /// neither this build nor its first read derives them again. An overlay stays over the
     /// base it has.
     ///
-    /// The caller passes a complete index: one that holds a part of the sources, or pages
-    /// alone, is no base.
+    /// The caller passes a complete index: one that holds a part of the sources is no base.
     ///
     /// # Errors
     ///
@@ -4218,10 +4148,7 @@ impl WorkspaceIndex {
         changes: &PathChanges,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        if changes.is_empty()
-            || self.under().is_some()
-            || self.documentation_phase != DocumentationPhase::Attached
-        {
+        if changes.is_empty() || self.under().is_some() {
             return self.rebuilt_cancellable(changes, cancelled);
         }
         let mut contents = IndexContents::carried_from(self, changes);
@@ -4332,10 +4259,16 @@ impl WorkspaceIndex {
         )?;
         // The overlay holds the changed files alone, so the paths its projections moved
         // are found over the tree both publications answer for.
-        rebuilt.lexical_projection_changes = self.projection_changes(
-            &rebuilt.files.flattened(),
-            &rebuilt.raw_syntax.flattened(),
-            &rebuilt.frameworks,
+        rebuilt.lexical_projection_changes = rift_tracing::traced!(
+            component = "index",
+            operation = "index.projection_changes",
+            {
+                self.projection_changes(
+                    &rebuilt.files.flattened(),
+                    &rebuilt.raw_syntax.flattened(),
+                    &rebuilt.frameworks,
+                )
+            }
         );
         // A rebuild that names no file, or read again what this index holds, holds the tree
         // this index does. No row moves, so it answers for the revision the store already holds.
@@ -4370,39 +4303,6 @@ impl WorkspaceIndex {
                 }
             }
         )
-    }
-
-    /// The pages of a rebuild of an index holding pages alone: the stored pages and their
-    /// notebooks while no changed path is a page, and otherwise the pages built again with
-    /// no declaration, so the rebuild still holds pages alone, of the files it read.
-    fn rebuild_pages(
-        &self,
-        files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
-        text: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
-        changes: &PathChanges,
-    ) -> Result<(Arc<DocumentationCollection>, NotebookFiles), RiftError> {
-        let selection = documentation_selection(&self.text_inclusion)?;
-        let is_page = |path: &ProjectPath| selection.format(path.as_str()).is_some();
-        if !changes.paths().any(is_page) {
-            return Ok((
-                Arc::clone(&self.documentation),
-                self.notebooks.own().clone(),
-            ));
-        }
-        let pages: BTreeMap<ProjectPath, Arc<IndexedFile>> = files
-            .iter()
-            .filter(|(path, _)| is_page(path))
-            .map(|(path, file)| (path.clone(), Arc::clone(file)))
-            .collect();
-        let (documentation, notebooks) = crate::documentation::build(
-            &pages,
-            text,
-            crate::documentation::DeclarationInputs::Scanned(&[]),
-            &selection,
-            checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
-            None,
-        )?;
-        Ok((Arc::new(documentation), notebooks))
     }
 
     fn rebuild_documentation(
@@ -4462,6 +4362,22 @@ impl WorkspaceIndex {
         read: &BuildRead,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.read_changed",
+            files = changes.indexed().count(),
+            { self.read_changed_batches(changes, contents, read, cancelled) }
+        )
+    }
+
+    /// The body of [`Self::read_changed_paths`].
+    fn read_changed_batches(
+        &self,
+        changes: &PathChanges,
+        contents: &mut IndexContents,
+        read: &BuildRead,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RiftError> {
         let mut workspace_bytes =
             Self::indexed_bytes(&contents.files, &contents.text_files, &contents.left_out);
         let mut folders = WalkedFolders::below(&self.root);
@@ -4470,15 +4386,16 @@ impl WorkspaceIndex {
             .filter(|path| !folders.link_above(&self.root.join(path.as_str())))
             .collect();
         for batch in paths.chunks(SOURCE_BATCH_FILES) {
-            let read = batch
+            let ahead = read.ahead(bytes_left(workspace_bytes, self.limits));
+            let files = batch
                 .par_iter()
                 .map(|path| {
                     check_cancelled(cancelled)?;
-                    self.read_changed_path(path, read)
+                    self.read_changed_path(path, &ahead)
                 })
                 .collect::<Vec<_>>();
-            for (path, read) in batch.iter().zip(read) {
-                match read? {
+            for (path, file) in batch.iter().zip(files) {
+                match read_in_turn(file, || self.read_changed_path(path, read))? {
                     None => {}
                     Some(IndexRead::Skipped(warning)) => contents.leave_out(warning),
                     Some(IndexRead::Included(file)) => {
@@ -4655,17 +4572,17 @@ impl WorkspaceIndex {
             language,
             text_inclusion,
             reads,
-            (previous, &|| false),
+            (previous, SnapshotDocumentation::Collected, &|| false),
         )
     }
 
-    /// Builds as [`Self::from_parts_with_owner`] does, and asks `cancelled` between the
-    /// phases of the build.
+    /// Builds as [`Self::from_parts_with_owner`] does, with the documentation `held` names,
+    /// and asks `cancelled` between the phases of the build.
     #[expect(
         clippy::too_many_arguments,
         reason = "Inputs define one accepted workspace build and its cancellation boundary."
     )]
-    fn from_parts_cancellable(
+    pub(crate) fn from_parts_cancellable(
         (root, owner): (PathBuf, SymbolNamespace),
         mut contents: IndexContents,
         composition: ProviderComposition,
@@ -4673,7 +4590,11 @@ impl WorkspaceIndex {
         language: Arc<WorkspaceLanguagePolicy>,
         text_inclusion: TextFileInclusion,
         (content_cache, lineage, proof): (WorkspaceContentCache, IndexLineage, ReadProof),
-        (previous, cancelled): (Option<&Self>, &(dyn Fn() -> bool + Sync)),
+        (previous, held, cancelled): (
+            Option<&Self>,
+            SnapshotDocumentation,
+            &(dyn Fn() -> bool + Sync),
+        ),
     ) -> Result<Self, RiftError> {
         validate_project_owner(&owner)?;
         let revision = lineage.next()?;
@@ -4711,14 +4632,26 @@ impl WorkspaceIndex {
             previous.map(|index| &index.documentation_declarations),
         );
         check_cancelled(cancelled)?;
-        let (documentation, notebooks) = crate::documentation::build(
-            &files,
-            &text_files,
-            declarations.inputs(),
-            &documentation_selection(&text_inclusion)?,
-            checked_chunk_bytes_max(text_inclusion.chunk_bytes_max()),
-            reusable_documentation(previous),
-        )?;
+        let selection = documentation_selection(&text_inclusion)?;
+        let chunk_bytes_max = checked_chunk_bytes_max(text_inclusion.chunk_bytes_max());
+        let (documentation, notebooks) = match held {
+            SnapshotDocumentation::Collected => crate::documentation::build(
+                &files,
+                &text_files,
+                declarations.inputs(),
+                &selection,
+                chunk_bytes_max,
+                reusable_documentation(previous),
+            )?,
+            SnapshotDocumentation::LeftOut => crate::documentation::build(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                crate::documentation::DeclarationInputs::Scanned(&[]),
+                &selection,
+                chunk_bytes_max,
+                None,
+            )?,
+        };
         let documentation_declarations = declarations.into_filed();
         // The projection changes name what moved since this root's own last publication.
         // A base of another root is no such publication, so over one the list is the
@@ -4751,7 +4684,6 @@ impl WorkspaceIndex {
             read_proof: proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
-            documentation_phase: DocumentationPhase::Attached,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
@@ -5038,22 +4970,6 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn documentation_snapshot(&self) -> Arc<DocumentationCollection> {
         Arc::clone(&self.documentation)
-    }
-
-    /// Whether this index's documentation holds the pages alone or the blocks
-    /// declarations attach.
-    #[must_use]
-    pub const fn documentation_phase(&self) -> DocumentationPhase {
-        self.documentation_phase
-    }
-
-    /// This index with `pages` as its documentation, the pages a preparation read ahead
-    /// of its sources.
-    fn with_pages(mut self, pages: Arc<DocumentationCollection>) -> Self {
-        self.documentation = pages;
-        self.documentation_phase = DocumentationPhase::Pages;
-        self.documentation_layer = OnceLock::new();
-        self
     }
 
     /// Returns bytes addressed by one documentation content owner.
@@ -5405,11 +5321,14 @@ impl WorkspaceIndex {
         let mut staged = None;
         for group in groups {
             let derived = self.derived_rows(&group, bounds, work, files)?;
+            // One path is one transaction, whatever it holds.
+            let alone = group.len() == 1;
             let batches = work.transaction.runs(derived.attached_to(group), |change| {
                 let units = change
                     .file
                     .as_ref()
                     .and_then(|file| file.lexical)
+                    .filter(|_| !alone)
                     .map_or(0, crate::repository_lexical::unit_count);
                 (units.max(1), source_bytes(change))
             });
@@ -9859,24 +9778,17 @@ fn read_text_file(
 
 /// Source or text paths one parallel batch of the index build reads.
 ///
-/// A batch is the unit the build reads ahead of its in-order fold, so it bounds how far
-/// the reads run past a `workspace_bytes_max` refusal.
+/// A batch is the unit the build reads ahead of its in-order fold. [`bytes_left`] bounds the
+/// bytes its workers read before that fold.
 const SOURCE_BATCH_FILES: usize = 512;
-
-/// The publication count that follows `prepared` of `total` selected files.
-#[must_use]
-pub fn checkpoint_after(prepared: usize, total: usize) -> Option<usize> {
-    if prepared == total {
-        None
-    } else if prepared == 0 {
-        Some(SOURCE_BATCH_FILES.min(total))
-    } else {
-        Some(total)
-    }
-}
 
 /// The manifest whose entry paths a workspace observes.
 const PACKAGE_MANIFEST: &str = "package.json";
+
+/// The bytes `workspace_bytes_max` leaves beside the `workspace_bytes` already counted.
+const fn bytes_left(workspace_bytes: usize, limits: WorkspaceIndexLimits) -> usize {
+    limits.workspace_bytes_max().saturating_sub(workspace_bytes)
+}
 
 /// Counts one kept file's bytes against `workspace_bytes_max`.
 fn count_workspace_bytes(
@@ -10162,6 +10074,7 @@ fn catalog_file(
     if let Some(file) = read.take_from_base(&project_path, &handle, &metadata, held) {
         return Ok(IndexRead::Included(file));
     }
+    let taken = read.take_bytes(path, metadata.len())?;
     let bytes = read_file_bytes(&mut handle, path, limits)?;
     after_catalog_read(path);
     let after = handle
@@ -10221,6 +10134,7 @@ fn catalog_file(
     if let Some(key) = rewritten {
         file.file_key = key;
     }
+    taken.keep();
     Ok(IndexRead::Included(file))
 }
 
@@ -11184,13 +11098,9 @@ mod tests {
             .expect("discovery completed");
         assert_eq!(selected.len(), total);
         assert_eq!(selected.iter().collect::<BTreeSet<_>>().len(), total);
-        assert_eq!(preparation.next_checkpoint(), Some(SOURCE_BATCH_FILES));
     }
 
-    fn assert_partial_preparation(
-        preparation: &mut WorkspaceIndexPreparation,
-        total: usize,
-    ) -> WorkspaceIndex {
+    fn assert_partial_preparation(preparation: &mut WorkspaceIndexPreparation) -> WorkspaceIndex {
         let partial = preparation
             .advance_to(SOURCE_BATCH_FILES, &|| false)
             .expect("first publication");
@@ -11201,7 +11111,6 @@ mod tests {
             preparation.prepared_paths().expect("prepared paths").len(),
             SOURCE_BATCH_FILES
         );
-        assert_eq!(preparation.next_checkpoint(), Some(total));
         partial
     }
 
@@ -11228,7 +11137,6 @@ mod tests {
         .expect("fresh index");
         assert_eq!(complete.text_file_count(), SOURCE_BATCH_FILES + 1);
         assert_eq!(preparation.prepared(), total);
-        assert_eq!(preparation.next_checkpoint(), None);
         assert_eq!(complete.held_bytes(), fresh.held_bytes());
         assert_eq!(complete.index_documents(), fresh.index_documents());
         let source = ProjectPath::new("src/lib.rs").expect("source path");
@@ -11370,26 +11278,6 @@ mod tests {
             &view,
             &prepared.symbol_view().expect("the same view")
         ));
-    }
-
-    #[test]
-    fn preparation_publishes_the_first_batch_and_then_the_complete_index() {
-        let checkpoints = |total: usize| {
-            let mut counts = Vec::new();
-            let mut prepared = 0;
-            while let Some(next) = checkpoint_after(prepared, total) {
-                assert!(prepared < next && next <= total, "total={total}");
-                counts.push(next);
-                prepared = next;
-            }
-            counts
-        };
-        assert_eq!(checkpoints(0), Vec::<usize>::new());
-        assert_eq!(checkpoints(300), [300]);
-        assert_eq!(checkpoints(SOURCE_BATCH_FILES), [SOURCE_BATCH_FILES]);
-        assert_eq!(checkpoints(514), [SOURCE_BATCH_FILES, 514]);
-        assert_eq!(checkpoints(19_466), [SOURCE_BATCH_FILES, 19_466]);
-        assert_eq!(checkpoints(1_000_000), [SOURCE_BATCH_FILES, 1_000_000]);
     }
 
     #[test]
@@ -11755,11 +11643,92 @@ mod tests {
         assert_eq!(workspace_bytes, 3, "failed file does not advance count");
     }
 
+    /// Forty files of 100 bytes in a workspace of at most 250: the refusal names the third
+    /// file in path order, and the reads end near the bound instead of taking every file.
+    #[test]
+    fn a_batch_reads_no_further_than_the_workspace_byte_bound() {
+        const FILES: usize = 40;
+        let limits = WorkspaceIndexLimits::new(FILES, 100, 250, 4).expect("limits");
+        let build = |root: &Path| {
+            WorkspaceIndex::build(
+                root,
+                limits,
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+            )
+        };
+        for (extension, changed) in [("rs", false), ("txt", false), ("txt", true)] {
+            let directory = tempfile::tempdir().expect("workspace");
+            let root = directory.path();
+            let empty = build(root).expect("an empty workspace builds");
+            let names = (0..FILES)
+                .map(|file| format!("file-{file:02}.{extension}"))
+                .collect::<Vec<_>>();
+            for name in &names {
+                fs::write(root.join(name), format!("{:<99}\n", "// text")).expect("fixture file");
+            }
+            let paths = names.iter().map(String::as_str).collect::<Vec<_>>();
+            let changes = changed.then(|| resolved(&empty, root, &paths));
+            let reads = Arc::new(AtomicUsize::new(0));
+            for name in &names {
+                let path = root.join(name);
+                let reads = Arc::clone(&reads);
+                crate::capture::on_catalog_read(
+                    &path,
+                    Box::new(move || {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }),
+                );
+            }
+            let refused = match &changes {
+                Some(changes) => empty.rebuilt(changes),
+                None => build(root),
+            }
+            .expect_err("the third file crosses the bound");
+            assert_eq!(
+                refused.slug(),
+                errors::index::workspace_workspace_too_large::SLUG
+            );
+            assert!(
+                refused
+                    .context()
+                    .any(|(key, value)| key == "path" && value.ends_with(&names[2])),
+                "{refused:?}"
+            );
+            // The workers have room for two files, and the fold reads at most the first three.
+            let reads = reads.load(Ordering::Relaxed);
+            assert!((3..=5).contains(&reads), "{extension}, {changed}: {reads}");
+        }
+    }
+
+    /// Files the index leaves out can fill what a batch may read ahead: the files it keeps are
+    /// still held, up to the last byte of the bound.
+    #[test]
+    fn files_left_out_of_a_batch_spend_none_of_the_workspace_bytes() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        for file in 0..20 {
+            fs::write(root.join(format!("binary-{file:02}.bin")), [0_u8; 100]).expect("binary");
+        }
+        for name in ["first.txt", "second.txt"] {
+            fs::write(root.join(name), format!("{name:<99}\n")).expect("text");
+        }
+        let limits = WorkspaceIndexLimits::new(40, 100, 200, 4).expect("limits");
+        let index = WorkspaceIndex::build(
+            root,
+            limits,
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("the kept files fit the bound exactly");
+        assert_eq!(index.text_file_count(), 2);
+    }
+
     #[test]
     fn preparation_publishes_empty_partial_and_complete_indexes() {
         let (directory, mut preparation, total) = prepared_fixture();
         assert_empty_and_selected(&preparation, total);
-        let partial = assert_partial_preparation(&mut preparation, total);
+        let partial = assert_partial_preparation(&mut preparation);
         let (partial_capture, last) = preparation
             .capture_prepared_paths(&partial, &LastCapture::default(), &|| false)
             .expect("capture prepared paths");
@@ -11797,25 +11766,24 @@ mod tests {
             .discover(&SourceVisibility::default(), &cancelled)
             .expect("selected paths");
         assert_eq!(total, 5);
+        let progress = preparation.progress();
+        assert_eq!(progress.pages(), None, "no page is read yet");
         preparation.read_pages(&cancelled).expect("pages");
         assert_eq!(preparation.prepared(), 2, "both text pages are read ahead");
+        assert_eq!(progress.pages(), Some(2));
 
         let partial = preparation.advance_to(3, &cancelled).expect("one source");
         let (captured, last) = preparation
             .capture_prepared_paths(&partial, &LastCapture::default(), &cancelled)
             .expect("partial capture");
         assert!(captured.is_current(), "{captured:?}");
-        let (sources, others) = preparation
-            .prepared_path_classes()
-            .expect("prepared path classes");
-        let names = |paths: &[ProjectPath]| {
-            paths
-                .iter()
-                .map(|path| path.as_str().to_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(&sources), ["a.rs"]);
-        assert_eq!(names(&others), ["first.txt", "second.txt"]);
+        let prepared: Vec<_> = preparation
+            .prepared_paths()
+            .expect("prepared paths")
+            .iter()
+            .map(|path| path.as_str().to_owned())
+            .collect();
+        assert_eq!(prepared, ["a.rs", "first.txt", "second.txt"]);
 
         let complete = preparation.advance_to(total, &cancelled).expect("complete");
         let (captured, _) = preparation
@@ -20796,11 +20764,6 @@ mod tests {
             .discover(&SourceVisibility::default(), &|| false)
             .expect("selected paths");
         assert_eq!(total, 9);
-        assert_eq!(
-            preparation.next_checkpoint(),
-            Some(total),
-            "an overlay preparation publishes once"
-        );
         let seeded = preparation
             .advance_to(total, &|| false)
             .expect("seeded publication");

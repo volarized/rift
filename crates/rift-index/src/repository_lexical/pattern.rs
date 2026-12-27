@@ -6,7 +6,7 @@ use rift_error::RiftError;
 use rift_ranking::Prefilter;
 use rusqlite::{Connection, params};
 
-use super::live::Live;
+use super::live::{Live, OFFSET, PATH, SERVED};
 use crate::{
     PatternCandidates,
     repository_generation::{RepositoryRead, RepositoryView},
@@ -87,11 +87,10 @@ fn rows(tx: &Connection, live: Live, expression: &str) -> rusqlite::Result<FileR
     let with = live.with;
     let mut stmt = tx.prepare_cached(&format!(
         "{with}
-        SELECT live.path,d.byte_offset,d.byte_length FROM repo_lexical_trigram
+        SELECT {PATH},{OFFSET},d.byte_length FROM repo_lexical_trigram
         CROSS JOIN repo_lexical_documents d
-        CROSS JOIN live
-        WHERE repo_lexical_trigram MATCH ?2 AND d.id=repo_lexical_trigram.rowid
-        AND live.lexical=d.projection
+        {SERVED}
+        AND repo_lexical_trigram MATCH ?2 AND d.id=repo_lexical_trigram.rowid
         AND d.byte_offset IS NOT NULL"
     ))?;
     let mut found = Vec::new();

@@ -1255,8 +1255,7 @@ fn sync_worktrees_beyond_the_limit_prints_the_note_and_the_leaving_worktree() ->
             "Worktrees: 2/4 indexed *\n\n\
              * This server keeps the 2 newest worktrees indexed. Raise the limit in rift.toml by running:\n\n\
              \x20   rift config set server.workspaces 4\n\n\
-             \x20 This restarts the server, so that it uses the new limit, and reads in progress fail.\n\
-             \x20 To restart later, add --no-restart and run rift server restart when it suits you.\n\n\
+             \x20 The running server uses the new limit at once. It does not restart.\n\n\
              \x20 Or index a specific worktree by running (the oldest indexed worktree leaves the index):\n\n\
              \x20   rift index sync --worktree={older}\n"
         )

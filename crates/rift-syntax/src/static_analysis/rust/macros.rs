@@ -7,15 +7,32 @@ use tree_sitter::Node;
 
 use super::{Kinds, RustPreludeMacros, StaticBindingKind, StaticFactsParts, binding, enclosing};
 use crate::extract::{Visited, byte_range};
+use crate::static_analysis::vector_capacity;
 use crate::{ByteRange, RustGrammarSyntaxKind as K, RustKeyword};
 
 #[derive(Default)]
 pub(in crate::static_analysis) struct Macros<'source> {
     definitions: BTreeMap<&'source str, Vec<Definition>>,
-    /// Prelude macros that an import or a local macro definition replaces.
-    shadowed: RustPreludeMacros,
-    /// Prelude macros that crate-root `extern crate` items replace in every file.
-    crate_shadowed: RustPreludeMacros,
+    pub(in crate::static_analysis) rows: MacroRows,
+}
+
+/// The prelude macros each item replaces, in the order of the walk.
+#[derive(Debug, Clone, Default)]
+pub(in crate::static_analysis) struct MacroRows {
+    /// By an import or a local macro definition.
+    shadowed: Vec<RustPreludeMacros>,
+    /// By a crate-root `extern crate` item, in every file.
+    crate_shadowed: Vec<RustPreludeMacros>,
+}
+
+crate::extract::row_lists! {
+    MacroRows { shadowed, crate_shadowed } values {}
+}
+
+impl MacroRows {
+    pub(in crate::static_analysis) fn retained_bytes(&self) -> usize {
+        vector_capacity(&self.shadowed) + vector_capacity(&self.crate_shadowed)
+    }
 }
 
 impl Macros<'_> {
@@ -29,28 +46,36 @@ impl Macros<'_> {
     /// definitions are tracked separately. Macros that reach the file from other files
     /// of its crate are decided by the crate analysis, which reads `crate_shadowed`.
     pub(super) fn shadow(&mut self, name: &str) {
-        self.shadowed.insert(RustPreludeMacros::named(name));
+        let named = RustPreludeMacros::named(name);
+        if named != RustPreludeMacros::NONE {
+            self.rows.shadowed.push(named);
+        }
     }
 
     /// Records an import that can replace any prelude macro.
     pub(super) fn shadow_all(&mut self) {
-        self.shadowed = RustPreludeMacros::ALL;
+        self.rows.shadowed.push(RustPreludeMacros::ALL);
     }
 
     /// Records a crate-root `extern crate` item that can replace any prelude macro in
     /// every file of the crate.
     pub(super) fn shadow_crate(&mut self) {
         self.shadow_all();
-        self.crate_shadowed = RustPreludeMacros::ALL;
+        self.rows.crate_shadowed.push(RustPreludeMacros::ALL);
     }
 
     pub(in crate::static_analysis) fn shadowed(&self) -> RustPreludeMacros {
-        self.shadowed
+        union(&self.rows.shadowed)
     }
 
     pub(in crate::static_analysis) fn crate_shadowed(&self) -> RustPreludeMacros {
-        self.crate_shadowed
+        union(&self.rows.crate_shadowed)
     }
+}
+
+fn union(sets: &[RustPreludeMacros]) -> RustPreludeMacros {
+    sets.iter()
+        .fold(RustPreludeMacros::NONE, |all, set| all.union(*set))
 }
 
 struct Definition {
@@ -161,6 +186,15 @@ impl Kinds {
             None
         }
     }
+}
+
+/// Whether the file defines a macro outside its other items that can bind its argument. Such
+/// a definition adds bindings to the functions behind it.
+pub(crate) fn holds_binding_macro(root: Node<'_>, source: &str) -> bool {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor).any(|item| {
+        item.kind_id() == K::MacroDefinition.id() && simple_binding(item, source).is_some()
+    })
 }
 
 /// A single ident argument is bound by an unconditional let in the expansion.

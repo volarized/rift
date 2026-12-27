@@ -20,6 +20,7 @@ use rift_syntax::{
 use super::javascript::{AssignedMemberSite, ImportKind, MemberMode, ModuleMode, js_binding};
 use super::javascript_exports::{self, is_declaration_file, matches_export_form};
 use super::javascript_parameters::ParameterReads;
+use super::replay::module_name;
 use super::{Binding, File, Index, StaticOccurrence, StaticResolution, Target, Work};
 use crate::analyzer::module::typescript::Loader;
 
@@ -987,7 +988,7 @@ impl<'source> Index<'source> {
                     return None;
                 };
                 resolver.resolve_file(
-                    self.files.get(imported.path.as_str())?,
+                    self.files.place(imported.path.as_str())?,
                     member.trim(),
                     super::javascript::ModuleMode::Esm,
                     role,
@@ -1002,7 +1003,7 @@ impl<'source> Index<'source> {
         self.javascript_module_occurrence(
             file,
             range,
-            self.files.get(imported.path.as_str())?,
+            self.files.place(imported.path.as_str())?,
             role,
             work,
         )
@@ -1044,7 +1045,7 @@ impl<'source> Index<'source> {
             let Some(target_path) = alias.module_target.as_deref() else {
                 continue;
             };
-            let Some(imported) = self.files.get(target_path) else {
+            let Some(imported) = self.files.place(target_path) else {
                 continue;
             };
             let mut occurrence = self.javascript_module_occurrence(
@@ -1208,7 +1209,7 @@ impl<'source> Index<'source> {
     }
 
     pub(super) fn javascript_identity(&self, target: Target<'source>) -> Option<SymbolAddress> {
-        let file = self.files.get(target.file.path.as_str())?;
+        let file = self.files.of(target)?;
         let range = target.symbol.name_range.unwrap_or(target.symbol.item_range);
         match self
             .occurrence(file, range, range, ReferenceRole::Unknown, target)?
@@ -1220,6 +1221,16 @@ impl<'source> Index<'source> {
     }
 
     pub(super) fn javascript_module_identity(
+        &self,
+        file: &File<'source>,
+        work: &mut Work,
+    ) -> Option<SymbolAddress> {
+        module_name(file.document.path.as_str(), || {
+            self.javascript_named_module(file, work)
+        })
+    }
+
+    fn javascript_named_module(
         &self,
         file: &File<'source>,
         work: &mut Work,
@@ -1544,7 +1555,7 @@ impl<'source> Index<'source> {
             && loader == Loader::Module
         {
             let imported = javascript_exports::javascript_esm_extension(&path)
-                .then(|| self.files.get(&path))
+                .then(|| self.files.place(&path))
                 .flatten()?;
             imported.document.placement.logical_identity(".")?;
             return Some(imported);
@@ -1564,7 +1575,7 @@ impl<'source> Index<'source> {
             )
             .or_else(|| {
                 (loader == Loader::Module && javascript_exports::module_extension(&path))
-                    .then(|| self.files.get(&path))
+                    .then(|| self.files.place(&path))
                     .flatten()
             })
         } else {

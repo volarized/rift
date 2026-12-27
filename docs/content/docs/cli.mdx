@@ -18,15 +18,16 @@ lines; their outcome output keeps its existing format.
 
 <CliCommand path="config set" />
 
-Changes to `[server]`, `[logs]` and `[providers.history]` restart the running server so that it
-reads the new value.
+Changes to `server.num_workers`, `server.port`, `server.port_range`, `[logs]` and
+`[providers.history]` restart the running server so that it reads the new value. The running
+server applies the other `[server]` keys, such as `server.workspaces`, without a restart.
 The search database, ranking and compiled pattern settings also require a restart; the
 [configuration reference](/docs/developer/configuration#applying-changes) lists these keys.
 The restart stops reads in progress. Add `--no-restart` to write the file and restart later
 with `rift server restart`:
 
 ```sh
-rift config set server.workspaces 19 --no-restart
+rift config set server.num_workers 8 --no-restart
 ```
 
 When the running server cannot be asked to keep its settings, `--no-restart` writes nothing

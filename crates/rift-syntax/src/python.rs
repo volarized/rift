@@ -57,6 +57,8 @@ pub use text::{
 };
 mod variable_scopes;
 
+pub(crate) use overload::OverloadNames;
+
 pub(crate) use assignment_expressions::{
     KIND as ASSIGNMENT_EXPRESSION_BINDING_KIND, direct_owner as direct_assignment_expression_owner,
 };
@@ -1400,6 +1402,15 @@ impl GrammarRules for PythonRules {
     fn qualification_separator(&self) -> &'static str {
         SCOPE_QUALIFICATION_SEPARATOR
     }
+
+    fn walk_context(&self) -> Option<extract::WalkContext> {
+        Some(extract::WalkContext::Python(self.overloads.names()))
+    }
+
+    /// Documentation and overload families, which join statements, are read after the walk.
+    fn closes_block(&self, _statement: Node<'_>) -> bool {
+        true
+    }
 }
 
 /// Bounded Tree-sitter Python fact provider.
@@ -1445,11 +1456,11 @@ impl PythonSyntaxProvider {
         &self,
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
-        held: Option<&mut crate::HeldTree>,
+        mut held: Option<&mut crate::HeldTree>,
     ) -> Result<SyntaxDocument, RiftError> {
         limits.admit_source(source)?;
         let mut parser = python_parser()?;
-        let tree = crate::held_tree::parse(&mut parser, source.text, held)
+        let tree = crate::held_tree::parse(&mut parser, source.text, held.as_deref_mut())
             .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
         let mut rules = PythonRules {
             kinds: python_kinds(),
@@ -1466,15 +1477,16 @@ impl PythonSyntaxProvider {
             assigned_docs: BTreeMap::new(),
         };
         rules.assigned_docs = assigned_docs(&rules, tree.root_node(), source.text)?;
-        let mut capture = crate::static_analysis::Capture::for_edge_python(source.text);
-        let (syntax_elements, mut symbols, mut export_bindings) = extract::extract_with_capture(
-            tree.root_node(),
+        let walk = extract::Walk {
+            root: tree.root_node(),
             source,
             limits,
-            &self.language,
-            &rules,
-            Some(&mut capture),
-        )?;
+            language: &self.language,
+            rules: &rules,
+        };
+        let capture = || crate::static_analysis::Capture::for_edge_python(source.text);
+        let ((syntax_elements, mut symbols, mut export_bindings), capture, _) =
+            extract::extract_held(walk, capture, held)?;
         if let Some(module) = symbols
             .first_mut()
             .filter(|symbol| symbol.kind == MODULE_KIND)

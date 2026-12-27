@@ -15,7 +15,7 @@ use super::receiver_depth::{ReceiverDepth, ReceiverLookup};
 use super::receivers::{ArgumentSite, split_references};
 use super::{
     Namespace, Namespaces, ReadCrate, TableName, inherent_member, is_type_binding,
-    is_value_binding, path_segments, record_declarations, replaced_item_use, same_declaration,
+    is_value_binding, path_segments, record_declaration, replaced_item_use, same_declaration,
 };
 use crate::ModulePlacementInput;
 use crate::analyzer::module::RustConfigurations;
@@ -1190,7 +1190,7 @@ impl<'source> Namespaces<'source> {
         if !callee.symbol.kinds.contains(&SymbolKind::Callable) {
             return None;
         }
-        record_declarations(callee.file.path.as_str());
+        record_declaration(callee);
         let facts = callee.file.facts.static_facts()?;
         let text = |range: ByteRange| source_text(callee.file.source, range);
         let parameters = callee_parameters(callee, member)?;
@@ -1269,8 +1269,7 @@ impl<'source> Namespaces<'source> {
         };
         let mut path = self.key_path(self.field_owner(owner))?;
         path.push(RustStdName::Clone.as_str().to_owned());
-        (!self.methods.contains_key(&path) && !self.members.contains_key(&path))
-            .then_some((owner, declared))
+        (!self.has_method(&path) && !self.has_member(&path)).then_some((owner, declared))
     }
 
     /// The function-pointer field a parenthesized callee reads, with the crate that
@@ -1396,7 +1395,7 @@ impl<'source> Namespaces<'source> {
         let owner = self.edge_type_target(file, edge.target, work)?;
         let mut path = self.key_path(owner)?;
         path.push(symbol.name.clone());
-        self.members.get(&path).copied().flatten()
+        self.member_at(&path)
     }
 }
 
@@ -1541,7 +1540,7 @@ pub(super) fn callee_parameters(
     callee: Target<'_>,
     member: bool,
 ) -> Option<Vec<&rift_syntax::StaticBinding>> {
-    record_declarations(callee.file.path.as_str());
+    record_declaration(callee);
     let facts = callee.file.facts.static_facts()?;
     let body = callee.symbol.body_range?;
     let mut parameters = facts
