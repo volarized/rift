@@ -385,7 +385,7 @@ impl<'source> Index<'source> {
             if let Some(class) = self.python_alias_class(target) {
                 return work.python_lookup(|_| Some(class));
             }
-            let file = self.files.get(target.file.path.as_str())?;
+            let file = self.files.declaring(target)?;
             let StaticBindingKind::PythonAlias { value } = *file.python_values.get(&name.end)?
             else {
                 return None;
@@ -469,7 +469,7 @@ impl<'source> Index<'source> {
                 Value::Module(name) => match self
                     .python
                     .module_path(&name)
-                    .and_then(|path| self.files.get(path))
+                    .and_then(|path| self.files.names(path))
                 {
                     Some(file) => self.export_value(file, member, work)?,
                     None => self.module_value(&format!("{name}.{member}"))?,
@@ -551,7 +551,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let name = written_module(file, file.text(module)?)?;
-        let written = self.files.get(self.python.module_path(&name)?)?;
+        let written = self.files.names(self.python.module_path(&name)?)?;
         if self
             .python
             .same_module(terminal.file.path.as_str(), written.document.path.as_str())
@@ -625,7 +625,7 @@ impl<'source> Index<'source> {
             return None;
         }
         let name = written_module(file, text)?;
-        let written = self.files.get(self.python.module_path(&name)?)?;
+        let written = self.files.names(self.python.module_path(&name)?)?;
         let target = written.qualified_target(".")?;
         if site.terminal.symbol.kind == "module" && site.terminal.file.path == target.file.path {
             return None;
@@ -651,7 +651,7 @@ impl<'source> Index<'source> {
             Value::Instance(_) => None,
             Value::Module(name) => self
                 .files
-                .get(self.python.module_path(&name)?)?
+                .names(self.python.module_path(&name)?)?
                 .qualified_target("."),
         }
     }
@@ -729,7 +729,7 @@ impl<'source> Index<'source> {
                 if let Some(export) = export {
                     let exported = file.text(export)?;
                     if let Some(path) = self.python.module_path(&name) {
-                        self.export_value(self.files.get(path)?, exported, work)
+                        self.export_value(self.files.names(path)?, exported, work)
                     } else {
                         self.module_value(&format!("{name}.{exported}"))
                     }
@@ -785,7 +785,7 @@ impl<'source> Index<'source> {
         if self.python.writes_to(name) {
             return None;
         }
-        let file = self.files.get(path)?;
+        let file = self.files.names(path)?;
         let bindings = file.by_name.get(name)?.iter().copied();
         let root = bindings.filter(|binding| file.python_module_binding(binding));
         let binding = self.python_binding_group(file, root, work)?;
@@ -803,7 +803,7 @@ impl<'source> Index<'source> {
         if self.python.same_module(target, path) && exported == name {
             return None;
         }
-        let target = self.python_export_file(self.files.get(target)?, exported, work)?;
+        let target = self.python_export_file(self.files.names(target)?, exported, work)?;
         Some((target.document.path.as_str(), exported))
     }
 
@@ -841,7 +841,7 @@ impl<'source> Index<'source> {
                 return Some(implementation);
             }
         }
-        self.files.get(stub)
+        self.files.names(stub)
     }
 
     fn export_value<'index>(
@@ -852,7 +852,7 @@ impl<'source> Index<'source> {
     ) -> Option<Value<'source>> {
         file = self.python_export_file(file, name, work)?;
         let (path, imported) = self.python.follow(file.document.path.as_str(), name)?;
-        file = self.files.get(path)?;
+        file = self.files.names(path)?;
         name = imported;
         let mut visited = BTreeSet::new();
         loop {
@@ -908,7 +908,7 @@ impl<'source> Index<'source> {
                         return self.module_value(&format!("{module}.{exported}"));
                     }
                     name = exported;
-                    file = self.python_export_file(self.files.get(path)?, name, work)?;
+                    file = self.python_export_file(self.files.names(path)?, name, work)?;
                 }
                 StaticBindingKind::PythonModule { module } => {
                     return self.module_value(file.text(module)?.split('.').next()?);
@@ -1063,11 +1063,8 @@ impl<'source> Index<'source> {
                     end <= binding.name.start
                         && binding.name.end <= position
                         && match binding.kind {
-                            // An assignment with a value extends past its annotation.
                             StaticBindingKind::PythonAnnotation { annotation } => {
-                                file.target_at(binding.name).is_some_and(|target| {
-                                    annotation.end < target.symbol.item_range.end
-                                })
+                                file.python_annotated_value(binding, annotation)
                             }
                             _ => true,
                         }
@@ -1093,7 +1090,7 @@ impl<'source> Index<'source> {
         // A star import can bind the `isinstance` a guard reads.
         let guard = matches!(selected.kind, StaticBindingKind::PythonGuard { .. });
         (selected.available_from <= position
-            && file.python_guard_available(selected, position)
+            && file.python_guard_available(selected, position, work)
             && (!guard
                 || matches!(
                     self.python_star(file, PythonBuiltin::Isinstance.as_str(), position, work),
@@ -1112,6 +1109,7 @@ impl File<'_> {
         position: u64,
         work: &mut Work,
     ) -> Option<u64> {
+        self.by_name.record(name);
         let deletions = self.python_deletions.get(&(name, scope.range))?;
         let end = position.checked_add(1)?;
         let callable = self.enclosing_callable(ByteRange {
@@ -1297,7 +1295,50 @@ impl File<'_> {
             .is_some_and(|(_, &end)| position < end)
     }
 
-    pub(super) fn python_guard_available(&self, selected: &StaticBinding, position: u64) -> bool {
+    /// Whether an annotated name is assigned as well: an assignment with a value extends past
+    /// its annotation.
+    fn python_annotated_value(&self, binding: &StaticBinding, annotation: ByteRange) -> bool {
+        self.target_at(binding.name)
+            .is_some_and(|target| annotation.end < target.symbol.item_range.end)
+    }
+
+    /// Whether `name` is one variable at both positions, through `global` and `nonlocal`.
+    /// Where nothing tells, it is.
+    fn python_same_variable(
+        &self,
+        name: &str,
+        (first, second): (ByteRange, ByteRange),
+        work: &mut Work,
+    ) -> bool {
+        let mut scope = |around: ByteRange| {
+            let bindings = self
+                .bindings_around(name, around)
+                .filter(|binding| !matches!(binding.kind, StaticBindingKind::PythonGuard { .. }))
+                .collect::<Vec<_>>();
+            self.python_scope(&bindings, around.start, work)
+        };
+        match (scope(first), scope(second)) {
+            (ScopeLookup::Found(first), ScopeLookup::Found(second)) => first.scope == second.scope,
+            (ScopeLookup::Found(_), ScopeLookup::Missing)
+            | (ScopeLookup::Missing, ScopeLookup::Found(_)) => false,
+            (ScopeLookup::Missing, ScopeLookup::Missing)
+            | (ScopeLookup::Blocked, _)
+            | (_, ScopeLookup::Blocked) => true,
+        }
+    }
+
+    /// Whether a name still holds at `position` what the `isinstance` check `selected` found.
+    ///
+    /// A binding between the two ends that when it binds the same variable. One in the scope
+    /// of the read does. A comprehension, a lambda, a class body or an inner function binds a
+    /// variable of its own, unless it declares the name `global` or `nonlocal`. The check
+    /// itself is of a plain name, so a write to a member of its value rebinds nothing.
+    pub(super) fn python_guard_available(
+        &self,
+        selected: &StaticBinding,
+        position: u64,
+        work: &mut Work,
+    ) -> bool {
         if !matches!(selected.kind, StaticBindingKind::PythonGuard { .. }) {
             return true;
         }
@@ -1325,10 +1366,37 @@ impl File<'_> {
         let Some(name) = self.text(selected.name) else {
             return false;
         };
-        self.by_name.get(name).into_iter().flatten().all(|binding| {
-            let later =
-                binding.name.start >= selected.available_from && binding.name.start < position;
-            !later
-        })
+        for binding in self.by_name.get(name).into_iter().flatten() {
+            work.charge();
+            if binding.name.start < selected.available_from || binding.name.start >= position {
+                continue;
+            }
+            let rebinds = match binding.kind {
+                StaticBindingKind::PythonGlobal | StaticBindingKind::PythonNonlocal => {
+                    self.python_same_variable(name, (binding.name, selected.name), work)
+                }
+                StaticBindingKind::PythonAnnotation { annotation }
+                    if !self.python_annotated_value(binding, annotation) =>
+                {
+                    false
+                }
+                _ => {
+                    binding.scope.contains(position)
+                        && !self.python_evaluated_outside(binding.scope, position)
+                }
+            };
+            if rebinds {
+                return false;
+            }
+        }
+        let Some(function) = self.enclosing_callable(selected.name) else {
+            return true;
+        };
+        let scope = Scope {
+            range: function.symbol.item_range,
+            module: false,
+        };
+        self.python_deletion_before(name, scope, position, work)
+            .is_none_or(|end| end < selected.name.start)
     }
 }

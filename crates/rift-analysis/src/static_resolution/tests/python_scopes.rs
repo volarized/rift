@@ -123,6 +123,87 @@ fn test_python_deleted_receivers_stop_at_the_deletion() {
     }
 }
 
+/// Between an `isinstance` check and a call on the checked name. Python was asked for each.
+#[test]
+fn test_python_checked_receivers_end_at_a_binding_of_the_same_variable() {
+    let checked = |between: &str| {
+        let source = format!(
+            "class A:\n    def m(self): pass\ndef f(value, rows):\n    \
+             if not isinstance(value, A): return\n{between}    value.m()\n"
+        );
+        called(&source)
+    };
+    for between in [
+        "    [value for value in rows]\n",
+        "    {value: value for value in rows}\n",
+        "    any(value for value in rows)\n",
+        "    lambda value: value\n",
+        "    lambda: (value := rows)\n",
+        "    def g(): value = rows\n",
+        "    def g(value): return value\n",
+        "    def g():\n        value = rows\n        del value\n",
+        "    def g():\n        global value\n        value = rows\n",
+        "    def g():\n        value = rows\n        def i():\n            nonlocal value\n            value = 1\n",
+        "    class G: value = rows\n",
+        "    match rows:\n        case A(value=other): pass\n",
+        "    if rows:\n        del value\n        return\n",
+        "    value: object\n",
+        "    value.other = rows\n",
+    ] {
+        assert_eq!(checked(between), ["f -> A/m"], "{between}");
+    }
+    for between in [
+        "    [(value := row) for row in rows]\n",
+        "    [[(value := row) for row in rows] for _ in rows]\n",
+        "    if (value := rows): pass\n",
+        "    def g():\n        nonlocal value\n        value = rows\n",
+        "    class G:\n        nonlocal value\n        value = rows\n",
+        "    try: pass\n    except ValueError as value: pass\n",
+        "    for value in rows: pass\n",
+        "    with rows as value: pass\n",
+        "    match rows:\n        case value: pass\n",
+        "    match rows:\n        case [*value]: pass\n",
+        "    match rows:\n        case int() as value: pass\n",
+        "    del value\n",
+        "    import other as value\n",
+        "    value: object = rows\n",
+        "    value = rows\n",
+    ] {
+        assert_eq!(checked(between), Vec::<String>::new(), "{between}");
+    }
+}
+
+/// The first iterable of a comprehension and the defaults of a lambda read the checked name,
+/// and what they stand in binds one of its own.
+#[test]
+fn test_python_checked_receivers_are_read_beside_a_scope_of_the_same_name() {
+    for read in [
+        "[value for value in value.m()]",
+        "lambda value=value.m(): value",
+    ] {
+        let source = format!(
+            "class A:\n    def m(self): pass\ndef f(value):\n    \
+             if not isinstance(value, A): return\n    {read}\n"
+        );
+        assert_eq!(called(&source), ["f -> A/m"], "{read}");
+    }
+}
+
+/// A module variable that a function between the check and the call can rebind.
+#[test]
+fn test_python_checked_module_names_end_at_a_global_binding() {
+    for (body, expected) in [
+        ("    global value\n    value = 1\n", vec![]),
+        ("    value = 1\n", vec![" -> A/m"]),
+    ] {
+        let source = format!(
+            "class A:\n    def m(self): pass\nvalue = unknown()\nif not isinstance(value, A):\n    \
+             raise ValueError\ndef g():\n{body}value.m()\n"
+        );
+        assert_eq!(called(&source), expected, "{body}");
+    }
+}
+
 #[test]
 fn test_python_redirected_names_follow_local_deletions() {
     for (body, expected) in [

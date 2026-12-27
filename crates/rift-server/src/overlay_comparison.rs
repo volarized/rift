@@ -5,12 +5,13 @@
 //! read that differ, not the first alone. A long list is divided among several tests, see
 //! [`Part`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use rift_core::ProjectPath;
-use rift_index::{LexicalIndexLimits, LexicalStamp, ProviderClaims};
+use rift_core::{ProjectPath, SourceVisibility};
+use rift_index::repository_generation::RepositoryLexicalBounds;
+use rift_index::{LexicalIndexLimits, LexicalStamp, ProviderClaims, WorkspaceRevision};
 use rift_protocol::configuration::RankingConfiguration;
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::mcp_edges::EdgesInclude;
@@ -18,7 +19,9 @@ use rift_protocol::mcp_flows::FlowsToolParams;
 use rift_protocol::read::{SearchParams, TraversalDirection};
 use rift_protocol::symbol_read::SymbolCandidatesParams;
 use rift_provider::NormalizedTarget;
-use rift_ranking::{BodyTerms, ParsedQuery, QueryPhase, RankingInput, RankingWeights};
+use rift_ranking::{
+    BodyTerms, FileRowFrequencies, ParsedQuery, QueryPhase, RankingInput, RankingWeights,
+};
 use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::{Value, json};
 
@@ -52,7 +55,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// One of the tests a comparison is divided into. It makes every edit before its own ones too,
 /// so each publication follows the ones it follows in the undivided comparison, and every name
-/// declared before is searched. It compares its own edits alone.
+/// declared before is searched. It compares its own edits alone. [`compare_large_edits`] makes
+/// fewer of the edits before.
 #[derive(Clone, Copy)]
 struct Part {
     position: u32,
@@ -115,6 +119,14 @@ impl Part {
         parts.expect("a part can hold every edit")[index(self.position)].clone()
     }
 
+    /// The positions this part compares of `count` edits when it does not make every edit
+    /// before them: as many as any other part, give or take one.
+    fn compared_evenly(self, count: usize) -> Range<usize> {
+        let part = |part: u32| usize::try_from(part).expect("a tree has few parts");
+        let start = |position: u32| count * part(position) / part(self.of);
+        start(self.position)..start(self.position + 1)
+    }
+
     fn is_last(self) -> bool {
         self.position + 1 == self.of
     }
@@ -138,6 +150,8 @@ fn the_parts_of_a_comparison_share_out_every_edit() {
                 let compared = shares.into_iter().flatten();
                 assert!(compared.eq(0..count), "{count} edits in {of} parts");
             }
+            let compared = parts.flat_map(|part| part.compared_evenly(count));
+            assert!(compared.eq(0..count), "{count} edits in {of} even parts");
         }
     }
 }
@@ -1543,12 +1557,126 @@ const RUST_REEXPORTS: Language = Language {
     ],
 };
 
+/// A file whose rows read alike. Each edit moves, copies or renames one, or changes a part of
+/// it that its words do not show.
+const PYTHON_LIKE_ROWS: Language = Language {
+    files: &[
+        (
+            "rows.py",
+            "def first():\n    \"\"\"A note.\"\"\"\n    return 1\n\n\ndef twin():\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n",
+        ),
+        ("other.py", "def last():\n    return first\n"),
+    ],
+    flow: ("kept", "last"),
+    edits: &[
+        (
+            "lines above every row",
+            &[(
+                "rows.py",
+                Some(
+                    "# one\n\n# two\n\ndef first():\n    \"\"\"A note.\"\"\"\n    return 1\n\n\ndef twin():\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n",
+                ),
+            )],
+        ),
+        (
+            "one of two equal functions removed",
+            &[(
+                "rows.py",
+                Some(
+                    "def first():\n    \"\"\"A note.\"\"\"\n    return 1\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n",
+                ),
+            )],
+        ),
+        (
+            "a third equal function above the others",
+            &[(
+                "rows.py",
+                Some(
+                    "def twin():\n    return 2\n\n\ndef first():\n    \"\"\"A note.\"\"\"\n    return 1\n\n\ndef twin():\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n",
+                ),
+            )],
+        ),
+        (
+            "a function moved to the end",
+            &[(
+                "rows.py",
+                Some(
+                    "def twin():\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n\n\ndef first():\n    \"\"\"A note.\"\"\"\n    return 1\n",
+                ),
+            )],
+        ),
+        (
+            "a function that becomes a class",
+            &[(
+                "rows.py",
+                Some(
+                    "class first():\n    \"\"\"A note.\"\"\"\n    size = 1\n\n\ndef twin():\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n",
+                ),
+            )],
+        ),
+        (
+            "a method moved out of its class",
+            &[(
+                "rows.py",
+                Some(
+                    "def first():\n    \"\"\"A note.\"\"\"\n    return 1\n\n\ndef twin():\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    pass\n\n\ndef kept(self):\n    return 3\n",
+                ),
+            )],
+        ),
+        (
+            "a documentation that moves to the next function",
+            &[(
+                "rows.py",
+                Some(
+                    "def first():\n    return 1\n\n\ndef twin():\n    \"\"\"A note.\"\"\"\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n",
+                ),
+            )],
+        ),
+        (
+            "a function moved to another file",
+            &[
+                (
+                    "rows.py",
+                    Some(
+                        "def twin():\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n",
+                    ),
+                ),
+                (
+                    "other.py",
+                    Some(
+                        "def last():\n    return first\n\n\ndef first():\n    \"\"\"A note.\"\"\"\n    return 1\n",
+                    ),
+                ),
+            ],
+        ),
+        (
+            "two files that trade their texts",
+            &[
+                ("rows.py", Some("def last():\n    return first\n")),
+                (
+                    "other.py",
+                    Some(
+                        "def first():\n    \"\"\"A note.\"\"\"\n    return 1\n\n\ndef twin():\n    return 2\n\n\ndef twin():\n    return 2\n\n\nclass Holder:\n    def kept(self):\n        return 3\n",
+                    ),
+                ),
+            ],
+        ),
+        (
+            "a file under another name",
+            &[
+                ("other.py", None),
+                ("later.py", Some("def last():\n    return first\n")),
+            ],
+        ),
+    ],
+};
+
 /// Words every tree holds in a page, whichever edit it had: a search for them that finds
 /// nothing compares nothing.
 const HELD: &[&str] = &["harbour", "lantern"];
 
-/// The search store one checkout keeps for itself, filled and asked as a server does. The
-/// store the checkouts of a repository share is another one and is not compared here.
+/// The search store one checkout keeps for itself, filled and asked as a server without a Git
+/// repository does. [`share`] writes the store the checkouts of a repository share.
 struct Searches {
     store: SearchIndex,
     runtime: tokio::runtime::Runtime,
@@ -1583,50 +1711,26 @@ impl Searches {
     /// Writes the documents `edits` moved, those of files that are read otherwise since
     /// included, and leaves every other row as an earlier publication wrote it.
     fn apply(&self, service: &ReadService, edits: &[Edit]) -> TestResult {
-        let mut paths = service
-            .index()
-            .lexical_projection_changes()
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        for (path, _) in edits {
-            paths.insert(ProjectPath::new(*path)?);
-        }
-        let change = service.lexical_change_for(&paths);
+        let change = service.lexical_change_for(&moved_paths(service, edits)?);
         let stamp = LexicalStamp::published(service.tree_revision(), "");
         Ok(self
             .runtime
             .block_on(self.store.apply_lexical(&change, &stamp))?)
     }
 
-    /// The whole answer of a search for each of `queries`, its hits in the order a caller
-    /// reads them, and the stored rows it was made of. A search leaves out the rows whose
-    /// declaration the tree lost, so the answer alone does not tell that a store kept one.
-    /// The revision is left out: it counts builds.
+    /// What [`searched`] answers for each of `queries`.
     fn rows(&self, service: &ReadService, queries: &BTreeSet<String>) -> TestResult<Vec<String>> {
         queries
             .iter()
             .map(|query| {
-                let params: SearchParams =
-                    serde_json::from_value(json!({"query": query, "max_results": 1000}))?;
-                let (stored, rows) = self.runtime.block_on(self.answer(service, query))?;
-                let found = service.search(&params, &stored)?;
-                if HELD.contains(&query.as_str()) && found.results.is_empty() {
-                    return Err(format!("a search for {query} finds no page").into());
-                }
-                let answer = serde_json::to_string(&found)?;
-                let answer = answer.replace(service.tree_revision(), "served");
-                Ok(format!("{query}: {answer} of the rows {rows:?}"))
+                let stored = self.runtime.block_on(self.stored(service, query))?;
+                searched(service, query, stored)
             })
             .collect()
     }
 
-    /// What the store answers for `query`, and the identities of its rows, best first.
-    async fn answer(
-        &self,
-        service: &ReadService,
-        query: &str,
-    ) -> TestResult<(StoreAnswer, Vec<String>)> {
+    /// The rows the store ranks for `query`.
+    async fn stored(&self, service: &ReadService, query: &str) -> TestResult<Stored> {
         let query = ParsedQuery::parse(query)?;
         let precise = self.phase(service, &query, QueryPhase::Precise).await?;
         let broad = if query.has_broad_phase() {
@@ -1634,12 +1738,6 @@ impl Searches {
         } else {
             Vec::new()
         };
-        let rows = precise
-            .iter()
-            .chain(&broad)
-            .flat_map(rift_ranking::RankingInput::order)
-            .map(|ranked| ranked.identity().as_str().to_owned())
-            .collect();
         let terms = BodyTerms::of(&query);
         let RevisionScoped::Matched(frequencies) = self
             .store
@@ -1648,10 +1746,11 @@ impl Searches {
         else {
             return Err("the store holds the published revision".into());
         };
-        let shares = RankingConfiguration::default();
-        let weights = RankingWeights::new(shares.identifier_weight, shares.lexical_weight, 0.0)?;
-        let answer = StoreAnswer::new(precise, broad, weights).with_file_rows(Some(frequencies));
-        Ok((answer, rows))
+        Ok(Stored {
+            precise,
+            broad,
+            frequencies,
+        })
     }
 
     async fn phase(
@@ -1674,6 +1773,211 @@ impl Searches {
     fn close(self) -> TestResult {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         Ok(self.runtime.block_on(self.store.shutdown(deadline))?)
+    }
+}
+
+/// What a store holds for one query: the ranking of each phase, and in how many file rows the
+/// words of the query stand.
+struct Stored {
+    precise: Vec<RankingInput>,
+    broad: Vec<RankingInput>,
+    frequencies: FileRowFrequencies,
+}
+
+/// The whole answer of a search of `service` for `query`, its hits in the order a caller reads
+/// them, and the stored rows it was made of. A search leaves out the rows whose declaration the
+/// tree lost, so the answer alone does not tell that a store kept one. The revision is left
+/// out: it counts builds.
+fn searched(service: &ReadService, query: &str, stored: Stored) -> TestResult<String> {
+    let rows = stored
+        .precise
+        .iter()
+        .chain(&stored.broad)
+        .flat_map(rift_ranking::RankingInput::order)
+        .map(|ranked| ranked.identity().as_str().to_owned())
+        .collect::<Vec<_>>();
+    let shares = RankingConfiguration::default();
+    let weights = RankingWeights::new(shares.identifier_weight, shares.lexical_weight, 0.0)?;
+    let answer = StoreAnswer::new(stored.precise, stored.broad, weights)
+        .with_file_rows(Some(stored.frequencies));
+    let params: SearchParams =
+        serde_json::from_value(json!({"query": query, "max_results": 1000}))?;
+    let found = service.search(&params, &answer)?;
+    if HELD.contains(&query) && found.results.is_empty() {
+        return Err(format!("a search for {query} finds no page").into());
+    }
+    let found = serde_json::to_string(&found)?.replace(service.tree_revision(), "served");
+    Ok(format!("{query}: {found} of the rows {rows:?}"))
+}
+
+/// The paths of `edits`, and those of the files `service` reads otherwise since.
+fn moved_paths(service: &ReadService, edits: &[Edit]) -> TestResult<BTreeSet<ProjectPath>> {
+    let mut paths = service
+        .index()
+        .lexical_projection_changes()
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for (path, _) in edits {
+        paths.insert(ProjectPath::new(*path)?);
+    }
+    Ok(paths)
+}
+
+/// The policy the publications of a checkout are written under one after the other.
+const KEPT: &str = "followed";
+
+/// The policy a whole build of each edited tree is written under. The store keeps the rows of
+/// two policies apart, so no read of one meets a row of the other. Both checkouts are compared
+/// with the build of the tree they have after the same edit, see
+/// [`compare_builds`].
+const BUILT: &str = "built";
+
+/// The policy a whole build of the unedited tree is written under. Nothing replaces it there,
+/// so one build answers whenever the edits are taken back.
+const UNEDITED: &str = "unedited";
+
+/// Writes `service` under `policy` in the store the checkouts of its repository share, which a
+/// server of a Git repository ranks from. `moved` names the revision written before and the
+/// paths that moved since. A whole build writes every file again.
+fn share(
+    service: &ReadService,
+    policy: &str,
+    moved: Option<(&WorkspaceRevision, &BTreeSet<ProjectPath>)>,
+) -> TestResult {
+    let bounds = RepositoryLexicalBounds {
+        unit_bytes_max: usize::try_from(LexicalIndexLimits::default().unit_bytes_max())?,
+    };
+    let written = service.publish_repository_generation(
+        policy,
+        bounds,
+        policy != KEPT,
+        moved,
+        (&SourceVisibility::default(), 1),
+        &|| false,
+    )?;
+    if written {
+        Ok(())
+    } else {
+        Err("a checkout of a repository writes the shared store".into())
+    }
+}
+
+/// What [`searched`] answers for each of `queries` from the shared store.
+fn shared_rows(
+    service: &ReadService,
+    policy: &str,
+    queries: &BTreeSet<String>,
+) -> TestResult<Vec<String>> {
+    let view = service
+        .repository_generation(policy)?
+        .ok_or("the shared store holds the published revision")?;
+    queries
+        .iter()
+        .map(|asked| {
+            let query = ParsedQuery::parse(asked)?;
+            let mut matches = Vec::new();
+            let mut ranked = |phase| -> TestResult<Vec<RankingInput>> {
+                let lexical = view.search_lexical(&query, phase, None)?;
+                matches.push(format!("{phase:?}: {:?}", lexical.matches()));
+                Ok(SearchIndex::rank_with_lexical(&query, lexical).into_inputs())
+            };
+            let stored = Stored {
+                precise: ranked(QueryPhase::Precise)?,
+                broad: if query.has_broad_phase() {
+                    ranked(QueryPhase::Broad)?
+                } else {
+                    Vec::new()
+                },
+                frequencies: view.lexical_frequencies(&BodyTerms::of(&query))?,
+            };
+            let answer = searched(service, asked, stored)?;
+            // Rank, columns, kind and place of each row: an answer shows its order alone.
+            Ok(format!("{answer} stored as {matches:?}"))
+        })
+        .collect()
+}
+
+/// A whole build in the shared store, which the publications of a checkout are compared with.
+struct Built {
+    service: ReadService,
+    policy: &'static str,
+    /// The answer to each query asked so far.
+    rows: BTreeMap<String, String>,
+}
+
+impl Built {
+    fn new(service: ReadService, policy: &'static str) -> TestResult<Self> {
+        share(&service, policy, None)?;
+        Ok(Self {
+            service,
+            policy,
+            rows: BTreeMap::new(),
+        })
+    }
+
+    /// What [`shared_rows`] answers for `queries`. Each query is asked once: neither the build
+    /// nor its rows in the store change.
+    fn rows(&mut self, queries: &BTreeSet<String>) -> TestResult<Vec<String>> {
+        let unasked = queries
+            .iter()
+            .filter(|query| !self.rows.contains_key(*query))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let answered = shared_rows(&self.service, self.policy, &unasked)?;
+        self.rows.extend(unasked.into_iter().zip(answered));
+        Ok(queries
+            .iter()
+            .map(|query| self.rows[query].clone())
+            .collect())
+    }
+}
+
+/// One checkout whose publications are written in the shared store one after the other, each
+/// as the paths that moved since the one before.
+struct Followed {
+    current: ReadService,
+}
+
+impl Followed {
+    fn new(current: ReadService) -> TestResult<Self> {
+        share(&current, KEPT, None)?;
+        Ok(Self { current })
+    }
+
+    /// Takes `next`, the publication after `edits`.
+    fn follow(&mut self, next: ReadService, edits: &[Edit]) -> TestResult {
+        let paths = moved_paths(&next, edits)?;
+        let written = Some((self.current.workspace_revision(), &paths));
+        share(&next, KEPT, written)?;
+        self.current = next;
+        Ok(())
+    }
+
+    /// Takes `next`, the same tree over another base.
+    fn rebase(&mut self, next: ReadService) -> TestResult {
+        share(&next, KEPT, None)?;
+        self.current = next;
+        Ok(())
+    }
+
+    /// The searches of the shared store that differ between this checkout and `whole`, a build
+    /// of the same tree.
+    fn differences(
+        &self,
+        state: &str,
+        whole: &mut Built,
+        queries: &mut Queries,
+    ) -> TestResult<Vec<String>> {
+        queries.learn(&self.current);
+        queries.learn(&whole.service);
+        let followed = shared_rows(&self.current, KEPT, &queries.0)?;
+        let built = whole.rows(&queries.0)?;
+        Ok(differences(
+            state,
+            &[("search of the shared store", followed)],
+            &[("search of the shared store", built)],
+        ))
     }
 }
 
@@ -2017,6 +2321,24 @@ fn without_misnamed_change(language: &Language, differing: &mut Vec<String>) {
     differing.retain(|differs| !differs.starts_with(read));
 }
 
+/// Leaves out the `change` reads of a worktree in a shared store whose committed side a whole
+/// build reads from the compared files alone: a type of another file is named wrongly, and a
+/// template comes without the component that names it.
+fn without_misread_change(language: &Language, differing: &mut Vec<String>) {
+    let edits: &[&str] = if language.files == RUST.files {
+        &["a type of main that loses its implementations"]
+    } else if language.files == ANGULAR.files {
+        &["a changed template", "a removed template"]
+    } else {
+        return;
+    };
+    let reads = edits
+        .iter()
+        .map(|edit| format!("a worktree with {edit}: change\n"));
+    let reads = reads.collect::<Vec<_>>();
+    differing.retain(|differs| !reads.iter().any(|read| differs.starts_with(read)));
+}
+
 /// Compares every read of a worktree and of the main checkout with one whole build of the tree,
 /// which both have after the same edit.
 ///
@@ -2105,6 +2427,99 @@ fn compare(language: &Language, part: Part) -> TestResult {
     Ok(())
 }
 
+/// Compares the searches of the store a main checkout and its worktree share, while the edits
+/// of `language` are made to the worktree and then to the main checkout, and taken back in the
+/// same order. Every publication is built from the one before and writes the paths that moved.
+///
+/// After each edit the checkout that made it is compared with a whole build of its tree, and
+/// so is the other one, whose rows the write must leave alone. The other reads of the worktree
+/// are compared as well, because its index too is built from edit to edit. The edit in the
+/// middle is folded, and both checkouts go on over the fold.
+///
+/// Every edit up to the last one of `part` is made, and the ones of `part` are compared. The last
+/// part also compares the main checkout with every edit taken back.
+fn compare_shared(language: &Language, part: Part) -> TestResult {
+    let count = language.edits.len() + TEXT_EDITS.len();
+    let own = part.compared(count, Some(language.edits.len() / 2));
+    let made = (0..own.end).collect();
+    compare_shared_edits(language, (&made, &own), part.is_last(), Queries::new())
+}
+
+/// Makes the edits at the positions `made` as [`compare_shared`] describes, and compares the
+/// ones of `own` among them. `queries` is what is searched beside the names these edits declare.
+/// The tree after an edit is built whole once for both checkouts, and so is the unedited tree.
+fn compare_shared_edits(
+    language: &Language,
+    (made, own): (&BTreeSet<usize>, &Range<usize>),
+    is_last: bool,
+    mut queries: Queries,
+) -> TestResult {
+    let files = tree_of(language);
+    let checkouts = LinkedWorktree::of(&[("main", files.as_slice())])?;
+    let mut main = Followed::new(checkouts.whole_main()?)?;
+    let over = main.current.workspace_index_handle();
+    let mut worktree = Followed::new(checkouts.overlay_on(over)?)?;
+    let mut unedited = Built::new(checkouts.whole()?, UNEDITED)?;
+    let mut differing = Vec::new();
+    let every = language.edits.iter().chain(TEXT_EDITS).enumerate();
+    for (position, (edit, edits)) in every.filter(|(position, _)| made.contains(position)) {
+        let is_own = own.contains(&position);
+        checkouts.edit(edits)?;
+        worktree.follow(checkouts.edited(&worktree.current)?, edits)?;
+        let mut built = None;
+        if is_own {
+            let whole = checkouts.whole()?;
+            let state = format!("a worktree with {edit}");
+            differing.extend(differences(
+                &state,
+                &answers(&worktree.current, language.flow)?,
+                &answers(&whole, language.flow)?,
+            ));
+            let whole = built.insert(Built::new(whole, BUILT)?);
+            differing.extend(worktree.differences(&state, whole, &mut queries)?);
+            let state = format!("main beside a worktree with {edit}");
+            differing.extend(main.differences(&state, &mut unedited, &mut queries)?);
+        } else {
+            queries.learn(&worktree.current);
+        }
+
+        checkouts.edit_main(edits)?;
+        main.follow(checkouts.edited_main(&main.current)?, edits)?;
+        if let Some(whole) = &mut built {
+            let state = format!("main with {edit}");
+            differing.extend(main.differences(&state, whole, &mut queries)?);
+        } else {
+            queries.learn(&main.current);
+        }
+        let folded = if position == language.edits.len() / 2 {
+            let folded = Arc::new(main.current.index().folded(&|| false)?);
+            worktree.rebase(checkouts.rebased(&worktree.current, &folded)?)?;
+            Some(folded)
+        } else {
+            None
+        };
+
+        checkouts.restore(&files, edits)?;
+        worktree.follow(checkouts.edited(&worktree.current)?, edits)?;
+        if is_own {
+            let state = format!("a worktree beside main with {edit}");
+            differing.extend(worktree.differences(&state, &mut unedited, &mut queries)?);
+        }
+        checkouts.restore_main(&files, edits)?;
+        main.follow(checkouts.edited_main(&main.current)?, edits)?;
+        if let Some(folded) = folded {
+            main.rebase(checkouts.rebased_main(&main.current, &folded)?)?;
+        }
+    }
+    if is_last {
+        let state = "main with every edit taken back";
+        differing.extend(main.differences(state, &mut unedited, &mut queries)?);
+    }
+    without_misread_change(language, &mut differing);
+    assert_none_differ(&differing);
+    Ok(())
+}
+
 /// Asserts that each module of the Rust tree has an edge to the function its file declares.
 /// Its declaration is a line of `src/lib.rs`, whichever layer holds the two files.
 fn assert_modules_hold_their_functions(service: &ReadService, state: &str) -> TestResult {
@@ -2152,6 +2567,88 @@ fn a_module_keeps_its_edges_when_its_file_or_another_is_edited() -> TestResult {
     Ok(())
 }
 
+/// `language` with each Python file followed by comment lines, so that it is a large file.
+/// Every tenth line is a statement, because the parser reads each run of comments again from
+/// every line in it, and its number tells it from the others. The process keeps the texts until
+/// it ends.
+fn with_large_files(language: &Language) -> Language {
+    const LINES: usize = 30_000;
+    const RUN: usize = 10;
+    let large = |path: &str, text: &'static str| -> &'static str {
+        let is_python = std::path::Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension == "py");
+        if is_python {
+            let comments = "# padding\n".repeat(RUN - 1);
+            let runs = (0..LINES / RUN).map(|run| format!("{comments}pass #{run:04}\n"));
+            format!("{text}{}", runs.collect::<Vec<_>>().concat()).leak()
+        } else {
+            text
+        }
+    };
+    let files = language.files.iter();
+    let files = files.map(|(path, text)| (*path, large(path, text)));
+    let edits = language.edits.iter().map(|(name, edits)| {
+        let edits = edits
+            .iter()
+            .map(|(path, text)| (*path, text.map(|text| large(path, text))));
+        (*name, &*edits.collect::<Vec<Edit>>().leak())
+    });
+    Language {
+        files: files.collect::<Vec<_>>().leak(),
+        flow: language.flow,
+        edits: edits.collect::<Vec<_>>().leak(),
+    }
+}
+
+/// As [`compare_shared`], with large files. To make an edit takes long with them, so a part
+/// does not make every edit before its own ones: only the one right before, whose rows must be
+/// gone again when the first own edit is compared, and what [`compare_large_edits`] adds.
+/// [`compare_shared_large_chain`] makes more of them.
+fn compare_shared_large(language: &Language, part: Part) -> TestResult {
+    let own = part.compared_evenly(language.edits.len() + TEXT_EDITS.len());
+    let before = own.start.saturating_sub(1)..own.start;
+    compare_large_edits(language, before, own, part.is_last())
+}
+
+/// Makes several edits of large files one after the other and compares the last one alone, for
+/// what goes wrong only after more than one. The edit a part ends with is the first one of the
+/// next part, so every two neighbouring edits follow each other in one part.
+fn compare_shared_large_chain(language: &Language, part: Part) -> TestResult {
+    let count = language.edits.len() + TEXT_EDITS.len();
+    let before = part.compared_evenly(count - 1);
+    let (last, next) = (before.end, before.end + 1);
+    compare_large_edits(language, before, last..next, part.is_last())
+}
+
+/// Makes the edits of `before` and compares the ones of `own` after them, with large files. The
+/// edit that is folded is made as well when it comes before `own`, because every later
+/// publication lies over the fold. The names the edits left out declare are searched too.
+fn compare_large_edits(
+    language: &Language,
+    before: Range<usize>,
+    own: Range<usize>,
+    is_last: bool,
+) -> TestResult {
+    let folded = Some(language.edits.len() / 2).filter(|at| *at < own.start);
+    let made = before.chain(folded).chain(own.clone());
+    let made = made.collect::<BTreeSet<_>>();
+    let mut queries = Queries::new();
+    if (0..own.start).any(|at| !made.contains(&at)) {
+        // The names are those of the small files: the lines that make them large declare none.
+        let files = tree_of(language);
+        let checkouts = LinkedWorktree::of(&[("main", files.as_slice())])?;
+        let every = language.edits.iter().chain(TEXT_EDITS).enumerate();
+        for (_, (_, edits)) in every.take(own.start).filter(|(at, _)| !made.contains(at)) {
+            checkouts.edit(edits)?;
+            queries.learn(&checkouts.whole()?);
+            checkouts.restore(&files, edits)?;
+        }
+    }
+    let large = with_large_files(language);
+    compare_shared_edits(&large, (&made, &own), is_last, queries)
+}
+
 /// Compares every read of a whole build of the worktree with one of the main checkout, after
 /// each of `edits` is made to both. One whole build stands for the tree of both checkouts in
 /// the comparisons here, so nothing it answers may come from the checkout it was built in.
@@ -2170,6 +2667,13 @@ fn compare_builds(language: &Language, edits: &[(&str, &[Edit])]) -> TestResult 
             &worktree,
             (&fresh, &mut queries),
         )?);
+        let mut worktree = Built::new(worktree, BUILT)?;
+        let mut main = Built::new(main, BUILT)?;
+        differing.extend(differences(
+            edit,
+            &[("search of the shared store", main.rows(&queries.0)?)],
+            &[("search of the shared store", worktree.rows(&queries.0)?)],
+        ));
         checkouts.restore(&files, edits)?;
         checkouts.restore_main(&files, edits)?;
     }
@@ -2187,6 +2691,24 @@ fn compare_every_build(language: &Language, part: Part) -> TestResult {
 in_parts! {
     a_whole_build_answers_the_same_from_either_checkout_after_every_edit:
         compare_every_build(&RUST) in first second third fourth fifth;
+    a_shared_store_follows_the_edits_of_rust_checkouts:
+        compare_shared(&RUST) in first second third fourth fifth;
+    a_shared_store_follows_rust_files_that_follow_an_edit:
+        compare_shared(&RUST_FOLLOWERS) in first second third fourth fifth sixth seventh eighth
+            ninth tenth;
+    a_shared_store_follows_typescript_files_that_follow_an_edit:
+        compare_shared(&TYPESCRIPT_FOLLOWERS) in first second third fourth fifth;
+    a_shared_store_follows_python_files_that_follow_an_edit:
+        compare_shared(&PYTHON_FOLLOWERS) in first second third;
+    a_shared_store_follows_rows_that_read_alike:
+        compare_shared(&PYTHON_LIKE_ROWS) in first second third;
+    a_shared_store_follows_the_rows_of_large_files:
+        compare_shared_large(&PYTHON_LIKE_ROWS) in first second third fourth fifth sixth seventh
+            eighth ninth tenth eleventh twelfth thirteenth;
+    a_shared_store_follows_several_edits_of_large_files:
+        compare_shared_large_chain(&PYTHON_LIKE_ROWS) in first second third;
+    a_shared_store_follows_the_edits_of_angular_checkouts:
+        compare_shared(&ANGULAR) in first second;
     rust_checkouts_read_as_a_whole_build:
         compare(&RUST) in first second third fourth fifth sixth seventh;
     python_checkouts_read_as_a_whole_build:

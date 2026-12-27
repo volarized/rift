@@ -23,10 +23,11 @@ impl Target<'_> {
 
 impl<'source> Index<'source> {
     pub(super) fn kept_target(&self, kept: &KeptTarget) -> Option<Target<'source>> {
-        let file = self.files.get(kept.path.as_str())?.document;
-        Some(Target {
+        let file = self.files.names(kept.path.as_str())?.document;
+        let target = Target {
             file,
             symbol: file.facts.symbols().get(kept.place)?,
-        })
+        };
+        self.files.declaring(target).map(|_| target)
     }
 }

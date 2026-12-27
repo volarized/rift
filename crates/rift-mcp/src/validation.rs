@@ -3656,18 +3656,31 @@ impl<'request> RebaseTarget<'request> {
 /// against; a full request scans the workspace. Either way the acceptance is verified
 /// against `rift.toml` after the read, so a candidate built under configuration that moved
 /// underneath it is reported as changed rather than published.
+///
+/// The content cache is the one a server of `root` starts with.
 #[cfg(test)]
 pub(crate) fn build_workspace_candidate(
     root: &Path,
     limits: WorkspaceIndexLimits,
     request: &RebuildRequest,
 ) -> Result<WorkspaceCandidate, RiftError> {
-    build_workspace_candidate_with_cache(
-        root,
-        limits,
-        request,
-        &rift_index::WorkspaceContentCache::default(),
-    )
+    build_workspace_candidate_with_cache(root, limits, request, &served_content_cache(root)?)
+}
+
+/// The content cache a server of `root` starts with: it holds the Git repository that
+/// contains `root`, when there is one.
+///
+/// It is opened on a thread of its own, as a server opens it on a worker: the first open of a
+/// repository's index waits for the write turn of that file, which no thread of the async
+/// runtime may wait for.
+#[cfg(test)]
+fn served_content_cache(root: &Path) -> Result<rift_index::WorkspaceContentCache, RiftError> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| rift_index::WorkspaceContentCache::default().for_workspace(root))
+            .join()
+    })
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn build_workspace_candidate_with_cache(
@@ -8356,7 +8369,7 @@ pub(crate) mod tests {
         Ok(directory)
     }
 
-    pub(super) fn stable_candidate(
+    pub(crate) fn stable_candidate(
         root: &std::path::Path,
         epoch: u64,
     ) -> TestResult<Arc<PublishedWorkspace>> {
@@ -8387,7 +8400,7 @@ pub(crate) mod tests {
             limits,
             ConfigurationState::accept(root),
             0,
-            &rift_index::WorkspaceContentCache::default(),
+            &super::served_content_cache(root)?,
         )?;
         validation.prepare_initial(preparation);
         let published = Arc::new(RwLock::new(IndexState {
@@ -11276,23 +11289,16 @@ pub(crate) mod tests {
 
     /// What the rebuild of an edited `lib.rs` below `root` owes the lexical index.
     fn write_of_an_edit(root: &std::path::Path) -> TestResult<super::LexicalWrite> {
-        // The server attaches the repository when it starts; a default cache holds none.
-        let content_cache = rift_index::WorkspaceContentCache::default().for_workspace(root)?;
-        let capture = super::workspace_capture_with_cache(content_cache);
         let limits = WorkspaceIndexLimits::default();
-        let initial = super::RebuildRequest::initial(0);
-        let super::WorkspaceCandidate::Stable { published, .. } = capture(root, limits, &initial)?
-        else {
-            return Err("a stable fixture must build a stable candidate".into());
-        };
         let (validation, _receiver) = IndexValidation::new(limits.files_max());
         let state = RwLock::new(IndexState {
-            current: with_read_context(root, published)?,
+            current: stable_candidate(root, 0)?,
             failure: None,
         });
         fs::write(root.join("lib.rs"), "pub fn lantern() {}\n")?;
         validation.observe_paths([rift_core::ProjectPath::new("lib.rs")?])?;
         let request = validation.take_pending();
+        let capture = super::workspace_capture();
         let outcome =
             super::capture_rebuild_with(root, limits, &state, &validation, request, capture)?;
         let super::CapturedRebuild::Candidate { write, .. } = outcome else {
@@ -15621,7 +15627,7 @@ pub(crate) mod tests {
     }
 
     /// Waits under a bound until `lane` reports `tree_revision` as `state`.
-    async fn commit_state_within_bound(
+    pub(crate) async fn commit_state_within_bound(
         lane: &LexicalLane,
         tree_revision: &str,
         state: LexicalCommitState,
@@ -15639,9 +15645,31 @@ pub(crate) mod tests {
         .into())
     }
 
+    /// Waits under a bound until `lane` runs the write for `tree_revision`: every write handed
+    /// from then on waits behind it.
+    pub(crate) async fn running_within_bound(
+        lane: &LexicalLane,
+        tree_revision: &str,
+    ) -> TestResult {
+        for _attempt in 0..LANE_ATTEMPTS_MAX {
+            if lane.commit_report(tree_revision).write == Some("running") {
+                return Ok(());
+            }
+            tokio::time::sleep(LANE_POLL).await;
+        }
+        Err(format!(
+            "the lane never ran the write for {tree_revision}: {:?}",
+            lane.commit_report(tree_revision)
+        )
+        .into())
+    }
+
     /// Waits under a bound until `lane` reports `tree_revision` as owed, and answers the
     /// cause it is owed for.
-    async fn owed_within_bound(lane: &LexicalLane, tree_revision: &str) -> TestResult<String> {
+    pub(crate) async fn owed_within_bound(
+        lane: &LexicalLane,
+        tree_revision: &str,
+    ) -> TestResult<String> {
         for _attempt in 0..LANE_ATTEMPTS_MAX {
             if let LexicalCommitState::Owed { cause } = lane.commit_state(tree_revision) {
                 return Ok(cause);

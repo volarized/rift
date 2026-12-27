@@ -83,6 +83,13 @@ pub(in crate::static_resolution) enum Question {
     Package(PackageQuestion),
     /// Anything of a file: its text, its facts, a position, or that it exists.
     File(Arc<str>),
+    /// Single declarations or places of a file and nothing else of it. The other questions
+    /// of the step name them: [`Self::Declaration`], and the rows whose key is a place.
+    Part(Arc<str>),
+    /// A declaration of the file at a path, by its qualified name and its ordinal there. Of
+    /// a Python file it is all the file states of an unqualified name in any scope, also that
+    /// it states nothing, and the ordinal is 0.
+    Declaration(Arc<str>, Box<str>, usize),
     /// The place or the identity of a declaration of this unit in the graph.
     Unit(SourceUnitId),
     /// A declaration the graph gave no place or no single identity. No unit names it, so
@@ -300,11 +307,13 @@ impl Askers {
         &self,
         paths: impl IntoIterator<Item = &'path str>,
     ) -> BTreeSet<AskerId> {
-        paths
-            .into_iter()
-            .flat_map(|path| self.of(&Question::File(path.into())))
-            .copied()
-            .collect()
+        let mut found = BTreeSet::new();
+        for path in paths {
+            let path = Arc::<str>::from(path);
+            found.extend(self.of(&Question::File(Arc::clone(&path))));
+            found.extend(self.of(&Question::Part(path)));
+        }
+        found
     }
 
     /// The steps that read a declaration of one of these units in the graph. Their graph
@@ -419,7 +428,7 @@ fn asker_bytes(questions: &[Arc<Question>]) -> usize {
 
 impl Question {
     /// The form of the table the question is put to.
-    pub(super) const fn form(&self) -> Option<Form> {
+    pub(in crate::static_resolution) const fn form(&self) -> Option<Form> {
         match self {
             Self::Row(form, _)
             | Self::Present(form, _)
@@ -427,6 +436,8 @@ impl Question {
             | Self::Whole(form) => Some(*form),
             Self::Package(_)
             | Self::File(_)
+            | Self::Part(_)
+            | Self::Declaration(..)
             | Self::Unit(_)
             | Self::Unplaced(_)
             | Self::Unlisted(_) => None,
@@ -451,7 +462,8 @@ impl Question {
             Self::Row(_, key) | Self::Present(_, key) => key.heap_bytes(),
             Self::Below(_, path) => super::lookups::path_bytes(path),
             Self::Package(question) => question.heap_bytes(),
-            Self::File(path) => path.len(),
+            Self::File(path) | Self::Part(path) => path.len(),
+            Self::Declaration(path, name, _) => path.len().saturating_add(name.len()),
             Self::Unit(unit) => unit.key().as_str().len(),
             // The reference stands in the set of its kind as well.
             Self::Unplaced(reference) => {
@@ -511,6 +523,17 @@ mod tests {
             .iter()
             .map(|number| askers.name(*number).expect("registered").path.to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_file_finds_the_steps_that_read_a_part_of_it() {
+        let mut askers = Askers::default();
+        let of_api = |question: fn(Arc<str>) -> Question| Arc::new(question("src/api.rs".into()));
+        askers.register(&asker("src/part.rs"), vec![of_api(Question::Part)]);
+        askers.register(&asker("src/whole.rs"), vec![of_api(Question::File)]);
+        askers.register(&asker("src/other.rs"), vec![row("Other")]);
+        let found = askers.of_files(["src/api.rs"]);
+        assert_eq!(named(&askers, &found), ["src/part.rs", "src/whole.rs"]);
     }
 
     #[test]

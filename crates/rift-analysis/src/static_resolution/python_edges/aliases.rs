@@ -33,10 +33,18 @@ impl<'source> Index<'source> {
     }
 
     /// The class an unchanged module alias holds, through any further aliases.
+    ///
+    /// The table finds an alias by its place, which moves with every edit above it. So it is
+    /// asked only for a name that is assigned another one, as each of its rows is about.
     pub(super) fn python_alias_class(&self, alias: Target<'source>) -> Option<Target<'source>> {
-        let path = alias.file.path.as_str();
-        let class = self.python.alias_class(path, alias.symbol.name_range?)?;
-        let file = self.files.get(&class.path)?;
+        let name = alias.symbol.name_range?;
+        let declaring = self.files.declaring(alias)?;
+        let Some(StaticBindingKind::PythonAlias { .. }) = declaring.python_values.get(&name.end)
+        else {
+            return None;
+        };
+        let class = self.python.alias_class(alias.file.path.as_str(), name)?;
+        let file = self.files.names(&class.path)?;
         let symbol = file
             .named(&class.qualified_name)
             .find(|symbol| symbol.declaration_ordinal == class.ordinal)?;

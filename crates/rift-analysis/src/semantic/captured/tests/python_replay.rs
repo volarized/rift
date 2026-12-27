@@ -19,6 +19,8 @@ use crate::{
     WorkspaceSemantics,
 };
 
+mod names;
+
 /// A file with its new text; `None` takes it out.
 type Edit = (&'static str, Option<&'static str>);
 
@@ -131,12 +133,16 @@ impl Tree {
     /// Publishes the tree over `previous` and asserts that it equals a cold build.
     fn warm(&self, revision: u64, previous: &WorkspaceSemantics, step: &str) -> WorkspaceSemantics {
         let warm = self.publish(revision, Some(previous));
-        let cold = self.publish(revision, None);
-        assert_eq!(warm.graph().records(), cold.graph().records(), "{step}");
-        assert_eq!(static_outputs(&warm), static_outputs(&cold), "{step}");
-        assert_same_uses(&warm, &cold);
+        assert_equal(&warm, &self.publish(revision, None), step);
         warm
     }
+}
+
+/// Asserts that a publication over an earlier one equals a build from nothing.
+fn assert_equal(warm: &WorkspaceSemantics, cold: &WorkspaceSemantics, step: &str) {
+    assert_eq!(warm.graph().records(), cold.graph().records(), "{step}");
+    assert_eq!(static_outputs(warm), static_outputs(cold), "{step}");
+    assert_same_uses(warm, cold);
 }
 
 /// The Python files resolved again, those replayed, and the steps that filled the tables.
@@ -312,7 +318,8 @@ fn a_decorator_bound_in_a_body_reaches_the_importers() {
     assert_edits(&tree, &[("shapes.py", Some(other.leak()))], Some("use.py"));
 }
 
-/// `inner` binds the name that `__init__` checks before it writes the member.
+/// `inner` binds the name that `__init__` checks before it writes the member. A name of its
+/// own leaves the importer as it is, and `nonlocal` makes it the checked one.
 #[test]
 fn a_name_bound_behind_its_check_reaches_the_importers() {
     const SHAPES: &str = "class One:\n    def leaf(self):\n        return 1\n\n\n\
@@ -321,8 +328,17 @@ fn a_name_bound_behind_its_check_reaches_the_importers() {
                           def inner():\n            return 2\n\n        self.part = part\n";
     const USES: &str = "from shapes import Shape\n\n\ndef use(shape: Shape):\n    \
                         return shape.part.leaf()\n";
-    let bound = SHAPES.replacen("return 2", "part = 2\n            return part", 1);
     let tree = [("shapes.py", SHAPES), ("use.py", USES)];
+    let own = SHAPES.replacen("return 2", "part = 2\n            return part", 1);
+    for view in assert_edits(&tree, &[("shapes.py", Some(own.leak()))], None) {
+        assert_eq!(counts(&view).0, 1);
+        let used = used_by(&view, "use.py");
+        assert!(
+            used.iter().any(|used| used.contains("#One/leaf")),
+            "{used:?}"
+        );
+    }
+    let bound = SHAPES.replacen("return 2", "nonlocal part\n            part = 2", 1);
     assert_edits(&tree, &[("shapes.py", Some(bound.leak()))], Some("use.py"));
 }
 
@@ -406,7 +422,9 @@ fn body_edits_of_every_kind_equal_a_cold_build() {
         for view in &views {
             let (recomputed, reused, _) = counts(view);
             assert_eq!(recomputed + reused, TREE.len(), "{early}");
-            if !is_inside {
+            if is_inside {
+                assert_eq!(recomputed, 1, "{early}");
+            } else {
                 assert!(reused >= 2, "{early}: {reused}");
             }
             states(view, "use.py", &["#early"]);

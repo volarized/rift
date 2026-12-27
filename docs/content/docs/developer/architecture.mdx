@@ -416,7 +416,9 @@ first-parent commit on the default branch supplies the base. Later commits and w
 generations hold replacements and deletions. Lexical reads select the worktree's generation
 and rank the paths and postings that generation holds. A path's word and trigram postings
 belong to the generation that published the path, and later generations inherit them until the
-path changes. A read retains one SQLite snapshot while it uses them.
+path changes. The next generation of a file of 256 KiB or more writes the rows that changed and
+names the others by row id, with the bytes they moved in the file. A read retains one SQLite
+snapshot while it uses them.
 
 Generations and syntax facts belong to the analyzer revision that wrote them. The first write of a
 server deletes the generations, checkout views, retained commits, and syntax facts of every other

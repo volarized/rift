@@ -77,7 +77,27 @@ impl StaticReplay {
         };
         let (members, tracker) = match &self.rust_tables.member_types {
             Some(members) => {
-                retained_arc_material(members, tracker, super::PreparedMembers::retained_size)
+                retained_arc_material(members, tracker, super::FileTypes::retained_size)
+            }
+            None => (0, tracker),
+        };
+        let (landings, tracker) = match &self.rust_tables.landings {
+            Some(landings) => {
+                retained_arc_material(landings, tracker, super::Landings::retained_size)
+            }
+            None => (0, tracker),
+        };
+        let members = members.saturating_add(landings);
+        let (wrappers, tracker) = match &self.rust_tables.wrappers {
+            Some(wrappers) => retained_arc_material(wrappers, tracker, |wrappers, tracker| {
+                (wrappers.bytes(), tracker)
+            }),
+            None => (0, tracker),
+        };
+        let members = members.saturating_add(wrappers);
+        let (crates, tracker) = match &self.rust_tables.crates {
+            Some(crates) => {
+                retained_arc_material(crates, tracker, |crates, tracker| (crates.bytes(), tracker))
             }
             None => (0, tracker),
         };
@@ -117,12 +137,6 @@ impl StaticReplay {
             }
             None => (0, tracker),
         };
-        let (returns, tracker) = match &self.rust_tables.returns {
-            Some(returns) => {
-                retained_arc_material(returns, tracker, super::PreparedReturns::retained_size)
-            }
-            None => (0, tracker),
-        };
         let (paths, tracker) = self.rust_paths.get_heap_size_with_tracker(tracker);
         let (units, tracker) = self.units.iter().fold(
             (std::mem::size_of_val(self.units.as_ref()), tracker),
@@ -146,7 +160,7 @@ impl StaticReplay {
                 .saturating_add(rust)
                 .saturating_add(imports)
                 .saturating_add(members)
-                .saturating_add(returns)
+                .saturating_add(crates)
                 .saturating_add(modules)
                 .saturating_add(paths)
                 .saturating_add(graph_reads)

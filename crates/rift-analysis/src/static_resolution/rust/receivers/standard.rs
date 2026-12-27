@@ -30,6 +30,13 @@ pub(super) fn receivers(name: &str, member: &str) -> impl Iterator<Item = &'stat
         .map(|(_, receiver, _)| *receiver)
 }
 
+/// Whether `name` is a primitive type that is written as one word.
+pub(super) fn is_primitive(name: &str) -> bool {
+    METHODS
+        .iter()
+        .any(|(types, _, _)| !name.contains("::") && types.binary_search(&name).is_ok())
+}
+
 #[rustfmt::skip]
 const METHODS: [Methods; 281] = [
     (&["alloc::Layout"], &[Shared], &["dangling_ptr", "extend", "extend_packed", "pad_to_align",

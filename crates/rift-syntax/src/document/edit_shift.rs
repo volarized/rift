@@ -9,7 +9,7 @@
 //! `rust_crate_prelude()` and `rust_file_prelude()`; with `has_errors()`,
 //! `left_out_declaration_count()` and `syntax_limits()`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     ByteRange, MacroInvocation, RustModulePath, Scope, ScopeRange, SyntaxFacts, SyntaxSymbol,
@@ -198,6 +198,13 @@ impl EditShift {
         self.range(range).map_or(Mapped::Touched, Mapped::Moved)
     }
 
+    /// Whether `old` lies at `new` after the edit, under one reading of text inserted right
+    /// at an end of it.
+    #[must_use]
+    pub fn moves(self, old: ByteRange, new: ByteRange) -> bool {
+        self.reads(|shift| shift.range(old) == Some(new))
+    }
+
     /// Maps a scope row. The file scope carries no range and maps to itself.
     #[must_use]
     pub fn scope(self, scope: ScopeRange) -> Option<ScopeRange> {
@@ -372,6 +379,87 @@ impl EditShift {
     }
 }
 
+/// What an edit leaves of the declarations of a file, for a reader that knows which of them
+/// it read. Of a Python file it lists names, each as a declaration with ordinal 0
+/// (`SyntaxFacts::python_name_edit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarationEdit {
+    shift: EditShift,
+    /// The earlier declarations that are gone or have another text now, by qualified name
+    /// and ordinal, in order.
+    touched: Vec<(String, usize)>,
+}
+
+impl DeclarationEdit {
+    /// `touched` is in ascending order.
+    pub(super) const fn new(shift: EditShift, touched: Vec<(String, usize)>) -> Self {
+        Self { shift, touched }
+    }
+
+    pub(super) const fn touched_count(&self) -> usize {
+        self.touched.len()
+    }
+
+    /// The shift of every declaration that is not touched.
+    #[must_use]
+    pub const fn shift(&self) -> EditShift {
+        self.shift
+    }
+
+    /// Whether the earlier declaration with this qualified name and ordinal is touched.
+    #[must_use]
+    pub fn touches(&self, qualified_name: &str, ordinal: usize) -> bool {
+        self.touched
+            .binary_search_by(|(name, at)| (name.as_str(), *at).cmp(&(qualified_name, ordinal)))
+            .is_ok()
+    }
+}
+
+/// The items that hold other items and lie on both sides of an end of the edit, each with
+/// its text up to the first of them: the header, and what stands before that item.
+///
+/// A declaration that is not touched lies outside the edit, and so does part of every item
+/// around it. The items inside the edit can be all of a file; those over one of its ends
+/// are no more than twice as many as items lie in each other.
+struct Containers<'source>(Vec<(ByteRange, &'source str)>);
+
+impl<'source> Containers<'source> {
+    fn around(facts: &SyntaxFacts, source: &'source str, inside: ByteRange) -> Option<Self> {
+        let items = || {
+            // Such a symbol is the type a header names.
+            let of_header = |symbol: &&SyntaxSymbol| RustSymbolKind::Impl.matches(symbol.kind);
+            declared(&facts.symbols).filter(move |symbol| !of_header(symbol))
+        };
+        let bodies = items().filter(|symbol| symbol.body_range.is_some());
+        let bodies = bodies.map(|symbol| symbol.item_range);
+        let implementations = facts.static_facts.iter();
+        let implementations = implementations.flat_map(crate::StaticFacts::inherent_impls);
+        let ranges = bodies
+            .chain(implementations.map(|implementation| implementation.range))
+            .filter(|range| range.start <= inside.end && inside.start <= range.end)
+            .filter(|range| range.start < inside.start || inside.end < range.end)
+            .map(|range| (range.start, range.end))
+            .collect::<BTreeSet<_>>();
+        let headers = ranges.into_iter().map(|(start, end)| {
+            let range = ByteRange { start, end };
+            let held = items().map(|symbol| symbol.item_range);
+            let held = held.filter(|item| *item != range && range.encloses(*item));
+            let first = held.map(|item| item.start).min().unwrap_or(end);
+            let (from, to) = (usize::try_from(start).ok()?, usize::try_from(first).ok()?);
+            Some((range, source.get(from..to)?))
+        });
+        headers.collect::<Option<Vec<_>>>().map(Self)
+    }
+
+    /// The headers over the item at `item`, from the outermost.
+    fn over(&self, item: ByteRange) -> impl Iterator<Item = &'source str> + '_ {
+        let around = self.0.iter();
+        around
+            .filter(move |(range, _)| *range != item && range.encloses(item))
+            .map(|(_, header)| *header)
+    }
+}
+
 /// Equal presence, equal lengths, and each old row matching the new row at its index.
 fn rows<T>(old: Option<&[T]>, new: Option<&[T]>, row: impl Fn(&T, &T) -> bool) -> bool {
     match (old, new) {
@@ -498,6 +586,81 @@ impl SyntaxFacts {
             .find(|&shift| {
                 self.keeps_rust_rows(old_source, new, new_source, shift, limits) == Some(true)
             })
+    }
+
+    /// The declarations an edit from `old_source` to `new_source` touches, for a Rust file
+    /// both parses read without an error. Every other declaration has the text it had, the
+    /// same names, signature and visibility, and lies in items whose headers are as they
+    /// were. `None` when that is not known of any declaration, and for equal sources.
+    ///
+    /// A declaration around the edit is touched, one beside it is not. Where the inserted
+    /// text can stand at several places, the reading that touches the fewest declarations is
+    /// taken: each of them is right.
+    #[must_use]
+    pub fn declaration_edit(
+        &self,
+        old_source: &str,
+        new: &Self,
+        new_source: &str,
+    ) -> Option<DeclarationEdit> {
+        let limits = self.syntax_limits?;
+        let (old_facts, new_facts) = (self.static_facts.as_ref()?, new.static_facts.as_ref()?);
+        if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Rust)
+            || new.language != self.language
+            || self.has_errors
+            || new.has_errors
+            || new.syntax_limits != Some(limits)
+            || self.left_out_declarations != new.left_out_declarations
+            // Which macros and attributes the names of the file stand for.
+            || old_facts.rust_crate_prelude() != new_facts.rust_crate_prelude()
+            || old_facts.rust_file_prelude() != new_facts.rust_file_prelude()
+        {
+            return None;
+        }
+        EditShift::alignments(old_source, new_source)
+            .into_iter()
+            .filter_map(|shift| {
+                let touched = self.touched_declarations(old_source, new, new_source, shift)?;
+                Some(DeclarationEdit { shift, touched })
+            })
+            .min_by_key(|edit| edit.touched.len())
+    }
+
+    fn touched_declarations(
+        &self,
+        old_source: &str,
+        new: &Self,
+        new_source: &str,
+        shift: EditShift,
+    ) -> Option<Vec<(String, usize)>> {
+        type Named<'a> = BTreeMap<(&'a str, usize), Vec<&'a SyntaxSymbol>>;
+        fn named(symbols: &[SyntaxSymbol]) -> Named<'_> {
+            let mut named = Named::new();
+            for symbol in declared(symbols) {
+                let key = (symbol.qualified_name.as_str(), symbol.declaration_ordinal);
+                named.entry(key).or_default().push(symbol);
+            }
+            named
+        }
+        let before = Containers::around(self, old_source, shift.old_inside())?;
+        let now = Containers::around(new, new_source, shift.new_inside())?;
+        let present = named(&new.symbols);
+        let is_kept = |old: &SyntaxSymbol, new: &SyntaxSymbol| {
+            shift.text(old.item_range) == Some(new.item_range)
+                && shift.reads(|shift| shift.symbol(old, new))
+                && before.over(old.item_range).eq(now.over(new.item_range))
+        };
+        let touched = named(&self.symbols).into_iter().filter(|(key, old)| {
+            !present.get(key).is_some_and(|new| {
+                let mut pairs = old.iter().copied().zip(new.iter().copied());
+                old.len() == new.len() && pairs.all(|(old, new)| is_kept(old, new))
+            })
+        });
+        Some(
+            touched
+                .map(|((name, ordinal), _)| (name.to_owned(), ordinal))
+                .collect(),
+        )
     }
 
     /// Whether every row the Rust namespace pass reads moves through `shift` onto the row at
@@ -917,6 +1080,113 @@ mod tests {
     fn an_edit_outside_a_body_is_not() {
         let after = BEFORE.replacen("pub fn second()", "pub fn second(value: u8)", 1);
         assert_eq!(body_edit(&after), None);
+    }
+
+    /// Which of the named declarations of `before` the edit to `after` touches.
+    fn touched<'a>(before: &str, after: &str, names: &[&'a str]) -> Vec<&'a str> {
+        let old = facts(before);
+        let edit = old.declaration_edit(before, &facts(after), after);
+        let edit = edit.unwrap_or_else(|| panic!("a known edit to {after}"));
+        let is_touched = |name: &&str| {
+            let symbol = declaration(&old, name);
+            edit.touches(&symbol.qualified_name, symbol.declaration_ordinal)
+        };
+        names.iter().copied().filter(is_touched).collect()
+    }
+
+    #[test]
+    fn an_edit_touches_the_declarations_it_lies_in() {
+        const NAMES: [&str; 3] = ["first", "second", "Third"];
+        let edits: [(&str, &str, &[&str]); 7] = [
+            ("pub fn second()", "pub fn second(value: u8)", &["second"]),
+            ("pub fn second()", "fn second()", &["second"]),
+            ("pub fn second() {}\n\n", "", &["second"]),
+            ("    1\n", "    2\n", &["first"]),
+            // Beside a declaration, though the text in common reaches into it.
+            ("pub fn second", "pub fn fresh() {}\n\npub fn second", &[]),
+            ("pub struct", "use std::fmt;\npub struct", &[]),
+            ("pub fn first", "mod below;\npub fn first", &[]),
+        ];
+        for (old, new, expected) in edits {
+            let after = BEFORE.replacen(old, new, 1);
+            assert_ne!(BEFORE, after, "{new}");
+            assert_eq!(touched(BEFORE, &after, &NAMES), expected, "{after}");
+        }
+    }
+
+    /// A member is read with the header it stands under.
+    #[test]
+    fn an_edit_of_a_header_touches_the_members_below_it() {
+        const HELD: &str = "pub struct Held<T>(T);\n\nimpl<T: Copy> Held<T> {\n    \
+                            pub fn one(&self) {}\n\n    pub fn two(&self) {}\n}\n\n\
+                            pub fn apart() {}\n";
+        const NAMES: [&str; 3] = ["one", "two", "apart"];
+        let edits: [(&str, &str, &[&str]); 4] = [
+            ("T: Copy", "T: Clone", &["one", "two"]),
+            (
+                "impl<T: Copy> Held",
+                "impl<T: Copy> Named for Held",
+                &["one", "two"],
+            ),
+            (
+                "two(&self) {}\n",
+                "two(&self) {}\n\n    fn three() {}\n",
+                &[],
+            ),
+            ("fn one(&self)", "fn one(self)", &["one"]),
+        ];
+        for (old, new, expected) in edits {
+            let after = HELD.replacen(old, new, 1);
+            assert_ne!(HELD, after, "{new}");
+            assert_eq!(touched(HELD, &after, &NAMES), expected, "{after}");
+        }
+    }
+
+    /// An edit at the top and one at the end of a file make one that spans the file.
+    #[test]
+    fn an_edit_over_many_items_compares_the_headers_at_its_ends() {
+        use std::fmt::Write as _;
+
+        const NAMES: [&str; 9] = [
+            "above", "start", "kept", "top", "Item7", "run", "end", "last", "held",
+        ];
+        let mut before = String::from(
+            "pub fn above() {}\n\npub mod start {\n    pub fn kept() {}\n\n    pub fn top() {}\n}\n",
+        );
+        for number in 0..500 {
+            writeln!(
+                before,
+                "\npub struct Item{number};\n\nimpl Item{number} {{\n    pub fn run(&self) {{}}\n}}"
+            )
+            .expect("a string takes text");
+        }
+        before.push_str("\npub mod end {\n    pub fn last() {}\n\n    pub fn held() {}\n}\n");
+        let after = before
+            .replacen("pub fn top()", "pub fn top(value: u8)", 1)
+            .replacen("pub fn last()", "pub fn last(value: u8)", 1);
+        let shift = EditShift::between(&before, &after).expect("an edit");
+        let old = facts(&before);
+        let around = Containers::around(&old, &before, shift.old_inside()).expect("the headers");
+        assert!(around.0.len() <= 4, "{}", around.0.len());
+
+        assert_eq!(
+            touched(&before, &after, &NAMES),
+            ["start", "top", "Item7", "run", "end", "last"]
+        );
+    }
+
+    /// A second declaration of a name takes the ordinal of the one behind it.
+    #[test]
+    fn an_edit_touches_a_declaration_whose_ordinal_moves() {
+        let twice = BEFORE.replacen("pub fn second", "fn second() { }\n\npub fn second", 1);
+        assert_eq!(touched(BEFORE, &twice, &["first", "second"]), ["second"]);
+    }
+
+    #[test]
+    fn an_edit_with_a_parse_error_is_of_unknown_reach() {
+        let after = BEFORE.replacen("second() {}", "second( {}", 1);
+        let edit = facts(BEFORE).declaration_edit(BEFORE, &facts(&after), &after);
+        assert_eq!(edit, None);
     }
 
     #[test]

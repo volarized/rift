@@ -75,6 +75,8 @@ fn answer<'table>(
         Question::Whole(_) => Answer::Found(table.every_row().into()),
         Question::Package(_)
         | Question::File(_)
+        | Question::Part(_)
+        | Question::Declaration(..)
         | Question::Unit(_)
         | Question::Unplaced(_)
         | Question::Unlisted(_) => {

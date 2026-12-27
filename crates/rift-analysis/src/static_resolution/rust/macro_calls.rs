@@ -210,7 +210,7 @@ impl<'source> Namespaces<'source> {
         let source = self.module(file, written.start, work)?;
         let mut path = source.get(..1)?.to_vec();
         path.extend(parts.into_iter().skip(1));
-        let reexport = self.imports.named.get(&path)?.as_ref()?;
+        let reexport = self.imports.at(&path)?.one()?;
         if !namespace_visible(source, &reexport.module, reexport.visibility.as_deref())
             || !self.module_path_visible(source, &reexport.module)
         {

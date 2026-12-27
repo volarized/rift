@@ -1076,10 +1076,45 @@ impl std::ops::DerefMut for File<'_> {
     }
 }
 
+/// The rows of one file by the name they are about.
+///
+/// A file reads another Python module by names alone. So each lookup in the table of a Python
+/// file tells the step that runs which name it asked for, also when there is no row.
+struct Named<'source, V> {
+    rows: BTreeMap<&'source str, V>,
+    /// The path of a Python file. The steps over other languages read whole files.
+    path: Option<&'source str>,
+}
+
+impl<'source, V> Named<'source, V> {
+    const fn new(path: Option<&'source str>) -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            path,
+        }
+    }
+
+    fn record(&self, name: &str) {
+        if let Some(path) = self.path {
+            replay::record_name(path, name);
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&V> {
+        self.record(name);
+        self.rows.get(name)
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.record(name);
+        self.rows.contains_key(name)
+    }
+}
+
 /// The lookup tables of one file. They follow from the file and from what the
 /// configuration and the graph admit of it.
 struct FileTables<'source> {
-    by_name: Bindings<'source>,
+    by_name: Named<'source, Vec<&'source StaticBinding>>,
     /// Extern crate aliases are resolved after existing name, call and publication work.
     rust_extern_aliases: Vec<&'source StaticBinding>,
     /// Authored bindings that can shadow an implicit runtime spelling.
@@ -1087,7 +1122,7 @@ struct FileTables<'source> {
     /// Exact class initializer bodies, by the stable variable's physical name.
     javascript_class_bodies: BTreeMap<ByteRange, ByteRange>,
     /// The names with more than [`SCANNED_BINDINGS_MAX`] bindings whose scopes nest.
-    by_scope: BTreeMap<&'source str, ScopedBindings<'source>>,
+    by_scope: Named<'source, ScopedBindings<'source>>,
     declarations: OnceLock<Arc<Declarations>>,
     reused_declarations: bool,
     /// The reference prefix and declaration count before additional Rust bindings.
@@ -1130,7 +1165,8 @@ struct FileTables<'source> {
     assignments: AssignmentTargets<'source>,
     python_values: BTreeMap<u64, StaticBindingKind>,
     python_whole: python_edges::WholeFile,
-    /// Deleted Python names, by spelling and function.
+    /// Deleted Python names, by spelling and function. A lookup records
+    /// the name itself ([`Named::record`]).
     python_deletions: BTreeMap<(&'source str, ByteRange), Vec<&'source PythonDeletion>>,
     /// The end of each part that the enclosing scope evaluates, by scope and start.
     python_evaluated_outside: BTreeMap<(ByteRange, u64), u64>,
@@ -1139,11 +1175,11 @@ struct FileTables<'source> {
     /// The Python loop statements around a position.
     python_loops: EnclosingDefinitions<ByteRange>,
     /// The bindings of each Python name in the scopes that declare it `global`.
-    python_globals: Bindings<'source>,
+    python_globals: Named<'source, Vec<&'source StaticBinding>>,
     /// Python annotation ranges by start, which can be evaluated after later statements.
     python_annotations: BTreeMap<u64, u64>,
     /// Python names with a non-None check and the branch it admits.
-    python_non_none: BTreeMap<&'source str, Vec<(ByteRange, ByteRange)>>,
+    python_non_none: Named<'source, Vec<(ByteRange, ByteRange)>>,
     /// The receiver parameters of the methods of a Python file, by the method's range.
     python_receivers: BTreeMap<ByteRange, Vec<&'source StaticBinding>>,
     /// The calls of a Python file by their first byte, the shortest first.
@@ -1272,14 +1308,15 @@ fn rebinds_itself(source: &str, target: &str, receiver: &str, end: u64) -> bool 
     rebound().unwrap_or(false)
 }
 
-impl FileTables<'_> {
-    fn empty(primary_reference_count: usize) -> Self {
+impl<'source> FileTables<'source> {
+    /// The tables of a file without rows; `python` is the path of a Python file.
+    fn empty(primary_reference_count: usize, python: Option<&'source str>) -> Self {
         Self {
-            by_name: BTreeMap::new(),
+            by_name: Named::new(python),
             rust_extern_aliases: Vec::new(),
             rust_runtime_aliases: BTreeMap::new(),
             javascript_class_bodies: BTreeMap::new(),
-            by_scope: BTreeMap::new(),
+            by_scope: Named::new(python),
             declarations: OnceLock::new(),
             reused_declarations: false,
             primary_reference_count,
@@ -1324,9 +1361,9 @@ impl FileTables<'_> {
             python_evaluated_outside: BTreeMap::new(),
             python_expressions: EnclosingDefinitions::new([]),
             python_loops: EnclosingDefinitions::new([]),
-            python_globals: BTreeMap::new(),
+            python_globals: Named::new(python),
             python_annotations: BTreeMap::new(),
-            python_non_none: BTreeMap::new(),
+            python_non_none: Named::new(python),
             python_receivers: BTreeMap::new(),
             python_calls: BTreeMap::new(),
             declared_types: BTreeMap::new(),
@@ -1430,6 +1467,7 @@ impl<'source> File<'source> {
         } else {
             facts.references().len()
         };
+        let python = (language == Some(ShippedLanguage::Python)).then(|| document.path.as_str());
         Self {
             document,
             language,
@@ -1439,7 +1477,7 @@ impl<'source> File<'source> {
             rust_imports: OnceLock::new(),
             prepared: 0,
             carried: None,
-            tables: OnceLock::from(FileTables::empty(primary_reference_count)),
+            tables: OnceLock::from(FileTables::empty(primary_reference_count, python)),
         }
     }
 
@@ -1527,6 +1565,7 @@ impl<'source> File<'source> {
             work.charge();
             let written = self.text(name)?;
             self.python_non_none
+                .rows
                 .entry(written)
                 .or_default()
                 .push((name, body));
@@ -1576,7 +1615,7 @@ impl<'source> File<'source> {
             if matches!(binding.kind, StaticBindingKind::PythonMemberWrite { .. }) {
                 continue;
             }
-            self.by_name.entry(name).or_default().push(binding);
+            self.by_name.rows.entry(name).or_default().push(binding);
             has_python_global |= binding.kind == StaticBindingKind::PythonGlobal;
             match binding.kind {
                 StaticBindingKind::PythonReceiver { .. } => {
@@ -1607,7 +1646,7 @@ impl<'source> File<'source> {
             self.index_python_globals(work);
         }
         let tables: &mut FileTables<'source> = self;
-        for (name, bindings) in &tables.by_name {
+        for (name, bindings) in &tables.by_name.rows {
             if bindings.len() <= SCANNED_BINDINGS_MAX {
                 continue;
             }
@@ -1616,7 +1655,7 @@ impl<'source> File<'source> {
                 work.charge();
                 scopes.entry(binding.scope).or_default().push(binding);
             }
-            tables.by_scope.insert(
+            tables.by_scope.rows.insert(
                 name,
                 EnclosingDefinitions::new(
                     scopes
@@ -1647,7 +1686,7 @@ impl<'source> File<'source> {
     /// The bindings that a `global` statement gives to the module.
     fn index_python_globals(&mut self, work: &mut Work) {
         let tables: &mut FileTables<'source> = self;
-        for (name, bindings) in &tables.by_name {
+        for (name, bindings) in &tables.by_name.rows {
             let global = bindings
                 .iter()
                 .filter(|binding| binding.kind == StaticBindingKind::PythonGlobal)
@@ -1663,7 +1702,8 @@ impl<'source> File<'source> {
                     StaticBindingKind::PythonGlobal | StaticBindingKind::PythonGuard { .. }
                 );
                 if bound && global.contains(&binding.scope) {
-                    tables.python_globals.entry(name).or_default().push(binding);
+                    let rows = &mut tables.python_globals.rows;
+                    rows.entry(name).or_default().push(binding);
                 }
             }
         }
@@ -2189,10 +2229,14 @@ impl<'source> File<'source> {
         self.declarations().contains(range)
     }
 
+    /// The declarations with a qualified name. A Python file lists that the step asked for it.
     fn named<'file>(
         &'file self,
         name: &str,
     ) -> impl ExactSizeIterator<Item = &'source SyntaxSymbol> + Clone + use<'file, 'source> {
+        if self.language == Some(ShippedLanguage::Python) {
+            replay::record_name(self.document.path.as_str(), name);
+        }
         let symbols = self.document.facts.symbols();
         self.declarations()
             .names(name, symbols)
@@ -2501,7 +2545,7 @@ impl<'source> RustPreparation<'source> {
             &'source [StaticSource<'source>],
         ),
         namespace: &ModulePlacementInput<'_>,
-        admitted_binding: &impl Fn(Target<'source>) -> bool,
+        admitted_binding: &(impl Fn(Target<'source>) -> bool + Sync),
         work: &mut Work,
         previous: Option<&StaticReplay>,
     ) -> Option<Self> {

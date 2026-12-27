@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_core::ProjectPath;
 use rift_syntax::{RustAttribute, StaticCall};
 
-use super::super::replay::lookups::{Cell, Row, Table, TableName};
+use super::super::replay::changed_rows::ChangedRows;
+use super::super::replay::lookups::{Asked, Cell, Key, Row, Table, TableName, written_out};
 use super::{ArgumentSite, File, Namespaces, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::{CargoTarget, RustConfigurations};
@@ -35,6 +36,70 @@ pub(super) struct SingleRoot(pub(super) bool);
 impl Row for SingleRoot {
     fn cells(&self, cells: &mut Vec<Cell>) {
         cells.push(Cell::Count(usize::from(self.0)));
+    }
+}
+
+/// The tables that follow from the manifests, the crate roots and the module selection.
+const CRATE_TABLES: [TableName; 4] = [
+    TableName::CrateRoots,
+    TableName::CrateKeys,
+    TableName::LinkingCrates,
+    TableName::CrateDependencies,
+];
+
+/// The rows of [`CRATE_TABLES`] in one publication. Every publication makes these tables
+/// anew, and their earlier rows tell the next one which of them differ.
+#[derive(Debug, Default)]
+pub(in crate::static_resolution) struct CrateRows(BTreeMap<(TableName, Key), Box<[Cell]>>);
+
+impl CrateRows {
+    pub(super) fn of(namespaces: &Namespaces<'_>) -> Self {
+        let mut rows = BTreeMap::new();
+        for (name, row) in namespaces.single_roots.prepared_rows() {
+            rows.insert((TableName::CrateRoots, name.key()), written_out(row));
+        }
+        for (path, row) in namespaces.crate_keys.prepared_rows() {
+            rows.insert((TableName::CrateKeys, path.key()), written_out(row));
+        }
+        for (name, row) in namespaces.local_crates.linking.prepared_rows() {
+            rows.insert((TableName::LinkingCrates, name.key()), written_out(row));
+        }
+        for (names, row) in namespaces.local_crates.dependencies.prepared_rows() {
+            let at = (TableName::CrateDependencies, names.key());
+            rows.insert(at, written_out(row));
+        }
+        Self(rows)
+    }
+
+    /// Lists the rows that differ from the `earlier` ones.
+    pub(super) fn list_changes(&self, earlier: &Self, changed: &mut ChangedRows) {
+        for table in CRATE_TABLES {
+            changed.cover(table);
+        }
+        for at in self
+            .0
+            .keys()
+            .chain(earlier.0.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let (before, after) = (earlier.0.get(at), self.0.get(at));
+            if before != after {
+                let (table, key) = at;
+                changed.state_cells(*table, key.clone(), before.cloned(), after.cloned());
+            }
+        }
+    }
+
+    /// The bytes a publication is charged for the rows.
+    pub(in crate::static_resolution) fn bytes(&self) -> usize {
+        self.0.iter().fold(0, |bytes, ((_, key), cells)| {
+            let heap = cells.iter().map(Cell::heap_bytes);
+            bytes
+                .saturating_add(size_of::<((TableName, Key), Box<[Cell]>)>())
+                .saturating_add(key.heap_bytes())
+                .saturating_add(size_of_val(cells.as_ref()))
+                .saturating_add(heap.fold(0, usize::saturating_add))
+        })
     }
 }
 

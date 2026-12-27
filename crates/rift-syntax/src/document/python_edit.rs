@@ -52,14 +52,14 @@ impl PythonBodyEdit {
 
 /// Where the text around one changed region went.
 #[derive(Clone, Copy)]
-struct Moves {
+pub(super) struct Moves {
     start: u64,
     old_end: u64,
     new_end: u64,
 }
 
 impl Moves {
-    const fn of(shift: EditShift) -> Self {
+    pub(super) const fn of(shift: EditShift) -> Self {
         Self {
             start: shift.prefix(),
             old_end: shift.old_inside().end,
@@ -73,7 +73,7 @@ impl Moves {
     }
 
     /// Whether both ends stand where they stood. The changed region can lie between them.
-    const fn placed(self, old: ByteRange, new: ByteRange) -> bool {
+    pub(super) const fn placed(self, old: ByteRange, new: ByteRange) -> bool {
         self.lands(old.start, new.start) && self.lands(old.end, new.end)
     }
 
@@ -91,7 +91,7 @@ impl Moves {
         })
     }
 
-    fn same(self, old: ByteRange, new: ByteRange) -> bool {
+    pub(super) fn same(self, old: ByteRange, new: ByteRange) -> bool {
         self.text(old) == Some(new)
     }
 
@@ -109,16 +109,16 @@ fn pairs<T>(old: &[T], new: &[T], agrees: impl Fn(&T, &T) -> bool) -> bool {
     old.len() == new.len() && old.iter().zip(new).all(|(old, new)| agrees(old, new))
 }
 
-fn text(source: &str, range: ByteRange) -> Option<&str> {
+pub(super) fn text(source: &str, range: ByteRange) -> Option<&str> {
     source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
-fn runs(symbol: &SyntaxSymbol) -> bool {
+pub(super) fn runs(symbol: &SyntaxSymbol) -> bool {
     let kinds = &symbol.kinds;
     kinds.contains(&SymbolKind::Callable) || kinds.contains(&SymbolKind::Property)
 }
 
-fn constructs(symbol: &SyntaxSymbol) -> bool {
+pub(super) fn constructs(symbol: &SyntaxSymbol) -> bool {
     symbol.kinds.contains(&SymbolKind::Constructible)
 }
 
@@ -191,12 +191,11 @@ fn evidence(
 const ROUNDS_MAX: usize = 16;
 
 /// The names whose rows in the edited body can answer another file: those the module binds
-/// or a function declares `global` or `nonlocal`, those an `isinstance` condition checks,
-/// those a member write, an attribute target or a class in the body names, and those their
-/// values name in turn. A builtin the resolution asks for is one as well, because any binding
-/// of it in the file hides it.
+/// or a function declares `global` or `nonlocal`, those a member write, an attribute target
+/// or a class in the body names, and those their values name in turn. A builtin the
+/// resolution asks for is one as well, because any binding of it in the file hides it.
 #[derive(Default)]
-struct Names(BTreeSet<String>);
+pub(super) struct Names(pub(super) BTreeSet<String>);
 
 impl Names {
     fn hold(&self, name: &str) -> bool {
@@ -206,7 +205,7 @@ impl Names {
     /// Adds every identifier in `text`. A quoted annotation is text too. An identifier can
     /// hold marks that are no letters, and only a space or an ASCII character ends one. The
     /// resolution drops any space around a quoted name.
-    fn add(&mut self, text: Option<&str>) {
+    pub(super) fn add(&mut self, text: Option<&str>) {
         let words = text.unwrap_or_default().split(|character: char| {
             character.is_whitespace()
                 || (character.is_ascii() && character != '_' && !character.is_ascii_alphanumeric())
@@ -339,17 +338,13 @@ impl<'facts> Side<'facts> {
         for binding in self.facts.bindings() {
             let is_module = binding.scope.start == 0
                 && usize::try_from(binding.scope.end) == Ok(self.source.len());
-            // A checked name states its class until the file binds that name again, in
-            // whatever scope: `python_guard_available` asks no further.
-            let is_shared = matches!(
+            let is_redirected = matches!(
                 binding.kind,
-                StaticBindingKind::PythonGlobal
-                    | StaticBindingKind::PythonNonlocal
-                    | StaticBindingKind::PythonGuard { .. }
+                StaticBindingKind::PythonGlobal | StaticBindingKind::PythonNonlocal
             );
             let is_inside = self.body.encloses(binding.name);
             let name = self.text(binding.name);
-            if is_shared || (is_module && !is_inside) {
+            if is_redirected || (is_module && !is_inside) {
                 names.add(name);
             } else if is_inside
                 && let Some((receiver, _)) = name.and_then(|name| name.rsplit_once('.'))
@@ -493,14 +488,14 @@ impl<'facts> Side<'facts> {
 }
 
 impl Moves {
-    fn binding(self, old: &StaticBinding, new: &StaticBinding) -> bool {
+    pub(super) fn binding(self, old: &StaticBinding, new: &StaticBinding) -> bool {
         self.same(old.name, new.name)
             && self.placed(old.scope, new.scope)
             && self.lands(old.available_from, new.available_from)
             && evidence(old.kind, |range| self.text(range)) == Some(new.kind)
     }
 
-    fn call(self, old: &StaticCall, new: &StaticCall) -> bool {
+    pub(super) fn call(self, old: &StaticCall, new: &StaticCall) -> bool {
         self.same(old.range, new.range)
             && self.same(old.callee_range, new.callee_range)
             && match (old.callee, new.callee) {
@@ -515,17 +510,21 @@ impl Moves {
             }
     }
 
-    fn deletion(self, old: &PythonDeletion, new: &PythonDeletion) -> bool {
+    pub(super) fn deletion(self, old: &PythonDeletion, new: &PythonDeletion) -> bool {
         self.same(old.name, new.name)
             && self.placed(old.function, new.function)
             && self.placed(old.block, new.block)
     }
 
-    fn heritage(self, old: &HeritageEdge, new: &HeritageEdge) -> bool {
+    pub(super) fn heritage(self, old: &HeritageEdge, new: &HeritageEdge) -> bool {
         self.same(old.from, new.from) && self.same(old.target, new.target) && old.kind == new.kind
     }
 
-    fn initializer(self, old: &StaticPythonInitializer, new: &StaticPythonInitializer) -> bool {
+    pub(super) fn initializer(
+        self,
+        old: &StaticPythonInitializer,
+        new: &StaticPythonInitializer,
+    ) -> bool {
         self.placed(old.class, new.class)
             && self.same(old.decorator, new.decorator)
             && self.same_optional(old.base, new.base)
@@ -534,7 +533,7 @@ impl Moves {
             })
     }
 
-    fn export(self, old: &SyntaxExportBinding, new: &SyntaxExportBinding) -> bool {
+    pub(super) fn export(self, old: &SyntaxExportBinding, new: &SyntaxExportBinding) -> bool {
         old.kind == new.kind
             && old.type_only == new.type_only
             && old.container == new.container
@@ -574,7 +573,7 @@ impl Moves {
 
     /// Whether `new` declares what `old` did. The documentation of the edited function lies
     /// in its body, and no step reads it, nor where any documentation stands.
-    fn symbol(self, old: &SyntaxSymbol, new: &SyntaxSymbol, is_edited: bool) -> bool {
+    pub(super) fn symbol(self, old: &SyntaxSymbol, new: &SyntaxSymbol, is_edited: bool) -> bool {
         let SyntaxSymbol {
             name,
             qualified_name,
@@ -686,20 +685,25 @@ impl SyntaxFacts {
         new: &Self,
         new_source: &str,
     ) -> Option<PythonBodyEdit> {
-        let limits = self.syntax_limits?;
-        if ShippedLanguage::of(&self.language) != Some(ShippedLanguage::Python)
-            || new.language != self.language
-            || self.has_errors
-            || new.has_errors
-            || new.syntax_limits != Some(limits)
-            || self.left_out_declarations != 0
-            || new.left_out_declarations != 0
-        {
+        if !self.is_whole_python_edit(new) {
             return None;
         }
         EditShift::alignments(old_source, new_source)
             .into_iter()
             .find_map(|shift| self.body_edit_at(old_source, new, new_source, shift))
+    }
+
+    /// Whether these facts and `new` are of Python sources read under the same limits, free
+    /// of errors and with every declaration.
+    pub(super) fn is_whole_python_edit(&self, new: &Self) -> bool {
+        ShippedLanguage::of(&self.language) == Some(ShippedLanguage::Python)
+            && new.language == self.language
+            && !self.has_errors
+            && !new.has_errors
+            && self.syntax_limits.is_some()
+            && new.syntax_limits == self.syntax_limits
+            && self.left_out_declarations == 0
+            && new.left_out_declarations == 0
     }
 
     fn body_edit_at(
@@ -742,7 +746,7 @@ impl SyntaxFacts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use rift_core::ProjectPath;
@@ -755,7 +759,7 @@ mod tests {
                           done = 1\n\n\ndef make(count):\n    total = count\n    \
                           return total\n\n\ndef after():\n    return make(1)\n";
 
-    fn facts(source: &str) -> Arc<SyntaxFacts> {
+    pub(in crate::document) fn facts(source: &str) -> Arc<SyntaxFacts> {
         let key = rift_core::FileKey::released(
             concat!(module_path!(), "::facts").to_owned(),
             "1".to_owned(),
@@ -920,15 +924,29 @@ mod tests {
 
     /// The inner function runs between the check and the write that reads the checked name.
     #[test]
-    fn a_checked_name_is_held_in_every_scope() {
+    fn a_checked_name_is_held_where_a_binding_reaches_it() {
         let source = "class Shape:\n    def __init__(self, part):\n        \
                       if not isinstance(part, int):\n            return\n\n        \
                       def inner():\n            return 1\n\n        self.part = part\n";
-        let quiet = source.replacen("return 1", "other = 1\n            return other", 1);
-        assert!(edit(source, &quiet).is_some());
-        let bound = source.replacen("return 1", "part = 1\n            return part", 1);
-        assert_eq!(edit(source, &bound), None);
-        assert_eq!(edit(&bound, source), None);
+        let own = source.replacen("return 1", "part = 1\n            return part", 1);
+        assert!(edit(source, &own).is_some());
+        assert!(edit(&own, source).is_some());
+        for bound in [
+            source.replacen("return 1", "nonlocal part\n            part = 1", 1),
+            source.replacen(
+                "        self.part",
+                "        part = 1\n        self.part",
+                1,
+            ),
+            source.replacen(
+                "        self.part",
+                "        del part\n        self.part",
+                1,
+            ),
+        ] {
+            assert_eq!(edit(source, &bound), None, "{bound}");
+            assert_eq!(edit(&bound, source), None, "{bound}");
+        }
     }
 
     #[test]

@@ -3764,7 +3764,7 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
         assert_eq!(found, declared);
         // The path pass of `src/lib.rs` names the module alone, and no feature decides that.
         assert_eq!(retained.reused_rust_paths != 0, previous.is_some());
-        assert_eq!(retained.reused_rust_imports, reuse != 0);
+        assert_eq!(retained.rust_import_steps == 0, reuse != 0);
         warm.replay = Some(retained);
         previous = Some(warm);
     }
@@ -3862,7 +3862,7 @@ fn captured_rust_import_tables_keep_order_and_refuse_a_changed_source_set() {
         let reused = warm
             .replay
             .take()
-            .is_some_and(|replay| replay.reused_rust_imports);
+            .is_some_and(|replay| replay.rust_import_steps == 0);
         assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
         (warm, reused)
     };
@@ -3932,7 +3932,7 @@ fn captured_rust_member_preparation_matches_fresh_targets_under_each_budget() {
         let cold = resolution_from_parsed("rust", sources, &MANIFEST, parsed, &resolve_unshared);
         let reused = warm.replay.take().map_or((false, 0), |replay| {
             (
-                replay.reused_rust_member_types,
+                replay.rust_member_steps() == 0,
                 replay.reused_rust_module_files,
             )
         });
@@ -4097,7 +4097,7 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
         let reused = warm
             .replay
             .take()
-            .is_some_and(|replay| replay.reused_rust_returns);
+            .is_some_and(|replay| replay.rust_member_steps() == 0);
         assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
         (warm, reused)
     };

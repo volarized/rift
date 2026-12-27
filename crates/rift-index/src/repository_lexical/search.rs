@@ -12,7 +12,7 @@ use rift_ranking::{
 };
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 
-use super::live::{Live, Totals};
+use super::live::{Live, OFFSET, PATH, SERVED, Totals};
 use crate::lexical::{
     LexicalDocumentRecord, LexicalMatch, LexicalRanking, repository_lexical_match,
 };
@@ -99,7 +99,7 @@ impl RepositoryRead {
                     WHERE term=?2 AND col='file_content'
                 ) SELECT count(*) FROM matching
                 CROSS JOIN repo_lexical_documents d
-                CROSS JOIN live WHERE d.id=matching.doc AND live.lexical=d.projection",
+                {SERVED} AND d.id=matching.doc",
                 live.with
             ))?;
             let mut counts = Vec::new();
@@ -257,6 +257,12 @@ fn history_query() -> String {
             SELECT n.* FROM newest n WHERE NOT EXISTS(
                 SELECT 1 FROM served s
                 JOIN repo_lexical_documents c ON c.projection=s.lexical AND c.identity=n.identity
+                WHERE s.path=n.path)
+            AND NOT EXISTS(
+                SELECT 1 FROM served s
+                JOIN repo_lexical_runs r ON r.projection=s.lexical
+                JOIN repo_lexical_documents c ON c.projection=r.origin AND c.identity=n.identity
+                    AND c.id BETWEEN r.first AND r.last
                 WHERE s.path=n.path)
             ORDER BY n.rank,n.identity
         ), written AS MATERIALIZED (
@@ -466,8 +472,8 @@ fn ranked(
         .prepare_cached("SELECT coalesce(sum(documents),0) FROM repo_lexical_projections")?
         .query_row([], |row| row.get(0))?;
     if documents == stored {
-        // A posting belongs to one path and identity. Only one projection is live per
-        // path, so equal posting and document counts prove the entire corpus is live.
+        // A stored projection serves every stored document, and only one projection is live
+        // per path. Equal document counts prove that the entire corpus is live.
         return native_ranking(tx, live, query, phase, path);
     }
     let documents = u64::try_from(documents).map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -582,7 +588,7 @@ fn native_ranking(
     let weights = crate::lexical::rank_weights();
     let mut sql = format!(
         "{}
-        SELECT d.id,live.path,d.identity,d.kind,d.byte_offset,d.byte_length,
+        SELECT d.id,{PATH},d.identity,d.kind,{OFFSET},d.byte_length,
         bm25(repo_lexical_fts,{weights}) AS rank",
         live.with
     );
@@ -590,12 +596,13 @@ fn native_ranking(
         let isolated = crate::lexical::isolated_weights(field);
         let _ = write!(sql, ",bm25(repo_lexical_fts,{isolated})");
     }
-    sql.push_str(
+    let _ = write!(
+        sql,
         " FROM repo_lexical_fts
         CROSS JOIN repo_lexical_documents d
-        CROSS JOIN live
-        WHERE repo_lexical_fts MATCH ?2 AND d.id=repo_lexical_fts.rowid AND live.lexical=d.projection
-        AND (?3 IS NULL OR live.path=?3) ORDER BY rank,d.identity",
+        {SERVED}
+        AND repo_lexical_fts MATCH ?2 AND d.id=repo_lexical_fts.rowid
+        AND (?3 IS NULL OR {PATH}=?3) ORDER BY rank,d.identity"
     );
     let mut stmt = tx.prepare_cached(&sql)?;
     stmt.query_map(
@@ -672,17 +679,19 @@ fn occurrences(live: Live, terms: Vec<String>, prefix: bool) -> (String, Vec<Val
         let c = field.column();
         let _ = write!(sql, ",sum(col='{c}') AS {c}");
     }
-    sql.push_str(
+    let _ = write!(
+        sql,
         " FROM occurrences GROUP BY doc)
-        SELECT d.id,live.path,d.identity,d.kind,d.byte_offset,d.byte_length,d.tokens",
+        SELECT d.id,{PATH},d.identity,d.kind,{OFFSET},d.byte_length,d.tokens"
     );
     for field in SearchableField::ALL {
         let _ = write!(sql, ",f.{}", field.column());
     }
-    sql.push_str(
+    let _ = write!(
+        sql,
         " FROM frequencies f
         CROSS JOIN repo_lexical_documents d
-        CROSS JOIN live WHERE d.id=f.doc AND d.projection=live.lexical",
+        {SERVED} AND d.id=f.doc"
     );
     (sql, values)
 }

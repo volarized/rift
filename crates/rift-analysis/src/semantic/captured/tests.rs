@@ -13,6 +13,8 @@ use crate::{
 use crate::source::tests::captured_source;
 
 mod python_replay;
+mod rust_imports;
+mod rust_member_types;
 mod rust_rows;
 
 fn assert_same_uses(left: &WorkspaceSemantics, right: &WorkspaceSemantics) {
@@ -41,6 +43,15 @@ fn source_file(path: &str, text: &str) -> IndexedFile {
 fn local_file(path: &str, text: &str) -> IndexedFile {
     let key = crate::test_capture::static_digest(text);
     file_of(path, text, key, SyntaxDocument::without_package_bindings)
+}
+
+/// One file for each text, as `parse` holds it.
+fn files_by_text<'text>(
+    texts: impl IntoIterator<Item = &'text str>,
+    parse: impl Fn(&str) -> IndexedFile,
+) -> std::collections::BTreeMap<&'text str, IndexedFile> {
+    let files = texts.into_iter().map(|text| (text, parse(text)));
+    files.collect()
 }
 
 fn source_file_with_key(path: &str, text: &str, key: rift_core::FileKey) -> IndexedFile {
@@ -442,6 +453,63 @@ fn rust_preparation_comes_from_the_publication_the_input_names() {
     let cold = project_with_metadata(&files, &metadata, 3, None);
     assert_eq!(named.graph().records(), cold.graph().records());
     assert_same_uses(&named, &cold);
+}
+
+/// The build that lays the files of an overlay over its base takes the rows the build of
+/// those files alone admitted, and holds what a build that made them again holds.
+#[test]
+fn a_build_over_the_base_takes_the_rows_of_the_files_built_alone() {
+    let user = source_file(
+        "user.ts",
+        "import { first } from './target.js';\nexport function user() { first(); }",
+    );
+    let before = source_file("target.ts", "export function first() {}");
+    let after = source_file(
+        "target.ts",
+        "export function added() {}\nexport class Holder { size = 1; }\nexport function first() { added(); }",
+    );
+    let base = static_project(&[&user, &before], 1, None);
+    let alone = static_project(&[&after], 2, None);
+    let files = [&user, &after];
+    let apart = project_prepared_by(&files, &[], 3, (Some(&base), None));
+
+    let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .install()
+        .expect("recorder");
+    let shared = project_prepared_by(&files, &[], 3, (Some(&base), Some(&alone)));
+    drop(recorder);
+    let records = drain.queued_records();
+    let admission = records
+        .iter()
+        .find(|record| record.message() == "Admitted captured declarations")
+        .expect("the admission is recorded");
+    let fields: serde_json::Value =
+        serde_json::from_str(admission.fields()).expect("record fields");
+    for (field, files) in [
+        ("files", "2"),
+        ("carried_files", "1"),
+        ("prepared_files", "1"),
+    ] {
+        assert_eq!(fields[field], files, "{field}: {fields}");
+    }
+
+    let cold = static_project(&files, 3, None);
+    for other in [&apart, &cold] {
+        assert_eq!(shared.graph().records(), other.graph().records());
+        assert_eq!(shared.graph().edges(), other.graph().edges());
+        assert_same_uses(&shared, other);
+    }
+    // The next edit follows the build that took the rows as it follows any other.
+    let next = source_file(
+        "target.ts",
+        "export function first() {}\nexport function last() {}",
+    );
+    let files = [&user, &next];
+    let warm = static_project(&files, 4, Some(&shared));
+    let cold = static_project(&files, 4, None);
+    assert_eq!(warm.graph().records(), cold.graph().records());
+    assert_eq!(warm.graph().edges(), cold.graph().edges());
+    assert_same_uses(&warm, &cold);
 }
 
 #[test]
@@ -2074,11 +2142,11 @@ fn a_body_edit_beside_a_module_of_two_crates_replays_the_other_files() {
 }
 
 /// An edit in a function body moves what the file declares below it, and nothing else that
-/// the imports, the members and the returns of the tree follow from. They are taken over,
-/// also beside a module that several crates compile. Tests compare them with freshly built
-/// ones in every publication that takes them over (`Namespaces::check_prepared`).
+/// the imports of the tree follow from. They are taken over, also beside a module that
+/// several crates compile. Tests compare them with freshly built ones in every publication
+/// that follows another (`Namespaces::check_prepared`).
 #[test]
-fn a_body_edit_takes_over_the_imports_members_and_returns() {
+fn a_body_edit_takes_over_the_imports() {
     // `first` stands above every other declaration, so its body moves them all.
     let shapes = |body: &str| {
         let text = format!(
@@ -2152,10 +2220,8 @@ fn a_body_edit_takes_over_the_imports_members_and_returns() {
         ("", "", false),
     ];
     // Every text is parsed once: a file a step leaves alone keeps its facts.
-    let shapes = steps.map(|(first, _, _)| (first, shapes(first)));
-    let shapes = std::collections::BTreeMap::from(shapes);
-    let common = steps.map(|(_, ready, _)| (ready, common(ready)));
-    let common = std::collections::BTreeMap::from(common);
+    let shapes = files_by_text(steps.map(|(first, _, _)| first), shapes);
+    let common = files_by_text(steps.map(|(_, ready, _)| ready), common);
     for shared in [false, true] {
         let mut previous: Option<WorkspaceSemantics> = None;
         for (revision, step) in (1..).zip(steps) {
@@ -2171,11 +2237,14 @@ fn a_body_edit_takes_over_the_imports_members_and_returns() {
             let replay = warm.static_resolution.replay.as_deref().expect("a record");
             let kept = step.2;
             assert_eq!(
-                replay.reused_rust_tables(),
-                (kept, kept, kept),
+                replay.rust_import_steps() == 0,
+                kept,
                 "{step:?}, with a module of several crates: {shared}"
             );
             if previous.is_some() {
+                // The edited file, and another edited one or the one that names its types.
+                let looked_up = replay.rust_member_steps();
+                assert!(looked_up <= 2, "{step:?}: {looked_up} files");
                 assert!(
                     replay.reused_rust > 0,
                     "{step:?}: the file apart runs again"
@@ -3183,6 +3252,312 @@ fn equal_declarations_of_two_modules_are_two_declarations() {
     }
 }
 
+/// Edits of the declarations in the module: their names, the text they replace, the text
+/// they put there, and how many files resolve again at most, where the edit lies behind
+/// everything the other files name.
+const DECLARED_EDITS: [(&str, &str, &str, Option<usize>); 13] = [
+    // The module, the two files with an alias or a glob of it that others see, and the one
+    // that names the function through a glob before it is there.
+    (
+        "a new function",
+        "    2\n}\n",
+        "    2\n}\npub fn fresh() {}\n",
+        Some(4),
+    ),
+    // The first three, and the file that calls the function.
+    (
+        "a longer signature",
+        "pub fn below()",
+        "pub fn below(more: u8)",
+        Some(4),
+    ),
+    (
+        "a new use",
+        "use crate::kinds::Kind;\n",
+        "use crate::kinds::Kind;\nuse crate::alone::alone;\n",
+        None,
+    ),
+    (
+        "a use of another type",
+        "use crate::kinds::Kind;\n",
+        "use crate::kinds::Other as Kind;\n",
+        None,
+    ),
+    (
+        "a new module",
+        "pub const LIMIT",
+        "pub mod nested { pub fn fresh() {} }\npub const LIMIT",
+        None,
+    ),
+    (
+        "a new method",
+        "        &self.kind\n    }\n",
+        "        &self.kind\n    }\n    pub fn name(&self) -> Kind { todo!() }\n",
+        None,
+    ),
+    (
+        "another return",
+        "pub fn above() -> Held",
+        "pub fn above() -> Kind",
+        None,
+    ),
+    (
+        "a function less",
+        "pub fn below() -> u8 {\n    2\n}\n",
+        "",
+        None,
+    ),
+    (
+        "a second function of a name",
+        "    2\n}\n",
+        "    2\n}\npub fn above() {}\n",
+        None,
+    ),
+    ("a private constant", "pub const LIMIT", "const LIMIT", None),
+    (
+        "a configured function",
+        "pub fn below()",
+        "#[cfg(feature = \"none\")]\npub fn below()",
+        None,
+    ),
+    (
+        "another implementation header",
+        "impl Named for Held",
+        "impl Named for Alias",
+        None,
+    ),
+    ("another bound", "F: Fn(&T)", "F: Fn(u8, &T)", None),
+];
+
+/// The files of [`imported_module`] with one more, which takes every name of the module and
+/// calls a function that is there after an edit only.
+fn globbed_module(api: &str, returned: &str) -> Vec<IndexedFile> {
+    let mut files = imported_module(api, returned);
+    files.push(source_file(
+        "src/globbed.rs",
+        "use crate::api::*;\npub fn run() {\n    fresh();\n    above().kind().leaf();\n}\n",
+    ));
+    for file in &mut files {
+        if file.path().as_str() == APP_LIB.0 {
+            *file = source_file(
+                APP_LIB.0,
+                "pub mod alone;\npub mod api;\npub mod calls;\npub mod closures;\n\
+                 pub mod globbed;\npub mod kinds;\npub mod shared;\npub use api::below;\n",
+            );
+        }
+    }
+    files.sort_by_key(|file| file.path().clone());
+    files
+}
+
+/// A step over another file lists the declarations of the module it read and the names it
+/// looked up, found or not. An edit of a declaration runs those again that read it or get
+/// another answer, and the uses equal those of a build from nothing.
+#[test]
+fn an_edit_of_an_imported_declaration_reaches_what_reads_it() {
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let before = globbed_module(IMPORTED, "Other");
+    let returning = globbed_module(IMPORTED, "Kind");
+    for (name, written, edited, resolved_max) in DECLARED_EDITS {
+        assert!(IMPORTED.contains(written), "{name}");
+        let after = globbed_module(&IMPORTED.replacen(written, edited, 1), "Other");
+        let tree = |is_edited: bool, returns_kind: bool| {
+            let api = if is_edited { &after } else { &before };
+            let kinds = if returns_kind { &returning } else { &before };
+            let files = before.iter().enumerate();
+            files
+                .map(|(at, file)| match file.path().as_str() {
+                    "src/api.rs" => &api[at],
+                    "src/kinds.rs" => &kinds[at],
+                    _ => file,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut held = project_with_metadata(&tree(false, false), &metadata, 1, None);
+        for (revision, (is_edited, returns_kind, is_of_module)) in (2..).zip([
+            (true, false, true),
+            (true, true, false),
+            (false, true, true),
+            // Both files at once.
+            (true, false, false),
+            (false, false, true),
+        ]) {
+            let files = tree(is_edited, returns_kind);
+            let warm = project_with_metadata(&files, &metadata, revision, Some(&held));
+            let cold = project_with_metadata(&files, &metadata, revision, None);
+            let step = format!("{name}, step {revision}");
+            assert_eq!(warm.graph().records(), cold.graph().records(), "{step}");
+            assert_eq!(warm.graph().edges(), cold.graph().edges(), "{step}");
+            assert_same_uses(&warm, &cold);
+            assert_eq!(static_outputs(&warm), static_outputs(&cold), "{step}");
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            if let Some(resolved_max) = resolved_max.filter(|_| is_of_module) {
+                let resolved = replay.recomputed_rust;
+                assert!(
+                    resolved <= resolved_max,
+                    "{step}: {resolved} files ran again"
+                );
+            }
+            held = warm;
+        }
+    }
+}
+
+/// The same in a worktree, one edit after the other over one base.
+#[test]
+fn an_edit_of_an_imported_declaration_in_an_overlay_reaches_what_reads_it() {
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let before = globbed_module(IMPORTED, "Other");
+    let files = before.iter().collect::<Vec<_>>();
+    let base = project_with_metadata(&files, &metadata, 1, None);
+    let api = ProjectPath::new("src/api.rs").expect("source path");
+    let is_api = |file: &&IndexedFile| *file.path() == api;
+    let at = files.iter().position(is_api).expect("the module");
+    let changed = std::collections::BTreeSet::from([api]);
+    let mut earlier: Option<OverlaidProject> = None;
+    for (revision, (name, written, edited, _)) in (2..).zip(DECLARED_EDITS) {
+        let after = source_file("src/api.rs", &IMPORTED.replacen(written, edited, 1));
+        let mut files = files.clone();
+        files[at] = &after;
+        let follows = (&base, earlier.as_ref());
+        let warm = OverlaidProject::build(&files, &metadata, revision, follows, &changed);
+        let cold = project_with_metadata(&files, &metadata, revision, None);
+        assert_eq!(warm.uses(&base), sorted_uses(cold.static_uses()), "{name}");
+        earlier = Some(warm);
+    }
+}
+
+/// A module many files call. Above the function they call another one comes, grows and
+/// goes. Below it the type it returns comes, becomes another one and goes, and the function
+/// stays where it is. After each edit the uses equal those of a build from nothing, in the
+/// main checkout and in a worktree.
+#[test]
+fn callers_follow_a_return_type_past_what_moves_around_it() {
+    use std::fmt::Write as _;
+
+    const ABOVE: [&str; 4] = [
+        "",
+        "pub fn above() -> u8 { 1 }\n",
+        "pub fn above() -> u8 {\n    let one = 1;\n    one\n}\n",
+        "pub fn above(more: crate::kinds::Kind) -> crate::kinds::Kind { more }\n",
+    ];
+    const BELOW: [&str; 4] = [
+        "",
+        "use crate::kinds::Kind as T;\n",
+        "pub struct T;\nimpl T { pub fn leaf(&self) {} }\n",
+        "use crate::kinds::Other as T;\n",
+    ];
+    /// The text above the function and the one below it.
+    const STEPS: [(usize, usize); 14] = [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (0, 0),
+        (0, 1),
+        (0, 0),
+        (0, 2),
+        (0, 3),
+        (2, 3),
+        (1, 1),
+        (1, 0),
+        (3, 1),
+        (3, 0),
+        (0, 1),
+    ];
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let callers = (0..12).map(|number| format!("caller{number:02}"));
+    let callers = callers.collect::<Vec<_>>();
+    let mut root = String::from("pub mod api;\npub mod kinds;\n");
+    for caller in &callers {
+        writeln!(root, "pub mod {caller};").expect("a string takes text");
+    }
+    let mut others = vec![
+        source_file(APP_LIB.0, &root),
+        source_file(
+            "src/kinds.rs",
+            "pub struct Kind;\nimpl Kind { pub fn leaf(&self) {} }\n\
+             pub struct Other;\nimpl Other { pub fn leaf(&self) {} }\n",
+        ),
+    ];
+    others.extend(callers.iter().map(|caller| {
+        let text = "pub fn run() { crate::api::make().leaf(); }\n";
+        source_file(&format!("src/{caller}.rs"), text)
+    }));
+    let api = ProjectPath::new("src/api.rs").expect("source path");
+    let changed = std::collections::BTreeSet::from([api]);
+    let apis = STEPS.map(|(above, below)| {
+        let (above, below) = (ABOVE[above], BELOW[below]);
+        let text = format!("{above}pub fn make() -> T {{\n    loop {{}}\n}}\n{below}");
+        source_file("src/api.rs", &text)
+    });
+    let tree = |step: usize| {
+        let mut files = others.iter().chain([&apis[step]]).collect::<Vec<_>>();
+        files.sort_by_key(|file| file.path().clone());
+        files
+    };
+    let base = project_with_metadata(&tree(0), &metadata, 1, None);
+    let mut held: Option<WorkspaceSemantics> = None;
+    let mut overlaid: Option<OverlaidProject> = None;
+    for (revision, step) in (2..).zip(1..STEPS.len()) {
+        let files = tree(step);
+        let name = format!("step {step}: {:?}", STEPS[step]);
+        let previous = held.as_ref().unwrap_or(&base);
+        let warm = project_with_metadata(&files, &metadata, revision, Some(previous));
+        let cold = project_with_metadata(&files, &metadata, revision, None);
+        assert_eq!(warm.graph().records(), cold.graph().records(), "{name}");
+        assert_eq!(warm.graph().edges(), cold.graph().edges(), "{name}");
+        assert_same_uses(&warm, &cold);
+        assert_eq!(static_outputs(&warm), static_outputs(&cold), "{name}");
+        let reached = cold.static_occurrences();
+        let reached = reached.filter(|row| format!("{:?}", row.target).contains("leaf"));
+        let is_typed = STEPS[step].1 != 0;
+        assert_eq!(reached.count() >= callers.len(), is_typed, "{name}");
+        let follows = (&base, overlaid.as_ref());
+        let over = OverlaidProject::build(&files, &metadata, revision, follows, &changed);
+        assert_eq!(over.uses(&base), sorted_uses(cold.static_uses()), "{name}");
+        held = Some(warm);
+        overlaid = Some(over);
+    }
+}
+
+/// An edited declaration in one step with a feature that takes another one out of the file:
+/// the files that call the other one change too.
+#[test]
+fn an_edited_declaration_beside_a_changed_feature_reaches_the_readers() {
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let manifests = ["'extra'", ""].map(|default| {
+        format!(
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n\
+             [features]\ndefault = [{default}]\nextra = []\n"
+        )
+    });
+    let root = source_file(APP_LIB.0, "pub mod api;\npub mod calls;\n");
+    let calls = source_file(
+        "src/calls.rs",
+        "pub fn run() { crate::api::gated(); crate::api::always(); }\n",
+    );
+    let apis = ["", "more: u8"].map(|parameters| {
+        let text = format!(
+            "pub fn first({parameters}) {{}}\n#[cfg(feature = \"extra\")]\npub fn gated() {{}}\n\
+             pub fn always() {{}}\n"
+        );
+        source_file("src/api.rs", &text)
+    });
+    let mut held: Option<WorkspaceSemantics> = None;
+    for (revision, (api, feature)) in (1..).zip([(0, 0), (1, 1), (0, 0), (1, 0), (0, 1)]) {
+        let metadata = [PackageSource::new(&manifest, &manifests[feature])];
+        let files = [&apis[api], &calls, &root];
+        let warm = project_with_metadata(&files, &metadata, revision, held.as_ref());
+        let cold = project_with_metadata(&files, &metadata, revision, None);
+        assert_same_uses(&warm, &cold);
+        assert_eq!(static_outputs(&warm), static_outputs(&cold), "{revision}");
+        held = Some(warm);
+    }
+}
+
 /// Several files read two edited ones, some of them both, and claim what they named there
 /// in units of the graph. After each edit they claim it in the units these files have then.
 #[test]
@@ -3240,6 +3615,13 @@ fn body_edits_of_two_files_keep_their_many_readers() {
         assert_same_uses(&warm, &cold);
         assert_eq!(static_outputs(&warm), static_outputs(&cold), "{revision}");
         assert_eq!(claims_of(&warm), claims, "step {revision}");
+        let replay = warm.static_resolution.replay.as_deref().expect("a record");
+        // The edited files, and the two with aliases of declarations the edits move.
+        let counts = (replay.recomputed_rust, replay.recomputed_rust_late);
+        assert!(
+            counts.0 <= 4 && counts.1 <= 4,
+            "step {revision}: {counts:?} files ran again"
+        );
         held = warm;
     }
 }
@@ -3514,11 +3896,10 @@ impl OverlaidProject {
         sorted_uses(layers.map(|(_, used)| used))
     }
 
-    /// Whether this build took over the imports, the members and the returns of the Rust
-    /// files.
-    fn takes_rust_tables(&self) -> bool {
+    /// Whether this build took over the imports of the Rust files.
+    fn takes_rust_imports(&self) -> bool {
         let replay = self.semantics.static_replay().expect("a record");
-        replay.reused_rust_tables() == (true, true, true)
+        replay.rust_import_steps() == 0
     }
 
     /// How many Rust files this build resolved again, by their earlier and their late passes.
@@ -3581,9 +3962,19 @@ fn sorted_uses<'a>(uses: impl Iterator<Item = crate::StaticUse<'a>>) -> Vec<Stri
 /// `tables` lists the texts each file can have, `manifests` those of the manifest.
 fn assert_a_chain_over_a_base_equals_cold_builds(
     tables: &[(&str, &[Option<&str>])],
-    (manifest, manifests): (&str, &[&str]),
+    manifests: (&str, &[&str]),
 ) {
-    const LAST_REVISION: u64 = 97;
+    assert_a_chain_beside_a_package_equals_cold_builds(tables, manifests, None, 97);
+}
+
+/// The same with the path and the text of the manifest of another package, which stays. The
+/// last build has the revision `last`.
+fn assert_a_chain_beside_a_package_equals_cold_builds(
+    tables: &[(&str, &[Option<&str>])],
+    (manifest, manifests): (&str, &[&str]),
+    beside: Option<(&ProjectPath, &str)>,
+    last: u64,
+) {
     const BASE_MOVES_EVERY: u64 = 12;
     let manifest = ProjectPath::new(manifest).expect("manifest path");
     // Every text is parsed once: a file keeps its facts while the overlay holds it.
@@ -3600,9 +3991,13 @@ fn assert_a_chain_over_a_base_equals_cold_builds(
             .filter_map(|(texts, &at)| texts[at].as_ref())
             .collect::<Vec<_>>()
     };
+    let metadata = |text: usize| {
+        let beside = beside.map(|(path, text)| PackageSource::new(path, text));
+        let varied = PackageSource::new(&manifest, manifests[text]);
+        std::iter::once(varied).chain(beside).collect::<Vec<_>>()
+    };
     let cold = |text: usize, chosen: &[usize], revision| {
-        let metadata = [PackageSource::new(&manifest, manifests[text])];
-        project_with_metadata(&tree(chosen), &metadata, revision, None)
+        project_with_metadata(&tree(chosen), &metadata(text), revision, None)
     };
     let mut chosen = vec![0_usize; tables.len()];
     let mut text = 0_usize;
@@ -3612,7 +4007,7 @@ fn assert_a_chain_over_a_base_equals_cold_builds(
     let mut earlier: Option<OverlaidProject> = None;
     let mut stated = sorted_uses(base.static_uses());
     let mut changed_answers = 0_usize;
-    for revision in 2..=LAST_REVISION {
+    for revision in 2..=last {
         let mut edits = Vec::new();
         for _ in 0..=draws.below(2) {
             let file = draws.below(tables.len());
@@ -3633,9 +4028,9 @@ fn assert_a_chain_over_a_base_equals_cold_builds(
         if text != base_text {
             changed.insert(manifest.clone());
         }
-        let metadata = [PackageSource::new(&manifest, manifests[text])];
         let follows = (&base, earlier.as_ref());
-        let warm = OverlaidProject::build(&tree(&chosen), &metadata, revision, follows, &changed);
+        let warm =
+            OverlaidProject::build(&tree(&chosen), &metadata(text), revision, follows, &changed);
         let expected = sorted_uses(cold(text, &chosen, revision).static_uses());
         assert_eq!(warm.uses(&base), expected, "revision {revision}: {edits:?}");
         changed_answers += usize::from(expected != stated);
@@ -3859,11 +4254,11 @@ fn an_edit_on_a_wide_branch_resolves_the_edited_file_and_who_names_it() {
     }
 }
 
-/// An edit of a function body in an overlay takes over the imports, the members and the
-/// returns of the build before it, also when the overlay declares what its base does not.
+/// An edit of a function body in an overlay takes over the imports of the build before it,
+/// also when the overlay declares what its base does not.
 /// Over another base the first build makes them anew.
 #[test]
-fn body_edits_over_a_base_take_over_the_imports_members_and_returns() {
+fn body_edits_over_a_base_take_over_the_imports() {
     let shapes = |body: &str| {
         let text = format!(
             "pub fn first() -> Shape {{\n    {body}\n    Shape {{ size: Size }}\n}}\n\
@@ -3914,7 +4309,7 @@ fn body_edits_over_a_base_take_over_the_imports_members_and_returns() {
         let warm = OverlaidProject::build(&files, &metadata, revision, follows, &changed);
         let cold = project_with_metadata(&files, &metadata, revision, None);
         assert_eq!(warm.uses(&base), sorted_uses(cold.static_uses()));
-        assert_eq!(warm.takes_rust_tables(), kept, "revision {revision}");
+        assert_eq!(warm.takes_rust_imports(), kept, "revision {revision}");
         earlier = Some(warm);
     }
 
@@ -3926,7 +4321,7 @@ fn body_edits_over_a_base_take_over_the_imports_members_and_returns() {
     let warm = OverlaidProject::build(&files, &metadata, 21, follows, &changed);
     let cold = project_with_metadata(&files, &metadata, 21, None);
     assert_eq!(warm.uses(&base), sorted_uses(cold.static_uses()));
-    assert!(!warm.takes_rust_tables(), "another base");
+    assert!(!warm.takes_rust_imports(), "another base");
 }
 
 /// An edit of files whose uses the late Rust passes state.

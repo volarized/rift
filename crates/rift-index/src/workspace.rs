@@ -4332,10 +4332,16 @@ impl WorkspaceIndex {
         )?;
         // The overlay holds the changed files alone, so the paths its projections moved
         // are found over the tree both publications answer for.
-        rebuilt.lexical_projection_changes = self.projection_changes(
-            &rebuilt.files.flattened(),
-            &rebuilt.raw_syntax.flattened(),
-            &rebuilt.frameworks,
+        rebuilt.lexical_projection_changes = rift_tracing::traced!(
+            component = "index",
+            operation = "index.projection_changes",
+            {
+                self.projection_changes(
+                    &rebuilt.files.flattened(),
+                    &rebuilt.raw_syntax.flattened(),
+                    &rebuilt.frameworks,
+                )
+            }
         );
         // A rebuild that names no file, or read again what this index holds, holds the tree
         // this index does. No row moves, so it answers for the revision the store already holds.
@@ -4456,6 +4462,22 @@ impl WorkspaceIndex {
 
     /// Reads changed files in bounded parallel batches and admits them in path order.
     fn read_changed_paths(
+        &self,
+        changes: &PathChanges,
+        contents: &mut IndexContents,
+        read: &BuildRead,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RiftError> {
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.read_changed",
+            files = changes.indexed().count(),
+            { self.read_changed_batches(changes, contents, read, cancelled) }
+        )
+    }
+
+    /// The body of [`Self::read_changed_paths`].
+    fn read_changed_batches(
         &self,
         changes: &PathChanges,
         contents: &mut IndexContents,
@@ -5405,11 +5427,14 @@ impl WorkspaceIndex {
         let mut staged = None;
         for group in groups {
             let derived = self.derived_rows(&group, bounds, work, files)?;
+            // One path is one transaction, whatever it holds.
+            let alone = group.len() == 1;
             let batches = work.transaction.runs(derived.attached_to(group), |change| {
                 let units = change
                     .file
                     .as_ref()
                     .and_then(|file| file.lexical)
+                    .filter(|_| !alone)
                     .map_or(0, crate::repository_lexical::unit_count);
                 (units.max(1), source_bytes(change))
             });

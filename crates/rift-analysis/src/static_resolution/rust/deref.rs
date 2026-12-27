@@ -13,7 +13,7 @@ use super::receivers::ArgumentSite;
 use super::references::{ReceiverOwner, callee_parameters, source_text};
 use super::{
     CallableReturn, Cell, Namespaces, Row, SelfKind, generic_end, is_type_binding,
-    is_value_binding, record_declarations, self_kind,
+    is_value_binding, record_declaration, self_kind,
 };
 use crate::static_resolution::{Binding, File, Target, Work};
 
@@ -88,7 +88,7 @@ impl<'source> Namespaces<'source> {
             return;
         }
         wrapper_path.push(RustStdName::Target.as_str().to_owned());
-        let target = self.members.get(&wrapper_path).copied().flatten();
+        let target = self.member_at(&wrapper_path);
         let proof =
             self.deref_implementation(file, implementation, target, *trait_range, name, work);
         self.local_deref
@@ -181,7 +181,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         path.push(member.to_owned());
-        if self.methods.contains_key(&path) || self.members.contains_key(&path) {
+        if self.has_method(&path) || self.has_member(&path) {
             return None;
         }
         let Binding::Found(receiver_binding) =
@@ -209,14 +209,14 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        let parameter = matched_return_parameter(callee, returned, selected, work)?;
+        let parameter = matched_return_parameter(callee, &returned, selected, work)?;
         let argument = typed_argument(file, callee, call, parameter)?;
         let ReceiverOwner::Target(target, _) =
             self.receiver_owner_at_depth(file, argument, work, depth)?
         else {
             return None;
         };
-        record_declarations(target.file.path.as_str());
+        record_declaration(target);
         if target.file.placement.origin() != origin
             || self.key_path(target)?.first() != Some(crate_name)
         {
@@ -334,7 +334,7 @@ fn matched_return_parameter<'source>(
     selected: &Implementation<'source>,
     work: &mut Work,
 ) -> Option<&'source str> {
-    record_declarations(callee.file.path.as_str());
+    record_declaration(callee);
     let source = callee.file.source;
     let name = callee.symbol.name_range?;
     let header_end = callee.symbol.body_range?.start;

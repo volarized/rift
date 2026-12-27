@@ -62,6 +62,7 @@ terms! {
     PubSuper => "pub(super)",
     PubSelf => "pub(self)",
     Private(PRIVATE) => "private",
+    Dyn => "dyn",
     Mut(MUT) => "mut",
     As(AS) => "as",
     PubIn => "pub(in ",

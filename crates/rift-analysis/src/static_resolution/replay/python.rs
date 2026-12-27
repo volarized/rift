@@ -21,9 +21,13 @@ use super::super::python_edges::file_rows;
 use super::super::{Index, Work};
 use super::askers::{Asker, Askers, Question, Stage, Step};
 use super::changed_rows::ChangedRows;
+use super::edited::{EditedFile, ReadAlike};
 use super::lookups::{Asked, Cell, Interned, Row, TableName, record_presence, record_row};
 use super::shared_map::SharedMap;
-use super::{ShiftedFile, StaticReplay, Succession, record_file, record_step};
+use super::{
+    ShiftedFile, StaticReplay, Succession, record_file, record_name, record_placeless_step,
+    record_step,
+};
 
 /// The chains that lead from one file to the next, in the order they are stated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +54,12 @@ impl Chain {
 
     const fn step(self) -> Step {
         Step::Table(self.stage())
+    }
+
+    /// Whether the rows of the chain hold places of other files. Imports and bases lead to a
+    /// path and a name, and an alias to the place of a further alias.
+    const fn has_places(self) -> bool {
+        matches!(self, Self::Aliases)
     }
 }
 
@@ -441,15 +451,15 @@ impl PythonTables {
         Some(at)
     }
 
-    /// Whether a name is imported at all is stated by its own file, so a name without a row
-    /// is a read of that file.
+    /// Whether a name is imported at all is stated by its own file, so for a name without a
+    /// row that file is asked.
     fn imported(&self, path: &str, name: &str) -> Option<(&str, &str)> {
         if !self.states(Chain::Imports) {
             return None;
         }
         let links = self.imports.get(path).map_or(&[][..], |links| &**links);
         let Ok(at) = links.binary_search_by(|link| (*link.name).cmp(name)) else {
-            record_file(path);
+            record_name(path, name);
             return None;
         };
         record_lookup(TableName::PythonImports, &(path, name), Some(&links[at]));
@@ -458,7 +468,7 @@ impl PythonTables {
     }
 
     /// The bases the class `class` of the file at `path` names. Which classes a file
-    /// declares is stated by the file, so an unknown class is a read of it.
+    /// declares is stated by the file, so for an unknown class it is asked.
     pub(in crate::static_resolution) fn class_bases(
         &self,
         path: &str,
@@ -469,7 +479,7 @@ impl PythonTables {
         }
         let classes = self.bases.get(path).map_or(&[][..], |classes| &**classes);
         let Ok(at) = classes.binary_search_by(|held| (*held.class).cmp(class)) else {
-            record_file(path);
+            record_name(path, class);
             return None;
         };
         let bases = &classes[at];
@@ -1003,25 +1013,29 @@ impl Touched {
     }
 
     /// The files whose step for `chain` can state something else: the changed ones, and
-    /// those that read a changed file or a changed row.
+    /// those that read a changed row or something of a changed file that is not as it was.
     ///
-    /// A `shifted` file declares what it declared, so an import and a base that lead there
-    /// lead where they did, and their rows hold no place. The row of an alias holds the place
-    /// of a further alias.
+    /// The rows of imports and bases hold no place of another file, so what is only moved
+    /// leaves them. The row of an alias holds the place of a further alias.
     fn due(
         &self,
         chain: Chain,
         tables: &PythonTables,
-        (askers, shifted): (&Askers, &BTreeMap<ProjectPath, ShiftedFile>),
+        askers: &Askers,
+        (shifted, edited): (
+            &BTreeMap<ProjectPath, ShiftedFile>,
+            &BTreeMap<ProjectPath, EditedFile>,
+        ),
         changed: Option<&ChangedRows>,
     ) -> Vec<ProjectPath> {
         let mut due = self.present.clone();
         if let Some(changed) = changed {
-            let has_places = chain == Chain::Aliases;
-            let present = self.present.iter();
-            let present = present.filter(|path| has_places || !shifted.contains_key(*path));
-            let paths = present.chain(&self.gone);
-            let mut numbers = askers.of_files(paths.map(ProjectPath::as_str));
+            let alike = if chain.has_places() {
+                ReadAlike::default()
+            } else {
+                ReadAlike::python(shifted, edited)
+            };
+            let mut numbers = alike.readers(askers, self.present.iter().chain(&self.gone));
             numbers.extend(askers.of_rows(changed, |_, _| None));
             let step = chain.step();
             let readers = numbers
@@ -1110,15 +1124,21 @@ fn state_chain(
     changed: &mut Option<ChangedRows>,
     work: &mut Work,
 ) -> usize {
-    let read = (&succession.askers, &succession.shifted);
-    let due = touched.due(chain, &index.python, read, changed.as_ref());
+    let alike = (&succession.shifted, &succession.edited);
+    let due = touched.due(
+        chain,
+        &index.python,
+        &succession.askers,
+        alike,
+        changed.as_ref(),
+    );
     let askers = &mut succession.askers;
     let results = {
         let interned = Arc::new(Interned::beside(askers));
         let index = &*index;
         each(&due, |path| {
             let file = index.files.0.get(path.as_str())?;
-            let ((stated, used), questions) = record_step(path.as_str(), &interned, || {
+            let run = || {
                 let mut work = Work::new();
                 let stated = match chain {
                     Chain::Imports => Stated::Imports(index.python_links(file, &mut work)),
@@ -1126,7 +1146,12 @@ fn state_chain(
                     Chain::Aliases => Stated::Aliases(index.python_alias_links(file, &mut work)),
                 };
                 (stated, work.used)
-            });
+            };
+            let ((stated, used), questions) = if chain.has_places() {
+                record_step(path.as_str(), &interned, run)
+            } else {
+                record_placeless_step(path.as_str(), &interned, run)
+            };
             // These steps read no declaration in the graph. One that did would not be
             // selected by a change there, so it counts as a step without a list.
             let graph = |question: &Arc<Question>| {

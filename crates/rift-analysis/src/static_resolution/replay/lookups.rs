@@ -3,8 +3,8 @@
 //! A [`Table`] keeps its rows private, so a step reads one only through a lookup that is
 //! recorded, misses included. A row is compared by the declarations it names, not by their
 //! positions: a declaration is its file, its name and its ordinal there. A step that reads
-//! more of a declaration than that, its text, its facts or a position, records the
-//! declaring file with [`record_declarations`].
+//! more of a declaration than that, its text, its facts or its position, records it with
+//! [`record_declaration`], and one that reads more of the file with [`record_declarations`].
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
@@ -188,8 +188,8 @@ pub(in crate::static_resolution) trait Asked {
         None
     }
 
-    /// The file a position in the key belongs to. The step learned the position there, so
-    /// it reads the file: an edit moves the row, and leaves another or none at the key.
+    /// The file a position in the key belongs to. An edit of the file moves the row, and
+    /// leaves another or none at the key, so the step lists that it asked for a place there.
     fn placed_in(&self) -> Option<&str> {
         None
     }
@@ -287,12 +287,12 @@ impl Asked for (&str, ByteRange, bool) {
 }
 
 /// The categories of a declaration.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::static_resolution) struct Kinds(Box<[SymbolKind]>);
 
 /// A declaration without its positions: everything a pass reads of a looked-up symbol
 /// before it records the declaring file.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::static_resolution) struct Declared {
     path: Box<str>,
     /// The module of the placement, which tells the placements of a shared source apart.
@@ -311,7 +311,7 @@ pub(in crate::static_resolution) struct Declared {
 }
 
 /// One part of a table row, in owned form.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::static_resolution) enum Cell {
     Nothing,
     Count(usize),
@@ -325,7 +325,7 @@ impl Cell {
         Self::Text(text.into())
     }
 
-    pub(super) fn heap_bytes(&self) -> usize {
+    pub(in crate::static_resolution) fn heap_bytes(&self) -> usize {
         match self {
             Self::Nothing | Self::Count(_) | Self::Range(_) => 0,
             Self::Text(text) => text.len(),
@@ -461,7 +461,7 @@ impl Key {
     }
 
     /// The position this key is, with its file.
-    pub(super) fn site(&self) -> Option<(&str, ByteRange)> {
+    pub(in crate::static_resolution) fn site(&self) -> Option<(&str, ByteRange)> {
         match self {
             Self::Path(_)
             | Self::Pair(..)
@@ -476,7 +476,7 @@ impl Key {
         }
     }
 
-    pub(super) fn heap_bytes(&self) -> usize {
+    pub(in crate::static_resolution) fn heap_bytes(&self) -> usize {
         match self {
             Self::Path(path) => path_bytes(path),
             Self::Pair(first, second) => first.capacity().saturating_add(second.capacity()),
@@ -581,6 +581,10 @@ pub(super) struct Asking {
     below: BTreeSet<(TableName, Vec<String>)>,
     /// Addresses of the paths and the symbols of modules.
     modules: HashSet<(usize, usize)>,
+    /// The same of the declarations the step reads.
+    declarations: HashSet<(usize, usize)>,
+    /// The names the step asked of each Python file.
+    names: BTreeMap<String, BTreeSet<Box<str>>>,
     full: bool,
 }
 
@@ -610,6 +614,44 @@ impl Asking {
         } else {
             self.held
         }
+    }
+
+    /// Whether the step fills the tables.
+    pub(super) const fn fills(&self) -> bool {
+        self.fills
+    }
+
+    /// Whether every question so far is in the list. A step without a list names the files
+    /// it read instead of declarations and places in them.
+    pub(super) const fn is_complete(&self) -> bool {
+        self.interned.is_some() && !self.full
+    }
+
+    /// Lists that the step reads `symbol` of the file at `path`.
+    pub(super) fn declaration(&mut self, path: &str, symbol: &SyntaxSymbol) {
+        let at = (path.as_ptr().addr(), std::ptr::from_ref(symbol).addr());
+        if self.is_complete() && self.declarations.insert(at) {
+            let name = symbol.qualified_name.as_str().into();
+            let ordinal = symbol.declaration_ordinal;
+            self.ask(Question::Declaration(path.into(), name, ordinal));
+        }
+    }
+
+    /// Lists that the step asks what the Python file at `path` states of `name`.
+    pub(super) fn name(&mut self, path: &str, name: &str) {
+        if !self.is_complete() {
+            return;
+        }
+        if let Some(names) = self.names.get_mut(path) {
+            if names.contains(name) {
+                return;
+            }
+            names.insert(name.into());
+        } else {
+            let names = BTreeSet::from([name.into()]);
+            self.names.insert(path.to_owned(), names);
+        }
+        self.ask(Question::Declaration(path.into(), name.into(), 0));
     }
 
     fn push(&mut self, question: Arc<Question>) {
@@ -685,6 +727,17 @@ pub(in crate::static_resolution) fn record_declarations(path: &str) {
     record_file(path);
 }
 
+/// Records that the step reads `target` and nothing else of its file: its text, its facts,
+/// its place, whether the configuration admits it, and the headers of the items around it.
+///
+/// An edit of the file runs the step again when it touches the declaration
+/// (`SyntaxFacts::declaration_edit`), and always when it is not known what it touches. A
+/// step that resolves a name in the file, or goes through its items, reads more: it takes
+/// the file from `Files::get` or records it with [`record_declarations`].
+pub(in crate::static_resolution) fn record_declaration(target: Target<'_>) {
+    reads(|reads| reads.declaration(target));
+}
+
 /// Records that the step asks whether the configuration admits the module `symbol` of the
 /// file at `path`. A step that fills the tables keeps the module in its rows, so it reads
 /// the file.
@@ -725,7 +778,7 @@ pub(in crate::static_resolution) fn record_row<Q: Asked + ?Sized>(
 ) {
     reads(|reads| {
         if let Some(path) = key.placed_in() {
-            reads.file(path);
+            reads.part(path);
         }
         match held {
             Some(address) => {
@@ -749,7 +802,7 @@ pub(in crate::static_resolution) fn record_presence<Q: Asked + ?Sized>(
 ) {
     reads(|reads| {
         if let Some(path) = key.placed_in() {
-            reads.file(path);
+            reads.part(path);
         }
         match held {
             Some(address) => {
@@ -776,7 +829,6 @@ pub(in crate::static_resolution) fn record_below(form: Form, prefix: &[String]) 
 #[derive(Debug)]
 pub(in crate::static_resolution) struct Table<K, V> {
     name: TableName,
-    stage: Stage,
     rows: BTreeMap<K, V>,
 }
 
@@ -784,20 +836,14 @@ impl<K: Ord, V> Table<K, V> {
     pub(in crate::static_resolution) const fn new(name: TableName) -> Self {
         Self {
             name,
-            stage: Stage::FINISHED,
             rows: BTreeMap::new(),
         }
-    }
-
-    /// States which form of the table the lookups from now on read.
-    pub(in crate::static_resolution) const fn set_stage(&mut self, stage: Stage) {
-        self.stage = stage;
     }
 
     pub(in crate::static_resolution) const fn form(&self) -> Form {
         Form {
             table: self.name,
-            stage: self.stage,
+            stage: Stage::FINISHED,
         }
     }
 
@@ -807,11 +853,6 @@ impl<K: Ord, V> Table<K, V> {
 
     pub(in crate::static_resolution) fn entry(&mut self, key: K) -> btree_map::Entry<'_, K, V> {
         self.rows.entry(key)
-    }
-
-    /// Takes the rows out to prepare them again.
-    pub(in crate::static_resolution) fn take_rows(&mut self) -> BTreeMap<K, V> {
-        std::mem::take(&mut self.rows)
     }
 
     pub(in crate::static_resolution) fn set_rows(&mut self, rows: BTreeMap<K, V>) {
@@ -936,26 +977,6 @@ impl Held for (&str, ByteRange) {
     }
 }
 
-impl Held for (&str, &SymbolAddress, ByteRange) {
-    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
-        let rows: &'row BTreeMap<(&'row str, &'row SymbolAddress, ByteRange), V> = rows;
-        let Key::PlacedSite(path, module, range) = key else {
-            return None;
-        };
-        rows.get(&(&**path, module, *range))
-    }
-}
-
-impl Held for (&str, usize, ByteRange) {
-    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
-        let rows: &'row BTreeMap<(&'row str, usize, ByteRange), V> = rows;
-        let Key::ContextSite(path, context, range) = key else {
-            return None;
-        };
-        rows.get(&(&**path, *context, *range))
-    }
-}
-
 impl Held for (&str, ByteRange, bool) {
     fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
         let rows: &'row BTreeMap<(&'row str, ByteRange, bool), V> = rows;
@@ -1014,39 +1035,33 @@ mod tests {
 
     #[test]
     fn a_pass_lists_each_question_once_with_its_misses() {
-        let mut table = bases(&["app::a"]);
-        let form = |stage| Form {
-            table: TableName::Bases,
-            stage,
-        };
-        for stage in [Stage::FINISHED, Stage(3)] {
-            table.set_stage(stage);
-            let interned = Arc::new(Interned::default());
-            let ((), reads) = record("src/lib.rs", Some(&interned), || {
-                for _ in 0..2 {
-                    assert!(table.get(&path("app::a")).is_some());
-                    assert!(table.contains_key(&path("app::a")));
-                    assert!(!table.contains_key(&path("app::b")));
-                    record_below(table.form(), &path("app"));
-                    assert_eq!(table.values().count(), 1);
-                    record_declarations("src/lib.rs");
-                    record_declarations("src/a.rs");
-                }
-                assert!(!unobserved(|| table.contains_key(&path("app::c"))));
-            });
-            assert_eq!(reads.files.iter().collect::<Vec<_>>(), ["src/a.rs"]);
-            assert_eq!(
-                reads.asking.finish(),
-                [
-                    Question::Row(form(stage), Key::Path(path("app::a"))),
-                    Question::Present(form(stage), Key::Path(path("app::a"))),
-                    Question::Row(form(stage), Key::Path(path("app::b"))),
-                    Question::Below(form(stage), path("app")),
-                    Question::Whole(form(stage)),
-                ]
-                .map(Arc::new)
-            );
-        }
+        let table = bases(&["app::a"]);
+        let form = table.form();
+        let interned = Arc::new(Interned::default());
+        let ((), reads) = record("src/lib.rs", Some(&interned), || {
+            for _ in 0..2 {
+                assert!(table.get(&path("app::a")).is_some());
+                assert!(table.contains_key(&path("app::a")));
+                assert!(!table.contains_key(&path("app::b")));
+                record_below(table.form(), &path("app"));
+                assert_eq!(table.values().count(), 1);
+                record_declarations("src/lib.rs");
+                record_declarations("src/a.rs");
+            }
+            assert!(!unobserved(|| table.contains_key(&path("app::c"))));
+        });
+        assert_eq!(reads.files.iter().collect::<Vec<_>>(), ["src/a.rs"]);
+        assert_eq!(
+            reads.asking.finish(),
+            [
+                Question::Row(form, Key::Path(path("app::a"))),
+                Question::Present(form, Key::Path(path("app::a"))),
+                Question::Row(form, Key::Path(path("app::b"))),
+                Question::Below(form, path("app")),
+                Question::Whole(form),
+            ]
+            .map(Arc::new)
+        );
     }
 
     #[test]

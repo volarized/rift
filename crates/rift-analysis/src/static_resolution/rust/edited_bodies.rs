@@ -43,14 +43,6 @@ impl EditedBodies {
         self.0.insert(path, places);
     }
 
-    pub(in crate::static_resolution) fn contains(&self, path: &str) -> bool {
-        self.0.contains_key(path)
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub(super) fn paths(&self) -> impl Iterator<Item = &ProjectPath> {
         self.0.keys()
     }

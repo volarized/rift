@@ -38,9 +38,10 @@ pub use contribution::{
 };
 pub use css::CssSyntaxProvider;
 pub use document::{
-    ByteRange, EditShift, MacroInvocation, Mapped, PythonBodyEdit, PythonOverload, RustModulePath,
-    Scope, ScopeRange, SyntaxDocument, SyntaxElement, SyntaxExportBinding, SyntaxExportKind,
-    SyntaxFacts, SyntaxHolder, SyntaxMatch, SyntaxOrigin, SyntaxPlace, SyntaxSymbol,
+    ByteRange, DeclarationEdit, EditShift, MacroInvocation, Mapped, PythonBodyEdit, PythonOverload,
+    RustModulePath, Scope, ScopeRange, SyntaxDocument, SyntaxElement, SyntaxExportBinding,
+    SyntaxExportKind, SyntaxFacts, SyntaxHolder, SyntaxMatch, SyntaxOrigin, SyntaxPlace,
+    SyntaxSymbol,
 };
 pub use ecmascript::{
     CheckedInlineTypeImport, CheckedKeyofBound, CheckedPropertySelector, EcmaScriptDirective,
