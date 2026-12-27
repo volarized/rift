@@ -101,8 +101,8 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
-      - name: Optimize Linux and Windows x86_64 release size
-        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'x86_64-pc-windows-msvc' }}
+      - name: Optimize x86_64 and Windows release size
+        if: ${{ startsWith(matrix.target, 'x86_64-') || runner.os == 'Windows' }}
         shell: bash
         run: echo 'CARGO_PROFILE_RELEASE_OPT_LEVEL=s' >> "$GITHUB_ENV"
       - name: Build release binary
