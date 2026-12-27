@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileInclusion};
@@ -73,9 +74,13 @@ pub(crate) struct LinkedWorktree {
     main: tempfile::TempDir,
     _parent: tempfile::TempDir,
     root: PathBuf,
-    /// The time every unedited file was last written at: Git proves an unchanged file by a
-    /// modification time older than its index.
+    /// The time every unedited file was last written at, or an earlier one: Git proves an
+    /// unchanged file by a modification time older than its index.
     settled: SystemTime,
+    /// How often files were settled. Each time takes a second off `settled`: Git compares whole
+    /// seconds, so it keeps the old record of a file that was removed and written again with the
+    /// same time, and that record proves nothing where nanoseconds are compared.
+    settlings: AtomicU64,
 }
 
 impl LinkedWorktree {
@@ -114,6 +119,7 @@ impl LinkedWorktree {
             _parent: parent,
             root,
             settled: SystemTime::now() - Duration::from_secs(60),
+            settlings: AtomicU64::new(0),
         };
         let files = commits.iter().flat_map(|(_, files)| files.iter());
         worktree.settle(files.map(|(path, _)| *path))?;
@@ -161,11 +167,13 @@ impl LinkedWorktree {
     }
 
     fn settle<'path>(&self, paths: impl Iterator<Item = &'path str>) -> TestResult {
+        let earlier = self.settlings.fetch_add(1, Ordering::Relaxed);
+        let settled = self.settled - Duration::from_secs(earlier);
         for path in paths {
             std::fs::File::options()
                 .write(true)
                 .open(self.root.join(path))?
-                .set_modified(self.settled)?;
+                .set_modified(settled)?;
         }
         git(&self.root, &["update-index", "--refresh"]);
         Ok(())
