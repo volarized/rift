@@ -1,14 +1,15 @@
 //! Real-binary contract of `rift server start|stop|restart|status`.
 //!
 //! Every test drives the compiled `rift` binary against a throwaway
-//! workspace fixture, whose server binds a port the operating system assigned
-//! rather than the first free port of the default range concurrent suites
-//! share. The `election` nextest group admits one of these tests at a time.
+//! workspace fixture, whose server binds a port of its own rather than the
+//! first free port of the default range concurrent suites share. The
+//! `election` nextest group admits one of these tests at a time.
 //! Each fixture's `rift.toml` accepts a 60-second idle timeout as an
 //! orphan-safety net, and a drop guard stops any server a failed test leaves
 //! behind.
 
 use crate::harness;
+use crate::serving_port::assigned_port;
 use crate::test_case;
 use crate::workspace_client::query;
 
@@ -149,18 +150,6 @@ fn workspace_with_tables(tables: &str, keys: &str) -> TestResult<tempfile::TempD
         format!("{tables}[server]\nidle_timeout = \"60s\"\n{keys}"),
     )?;
     Ok(directory)
-}
-
-/// A loopback port the operating system assigned a moment ago and released.
-///
-/// Nextest runs each test in its own process, in parallel, and a server on the
-/// default range binds its first free port, so servers from concurrent suites
-/// hand ports between them; a fixture pins a port of its own instead.
-fn assigned_port() -> TestResult<u16> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
 }
 
 /// Holds one port the server may select, so foreground serving exits at bind.
@@ -608,12 +597,12 @@ fn tool_request_with_timeout(
     Ok(answer)
 }
 
-fn symbol_request(port: u16, token: &str, name: &str) -> TestResult<String> {
+fn symbol_request(port: u16, token: &str, name: &str, path: &str) -> TestResult<String> {
     mcp_request(
         port,
         token,
         "tools/call",
-        &serde_json::json!({"name": "search", "arguments": query::tool_params(&query::declaration(name, "lib.rs"))?}),
+        &serde_json::json!({"name": "search", "arguments": query::tool_params(&query::declaration(name, path))?}),
     )
 }
 
@@ -1182,7 +1171,7 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
     // Collection starts with the first read of the index, so a search begins the build. Its
     // answer is not read: the restart below ends it.
     let (port, token) = (first.port, first.token.clone());
-    let _search = std::thread::spawn(move || symbol_request(port, &token, "entry").ok());
+    let _search = std::thread::spawn(move || symbol_request(port, &token, "entry", "lib.rs").ok());
 
     // Discovery supplies the total used by the percentage line. Do not wait for a
     // particular percentage: preparation advances between status and config set.
@@ -1204,7 +1193,7 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
         std::thread::sleep(POLL_INTERVAL);
     }
     let began = std::time::Instant::now();
-    let restarted = rift(root, &["config", "set", "server.workspaces", "19"])?;
+    let restarted = rift(root, &["config", "set", "server.num_workers", "5"])?;
     let took = began.elapsed();
     require_success(&restarted, "config restart during the first build")?;
     assert!(took < STOP_WAIT_MAX, "the config restart took {took:?}");
@@ -1213,8 +1202,8 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
         second.pid, first.pid,
         "the config write replaces the process"
     );
-    assert_eq!(second.server.workspaces, 19, "{:?}", second.server);
-    assert_eq!(rift_server::load_configuration(root)?.server.workspaces, 19);
+    assert_eq!(second.server.num_workers, 5, "{:?}", second.server);
+    assert_eq!(rift_server::load_configuration(root)?.server.num_workers, 5);
 
     let text = stdout_of(&restarted);
     let lines: Vec<&str> = text.lines().collect();
@@ -1230,7 +1219,7 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
     assert_eq!(
         lines[1],
         harness::status_text(
-            "⏳ Restarting the rift server, so that it uses server.workspaces = 19"
+            "⏳ Restarting the rift server, so that it uses server.num_workers = 5"
         ),
         "{text}"
     );
@@ -1338,6 +1327,80 @@ fn repository_with_linked_worktree() -> TestResult<(tempfile::TempDir, tempfile:
         "pub fn beacon() {}\npub fn lantern() {}\npub fn mirror() {}\n",
     )?;
     Ok((directory, parent, linked))
+}
+
+/// A server that replaces a restarting one ends again when a stop was asked before it held
+/// the election, and a server started on request clears that mark.
+#[test]
+fn a_replacement_server_ends_after_an_asked_stop() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let state = rift_mcp::repository::serving_state_directory(root);
+    fs::create_dir_all(&state)?;
+    rift_mcp::mark_stop(&state).finish();
+
+    let mut replacement = rift_command()?
+        .args(["server", "start", "--foreground", "--replacement"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = wait_for(START_POLL_ATTEMPT_COUNT, "the replacement to end", || {
+        exited(&mut replacement)
+    });
+    if status.is_err() {
+        let _ = replacement.kill();
+        let _ = replacement.wait();
+    }
+    assert!(
+        status?.success(),
+        "the replacement stops like a stopped server"
+    );
+    assert!(matches!(probe(root), ServerPresence::Absent));
+
+    let _guard = StopOnDrop::new(root);
+    require_success(&rift(root, &["server", "start"])?, "start after the stop")?;
+    assert!(
+        !rift_mcp::stop_marked(&state),
+        "an asked start clears the mark"
+    );
+    Ok(())
+}
+
+/// A stop asked while the server restarts itself for an edited `rift.toml` leaves no server.
+#[test]
+fn a_stop_right_after_a_startup_edit_leaves_no_server() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    rift_history::fixture::init(root);
+    rift_history::fixture::commit_all(root, "add the workspace");
+    let _guard = StopOnDrop::new(root);
+    require_success(&rift(root, &["server", "start"])?, "start")?;
+    let first = serving_document(root).ok_or("the server serves")?;
+
+    let file = root.join("rift.toml");
+    let text = fs::read_to_string(&file)?;
+    fs::write(&file, format!("{text}num_workers = 3\n"))?;
+    // The restart begins with the retired document: the stop below meets it.
+    wait_for(START_POLL_ATTEMPT_COUNT, "the restart to begin", || {
+        serving_document(root)
+            .is_none_or(|serving| serving.pid != first.pid)
+            .then_some(())
+    })?;
+    require_success(&rift(root, &["server", "stop"])?, "stop during the restart")?;
+
+    // A replacement on its way finds the mark and ends.
+    std::thread::sleep(Duration::from_secs(2));
+    wait_for(START_POLL_ATTEMPT_COUNT, "the replacement to end", || {
+        (!probe(root).election_held()).then_some(())
+    })?;
+    // On a slow machine the replacement claims only now, and still ends by itself.
+    std::thread::sleep(Duration::from_secs(1));
+    wait_for(START_POLL_ATTEMPT_COUNT, "no server to come back", || {
+        (!probe(root).election_held()).then_some(())
+    })?;
+    Ok(())
 }
 
 /// `rift index sync` in a linked worktree runs on the server the main worktree started:
@@ -1528,7 +1591,7 @@ fn direct_http_stays_all_with_text_content_structured_content_and_output_schemas
     );
 
     let result = wait_for(START_POLL_ATTEMPT_COUNT, "a completed symbol read", || {
-        let answer = symbol_request(serving.port, &serving.token, "beacon").ok()?;
+        let answer = symbol_request(serving.port, &serving.token, "beacon", "lib.rs").ok()?;
         let result = answer_body(&answer).ok()?["result"].clone();
         result["structuredContent"].is_object().then_some(result)
     })?;
@@ -3325,8 +3388,8 @@ fn stop_without_a_server_reports_and_discards_stale_state() -> TestResult {
     Ok(())
 }
 
-/// A server that fails at startup exits before publishing: the start reports the
-/// exited child's pid and points at the stderr file that holds the refusal.
+/// A server that fails at startup exits before it listens: the start reports the failure the
+/// server wrote to its stderr file, here the port another process holds.
 #[test]
 fn start_reports_a_server_that_exits_before_publishing() -> TestResult {
     let held = held_port_in_range()?;
@@ -3343,7 +3406,13 @@ fn start_reports_a_server_that_exits_before_publishing() -> TestResult {
         stdout_of(&started)
     );
     assert!(stderr.contains("server_start_failed"), "{stderr:?}");
-    assert!(stderr.contains("exited before publishing"), "{stderr:?}");
+    let port = held.local_addr()?.port();
+    assert!(
+        stderr.contains(&format!(
+            "exited before it was listening: port {port} on 127.0.0.1 is in use"
+        )),
+        "{stderr:?}"
+    );
     assert!(
         !document_path(root).exists(),
         "the failed server published nothing"
@@ -3376,7 +3445,7 @@ fn background_start_keeps_listening_and_reads_report_source_file_limit() -> Test
     let deadline = std::time::Instant::now() + START_WAIT_MAX;
     let mut refusal = None;
     while std::time::Instant::now() < deadline {
-        let answer = symbol_request(lock.port, &lock.token, "beacon")?;
+        let answer = symbol_request(lock.port, &lock.token, "beacon", "lib.rs")?;
         let body = answer
             .split_once("\r\n\r\n")
             .ok_or("the MCP response must contain an HTTP body")?
@@ -3583,17 +3652,39 @@ fn status_reports_absent_stale_and_serving_states() -> TestResult {
 fn a_variable_overrides_rift_toml_in_the_started_server() -> TestResult {
     let directory = workspace()?;
     let root = directory.path();
-    fs::write(root.join("deep.rs"), deep_source())?;
+    // A declaration answers under the address its package gives it.
+    fs::write(root.join("Cargo.toml"), harness::RUST_PROJECT_MANIFEST)?;
+    fs::write(root.join("lib.rs"), deep_source())?;
     let _cleanup = StopOnDrop::new(root);
     let failure_window = harness::FailureWindow::begin(root);
 
-    let answer = started_answer_holding(
-        root,
-        &[("RIFT_PROVIDERS_SYNTAX_MAX_DEPTH", "2048")],
-        "deep",
-        "deep.rs",
+    let variables = [("RIFT_PROVIDERS_SYNTAX_MAX_DEPTH", "2048")];
+    require_success(
+        &rift_with_variables(root, &["server", "start"], &variables)?,
+        "start with variables",
     )?;
-    assert!(answer.contains("deep.rs"), "{answer}");
+    let serving = serving_document(root).ok_or("probe must report the started server")?;
+    let declared =
+        serde_json::to_value(query::tool_params(&query::declaration("deep", "lib.rs"))?)?;
+    // A debug build takes seconds to answer from a file nested this deep, so only a server
+    // that hangs reaches the limit of one request.
+    let answer_max = POLL_INTERVAL.saturating_mul(START_POLL_ATTEMPT_COUNT);
+    // The text of a file past the bound answers too; its declaration only once it is parsed.
+    wait_for(
+        START_POLL_ATTEMPT_COUNT,
+        "the declaration of the deep file",
+        || {
+            tool_request_with_timeout(
+                serving.port,
+                &serving.token,
+                "search",
+                &declared,
+                Some(answer_max),
+            )
+            .ok()
+            .filter(|answer| answer.contains("pub fn deep() -> i32"))
+        },
+    )?;
 
     require_success(&rift(root, &["server", "stop"])?, "stop")?;
     failure_window.passed();

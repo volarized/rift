@@ -19,11 +19,15 @@ use crate::validation::ConfigurationState;
 /// The properties of `rift.toml` a server reads once, when it starts, by their leading keys:
 /// a change to one of them in the main worktree restarts the server.
 ///
-/// `[server]` and `[logs]` configure the process; the search tier opens once with the
-/// workspace, with its index database pool, and the ranking shares and pattern bounds every
-/// request reads from it; the history provider opens once with the workspace.
+/// `num_workers` sizes the worker pools, the port keys name the listener, and `[logs]`
+/// configures the process; the running server takes over the other `[server]` values. The
+/// search tier opens once with the workspace, with its index database pool, and the ranking
+/// shares and pattern bounds every request reads from it; the history provider opens once
+/// with the workspace.
 pub const SERVER_START_PROPERTIES: &[&[&str]] = &[
-    &["server"],
+    &["server", "num_workers"],
+    &["server", "port"],
+    &["server", "port_range"],
     &["logs"],
     &["search", "pool_slots"],
     &["search", "busy_timeout"],
@@ -103,16 +107,17 @@ pub fn other_than_worktree_root(folder: &Path) -> Option<PathBuf> {
 }
 
 /// The file in the repository's serving state directory that names the server-start values
-/// of the main worktree's `rift.toml` a `rift config set --no-restart` wrote, and the server
-/// process asked to keep its settings: that process keeps them while the file holds those
-/// values, whatever other table a later edit changes. A replacement process, or an edit that
-/// moves a server-start value away from the held ones, ends the hold.
+/// of the main worktree's `rift.toml` a `rift config set` wrote, and the server process asked
+/// to keep its settings: that process keeps them while the file holds those values, whatever
+/// other table a later edit changes. A replacement process, or an edit that moves a
+/// server-start value away from the held ones, ends the hold. The command that restarts the
+/// server itself writes one too, so the server's own watch does not restart it first.
 pub const CONFIGURATION_HOLD_FILE_NAME: &str = "configuration-hold.json";
 
 /// The writer lock file stays in the state directory after the command ends.
 const CONFIGURATION_HOLD_LOCK_FILE_NAME: &str = "configuration-hold.lock";
 
-/// The server-start values a `rift config set --no-restart` asked one server process to keep
+/// The server-start values a `rift config set` asked one server process to keep
 /// its settings for.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ConfigurationHold {
@@ -122,6 +127,9 @@ pub(crate) struct ConfigurationHold {
     pub(crate) written: std::time::SystemTime,
     /// The held values of the [`SERVER_START_PROPERTIES`].
     pub(crate) settings: Vec<serde_json::Value>,
+    /// Whether the command restarts the server itself: the hold then covers that restart
+    /// only, not the time until somebody restarts the server.
+    pub(crate) command_restarts: bool,
 }
 
 /// The most bytes [`held_configuration`] reads from the hold file: a longer file holds
@@ -230,7 +238,7 @@ fn read_configuration_hold(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 
 /// Asks the server process `server` of the repository whose main worktree's root is
 /// `main_root` to keep its settings while that root's `rift.toml` holds the values of the
-/// [`SERVER_START_PROPERTIES`] that `document` sets: `rift config set --no-restart` calls it
+/// [`SERVER_START_PROPERTIES`] that `document` sets: `rift config set` calls it
 /// with the rendered file before it writes the file, so the server's watch never sees the
 /// new file without its hold. Outside a Git repository it writes nothing, since no server
 /// there watches the file.
@@ -250,6 +258,30 @@ pub fn hold_configuration(
     server: u32,
     document: &str,
 ) -> std::io::Result<Option<ConfigurationHoldWrite>> {
+    write_hold(main_root, server, document, false)
+}
+
+/// [`hold_configuration`] for a command that restarts the server itself after the write. The
+/// server keeps its settings for the time that restart takes; when the command ended before
+/// it, the server restarts by its own watch.
+///
+/// # Errors
+///
+/// The failures of [`hold_configuration`].
+pub fn hold_configuration_until_restart(
+    main_root: &Path,
+    server: u32,
+    document: &str,
+) -> std::io::Result<Option<ConfigurationHoldWrite>> {
+    write_hold(main_root, server, document, true)
+}
+
+fn write_hold(
+    main_root: &Path,
+    server: u32,
+    document: &str,
+    command_restarts: bool,
+) -> std::io::Result<Option<ConfigurationHoldWrite>> {
     let Ok(repository) = Repository::open(main_root) else {
         return Ok(None);
     };
@@ -265,7 +297,7 @@ pub fn hold_configuration(
     let settings = ConfigurationState {
         accepted: rift_server::load_configuration_document(&authority_root, document)
             .map_err(std::sync::Arc::new),
-        fingerprint: crate::validation::configuration_fingerprint(&authority_root),
+        file_state: crate::validation::configuration_file_state(&authority_root),
     }
     .server_start_settings()
     .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
@@ -273,6 +305,7 @@ pub fn hold_configuration(
         server,
         written: std::time::SystemTime::now(),
         settings,
+        command_restarts,
     };
     let state_directory = common_directory.join(RIFT_STATE_DIRECTORY);
     std::fs::create_dir_all(&state_directory)?;
@@ -295,7 +328,7 @@ pub fn hold_configuration(
     }))
 }
 
-/// The hold a `rift config set --no-restart` asked this process, the server of the
+/// The hold a `rift config set` asked this process, the server of the
 /// repository at `common_directory`, to keep its settings for; a hold written for another
 /// process is none. Only a regular file of at most [`CONFIGURATION_HOLD_BYTES_MAX`] bytes
 /// holds: a link or a pipe in its place holds nothing, and the read never waits on one.
@@ -509,9 +542,9 @@ mod tests {
     #[test]
     fn a_hold_records_the_document_before_the_file_holds_it() {
         let (_main, main_root) = repository_fixture();
-        fs::write(main_root.join("rift.toml"), "[server]\nworkspaces = 3\n").expect("main file");
+        fs::write(main_root.join("rift.toml"), "[server]\nnum_workers = 3\n").expect("main file");
         fs::create_dir(main_root.join("web")).expect("project folder");
-        let document = "[server]\nworkspaces = 5\n";
+        let document = "[server]\nnum_workers = 5\n";
 
         hold_configuration(&main_root, std::process::id(), document).expect("hold written");
 
@@ -533,14 +566,14 @@ mod tests {
         hold_configuration(
             &main_root,
             std::process::id(),
-            "[server]\nworkspaces = 19\n",
+            "[server]\nnum_workers = 19\n",
         )
         .expect("first hold written");
         let previous = fs::read(&path).expect("first hold");
         let write = hold_configuration(
             &main_root,
             std::process::id(),
-            "[server]\nworkspaces = 20\n",
+            "[server]\nnum_workers = 20\n",
         )
         .expect("second hold written")
         .expect("repository hold");
@@ -597,7 +630,7 @@ mod tests {
         hold_configuration(
             &main_root,
             std::process::id(),
-            "[server]\nworkspaces = 19\n",
+            "[server]\nnum_workers = 19\n",
         )
         .expect("first hold written");
         let path = serving_state_directory(&main_root).join(CONFIGURATION_HOLD_FILE_NAME);
@@ -605,7 +638,7 @@ mod tests {
         let write = hold_configuration(
             &main_root,
             std::process::id(),
-            "[server]\nworkspaces = 20\n",
+            "[server]\nnum_workers = 20\n",
         )
         .expect("hold written")
         .expect("repository hold");
@@ -617,7 +650,7 @@ mod tests {
             let second = hold_configuration(
                 &main_root,
                 std::process::id(),
-                "[server]\nworkspaces = 21\n",
+                "[server]\nnum_workers = 21\n",
             )
             .expect("waiting writer publishes its hold")
             .expect("repository hold");

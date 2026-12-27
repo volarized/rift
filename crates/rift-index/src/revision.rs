@@ -7,19 +7,20 @@
 //! answers. A future language joins revision reads the same way it joins
 //! the scan - by its provider's declared extensions and a syntax step.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use rift_core::constants::WORKSPACE_IGNORED_DIRECTORIES;
 use rift_core::{CompositionId, FileKey, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
-use rift_history::{Repository, ResolvedRevision, TreeFile};
+use rift_history::{GitSourceSelection, PathState, Repository, ResolvedRevision, TreeFile};
 use rift_protocol::source::SOURCE_FILES_FIELD;
 use rift_provider::CompositionBuilder;
 use rift_provider::ProviderComposition;
 
 use crate::language::ClassifiedPath;
 use crate::workspace::{
-    IndexContents, ReadIndex, RustFacts, WorkspaceIndex, WorkspaceIndexLimits, component,
+    IndexContents, ReadIndex, RustFacts, UnparsedSource, WorkspaceIndex, WorkspaceIndexLimits,
+    component, source_parsers,
 };
 use rift_analysis::PathMatcher;
 
@@ -31,9 +32,29 @@ pub(crate) struct RevisionFiles;
 type CommittedBytes<'read> =
     dyn FnMut(&TreeFile, usize) -> Result<Option<Vec<u8>>, RiftError> + 'read;
 
+/// Whether a build reads the listed path as one of its sources.
+type PathSelection<'read> = dyn Fn(&str) -> bool + 'read;
+
 type TreeLookup<'read> = dyn Fn(&str) -> Option<TreeFile> + 'read;
 
+/// How a build that lists only a part of a tree reads its other files and folders.
+type TreeReads<'read> = (
+    &'read TreeLookup<'read>,
+    &'read rift_analysis::FolderNames<'read>,
+);
+
+/// What a Git tree states of the paths the build manifests request. A path without a state
+/// is unknown.
+pub(crate) type BuildPathStates<'read> = dyn Fn(
+        &BTreeSet<rift_protocol::read::ProjectPath>,
+    ) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>
+    + 'read;
+
 const SEED_BATCH_FILES: usize = 32;
+
+/// Files one batch reads before several workers parse them. After a batch the workers are free
+/// for other reads, and the build asks whether it stops.
+const PARSE_BATCH_FILES: usize = 32;
 
 mod generations;
 
@@ -63,11 +84,13 @@ impl WorkspaceIndex {
             files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         };
-        // The seed depends on the default branch tip, its window and the derivation policy
-        // alone, never on the checkout: one that finished for them leaves nothing to write
-        // for another checkout, a linked worktree among them.
+        // The seed depends on the default branch tip, its window, the derivation policy and
+        // the files the source policy admits, never on the checkout: one that finished for
+        // them leaves nothing to write for another checkout, a linked worktree among them.
         let head_commit = head.commit_id();
-        if cache.syntax_seeded(&head_commit, commits_max, policy) {
+        let selection = crate::repository_generation::commit_selection(visibility);
+        let seeded = serde_json::json!([policy, &*selection]).to_string();
+        if cache.syntax_seeded(&head_commit, commits_max, &seeded) {
             files_written.skip(crate::WriteStep::Syntax);
             return Ok(());
         }
@@ -99,7 +122,7 @@ impl WorkspaceIndex {
                     {
                         continue;
                     }
-                    hold_revision_file(
+                    let source = read_revision_file(
                         &mut batch,
                         (&mut workspace_bytes, previous_files),
                         file,
@@ -108,6 +131,7 @@ impl WorkspaceIndex {
                         (cache, true),
                         &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
                     )?;
+                    batch.hold_unparsed_sources(source.into_iter().collect(), bounds, cache)?;
                 }
                 // A batch's facts are written by one flush, so its files count together.
                 cache.flush_repository()?;
@@ -133,7 +157,7 @@ impl WorkspaceIndex {
             seed(older)?;
         }
         cache.flush_repository()?;
-        cache.mark_syntax_seeded(&head_commit, commits_max, policy)
+        cache.mark_syntax_seeded(&head_commit, commits_max, &seeded)
     }
 
     /// Builds read index over one committed tree.
@@ -281,13 +305,17 @@ impl WorkspaceIndex {
             (text_inclusion, languages),
             selection,
             read,
-            crate::WorkspaceContentCache::default(),
+            (
+                crate::WorkspaceContentCache::default(),
+                crate::SnapshotDocumentation::Collected,
+            ),
         )
     }
 
     /// Builds the tree one Git source state holds - a commit, or the index's unconflicted
     /// entries - using an existing content cache. Each file is named by the blob its entry
-    /// records, so no file content is hashed to identify it.
+    /// records, so no file content is hashed to identify it. The index holds the
+    /// documentation `documentation` names.
     ///
     /// # Errors
     /// Returns an error for invalid owner, paths, configuration, bounds, or Git objects.
@@ -306,22 +334,20 @@ impl WorkspaceIndex {
         ),
         selection: &dyn Fn(&str) -> bool,
         read: &mut CommittedBytes<'_>,
-        cache: crate::WorkspaceContentCache,
+        (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
     ) -> Result<Self, RiftError> {
         let selected = Repository::open(repository.root())?.select_source(state.clone(), None)?;
         let listed = selected.files(&|path| visible.includes(path))?;
         Self::from_git_files(
             (selected.repository(), owner),
-            (
-                &listed,
-                Some(&|path| selected.entry(path).ok().flatten()),
-                false,
-            ),
+            // The listing holds every file the policy keeps. No other file is looked up, so a
+            // manifest or a module it leaves out is neither read nor answered.
+            (&listed, None, None, false),
             limits,
             (text_inclusion, languages),
-            selection,
+            (selection, &|| false),
             read,
-            cache,
+            (cache, documentation),
         )
     }
 
@@ -339,6 +365,7 @@ impl WorkspaceIndex {
         ),
         cache: crate::WorkspaceContentCache,
         selection: &dyn Fn(&str) -> bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RiftError> {
         let repository = selected.repository();
         let visible = RevisionPaths::build(repository.root(), visibility)?;
@@ -346,33 +373,42 @@ impl WorkspaceIndex {
             (repository, rift_protocol::identity::SymbolNamespace::Local),
             (
                 listed,
-                Some(&|path| {
-                    visible
-                        .includes(path)
-                        .then(|| selected.entry(path).ok().flatten())
-                        .flatten()
-                }),
+                Some((
+                    &|path| {
+                        visible
+                            .includes(path)
+                            .then(|| selected.entry(path).ok().flatten())
+                            .flatten()
+                    },
+                    &|folder| selected.folder_names(folder),
+                )),
+                Some(&|paths| selected_path_states(selected, paths)),
                 true,
             ),
             limits,
             (text_inclusion, languages),
-            selection,
+            (selection, cancelled),
             &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
-            cache,
+            (cache, crate::SnapshotDocumentation::Collected),
         )
     }
 
     fn from_git_files(
         (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
-        (listed, lookup, partial): (&[TreeFile], Option<&TreeLookup<'_>>, bool),
+        (listed, tree, states, partial): (
+            &[TreeFile],
+            Option<TreeReads<'_>>,
+            Option<&BuildPathStates<'_>>,
+            bool,
+        ),
         limits: WorkspaceIndexLimits,
         (text_inclusion, languages): (
             &rift_core::TextFileInclusion,
             &rift_core::LanguageFileSelections,
         ),
-        selection: &dyn Fn(&str) -> bool,
+        (selection, cancelled): (&PathSelection<'_>, &dyn Fn() -> bool),
         read: &mut CommittedBytes<'_>,
-        cache: crate::WorkspaceContentCache,
+        (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
     ) -> Result<Self, RiftError> {
         super::workspace::validate_project_owner(&owner)?;
         let root = repository.root().to_path_buf();
@@ -387,18 +423,7 @@ impl WorkspaceIndex {
             .iter()
             .map(|file| (file.path(), file))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let selected = listed
-            .iter()
-            .filter(|file| selection(file.path()))
-            .map(|file| {
-                ProjectPath::new(file.path().to_owned()).map_err(|error| {
-                    errors::index::workspace_invalid_path()
-                        .path(PathBuf::from(file.path()))
-                        .cause(error)
-                        .error()
-                })
-            })
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let selected = selected_paths(listed, selection)?;
         let selected_names = selected
             .iter()
             .map(ProjectPath::as_str)
@@ -408,47 +433,48 @@ impl WorkspaceIndex {
             inventory
                 .get(path)
                 .map(|file| (*file).clone())
-                .or_else(|| lookup.and_then(|lookup| lookup(path)))
+                .or_else(|| tree.and_then(|(lookup, _)| lookup(path)))
+        };
+        let names = |folder: &str| match tree {
+            Some((_, names)) => names(folder),
+            None => Ok(listed_names(&inventory, folder)),
         };
         let mut pending = selected_names
             .iter()
             .filter_map(|path| lookup(path))
             .collect::<Vec<_>>();
-        for path in &selected_names {
-            pending.extend(
-                rift_analysis::module_context_paths(path)
-                    .iter()
-                    .filter_map(|path| lookup(path)),
-            );
-        }
+        let context = module_context(&selected_names);
+        pending.extend(context.iter().filter_map(|path| lookup(path)));
         let mut attempted = std::collections::BTreeSet::new();
         let mut catalog_bytes = 0_usize;
         let mut contents = IndexContents::default();
         loop {
-            for tree_file in pending.drain(..) {
-                if !attempted.insert(tree_file.path().to_owned()) {
-                    continue;
-                }
-                hold_revision_file(
-                    &mut contents,
-                    (&mut catalog_bytes, 0),
-                    &tree_file,
-                    &language,
-                    limits,
-                    (&cache, false),
-                    &mut |file, bytes_max| {
-                        if selected_names.contains(file.path()) {
-                            read(file, bytes_max)
-                        } else {
-                            repository.blob_bytes(file, bytes_max).map(Some)
-                        }
-                    },
-                )?;
-            }
+            let files = pending
+                .drain(..)
+                .filter(|file| attempted.insert(file.path().to_owned()));
+            hold_revision_files(
+                &mut contents,
+                &mut catalog_bytes,
+                files,
+                (language.as_ref(), limits, &cache),
+                &mut |file, bytes_max| {
+                    if selected_names.contains(file.path()) {
+                        read(file, bytes_max)
+                    } else {
+                        repository.blob_bytes(file, bytes_max).map(Some)
+                    }
+                },
+                cancelled,
+            )?;
+            refuse_cancelled(cancelled)?;
             let requested = contents.module_source_paths(
                 &owner,
                 limits,
-                &|path| lookup(path).is_some(),
+                // The walk asks for one path or folder after another on this thread, so a
+                // caller that pauses its build pauses here too.
+                (&|path| !cancelled() && lookup(path).is_some(), &|folder| {
+                    refuse_cancelled(cancelled).and_then(|()| names(folder))
+                }),
                 &selected,
             )?;
             pending.extend(requested.iter().filter_map(|path| {
@@ -460,9 +486,13 @@ impl WorkspaceIndex {
                 break;
             }
         }
+        refuse_cancelled(cancelled)?;
+        if let Some(states) = states {
+            contents.capture_committed_build_paths(&root, limits, &cache, states)?;
+        }
         // Resolver context establishes the selected declarations; comparison filters its rows.
         contents.set_partial(partial);
-        Self::from_parts_with_owner(
+        Self::from_parts_cancellable(
             (root, owner),
             contents,
             composition,
@@ -474,9 +504,83 @@ impl WorkspaceIndex {
                 crate::workspace::IndexLineage::detached(),
                 crate::workspace::ReadProof::default(),
             ),
-            None,
+            (None, documentation, &|| false),
         )
     }
+}
+
+/// Ends a build its caller cancelled. A caller that gives way to other work pauses inside
+/// `cancelled`.
+fn refuse_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), RiftError> {
+    if cancelled() {
+        errors::index::workspace_cancelled().fail()
+    } else {
+        Ok(())
+    }
+}
+
+/// The paths of the `listed` files that `selection` admits.
+fn selected_paths(
+    listed: &[TreeFile],
+    selection: &dyn Fn(&str) -> bool,
+) -> Result<BTreeSet<ProjectPath>, RiftError> {
+    listed
+        .iter()
+        .filter(|file| selection(file.path()))
+        .map(|file| {
+            ProjectPath::new(file.path().to_owned()).map_err(|error| {
+                errors::index::workspace_invalid_path()
+                    .path(PathBuf::from(file.path()))
+                    .cause(error)
+                    .error()
+            })
+        })
+        .collect()
+}
+
+/// Names of the files and folders that `listed` holds directly in `folder`.
+fn listed_names(listed: &BTreeMap<&str, &TreeFile>, folder: &str) -> Vec<String> {
+    let prefix = format!("{folder}/");
+    let mut names = listed
+        .range(prefix.as_str()..)
+        .map_while(|(path, _)| path.strip_prefix(&prefix)?.split('/').next())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    names.dedup();
+    names
+}
+
+/// The files above the `selected` ones that module placement reads, each named once.
+fn module_context(selected: &BTreeSet<&str>) -> BTreeSet<String> {
+    let paths = selected.iter();
+    paths
+        .flat_map(|path| rift_analysis::module_context_paths(path))
+        .collect()
+}
+
+/// What `selected` states of `paths`.
+///
+/// A path is absent where the tree holds the folder around it. A folder the tree does not
+/// hold can be one that a build writes and Git ignores, so what lies in it stays unknown.
+pub(crate) fn selected_path_states(
+    selected: &GitSourceSelection,
+    paths: &BTreeSet<rift_protocol::read::ProjectPath>,
+) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>> {
+    let holds_folder = |path: &str| {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        matches!(selected.path_state(folder), Ok(PathState::Directory))
+    };
+    let mut states = BTreeMap::new();
+    for path in paths {
+        let state = match selected.path_state(&path.0) {
+            Ok(PathState::File) => Some(rift_analysis::ArchiveMemberKind::File),
+            Ok(PathState::Directory) => Some(rift_analysis::ArchiveMemberKind::Directory),
+            Ok(PathState::Absent) if holds_folder(&path.0) => None,
+            Ok(PathState::Absent) | Err(_) => continue,
+        };
+        states.insert(path.clone(), state);
+    }
+    states
 }
 
 /// The committed paths one revision read may hold: the hard floor every
@@ -503,7 +607,7 @@ impl RevisionPaths {
             root: root.to_path_buf(),
             submodule: None,
             matcher: PathMatcher::build_with_force_include(
-                root,
+                visibility.pattern_root(root),
                 visibility.include(),
                 visibility.exclude(),
                 visibility.force_include(),
@@ -546,7 +650,7 @@ impl RevisionPaths {
 /// Whether any component of a workspace-relative path is a hard-floor directory.
 fn floored(path: &str) -> bool {
     path.split('/')
-        .any(|component| WORKSPACE_IGNORED_DIRECTORIES.contains(&component))
+        .any(|component| rift_core::is_ignored_workspace_name(component.as_ref()))
 }
 
 /// The number of directories above a workspace-relative file path - the
@@ -557,7 +661,7 @@ fn directory_depth(path: &str) -> usize {
 
 /// The revision read recipe: the history source resolver supplies committed
 /// bytes to the same syntax and index steps the workspace scan uses.
-fn revision_composition() -> Result<ProviderComposition, RiftError> {
+pub(crate) fn revision_composition() -> Result<ProviderComposition, RiftError> {
     let source = component::<(), RevisionFiles>("git-history-source")?;
     let syntax = component::<RevisionFiles, RustFacts>("rust-tree-sitter")?;
     let index = component::<RustFacts, ReadIndex>("memory-index")?;
@@ -597,7 +701,76 @@ fn stored_facts(
     )
 }
 
-fn hold_revision_file(
+/// Holds `files` as reading and parsing one after another does. The Git objects are read here,
+/// for a repository belongs to its thread; the source files are parsed in batches where the
+/// build runs on a pool that has workers to spare.
+pub(crate) fn hold_revision_files(
+    contents: &mut IndexContents,
+    catalog_bytes: &mut usize,
+    files: impl Iterator<Item = TreeFile>,
+    (language, limits, cache): (
+        &crate::WorkspaceLanguagePolicy,
+        WorkspaceIndexLimits,
+        &crate::WorkspaceContentCache,
+    ),
+    read: &mut CommittedBytes<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), RiftError> {
+    let batch_files = if source_parsers() > 1 {
+        PARSE_BATCH_FILES
+    } else {
+        1
+    };
+    let mut unparsed = Vec::new();
+    for file in files {
+        refuse_cancelled(cancelled)?;
+        let held = read_revision_file(
+            contents,
+            (catalog_bytes, unparsed.len()),
+            &file,
+            language,
+            limits,
+            (cache, false),
+            read,
+        );
+        match held {
+            Ok(source) => unparsed.extend(source),
+            Err(error) => {
+                // A file before this one that does not parse fails the build first.
+                contents.hold_unparsed_sources(unparsed, limits, cache)?;
+                return Err(error);
+            }
+        }
+        // A source file refused by its parser can leave its place under the limit free, so
+        // the limit is asked of parsed files.
+        let is_full = contents.held_count().saturating_add(unparsed.len()) >= limits.files_max();
+        if unparsed.len() >= batch_files || is_full {
+            contents.hold_unparsed_sources(std::mem::take(&mut unparsed), limits, cache)?;
+        }
+    }
+    contents.hold_unparsed_sources(unparsed, limits, cache)
+}
+
+/// Refuses the file at `path` when the `held_count` files held before it reach the limit.
+pub(crate) fn refuse_beyond_files(
+    path: &Path,
+    held_count: usize,
+    limits: WorkspaceIndexLimits,
+) -> Result<(), RiftError> {
+    if held_count < limits.files_max() {
+        return Ok(());
+    }
+    errors::index::workspace_too_many_files()
+        .path(path)
+        .field(SOURCE_FILES_FIELD)
+        .observed(held_count.saturating_add(1))
+        .maximum(limits.files_max())
+        .fail()
+}
+
+/// Reads one committed file and holds it, unless it is a source file: that one is the
+/// caller's to parse and hold.
+fn read_revision_file(
     contents: &mut IndexContents,
     (catalog_bytes, previous_files): (&mut usize, usize),
     tree_file: &TreeFile,
@@ -605,7 +778,7 @@ fn hold_revision_file(
     limits: WorkspaceIndexLimits,
     (cache, skip_stored): (&crate::WorkspaceContentCache, bool),
     read: &mut CommittedBytes<'_>,
-) -> Result<(), RiftError> {
+) -> Result<Option<UnparsedSource>, RiftError> {
     let context_path = PathBuf::from(tree_file.path());
     if directory_depth(tree_file.path()) > limits.directory_depth_max() {
         return errors::index::workspace_too_deep()
@@ -617,13 +790,13 @@ fn hold_revision_file(
     }
     let bytes = match read(tree_file, limits.file_bytes_max()) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(None),
         Err(error) if error.slug() == rift_error::errors::history::blob_too_large::SLUG => {
             contents.leave_out(crate::WorkspaceIndexWarning::FileTooLarge {
                 path: ProjectPath::new(tree_file.path().to_owned())?,
                 error: std::sync::Arc::new(error),
             });
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return error.fail(),
     };
@@ -631,7 +804,7 @@ fn hold_revision_file(
         contents.leave_out(crate::WorkspaceIndexWarning::BinarySource(
             ProjectPath::new(tree_file.path().to_owned())?,
         ));
-        return Ok(());
+        return Ok(None);
     }
     if let Err(source) = std::str::from_utf8(&bytes) {
         contents.leave_out(crate::WorkspaceIndexWarning::InvalidUtf8Source {
@@ -643,16 +816,16 @@ fn hold_revision_file(
                     .error(),
             ),
         });
-        return Ok(());
+        return Ok(None);
     }
     let Some(class) = language.classifies(&context_path)?.or_else(|| {
         (tree_file.path() == "Cargo.toml" || tree_file.path().ends_with("/Cargo.toml"))
             .then_some(ClassifiedPath::Text)
     }) else {
-        return Ok(());
+        return Ok(None);
     };
     if language.excludes_lockfile(&context_path) {
-        return Ok(());
+        return Ok(None);
     }
     let project_path = ProjectPath::new(tree_file.path().to_owned()).map_err(|error| {
         errors::index::workspace_invalid_path()
@@ -673,17 +846,10 @@ fn hold_revision_file(
             limits,
         )
     {
-        return Ok(());
+        return Ok(None);
     }
     let held_count = previous_files.saturating_add(contents.held_count());
-    if held_count >= limits.files_max() {
-        return errors::index::workspace_too_many_files()
-            .path(&context_path)
-            .field(SOURCE_FILES_FIELD)
-            .observed(held_count.saturating_add(1))
-            .maximum(limits.files_max())
-            .fail();
-    }
+    refuse_beyond_files(&context_path, held_count, limits)?;
     let text_file = super::workspace::included_text_file(
         project_path,
         bytes,
@@ -693,19 +859,12 @@ fn hold_revision_file(
         (identity, tree_file.executable()),
     )?;
     match class {
-        ClassifiedPath::Source(provider) => {
-            contents.hold_source_file_with_cache(
-                text_file,
-                &context_path,
-                provider,
-                limits.syntax(),
-                cache,
-                limits.files_max(),
-            )?;
+        ClassifiedPath::Source(provider) => Ok(Some((text_file, context_path, provider))),
+        ClassifiedPath::Text => {
+            contents.hold_text_file(text_file);
+            Ok(None)
         }
-        ClassifiedPath::Text => contents.hold_text_file(text_file),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -762,6 +921,75 @@ mod tests {
         assert_eq!(rows()?, 0, "the same tip, window and policy write nothing");
         seed("second")?;
         assert_eq!(rows()?, 1, "another policy seeds again");
+        Ok(())
+    }
+
+    /// A commit read for its symbols collects no documentation, and holds the files,
+    /// declarations and edges the index with documentation holds.
+    #[test]
+    fn a_commit_read_without_documentation_holds_every_other_fact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::SnapshotDocumentation;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        // Without a package no Rust use is resolved.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"amber\"\nversion = \"0.1.0\"\n",
+        )?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "/// Says amber.\npub fn amber() {}\npub fn caller() { amber() }\n",
+        )?;
+        fs::write(root.join("README.md"), "# Amber\n\nCall `amber`.\n")?;
+        commit_all(root, "one");
+        let repository = Repository::open(root)?;
+        let state = rift_history::GitSourceState::Commit(repository.resolve("HEAD")?);
+        let visible = RevisionPaths::build(repository.root(), &SourceVisibility::default())?;
+        let built = |documentation: SnapshotDocumentation| {
+            WorkspaceIndex::at_revision_with_owner_and_cache(
+                (&repository, rift_protocol::identity::SymbolNamespace::Local),
+                &state,
+                WorkspaceIndexLimits::default(),
+                &visible,
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                &|_| true,
+                &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
+                (crate::WorkspaceContentCache::default(), documentation),
+            )
+        };
+        let whole = built(SnapshotDocumentation::Collected)?;
+        let read = built(SnapshotDocumentation::LeftOut)?;
+
+        assert!(!whole.documentation().index().blocks.is_empty());
+        assert!(read.documentation().index().sources.is_empty());
+        assert!(read.documentation().index().blocks.is_empty());
+        assert_eq!(read.held_bytes(), whole.held_bytes());
+        let symbols = |index: &WorkspaceIndex| -> Result<Vec<String>, RiftError> {
+            let view = index.symbol_view()?;
+            Ok(view
+                .objects()
+                .map(|(identity, _)| identity.as_str().to_owned())
+                .collect())
+        };
+        assert!(!symbols(&read)?.is_empty());
+        assert_eq!(symbols(&read)?, symbols(&whole)?);
+        let uses = |index: &WorkspaceIndex| {
+            let mut rows = index
+                .static_uses()
+                .map(|row| format!("{row:?}"))
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        assert!(!uses(&read).is_empty());
+        assert_eq!(uses(&read), uses(&whole));
         Ok(())
     }
 
@@ -871,7 +1099,8 @@ mod tests {
         };
         assert!(visible().includes("vendor/lib/src/lib.rs"));
         assert!(!visible().includes("src/target/lib.rs"));
-        for child in ["target/lib", "vendor/.git/lib"] {
+        assert!(!visible().includes("src/.Rift/lib.rs"));
+        for child in ["target/lib", "vendor/.git/lib", "vendor/.GIT/lib"] {
             assert!(visible().below(child).is_err(), "{child}");
         }
         let child = visible().below("vendor/lib").expect("visible child");
@@ -900,6 +1129,150 @@ path = "src/lib.rs"
             "capture selected declaration and module context",
         );
         directory
+    }
+
+    /// A build of one selected file asks its caller before each file of its context and in
+    /// the walk over the modules too, and ends once an answer cancels it.
+    #[test]
+    fn a_selected_build_asks_between_the_files_of_its_context() {
+        let directory = committed_module_workspace();
+        let (repository, head) = open_head(directory.path());
+        let selected = repository
+            .select_source(rift_history::GitSourceState::Commit(head), None)
+            .expect("selected commit");
+        let listed = selected
+            .files(&|path| path == "src/from.rs")
+            .expect("one changed file");
+        let build = |cancelled: &dyn Fn() -> bool| {
+            WorkspaceIndex::at_source_selection(
+                &selected,
+                WorkspaceIndexLimits::default(),
+                (&listed, &SourceVisibility::default()),
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                crate::WorkspaceContentCache::default(),
+                &|path| path == "src/from.rs",
+                cancelled,
+            )
+        };
+        let asked = std::cell::Cell::new(0_usize);
+        build(&|| {
+            asked.set(asked.get() + 1);
+            false
+        })
+        .expect("a build nobody cancels");
+        let steps = asked.get();
+        assert!(
+            steps > 3,
+            "a selected file, its context and a walk: {steps}"
+        );
+        for last in 1..steps {
+            asked.set(0);
+            let error = build(&|| {
+                asked.set(asked.get() + 1);
+                asked.get() > last
+            })
+            .expect_err("a cancelled build");
+            assert_eq!(error.slug(), errors::index::workspace_cancelled::SLUG);
+        }
+    }
+
+    /// Runs `build` on a pool where a build parses two files at once.
+    fn on_workers<Output: Send>(build: impl FnOnce() -> Output + Send) -> Output {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+        pool.expect("worker pool").install(|| {
+            assert_eq!(source_parsers(), 2);
+            build()
+        })
+    }
+
+    /// Two batches of source files, with one past a syntax bound and one that is no text.
+    fn committed_batches() -> tempfile::TempDir {
+        let directory = committed_workspace();
+        let source = |name: String, text: &[u8]| {
+            fs::write(directory.path().join("src").join(name), text).expect("source");
+        };
+        for number in 0..2 * PARSE_BATCH_FILES {
+            let text = format!("pub fn beacon{number}() {{}}\n");
+            source(format!("f{number:02}.rs"), text.as_bytes());
+        }
+        let deep = format!(
+            "pub fn deep() {{ {}1{}; }}\n",
+            "(".repeat(600),
+            ")".repeat(600)
+        );
+        source("f07_deep.rs".to_owned(), deep.as_bytes());
+        source("f08_bytes.rs".to_owned(), &[0xff, 0xfe]);
+        commit_all(directory.path(), "commit two batches of sources");
+        directory
+    }
+
+    #[test]
+    fn a_commit_parsed_by_several_workers_holds_what_one_thread_holds() {
+        let directory = committed_batches();
+        let build = |limits| {
+            let index = revision_index(directory.path(), limits, &SourceVisibility::default());
+            let index = index.map_err(|error| error.to_string())?;
+            let files = index
+                .files()
+                .map(|file| format!("{} {:?}", file.path(), file.syntax().symbols()));
+            let texts = index.text_files().map(|file| file.path().clone());
+            let warnings = format!("{:?}", index.warnings());
+            Ok::<_, String>((
+                files.collect::<Vec<_>>(),
+                texts.collect::<Vec<_>>(),
+                warnings,
+            ))
+        };
+        let limits = WorkspaceIndexLimits::default();
+        let one = build(limits).expect("a build on one thread");
+        let held = one.1.len();
+        assert!(one.2.contains("f07_deep.rs") && one.2.contains("f08_bytes.rs"));
+        assert_eq!(on_workers(|| build(limits)), Ok(one));
+        for (files_max, is_built) in [(held, true), (held - 1, false)] {
+            let limits = WorkspaceIndexLimits::new(files_max, 4096, 1 << 20, 8).expect("limits");
+            let one = build(limits);
+            assert_eq!(one.is_ok(), is_built, "{one:?}");
+            assert_eq!(on_workers(|| build(limits)), one);
+        }
+    }
+
+    #[test]
+    fn a_build_on_several_workers_ends_once_it_is_cancelled() {
+        let directory = committed_batches();
+        // How often the build asked, and the failure it ended with.
+        let build = |last: usize| {
+            let (repository, head) = open_head(directory.path());
+            let state = rift_history::GitSourceState::Commit(head);
+            let selected = repository.select_source(state, None).expect("commit");
+            let listed = selected.files(&|_| true).expect("every file");
+            let asked = std::cell::Cell::new(0_usize);
+            let built = WorkspaceIndex::at_source_selection(
+                &selected,
+                WorkspaceIndexLimits::default(),
+                (&listed, &SourceVisibility::default()),
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                crate::WorkspaceContentCache::default(),
+                &|_| true,
+                &|| {
+                    asked.set(asked.get() + 1);
+                    asked.get() > last
+                },
+            );
+            (asked.get(), built.err().map(|error| error.slug()))
+        };
+        let one = build(usize::MAX);
+        assert_eq!(one.1, None);
+        assert_eq!(on_workers(|| build(usize::MAX)), one);
+        for last in [0, 1, PARSE_BATCH_FILES, PARSE_BATCH_FILES + 1, one.0 - 1] {
+            let (_, failure) = on_workers(|| build(last));
+            assert_eq!(failure, Some(errors::index::workspace_cancelled::SLUG));
+        }
     }
 
     #[test]
@@ -1134,6 +1507,90 @@ path = "src/lib.rs"
         assert!(!has_symbol(&index, "floor"), "the hard floor applies");
     }
 
+    /// What a manifest, a package or a `mod` item leads to stays out of a commit's index when
+    /// the source policy leaves it out, and the visible files keep the names of the saved tree.
+    #[test]
+    fn test_at_revision_reads_no_context_the_source_policy_leaves_out() {
+        const MODULES: &str = "[build-system]\nrequires = ['setuptools==80.9.0']\n\
+            build-backend = 'setuptools.build_meta'\n[tool.setuptools]\n\
+            py-modules = ['a', 'hidden']\npackage-dir = { '' = 'lib' }\n";
+        const CARGO: &str = "[package]\nname = \"fixture\"\nversion = \"1.0.0\"\n";
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        init(root);
+        for (path, text) in [
+            ("kit/pyproject.toml", MODULES),
+            ("kit/lib/a.py", "def shown():\n    pass\n"),
+            ("kit/lib/hidden.py", "def listed():\n    pass\n"),
+            ("kit/lib/pkg/__init__.py", "def packaged():\n    pass\n"),
+            ("kit/lib/pkg/inner.py", "def inner():\n    pass\n"),
+            ("Cargo.toml", CARGO),
+            ("src/lib.rs", "mod hidden;\npub fn outer() {}\n"),
+            ("src/hidden.rs", "pub fn declared() {}\n"),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().expect("folder")).expect("directory");
+            fs::write(path, text).expect("source");
+        }
+        commit_all(root, "projects of two languages");
+        let hidden = [
+            "kit/lib/hidden.py",
+            "kit/lib/pkg/__init__.py",
+            "src/hidden.rs",
+        ];
+        let excluding = SourceVisibility::new(
+            Vec::new(),
+            hidden.iter().map(ToString::to_string).collect(),
+            true,
+        );
+        let sources = vec!["**/*.py".to_owned(), "**/*.rs".to_owned()];
+        let including = SourceVisibility::new(sources, Vec::new(), true);
+        let paths = |index: &WorkspaceIndex| {
+            let files = index.text_files().map(|file| file.path().clone());
+            files.collect::<Vec<_>>()
+        };
+        let names = |index: &WorkspaceIndex| {
+            let view = index.symbol_view().expect("symbol view");
+            view.objects()
+                .map(|(identity, _)| identity.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        for (visibility, left_out, answered) in [
+            (&excluding, &hidden[..], false),
+            (&including, &["kit/pyproject.toml", "Cargo.toml"][..], true),
+        ] {
+            let limits = WorkspaceIndexLimits::default();
+            let committed = revision_index(root, limits, visibility).expect("revision index");
+            let saved = WorkspaceIndex::build(
+                root,
+                limits,
+                visibility,
+                &rift_core::TextFileInclusion::default(),
+            )
+            .expect("saved index");
+            for path in left_out {
+                let path = ProjectPath::new(*path).expect("path");
+                assert!(committed.text_file(&path).is_none(), "{path:?}");
+                assert!(committed.file(&path).is_none(), "{path:?}");
+            }
+            for name in ["listed", "packaged", "declared"] {
+                assert_eq!(has_symbol(&committed, name), answered, "{name}");
+            }
+            for name in ["shown", "inner", "outer"] {
+                assert!(has_symbol(&committed, name), "{name}");
+            }
+            assert_eq!(paths(&committed), paths(&saved));
+            assert_eq!(names(&committed), names(&saved));
+            for name in ["#shown", "#inner"] {
+                let identities = names(&committed);
+                assert!(
+                    identities.iter().any(|identity| identity.ends_with(name)),
+                    "{identities:?}"
+                );
+            }
+        }
+    }
+
     /// The effective language table compiles before any blob is read, so an
     /// invalid `[search.text].include` pattern refuses the whole revision read.
     #[test]
@@ -1298,18 +1755,18 @@ path = "src/lib.rs"
         );
     }
 
-    /// A committed file the syntax provider refuses under its depth bound is left out the
-    /// way the workspace scan leaves it out: the revision index still serves the file
-    /// beside it, and its warnings name the refused one.
+    /// A committed file the syntax provider refuses under its depth bound is held as text,
+    /// the way the workspace scan holds it: the revision index still serves the file beside
+    /// it, and its warnings name the refused one.
     #[test]
-    fn test_at_revision_leaves_out_a_file_past_a_syntax_bound_and_serves_the_rest() {
+    fn test_at_revision_holds_a_file_past_a_syntax_bound_as_text_and_serves_the_rest() {
         let directory = committed_workspace();
         let deep = format!(
             "pub fn deep() -> i32 {{ {open}1{close} }}\n",
             open = "(".repeat(600),
             close = ")".repeat(600),
         );
-        fs::write(directory.path().join("src/deep.rs"), deep).expect("deep source");
+        fs::write(directory.path().join("src/deep.rs"), &deep).expect("deep source");
         commit_all(
             directory.path(),
             "commit a source past the syntax depth bound",
@@ -1326,11 +1783,16 @@ path = "src/lib.rs"
         );
         assert!(
             !has_symbol(&index, "deep"),
-            "the refused file answers nothing"
+            "the refused file has no declarations"
         );
         let deep_path = ProjectPath::new("src/deep.rs").expect("path");
         assert!(index.file(&deep_path).is_none());
-        assert!(index.text_file(&deep_path).is_none());
+        assert_eq!(
+            index
+                .text_file(&deep_path)
+                .map(crate::TextSourceFile::content),
+            Some(deep.as_str())
+        );
         assert_eq!(index.left_out_file_count(), 1);
         assert!(matches!(
             index.warnings(),

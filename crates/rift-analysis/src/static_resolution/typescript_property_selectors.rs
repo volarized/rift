@@ -10,6 +10,7 @@ use rift_syntax::{
 };
 
 use super::javascript::{MemberMode, js_binding};
+use super::replay::record_tree;
 use super::{File, Index, StaticOccurrence, StaticResolution, Target, Work, is_declaration_file};
 
 /// The members one file has looked up, by the owner's file, its name and the selector.
@@ -158,7 +159,9 @@ impl<'source> Index<'source> {
         selector: &str,
         work: &mut Work,
     ) -> Option<Vec<Target<'source>>> {
-        let file = self.files.get(owner.file.path.as_str())?;
+        let path = owner.file.path.as_str();
+        record_tree(path);
+        let file = self.files.get(path)?;
         if file.named(owner.symbol.qualified_name.as_str()).len() != 1 {
             return None;
         }

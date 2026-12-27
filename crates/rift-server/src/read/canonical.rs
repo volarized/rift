@@ -1,7 +1,7 @@
 use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use rift_error::{RiftError, errors};
@@ -16,10 +16,10 @@ const VIEW_LIFETIME: Duration = Duration::from_mins(15);
 // `view_context`. A test pins the two.
 const RELEASED_KEYS_MAX: usize = 4096;
 
-/// Count and material bounds on the views one store retains.
+/// Count and byte bounds on the views one store retains.
 ///
 /// Captures and publications release least recently used views when they exceed a bound.
-/// A capture whose own additional material exceeds `bytes_max` is refused.
+/// A capture whose own bytes exceed `bytes_max` is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetainedViewLimits {
     views_max: usize,
@@ -27,7 +27,7 @@ pub struct RetainedViewLimits {
 }
 
 impl RetainedViewLimits {
-    /// Bounds a store to `views_max` views holding at most `bytes_max` material together.
+    /// Bounds a store to `views_max` views holding at most `bytes_max` bytes together.
     ///
     /// # Panics
     /// Panics when `views_max` is zero: a store that retains no view cannot answer a capture.
@@ -50,7 +50,7 @@ impl RetainedViewLimits {
         self.views_max
     }
 
-    /// Most material the views hold beyond the current publication.
+    /// Most bytes the views hold together.
     #[must_use]
     pub fn bytes_max(&self) -> usize {
         self.bytes_max
@@ -69,12 +69,10 @@ impl From<&rift_protocol::query::QueryConfiguration> for RetainedViewLimits {
     }
 }
 
-/// One immutable publication and its measured retained material.
+/// One immutable publication an answer reads.
 #[derive(Debug)]
 pub struct LocalSymbolViewInput {
-    material: Arc<LocalSymbolMaterial>,
-    /// Owning material charge, including retained source, facts and admitted caches.
-    retained_bytes: usize,
+    material: LocalSymbolMaterial,
     query: Option<HeldQuery>,
     expires: Option<SystemTime>,
 }
@@ -113,7 +111,8 @@ impl LocalSymbolViewInput {
     /// Projects selected symbols and their complete commit timelines.
     ///
     /// # Errors
-    /// Refuses unavailable history, incomplete timelines, and graph admission failures.
+    /// Refuses unavailable history, a current tree whose selected commits the store does not
+    /// hold yet, incomplete timelines, and graph admission failures.
     pub fn project_history(
         &self,
         reads: &ReadService,
@@ -145,7 +144,13 @@ impl LocalSymbolViewInput {
             }
         }
         let mut timelines = reads.symbol_timelines()?;
-        for (identity, symbol) in self.material.index.objects() {
+        // A commit made after the caller's wait leaves the timelines without their start.
+        if reads.revision.is_none()
+            && let Some(stored) = reads.stored_history()
+        {
+            stored.require_ready(&stored.connect()?, reads.index().root())?;
+        }
+        for (identity, symbol) in selected_objects(&self.material.index, selection) {
             check_graph_projection(cancellation, deadline)?;
             let id = SymbolAddress::parse(identity.as_str())?;
             if !matches_symbol(
@@ -165,7 +170,7 @@ impl LocalSymbolViewInput {
         check_graph_projection(cancellation, deadline)
     }
 
-    /// Attaches encoded query material to the existing view and byte bounds.
+    /// Attaches the encoded answer, which the view retains for its later pages.
     ///
     /// The view expires no later than `expires` when supplied.
     #[must_use]
@@ -183,7 +188,7 @@ impl LocalSymbolViewInput {
         self
     }
 
-    /// Retains source bytes from the same request's admitted file selection.
+    /// Adds source bytes from the same request's admitted file selection.
     ///
     /// # Errors
     /// Refuses a different root, owner or captured file identity.
@@ -193,12 +198,12 @@ impl LocalSymbolViewInput {
             expires: self.expires,
             ..local_view_input(
                 Arc::new(self.material.index.with_sources(sources)?),
-                self.material.metadata.to_vec(),
+                self.material.metadata,
             )
         })
     }
 
-    /// Returns the warnings retained by this immutable input.
+    /// Returns the warnings of this immutable input.
     ///
     /// # Errors
     /// Returns the original captured metadata read failure.
@@ -257,20 +262,20 @@ impl LocalSymbolViewInput {
                 .operation("local semantic inventory")
                 .fail();
         }
-        let mut seeds = Vec::new();
-        for (id, object) in index.objects() {
-            let object = object?;
-            // A Python file module has no source name token for an engine request.
-            // Its declaration remains in the captured symbol inventory.
-            let facts = object.facts();
-            if ShippedLanguage::of(facts.language()) == Some(ShippedLanguage::Python)
+        // A Python file module has no source name token for an engine request.
+        // Its declaration remains in the captured symbol inventory.
+        let file_module = |facts: &rift_core::PortableSymbolFacts| {
+            ShippedLanguage::of(facts.language()) == Some(ShippedLanguage::Python)
                 && facts.kind().0 == "module"
-            {
-                continue;
+        };
+        let mut modules = BTreeSet::new();
+        for (id, object) in index.objects_matching(|_, facts| file_module(facts)) {
+            if file_module(object?.facts()) {
+                modules.insert(id);
             }
-            seeds.push(id.clone());
         }
-        Ok(seeds)
+        let seeds = index.established_identities();
+        Ok(seeds.filter(|id| !modules.contains(id)).cloned().collect())
     }
 
     /// Collects every established canonical declaration for a captured inventory read,
@@ -290,12 +295,63 @@ impl LocalSymbolViewInput {
         } else {
             InventoryCoverage::Partial
         };
-        let mut seeds = Vec::new();
-        for (id, object) in index.objects() {
+        // An object that cannot be read fails the inventory; the others need no assembly.
+        for (_, object) in index.objects_matching(|_, _| false) {
             object?;
-            seeds.push(SymbolAddress::parse(id.as_str())?);
         }
+        let seeds = index
+            .established_identities()
+            .map(|id| SymbolAddress::parse(id.as_str()))
+            .collect::<Result<_, _>>()?;
         Ok((seeds, coverage))
+    }
+
+    /// The established symbols that carry one of `names`; `None` when a declaration without
+    /// an address carries one.
+    pub(super) fn named_symbols(
+        &self,
+        reads: &ReadService,
+        names: &BTreeSet<String>,
+    ) -> Result<Option<BTreeSet<SymbolAddress>>, RiftError> {
+        let index = &self.material.index;
+        let mut found = BTreeSet::new();
+        let is_module = |address: &SymbolAddress| !address.as_str().contains('#');
+        // Every declaration of a symbol is asked for its name, so the ones the loop finds by
+        // the name of a single declaration are among these.
+        let possible = index.objects_matching(|address, facts| {
+            names.contains(facts.name())
+                || (is_module(address) && names.contains(&address.path().specifier()))
+        });
+        for (address, symbol) in possible {
+            let symbol = symbol?;
+            let name = symbol.facts().name();
+            let mut carries = names.contains(name);
+            // The declarations at one address share the name it ends in. A module can also be
+            // named by its specifier, and an address that ends in another name than its
+            // symbol, such as `default`, can hold declarations of several names. So can the
+            // address of a JavaScript value that a declaration file types under another name.
+            if !carries && is_module(address) {
+                carries = names.contains(&address.path().specifier());
+            }
+            if !carries
+                && symbol.assembled().contributions().len() > 1
+                && (ShippedLanguage::of(&address.language()) == Some(ShippedLanguage::JavaScript)
+                    || address.path().declarations().last().map(String::as_str) != Some(name))
+            {
+                carries = symbol_contributions(reads, address)?
+                    .contributions()
+                    .any(|row| names.contains(&row.symbol().name));
+            }
+            if carries {
+                found.insert(address.clone());
+            }
+        }
+        for symbol in index.unestablished_objects() {
+            if names.contains(symbol?.facts().name()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(found))
     }
 
     /// Projects captured symbol facts for a query whose algebra requires only symbols.
@@ -371,7 +427,7 @@ impl LocalSymbolViewInput {
         } else {
             InventoryCoverage::Partial
         };
-        for (identity, symbol) in index.objects() {
+        for (identity, symbol) in selected_objects(index, selection) {
             check()?;
             write(symbol?, SymbolNode::Established(identity))?;
         }
@@ -418,6 +474,7 @@ impl LocalSymbolViewInput {
         >::new();
         let symbols = self.syntax_symbols(selection.symbols)?;
         for id in &symbols {
+            check_graph_projection(cancellation, deadline)?;
             let catalog = symbol_contributions(reads, id)?;
             if !catalog.is_complete() {
                 if catalog.contributions().next().is_none() {
@@ -486,7 +543,7 @@ impl LocalSymbolViewInput {
             return Ok(vec![identity]);
         }
         let mut selected = Vec::new();
-        for (id, symbol) in index.objects() {
+        for (id, symbol) in selected_objects(index, selection) {
             if matches_symbol(
                 selection,
                 SymbolNode::Established(id),
@@ -512,7 +569,7 @@ impl LocalSymbolViewInput {
 }
 
 /// Every admitted contribution of the address, with original candidate membership.
-fn symbol_contributions(
+pub(super) fn symbol_contributions(
     reads: &ReadService,
     id: &SymbolAddress,
 ) -> Result<rift_provider::SymbolCandidateCatalog, RiftError> {
@@ -530,7 +587,7 @@ fn symbol_contributions(
 #[derive(Debug)]
 struct LocalSymbolMaterial {
     index: Arc<rift_index::WorkspaceSymbolView>,
-    metadata: Arc<[u8]>,
+    metadata: Vec<u8>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -539,21 +596,43 @@ struct CapturedMetadata {
     warnings: Vec<rift_protocol::read::ReadWarning>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct HeldQuery {
     key: Vec<u8>,
     bytes: Arc<[u8]>,
 }
 
-#[derive(Debug, Clone)]
+/// What a later page of one answer reads: whose view it is, until when, and the encoded
+/// answer. The publication the answer was read from is not part of it.
+#[derive(Debug)]
 struct HeldView {
-    material: Arc<LocalSymbolMaterial>,
-    retained_bytes: usize,
+    root: PathBuf,
+    namespace: SymbolNamespace,
     view: CapturedView,
     expires: SystemTime,
     query: Option<HeldQuery>,
     /// Position of the last capture or read of this view in the store's use order.
     used: u64,
+}
+
+impl HeldView {
+    /// Bytes this view holds under a key of `key_bytes`, beside its place in the map.
+    fn bytes(&self, key_bytes: usize) -> usize {
+        use get_size2::GetSize;
+        let query = self.query.as_ref().map_or(0, |query| {
+            query
+                .key
+                .capacity()
+                .saturating_add(query.bytes.len())
+                .saturating_add(2 * std::mem::size_of::<usize>())
+        });
+        key_bytes
+            .saturating_add(self.root.capacity())
+            .saturating_add(self.namespace.get_heap_size())
+            .saturating_add(self.view.id.get_heap_size())
+            .saturating_add(self.view.expires_at.capacity())
+            .saturating_add(query)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -562,8 +641,10 @@ struct State {
     expired: BTreeSet<String>,
     serial: u64,
     uses: u64,
-    current: Weak<ReadService>,
     current_limits: Option<RetainedViewLimits>,
+    /// Bytes the views and the released keys hold, kept with each one that comes or goes,
+    /// so that no capture and no publication counts them again.
+    held_bytes: usize,
 }
 
 impl State {
@@ -575,15 +656,37 @@ impl State {
             .map(|(key, _)| key.clone())
             .collect();
         for key in expired {
-            self.views.remove(&key);
-            self.expired.insert(key);
+            self.release(&key);
         }
-        self.bound_released_keys();
     }
 
-    fn bound_released_keys(&mut self) {
+    fn insert(&mut self, key: String, held: HeldView) {
+        self.held_bytes = self.held_bytes.saturating_add(held.bytes(key.capacity()));
+        let previous = self.views.insert(key, held);
+        debug_assert!(previous.is_none(), "a view key is issued once");
+    }
+
+    /// Takes a view out without remembering its key, answering with the key.
+    fn remove(&mut self, key: &str) -> Option<String> {
+        let (key, held) = self.views.remove_entry(key)?;
+        self.held_bytes = self.held_bytes.saturating_sub(held.bytes(key.capacity()));
+        Some(key)
+    }
+
+    /// Takes a view out and keeps its key recognizable, up to the bound on released keys.
+    fn release(&mut self, key: &str) {
+        let Some(key) = self.remove(key) else {
+            return;
+        };
+        let bytes = key.capacity();
+        if self.expired.insert(key) {
+            self.held_bytes = self.held_bytes.saturating_add(bytes);
+        }
         while self.expired.len() > RELEASED_KEYS_MAX {
-            self.expired.pop_first();
+            let Some(oldest) = self.expired.pop_first() else {
+                return;
+            };
+            self.held_bytes = self.held_bytes.saturating_sub(oldest.capacity());
         }
     }
 
@@ -606,211 +709,32 @@ impl State {
         else {
             return false;
         };
-        self.views.remove(&key);
-        self.expired.insert(key);
-        self.bound_released_keys();
+        self.release(&key);
         true
     }
 
-    /// Material one view charges when it is the only one retained.
-    fn single_view_bytes(&self, key: &str, held: &HeldView, bytes_max: usize) -> usize {
-        let mut alone = Self {
-            current: Weak::clone(&self.current),
-            ..Self::default()
-        };
-        alone.views.insert(key.to_owned(), held.clone());
-        alone.admitted_material_bytes(bytes_max)
+    /// Bytes the store holds: the views, the released keys, and the two maps.
+    fn retained_bytes(&self) -> usize {
+        map_bytes(self.views.len())
+            .saturating_add(rift_protocol::btree_material_bytes::<String, ()>(
+                self.expired.len(),
+            ))
+            .saturating_add(self.held_bytes)
     }
+}
 
-    fn exceeds(&self, bytes_max: usize) -> bool {
-        let bytes = self.admitted_material_bytes(bytes_max);
-        bytes == usize::MAX || bytes > bytes_max
-    }
-
-    fn material_bytes(&self) -> usize {
-        self.material_bytes_with_shared_indexes(false)
-    }
-
-    fn admitted_material_bytes(&self, bytes_max: usize) -> usize {
-        let cached = self.material_bytes();
-        if self.current.strong_count() == 0 && cached != usize::MAX && cached > bytes_max {
-            self.material_bytes_with_shared_indexes(true)
-        } else {
-            cached
-        }
-    }
-
-    fn material_bytes_with_shared_indexes(&self, shared: bool) -> usize {
-        let (publication, charged) = self.published_allocations();
-        self.held_bytes(shared || publication.is_some(), charged)
-    }
-
-    fn held_bytes(&self, shared: bool, mut charged: get_size2::StandardTracker) -> usize {
-        let mut total = self.store_bytes(self.views.len());
-        for (key, held) in &self.views {
-            let (bytes, next) = Self::view_bytes(key.capacity(), held, shared, charged);
-            charged = next;
-            total = total.saturating_add(bytes);
-        }
-        total
-    }
-
-    /// Counts each distinct retired index at its cached standalone size. Distinct indexes
-    /// can share allocations, so this can prove a fit but cannot decide a release.
-    fn cached_upper_bytes(&self, current: &ReadService) -> usize {
-        use get_size2::GetSizeTracker;
-        let mut charged = get_size2::StandardTracker::default();
-        if let Some(view) = current.index().cached_symbol_view() {
-            charged.track(Arc::as_ptr(view));
-        }
-        self.held_bytes(false, charged)
-    }
-
-    /// Starts an exact shared measure with the allocations the current publication owns.
-    /// Keeps that publication alive for the duration of the measure.
-    fn published_allocations(&self) -> (Option<Arc<ReadService>>, get_size2::StandardTracker) {
-        use get_size2::GetSizeTracker;
-
-        let mut indexes = self.views.values().map(|held| &held.material.index);
-        let mut charged = get_size2::StandardTracker::default();
-        let Some((first, current)) = indexes.next().zip(self.current.upgrade()) else {
-            return (None, charged);
-        };
-        let index = current.index();
-        if let Some(view) = index.cached_symbol_view()
-            && Arc::ptr_eq(first, view)
-            && indexes.all(|held| Arc::ptr_eq(held, view))
-        {
-            charged.track(Arc::as_ptr(view));
-        } else {
-            #[cfg(test)]
-            tests::PUBLICATION_WALKS.set(tests::PUBLICATION_WALKS.get() + 1);
-            charged = index.retained_view_baseline();
-        }
-        (Some(current), charged)
-    }
-
-    /// Material the store itself charges while it holds `views` views: the two maps and
-    /// the released keys.
-    fn store_bytes(&self, views: usize) -> usize {
-        let maps = rift_protocol::btree_material_bytes::<String, HeldView>(views).saturating_add(
-            rift_protocol::btree_material_bytes::<String, ()>(self.expired.len()),
-        );
-        self.expired
-            .iter()
-            .fold(maps, |bytes, key| bytes.saturating_add(key.capacity()))
-    }
-
-    /// Material one view adds to the views `charged` has seen. With `shared`, an index
-    /// is measured against every allocation already charged; without, by its own cached
-    /// charge.
-    fn view_bytes(
-        key_bytes: usize,
-        held: &HeldView,
-        shared: bool,
-        mut charged: get_size2::StandardTracker,
-    ) -> (usize, get_size2::StandardTracker) {
-        use get_size2::{GetSize, GetSizeTracker};
-        let mut total = key_bytes
-            .saturating_add(std::mem::size_of::<HeldView>())
-            .saturating_add(held.view.id.get_heap_size())
-            .saturating_add(held.view.expires_at.capacity());
-        if let Some(query) = &held.query {
-            total = total
-                .saturating_add(query.key.capacity())
-                .saturating_add(query.bytes.len())
-                .saturating_add(2 * std::mem::size_of::<usize>());
-        }
-        if charged.track(Arc::as_ptr(&held.material.index)) {
-            let bytes = if shared {
-                let (bytes, next) = held.material.index.as_ref().get_size_with_tracker(charged);
-                charged = next;
-                bytes
-            } else {
-                held.material.index.retained_material_bytes()
-            };
-            total = total
-                .saturating_add(bytes)
-                .saturating_add(2 * std::mem::size_of::<usize>());
-        }
-        if charged.track(Arc::as_ptr(&held.material)) {
-            total = total.saturating_add(held.retained_bytes);
-        }
-        (total, charged)
-    }
-
-    /// Releases the least recently used views other than `kept` that the shared measure
-    /// shows cannot stay under `bytes_max`, answering how many it released and whether
-    /// the measure it took settles that the views left fit.
-    ///
-    /// A finite cached upper bound can prove every view fits. A larger bound needs a
-    /// shared measure before it can release a view.
-    /// The shared measure runs most recently used view first. Each view adds what the views
-    /// before it do not already hold, so the views that fit are a prefix of that order
-    /// and the rest are the least recently used. Measuring stops at the first view that
-    /// passes the bound. Measuring every remaining view again after each release answered
-    /// the same and walked each retained index once per release.
-    ///
-    /// The views left after the releases are the ones measured to fit, so their material
-    /// is known; the releases changed only the released keys the store charges. The
-    /// measure settles when that sum fits, with no second walk.
-    fn release_measured(&mut self, kept: Option<&str>, bytes_max: usize) -> (usize, bool) {
-        if let Some(current) = self.current.upgrade() {
-            let upper = self.cached_upper_bytes(&current);
-            let fits = upper != usize::MAX && upper <= bytes_max;
-            if kept.is_none() {
-                rift_tracing::debug!(
-                    component = "server",
-                    rows = self.views.len(),
-                    upper_bytes = upper,
-                    bytes_max,
-                    exact = !fits,
-                    "checking retained views at publication"
-                );
-            }
-            if fits {
-                return (0, true);
-            }
-        } else {
-            let cached = self.material_bytes();
-            if cached == usize::MAX || cached <= bytes_max {
-                return (0, false);
-            }
-        }
-        let mut order = self.views.iter().collect::<Vec<_>>();
-        order.sort_by_key(|(key, held)| (Some(key.as_str()) != kept, std::cmp::Reverse(held.used)));
-        let (_publication, mut charged) = self.published_allocations();
-        let mut views_bytes = 0_usize;
-        let mut fits = 0_usize;
-        let mut fit_bytes = 0_usize;
-        for (position, (key, held)) in order.iter().enumerate() {
-            let (bytes, next) = Self::view_bytes(key.capacity(), held, true, charged);
-            charged = next;
-            views_bytes = views_bytes.saturating_add(bytes);
-            let total = self.store_bytes(position + 1).saturating_add(views_bytes);
-            if (position > 0 || kept.is_none()) && (total == usize::MAX || total > bytes_max) {
-                break;
-            }
-            fits = position + 1;
-            fit_bytes = views_bytes;
-        }
-        let released = self.views.len() - fits.max(usize::from(kept.is_some()));
-        for _ in 0..released {
-            self.release_least_recent(kept);
-        }
-        // With nothing released the measure is the one `exceeds` takes. A release grows
-        // the released keys by a few bytes: the views left are charged what the walk
-        // measured for them, and the store is charged again with the keys it now holds.
-        // Only when those few bytes pass the bound does the caller measure once more.
-        let left = self.store_bytes(self.views.len()).saturating_add(fit_bytes);
-        (released, left != usize::MAX && left <= bytes_max)
-    }
+/// Bytes the map of `views` views holds beside what they hold themselves.
+fn map_bytes(views: usize) -> usize {
+    rift_protocol::btree_material_bytes::<String, HeldView>(views)
 }
 
 /// Retains exact local read authority and continuations under count, byte and expiry bounds.
 ///
+/// A view holds its answer, never the publication that answer was read from: an index that
+/// an edit replaced leaves with the last read of it.
+///
 /// A capture past the count or byte bound releases the least recently used views; a later
-/// read of a released view answers `view_expired`, and a later query page evaluates again.
+/// read of a released view answers `view_expired`, and a later query page is refused.
 #[derive(Debug)]
 pub struct LocalSymbolViews {
     service_identity: [u8; 32],
@@ -827,52 +751,32 @@ impl LocalSymbolViews {
         }
     }
 
-    /// Sets the current publication and charges the material this store now retains.
-    ///
-    /// The store keeps only a weak reference to the publication. A newly retired view
-    /// may exceed the retained bound, so publication can release older views even when
-    /// no request has captured a new one.
-    pub fn publish_current(&self, reads: &Arc<ReadService>, limits: Option<RetainedViewLimits>) {
-        self.publish_current_at(reads, limits, SystemTime::now());
+    /// Applies the bounds the current publication accepts, and releases the views that
+    /// expired or are past them. Without `limits` the bounds accepted before stay.
+    pub fn accept_limits(&self, limits: Option<RetainedViewLimits>) {
+        self.accept_limits_at(limits, SystemTime::now());
     }
 
-    fn publish_current_at(
-        &self,
-        reads: &Arc<ReadService>,
-        limits: Option<RetainedViewLimits>,
-        now: SystemTime,
-    ) {
+    fn accept_limits_at(&self, limits: Option<RetainedViewLimits>, now: SystemTime) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let publication = Arc::downgrade(reads);
-        let limits = limits.or(state.current_limits);
-        if Weak::ptr_eq(&state.current, &publication) && limits == state.current_limits {
-            return;
-        }
-        state.current = publication;
-        state.current_limits = limits;
-        if let Some(limits) = limits {
-            state.expire(now);
-            while state.views.len() > limits.views_max && state.release_least_recent(None) {}
-            rift_tracing::traced!(
-                component = "server",
-                operation = "retained_views.publish",
-                {
-                    let (_, settled) = state.release_measured(None, limits.bytes_max);
-                    if !settled {
-                        while state.exceeds(limits.bytes_max) && state.release_least_recent(None) {}
-                    }
-                }
-            );
+        state.expire(now);
+        state.current_limits = limits.or(state.current_limits);
+        if let Some(limits) = state.current_limits {
+            while (state.views.len() > limits.views_max
+                || state.retained_bytes() > limits.bytes_max)
+                && state.release_least_recent(None)
+            {}
         }
     }
 
-    /// Captures one exact publication under `limits`, releasing least recently used views.
+    /// Retains the answer read from one exact publication under `limits`, releasing least
+    /// recently used views. The publication itself is not retained.
     ///
-    /// Refuses a capture whose own additional material passes the configured bound before
-    /// releasing existing views.
+    /// Refuses a capture whose own bytes pass the configured bound before releasing
+    /// existing views.
     ///
     /// # Errors
     /// Returns a registered read failure if the service-issued key cannot be constructed.
@@ -886,7 +790,7 @@ impl LocalSymbolViews {
 
     /// Captures a view only when the caller also admits its bounded response.
     ///
-    /// The callback runs after material admission while the store is locked. It
+    /// The callback runs after the view is admitted while the store is locked. It
     /// must not call this store. Refusal removes only the newly captured view; views
     /// released to admit it stay released.
     ///
@@ -928,12 +832,6 @@ impl LocalSymbolViews {
                 views_max: limits.views_max.min(current.views_max),
                 bytes_max: limits.bytes_max.min(current.bytes_max),
             });
-        let retained_bytes = input.retained_bytes;
-        let index_bytes = input.material.index.retained_material_bytes();
-        if retained_bytes == 0 {
-            refuse_material(&state, limits, retained_bytes, index_bytes, 0);
-            return Ok(None);
-        }
         let id = self.next_key(&mut state)?;
         let expires = now
             .checked_add(VIEW_LIFETIME)
@@ -946,23 +844,23 @@ impl LocalSymbolViews {
             expires_at: chrono::DateTime::<chrono::Utc>::from(expires).to_rfc3339(),
         };
         let held = HeldView {
-            material: input.material,
-            retained_bytes,
+            root: input.root().to_owned(),
+            namespace: input.namespace().clone(),
             view: view.clone(),
             expires,
             query: input.query,
             used: state.next_use(),
         };
-        let alone = state.single_view_bytes(&id, &held, limits.bytes_max);
-        if alone == usize::MAX || alone > limits.bytes_max {
-            refuse_material(&state, limits, retained_bytes, index_bytes, alone);
+        let alone = map_bytes(1).saturating_add(held.bytes(id.capacity()));
+        if alone > limits.bytes_max {
+            refuse_view(&state, limits, alone);
             return Ok(None);
         }
-        let (released, fits) = Self::admit_material(&mut state, &id, held, limits);
+        let (released, fits) = Self::admit(&mut state, &id, held, limits);
         if !fits {
             // Every other view is released; the released keys alone push past the bound.
-            state.views.remove(&id);
-            refuse_material(&state, limits, retained_bytes, index_bytes, alone);
+            state.remove(&id);
+            refuse_view(&state, limits, alone);
             return Ok(None);
         }
         if released > 0 {
@@ -978,18 +876,19 @@ impl LocalSymbolViews {
         match admit(&view) {
             Ok(true) => {}
             Ok(false) => {
-                state.views.remove(&id);
+                state.remove(&id);
                 return Ok(None);
             }
             Err(error) => {
-                state.views.remove(&id);
+                state.remove(&id);
                 return Err(error);
             }
         }
         Ok(Some(view))
     }
 
-    /// Reads encoded query material while its original view remains retained.
+    /// Reads an encoded answer while its original view remains retained: of several under one
+    /// key, the one captured or read last.
     #[must_use]
     pub fn query(&self, key: &[u8]) -> Option<(CapturedView, Arc<[u8]>)> {
         self.query_at(key, SystemTime::now())
@@ -1003,21 +902,23 @@ impl LocalSymbolViews {
         state.expire(now);
         let used = state.next_use();
         // The configured view bound caps this lookup at `retained_views` entries.
-        state.views.values_mut().find_map(|held| {
-            let query = held.query.as_ref()?;
-            let selected = query.key == key;
-            selected.then(|| {
-                held.used = used;
-                (held.view.clone(), Arc::clone(&query.bytes))
-            })
-        })
+        let named =
+            |held: &&mut HeldView| held.query.as_ref().is_some_and(|query| query.key == key);
+        let held = state
+            .views
+            .values_mut()
+            .filter(named)
+            .max_by_key(|held| held.used)?;
+        held.used = used;
+        let query = held.query.as_ref()?;
+        Some((held.view.clone(), Arc::clone(&query.bytes)))
     }
 
     /// Inserts `held` under `id`, releasing least recently used views past either bound.
     ///
     /// Returns the released count and whether the result fits the bound. At most every
     /// previous view is released, so the loops run at most `views_max` times.
-    fn admit_material(
+    fn admit(
         state: &mut State,
         id: &str,
         held: HeldView,
@@ -1027,13 +928,8 @@ impl LocalSymbolViews {
         while state.views.len() >= limits.views_max && state.release_least_recent(None) {
             released += 1;
         }
-        state.views.insert(id.to_owned(), held);
-        let (measured, settled) = state.release_measured(Some(id), limits.bytes_max);
-        released += measured;
-        if settled {
-            return (released, true);
-        }
-        while state.exceeds(limits.bytes_max) {
+        state.insert(id.to_owned(), held);
+        while state.retained_bytes() > limits.bytes_max {
             if !state.release_least_recent(Some(id)) {
                 return (released, false);
             }
@@ -1083,17 +979,6 @@ impl LocalSymbolViews {
         owner: &SymbolNamespace,
         now: SystemTime,
     ) -> Result<CapturedView, SymbolUnavailableReason> {
-        self.held_view_at(id, root, owner, now)
-            .map(|held| held.view)
-    }
-
-    fn held_view_at(
-        &self,
-        id: &CapturedViewId,
-        root: &Path,
-        owner: &SymbolNamespace,
-        now: SystemTime,
-    ) -> Result<HeldView, SymbolUnavailableReason> {
         let mut state = self
             .state
             .lock()
@@ -1107,30 +992,22 @@ impl LocalSymbolViews {
                 SymbolUnavailableReason::ViewContext
             });
         };
-        if held.material.index.root() != root || held.material.index.namespace() != owner {
+        if held.root != root || held.namespace != *owner {
             return Err(SymbolUnavailableReason::ViewContext);
         }
         held.used = used;
-        Ok(held.clone())
+        Ok(held.view.clone())
     }
 }
 
-fn refuse_material(
-    state: &State,
-    limits: RetainedViewLimits,
-    incoming_bytes: usize,
-    index_bytes: usize,
-    view_bytes: usize,
-) {
+fn refuse_view(state: &State, limits: RetainedViewLimits, view_bytes: usize) {
     rift_tracing::warn!(
         component = "server",
         rows = state.views.len(),
         views_max = limits.views_max,
         view_bytes,
-        incoming_bytes,
-        index_bytes,
         bytes_max = limits.bytes_max,
-        "retained read material exceeds the byte bound"
+        "an answer exceeds the byte bound on retained views"
     );
 }
 
@@ -1139,6 +1016,25 @@ fn invalid(field: &'static str, violation: &'static str) -> RiftError {
         .field(field)
         .violation(violation)
         .error()
+}
+
+/// The established objects `selection` can name, for [`matches_symbol`] to compare. One
+/// without a declaration that matches is not assembled.
+fn selected_objects<'view>(
+    index: &'view rift_index::WorkspaceSymbolView,
+    selection: rift_search::sparql::SymbolSelection<'view>,
+) -> impl Iterator<
+    Item = (
+        &'view SymbolAddress,
+        Result<&'view rift_index::ReadableSymbol, RiftError>,
+    ),
+> {
+    use rift_search::sparql::SymbolSelection;
+    index.objects_matching(move |id, facts| match selection {
+        SymbolSelection::All => true,
+        SymbolSelection::Named(name) => facts.name() == name,
+        SymbolSelection::Identified(selected) => id.as_str() == selected,
+    })
 }
 
 fn matches_symbol(
@@ -1208,16 +1104,8 @@ fn local_view_input(
     index: Arc<rift_index::WorkspaceSymbolView>,
     metadata: Vec<u8>,
 ) -> LocalSymbolViewInput {
-    let material = Arc::new(LocalSymbolMaterial {
-        index,
-        metadata: Arc::from(metadata),
-    });
-    let retained_bytes = std::mem::size_of::<LocalSymbolMaterial>()
-        .saturating_add(4 * std::mem::size_of::<usize>())
-        .saturating_add(material.metadata.len());
     LocalSymbolViewInput {
-        material,
-        retained_bytes,
+        material: LocalSymbolMaterial { index, metadata },
         query: None,
         expires: None,
     }

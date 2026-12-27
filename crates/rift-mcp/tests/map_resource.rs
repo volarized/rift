@@ -276,15 +276,106 @@ async fn the_map_lists_three_worktrees_and_counts_the_served_indexes() -> TestRe
     Ok(())
 }
 
+/// A reader that asks for text gets the text alone, and the query in that text counts the
+/// usages of a symbol the text does not name. Any other reader gets text and JSON.
+#[tokio::test]
+async fn a_text_read_of_the_map_carries_no_json_and_a_query_that_runs() -> TestResult {
+    use std::fmt::Write as _;
+    use std::time::Duration;
+
+    use rift_mcp::{BuildCheckout, TokenCheck, serve_repository_elected};
+    use rmcp::ServiceExt as _;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use tokio_util::sync::CancellationToken;
+
+    let directory = tempfile::tempdir()?;
+    let main = std::fs::canonicalize(directory.path())?;
+    let (mut declared, mut called) = (String::new(), String::new());
+    for number in 0..21 {
+        writeln!(declared, "pub fn used_{number:02}() {{}}")?;
+        writeln!(called, "    used_{number:02}();")?;
+    }
+    rift_history::fixture::init(&main);
+    std::fs::write(
+        main.join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+    )?;
+    std::fs::write(
+        main.join("lib.rs"),
+        format!("{declared}pub fn run() {{\n{called}}}\n"),
+    )?;
+    configure_repository(&main)?;
+    rift_history::fixture::commit_all(&main, "add source");
+    let serving = rift_mcp::repository::repository_serving(&main).ok_or("fixture repository")?;
+    let shutdown = CancellationToken::new();
+    let server = serve_repository_elected(
+        serving,
+        shutdown.clone(),
+        rift_index::WorkspaceIndexLimits::default(),
+        TokenCheck::Skipped,
+        BuildCheckout::Unversioned,
+    )
+    .await?;
+    let config = StreamableHttpClientTransportConfig::with_uri(format!(
+        "http://127.0.0.1:{}/api/mcp",
+        server.port(),
+    ));
+    let mut text_config = config.clone();
+    text_config.custom_headers.insert(
+        reqwest::header::HeaderName::from_static("x-rift-output"),
+        reqwest::header::HeaderValue::from_static("text"),
+    );
+    let client = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+    let text_client = ().serve(StreamableHttpClientTransport::from_config(text_config)).await?;
+    workspace_client::await_workspace_ready(&client).await?;
+
+    let full = client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    assert_eq!(full.contents.len(), 2, "{:?}", full.contents);
+    assert!(resource_text(&full, "rift://map")?.contains("\t1 more in the JSON\n"));
+    let body = resource_json(&full, "rift://map")?;
+
+    let answer = text_client
+        .read_resource(ReadResourceRequestParams::new("rift://map"))
+        .await?;
+    assert_eq!(answer.contents.len(), 1, "{:?}", answer.contents);
+    let text = resource_text(&answer, "rift://map")?;
+    assert!(text.contains("\t20 of 21 used symbols."), "{text}");
+    assert!(!text.contains("JSON"), "{text}");
+
+    let unnamed = body["hubs"][20]["symbol"].as_str().ok_or("ranked symbol")?;
+    assert!(!text.contains(unnamed), "{text}");
+    let query = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("SELECT "))
+        .ok_or("a query in the text")?
+        .replace("symbol-address", unnamed);
+    let request = workspace_client::tool_request("search", &json!({ "query": query }));
+    let counted = workspace_client::call_retrying_acceptance(&text_client, request).await?;
+    let [row] = workspace_client::query::rows(&counted)? else {
+        return Err(format!("expected one count: {counted}").into());
+    };
+    assert_eq!(workspace_client::query::literal(row, "n")?, "1");
+
+    text_client.cancel().await?;
+    client.cancel().await?;
+    shutdown.cancel();
+    let (guard, _, stopped) = server.stopped(Duration::from_secs(10)).await;
+    stopped?;
+    drop(guard);
+    Ok(())
+}
+
 fn configure_repository(main: &std::path::Path) -> TestResult {
     configure_repository_with(main, "")
 }
 
 /// Writes the hermetic configuration with `workspaces` worktrees kept, or the default.
 fn configure_repository_with(main: &std::path::Path, extra: &str) -> TestResult {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
+    let port = crate::serving_port::assigned_port()?;
     std::fs::write(
         main.join("rift.toml"),
         format!(
@@ -311,6 +402,14 @@ fn assert_worktree_rows(
     ];
     let rows = body["worktrees"].as_array().ok_or("map worktrees")?;
     assert_eq!(rows.len(), 3, "{body}");
+    let folder_width = [main, agent, codex]
+        .map(|folder| {
+            let folder = rift_core::without_verbatim_prefix(folder);
+            folder.display().to_string().chars().count()
+        })
+        .into_iter()
+        .max()
+        .unwrap_or(0);
     let mut previous = 0;
     for (row, (name, folder, branch)) in rows.iter().zip(expected) {
         let folder = rift_core::without_verbatim_prefix(folder);
@@ -320,8 +419,8 @@ fn assert_worktree_rows(
         assert_eq!(row["head"], head, "{row}");
         let branch = branch.unwrap_or("detached");
         let line = format!(
-            "\tcontext: worktree={name} | {} | {branch} | HEAD {} | ",
-            folder.display(),
+            "  context: worktree={name:<7} | {:<folder_width$} | {branch:<16} | HEAD {} | ",
+            folder.display().to_string(),
             &head[..8],
         );
         let position = text

@@ -89,7 +89,9 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<Target<'source>> {
         let (symbol, declaration) = observed.0.get(&call.range)?;
-        let declaring = self.files.get(declaration.unit().key().as_str());
+        // An edit that adds the first initializer of a file, or takes the last, reaches
+        // every reader of the file (`SyntaxFacts::python_name_edit`).
+        let declaring = self.files.names(declaration.unit().key().as_str());
         if declaring.is_some_and(|file| file.facts.python_initializers().is_empty()) {
             return None;
         }
@@ -122,7 +124,7 @@ impl<'source> Index<'source> {
         let mut selected = None;
         loop {
             work.charge();
-            let held = self.files.get(class.file.path.as_str())?;
+            let held = self.files.declaring(class)?;
             let initializer = self.python_generated_initializer(held, class, library, work)?;
             if selected.is_none() {
                 for field in &initializer.fields {

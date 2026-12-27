@@ -234,6 +234,34 @@ pub(super) fn revision(
     }
 }
 
+/// ` | page P/T` when an answer lies past its last page, else nothing. An answer without a
+/// page has none to lie past.
+pub(super) fn past_end(page: u64, pages: u64) -> String {
+    if pages > 0 && page > pages {
+        format!(" | page {page}/{pages}")
+    } else {
+        String::new()
+    }
+}
+
+/// Writes an answer element without content: its first line, then a `label: value` line for
+/// each context it read.
+///
+/// # Errors
+///
+/// Returns the first failure of the writer.
+pub(super) fn empty_element(
+    out: &mut TextWriter,
+    head: &str,
+    contexts: &[(&str, &rift_protocol::context::AnswerContext)],
+) -> Result<(), TextError> {
+    out.raw_line(0, head)?;
+    for (label, context) in contexts {
+        out.raw_line(0, &format!("{label}: {context}"))?;
+    }
+    Ok(())
+}
+
 /// Writes the head of one answer element: its first line, a `label: value` line for each
 /// context it read, then one empty line. The content follows from the left margin.
 ///

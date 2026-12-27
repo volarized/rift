@@ -343,6 +343,19 @@ impl Repository {
         Ok(roots.into_iter().collect())
     }
 
+    /// Whether `path`, which a request names, may be resolved on disk for the workspace at
+    /// `root`, as [`rift_core::may_resolve`] decides beside `root` and, only when that is not
+    /// enough, beside every worktree of its repository.
+    #[must_use]
+    pub fn may_resolve(root: &Path, path: &Path) -> bool {
+        rift_core::may_resolve(path, [root])
+            || Self::open(root)
+                .and_then(|repository| repository.worktree_roots())
+                .is_ok_and(|roots| {
+                    rift_core::may_resolve(path, roots.iter().map(std::path::PathBuf::as_path))
+                })
+    }
+
     /// The newest `commits_max` first-parent commits from `start`, newest
     /// first: one commit read per listed commit. A commit on a shallow clone's
     /// boundary has no parent the walk can follow, so it is the last listed.

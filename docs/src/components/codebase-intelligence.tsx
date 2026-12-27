@@ -30,7 +30,7 @@ const CHART = `
       local_text["Text"]
       local_syntax["Syntax"]
       local_static["Static analysis<br/>Resolved calls"]
-      local_semantics["Semantics<br/>LSP and in-process engines<br/>Java: jdtls | Kotlin: kotlin-lsp"]
+      local_semantics["Semantics<br/>LSP and in-process engines"]
       local_documentation["Documentation"]
       local_context["Revision + origin"]
       local_fts["FTS corpus<br/>Names + signatures + docs + file content"]
@@ -87,7 +87,7 @@ export function CodebaseIntelligence() {
       </div>
       <FlatDiagram
         chart={CHART}
-        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts, including jdtls for Java and kotlin-lsp for Kotlin when configured. Local search combines identifier and BM25 rankings through weighted reciprocal rank fusion."
+        alt="Static analysis connects calls to declarations using syntax. Language servers and in-process engines supply semantic facts when configured. Local search combines identifier and BM25 rankings through weighted reciprocal rank fusion."
         variant="soft"
         icons={ICONS}
         nodeBadges={{
@@ -163,7 +163,7 @@ const LANGUAGES: LanguageSummary[] = [
   {
     name: "JavaScript / TypeScript",
     logos: ["javascript", "typescript"],
-    local: ["Syntax", "Static analysis", "LSP", "TypeScript checker"],
+    local: ["Syntax", "Static analysis", "LSP"],
     global: ["Syntax", "Static analysis", "LSP", { name: "TypeScript checker", status: "Planned" }],
     description:
       "Separate syntax providers parse JavaScript, TypeScript, and TSX. Rift resolves supported imports and references in JavaScript and TypeScript through static analysis. A configured TypeScript language server adds semantic facts.",
@@ -171,26 +171,26 @@ const LANGUAGES: LanguageSummary[] = [
   {
     name: "Java",
     logos: ["java"],
-    local: ["Syntax", "LSP", "Static collection", "Compiler analysis"],
+    local: ["Syntax", "LSP"],
     global: [
       "Syntax",
       { name: "Static collection", status: "Planned" },
       { name: "Compiler analysis", status: "Planned" },
     ],
     description:
-      "Tree-sitter extracts declarations from .java files, including nested types and record components. A configured Eclipse JDT Language Server (jdtls) resolves references.",
+      "Tree-sitter extracts declarations from .java files, including nested types and record components.",
   },
   {
     name: "Kotlin",
     logos: ["kotlin"],
-    local: ["Syntax", "LSP", "Static collection", "Compiler analysis"],
+    local: ["Syntax", "LSP"],
     global: [
       "Syntax",
       { name: "Static collection", status: "Planned" },
       { name: "Compiler analysis", status: "Planned" },
     ],
     description:
-      "Tree-sitter extracts declarations from .kt and .kts files, including companion objects and extension functions. A configured Kotlin Language Server (kotlin-lsp) resolves references.",
+      "Tree-sitter extracts declarations from .kt and .kts files, including companion objects and extension functions.",
   },
   {
     name: "HTML",
@@ -203,8 +203,7 @@ const LANGUAGES: LanguageSummary[] = [
     name: "CSS",
     logos: ["css"],
     local: ["Syntax", "LSP"],
-    description:
-      "Stylesheets expose selectors, properties, custom properties, and at-rules. Tailwind context adds authored @apply names and supported custom utilities.",
+    description: "Stylesheets expose selectors, properties, custom properties, and at-rules.",
   },
   {
     name: "Vue",

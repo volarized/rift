@@ -796,8 +796,10 @@ use rift_core::ProjectPath;
 use rift_provider::NormalizedTarget;
 use rift_syntax::DocumentPlacement;
 
+mod ecmascript_large_files;
 mod external_owners;
 mod javascript_values;
+mod lookup_bounds;
 mod python_aliases;
 mod python_ancestry;
 mod python_callees;
@@ -816,6 +818,7 @@ mod python_receivers;
 mod python_scopes;
 mod replay_artifacts;
 mod replay_retention;
+mod rust_passes_ahead;
 mod rust_source_shapes;
 mod static_lookup_shapes;
 
@@ -1667,7 +1670,7 @@ fn test_edge_python_imports_keep_relative_bindings_and_reject_dotted_module_shad
 }
 
 fn syntax(path: &str, text: &str) -> SyntaxDocument {
-    syntax_with_key(path, text, &crate::test_capture::digest(text))
+    syntax_with_key(path, text, &crate::test_capture::captured_key(text))
 }
 
 fn syntax_with_key(path: &str, text: &str, key: &rift_core::FileKey) -> SyntaxDocument {
@@ -1729,7 +1732,7 @@ type ParsedSource = (
 fn parse_sources(sources: &[(&str, &str)]) -> Vec<ParsedSource> {
     let keys = sources
         .iter()
-        .map(|(_, text)| crate::test_capture::static_digest(text))
+        .map(|(_, text)| crate::test_capture::static_key(text))
         .collect::<Vec<_>>();
     parse_sources_with_keys(sources, &keys)
 }
@@ -1760,7 +1763,7 @@ fn resolution_from_parsed(
     parsed: &[ParsedSource],
     pass: Pass<'_>,
 ) -> StaticResolution {
-    resolution_with_contents(language, sources, metadata, parsed, &[], pass)
+    resolution_with_contents(language, sources, metadata, parsed, &[], None, pass).1
 }
 
 fn selected_sources<'source>(
@@ -1789,15 +1792,18 @@ fn selected_sources<'source>(
 
 /// Resolves `parsed` as `resolution_from_parsed` does, with the replay content of each
 /// document taken from `contents` at its index. A shared content must hold the source text
-/// beside it, as a captured publication shares its text with the replay.
+/// beside it, as a captured publication shares its text with the replay. The placements are
+/// shared too: without its earlier placement an edited file counts as one whose rows differ.
+/// The graph continues that of `earlier`, and is returned for the next publication.
 fn resolution_with_contents(
     language: &str,
     sources: &[(&str, &str)],
     metadata: &[(&str, &str)],
     parsed: &[ParsedSource],
     contents: &[Option<&std::sync::Arc<String>>],
+    earlier: Option<&WorkspaceSemantics>,
     pass: Pass<'_>,
-) -> StaticResolution {
+) -> (WorkspaceSemantics, StaticResolution) {
     let language = Language::from_identity_segment(language).expect("fixture language");
     let metadata_paths = metadata
         .iter()
@@ -1815,13 +1821,14 @@ fn resolution_with_contents(
             crate::PackageSource::new(source.path, source.source).with_identity(&source.identity)
         })
         .collect::<Vec<_>>();
+    let files_max = u32::try_from(32 + sources.len()).expect("fixture files");
     let input = ModulePlacementInput::project(
         &SymbolNamespace::Local,
         &language,
         &package_sources,
         &context,
         &[],
-        ExactPackageLimits::new(32, 32_768),
+        ExactPackageLimits::new(files_max, 262_144),
     )
     .expect("fixture namespace");
     let mut namespaces = prepare_context(&input, &selected);
@@ -1863,31 +1870,38 @@ fn resolution_with_contents(
                 .with_aliases(aliases.remove(placed.path.as_str()).unwrap_or_default());
         }
     }
-    let graph = WorkspaceSemantics::build_facts_placed(&placed, 7, None).expect("graph");
-    let documents = placed
+    let earlier = earlier.map(WorkspaceSemantics::graph);
+    let revision = earlier.map_or(7, |graph| graph.index_revision().get() + 1);
+    let semantics = WorkspaceSemantics::build_facts_placed(&placed, revision, earlier)
+        .expect("graph")
+        .semantics;
+    let placements = placed
+        .into_iter()
+        .map(|placed| std::sync::Arc::new(placed.placement))
+        .collect::<Vec<_>>();
+    let documents = placements
         .iter()
         .zip(&selected)
         .zip(parsed)
         .enumerate()
         .map(
-            |(index, ((placed, source), (_, facts, text)))| StaticSource {
+            |(index, ((placement, source), (_, facts, text)))| StaticSource {
                 path: source.path,
                 source: source.source,
                 facts: source.syntax,
                 captured: None,
                 replay_facts: Some(facts),
                 replay_content: contents.get(index).copied().unwrap_or(Some(text)),
-                replay_placement: None,
-                placement: &placed.placement,
+                replay_placement: Some(placement),
+                placement,
                 capture_identity: None,
                 identity: source.identity.clone(),
             },
         )
         .collect::<Vec<_>>();
-    project_targets(
-        pass(graph.semantics.graph(), &documents, &input),
-        graph.semantics.graph(),
-    )
+    let resolution = pass(semantics.graph(), &documents, &input);
+    let resolution = project_targets(resolution, semantics.graph());
+    (semantics, resolution)
 }
 
 /// Rebuilding the rows drops the primary rows a replay holds weakly, so rows that need no
@@ -1920,13 +1934,15 @@ fn project_targets(
 }
 
 /// Resolves Rust sources whose replay content is the shared text beside each path, reusing
-/// `previous`, as a captured publication resolves them.
+/// `previous`, the graph and the replay of the earlier publication, as a captured publication
+/// resolves them.
 fn resolve_rust_shared(
     texts: &[(&str, std::sync::Arc<String>)],
     parsed: &[ParsedSource],
     manifest: (&str, &'static str),
-    previous: Option<&super::StaticReplay>,
-) -> StaticResolution {
+    previous: Option<(&WorkspaceSemantics, &super::StaticReplay)>,
+) -> (WorkspaceSemantics, StaticResolution) {
+    let (earlier, previous) = previous.unzip();
     let sources = texts
         .iter()
         .map(|(path, text)| (*path, text.as_str()))
@@ -1938,6 +1954,7 @@ fn resolve_rust_shared(
         &[manifest],
         parsed,
         &contents,
+        earlier,
         &|graph, documents, namespace| {
             super::resolve_reusing(graph, documents, &[], namespace, previous)
         },
@@ -2707,6 +2724,46 @@ fn typescript_1738_esm_private_imports_substitute_the_written_extension() {
 }
 
 #[test]
+fn an_import_pattern_past_the_path_bound_names_no_file() {
+    let long = "a".repeat(100_000);
+    let stars = "*".repeat(100_000);
+    for (name, target_pattern, found) in [
+        ("tasks", "./lib/*.js", 1),
+        (long.as_str(), "./lib/*.js", 0),
+        ("tasks", format!("./{stars}.js").as_str(), 0),
+        (long.as_str(), format!("./{stars}.js").as_str(), 0),
+    ] {
+        let source = format!("import {{ run }} from '#{name}'; export function use() {{ run(); }}");
+        let manifest = format!(
+            r##"{{"name":"fixture","version":"1.0.0","type":"module","imports":{{"#*":"{target_pattern}"}}}}"##
+        );
+        let result = resolution(
+            "typescript",
+            &[
+                ("main.mts", &source),
+                ("lib/tasks.ts", "export function run() {}"),
+            ],
+            &[
+                (
+                    "tsconfig.json",
+                    r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+                ),
+                ("package.json", &manifest),
+            ],
+        );
+        let calls = calls(&result, "main.mts").map(target).collect::<Vec<_>>();
+        assert_eq!(
+            calls.len(),
+            found,
+            "{} and {} bytes",
+            name.len(),
+            target_pattern.len()
+        );
+        assert!(calls.iter().all(|call| call.ends_with("lib/tasks#run")));
+    }
+}
+
+#[test]
 fn javascript_1738_esm_reexports_keep_runtime_module_lookup() {
     let source = "import { run } from './bridge.js'; export function use() { run(); }";
     let result = resolution(
@@ -2971,6 +3028,77 @@ fn compare_replayed(
     (warm, replay)
 }
 
+/// Resolves `before` with a full budget in which the file at `settled` has no record, and
+/// then `after` over a graph that follows the first one. `named` are the files an overlay
+/// resolves again; without them the second pass equals one from nothing.
+fn resolve_after_settling(
+    (language, metadata): (&str, &[(&str, &str)]),
+    [before, after]: [&[(&str, &str)]; 2],
+    settled: &str,
+    named: Option<&std::collections::BTreeSet<ProjectPath>>,
+) -> StaticResolution {
+    let parsed = parse_sources(before);
+    // The files no edit reaches keep their facts, as the index keeps them.
+    let edited = after.iter().enumerate().map(|(at, source)| {
+        if before.get(at) == Some(source) {
+            parsed[at].clone()
+        } else {
+            parse_sources(&[*source]).remove(0)
+        }
+    });
+    let edited = edited.collect::<Vec<_>>();
+    let follow = |graph: &rift_provider::NormalizedGraph,
+                  previous: Option<&super::StaticReplay>,
+                  documents: &[StaticSource<'_>],
+                  namespace: &ModulePlacementInput<'_>| {
+        let placed = documents
+            .iter()
+            .map(|document| PlacedFacts {
+                facts: document.facts,
+                path: document.path,
+                placement: document.placement.clone(),
+            })
+            .collect::<Vec<_>>();
+        let next = WorkspaceSemantics::build_facts_placed(&placed, 8, Some(graph))
+            .expect("following graph")
+            .semantics;
+        let next = next.graph();
+        let origin = std::sync::Arc::downgrade(graph.publications());
+        let work = next.group_work();
+        assert!(next.carried_units_from(&origin).is_some(), "{work:?}");
+        let narrowed = (*namespace).with_resolution_paths(named);
+        let mut warm = super::resolve_reusing(next, documents, &[], &narrowed, previous);
+        if named.is_none() {
+            let cold = resolve_unshared(next, documents, namespace);
+            let replay = warm.replay.take();
+            assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
+            warm.replay = replay;
+        }
+        warm
+    };
+    resolution_from_parsed(
+        language,
+        before,
+        metadata,
+        &parsed,
+        &|graph, documents, namespace| {
+            let mut first = super::resolve_reusing(graph, documents, &[], namespace, None);
+            let held = first.replay.as_mut().expect("retained passes");
+            std::sync::Arc::get_mut(held)
+                .expect("unpublished replay")
+                .saturate_without(settled);
+            let previous = first.replay.as_deref();
+            resolution_from_parsed(
+                language,
+                after,
+                metadata,
+                &edited,
+                &|_, documents, namespace| follow(graph, previous, documents, namespace),
+            )
+        },
+    )
+}
+
 #[test]
 fn captured_static_replay_matches_the_complete_pass() {
     let parsed = parse_sources(&APART_SOURCES);
@@ -2987,15 +3115,10 @@ fn captured_static_replay_matches_the_complete_pass() {
 
 #[test]
 fn saturated_replay_resolves_an_unchanged_unretained_file_without_readmitting_it() {
-    let parsed = parse_sources(&APART_SOURCES);
-    let mut complete = resolve_replayed(&APART_SOURCES, &parsed, None);
-    let held = complete.replay.as_mut().expect("retained primary passes");
-    std::sync::Arc::get_mut(held)
-        .expect("unpublished cache")
-        .saturate_without("b.ts");
-
-    let (_, next) = compare_replayed(&APART_SOURCES, &parsed, Some(held.as_ref()));
-    assert!(!next.expect("warm pass keeps replay").holds_primary("b.ts"));
+    let next = resolve_after_settling(("typescript", &[]), [&APART_SOURCES; 2], "b.ts", None);
+    let next = next.replay.expect("warm pass keeps replay");
+    assert!(next.holds_primary("a.ts"));
+    assert!(!next.holds_primary("b.ts"));
 }
 
 #[test]
@@ -3024,7 +3147,7 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
                     namespace,
                     |index, work, resolution| {
                         let succession = previous
-                            .map(|previous: &super::StaticReplay| previous.succession(index))
+                            .map(|previous: &super::StaticReplay| previous.succession(index, &[]))
                             .unwrap_or_default();
                         let mut replay = super::replay::Replay::new(
                             index,
@@ -3073,14 +3196,53 @@ fn shared_probe_admission_evicts_a_file_without_losing_the_remaining_proof() {
     assert_eq!(format!("{recreated:?}"), format!("{cold:?}"));
 }
 
-/// The answers of the Rust tables count toward the budget, and the ones an evicted pass asked
-/// for go with it.
-#[test]
-fn a_full_budget_evicts_passes_with_their_answers() {
+/// Resolves the Rust `sources` of one package after `previous`, with at most `maximum` bytes
+/// for what is kept. Returns the result written out, and what is kept.
+fn resolve_rust_within(
+    (sources, parsed): (&[(&str, &str)], &[ParsedSource]),
+    previous: Option<&super::StaticReplay>,
+    maximum: usize,
+) -> (String, std::sync::Arc<super::StaticReplay>) {
     const MANIFEST: (&str, &str) = (
         "Cargo.toml",
         "[package]\nname = 'budget'\nversion = '0.1.0'\n",
     );
+    let mut resolution = resolution_from_parsed(
+        "rust",
+        sources,
+        &[MANIFEST],
+        parsed,
+        &|graph, documents, namespace| {
+            super::resolve_by(
+                graph,
+                (documents, &[]),
+                namespace,
+                |index, work, resolution| {
+                    let succession = previous
+                        .map(|previous| previous.succession(index, &[]))
+                        .unwrap_or_default();
+                    let mut replay = super::replay::Replay::new(
+                        index,
+                        namespace,
+                        &[],
+                        previous,
+                        None,
+                        succession,
+                    );
+                    replay.set_retained_bytes_max(maximum);
+                    index.resolve_files_using(work, resolution, Some(replay));
+                },
+            )
+        },
+    );
+    let replay = resolution.replay.take().expect("a retained replay");
+    (format!("{resolution:?}"), replay)
+}
+
+/// The answers of the Rust tables count toward the budget, and the ones an evicted pass asked
+/// for go with it.
+#[test]
+fn a_full_budget_evicts_passes_with_their_answers() {
     let mut texts = vec![(
         "src/lib.rs".to_owned(),
         (0..24)
@@ -3102,63 +3264,95 @@ fn a_full_budget_evicts_passes_with_their_answers() {
         .collect::<Vec<(&str, &str)>>();
     let parsed = parse_sources(&sources);
     let run = |previous: Option<&super::StaticReplay>, maximum: usize| {
-        let mut resolution = resolution_from_parsed(
-            "rust",
-            &sources,
-            &[MANIFEST],
-            &parsed,
-            &|graph, documents, namespace| {
-                super::resolve_by(
-                    graph,
-                    (documents, &[]),
-                    namespace,
-                    |index, work, resolution| {
-                        let succession = previous
-                            .map(|previous| previous.succession(index))
-                            .unwrap_or_default();
-                        let mut replay = super::replay::Replay::new(
-                            index,
-                            namespace,
-                            &[],
-                            previous,
-                            None,
-                            succession,
-                        );
-                        replay.set_retained_bytes_max(maximum);
-                        index.resolve_files_using(work, resolution, Some(replay));
-                    },
-                )
-            },
-        );
-        let replay = resolution.replay.take().expect("a retained replay");
-        (format!("{resolution:?}"), replay)
+        resolve_rust_within((sources.as_slice(), parsed.as_slice()), previous, maximum)
     };
     let (cold, full) = run(None, usize::MAX);
     let (passes, answers, base) = full.charges();
     assert!(passes > 0 && answers > 0);
 
-    // More than a tenth of the passes fit, because the answers shrink with the passes.
-    let maximum = base + answers + passes / 10;
-    let (tight, held) = run(Some(&full), maximum);
-    assert_eq!(tight, cold);
-    let (held_passes, held_answers, held_base) = held.charges();
-    assert!(held.holds_rust_answers());
-    assert!(held_passes + held_answers + held_base <= maximum);
-    assert!(held_passes > passes / 10, "{held_passes} of {passes} bytes");
-    assert!(held.held_passes() > 0);
-    let (warm, _) = run(Some(&held), maximum);
-    assert_eq!(warm, cold);
+    // Beside the answers there is room for a part of the passes.
+    for room in [passes / 10, passes / 2] {
+        let maximum = base + answers + room;
+        let (tight, held) = run(Some(&full), maximum);
+        assert_eq!(tight, cold);
+        let (held_passes, held_answers, held_base) = held.charges();
+        assert!(held.holds_rust_answers());
+        assert!(held_passes + held_answers + held_base <= maximum);
+        assert!(held.settled_passes() > 0);
+        if room == passes / 2 {
+            // What is kept of a pass without a record is charged for what it adds, up to half
+            // of the room. A question it shared with a record stays when that record leaves,
+            // so the records can have less than the other half. A quarter is a margin for
+            // that, not a rule.
+            let records = held.record_bytes();
+            assert!(records > passes / 8, "{records} of {passes} bytes");
+        }
+        let (warm, _) = run(Some(&held), maximum);
+        assert_eq!(warm, cold);
+    }
+}
 
-    // The budget holds as well when the answers alone leave no room.
-    let maximum = base + answers - 1;
+/// When the answers alone leave no room, those of single tables go instead of the passes, until
+/// there is room again. Each file calls another one through a `pub use`, so that the answers
+/// about these take more than several passes.
+#[test]
+fn answers_that_leave_no_room_go_instead_of_the_passes() {
+    const FILES: usize = 128;
+    let lines = |line: fn(usize) -> String| (0..FILES).map(line).collect::<Vec<_>>().concat();
+    let modules = lines(|file| format!("pub mod f{file};\n"));
+    let mut texts = vec![
+        (
+            "src/face.rs".to_owned(),
+            lines(|file| format!("pub use crate::f{file}::run as r{file};\n")),
+        ),
+        ("src/lib.rs".to_owned(), format!("pub mod face;\n{modules}")),
+    ];
+    texts.extend((0..FILES).map(|file| {
+        let next = (file + 1) % FILES;
+        (
+            format!("src/f{file}.rs"),
+            format!("pub fn run() {{ crate::face::r{next}(); }}\n"),
+        )
+    }));
+    let sources = texts
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect::<Vec<(&str, &str)>>();
+    let parsed = parse_sources(&sources);
+    let run = |previous: Option<&super::StaticReplay>, maximum: usize| {
+        resolve_rust_within((sources.as_slice(), parsed.as_slice()), previous, maximum)
+    };
+    let (cold, full) = run(None, usize::MAX);
+    let (passes, answers, base) = full.charges();
+
+    // Less than the answers take. At least half of it goes to the passes, which is room for
+    // two of them at their average size.
+    let room = answers - answers / 4;
+    let average = passes / full.held_passes().max(1);
+    assert!(
+        room > 4 * average,
+        "{room} bytes are too few for passes of {average} bytes"
+    );
+    let maximum = base + room;
     let mut held = full;
     for _ in 0..2 {
-        let (without, next) = run(Some(&held), maximum);
-        assert_eq!(without, cold);
+        let (tight, next) = run(Some(&held), maximum);
+        assert_eq!(tight, cold);
+        assert!(!next.holds_rust_answers());
         let charges = next.charges();
         assert!(charges.0 + charges.1 + charges.2 <= maximum, "{charges:?}");
+        let (records, settled) = (next.held_passes(), next.settled_passes());
+        assert!(
+            records > 0,
+            "{settled} passes in brief, {charges:?} of {maximum}"
+        );
         held = next;
     }
+
+    let (warm, held) = run(Some(&held), usize::MAX);
+    assert_eq!(warm, cold);
+    assert!(held.holds_rust_answers());
+    assert_eq!(held.charges().1, answers);
 }
 
 #[test]
@@ -3167,17 +3361,11 @@ fn declined_file_memoizes_occurrence_targets_without_retaining_a_result() {
         "main.ts",
         "function leaf() {} export function run() { leaf(); leaf(); leaf(); }",
     )];
-    let parsed = parse_sources(&SOURCE);
-    let mut initial = resolve_replayed(&SOURCE, &parsed, None);
-    let held = initial.replay.as_mut().expect("retained file");
-    std::sync::Arc::get_mut(held)
-        .expect("unpublished cache")
-        .saturate_without("main.ts");
-
-    let (answer, replay) = compare_replayed(&SOURCE, &parsed, Some(held.as_ref()));
+    let answer = resolve_after_settling(("typescript", &[]), [&SOURCE; 2], "main.ts", None);
     assert_eq!(calls(&answer, SOURCE[0].0).count(), 3);
-    let replay = replay.expect("current file resolution");
+    let replay = answer.replay.expect("current file resolution");
     assert!(!replay.holds_primary("main.ts"));
+    assert_eq!(replay.settled_passes(), 1);
     assert!(replay.unrecorded_typescript_location_hits >= 2);
 }
 
@@ -3487,7 +3675,8 @@ fn small_graph_changes_keep_primary_admission_without_reusing_stale_files() {
                 let cold = resolve_unshared(next.graph(), documents, namespace);
                 let replay = warm.replay.take().expect("updated primary passes");
                 assert!(replay.holds_primary("a.ts"));
-                assert!(!replay.holds_primary("b.ts"));
+                // The edit concerns the settled file, so it is resolved with a record.
+                assert!(replay.holds_primary("b.ts"));
                 assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
                 for (path, _) in &SOURCES[..2] {
                     assert_eq!(calls(&warm, path).count(), usize::from(!had_leaf));
@@ -3589,10 +3778,10 @@ fn a_deferred_rust_pass_names_the_file_it_reads_as_a_dependency() {
 }
 
 /// An overlay names the Rust files it resolves again. A file it does not name keeps its
-/// base's rows only while every recorded pass of it replays: a file without a record, and
-/// one whose passes asked for something that changed, is resolved all the same.
+/// base's rows only while nothing its passes asked has another answer, whether their records
+/// are held or gave way. Every other file is resolved all the same.
 #[test]
-fn a_rust_file_is_left_to_its_base_only_while_its_record_replays() {
+fn a_rust_file_is_left_to_its_base_only_while_its_rows_stand() {
     const RUST: [(&str, &str); 3] = [
         (
             "src/lib.rs",
@@ -3643,7 +3832,9 @@ fn a_rust_file_is_left_to_its_base_only_while_its_record_replays() {
             &["src/apart.rs", "src/leaf.rs", "src/lib.rs"][..],
         ),
         (
-            "a missing entry",
+            // No graph here follows that of the base, so nothing tells whether what the
+            // settled pass asked has another answer.
+            "a settled pass over a graph of its own",
             &RUST,
             &parsed,
             &partial,
@@ -3684,6 +3875,37 @@ fn a_rust_file_is_left_to_its_base_only_while_its_record_replays() {
             usize::from(!expected.contains(&"src/lib.rs")),
             "{case}: a file that is not left out states its call"
         );
+    }
+}
+
+/// The rows of a file without a record stand over a graph that follows, until a declaration
+/// it asked for is there.
+#[test]
+fn a_rust_file_with_a_settled_pass_is_left_to_its_base_until_an_edit_concerns_it() {
+    const NOW: [(&str, &str); 3] = [
+        (
+            "src/lib.rs",
+            "mod apart; mod leaf; pub fn root() { leaf::run(); }",
+        ),
+        ("src/leaf.rs", "pub fn more() {} pub fn run() {}"),
+        ("src/apart.rs", "pub fn other() {}"),
+    ];
+    const BEFORE: [(&str, &str); 3] = [NOW[0], ("src/leaf.rs", "pub fn more() {}"), NOW[2]];
+    const MANIFEST: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = 'replay'\nversion = '0.1.0'\n",
+    );
+    let named = std::collections::BTreeSet::new();
+    for (before, expected, found) in [
+        (&NOW, &["src/apart.rs", "src/leaf.rs", "src/lib.rs"][..], 0),
+        (&BEFORE, &["src/apart.rs"][..], 1),
+    ] {
+        let sources: [&[(&str, &str)]; 2] = [before, &NOW];
+        let resolved =
+            resolve_after_settling(("rust", &[MANIFEST]), sources, "src/lib.rs", Some(&named));
+        let left = resolved.left_to_base.iter().map(ProjectPath::as_str);
+        assert_eq!(left.collect::<Vec<_>>(), expected);
+        assert_eq!(calls(&resolved, "src/lib.rs").count(), found);
     }
 }
 
@@ -3745,7 +3967,7 @@ fn captured_rust_replay_keeps_the_namespace_and_configuration_current() {
         assert_eq!(found, declared);
         // The path pass of `src/lib.rs` names the module alone, and no feature decides that.
         assert_eq!(retained.reused_rust_paths != 0, previous.is_some());
-        assert_eq!(retained.reused_rust_imports, reuse != 0);
+        assert_eq!(retained.rust_import_steps == 0, reuse != 0);
         warm.replay = Some(retained);
         previous = Some(warm);
     }
@@ -3843,7 +4065,7 @@ fn captured_rust_import_tables_keep_order_and_refuse_a_changed_source_set() {
         let reused = warm
             .replay
             .take()
-            .is_some_and(|replay| replay.reused_rust_imports);
+            .is_some_and(|replay| replay.rust_import_steps == 0);
         assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
         (warm, reused)
     };
@@ -3913,7 +4135,7 @@ fn captured_rust_member_preparation_matches_fresh_targets_under_each_budget() {
         let cold = resolution_from_parsed("rust", sources, &MANIFEST, parsed, &resolve_unshared);
         let reused = warm.replay.take().map_or((false, 0), |replay| {
             (
-                replay.reused_rust_member_types,
+                replay.rust_member_steps() == 0,
                 replay.reused_rust_module_files,
             )
         });
@@ -4078,7 +4300,7 @@ fn captured_rust_returns_rebind_current_factory_owner_and_preserve_work() {
         let reused = warm
             .replay
             .take()
-            .is_some_and(|replay| replay.reused_rust_returns);
+            .is_some_and(|replay| replay.rust_member_steps() == 0);
         assert_eq!(format!("{warm:?}"), format!("{cold:?}"), "complete replay");
         (warm, reused)
     };
@@ -4217,7 +4439,7 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
 
     let with_leaf = [BASE[0], BASE[1], LEAF];
     let mut added_keys = keys.clone();
-    added_keys.push(crate::test_capture::digest(LEAF.1));
+    added_keys.push(crate::test_capture::captured_key(LEAF.1));
     let (current, replay) = resolve(
         &with_leaf,
         &parse_sources_with_keys(&with_leaf, &added_keys),
@@ -4248,6 +4470,42 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
         replay.restored, 1,
         "a valid row cannot move to a different file"
     );
+}
+
+/// A stored pass is taken over however many declarations it names.
+#[test]
+fn a_pass_over_a_large_file_is_restored_after_a_restart() {
+    use std::fmt::Write as _;
+
+    const PARTS: usize = 4_200;
+    let mut large = String::new();
+    for part in 0..PARTS {
+        writeln!(large, "function part{part}() {{}}").expect("a declaration");
+    }
+    large.push_str("export function run() {\n");
+    for part in 0..PARTS {
+        writeln!(large, "part{part}();").expect("a call");
+    }
+    large.push_str("}\n");
+    let sources = [
+        ("large.ts", large.as_str()),
+        (
+            "other.ts",
+            "function own() {} export function other() { own(); }",
+        ),
+    ];
+    let parsed = parse_sources(&sources);
+    let initial = resolve_replayed(&sources, &parsed, None);
+    assert_eq!(calls(&initial, "large.ts").count(), PARTS);
+    let replay = initial.replay.as_deref().expect("initial replay");
+    let stored = parsed.iter().map(|(path, _, _)| {
+        let artifact = replay.encode_path(path, None).expect("a stored pass");
+        (path.clone(), artifact)
+    });
+    let stored = stored.collect();
+    let lookups = std::sync::atomic::AtomicUsize::new(0);
+    let (_, restored) = resolve_artifact_fixture(&sources, &parsed, None, &stored, &lookups);
+    assert_eq!(restored.restored, sources.len());
 }
 
 fn resolve_artifact_fixture(
@@ -6584,7 +6842,7 @@ fn test_rust_local_return_receiver_uses_the_factory_declaration_scope() {
 }
 
 #[test]
-fn test_rust_local_receiver_depth_refuses_without_exhausting_the_pass() {
+fn test_rust_receiver_is_known_after_many_names_for_one_value() {
     use std::fmt::Write as _;
     let mut source =
         "struct Item; impl Item { fn read(&self) {} } fn root(item: &Item) {".to_owned();
@@ -6602,8 +6860,9 @@ fn test_rust_local_receiver_depth_refuses_without_exhausting_the_pass() {
         &[("src/lib.rs", &source)],
         &[("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n")],
     );
-    assert_eq!(calls(&result, "src/lib.rs").count(), 0);
-    assert!(result.unresolved_sites > 0);
+    let found = calls(&result, "src/lib.rs").collect::<Vec<_>>();
+    assert_eq!(found.len(), 1);
+    assert_eq!(target(found[0]), "rift://symbol/rust/fixture#Item/read");
 }
 
 #[test]
@@ -6802,6 +7061,32 @@ fn the_implementation_of_a_member_is_found_without_the_others() {
     };
     let (small, large) = (prepare(200), prepare(800));
     assert!(large < small * 6, "{large} is not in proportion to {small}");
+}
+
+#[test]
+fn the_traits_of_an_implementation_are_found_as_by_a_scan_of_all() {
+    let mut source = "pub struct Item<T>(T);\npub trait Read<T> { fn read(&self); }\n".to_owned();
+    for block in 0..20 {
+        writeln!(
+            source,
+            "impl Item<[u8; {block}]> {{ fn m{block}(&self) {{ \
+             impl Read<[u8; {block}]> for Item<[i8; {block}]> {{ fn read(&self) {{}} }} }} }}"
+        )
+        .expect("source");
+    }
+    with_rust_file(&source, &|file, _| {
+        let implementations = file.facts.inherent_impls();
+        assert_eq!(implementations.len(), 40);
+        let mut found = 0;
+        for implementation in implementations {
+            let from = implementation.type_path;
+            let edges = file.facts.heritage_edges().iter();
+            let scanned: Vec<_> = edges.filter(|edge| edge.from == from).collect();
+            assert_eq!(file.heritage_from(from).collect::<Vec<_>>(), scanned);
+            found += scanned.len();
+        }
+        assert_eq!(found, 20);
+    });
 }
 
 #[test]

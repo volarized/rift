@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rift_core::{LanguageFileSelections, ProjectPath, SourceVisibility, TextFileInclusion};
-use rift_history::fixture::{commit_settled, git, init};
+use rift_history::fixture::{commit_all, commit_settled, git, init};
+use rift_history::{GitSourceSelection, GitSourceState, Repository, TreeFile};
 use rift_index::{
-    WorkspaceBase, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation,
+    EarlierTree, WorkspaceBase, WorkspaceIndex, WorkspaceIndexLimits, WorkspaceIndexPreparation,
     WorkspaceSourcePolicy,
 };
 use rift_protocol::configuration::HistoryConfiguration;
@@ -130,6 +131,84 @@ impl LinkedWorktree {
         make(self.main.path(), edits)
     }
 
+    /// Commits what the main checkout holds.
+    pub(crate) fn commit_main(&self, message: &str) {
+        commit_all(self.main.path(), message);
+    }
+
+    /// The commit the main checkout stands on, laid over `base`, an index of that checkout.
+    pub(crate) fn commit_over(&self, base: Arc<WorkspaceIndex>) -> TestResult<ReadService> {
+        self.commit_after(base, &[])
+    }
+
+    /// The commit `revision` names, and its files.
+    pub(crate) fn committed(
+        &self,
+        revision: &str,
+    ) -> TestResult<(GitSourceSelection, Vec<TreeFile>)> {
+        let root = self.main.path();
+        let repository = Repository::open(root)?;
+        let commit = GitSourceState::Commit(repository.resolve(revision)?);
+        let selected = repository.select_source(commit, None)?;
+        let visible = rift_index::RevisionPaths::build(root, &SourceVisibility::default())?;
+        let files = selected.files(&|path| visible.includes(path))?;
+        Ok((selected, files))
+    }
+
+    /// As [`Self::commit_over`], after the trees of `earlier`.
+    pub(crate) fn commit_after(
+        &self,
+        base: Arc<WorkspaceIndex>,
+        earlier: &[EarlierTree<'_>],
+    ) -> TestResult<ReadService> {
+        self.revision_after("HEAD", base, earlier)
+    }
+
+    /// The commit `revision` names, laid over `base`, an index of the main checkout.
+    pub(crate) fn revision_over(
+        &self,
+        revision: &str,
+        base: Arc<WorkspaceIndex>,
+    ) -> TestResult<ReadService> {
+        self.revision_after(revision, base, &[])
+    }
+
+    fn revision_after(
+        &self,
+        revision: &str,
+        base: Arc<WorkspaceIndex>,
+        earlier: &[EarlierTree<'_>],
+    ) -> TestResult<ReadService> {
+        let limits = WorkspaceIndexLimits::default();
+        let index = self.index_after(revision, base, earlier, limits)?;
+        serve(self.main.path(), index)
+    }
+
+    /// The index of the commit `revision` names over `base`, both built under `limits`.
+    pub(crate) fn index_after(
+        &self,
+        revision: &str,
+        base: Arc<WorkspaceIndex>,
+        earlier: &[EarlierTree<'_>],
+        limits: WorkspaceIndexLimits,
+    ) -> TestResult<WorkspaceIndex> {
+        let (selected, files) = self.committed(revision)?;
+        let index = WorkspaceIndex::of_commit_over(
+            (self.main.path(), &WorkspaceBase::new(None, base)),
+            earlier,
+            &selected,
+            &files,
+            limits,
+            (
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+            ),
+            &|| false,
+        )?
+        .ok_or("the base was built under the same rules")?;
+        Ok(index)
+    }
+
     /// Takes `edits` of the main checkout back: `files` holds the text the commit gives each
     /// edited file.
     pub(crate) fn restore_main(
@@ -184,15 +263,13 @@ impl LinkedWorktree {
     /// The next publication of the main checkout after `current`: the files that moved since
     /// are read, and every other one is shared.
     pub(crate) fn edited_main(&self, current: &ReadService) -> TestResult<ReadService> {
-        let changes = rift_index::capture_changes(
-            self.main.path(),
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            current.index(),
-        )?
-        .into_changes();
-        let edited = current.edited_cancellable(&changes, &|| false)?;
-        Ok(edited.with_dependency_context(Arc::default()))
+        edited(self.main.path(), current)
+    }
+
+    /// The next publication of the worktree after `current`, as [`Self::edited_main`] makes
+    /// the one of the main checkout.
+    pub(crate) fn edited(&self, current: &ReadService) -> TestResult<ReadService> {
+        edited(&self.root, current)
     }
 
     /// The main checkout's tree laid over `folded`, a whole index folded from an earlier
@@ -202,24 +279,16 @@ impl LinkedWorktree {
         current: &ReadService,
         folded: &Arc<WorkspaceIndex>,
     ) -> TestResult<ReadService> {
-        let rebased = current
-            .rebased_cancellable(
-                self.main.path(),
-                &WorkspaceBase::new(None, Arc::clone(folded)),
-                (
-                    &SourceVisibility::default(),
-                    &TextFileInclusion::default(),
-                    &LanguageFileSelections::default(),
-                ),
-                &|| false,
-            )?
-            .ok_or("the main checkout accepts the index folded from its own edits")?;
-        let base = rebased
-            .index()
-            .base()
-            .ok_or("the edits lie over the fold")?;
-        assert!(Arc::ptr_eq(base.index(), folded));
-        Ok(rebased.with_dependency_context(Arc::default()))
+        rebased(self.main.path(), current, folded)
+    }
+
+    /// The worktree's tree laid over `folded`, a whole index of the main checkout.
+    pub(crate) fn rebased(
+        &self,
+        current: &ReadService,
+        folded: &Arc<WorkspaceIndex>,
+    ) -> TestResult<ReadService> {
+        rebased(&self.root, current, folded)
     }
 
     /// The worktree served over the main checkout's index.
@@ -270,6 +339,45 @@ fn serve(root: &Path, index: WorkspaceIndex) -> TestResult<ReadService> {
     ))
 }
 
+/// The next publication of the checkout at `root` after `current`.
+fn edited(root: &Path, current: &ReadService) -> TestResult<ReadService> {
+    let changes = rift_index::capture_changes(
+        root,
+        WorkspaceIndexLimits::default(),
+        &SourceVisibility::default(),
+        current.index(),
+    )?
+    .into_changes();
+    let edited = current.edited_cancellable(&changes, &|| false)?;
+    Ok(edited.with_dependency_context(Arc::default()))
+}
+
+/// The tree of the checkout at `root` laid over `folded`.
+fn rebased(
+    root: &Path,
+    current: &ReadService,
+    folded: &Arc<WorkspaceIndex>,
+) -> TestResult<ReadService> {
+    let rebased = current
+        .rebased_cancellable(
+            root,
+            &WorkspaceBase::new(None, Arc::clone(folded)),
+            (
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                &LanguageFileSelections::default(),
+            ),
+            &|| false,
+        )?
+        .ok_or("the checkout accepts an index folded from the edits of main")?;
+    let base = rebased
+        .index()
+        .base()
+        .ok_or("the checkout lies over the fold")?;
+    assert!(Arc::ptr_eq(base.index(), folded));
+    Ok(rebased.with_dependency_context(Arc::default()))
+}
+
 /// Makes `edits` to the files below `root`.
 fn make(root: &Path, edits: &[Edit]) -> TestResult {
     for (path, text) in edits {
@@ -281,10 +389,18 @@ fn make(root: &Path, edits: &[Edit]) -> TestResult {
     Ok(())
 }
 
-fn whole_index(root: &Path) -> TestResult<WorkspaceIndex> {
+pub(crate) fn whole_index(root: &Path) -> TestResult<WorkspaceIndex> {
+    whole_index_within(root, WorkspaceIndexLimits::default())
+}
+
+/// As [`whole_index`], under `limits`.
+pub(crate) fn whole_index_within(
+    root: &Path,
+    limits: WorkspaceIndexLimits,
+) -> TestResult<WorkspaceIndex> {
     Ok(WorkspaceIndex::build_with_languages(
         root,
-        WorkspaceIndexLimits::default(),
+        limits,
         &SourceVisibility::default(),
         &TextFileInclusion::default(),
         &LanguageFileSelections::default(),

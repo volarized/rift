@@ -1,6 +1,8 @@
 mod graph_query;
 pub(crate) use graph_query::EngineInventoryCache;
-pub(crate) use graph_query::{QueryPageOptions, query_page, retrieval::collect_retrieval};
+pub(crate) use graph_query::{
+    QueryPageOptions, query_page, retrieval::collect_retrieval, unkept_page,
+};
 mod symbol;
 
 use std::sync::{Arc, Mutex};
@@ -10,7 +12,7 @@ use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::{ReadWarning, SearchParams};
 use rift_protocol::symbol_read::CapturedView;
-use rift_server::SearchCandidateInputs;
+use rift_server::{SearchCandidateInputs, SearchCandidateMatches, SearchRows};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, MetaObject};
 
@@ -20,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use super::{ReadAnswer, RiftMcp, ToolFailure, wire};
 
 const BYTES_MAX: usize = crate::global::candidates::CANDIDATE_BYTES_MAX;
+/// Most bytes of an answer to `search_candidates`. The proxy reads the answer as one message,
+/// and 64 KiB of that message stay free for its envelope and the metadata of this server.
+const ANSWER_BYTES_MAX: usize = crate::transport::INBOUND_FRAME_BYTES_MAX - (64 << 10);
 /// Publication agreement carried by an internal retrieval producer, including empty pages.
 pub(crate) const RETRIEVAL_PUBLICATION_KEY: &str = "rift/retrieval-publication";
 
@@ -94,7 +99,8 @@ pub(crate) enum SearchCandidateResult {
 #[derive(Debug)]
 pub(crate) struct CandidateResponses {
     bytes: Mutex<Vec<SavedCandidateBytes>>,
-    /// Views whose rows were released to admit newer ones; locked after `bytes` only.
+    /// Views whose rows were released to admit newer ones or passed the byte bound; locked
+    /// after `bytes` only.
     released: Mutex<std::collections::BTreeSet<String>>,
 }
 
@@ -116,15 +122,75 @@ impl Default for CandidateResponses {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SavedResponse {
-    params: SearchParams,
-    response: SearchCandidateResponse,
+struct SavedResponse<Params = SearchParams, Response = SearchCandidateResponse> {
+    params: Params,
+    response: Response,
 }
 
 impl ReadAnswer for SearchCandidateInputs {
     fn warnings_mut(&mut self) -> &mut Vec<ReadWarning> {
         &mut self.warnings
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Called each time a search asks whether its caller still waits, on the thread it asks on.
+    pub(super) static SEARCH_ASKS: Arc<dyn Fn() + Send + Sync>;
+}
+
+/// The hits of one search in their ranked lists, and the material a later page reads.
+type CapturedCandidates = (SearchCandidateInputs, rift_server::LocalSymbolViewInput);
+
+/// One search over `reads`, with what the search store answered for it.
+struct CandidateRead {
+    reads: Arc<rift_server::ReadService>,
+    params: SearchParams,
+    answer: rift_server::StoreAnswer,
+    references: rift_server::EngineReferences,
+    warnings: Vec<ReadWarning>,
+    #[cfg(test)]
+    asks: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl CandidateRead {
+    fn matches(&self) -> Result<SearchCandidateMatches, RiftError> {
+        self.reads
+            .search_candidate_matches(&self.params, &self.answer, &self.references)
+    }
+
+    /// Builds the hits of `matches`, or of the names it matches first, until `ended`.
+    fn hits(
+        self,
+        matches: Option<SearchCandidateMatches>,
+        ended: impl Fn() -> bool,
+    ) -> Result<CapturedCandidates, RiftError> {
+        let matches = match matches {
+            Some(matches) => matches,
+            None => self.matches()?,
+        };
+        let stopped = || {
+            #[cfg(test)]
+            if let Some(asks) = &self.asks {
+                asks();
+            }
+            ended()
+        };
+        let (mut inputs, material) = self.reads.search_candidate_view_input(
+            &self.params,
+            &self.answer,
+            &self.references,
+            matches,
+            &stopped,
+        )?;
+        inputs.warnings.extend(self.warnings.iter().cloned());
+        Ok((inputs, material.with_warnings(self.warnings)?))
+    }
+}
+
+/// Whether a ranked list of `entries` holds more than a query lists as one of its short steps.
+fn is_long(entries: usize) -> bool {
+    u64::try_from(entries).unwrap_or(u64::MAX) > rift_protocol::query::QUERY_MAX_RESULTS
 }
 
 fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
@@ -142,20 +208,49 @@ fn validate_candidate_query(params: &SearchParams) -> Result<(), ToolFailure> {
     Ok(())
 }
 
+/// Refuses the next step of a search once the query or list read it belongs to has no time
+/// left: these steps hold the thread that would end the wait, and their answer would be
+/// refused as late. A search outside of both goes on.
+fn refuse_late_search() -> Result<(), RiftError> {
+    let deadline = super::LIST_DEADLINE.try_with(|deadline| *deadline).ok();
+    match deadline.filter(|deadline| deadline.is_spent()) {
+        Some(late) => Err(graph_query::deadline_failure(late.budget())),
+        None => Ok(()),
+    }
+}
+
 impl RiftMcp {
+    /// Answers a ranked text search from the candidates it captures or the view it names,
+    /// with the package publication those candidates were read at; `None` for any other
+    /// search. The publication comes from the answer itself: another search may release the
+    /// retained rows before this one returns. `compared` is the publication the query of this
+    /// search compared with the tree and compares again after its searches.
     pub(in crate::server) async fn captured_query(
         &self,
         params: &SearchParams,
-    ) -> Result<Option<rift_protocol::search_read::SearchReadResult>, ToolFailure> {
+        rows: SearchRows,
+        compared: Option<&super::ResolvedWorkspace>,
+    ) -> Result<
+        Option<(
+            rift_protocol::search_read::SearchReadResult,
+            PublicationAgreement,
+        )>,
+        ToolFailure,
+    > {
+        use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
         use rift_protocol::symbol_read::SymbolUnavailableReason;
-        let unavailable = |reason, view| {
-            rift_protocol::search_read::SearchReadResult::Unavailable(
-                rift_protocol::search_read::SearchUnavailable::Unavailable {
-                    reason,
-                    view,
-                    warnings: Vec::new(),
-                },
+        let unread = |answer| {
+            (
+                SearchReadResult::Unavailable(answer),
+                PublicationAgreement::Unread,
             )
+        };
+        let unavailable = |reason, view| {
+            unread(SearchUnavailable::Unavailable {
+                reason,
+                view,
+                warnings: Vec::new(),
+            })
         };
         if params.traversal.is_some()
             || params.pattern.is_some()
@@ -205,17 +300,14 @@ impl RiftMcp {
         .cloned()
         .ok_or_else(|| super::candidates::unavailable("candidate request is not an object"))?;
         let captured = self
-            .search_candidates_request(
+            .search_candidates_over(
                 CallToolRequestParams::new("search_candidates").with_arguments(arguments),
+                compared,
             )
             .await?;
         let captured = match captured {
             SearchCandidateResult::Captured(answer) => *answer,
-            SearchCandidateResult::Unavailable(answer) => {
-                return Ok(Some(
-                    rift_protocol::search_read::SearchReadResult::Unavailable(answer),
-                ));
-            }
+            SearchCandidateResult::Unavailable(answer) => return Ok(Some(unread(answer))),
         };
         let mut pools = vec![crate::global::candidates::SearchCandidatePool {
             backend: "local".to_owned(),
@@ -227,22 +319,29 @@ impl RiftMcp {
             inputs: captured.inputs,
         }];
         pools.extend(captured.global);
-        Self::merge_captured_query(params, &captured.ranking, captured.view, &pools).map(Some)
+        let answer =
+            Self::merge_captured_query(params, rows, &captured.ranking, captured.view, &pools)?;
+        let publication =
+            crate::global::candidates::captured_publication(&pools).map_err(read_failure)?;
+        Ok(Some((answer, publication)))
     }
 
     fn merge_captured_query(
         params: &SearchParams,
+        rows: SearchRows,
         ranking: &rift_protocol::configuration::RankingConfiguration,
         view: CapturedView,
         pools: &[crate::global::candidates::SearchCandidatePool],
     ) -> Result<rift_protocol::search_read::SearchReadResult, ToolFailure> {
+        use crate::global::candidates::merge_candidate_rows;
+
         let weights = rift_ranking::RankingWeights::new(
             ranking.identifier_weight,
             ranking.lexical_weight,
             ranking.history_weight,
         )
         .map_err(read_failure)?;
-        let mut result = crate::global::candidates::merge_candidate_pools(params, pools, weights)
+        let mut result = merge_candidate_rows(params, rows, pools, weights, &refuse_late_search)
             .map_err(read_failure)?;
         result.view = Some(view);
         Ok(rift_protocol::search_read::SearchReadResult::Results(
@@ -250,47 +349,19 @@ impl RiftMcp {
         ))
     }
 
-    pub(super) fn retrieval_publication(
-        &self,
-        result: &rift_protocol::read::SearchResult,
-    ) -> Result<PublicationAgreement, ToolFailure> {
-        let Some(view) = &result.view else {
-            return Ok(PublicationAgreement::Unread);
-        };
-        let Some(saved) = self.candidate_responses.read_used(view.id.as_str(), |row| {
-            serde_json::from_slice::<SavedResponse>(&row.bytes)
-        }) else {
-            return Err(read_failure(crate::global::publication_failure(
-                rift_protocol::context::SelectionUnavailable::NoResultsFound,
-            )));
-        };
-        let saved = saved.map_err(transport_failure)?;
-        let Some(global) = saved.response.global else {
-            return Ok(PublicationAgreement::Unread);
-        };
-        global
-            .publication
-            .map(PublicationAgreement::Read)
-            .ok_or_else(|| {
-                read_failure(crate::global::publication_failure(
-                    rift_protocol::context::SelectionUnavailable::NoResultsFound,
-                ))
-            })
-    }
-
-    async fn current_captured_read<Answer>(
+    /// Builds the hits of one search over `resolved`.
+    ///
+    /// A long list takes seconds on a large repository. It is built in one of the places of
+    /// the graph queries, so the short steps of all requests keep every read permit. The query
+    /// around the search holds no place meanwhile: it takes one for its graph after this. A
+    /// step ends at its next candidate once its caller stops waiting.
+    async fn captured_candidates(
         &self,
         resolved: &super::ResolvedWorkspace,
-        operation: impl FnOnce(
-            &rift_server::ReadService,
-            Vec<ReadWarning>,
-        ) -> Result<Answer, rift_error::RiftError>
-        + Send
-        + 'static,
-    ) -> Result<crate::output::Json<Answer>, ToolFailure>
-    where
-        Answer: Send + 'static,
-    {
+        params: SearchParams,
+        answer: rift_server::StoreAnswer,
+        references: rift_server::EngineReferences,
+    ) -> Result<CapturedCandidates, ToolFailure> {
         resolved
             .published
             .configuration
@@ -302,16 +373,49 @@ impl RiftMcp {
         let mut warnings = Vec::new();
         warnings.extend(resolved.stale.clone());
         warnings.extend(resolved.context_pending.clone());
+        let read = CandidateRead {
+            reads,
+            params,
+            answer,
+            references,
+            warnings,
+            #[cfg(test)]
+            asks: SEARCH_ASKS.try_with(Arc::clone).ok(),
+        };
+        // Files the request forces in are parsed first, on the threads of the read lane.
+        let paths = read.params.paths.as_ref();
+        let forced = paths.is_some_and(|paths| !paths.force_include.is_empty());
+        let long = if forced || !is_long(read.answer.longest_input()) {
+            let step = move |awaited: &tokio_util::sync::CancellationToken| {
+                let matches = read.matches()?;
+                if is_long(read.answer.longest_input().max(matches.names())) {
+                    return Ok(Err(Box::new((read, Some(matches)))));
+                }
+                read.hits(Some(matches), || awaited.is_cancelled()).map(Ok)
+            };
+            let lane = &self.lanes.read;
+            let answer = lane.run_while_awaited("current workspace read", step).await;
+            match answer.map_err(read_failure)? {
+                Ok(captured) => return Ok(captured),
+                Err(long) => long,
+            }
+        } else {
+            Box::new((read, None))
+        };
         self.lanes
-            .read
-            .run("current workspace read", move || {
-                operation(&reads, warnings)
+            .run_graph_query("large search hits", move |cancellation| {
+                let (read, matches) = *long;
+                read.hits(matches, || cancellation.is_cancelled())
             })
             .await
-            .map(crate::output::Json)
-            .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
+            .map_err(read_failure)
     }
 
+    /// Answers the `search_candidates` call of a proxy that combines several projects.
+    ///
+    /// The answer holds the hits twice, as text and as a structure. One that does not fit the
+    /// message the proxy reads is refused here by the name of the project: the proxy would
+    /// take its own refusal for a lost connection and search again.
     pub(super) async fn search_candidates_call(
         &self,
         request: CallToolRequestParams,
@@ -321,26 +425,37 @@ impl RiftMcp {
         match result {
             Ok(mut answer) => {
                 use rift_protocol::search_read::SearchUnavailable;
-                match &mut answer {
+                let searched = match &mut answer {
                     SearchCandidateResult::Captured(response) => {
                         crate::output::record_warnings(&mut response.inputs.warnings);
                         if let Some(pool) = &mut response.global {
                             crate::output::record_warnings(&mut pool.inputs.warnings);
                         }
+                        format!("the project at `{}`", response.root)
                     }
                     SearchCandidateResult::Unavailable(SearchUnavailable::Unavailable {
                         warnings,
                         ..
                     }) => {
                         crate::output::record_warnings(warnings);
+                        "the project".to_owned()
                     }
-                }
+                };
                 let value = serde_json::to_value(answer).map_err(|source| {
                     let error = errors::mcp::forward_failed().source(source).error();
                     operation.record("error.type", error.slug().as_str());
                     error.mcp().tool_error(wire::ErrorPhase::Read)
                 })?;
                 let result = CallToolResult::structured(value);
+                let bounded =
+                    crate::global::candidates::bounded_hits(&result, ANSWER_BYTES_MAX, &searched);
+                if let Err(error) = bounded {
+                    operation.record("error.type", error.slug().as_str());
+                    return error
+                        .mcp()
+                        .tool_failure(wire::ErrorPhase::Read)
+                        .into_call_tool_result();
+                }
                 Ok(result.into())
             }
             Err(failure) => {
@@ -355,6 +470,18 @@ impl RiftMcp {
     async fn search_candidates_request(
         &self,
         request: CallToolRequestParams,
+    ) -> Result<SearchCandidateResult, ToolFailure> {
+        Box::pin(self.search_candidates_over(request, None)).await
+    }
+
+    /// [`Self::search_candidates_request`] over the publication `compared`; see
+    /// [`RiftMcp::current_search_inputs`].
+    ///
+    /// A search that can ask the global index compares the tree itself before it asks.
+    async fn search_candidates_over(
+        &self,
+        request: CallToolRequestParams,
+        compared: Option<&super::ResolvedWorkspace>,
     ) -> Result<SearchCandidateResult, ToolFailure> {
         let arguments = request.arguments.unwrap_or_default();
         crate::proxy::encode_bounded(&arguments, BYTES_MAX).map_err(transport_failure)?;
@@ -375,22 +502,14 @@ impl RiftMcp {
             return self.held_candidates(views, &requested.params, view, SystemTime::now());
         }
         validate_candidate_query(&requested.params)?;
-        let (resolved, ranking, references, deadline) =
-            self.current_search_inputs(&requested.params).await?;
-        let answer = ranking.answer;
-        let warnings = ranking.warnings;
+        let compared = compared.filter(|_| requested.params.scope.is_project());
+        let (resolved, ranking, references, deadline) = self
+            .current_search_inputs(&requested.params, compared)
+            .await?;
         let params = requested.params.clone();
-        let (mut inputs, material) = self
-            .current_captured_read(&resolved, move |reads, capture_warnings| {
-                let (mut inputs, material) =
-                    reads.search_candidate_view_input(&params, &answer, &references)?;
-                inputs.warnings.extend(capture_warnings.iter().cloned());
-                let material = material.with_warnings(capture_warnings)?;
-                Ok((inputs, material))
-            })
-            .await?
-            .0;
-        inputs.warnings.extend(warnings);
+        let captured = self.captured_candidates(&resolved, params, ranking.answer, references);
+        let (mut inputs, material) = Box::pin(captured).await?;
+        inputs.warnings.extend(ranking.warnings);
         if requested.params.scope == rift_protocol::read::SearchScope::Global {
             inputs.precise.clear();
             inputs.broad.clear();
@@ -413,6 +532,7 @@ impl RiftMcp {
             .map_err(read_failure)?;
         let mut response = None;
         let limits = rift_server::RetainedViewLimits::from(&configuration.query);
+        refuse_late_search().map_err(read_failure)?;
         views
             .capture_with(material, limits, |view| {
                 let answer = SearchCandidateResponse {
@@ -425,7 +545,7 @@ impl RiftMcp {
 
                     global,
                 };
-                self.save_candidates(requested.params, answer.clone(), limits.views_max())?;
+                self.save_candidates(&requested.params, &answer, limits.views_max())?;
                 response = Some(answer);
                 Ok(true)
             })
@@ -487,18 +607,30 @@ impl RiftMcp {
         Ok((pool, warnings))
     }
 
+    /// Saves the hits of `response` for a later read of its view, where they fit the byte
+    /// bound of the saved rows.
+    ///
+    /// `response` holds every hit either way. Hits past the bound are not saved at all, so
+    /// a later read of the view answers `view_expired`.
     fn save_candidates(
         &self,
-        params: SearchParams,
-        response: SearchCandidateResponse,
+        params: &SearchParams,
+        response: &SearchCandidateResponse,
         views_max: usize,
     ) -> Result<(), RiftError> {
         let id = response.view.id.as_str().to_owned();
         let expires = crate::proxy::captured_expiry(&response.view)?;
-        let encoded = crate::proxy::encode_bounded(&SavedResponse { params, response }, BYTES_MAX)
-            .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-        self.candidate_responses
-            .save_bytes(id, expires, encoded, views_max)
+        match crate::proxy::encode_bounded(&SavedResponse { params, response }, BYTES_MAX) {
+            Ok(encoded) => self
+                .candidate_responses
+                .save_bytes(id, expires, encoded, views_max),
+            // The bounded buffer refuses a write, which reads as an input or output failure.
+            Err(source) if source.is_io() => {
+                self.candidate_responses.leave_out(id);
+                Ok(())
+            }
+            Err(source) => errors::mcp::answer_structure_failed().source(source).fail(),
+        }
     }
 
     /// Answers the candidates `view` retained as of `now`, or the typed reason a `search`
@@ -624,9 +756,10 @@ impl RiftMcp {
             crate::context::ContextReads::Commit(named) => Some(
                 rift_protocol::revision::Revision::commit(&named.revision().commit_id())?,
             ),
-            crate::context::ContextReads::Live | crate::context::ContextReads::Staged { .. } => {
-                None
+            crate::context::ContextReads::Staged { .. } => {
+                Some(rift_protocol::revision::Revision::staged())
             }
+            crate::context::ContextReads::Live => None,
         };
         Ok((
             commit,
@@ -753,6 +886,306 @@ mod captured_search_startup_tests {
                 }
             )
         ));
+        Ok(())
+    }
+
+    /// The store holds the rows of one search, so the second search releases those of the
+    /// first before its caller has the answer.
+    #[tokio::test]
+    async fn a_search_answers_when_another_one_releases_its_rows()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rift_protocol::context::PublicationAgreement;
+        use rift_protocol::search_read::SearchReadResult;
+        use rift_protocol::symbol_read::SymbolUnavailableReason;
+
+        let directory = tempfile::tempdir()?;
+        super::super::hermetic_workspace(directory.path(), "[search.query]\nretained_views = 1\n")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='captured_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon() {}\npub fn lantern() {}\n",
+        )?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, super::super::WorkspaceIndexLimits::default()).await?;
+        let mut answers = Vec::new();
+        for query in ["beacon", "lantern"] {
+            let params: SearchParams =
+                serde_json::from_value(serde_json::json!({"query": query, "scope": "local"}))?;
+            let answer = server
+                .captured_query(&params, rift_server::SearchRows::Page, None)
+                .await
+                .map_err(|failure| format!("{failure:?}"))?
+                .ok_or("ranked text is captured")?;
+            answers.push(answer);
+        }
+        let mut views = Vec::new();
+        for (answer, publication) in answers {
+            let SearchReadResult::Results(page) = answer else {
+                return Err("each search must answer its hits".into());
+            };
+            assert!(!page.results.is_empty());
+            assert!(matches!(publication, PublicationAgreement::Unread));
+            views.push(page.view.ok_or("a captured search names its view")?);
+        }
+        assert_eq!(
+            server
+                .candidate_responses
+                .missing_reason(views[0].id.as_str()),
+            SymbolUnavailableReason::ViewExpired,
+            "the second search released the rows of the first"
+        );
+        Ok(())
+    }
+
+    /// A query without time left ends before its search keeps the hits, before it merges hits
+    /// kept earlier, and before it compares the tree again. The refusal says that the query
+    /// took too long.
+    #[tokio::test]
+    async fn a_search_of_a_query_without_time_left_ends_before_its_next_step()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use std::time::Duration;
+
+        use rift_error::errors;
+        use rift_protocol::search_read::SearchReadResult;
+        use rift_server::SearchRows;
+
+        use super::super::{LIST_DEADLINE, RequestDeadline, ToolFailure};
+
+        let directory = tempfile::tempdir()?;
+        super::super::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='captured_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, super::super::WorkspaceIndexLimits::default()).await?;
+        let mut params: SearchParams =
+            serde_json::from_value(serde_json::json!({"query": "beacon", "scope": "local"}))?;
+        let enough = RequestDeadline::starting(Duration::from_secs(30));
+        let compared = server
+            .search_workspace(&params, enough)
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+        let rows = SearchRows::Every;
+        let (answer, _) = server
+            .captured_query(&params, rows, Some(&compared))
+            .await
+            .map_err(|failure| format!("{failure:?}"))?
+            .ok_or("ranked text is captured")?;
+        let SearchReadResult::Results(page) = answer else {
+            return Err("a search with time left must answer its hits".into());
+        };
+        assert!(!page.results.is_empty());
+
+        let request = serde_json::json!({"params": params});
+        let request = CallToolRequestParams::new("search_candidates")
+            .with_arguments(serde_json::from_value(request)?);
+        let spent = RequestDeadline::starting(Duration::ZERO);
+        let keep = Box::pin(server.search_candidates_over(request, Some(&compared)));
+        let kept = LIST_DEADLINE.scope(spent, keep).await.map(drop);
+        params.view = Some(page.view.ok_or("a captured search names its view")?.id);
+        let merge = Box::pin(server.captured_query(&params, rows, Some(&compared)));
+        let merged = LIST_DEADLINE.scope(spent, merge).await.map(drop);
+        let matched = server
+            .searched_tree_matches(&compared.published, spent)
+            .await
+            .map(drop);
+        for (step, outcome) in [("keep", kept), ("merge", merged), ("compare", matched)] {
+            let Err(ToolFailure::Registered(error, _)) = &outcome else {
+                return Err(format!("{step}: a late search must be refused: {outcome:?}").into());
+            };
+            assert_eq!(
+                error.registered().slug(),
+                errors::search::query_deadline_exceeded::SLUG,
+                "{step}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A query reads every hit of a ranked search at once, so no later page has to come from
+    /// the retained rows.
+    #[tokio::test]
+    async fn a_query_reads_every_hit_of_a_ranked_search_at_once()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rift_protocol::search_read::SearchReadResult;
+        use rift_server::SearchRows;
+
+        let directory = tempfile::tempdir()?;
+        super::super::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='captured_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon_first() {}\npub fn beacon_second() {}\n",
+        )?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, super::super::WorkspaceIndexLimits::default()).await?;
+        let params: SearchParams = serde_json::from_value(serde_json::json!({
+            "query": "beacon", "scope": "local", "target": "symbol", "max_results": 1
+        }))?;
+        for (rows, held, pages) in [(SearchRows::Page, 1, 2), (SearchRows::Every, 2, 1)] {
+            let (answer, _) = server
+                .graph_search_over(params.clone(), rows, None)
+                .await
+                .map_err(|failure| format!("{failure:?}"))?;
+            let SearchReadResult::Results(page) = answer else {
+                return Err("the search must answer its hits".into());
+            };
+            assert_eq!(page.results.len(), held, "{rows:?}");
+            assert_eq!(page.pagination.pages, pages, "{rows:?}");
+        }
+        Ok(())
+    }
+
+    /// A server over `files` files of four functions `beacon_<file>_<serial>` each. The
+    /// documentation of a function takes 512 KiB in an encoded hit.
+    async fn documented_server(
+        directory: &std::path::Path,
+        files: usize,
+    ) -> Result<RiftMcp, Box<dyn std::error::Error + Send + Sync>> {
+        super::super::hermetic_workspace(directory, "")?;
+        std::fs::write(
+            directory.join("Cargo.toml"),
+            "[package]\nname='captured_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        // A tab takes two bytes in an encoded hit and is no word to search for.
+        let documentation = format!("Lights{}up.", "\t".repeat(256 << 10));
+        let mut modules = Vec::new();
+        for file in 0..files {
+            modules.push(format!("mod part_{file};\n"));
+            let declarations: Vec<_> = (0..4)
+                .map(|serial| {
+                    format!("/// {documentation}\npub fn beacon_{file}_{serial}() {{}}\n")
+                })
+                .collect();
+            let path = directory.join(format!("part_{file}.rs"));
+            std::fs::write(path, declarations.concat())?;
+        }
+        std::fs::write(directory.join("lib.rs"), modules.concat())?;
+        let root = directory.canonicalize()?;
+        let limits = super::super::WorkspaceIndexLimits::default();
+        Ok(RiftMcp::build_settled(&root, limits).await?)
+    }
+
+    /// A proxy reads the hits of one project as one message. Hits that do not fit it are
+    /// refused before they are sent, and the refusal names the project.
+    #[tokio::test]
+    async fn hits_past_one_message_are_refused_before_they_are_sent()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rift_error::errors;
+        use rmcp::model::CallToolResponse;
+
+        let directory = tempfile::tempdir()?;
+        let server = documented_server(directory.path(), 4).await?;
+        let arguments = serde_json::json!({
+            "params": {"query": "beacon", "scope": "local", "target": "symbol"}
+        });
+        let request = CallToolRequestParams::new("search_candidates")
+            .with_arguments(serde_json::from_value(arguments)?);
+        let answer = server
+            .search_candidates_call(request, &rift_tracing::Span::current())
+            .await?;
+        let CallToolResponse::Complete(refused) = answer else {
+            return Err("the search must complete".into());
+        };
+        let (error, identity) =
+            crate::output::completed_failure(&refused).ok_or("the hits must be refused")?;
+        assert_eq!(identity, errors::mcp::search_hits_too_large::SLUG.as_str());
+        assert_eq!(error.retry, super::wire::RetryDirective::Never);
+        let root = directory.path().canonicalize()?;
+        let root = root.to_str().ok_or("the root is UTF-8")?;
+        assert!(error.message.contains(root), "{}", error.message);
+        Ok(())
+    }
+
+    /// The encoded hits of one word pass the byte bound of the retained rows. A query counts
+    /// all of them and selects one, and only a later read of their view finds them gone.
+    #[tokio::test]
+    async fn a_query_answers_hits_past_the_byte_bound_of_the_retained_rows()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+        use rift_protocol::search_read::{SearchReadResult, SearchUnavailable};
+        use rift_protocol::symbol_read::SymbolUnavailableReason;
+        use rift_server::SearchRows;
+
+        const FILES: usize = 9;
+        const HITS: usize = FILES * 4;
+
+        let directory = tempfile::tempdir()?;
+        let server = documented_server(directory.path(), FILES).await?;
+
+        let mut params: SearchParams = serde_json::from_value(serde_json::json!({
+            "query": "beacon", "scope": "local", "target": "symbol"
+        }))?;
+        let (answer, _) = server
+            .graph_search_over(params.clone(), SearchRows::Every, None)
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+        let SearchReadResult::Results(page) = answer else {
+            return Err("the search must answer its hits".into());
+        };
+        assert_eq!(page.results.len(), HITS);
+        assert!(
+            crate::proxy::encode_bounded(&page.results, super::BYTES_MAX).is_err(),
+            "the hits of the fixture pass the bound"
+        );
+        params.view = Some(page.view.ok_or("a captured search names its view")?.id);
+        let (later, _) = server
+            .graph_search_over(params, SearchRows::Every, None)
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+        assert!(matches!(
+            later,
+            SearchReadResult::Unavailable(SearchUnavailable::Unavailable {
+                reason: SymbolUnavailableReason::ViewExpired,
+                ..
+            })
+        ));
+
+        let service = "{ SERVICE :search { ?hit :query 'beacon'; :scope 'local'; \
+             :target 'symbol' } }";
+        let mut answers = Vec::new();
+        for query in [
+            format!("SELECT (COUNT(*) AS ?n) {service}"),
+            format!("SELECT ?hit {service} LIMIT 1"),
+        ] {
+            let output = server
+                .graph_query(QueryParams {
+                    query,
+                    max_results: 10,
+                    ..QueryParams::default()
+                })
+                .await
+                .map_err(|failure| format!("{failure:?}"))?
+                .0;
+            let QueryReadResult::Results(result) = output.result else {
+                return Err(format!("expected rows, received {:?}", output.result).into());
+            };
+            let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+                return Err("a SELECT answers bindings".into());
+            };
+            assert_eq!(bindings.len(), 1);
+            answers.push(bindings);
+        }
+        assert!(
+            matches!(
+                answers[0][0].get("n"),
+                Some(RdfTerm::Literal { value, .. }) if *value == HITS.to_string()
+            ),
+            "{:?}",
+            answers[0]
+        );
+        assert!(answers[1][0].contains_key("hit"), "{:?}", answers[1]);
         Ok(())
     }
 
@@ -911,9 +1344,9 @@ mod captured_search_startup_tests {
 impl CandidateResponses {
     /// Saves one captured answer, releasing least recently used rows past either bound.
     ///
-    /// Refuses only a duplicate view or an answer whose own bytes exceed `BYTES_MAX`;
-    /// a released row's later continuation answers `view_expired`. Each release scans the
-    /// rows once, at most `views_max` of them.
+    /// Refuses only a duplicate view. An answer whose own bytes exceed `BYTES_MAX` is left
+    /// out and releases no other; its later continuation answers `view_expired`, as that of
+    /// a released row does. Each release scans the rows once, at most `views_max` of them.
     fn save_bytes(
         &self,
         id: String,
@@ -926,15 +1359,20 @@ impl CandidateResponses {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         saved.retain(|row| row.expires > SystemTime::now());
-        let duplicate = saved.iter().any(|row| row.id == id);
-        let incoming = id.capacity().saturating_add(encoded.capacity());
-        let alone = retained_candidate_bytes(&saved[..0], saved.capacity(), incoming);
-        if duplicate || alone.is_none_or(|bytes| bytes > BYTES_MAX) {
-            refuse_candidates(&saved, &encoded, alone, views_max, duplicate);
-            return Err(errors::server::read_unavailable()
+        if saved.iter().any(|row| row.id == id) {
+            refuse_candidates(&saved, &encoded, views_max);
+            return errors::server::read_unavailable()
                 .operation("search_candidates")
-                .detail("captured candidates exceed the byte bound or repeat a retained view")
-                .error());
+                .detail("captured candidates repeat a retained view")
+                .fail();
+        }
+        let incoming = id.capacity().saturating_add(encoded.capacity());
+        if retained_candidate_bytes(&saved[..0], saved.capacity(), incoming)
+            .is_none_or(|bytes| bytes > BYTES_MAX)
+        {
+            drop(saved);
+            self.leave_out(id);
+            return Ok(());
         }
         let mut released = Vec::new();
         while !saved.is_empty()
@@ -952,6 +1390,17 @@ impl CandidateResponses {
         drop(saved);
         self.release(released);
         Ok(())
+    }
+
+    /// Names the view `id` released, whose rows alone pass the byte bound.
+    fn leave_out(&self, id: String) {
+        rift_tracing::debug!(
+            component = "mcp",
+            operation = "search_candidates",
+            bytes_max = BYTES_MAX,
+            "captured candidates past the byte bound are answered without being retained"
+        );
+        self.release(vec![id]);
     }
 
     /// Records released view ids so a later continuation names its view expired.
@@ -1018,13 +1467,7 @@ fn retained_candidate_bytes(
     )
 }
 
-fn refuse_candidates(
-    saved: &[SavedCandidateBytes],
-    encoded: &[u8],
-    retained: Option<usize>,
-    views_max: usize,
-    duplicate: bool,
-) {
+fn refuse_candidates(saved: &[SavedCandidateBytes], encoded: &[u8], views_max: usize) {
     let stored_bytes = saved
         .iter()
         .try_fold(0usize, |sum, row| sum.checked_add(row.bytes.len()));
@@ -1033,12 +1476,10 @@ fn refuse_candidates(
         operation = "search_candidates",
         rows = saved.len(),
         views_max,
-        ?retained,
         bytes_max = BYTES_MAX,
         ?stored_bytes,
         incoming_bytes = encoded.len(),
-        duplicate,
-        "captured candidates exceed the byte bound or repeat a retained view"
+        "captured candidates repeat a retained view"
     );
 }
 
@@ -1427,16 +1868,13 @@ mod tests {
     }
 
     #[test]
-    fn oversized_candidate_refusal_preserves_retained_candidates() -> TestResult {
+    fn oversized_candidates_are_left_out_beside_the_retained_ones() -> TestResult {
+        use rift_protocol::symbol_read::SymbolUnavailableReason;
         let responses = CandidateResponses::default();
         let expires = SystemTime::now() + Duration::from_secs(60);
         responses.save_bytes(String::from("first"), expires, vec![7], SLOTS_DEFAULT)?;
         let oversized = Vec::with_capacity(BYTES_MAX);
-        assert!(
-            responses
-                .save_bytes(String::from("oversized"), expires, oversized, SLOTS_DEFAULT)
-                .is_err()
-        );
+        responses.save_bytes(String::from("oversized"), expires, oversized, SLOTS_DEFAULT)?;
         let saved = responses
             .bytes
             .lock()
@@ -1445,6 +1883,11 @@ mod tests {
         assert_eq!(saved[0].id, "first");
         assert_eq!(saved[0].bytes, [7]);
         assert_eq!(saved[0].expires, expires);
+        drop(saved);
+        assert_eq!(
+            responses.missing_reason("oversized"),
+            SymbolUnavailableReason::ViewExpired
+        );
         Ok(())
     }
 

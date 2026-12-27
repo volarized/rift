@@ -522,7 +522,12 @@ impl<'source> Index<'source> {
                 }
                 StarName::Unknown => return false,
             }
-            let Some(bindings) = file.by_name.get(name) else {
+            let bindings = match position {
+                Some(_) => file.by_name.get(name).cloned(),
+                // Another file gets what the module holds, no local name of a function.
+                None => Some(file.python_held_bindings(name)).filter(|held| !held.is_empty()),
+            };
+            let Some(bindings) = bindings else {
                 // Python resolves a name no scope binds among the builtins.
                 if dotted || BUILTIN_CLASSES.binary_search(&name).is_err() {
                     return false;
@@ -569,11 +574,13 @@ impl<'source> Index<'source> {
                     return outside(&format!("{module}.{export}"));
                 };
                 // A module of the selected sources re-exports a binding it holds.
-                let source = self.python_export_file(self.files.get(path)?, export, work)?;
-                source
-                    .by_name
-                    .contains_key(export)
-                    .then_some(ExternalBinding::Reexport(source, export))
+                let source = self.python_export_file(self.files.names(path)?, export, work)?;
+                let is_held = source.python_module_binds(export)
+                    || matches!(
+                        self.python_star_export(source, export, work),
+                        StarName::Module(_)
+                    );
+                is_held.then_some(ExternalBinding::Reexport(source, export))
             }
             _ => None,
         }
@@ -639,7 +646,7 @@ impl<'source> Index<'source> {
             Value::Member { .. } | Value::Module(_) => return None,
         };
         if class.symbol.kinds.contains(&SymbolKind::Module) {
-            let file = self.files.get(class.file.path.as_str())?;
+            let file = self.files.declaring(class)?;
             return self.export_value(file, name, work);
         }
         let member = self
@@ -680,7 +687,7 @@ impl<'source> Index<'source> {
         if target.symbol.kinds.contains(&SymbolKind::Callable) {
             return false;
         }
-        let Some(file) = self.files.get(target.file.path.as_str()) else {
+        let Some(file) = self.files.declaring(target) else {
             return false;
         };
         let Some(range) = target.symbol.name_range else {
@@ -768,7 +775,7 @@ impl<'source> Index<'source> {
             if !self.python.declares(path, qualified, name) {
                 continue;
             }
-            let base = self.files.get(path)?.qualified_target(qualified)?;
+            let base = self.files.names(path)?.qualified_target(qualified)?;
             let Some(target) = self.python_own_member(base, name, work) else {
                 continue;
             };
@@ -789,7 +796,7 @@ impl<'source> Index<'source> {
         name: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let file = self.files.get(class.file.path.as_str())?;
+        let file = self.files.declaring(class)?;
         let bindings = python_slot_bindings(file, class, name);
         let binding = self.python_binding_group(file, bindings, work)?;
         file.target_at(binding.name)?.callable()
@@ -828,7 +835,7 @@ impl<'source> Index<'source> {
         class: Target<'source>,
         work: &mut Work,
     ) -> bool {
-        let Some(file) = self.files.get(target.file.path.as_str()) else {
+        let Some(file) = self.files.declaring(target) else {
             return false;
         };
         let contributions = file.named(target.symbol.qualified_name.as_str());
@@ -894,7 +901,7 @@ impl<'source> Index<'source> {
             {
                 return Some(Value::Symbol(target));
             }
-            let file = self.files.get(target.file.path.as_str())?;
+            let file = self.files.declaring(target)?;
             value = match file.python_values.get(&target.symbol.name_range?.end)? {
                 StaticBindingKind::PythonAnnotation { annotation } => {
                     match self.python_class_object_annotation(file, *annotation, work) {
@@ -937,7 +944,7 @@ impl<'source> Index<'source> {
             if !visited.insert(key(target)) {
                 return None;
             }
-            let file = self.files.get(target.file.path.as_str())?;
+            let file = self.files.declaring(target)?;
             if let Some(class) = self.python_alias_class(target) {
                 return work.python_lookup(|_| Some(class));
             }
@@ -1011,7 +1018,7 @@ impl<'source> Index<'source> {
         getter: Target<'source>,
         work: &mut Work,
     ) -> Option<(&File<'source>, ByteRange)> {
-        let file = self.files.get(getter.file.path.as_str())?;
+        let file = self.files.declaring(getter)?;
         let range = getter.symbol.name_range?;
         let StaticBindingKind::PythonFunction {
             annotation,
@@ -1061,7 +1068,7 @@ impl<'source> Index<'source> {
             // A value that holds a class object constructs an instance of that class.
             return self.python_held_class(callable, work);
         }
-        let file = self.files.get(callable.file.path.as_str())?;
+        let file = self.files.declaring(callable)?;
         let StaticBindingKind::PythonFunction { annotation, .. } =
             file.python_values.get(&callable.symbol.name_range?.end)?
         else {
@@ -1076,7 +1083,7 @@ impl<'source> Index<'source> {
         name: &str,
         work: &mut Work,
     ) -> Option<Target<'source>> {
-        let file = self.files.get(class.file.path.as_str())?;
+        let file = self.files.declaring(class)?;
         let target = file.qualified_target(&format!("{}.{name}", class.symbol.qualified_name))?;
         let bindings = python_slot_bindings(file, class, name);
         if !target.symbol.kinds.contains(&SymbolKind::Callable) {
@@ -1122,7 +1129,7 @@ impl<'source> Index<'source> {
             if !self.python.declares(path, qualified, name) {
                 continue;
             }
-            let base = self.files.get(path)?.qualified_target(qualified)?;
+            let base = self.files.names(path)?.qualified_target(qualified)?;
             if let Some(target) = self.python_own_member(base, name, work) {
                 return Some(target);
             }

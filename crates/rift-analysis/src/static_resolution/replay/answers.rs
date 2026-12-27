@@ -6,23 +6,23 @@
 //! held here, which takes time with the number of asked keys. A table whose update names
 //! its changed rows (`ChangedRows::covers`) is left out.
 //!
-//! The answers stand beside the parts of the index of askers, each at the position of its
-//! question there, so nothing is hashed to find them.
+//! The answers stand beside the parts of the index of askers, each with the position of its
+//! question there, so nothing is hashed to find them. A question without an answer takes no
+//! room: how the questions fall into parts differs from one index to the next, and what the
+//! answers cost must not.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-use rift_core::ProjectPath;
 
 use super::askers::{AskerId, Askers, Form, Question, Stage};
 use super::changed_rows::ChangedRows;
 use super::lookups::{Answering, Cell, TableName, written_out};
 use super::shared_map::position;
+use crate::static_resolution::rust::always_listed;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Answer {
-    /// The step did not read a Rust table, or no table was there to ask again.
-    Unknown,
     /// No row at the key, or no path below the prefix.
     Nothing,
     /// The row, every row, or no cells where only the presence was asked.
@@ -38,16 +38,15 @@ impl Answer {
         }
     }
 
-    fn bytes(&self) -> usize {
-        let heap = match self {
-            Self::Unknown | Self::Nothing => 0,
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Nothing => 0,
             Self::Found(cells) => cells
                 .iter()
                 .fold(std::mem::size_of_val(cells.as_ref()), |bytes, cell| {
                     bytes.saturating_add(cell.heap_bytes())
                 }),
-        };
-        heap.saturating_add(std::mem::size_of::<Self>())
+        }
     }
 }
 
@@ -69,6 +68,13 @@ fn answer<'table>(
         Question::Whole(_) => Answer::Found(table.every_row().into()),
         Question::Package(_)
         | Question::File(_)
+        | Question::Part(_)
+        | Question::Tree(_)
+        | Question::Export(..)
+        | Question::Module(..)
+        | Question::Declaration(..)
+        | Question::Bindings(_)
+        | Question::Any(_)
         | Question::Unit(_)
         | Question::Unplaced(_)
         | Question::Unlisted(_) => {
@@ -81,8 +87,30 @@ fn answer<'table>(
 /// part was put to a Rust table.
 #[derive(Debug, Default)]
 struct Part {
-    answers: Vec<Answer>,
+    /// By ascending position of the question in the part of the index. A question is missing
+    /// when it is not about a Rust table, or when no table was there to ask again.
+    answers: Box<[(usize, Answer)]>,
     bytes: usize,
+}
+
+impl Part {
+    /// `unasked` stands for every part without an answer.
+    fn new(answers: Box<[(usize, Answer)]>, unasked: &Arc<Self>) -> Arc<Self> {
+        if answers.is_empty() {
+            return Arc::clone(unasked);
+        }
+        let bytes = answers.iter().fold(
+            std::mem::size_of_val(answers.as_ref()),
+            |bytes, (_, answer)| bytes.saturating_add(answer.heap_bytes()),
+        );
+        Arc::new(Self { answers, bytes })
+    }
+
+    /// The answer to the question at `position` in the part of the index.
+    fn get(&self, position: usize) -> Option<&Answer> {
+        let found = self.answers.binary_search_by_key(&position, |(at, _)| *at);
+        found.ok().map(|found| &self.answers[found].1)
+    }
 }
 
 /// The questions the tables answer differently from the publication before.
@@ -97,48 +125,50 @@ pub(super) struct Differing {
     covered: Option<BTreeSet<Form>>,
 }
 
-impl Differing {
-    /// Adds the questions of `asked` that name a position in a file of `changed`. Another
-    /// row can stand there now. The steps that asked them read the file, so they run again
-    /// already.
-    pub(super) fn add_moved(
-        &mut self,
-        askers: &Askers,
-        asked: &[Arc<Question>],
-        changed: &BTreeSet<ProjectPath>,
-    ) {
-        for question in asked {
-            let (Question::Row(_, key) | Question::Present(_, key)) = question.as_ref() else {
-                continue;
-            };
-            if key.placed_in().is_some_and(|path| changed.contains(path)) {
-                self.parts.insert(askers.asked().part_of(&**question));
-                self.questions.insert(address(question));
-            }
-        }
-    }
-}
-
 fn address(question: &Arc<Question>) -> usize {
     Arc::as_ptr(question).addr()
 }
 
+/// The forms whose answers left the results of the passes too little room.
+#[derive(Clone, Debug)]
+struct GivenUp {
+    /// The bytes the answers of each form took.
+    forms: BTreeMap<Form, usize>,
+    /// The bytes of the other answers then.
+    others: usize,
+    /// How many files the publication had then.
+    files: usize,
+}
+
 /// The answers to every question of one index of askers.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct Answers {
     parts: Box<[Arc<Part>]>,
     bytes: usize,
-    /// The forms whose rows a list named in the last comparison. Their answers were not
-    /// followed, so what is held for them says nothing.
+    /// The forms whose rows a list named in the last comparison, and before the first one
+    /// those that every list names. Their answers were not followed, so what is held for
+    /// them says nothing.
     unheld: BTreeSet<Form>,
-    /// How many questions there were when their answers alone exceeded the budget. No answer
-    /// is held then, and the next edit of a declaration runs every Rust pass again.
-    given_up: Option<usize>,
+    /// The forms without answers for lack of room. After an edit of a declaration each step
+    /// that asked one of them runs again.
+    given_up: Option<GivenUp>,
+}
+
+impl Default for Answers {
+    fn default() -> Self {
+        Self {
+            parts: Box::default(),
+            bytes: 0,
+            unheld: always_listed(),
+            given_up: None,
+        }
+    }
 }
 
 impl Answers {
     /// Puts each question of `askers` that no list of `rows` covers to `tables` again.
-    /// `self` holds the answers to the questions of the same index.
+    /// `self` holds the answers to the questions of the same index. A question of a form
+    /// that was given up counts as answered differently.
     #[rift_tracing::timed("analysis.static_rust_lookup_check", component = "analysis")]
     pub(super) fn compare<'table>(
         &self,
@@ -150,28 +180,36 @@ impl Answers {
         let compare = |at: usize| {
             let held = self.parts.get(at);
             let mut differing = Vec::new();
+            let mut unknown = BTreeSet::<AskerId>::new();
             for (position, (_, question, numbers)) in parts[at].iter().enumerate() {
                 let Some(form) = question.form().filter(|form| !rows.covers(*form)) else {
                     continue;
                 };
+                if self.gave_up(form) {
+                    unknown.extend(numbers.as_slice());
+                    continue;
+                }
                 let Some(now) = answer(question, &tables) else {
                     continue;
                 };
                 let held = held.filter(|_| !self.unheld.contains(&form));
-                if held.and_then(|held| held.answers.get(position)) != Some(&now) {
+                if held.and_then(|held| held.get(position)) != Some(&now) {
                     differing.push((at, address(question), numbers.as_slice()));
                 }
             }
-            differing
+            (differing, unknown)
         };
         let mut found = Differing {
             covered: Some(rows.covered().clone()),
             ..Differing::default()
         };
-        for (at, question, steps) in each_part(parts.len(), compare).into_iter().flatten() {
-            found.parts.insert(at);
-            found.questions.insert(question);
-            found.steps.extend(steps);
+        for (differing, unknown) in each_part(parts.len(), compare) {
+            found.steps.extend(unknown);
+            for (at, question, steps) in differing {
+                found.parts.insert(at);
+                found.questions.insert(question);
+                found.steps.extend(steps);
+            }
         }
         found
     }
@@ -203,67 +241,135 @@ impl Answers {
                 if differing.questions.contains(&address(earlier)) {
                     return None;
                 }
-                let answer = held?.answers.get(position)?;
-                (*answer != Answer::Unknown).then(|| answer.clone())
+                held?.get(position).cloned()
             };
             let answers = now[at]
                 .iter()
-                .map(|(hash, question, _)| {
-                    if question.form().is_none_or(|form| unheld.contains(&form)) {
-                        return Answer::Unknown;
+                .enumerate()
+                .filter_map(|(position, (hash, question, _))| {
+                    let form = question.form()?;
+                    if unheld.contains(&form) || self.gave_up(form) {
+                        return None;
                     }
-                    kept(*hash, question)
-                        .or_else(|| answer(question, &tables))
-                        .unwrap_or(Answer::Unknown)
+                    let found = kept(*hash, question).or_else(|| answer(question, &tables))?;
+                    Some((position, found))
                 })
-                .collect::<Vec<_>>();
-            if answers.iter().all(|answer| *answer == Answer::Unknown) {
-                return Arc::clone(&unasked);
-            }
-            let bytes = answers.iter().fold(0_usize, |bytes, answer| {
-                bytes.saturating_add(answer.bytes())
-            });
-            Arc::new(Part { answers, bytes })
+                .collect();
+            Part::new(answers, &unasked)
         };
-        let parts = each_part(now.len(), follow);
-        let bytes = parts
+        let mut following = Self {
+            unheld: unheld.clone(),
+            given_up: self.given_up.clone(),
+            ..Self::default()
+        };
+        following.set_parts(each_part(now.len(), follow));
+        following
+    }
+
+    fn set_parts(&mut self, parts: Vec<Arc<Part>>) {
+        self.bytes = parts
             .iter()
             .fold(0_usize, |bytes, part| bytes.saturating_add(part.bytes));
-        Self {
-            parts: parts.into_boxed_slice(),
-            bytes,
-            unheld: unheld.clone(),
-            given_up: None,
-        }
+        self.parts = parts.into_boxed_slice();
     }
 
-    /// No answers, because those to `questions` leave no room for the results of the passes.
-    pub(super) fn given_up(questions: usize) -> Self {
-        Self {
-            given_up: Some(questions),
-            ..Self::default()
-        }
+    fn gave_up(&self, form: Form) -> bool {
+        let given_up = self.given_up.as_ref();
+        given_up.is_some_and(|given_up| given_up.forms.contains_key(&form))
     }
 
-    /// Nothing held, for passes that all run again. Answers that were given up stay so.
+    /// Gives up the answers of single forms, those that take the most first, until the rest
+    /// takes at most `maximum` bytes. `askers` is the index `self` belongs to, and `files`
+    /// how many files the publication has.
+    ///
+    /// This walks every answer, but only in a publication whose answers left no room.
+    pub(super) fn give_up(&mut self, askers: &Askers, maximum: usize, files: usize) {
+        let asked = askers.asked().parts();
+        let mut held = BTreeMap::<Form, usize>::new();
+        for (part, asked) in self.parts.iter().zip(asked) {
+            for (position, answer) in &part.answers {
+                let (_, question, _) = &asked[*position];
+                if let Some(form) = question.form() {
+                    let bytes = held.entry(form).or_default();
+                    *bytes = bytes.saturating_add(answer.heap_bytes());
+                }
+            }
+        }
+        let mut largest = held.into_iter().collect::<Vec<_>>();
+        largest.sort_unstable_by_key(|&(form, bytes)| (Reverse(bytes), form));
+        let earlier = self.given_up.take();
+        let mut forms = earlier.map_or_else(BTreeMap::new, |earlier| earlier.forms);
+        let mut others = self.bytes;
+        for (form, bytes) in largest {
+            if others <= maximum {
+                break;
+            }
+            others = others.saturating_sub(bytes);
+            forms.insert(form, bytes);
+        }
+        self.given_up = (!forms.is_empty()).then_some(GivenUp {
+            forms,
+            others,
+            files,
+        });
+        let unasked = Arc::new(Part::default());
+        let without = |at: usize| {
+            let answers = self.parts[at].answers.iter().filter(|(position, _)| {
+                let (_, question, _) = &asked[at][*position];
+                question.form().is_some_and(|form| !self.gave_up(form))
+            });
+            Part::new(answers.cloned().collect(), &unasked)
+        };
+        let parts = each_part(self.parts.len(), without);
+        self.set_parts(parts);
+    }
+
+    /// Nothing held, for passes that all run again. Forms that were given up stay so.
     pub(super) fn emptied(&self) -> Self {
         Self {
-            given_up: self.given_up,
+            given_up: self.given_up.clone(),
             ..Self::default()
         }
     }
 
-    /// Whether answers are held at all.
-    pub(super) const fn are_held(&self) -> bool {
-        self.given_up.is_none()
+    /// How many forms are without answers for lack of room.
+    pub(super) fn forms_given_up(&self) -> usize {
+        let given_up = self.given_up.as_ref();
+        given_up.map_or(0, |given_up| given_up.forms.len())
     }
 
-    /// Lets answers that were given up be held again, once there are clearly fewer than
-    /// `questions` then.
-    pub(super) fn reconsider(&mut self, questions: usize) {
-        if self.given_up.is_some_and(|then| questions < then / 4 * 3) {
+    /// Lets the forms that were given up be held again, once all answers together would
+    /// clearly fit in `maximum` bytes with as many as the publication's `files` need.
+    ///
+    /// The number of questions would not tell: it falls with every pass that finds no room.
+    pub(super) fn reconsider(&mut self, maximum: usize, files: usize) {
+        let fits = self.given_up.as_ref().is_some_and(|then| {
+            let bytes = then
+                .forms
+                .values()
+                .fold(then.others, |bytes, form| bytes.saturating_add(*form));
+            let expected = bytes.saturating_mul(files) / then.files.max(1);
+            expected <= maximum - maximum / 8
+        });
+        if fits {
             self.given_up = None;
+            // A part that stays the same is not asked again, so none may stay.
+            self.parts = Box::default();
+            self.bytes = 0;
         }
+    }
+
+    /// Whether each answer is at the position of a question about a table in its part of
+    /// `askers`.
+    #[cfg(test)]
+    pub(super) fn stand_beside(&self, askers: &Askers) -> bool {
+        let asked = askers.asked().parts();
+        self.parts.iter().enumerate().all(|(at, part)| {
+            part.answers.iter().all(|(position, _)| {
+                let asked = asked.get(at).and_then(|asked| asked.get(*position));
+                asked.is_some_and(|(_, question, _)| question.form().is_some())
+            })
+        })
     }
 
     /// The bytes a publication is charged for the answers.
@@ -291,6 +397,8 @@ pub(super) fn each_part<R: Send>(count: usize, run: impl Fn(usize) -> R + Send +
 
 #[cfg(test)]
 mod tests {
+    use rift_core::ProjectPath;
+
     use super::super::askers::{Asker, Step};
     use super::super::lookups::{Key, Table};
     use super::*;
@@ -385,5 +493,92 @@ mod tests {
         let answers = answers.following(&askers, &askers, &differing, only(&first));
         let same = answers.compare(&askers, &ChangedRows::default(), only(&first));
         assert_eq!(differing_files(&same, &askers), Vec::<String>::new());
+    }
+
+    /// Each index spreads its questions over the parts in its own way. Those without an answer
+    /// must not cost anything where they share a part with one that has an answer.
+    #[test]
+    fn the_same_answers_cost_the_same_in_every_index() {
+        let names = (0..512)
+            .map(|name| format!("name{name}"))
+            .collect::<Vec<_>>();
+        let rows = names.iter().map(|name| (name.as_str(), "one"));
+        let table = values(&rows.collect::<Vec<_>>());
+        let charge = || {
+            let mut askers = Askers::default();
+            for name in &names {
+                let ask = |table: TableName| Question::Row(table.into(), Key::Path(path(name)));
+                // No table is there to answer the second question.
+                let questions = [TableName::Values, TableName::Types].map(ask).map(Arc::new);
+                askers.register(&asker(&format!("src/{name}.rs")), questions.to_vec());
+            }
+            let answers = Answers::default().following(
+                &Askers::default(),
+                &askers,
+                &Differing::default(),
+                only(&table),
+            );
+            assert!(answers.stand_beside(&askers));
+            answers.bytes()
+        };
+        let first = charge();
+        assert!(first > 0);
+        for _ in 0..4 {
+            assert_eq!(charge(), first);
+        }
+    }
+
+    /// Only the steps that asked a form without answers count as answered differently, and
+    /// only while the answers would not fit.
+    #[test]
+    fn a_form_without_room_is_given_up_alone_until_it_fits_again() {
+        const FILES: usize = 4;
+        let question = |table: TableName, name: &str| {
+            let question = Question::Row(table.into(), Key::Path(path(name)));
+            vec![Arc::new(question)]
+        };
+        let mut askers = Askers::default();
+        askers.register(&asker("src/a.rs"), question(TableName::Values, "a"));
+        askers.register(&asker("src/b.rs"), question(TableName::Values, "b"));
+        askers.register(&asker("src/c.rs"), question(TableName::Types, "c"));
+        let large = values(&[("a", "one, much longer than the other"), ("b", "two")]);
+        let mut small = Table::<_, &'static str>::new(TableName::Types);
+        small.insert(path("c"), "one");
+        let tables = |name: TableName| match name {
+            TableName::Values => Some(&large as &dyn Answering),
+            TableName::Types => Some(&small as &dyn Answering),
+            _ => None,
+        };
+        let none = ChangedRows::default();
+        let follow =
+            |answers: &Answers| answers.following(&askers, &askers, &Differing::default(), tables);
+        let mut answers = Answers::default().following(
+            &Askers::default(),
+            &askers,
+            &Differing::default(),
+            tables,
+        );
+        let full = answers.bytes();
+
+        answers.give_up(&askers, full - 1, FILES);
+        assert_eq!(answers.forms_given_up(), 1);
+        assert!(answers.bytes() < full);
+        for answers in [answers.clone(), follow(&answers)] {
+            let mut files = differing_files(&answers.compare(&askers, &none, tables), &askers);
+            files.sort_unstable();
+            assert_eq!(files, ["src/a.rs", "src/b.rs"]);
+        }
+
+        answers.reconsider(full, FILES);
+        assert_eq!(answers.forms_given_up(), 1, "as large as before");
+        for (maximum, files) in [(full, FILES / 2), (2 * full, FILES)] {
+            let mut answers = answers.clone();
+            answers.reconsider(maximum, files);
+            assert_eq!(answers.forms_given_up(), 0);
+            let answers = follow(&answers);
+            assert_eq!(answers.bytes(), full);
+            let same = answers.compare(&askers, &none, tables);
+            assert_eq!(differing_files(&same, &askers), Vec::<String>::new());
+        }
     }
 }

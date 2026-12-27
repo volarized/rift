@@ -234,7 +234,8 @@ impl SyntaxProvider for JsonSyntaxProvider {
             tree.root_node().has_error(),
         )
         .with_source_witness(source)
-        .with_syntax_limits(limits))
+        .with_syntax_limits(limits)
+        .with_invalid_declarations(tree.root_node(), source, limits))
     }
 
     /// Portable structural kinds for one JSON grammar syntax element kind. The
@@ -524,6 +525,36 @@ mod tests {
         assert_eq!(
             depth_error.slug(),
             rift_error::errors::syntax::too_deep::SLUG
+        );
+    }
+
+    /// Each member under a long key spells the key again; the elements of an array do not.
+    #[test]
+    fn test_a_name_repeated_past_the_text_bound_refuses_the_file() {
+        let under_a_long_key = |value: &str| {
+            let key = "k".repeat(1 << 20);
+            let text = format!("{{\"{key}\": {value}}}");
+            JsonSyntaxProvider::default()
+                .analyze(
+                    SyntaxSource {
+                        path: &path(),
+                        text: &text,
+                        identity: None,
+                    },
+                    SyntaxLimits::default(),
+                )
+                .map(|document| document.symbols().len())
+                .map_err(|error| error.slug())
+        };
+        let members = |count: usize| format!("{{\"m\": 0{}}}", ", \"m\": 0".repeat(count - 1));
+        assert_eq!(under_a_long_key(&members(20)), Ok(21));
+        assert_eq!(
+            under_a_long_key(&format!("[0{}]", ", 0".repeat(1000))),
+            Ok(1)
+        );
+        assert_eq!(
+            under_a_long_key(&members(60)),
+            Err(rift_error::errors::syntax::facts_text_exceeded::SLUG)
         );
     }
 

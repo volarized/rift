@@ -11,7 +11,7 @@ use rift_index::DatabaseName;
 use rift_index::{DatabasePool, FileKey, WorkspaceDatabase, WorkspaceFileKeys};
 use rift_index::{
     LexicalChange, LexicalIndexLimits, LexicalMatch, LexicalRanking, LexicalSearchIndex,
-    LexicalStamp, RevisionScoped,
+    LexicalSource, LexicalStamp, RevisionScoped,
 };
 use rift_ranking::{
     DocumentFields, DocumentIdentity, DocumentKind, DocumentLocation, FieldSet, IndexDocument,
@@ -1529,15 +1529,13 @@ async fn assert_index_matches_rows(index: &LexicalSearchIndex, path: &Path) -> T
 fn recorded(
     path: &str,
     generation: u64,
-) -> Result<(ProjectPath, FileKey), Box<dyn std::error::Error>> {
-    Ok((
-        ProjectPath::new(path)?,
-        FileKey::released(
-            "lexical-fixture".into(),
-            generation.to_string(),
-            path.into(),
-        ),
-    ))
+) -> Result<(ProjectPath, LexicalSource), Box<dyn std::error::Error>> {
+    let file_key = FileKey::released(
+        "lexical-fixture".into(),
+        generation.to_string(),
+        path.into(),
+    );
+    Ok((ProjectPath::new(path)?, LexicalSource::new(file_key, "")))
 }
 
 /// Mixed declarations and file chunks carrying every stored field across an insert batch.
@@ -1682,7 +1680,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     assert_eq!(
         index.recorded_files("derivation").await?,
         Some(WorkspaceFileKeys::new(prior_files)),
-        "the failed change keeps the previous recorded digests"
+        "the failed change keeps the previous recorded file keys"
     );
     for document in [&prior, &kept] {
         assert_eq!(

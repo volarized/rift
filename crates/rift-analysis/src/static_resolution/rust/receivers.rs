@@ -13,8 +13,8 @@ use rift_syntax::{ByteRange, RustKeyword, RustStdName, RustSymbolKind, StaticBin
 
 use super::references::split_top_level;
 use super::{
-    Method, Namespace, Namespaces, RECEIVER_DEPTH_MAX, SelfKind, is_type_binding, is_value_binding,
-    path_segments, receiver_form, self_kind, structural_owner, trait_method,
+    Method, Namespace, Namespaces, SelfKind, TableName, is_type_binding, is_value_binding,
+    path_segments, receiver_form, self_kind, structural_owner,
 };
 use crate::static_resolution::external::{RUST_RUNTIME_CRATES, rust_prelude};
 use crate::static_resolution::{Binding, File, Target, Work};
@@ -75,6 +75,122 @@ struct Base {
     names: Vec<String>,
 }
 
+/// How many type arguments and aliases inside one another one comparison follows. An alias
+/// can name itself, so the comparison would recurse forever without it.
+const ARGUMENT_DEPTH_MAX: usize = 64;
+
+/// How many pairs of types one comparison of generic arguments looks at. Each pair stands
+/// for one written type, and implementation headers of published crates write fewer than a
+/// hundred.
+const COMPARED_MAX: usize = 1 << 12;
+
+/// What a word of a written type names, where no selected source declares it.
+#[derive(Debug, PartialEq, Eq)]
+enum UndeclaredType {
+    /// A type, by the path its import spells.
+    Path(Vec<String>),
+    /// A type one of several glob imports gives, by the path it has in each.
+    Globs(BTreeSet<Vec<String>>),
+    /// A primitive type, a keyword, or a mark.
+    Word(String),
+}
+
+/// How the generic arguments an implementation header writes fit the ones of a site.
+///
+/// The paths only choose between implementations. Two packages can export one type, so
+/// unequal paths alone do not show that two types differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Fit {
+    /// Every type is written alike, or is the same declaration.
+    by_text: bool,
+    /// Every type is known by its path, and the paths are equal.
+    by_path: bool,
+}
+
+impl Fit {
+    const FULL: Self = Self::both(true);
+    const NONE: Self = Self::both(false);
+
+    /// The fit of types whose text and path answer alike.
+    const fn both(fits: bool) -> Self {
+        Self {
+            by_text: fits,
+            by_path: fits,
+        }
+    }
+
+    const fn and(self, other: Self) -> Self {
+        Self {
+            by_text: self.by_text && other.by_text,
+            by_path: self.by_path && other.by_path,
+        }
+    }
+
+    pub(super) const fn or(self, other: Self) -> Self {
+        Self {
+            by_text: self.by_text || other.by_text,
+            by_path: self.by_path || other.by_path,
+        }
+    }
+
+    /// This fit, which chooses by its paths only where `is_known` holds.
+    pub(super) const fn by_path_where(self, is_known: bool) -> Self {
+        Self {
+            by_path: self.by_path && is_known,
+            ..self
+        }
+    }
+
+    const fn is_none(self) -> bool {
+        !self.by_text && !self.by_path
+    }
+
+    /// This fit joined with that of one more pair of types. An `other` that is not known
+    /// leaves the whole comparison open only while the text fits.
+    fn joined(self, other: Option<Self>) -> Option<Self> {
+        match other {
+            Some(other) => Some(self.and(other)),
+            None => (!self.by_text).then_some(Self::NONE),
+        }
+    }
+}
+
+/// The one method of `fits` the written arguments select: the one whose types have equal
+/// paths, and where no method has them, the one whose types are written alike.
+pub(super) fn fitting_method<'source>(fits: &[(Fit, Method<'source>)]) -> Option<Method<'source>> {
+    let holding = |holds: fn(Fit) -> bool| {
+        let held = fits.iter().filter(move |(fit, _)| holds(*fit));
+        held.map(|(_, method)| *method).collect::<Vec<_>>()
+    };
+    let by_path = holding(|fit| fit.by_path);
+    let selected = match by_path.len() {
+        0 => holding(|fit| fit.by_text),
+        1 => by_path,
+        _ => holding(|fit| fit.by_path && fit.by_text),
+    };
+    match selected[..] {
+        [method] => Some(method),
+        _ => None,
+    }
+}
+
+/// A written type.
+type Place<'index, 'source> = (&'index File<'source>, ByteRange);
+
+/// What one comparison of generic arguments has found so far.
+#[derive(Default)]
+struct Comparison<'index, 'source> {
+    /// The site type each impl parameter is bound to.
+    bindings: BTreeMap<String, Place<'index, 'source>>,
+    /// How often a type was compared with an impl parameter. What such a pair answers
+    /// depends on `bindings`.
+    parameters: usize,
+    /// The pairs without impl parameters found to fit, each by its two places and the depth
+    /// left there.
+    fitting: BTreeMap<(&'index str, ByteRange, &'index str, ByteRange, usize), Fit>,
+    compared: usize,
+}
+
 /// A method the probes can take, with the type of its `self`.
 struct Candidate<'source> {
     receiver: Probed,
@@ -84,7 +200,7 @@ struct Candidate<'source> {
 }
 
 impl<'source> Namespaces<'source> {
-    /// The one method whose implementation admits the written generic arguments.
+    /// The one method whose implementation the written generic arguments select.
     pub(super) fn method_for_arguments(
         &self,
         (file, position, site): (&File<'source>, u64, ArgumentSite),
@@ -93,80 +209,127 @@ impl<'source> Namespaces<'source> {
     ) -> Option<Method<'source>> {
         let written = site.arguments(file, position, work)?;
         let arguments = argument_ranges(file, written)?;
-        let mut selected = None;
+        let mut fits = Vec::new();
         for method in methods {
             work.charge();
-            let declared = self.source_files.get(method.target.file.path.as_str())?;
+            let declared = self.source_files.naming(method.target)?;
             let header = arguments_after(declared, method.implementation.type_path, work)?;
-            if self.header_admits((file, &arguments), (declared, header), work)?
-                && selected.replace(*method).is_some()
-            {
-                return None;
-            }
+            let fit = self.header_fit((file, &arguments), (declared, header), work)?;
+            fits.push((fit, *method));
         }
-        selected
+        fitting_method(&fits)
     }
 
-    /// Whether the generic arguments a call writes after the trait path at `site` admit the
-    /// ones an implementation header writes after its trait path at `declared`, each impl
-    /// parameter bound to one written type. No written arguments admit any; an unknown
+    /// How the generic arguments a call writes after the trait path at `site` fit the ones
+    /// an implementation header writes after its trait path at `declared`, each impl
+    /// parameter bound to one written type. No written arguments fit any; an unknown
     /// written argument refuses, as `same_argument` does.
-    pub(super) fn trait_arguments_admitted(
+    pub(super) fn trait_arguments_fit(
         &self,
         site: (&File<'source>, ByteRange),
         declared: (&File<'source>, ByteRange),
         work: &mut Work,
-    ) -> Option<bool> {
+    ) -> Option<Fit> {
         let Some(written) = arguments_after(site.0, site.1, work) else {
-            return Some(true);
+            return Some(Fit::FULL);
         };
         let Some(header) = arguments_after(declared.0, declared.1, work) else {
-            return Some(false);
+            return Some(Fit::NONE);
         };
         let arguments = argument_ranges(site.0, written)?;
-        self.header_admits((site.0, &arguments), (declared.0, header), work)
+        self.header_fit((site.0, &arguments), (declared.0, header), work)
     }
 
-    /// Whether the written generic `arguments` at `site` admit the ones an implementation
-    /// writes in `header` at `declared`, each impl parameter bound to one written type. A
-    /// different number of arguments refuses.
-    fn header_admits(
+    /// Whether the self type written at `site` is known to have the generic arguments of the
+    /// type an implementation header writes at `declared`, each read through `Self` and
+    /// through aliases.
+    pub(super) fn has_self_arguments(
+        &self,
+        site: (&File<'source>, ByteRange),
+        declared: (&File<'source>, ByteRange),
+        work: &mut Work,
+    ) -> bool {
+        let site = self.argument_type(site, work);
+        let Some((site, declared)) = site.zip(self.argument_type(declared, work)) else {
+            return false;
+        };
+        let written = arguments_after(site.0, site.1, work).is_some();
+        if written != arguments_after(declared.0, declared.1, work).is_some() {
+            return false;
+        }
+        !written
+            || self
+                .trait_arguments_fit(site, declared, work)
+                .is_some_and(|fit| fit.by_path)
+    }
+
+    /// How the written generic `arguments` at `site` fit the ones an implementation writes
+    /// in `header` at `declared`, each impl parameter bound to one written type. A
+    /// different number of arguments does not fit.
+    fn header_fit(
         &self,
         (site, arguments): (&File<'source>, &[ByteRange]),
         (declared, header): (&File<'source>, ByteRange),
         work: &mut Work,
-    ) -> Option<bool> {
+    ) -> Option<Fit> {
         let parameters = argument_ranges(declared, header)?;
         if arguments.len() != parameters.len() {
-            return Some(false);
+            return Some(Fit::NONE);
         }
-        let mut bindings = BTreeMap::new();
+        let mut comparison = Comparison::default();
+        let mut fit = Fit::FULL;
         for (&argument, &parameter) in arguments.iter().zip(&parameters) {
-            if !self.same_argument(
+            fit = fit.joined(self.same_argument(
                 (site, argument),
                 (declared, parameter),
-                &mut bindings,
+                &mut comparison,
                 work,
-                RECEIVER_DEPTH_MAX,
-            )? {
-                return Some(false);
+                ARGUMENT_DEPTH_MAX,
+            ))?;
+            if fit.is_none() {
+                break;
             }
         }
-        Some(true)
+        Some(fit)
     }
 
-    /// Match type structure, binding each impl parameter to one concrete site type.
+    /// How two written types fit, as [`Self::compare_argument`] finds it the first time.
+    /// Aliases can write one pair of types again and again.
     fn same_argument<'index>(
         &'index self,
-        site: (&'index File<'source>, ByteRange),
-        declared: (&'index File<'source>, ByteRange),
-        bindings: &mut BTreeMap<String, (&'index File<'source>, ByteRange)>,
+        site: Place<'index, 'source>,
+        declared: Place<'index, 'source>,
+        comparison: &mut Comparison<'index, 'source>,
         work: &mut Work,
         depth: usize,
-    ) -> Option<bool> {
-        if depth == 0 {
+    ) -> Option<Fit> {
+        let path = |place: Place<'index, 'source>| place.0.document.path.as_str();
+        let pair = (path(site), site.1, path(declared), declared.1, depth);
+        if let Some(fit) = comparison.fitting.get(&pair) {
+            return Some(*fit);
+        }
+        if depth == 0 || comparison.compared >= COMPARED_MAX {
             return None;
         }
+        comparison.compared += 1;
+        let parameters = comparison.parameters;
+        let fit = self.compare_argument(site, declared, comparison, work, depth)?;
+        // Two types that do not fit end the whole comparison, so only others come again.
+        if !fit.is_none() && comparison.parameters == parameters {
+            comparison.fitting.insert(pair, fit);
+        }
+        Some(fit)
+    }
+
+    /// Matches type structure, binding each impl parameter to one concrete site type.
+    fn compare_argument<'index>(
+        &'index self,
+        site: Place<'index, 'source>,
+        declared: Place<'index, 'source>,
+        comparison: &mut Comparison<'index, 'source>,
+        work: &mut Work,
+        depth: usize,
+    ) -> Option<Fit> {
         let normalized = self.argument_type(site, work)?;
         // Unknown arguments cannot select even a blanket implementation, including when
         // an alias would erase an unknown argument from the written type.
@@ -182,22 +345,23 @@ impl<'source> Namespaces<'source> {
         let declared = self.argument_type(declared, work)?;
         if type_parameter(declared.0, declared.1, work) {
             let name = declared.0.text(declared.1)?.to_owned();
-            if let Some(previous) = bindings.get(&name).copied() {
-                return self.same_argument(site, previous, bindings, work, depth - 1);
+            comparison.parameters += 1;
+            if let Some(previous) = comparison.bindings.get(&name).copied() {
+                return self.same_argument(site, previous, comparison, work, depth - 1);
             }
-            bindings.insert(name, site);
-            return Some(true);
+            comparison.bindings.insert(name, site);
+            return Some(Fit::FULL);
         }
         let (left_refs, left) = split_references(site.0.text(site.1)?);
         let (right_refs, right) = split_references(declared.0.text(declared.1)?);
         if left_refs != right_refs {
-            return Some(false);
+            return Some(Fit::NONE);
         }
         if !left_refs.is_empty() {
             return self.same_argument(
                 (site.0, subrange(site.0, site.1, left)?),
                 (declared.0, subrange(declared.0, declared.1, right)?),
-                bindings,
+                comparison,
                 work,
                 depth - 1,
             );
@@ -205,66 +369,197 @@ impl<'source> Namespaces<'source> {
         let arguments = argument_structure(site.0, site.1, work)?;
         let parameters = argument_structure(declared.0, declared.1, work)?;
         if arguments.len() != parameters.len() {
-            return Some(false);
+            return Some(Fit::NONE);
         }
+        let mut fit = Fit::FULL;
         for (argument, parameter) in arguments.iter().zip(&parameters) {
-            let equal = match (argument, parameter) {
+            match (argument, parameter) {
                 (ArgumentPart::Group(left, arguments), ArgumentPart::Group(right, parameters)) => {
                     if left != right || arguments.len() != parameters.len() {
-                        false
-                    } else {
-                        let mut equal = true;
-                        for (&argument, &parameter) in arguments.iter().zip(parameters) {
-                            if !self.same_argument(
-                                (site.0, argument),
-                                (declared.0, parameter),
-                                bindings,
-                                work,
-                                depth - 1,
-                            )? {
-                                equal = false;
-                                break;
-                            }
+                        return Some(Fit::NONE);
+                    }
+                    for (&argument, &parameter) in arguments.iter().zip(parameters) {
+                        fit = fit.joined(self.same_argument(
+                            (site.0, argument),
+                            (declared.0, parameter),
+                            comparison,
+                            work,
+                            depth - 1,
+                        ))?;
+                        if fit.is_none() {
+                            return Some(fit);
                         }
-                        equal
                     }
                 }
                 (ArgumentPart::Token(argument), ArgumentPart::Token(parameter)) => {
                     // Parameters in token runs have no structural binding position.
                     if type_parameter(declared.0, *parameter, work) {
-                        return None;
+                        return fit.joined(None);
                     }
                     let left = self.edge_type_target(site.0, *argument, work);
                     let right = self.edge_type_target(declared.0, *parameter, work);
-                    match (left, right) {
-                        (Some(left), Some(right)) => {
+                    fit = fit.joined(match (left, right) {
+                        (Some(left), Some(right)) => Some(Fit::both(
                             left.file.path == right.file.path
-                                && left.symbol.item_range == right.symbol.item_range
-                        }
+                                && left.symbol.item_range == right.symbol.item_range,
+                        )),
                         (None, None) => {
-                            let left_text = site.0.text(*argument)?;
-                            let right_text = declared.0.text(*parameter)?;
-                            // A prelude name and its path through a runtime crate name one
-                            // standard type; a package type of that name resolves first.
-                            let left = self.standard_name(site.0, argument.start, left_text, work);
-                            let right =
-                                self.standard_name(declared.0, parameter.start, right_text, work);
-
-                            match (left, right) {
-                                (Some(left), Some(right)) => left == right,
-                                _ => left_text == right_text,
-                            }
+                            self.undeclared_fit((site.0, *argument), (declared.0, *parameter), work)
                         }
-                        _ => false,
-                    }
+                        _ => Some(Fit::NONE),
+                    })?;
                 }
-                _ => false,
-            };
-            if !equal {
-                return Some(false);
+                _ => return Some(Fit::NONE),
+            }
+            if fit.is_none() {
+                return Some(fit);
             }
         }
-        Some(true)
+        Some(fit)
+    }
+
+    /// How two words of written types fit that no selected source declares.
+    fn undeclared_fit(
+        &self,
+        site: (&File<'source>, ByteRange),
+        declared: (&File<'source>, ByteRange),
+        work: &mut Work,
+    ) -> Option<Fit> {
+        let left_text = site.0.text(site.1)?;
+        let right_text = declared.0.text(declared.1)?;
+        // A prelude name and its path through a runtime crate name one standard type; a
+        // package type of that name resolves first.
+        let left = self.standard_name(site.0, site.1.start, left_text, work);
+        let right = self.standard_name(declared.0, declared.1.start, right_text, work);
+        let by_text = match (left, right) {
+            (Some(left), Some(right)) => left == right,
+            _ => left_text == right_text,
+        };
+        let left = self.undeclared_type(site.0, site.1, work);
+        let by_path = left.is_some() && left == self.undeclared_type(declared.0, declared.1, work);
+        Some(Fit { by_text, by_path })
+    }
+
+    /// What the word written at `range` in a type names, where no selected source declares
+    /// it; `None` when that is not known.
+    fn undeclared_type(
+        &self,
+        file: &File<'source>,
+        range: ByteRange,
+        work: &mut Work,
+    ) -> Option<UndeclaredType> {
+        let text = file.text(range)?;
+        let as_written = || Some(UndeclaredType::Word(text.to_owned()));
+        let end = usize::try_from(range.end).ok()?;
+        // `Item = u8` binds an associated type, whose name no import gives.
+        let is_bound = file.document.source.get(end..)?.trim_start();
+        let is_bound = is_bound.starts_with('=');
+        if is_bound || !text.starts_with(|first: char| first.is_alphabetic() || first == '_') {
+            return as_written();
+        }
+        let position = range.start;
+        let parts = path_segments(text, work)?;
+        let (head, tail) = parts.split_first()?;
+        let path = match file.binding(head, position, is_type_binding, work) {
+            Binding::Found(binding) => {
+                let StaticBindingKind::RustUse { path } = binding.kind else {
+                    return as_written();
+                };
+                let mut imported = file.use_parts(path, work)?;
+                imported.extend(tail.iter().map(|part| (*part).to_owned()));
+                imported
+            }
+            Binding::Missing if tail.is_empty() => {
+                let mut local = self.module(file, position, work)?.to_vec();
+                local.push((*head).to_owned());
+                if self.has_item(TableName::Types, &local) {
+                    return Some(UndeclaredType::Path(local));
+                }
+                if let Some(path) = rust_prelude(head) {
+                    path.split("::").map(str::to_owned).collect()
+                } else if RustKeyword::parse(head).is_some() || standard::is_primitive(head) {
+                    return as_written();
+                } else {
+                    return self.glob_type(file, position, head, work);
+                }
+            }
+            Binding::Missing => parts.iter().map(|part| (*part).to_owned()).collect(),
+            Binding::Blocked => return None,
+        };
+        let path = self.forwarded_path(file, position, path, work)?;
+        Some(UndeclaredType::Path(path))
+    }
+
+    /// What `name` is where only a glob import can give it.
+    fn glob_type(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        name: &str,
+        work: &mut Work,
+    ) -> Option<UndeclaredType> {
+        let module = self.module(file, position, work)?;
+        let mut given = BTreeSet::new();
+        for imported in file.facts.rust_uses() {
+            work.charge();
+            if !imported.glob
+                || !imported.scope.contains(position)
+                || self.module(file, imported.range.start, work)? != module
+            {
+                continue;
+            }
+            let mut path = file.use_parts(imported.range, work)?;
+            path.push(name.to_owned());
+            given.insert(self.forwarded_path(file, imported.range.start, path, work)?);
+        }
+        // A module of the package can have the name from a glob import of its own.
+        let is_of_package = |path: &Vec<String>| path.first() != module.first();
+        if given.is_empty() {
+            return None;
+        }
+        if given.len() == 1 && given.iter().all(is_of_package) {
+            return given.pop_first().map(UndeclaredType::Path);
+        }
+        Some(UndeclaredType::Globs(given))
+    }
+
+    /// The path a written `path` ends at behind the imports of the modules it goes through:
+    /// from the root of the crate, of another package, or of the standard library.
+    fn forwarded_path(
+        &self,
+        file: &File<'source>,
+        position: u64,
+        mut path: Vec<String>,
+        work: &mut Work,
+    ) -> Option<Vec<String>> {
+        let root = self.module(file, position, work)?.first()?;
+        // Each step follows one binding of a module; a path met twice is a cycle, which
+        // names nothing.
+        let mut visited = BTreeSet::new();
+        while visited.insert(path.clone()) {
+            work.charge();
+            let head = path.first_mut()?;
+            if RUST_RUNTIME_CRATES.contains(&head.as_str()) {
+                RustStdName::STD.clone_into(head);
+                return Some(path);
+            }
+            let is_local = head == root;
+            let local = if is_local {
+                path.clone()
+            } else {
+                let parts = path.iter().map(String::as_str).collect::<Vec<_>>();
+                self.absolute_path(file, position, &parts, work)?
+            };
+            if let Some(exports) = self.imports.at(&local) {
+                path.clone_from(&exports.one()?.target);
+            } else if is_local {
+                return Some(local);
+            } else {
+                let external = self.undeclared_root(file, position, path, work);
+                return Some(external.unwrap_or(local));
+            }
+        }
+        None
     }
 
     /// Follow aliases in their declaration scope before comparing the written type.
@@ -289,7 +584,7 @@ impl<'source> Namespaces<'source> {
             else {
                 return Some(site);
             };
-            let file = self.source_files.get(alias.file.path.as_str())?;
+            let file = self.source_files.naming(alias)?;
             let name = alias.symbol.name_range?;
             // Generic aliases require substitution, including unused or defaulted parameters.
             if site.0.text(site.1)?.contains('<') || arguments_after(file, name, work).is_some() {
@@ -426,7 +721,7 @@ impl<'source> Namespaces<'source> {
                 continue;
             }
             path.push(member.to_owned());
-            for method in self.methods_at(&path).into_iter().flatten() {
+            for method in self.methods_at(&path) {
                 if !self.available(method.target) {
                     return None;
                 }
@@ -445,8 +740,8 @@ impl<'source> Namespaces<'source> {
                         references,
                         base: 0,
                     },
-                    inherent: !trait_method(method)?,
-                    method: Some(*method),
+                    inherent: self.implemented_traits(&method)?.next().is_none(),
+                    method: Some(method),
                 });
             }
         }
@@ -478,9 +773,7 @@ impl<'source> Namespaces<'source> {
                 if !aliases.insert((alias.file.path.as_str(), alias.symbol.name_range)) {
                     return None;
                 }
-                if alias.file.path != file.document.path {
-                    file = self.source_files.get(alias.file.path.as_str())?;
-                }
+                file = self.source_files.naming(alias)?;
                 range = file
                     .declared_types
                     .get(&alias.symbol.name_range?)
@@ -573,7 +866,7 @@ impl<'source> Namespaces<'source> {
             Binding::Missing | Binding::Blocked if tail.is_empty() => {
                 let mut local = self.module(file, position, work)?.to_vec();
                 local.push((*head).to_owned());
-                if self.types.contains_key(&local) {
+                if self.has_item(TableName::Types, &local) {
                     return None;
                 }
                 let name = match rust_prelude(head) {
@@ -601,7 +894,7 @@ impl<'source> Namespaces<'source> {
             } else {
                 self.absolute_path(file, position, &parts, work)?
             };
-            path.clone_from(&self.imports.named.get(&local)?.as_ref()?.target);
+            path.clone_from(&self.imports.at(&local)?.one()?.target);
         }
         None
     }

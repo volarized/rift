@@ -332,8 +332,8 @@ fn source_availability(
 ///
 /// A target-conditional table is not read: its key carries a `cfg` expression this pass
 /// does not evaluate.
-#[derive(Deserialize)]
-struct Manifest {
+#[derive(Debug, Deserialize, PartialEq)]
+pub(crate) struct Manifest {
     package: Option<ManifestPackage>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
@@ -341,11 +341,12 @@ struct Manifest {
     dev_dependencies: BTreeMap<String, Dependency>,
     #[serde(default, rename = "build-dependencies")]
     build_dependencies: BTreeMap<String, Dependency>,
-    workspace: Option<ManifestWorkspace>,
+    #[serde(default)]
+    workspace: ManifestWorkspace,
 }
 
 /// The package name declared by this Cargo manifest.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
 enum ManifestPackage {
     Named { name: String },
@@ -353,7 +354,7 @@ enum ManifestPackage {
 }
 
 /// The `[workspace]` table, the one key this pass reads.
-#[derive(Deserialize)]
+#[derive(Debug, Default, Deserialize, PartialEq)]
 struct ManifestWorkspace {
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
@@ -378,13 +379,9 @@ impl Manifest {
             &self.dependencies,
             &self.dev_dependencies,
             &self.build_dependencies,
+            &self.workspace.dependencies,
         ]
         .into_iter()
-        .chain(
-            self.workspace
-                .iter()
-                .map(|workspace| &workspace.dependencies),
-        )
     }
 
     /// One entry per dependency table value stating a version, in table then key order.
@@ -402,7 +399,7 @@ impl Manifest {
 
 /// One dependency table value: a bare requirement, or a table stating where the package
 /// comes from.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
 enum Dependency {
     /// `serde = "1.0"`: the requirement alone, from the default registry.
@@ -416,7 +413,7 @@ enum Dependency {
 /// A table with no `version` states no selector: `{ workspace = true }` inherits the
 /// requirement the workspace table declares, and `{ path = "../tool" }` names a
 /// directory. Neither is reported.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 struct DetailedDependency {
     version: Option<String>,
     path: Option<String>,
@@ -501,7 +498,7 @@ impl DetailedDependency {
 }
 
 /// Parses `Cargo.toml` bytes, naming the parser's message when they are not its document.
-fn parse_manifest(bytes: &[u8]) -> Result<Manifest, StaticFileFailure> {
+pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest, StaticFileFailure> {
     toml::from_slice(bytes).map_err(|error| {
         StaticFileFailure::unparsable(CARGO_MANIFEST_FILE_NAME, error.message().to_owned())
     })

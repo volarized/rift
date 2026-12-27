@@ -4,7 +4,7 @@ mod history;
 mod state;
 mod worktree_state;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -115,6 +115,19 @@ pub fn served_indexes(
     Ok(indexes)
 }
 
+/// Checks one `[projects]` entry, a name and its path, of the project at `root` before it is
+/// saved. Other entries are not read, so each broken one can be corrected alone.
+///
+/// # Errors
+/// Reports a path that names no folder, or the project's own folder.
+pub fn accept_project(
+    root: &Path,
+    entry: (&str, &str),
+    home: Option<&Path>,
+) -> Result<(), RiftError> {
+    crate::proxy::accept_project(root, entry, home)
+}
+
 /// The initialized submodule folders inside `root`.
 ///
 /// # Errors
@@ -144,7 +157,10 @@ pub fn worktree_folder(start: &Path, value: &str) -> Result<std::path::PathBuf, 
         return Err(unknown());
     }
     let context = rift_protocol::context::ReadContext::parse(&format!("worktree={value}"))?;
-    let resolved = crate::context::resolve_context(start, &context)?;
+    // The worktree is wanted whole, so it needs no folder that matches `start`.
+    let start =
+        crate::repository::other_than_worktree_root(start).unwrap_or_else(|| start.to_path_buf());
+    let resolved = crate::context::resolve_context(&start, &context)?;
     Ok(resolved.worktree().root().to_path_buf())
 }
 
@@ -270,9 +286,45 @@ pub struct SyncResult {
     pub warnings: Vec<SyncWarning>,
 }
 
-/// Builds the workspace index and analyzes the selected Git revisions in one pass.
-/// `max_revisions` bounds those revisions in total; absent, the sync selects what
-/// `[providers.history]` configures.
+/// The syncs one command runs, one index after another.
+///
+/// A linked worktree's index is laid over the main worktree's, as a serving process lays it:
+/// only the files that differ are analyzed, and only what they touch is resolved. The run
+/// takes the index the main worktree's own sync left, or builds it once when at least two
+/// linked worktrees of the repository are still to sync. One linked worktree alone builds
+/// its whole index.
+#[derive(Debug, Default)]
+pub struct SyncRun {
+    pub(crate) state: tokio::sync::Mutex<crate::server::maintenance::RunState>,
+}
+
+impl SyncRun {
+    /// A run that will sync the indexes at `roots`, each named as its sync names it.
+    #[must_use]
+    pub fn over(roots: Vec<PathBuf>) -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(crate::server::maintenance::RunState::over(roots)),
+        }
+    }
+}
+
+/// Syncs one index in a run of its own; see [`sync_in`].
+///
+/// # Errors
+/// As [`sync_in`].
+pub async fn sync(
+    root: &Path,
+    checkout: BuildCheckout,
+    selection: (SyncMode, Option<u64>),
+    progress: &(impl Fn(IndexProgress) + Sync),
+) -> Result<SyncResult, RiftError> {
+    let run = SyncRun::default();
+    Box::pin(sync_in(&run, root, checkout, selection, progress)).await
+}
+
+/// Builds the workspace index and analyzes the selected Git revisions in one pass, as the
+/// next sync of `run`. `max_revisions` bounds those revisions in total; absent, the sync
+/// selects what `[providers.history]` configures.
 ///
 /// # Errors
 /// Reports an invalid revision limit, refused configuration, concurrent writers, or a failed
@@ -281,12 +333,15 @@ pub struct SyncResult {
 /// # Cancel safety
 /// Dropping the future cancels the history analysis between paths. The task keeps the sync
 /// lock until it exits, and a later sync resumes from committed transactions.
-pub async fn sync(
+pub async fn sync_in(
+    run: &SyncRun,
     root: &Path,
     checkout: BuildCheckout,
     (mode, max_revisions): (SyncMode, Option<u64>),
     progress: &(impl Fn(IndexProgress) + Sync),
 ) -> Result<SyncResult, RiftError> {
+    let mut state = run.state.lock().await;
+    state.starts(root);
     accept_revisions(max_revisions)?;
     let launch_root = root.to_path_buf();
     let (sync_lock, guard, configuration) = tokio::task::spawn_blocking(move || {
@@ -296,7 +351,7 @@ pub async fn sync(
             return Err((**error).clone());
         }
         let sync_lock = Arc::new(state::SyncLock::claim(&directory)?);
-        let guard = Arc::new(crate::claim(&launch_root)?);
+        let guard = Arc::new(crate::election::claim_past_probes(&launch_root)?);
         Ok::<_, RiftError>((sync_lock, guard, configuration))
     })
     .await
@@ -321,6 +376,7 @@ pub async fn sync(
             storage.clone(),
             checkout,
             (mode, max_revisions),
+            &mut state,
             progress
         ),
         history
@@ -365,7 +421,7 @@ pub fn spawn_sync(
         ));
     }
     // With a selection, the detached sync hands each served index to its server itself.
-    if selection.is_empty() && crate::election_claim_blocked(&directory) {
+    if selection.is_empty() && crate::election::election_held(&directory) {
         return errors::mcp::election_already_serving().fail();
     }
     state::spawn(
@@ -433,7 +489,7 @@ pub async fn compact(
     let (steps, mut received) = tokio::sync::mpsc::unbounded_channel();
     let work = tokio::task::spawn_blocking(move || {
         let directory = state::state_directory(&root)?;
-        let guard = Arc::new(crate::claim(&root)?);
+        let guard = Arc::new(crate::election::claim_past_probes(&root)?);
         let shared =
             rift_index::WorkspaceContentCache::compact_repository_with_progress(&root, &|step| {
                 let _ = steps.send(step);

@@ -4,10 +4,12 @@ use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptExtension;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rift_core::ProjectPath;
+use rift_core::{ProjectPath, constants::PROJECT_PATH_BYTES_MAX};
 use rift_protocol::read::ProjectPath as ObservationPath;
 
-use super::{Loader, PackageMetadata, ResolutionModes, entry_path, export_subpath_is_valid};
+use super::{
+    Loader, PackageMetadata, ResolutionModes, entry_path, expanded_pattern, export_subpath_is_valid,
+};
 use crate::static_resolution::{
     Spelling, declared_extensions, is_declaration_file, written_typescript,
 };
@@ -157,10 +159,33 @@ impl<'input> PackageFiles<'input> {
         Self::from_sources(input.files(), input.context_sources(), input.build_paths())
     }
 
+    /// The files of `input`, whose configurations were read as `resolution`.
+    pub(crate) fn configured(
+        input: &ModulePlacementInput<'input>,
+        resolution: ResolutionModes,
+    ) -> Self {
+        Self::of(
+            input.files(),
+            input.context_sources(),
+            input.build_paths(),
+            resolution,
+        )
+    }
+
     fn from_sources(
         sources: &[PackageSource<'input>],
         context: &[PackageSource<'input>],
         observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
+    ) -> Self {
+        let resolution = ResolutionModes::captured(sources.iter().chain(context).copied());
+        Self::of(sources, context, observed, resolution)
+    }
+
+    fn of(
+        sources: &[PackageSource<'input>],
+        context: &[PackageSource<'input>],
+        observed: Option<&'input BTreeMap<ObservationPath, Option<ArchiveMemberKind>>>,
+        resolution: ResolutionModes,
     ) -> Self {
         Self {
             captured: sources
@@ -181,7 +206,7 @@ impl<'input> PackageFiles<'input> {
                 .map(|source| (source.path().as_str(), source.text()))
                 .collect(),
             observed,
-            resolution: ResolutionModes::captured(sources.iter().chain(context).copied()),
+            resolution,
         }
     }
 
@@ -548,10 +573,10 @@ impl<'input> PackageFiles<'input> {
                     .iter()
                     .filter_map(serde_json::Value::as_str)
                     .find_map(|target| {
-                        let candidates = written_file_candidates(
-                            &normalized(&target.replace('*', matched))?,
-                            loader,
-                        );
+                        // Dot segments of the target can shorten the path once more.
+                        let bytes_max = target.len().saturating_add(PROJECT_PATH_BYTES_MAX);
+                        let target = expanded_pattern(target, matched, bytes_max)?;
+                        let candidates = written_file_candidates(&normalized(&target)?, loader);
                         match self.first(candidates) {
                             Entry::File(path) => Some(path),
                             Entry::Absent | Entry::Unknown => None,
@@ -599,7 +624,11 @@ impl<'input> PackageFiles<'input> {
                         }
                         for path in self.paths() {
                             if let Some(capture) = super::target_pattern_match(target, path) {
-                                requests.insert(key.replace('*', capture));
+                                requests.extend(expanded_pattern(
+                                    key,
+                                    capture,
+                                    PROJECT_PATH_BYTES_MAX,
+                                ));
                             }
                         }
                     }
@@ -1063,6 +1092,32 @@ mod tests {
                     std::collections::BTreeSet::from([expected.clone()])
                 );
             }
+        }
+    }
+
+    #[test]
+    fn versioned_types_pass_over_a_pattern_past_the_path_bound() {
+        use super::{Loader, PackageMetadata};
+        let path = ProjectPath::new("types/a.d.ts").expect("path");
+        let sources = [PackageSource::new(&path, "")];
+        let observed = std::collections::BTreeMap::new();
+        let files = PackageFiles::from_sources(&sources, &[], Some(&observed));
+        let long = "*".repeat(100_000);
+        for mapping in [
+            r#""lib/*":["types/*"]"#.to_owned(),
+            format!(r#""lib/*":["{long}","types/*"]"#),
+            format!(r#""{long}":["*"],"lib/*":["types/*"]"#),
+        ] {
+            let metadata = PackageMetadata::parse(&format!(
+                r#"{{"name":"fixture","version":"1.0.0","typesVersions":{{"*":{{{mapping}}}}}}}"#
+            ))
+            .expect("metadata");
+            assert_eq!(
+                files.versioned_type_roots(&metadata, Loader::CommonJs),
+                std::collections::BTreeSet::from([path.clone()]),
+                "{} bytes",
+                mapping.len()
+            );
         }
     }
 

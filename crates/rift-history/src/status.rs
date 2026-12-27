@@ -94,7 +94,7 @@ impl Repository {
         paths.retain(|path| {
             !path
                 .split(|byte| *byte == b'/')
-                .any(|component| component == RIFT_STATE_DIRECTORY.as_bytes())
+                .any(|component| component.eq_ignore_ascii_case(RIFT_STATE_DIRECTORY.as_bytes()))
         });
         Ok(paths)
     }

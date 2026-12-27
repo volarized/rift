@@ -413,10 +413,9 @@ pub struct QueryConfiguration {
     /// the bound releases the least recently used one.
     #[schemars(range(min = 1, max = QUERY_RETAINED_VIEWS_MAX))]
     pub retained_views: u64,
-    /// Most material kept alive by retained views, 1mb to 64gb. Counts query results,
-    /// capture metadata, and index data kept alive beyond the current publication.
+    /// Most bytes the retained views hold, 1mb to 64gb. Counts the encoded query results.
     /// A capture or publication past the bound releases the least recently used views.
-    /// A new view whose own charge exceeds the bound is refused.
+    /// A new view whose own bytes exceed the bound is refused.
     pub retained_size: crate::configuration::ByteSize,
     /// Most candidate resolutions one graph query evaluates, 1 to 4096. A query whose symbols
     /// have more is refused with `result_bound`; no answer comes from a subset of them.

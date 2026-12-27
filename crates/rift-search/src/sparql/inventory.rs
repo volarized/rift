@@ -1,6 +1,9 @@
 //! Required facts for queries that need the complete local semantic inventory.
 
+use std::collections::BTreeSet;
+
 use oxrdf::vocab::rdf;
+use rift_protocol::read::EdgeKind;
 use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 
@@ -132,6 +135,8 @@ impl EdgeReification {
 pub struct SemanticInventory {
     /// The query can inspect complete captured symbol metadata.
     pub symbols: bool,
+    /// The query selects symbols by their class, which every end of an edge has.
+    pub symbol_class: bool,
     /// Edge facts the query can inspect.
     pub edges: SemanticEdges,
     /// Resolved edge kinds the query can inspect.
@@ -163,9 +168,78 @@ impl GraphQuery {
                     || requirements.occurrences.is_some()
             })
     }
+
+    /// The constant names that select every fact this query reads.
+    ///
+    /// A basic graph pattern is a conjunction. When it gives a constant name to one end of
+    /// each edge, and reads the facts of those symbols and of the other ends alone, no fact of
+    /// a symbol further away takes part in a solution of it, however the algebra around it
+    /// combines the solutions. `None` when some pattern reads more than that.
+    #[must_use]
+    pub fn constant_names(&self) -> Option<&BTreeSet<String>> {
+        let admission = self.admission();
+        if admission.embedded_patterns > 0
+            || admission.named_local
+            || !admission.retrieval.is_empty()
+        {
+            return None;
+        }
+        admission.names.as_ref()
+    }
+}
+
+/// The constant names of one basic graph pattern, when they select every fact it reads.
+pub(super) fn constant_names(patterns: &[TriplePattern]) -> Option<BTreeSet<String>> {
+    let constant = |pattern: &TriplePattern| match &pattern.object {
+        TermPattern::Literal(name) if property(pattern) == Some("name") => {
+            Some(name.value().to_owned())
+        }
+        _ => None,
+    };
+    let named = |term: &TermPattern| {
+        matches!(term, TermPattern::Variable(_))
+            && patterns
+                .iter()
+                .any(|pattern| pattern.subject == *term && constant(pattern).is_some())
+    };
+    let relation = |pattern: &TriplePattern| {
+        property(pattern).is_some_and(|name| SemanticInventory::default().include_relation(name))
+    };
+    // A symbol with a constant name, or the other end of an edge of one.
+    let reached = |term: &TermPattern| {
+        named(term)
+            || matches!(term, TermPattern::Variable(_))
+                && patterns.iter().filter(|edge| relation(edge)).any(|edge| {
+                    edge.object == *term && named(&edge.subject)
+                        || edge.subject == *term && named(&edge.object)
+                })
+    };
+    let selected = |pattern: &TriplePattern| match property(pattern) {
+        Some("name" | "kind" | "language" | "revision") => reached(&pattern.subject),
+        Some(_) => relation(pattern) && (named(&pattern.subject) || named(&pattern.object)),
+        None => class(pattern) == Some("Symbol") && reached(&pattern.subject),
+    };
+    patterns
+        .iter()
+        .all(selected)
+        .then(|| patterns.iter().filter_map(constant).collect())
 }
 
 impl SemanticInventory {
+    /// The kinds of the captured uses the query can inspect, or `None` when it can inspect
+    /// every kind. A query whose only edges are calls sees no use of another kind.
+    #[must_use]
+    pub fn edge_kinds(&self) -> Option<&'static [EdgeKind]> {
+        const CALLS: &[EdgeKind] = &[EdgeKind::Calls];
+        let others = self.edges.relations
+            || self.edges.metadata
+            || !self.edges.reification.is_empty()
+            || self.adjacency.references
+            || self.occurrences.is_some()
+            || self.symbol_class;
+        (self.adjacency.calls && !others).then_some(CALLS)
+    }
+
     pub(super) fn include_patterns(
         &mut self,
         patterns: &[TriplePattern],
@@ -229,7 +303,10 @@ impl SemanticInventory {
                     self.occurrences.get_or_insert_default();
                 }
                 Some("start" | "end" | "unit") => *needs_reifier = true,
-                None if class(pattern) == Some("Symbol") => self.symbols = true,
+                None if class(pattern) == Some("Symbol") => {
+                    self.symbols = true;
+                    self.symbol_class = true;
+                }
                 None if class(pattern) == Some("Occurrence") => {
                     self.occurrences.get_or_insert_default();
                 }

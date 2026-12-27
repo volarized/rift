@@ -7,6 +7,7 @@ mod dependency;
 mod embedded;
 mod engine;
 mod engine_read;
+mod file_lines;
 mod history;
 mod history_fill;
 mod map;
@@ -41,9 +42,10 @@ pub use history_fill::{
     AnalyzedCommit, FillPlan, HistoryAnalysis, PendingCommit, UnversionedTag, release_version,
 };
 pub use read::{
-    CandidateEdgeProjection, CapturedEdge, CapturedEdges, DependencyContextState,
-    DependencyHolders, InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, ProjectUse,
-    ReadService, ReadServiceBuild, RetainedViewLimits, SourceStateSelection, SymbolPresence,
+    AddressEdges, AddressUses, CandidateEdgeProjection, CapturedEdge, CapturedEdges,
+    CommitPreparation, ComparisonInProgress, DependencyContextState, DependencyHolders,
+    InventoryCoverage, LocalSymbolViewInput, LocalSymbolViews, NamedFacts, ProjectUse, ReadService,
+    ReadServiceBuild, RetainedViewLimits, SourceFiles, SourceStateSelection, SymbolPresence,
     accept_page, accepted_limit, accepted_max_results, page_candidate_edges,
 };
 
@@ -53,7 +55,8 @@ pub use rift_error::RiftError;
 pub use rift_lsp::capabilities::PositionEncoding;
 pub use search::{
     PatternBounds, PatternDeclaration, SearchCandidateInput, SearchCandidateInputs,
-    SearchCandidateItem, StoreAnswer, accepted_pattern, matched_fields, search_page_limit,
+    SearchCandidateItem, SearchCandidateMatches, SearchRows, StoreAnswer, accepted_pattern,
+    matched_fields, search_page_limit,
 };
 
 /// Compile-time marker for server-layer ownership.

@@ -25,6 +25,8 @@ mod harness;
 mod hermetic_search;
 mod live_engine_gate;
 mod rust_engine;
+#[path = "../../rift-mcp/tests/serving_port.rs"]
+mod serving_port;
 mod test_case;
 #[path = "../../rift-mcp/tests/workspace_client.rs"]
 #[allow(

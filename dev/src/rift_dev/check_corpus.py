@@ -110,22 +110,19 @@ SDK_DISABLED = "OTEL_SDK_DISABLED"
 #                                                            < Corpus.work_seconds()
 #
 # READINESS_SECONDS is what the corpus writes to `[server] readiness_timeout`. The server
-# answers one read within it, degrading to identifier matching when the lexical lane has
-# not landed its transaction. A client deadline equal to that budget tears the transport
-# down at the instant the server answers, so a read whose lane genuinely needs the whole
-# budget can never deliver the answer the contract promises. The read carries the budget
-# plus room for that answer to arrive.
+# answers one read within it, or fails it with `temporarily_unavailable`. A client
+# deadline equal to that budget tears the transport down at the instant the server answers,
+# so a read whose lane genuinely needs the whole budget can never deliver the answer the
+# contract promises. The read carries the budget plus room for that answer to arrive.
 READINESS_SECONDS = 30.0
 # Pages one sampled symbol read may follow before its declaration must have appeared.
 CONTRIBUTION_PAGES_MAX = 50
 READ_SECONDS = READINESS_SECONDS + 10.0
-# A tool's first read over a large workspace under sustained edits waits for the first
-# index to land, so it gets the whole read budget. Every read after it answers from a
-# published index: run 35661449692 over `nextjs` measured 53 such reads at a median of
-# 1.56 seconds, one outlier at 7.24 waiting out a rebuild, and everything else under 3.34,
-# against a first `search` that spent the server's whole budget. The steady budget stands
-# well above that outlier and strictly inside the readiness budget, so a steady read that
-# starts waiting for the index fails the case instead of hiding in the first read's room.
+# A tool's first read waits for the first index of the workspace, so it gets the whole read
+# budget. Every read after it waits at most for the rebuild of the latest writes, which
+# reads only the files they changed. The steady budget bounds that wait. It stands inside
+# the readiness budget, so a rebuild that takes longer fails the case here instead of
+# hiding in the room of the first read.
 STEADY_READ_SECONDS = READINESS_SECONDS * 2 / 3
 # One `settled_local` call resends a read until the index is ready, so it spans the
 # startup snapshot's publication, the wait for the next poll, the
@@ -377,7 +374,9 @@ async def _read_sample_query(
 
 
 def churn_source(edit: int) -> str:
-    return f"pub fn corpus_probe() {{ let value = {edit}; }}\n"
+    # Every text has one length: `symbols` returns a byte range and a later read fetches its
+    # bytes, so a write between the two leaves the range right.
+    return f"pub fn corpus_probe() {{ let value = {edit:04}; }}\n"
 
 
 CHURN_PROBE_ID = "rift://symbol/rust/rift_corpus_probe#corpus_probe"
@@ -1454,13 +1453,15 @@ class Corpus:
             directory.rmdir()
 
     async def churn(self, client: Client, server: Server, probe_path: str) -> None:
-        """Read complete source revisions while external writes continue every two seconds."""
+        """Read complete source revisions while external writes continue every two seconds.
+
+        No read answers with a write older than the last one before the read began.
+        """
         path = self.root / probe_path
         requests = {name: dict(request) for name, request in CHURN_REQUESTS.items()}
         sources = [churn_source(0).rstrip("\n")]
         written = [time.monotonic()]
         timings: dict[str, list[float]] = {name: [] for name in CHURN_REQUESTS}
-        stale_reads: list[tuple[str, datetime, datetime]] = []
         overlaps = 0
         converging = False
         last_write_at = datetime.now(UTC)
@@ -1486,7 +1487,6 @@ class Corpus:
             first = not timings[name]
             budget = READ_SECONDS if first or converging else STEADY_READ_SECONDS
             started = time.monotonic()
-            started_at = datetime.now(UTC)
             revision: int | None = None
             try:
                 async with gate_deadline(f"churn {name}", budget):
@@ -1510,13 +1510,16 @@ class Corpus:
                                 selected_sources[0].get("source"), "source address"
                             )
                         )
-                ended_at = datetime.now(UTC)
                 found, source = churn_answer(
                     name, answer, sources, identity, probe_path, source_bytes
                 )
                 revision = sources.index(source)
-                if revision < before - 1:
-                    stale_reads.append((name, started_at, ended_at))
+                # A read answers from the tree as it stood when the read began, or fails.
+                require(
+                    revision >= before - 1,
+                    f"{name} answered with write {revision}, "
+                    f"but write {before - 1} was on disk before the read began",
+                )
                 return found, revision
             finally:
                 elapsed = time.monotonic() - started
@@ -1572,21 +1575,6 @@ class Corpus:
                         if revision == len(sources) - 1:
                             break
                         await asyncio.sleep(POLL_SECONDS)
-            if stale_reads:
-                await observed(
-                    server,
-                    "mcp",
-                    lambda rows: all(
-                        any(
-                            started <= row.time <= ended
-                            and row.operation == "read.warning"
-                            and row.label("tool") == CHURN_TOOLS.get(name, name)
-                            and row.label("warning_code") == "stale_index"
-                            for row in rows
-                        )
-                        for name, started, ended in stale_reads
-                    ),
-                )
             self.record(
                 "churn_convergence",
                 seconds=time.monotonic() - convergence,

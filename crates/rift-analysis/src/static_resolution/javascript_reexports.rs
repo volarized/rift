@@ -5,7 +5,7 @@ use rift_syntax::EcmaScriptWellKnownName;
 pub(super) mod directory;
 
 use directory::{Directory, Row};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rift_core::{ProjectPath, ReferenceRole};
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
@@ -15,10 +15,11 @@ use super::javascript::{
     ModuleMode, PackageModes, builtin_commonjs_name, javascript_or_typescript, js_binding,
 };
 use super::javascript_exports::{Exports, NameIndex, ResolvedExport, literal_contents};
+use super::manifest_files::ManifestFiles;
 use super::{File, StaticSource, Target, Work, admitted_facts};
 use crate::ModulePlacementInput;
-use crate::analyzer::module::typescript::{binding_name_from_token, commonjs};
-use crate::analyzer::module::{ExportBinding, PreparedModule, SelectedFile};
+use crate::analyzer::module::typescript::{binding_name_from_token, commonjs, scope_prefix};
+use crate::analyzer::module::{ExportBinding, PreparedModule, SelectedFile, TypeScriptModuleCache};
 
 /// The name an ECMAScript module gives its default export and a `CommonJS` module value.
 const DEFAULT_NAME: &str = "default";
@@ -83,7 +84,25 @@ fn prepare_directory(
         prepared.unresolved_exports = true;
         return true;
     };
-    let modes = PackageModes::new(input, &BTreeMap::new(), &mut work, None);
+    let modes = rift_tracing::traced!(
+        component = "analysis",
+        operation = "analysis.javascript_package_modes",
+        {
+            // The manifests are read again only when one of them changed.
+            let previous = captured.and_then(|capture| capture.previous);
+            let manifests = previous.and_then(|previous| {
+                let held = previous.manifest_files()?;
+                ManifestFiles::captured(input, Some(held))
+            });
+            PackageModes::new(
+                input,
+                &BTreeMap::new(),
+                &mut work,
+                previous,
+                manifests.as_ref(),
+            )
+        }
+    );
     let names = NameIndex::default();
     let resolver = Exports {
         files: &files,
@@ -113,7 +132,8 @@ fn prepare_directory(
     if !files.complete() {
         return false;
     }
-    append_unclaimed(prepared, additions);
+    let namespace = captured.and_then(|capture| capture.namespace);
+    append_unclaimed(prepared, additions, namespace);
     collect_commonjs_modules(input, &resolver, prepared, &mut work);
     let refused =
         crate::analyzer::module::typescript::conflicting_export_identities(&prepared.exports);
@@ -124,17 +144,44 @@ fn prepare_directory(
     true
 }
 
-fn append_unclaimed(prepared: &mut PreparedModule, mut additions: Vec<ExportBinding>) {
+#[cfg(test)]
+thread_local! {
+    /// The files whose names were compared with those of the aliases.
+    pub(crate) static CLAIMS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[rift_tracing::timed("analysis.javascript_reexport_claims", component = "analysis")]
+fn append_unclaimed(
+    prepared: &mut PreparedModule,
+    mut additions: Vec<ExportBinding>,
+    namespace: Option<&TypeScriptModuleCache>,
+) {
     // A declaration of any file, as in an ambient module, keeps its identity.
     if !additions.is_empty() {
         let candidates = additions
             .iter()
             .map(|alias| &alias.identity)
             .collect::<BTreeSet<_>>();
+        let scopes = candidates
+            .iter()
+            .filter_map(|identity| scope_prefix(identity))
+            .collect::<HashSet<_>>();
+        // Equal identities have one scope. So a file holds no alias while all its names are
+        // of a scope no alias has.
+        let can_hold = |path: &str, anchors| {
+            namespace
+                .and_then(|namespace| namespace.scope_of(path, anchors))
+                .is_none_or(|scope| scopes.contains(scope))
+        };
         let held = prepared
             .anchors
-            .values()
-            .flat_map(|anchors| anchors.values())
+            .iter()
+            .filter(|(path, anchors)| can_hold(path.as_str(), *anchors))
+            .flat_map(|(_, anchors)| {
+                #[cfg(test)]
+                CLAIMS_READ.set(CLAIMS_READ.get() + 1);
+                anchors.values()
+            })
             .filter(|identity| candidates.contains(*identity))
             .collect::<BTreeSet<_>>();
         let placed = additions.len();
@@ -270,6 +317,7 @@ impl CommonJsModules<'_> {
     }
 }
 
+#[rift_tracing::timed("analysis.commonjs_modules", component = "analysis")]
 fn collect_commonjs_modules(
     input: &ModulePlacementInput<'_>,
     resolver: &Exports<'_, '_>,
@@ -619,7 +667,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
         if let Some(module) = self.module(binding) {
             if binding.kind == SyntaxExportKind::All {
                 let imported = resolver.imported(file, module, work)?;
-                let names = resolver.names(imported, work)?;
+                let names = resolver.names(imported, None, work)?;
                 let default = commonjs.then_some(DEFAULT_NAME);
                 return Some(names.written.iter().copied().chain(default).collect());
             }
@@ -924,7 +972,7 @@ mod preparation_tests {
             crate::ExactPackageLimits::new(32, 32_768),
         )
         .expect("test namespace");
-        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(), None);
+        let modes = PackageModes::new(&namespace, &BTreeMap::new(), &mut Work::new(), None, None);
         let files = super::super::replay::Files::default();
         let resolver = Exports {
             files: &files,

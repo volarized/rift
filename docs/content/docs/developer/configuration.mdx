@@ -31,14 +31,21 @@ The configuration allows you to describe settings read at different points:
 
 | Tables | When changes apply |
 | --- | --- |
-| `[server]`, `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
+| `[server]` keys `workspaces`, `worker_queue_timeout`, `idle_timeout`, `readiness_timeout`, `validation_interval`, `version_control_timeout` | At once in the running server |
+| `[server]` keys `num_workers`, `port`, `port_range`; `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
 | `[search]` keys `pool_slots`, `busy_timeout`, `journal_size_limit`, `pattern_compiled_size`; `[search.lexical]`, `[search.ranking]` | On server start; the index database and search tier keep these settings while running |
 | `[projects]`, and the names and `root` folders in `[profiles]` | When `rift mcp` starts; reconnect each agent's MCP client |
 | `[telemetry]` and user-scope settings | Before each request |
 | Other workspace tables, and the other settings of an existing profile | On later requests after validation; indexing changes rebuild the index |
 
-Only `rift.toml` at the main worktree's root controls repository server restarts, including
-uncommitted edits. A change to a startup setting there restarts the server.
+Only `rift.toml` at the main worktree's root controls the repository server's `[server]` table
+and its restarts, including uncommitted edits. A change to the value of a startup setting there
+restarts the server. After you raise `readiness_timeout` or `worker_queue_timeout`, reconnect each
+agent's MCP client: `rift mcp` waits for an answer as long as these keys allowed when it started.
+
+While the file is invalid, the running server keeps its `[server]` settings and records the cause
+in `rift server logs`. Reads fail with `configuration_invalid` until you fix it.
+
 A linked worktree's file does not control restarts. Its own `[providers.history]` applies to that
 worktree; run `rift server restart` after changing it.
 
@@ -103,29 +110,41 @@ readiness_timeout = "10s"
 
 - `num_workers` caps concurrent blocking operations and sizes the worker pool of each of two
   lanes, 1 to 64: reads run on one lane and index collection on the other, so a read never waits
-  for a worker that collection holds
+  for a worker that collection holds. Graph queries run beside the read workers, one fewer at once
+  than there are read workers and at least one, so the short steps of other requests keep every
+  read worker while long queries run. A search that only lists its hits is such a short step too,
+  as long as there are at most 1,000 and no two describe the same symbol. With 1, one
+  graph query and one short step can run at the same time, builds run one at a time, and an edit
+  can wait while the whole index of another worktree is built
 - `worker_queue_timeout` bounds one request's wait for a free worker, 1ms to 1h - when it
   expires, the request fails with `temporarily_unavailable` and the client can retry without
-  stacking another waiter
+  stacking another waiter. The edges of a `symbols` answer, and the files and lines of the
+  symbols that edges reach, are read once the answer has begun: these reads wait for a worker
+  until their turn or until the client stops waiting. Through `rift mcp` a request ends at the
+  latest after `readiness_timeout`, `worker_queue_timeout` and 10 more seconds, and then fails
+  with `temporarily_unavailable`
 - `idle_timeout` stops the server once no request remains active and that span has passed after
   the last response completed, 1s to 1d. The next `rift mcp` or `rift server start` brings it back
 - `readiness_timeout` bounds one request's waiting, 1s to 1h, and defaults to 10s. A read takes
-  the deadline once, where it enters. While the index is still being prepared, a read waits for
-  it; when the wait ends first, the read fails with `temporarily_unavailable` and reports the
+  the deadline once, where it enters. While the index is still being prepared, a read of it
+  waits; when the wait ends first, the read fails with `temporarily_unavailable` and reports the
   indexing progress that `rift index info` shows. Workspace index validation and language-engine
   reference waits, lexical commits, trigram batches and selected history fills spend
-  what is left of that one budget.
+  what is left of that one budget. Once the files are indexed, a `symbols` answer reads their
+  edges to the end, also after the deadline; only language engines and the global index stop there.
 - `port` pins the exact loopback port, 1024 or above. When `port` is omitted, the server picks
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
   The two keys exclude each other.
 
 The worker pool exists before the first request, so the server sizes it once at startup.
-A change to this table applies through the restart described under [Applying changes](#applying-changes).
+A change to `num_workers`, `port` or `port_range` applies through the restart described under
+[Applying changes](#applying-changes). The running server applies the other keys of this table.
 
 <VersionBadge version="v0.0.47" />
 
-Initial source preparation runs in the background. Every read waits for it within
+Initial source preparation runs in the background. Every read of the index waits for it within
 `readiness_timeout`, then answers from the complete index or fails with the indexing progress.
+[`sources`](/docs/mcp#tool-sources) reads project files from disk and doesn't wait.
 
 Three additional keys bound background validation and repository serving:
 
@@ -137,10 +156,9 @@ workspaces = 16
 ```
 
 - `validation_interval` sets the deadline of each background filesystem check, 1s to 1h.
-  Requests and filesystem events do not reset the deadline. A due check waits behind the rebuild
-  that follows a superseded one, so it starts at most one interval after its deadline, plus the
-  rebuild running when that interval ends. An unchanged check without a recorded failure queues
-  no rebuild.
+  Requests and filesystem events do not reset the deadline. A due check runs beside the
+  indexing of edits, and an edited file never waits for it. An unchanged check without a recorded
+  failure queues no rebuild.
 - `version_control_timeout` bounds the wait for the worktree's Git `index.lock`, 1ms to 30s.
   An edited file is indexed without that wait.
   A lock retained past the bound is passed and named in the log. The server leaves the lock in place.
@@ -148,7 +166,8 @@ workspaces = 16
   The main worktree counts toward the limit and stays indexed. The server indexes the newest
   linked worktrees in the background, one at a time. When every place is
   taken, a newer or requested worktree takes the place of the oldest linked one with no read in
-  progress. A request is refused only while every other place has a read in progress. Concurrent admission waits within `worker_queue_timeout` for an available worker.
+  progress. A raised limit applies at once; a lowered one applies when the next worktree needs a
+  place. A request is refused only while every other place has a read in progress. Concurrent admission waits within `worker_queue_timeout` for an available worker.
 
 The server holds main's base index once per repository, and one database pool serves main and
 its worktrees. For worktrees with 10 to 50 changed files, the measured case used 20 changed Rust
@@ -163,9 +182,8 @@ prepares the shared base. These are CPU measurements under machine load, not wal
 The server of a Git repository accepts its `[server]` table from the main worktree, including
 environment overrides, and serves every worktree under it. A `[server]` table in a linked
 worktree does not apply, and the server logs a warning when it differs. A repository without a
-main worktree takes the table from the worktree that starts the server. While the main worktree's
-`rift.toml` is invalid, the server runs under the default table. A running server keeps its
-startup settings until restart.
+main worktree takes the table from the worktree that starts the server. A server that starts
+while the main worktree's `rift.toml` is invalid runs under the default table.
 
 A worktree becomes newer when it is created, its `HEAD` moves, or a read or sync names it.
 When the limit is reached, the oldest indexed linked worktree leaves the index; its stored
@@ -173,7 +191,8 @@ index stays on disk for later reads. A worktree with a read in progress stays in
 
 An explicit read or sync takes priority over background indexing. Syncs wait for collection
 workers in a queue. Reads use separate workers and wait for their selected index only within
-`readiness_timeout`. Worktrees with no request for `idle_timeout` are released.
+`readiness_timeout`. A linked worktree no request reads for `idle_timeout` is released; the main
+worktree stays.
 
 [`rift index info --worktrees`](/docs/cli#rift-index-info), `rift://map` and
 `rift server status` show each worktree's indexing state. On Windows, background worktree
@@ -257,6 +276,18 @@ The four glob lists decide in one order:
 4. `include`, when it is not empty, is what a remaining file has to match. Empty `include`
    includes every file the steps above leave standing.
 
+Inside a Git submodule the patterns still name paths below the workspace root: `vendor/**` covers
+every file of a submodule at `vendor/lib`.
+
+The table decides for manifests as well. `Cargo.toml`, `package.json`, and `pyproject.toml` give
+symbols their package and module names, so an `include` list that names only sources should name the
+manifests too. A read at a commit leaves out the same manifests:
+
+```toml
+[source]
+include = ["src/**", "Cargo.toml"]
+```
+
 `force_include` is what an operator reaches for when a directory belongs in the index and outside
 version control at once - design documents, a scratch corpus, a generated tree the build ignores:
 
@@ -269,12 +300,13 @@ The server walks `force_include` subtrees a second time without consulting repos
 rules, spending the same `files` budget as the first walk.
 
 `.git`, `.rift`, and `target` stay invisible whatever this table says: no `include`, `exclude`,
-`force_include`, or `.gitignore` entry can make the server serve them.
+`force_include`, or `.gitignore` entry can make the server serve them. `.git` and `.rift` match in
+any letter case, `target` only as written.
 
 `files` bounds how many files the index holds, 1000 to 5000000, and `workspace_size` bounds the
 bytes they hold together, 16mb to 64gb. The server refuses to index a workspace past either bound
-and names the key in the refusal. A change to either key rebuilds the index, as a change to
-`include`, `exclude`, or `force_include` does.
+and names the key in the refusal. A change to either key reads the whole workspace again. A change
+to `include`, `exclude`, `force_include`, or `respect_gitignore` reads the files it hides or shows.
 
 `directory_depth` bounds the directory levels scanned
 below the workspace root, 1 to 4096. A deeper directory refuses the rebuild naming this key.
@@ -890,6 +922,12 @@ Read another checkout of the same repository with `context: "worktree=agent-a"`.
 The `project` context key selects a registered project; `worktree` and `revision` then select
 a checkout and commit in that project's repository.
 
+A registration can also name a folder inside a larger repository, such as
+`../monorepo/packages/web`. Every read of that project then stays in this folder, in each worktree
+and commit of the repository. A worktree without the folder is refused. The settings come from
+the `rift.toml` at the root of that repository: those of the profile whose `root` is the folder,
+or the defaults when no profile names it.
+
 <VersionBadge version="v0.0.72" />
 
 Each project also serves the profiles its own `rift.toml` defines. Rift serves each such profile
@@ -1130,13 +1168,24 @@ strips the `v`. A matched tag whose rest is no semantic version, such as `0.10`,
 the server records it under `rift server logs --component history`.
 
 A fill waits a bounded time for the server to run no request before each batch, then parses at
-`cpu_share`, pausing after each commit. The server reads this table at startup;
-[Applying changes](#applying-changes) says when it restarts. The store keeps one file per server build and strategy, so changing `strategy`
-or `releases` fills a new store file.
+`cpu_share`, pausing after each commit. While a read waits for the history, the fill does neither.
+The server reads this table at startup;
+[Applying changes](#applying-changes) says when it restarts. The store keeps the revisions of each
+server build and strategy apart, so changing `strategy` or `releases` fills it again.
+
+A commit the server cannot analyze holds up no other. When it exceeds a limit of
+[`[source]`](#source), or Git lacks one of its objects as in a clone made with `--filter=blob:none`,
+the server logs the commit and the reason under `rift server logs --component history` and goes on
+with the older commits. It tries a commit with missing objects again after a fetch that adds a
+pack, and otherwise at least once an hour while it runs; it fetches nothing itself. A history query
+at such a commit fails with the reason.
 
 The commit a live worktree has checked out stays in the store even when `max_revisions` is too low
 to reach it. `rift index sync --max-revisions 10` indexes at most 10 revisions in total instead,
 for that sync only: a server that runs later fills the store up to `max_revisions`.
+
+A history query with an older commit as its `revision` fails when the store does not keep that
+commit; the error names `max_revisions` and its value. Raise it to read the history further back.
 
 <VersionBadge version="v0.0.44" />
 
@@ -1154,11 +1203,13 @@ max_depth = 512
 - `max_syntax_elements` bounds the syntax elements one source produces, 1 to 100000000
 - `max_depth` bounds how deep one source's syntax tree nests, 1 to 65536
 
-A source past any bound is left out of the index while the rest of the workspace serves: a
-generated file of deeply nested literals answers no [`search`](/docs/mcp#tool-search), and
-every other file still does. The server records each such file under
-`rift server logs --component index`, with the path and the bound it crossed. Raise that key to
-index the file.
+A source past `max_syntax_elements` or `max_depth`, such as a generated file of deeply nested
+literals, keeps its text and leaves out its declarations:
+[`search`](/docs/mcp#tool-search) finds it by its text alone, and every other file answers in full.
+[`large_files`](#search) decides what stays of a source past `max_file`. The server records each
+such file under `rift server logs --component index`, with the path and the bound it crossed.
+If the bound is one of these keys, raise it to index the file in full. The parser's other limits
+are fixed.
 
 <VersionBadge version="v0.0.66" languages={["Angular"]} />
 
@@ -1177,12 +1228,11 @@ matching a source leaves its framework context unknown and records warnings.
 
 Explicit Angular selection applies to matched HTML and templates owned by matched TypeScript
 components. It does not change the TypeScript class's parser identity. Paths outside selected
-or established context retain ordinary syntax. Tailwind references come from the selected-build
-[semantic collector](https://github.com/volarized/rift/tree/main/tools/semantic-collectors).
+or established context retain ordinary syntax.
 
-Provider configuration does not set merge order or freshness. A provider rebuilding after a file
-change can serve its previous immutable revision. The server logs `stale_index` with the two
-tree revisions.
+Provider configuration does not set merge order or freshness. After a file change, the server
+publishes the providers' facts together with the index of the changed files. A read waits for that
+index within [`readiness_timeout`](#server).
 
 ## Search
 
@@ -1196,7 +1246,8 @@ lives in the index database at `.rift/index`. `pool_slots`, `busy_timeout`, and
 
 `[search.query] local_symbol_inventory` defaults to `true`. Set it to `false` when the server
 offers package facts and does not serve a local symbol inventory. A graph query that needs the
-local inventory returns `no_results_found`. Use `SERVICE :search` to select package facts.
+local inventory then fails with `capability_unavailable`, and the error names this setting. Use
+`SERVICE :search` to select package facts.
 
 <VersionBadge version="v0.0.73" />
 
@@ -1217,15 +1268,14 @@ retained_size = "8gb"
 ```
 
 - `retained_views` caps the views one server retains, 1 to 4096, default `256`.
-- `retained_size` caps the bytes kept alive by retained views, 1mb to 64gb, default `8gb`.
-  The charge includes encoded query results and capture metadata. A workspace server
-  counts shared index allocations once when retained views keep them alive beyond the
-  current publication.
+- `retained_size` caps the bytes of the encoded query results the retained views hold, 1mb to
+  64gb, default `8gb`.
 
 A new capture or publication that passes a bound releases the least recently used views first.
-An answer and each later page from its view count as a use. A later page of a released view
-evaluates the query again. A new view whose own charge exceeds `retained_size` is refused with
-`read_unavailable`.
+An answer and each later page from its view count as a use. A later page with rows of a released
+view fails with `invalid_request` and asks for page 1 again. A new view whose own result exceeds
+`retained_size` is refused with `temporarily_unavailable`. A query over several projects fails
+with `invalid_request` when its answer has several pages and exceeds `retained_size`.
 
 A symbol with several independent definitions makes a graph query evaluate once per combination of them.
 `resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`. A query
@@ -1317,10 +1367,13 @@ A lockfile search leaves out answers no search and no symbol lookup, while
 A regex [`pattern`](/docs/mcp#search-pattern) search limits the compiled matcher with
 `[search] pattern_compiled_size`, 64kb to 64mb, default `"1mb"`. A pattern whose compiled
 matcher exceeds this guard is refused. Every matching file and range reaches the result set;
-`page` and `max_results` select the displayed page.
+`page` and `max_results` select the displayed page. One query holds at most 200,000 file and
+range matches of a pattern. A pattern with more fails with `invalid_request`: narrow it, or
+select fewer files with `paths`.
 
 A pattern read waits for pending trigram batches within `[server] readiness_timeout`.
-If the deadline expires first, the read fails with indexing progress.
+If the deadline expires first, the read fails with indexing progress. While the search rows of
+the whole tree are being written, it reads the file text in memory instead and doesn't wait.
 
 <VersionBadge
   version="v0.0.16"

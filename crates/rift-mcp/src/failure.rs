@@ -274,6 +274,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             &[
                 "rift.index.workspace_invalid_source",
                 "rift.server.read_engine_answer",
+                "rift.server.read_source_conflict",
                 "rift.server.read_source_not_text",
                 "rift.server.read_source_unavailable",
             ],
@@ -282,6 +283,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
             Code::ContentUnavailable,
             Retry::OperatorAction,
             &[
+                "rift.server.read_history_unanalyzed",
                 "rift.server.read_incomplete_analysis",
                 "rift.server.search_coverage_unavailable",
             ],
@@ -333,6 +335,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.cli.server_logs_unavailable",
                 "rift.cli.server_spawn_failed",
                 "rift.cli.server_start_exited",
+                "rift.cli.server_start_refused",
                 "rift.cli.server_start_timed_out",
                 "rift.cli.server_stop_refused",
                 "rift.cli.server_stop_request_failed",
@@ -451,9 +454,11 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.search.query_evaluation_failed",
                 "rift.search.query_feature_refused",
                 "rift.search.query_syntax_invalid",
+                "rift.server.context_address_worktree",
                 "rift.server.context_invalid",
                 "rift.server.context_key_unknown",
                 "rift.server.context_profile_unknown",
+                "rift.server.context_project_folder_missing",
                 "rift.server.context_project_unknown",
                 "rift.server.context_required",
                 "rift.server.context_revision_range",
@@ -487,6 +492,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.lsp.correlation_pending_requests_exceeded",
                 "rift.lsp.framing_header_too_long",
                 "rift.lsp.framing_message_too_long",
+                "rift.mcp.search_hits_too_large",
                 "rift.provider.cache_too_many_keys",
                 "rift.search.query_answer_limit",
                 "rift.search.query_deadline_exceeded",
@@ -538,6 +544,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.history.revision_unknown",
                 "rift.server.search_exact_release_unavailable",
                 "rift.server.read_exact_release",
+                "rift.server.read_history_outside_selection",
             ],
         ),
         (
@@ -577,6 +584,7 @@ const WIRE_GUIDANCE: &[(wire::ErrorCode, wire::RetryDirective, &[&str])] = {
                 "rift.lsp.engine_refused_retryable",
                 "rift.lsp.engine_timed_out",
                 "rift.mcp.forward_unanswered",
+                "rift.mcp.http_port_in_use",
                 "rift.mcp.http_ports_exhausted",
                 "rift.mcp.proxy_initialization_failed",
                 "rift.mcp.spawn_failed",
@@ -777,6 +785,16 @@ mod tests {
             (
                 "rift.server.search_coverage_unavailable",
                 Code::ContentUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                "rift.server.read_history_unanalyzed",
+                Code::ContentUnavailable,
+                Retry::OperatorAction,
+            ),
+            (
+                "rift.server.read_history_outside_selection",
+                Code::ResourceNotFound,
                 Retry::OperatorAction,
             ),
         ] {

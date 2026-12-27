@@ -512,6 +512,8 @@ mod policy_tests {
             SourceVisibility::default().with_force_include(vec!["src/hidden.rs".into()]),
         ] {
             let full = WorkspaceSourcePolicy::build(root, limits, &visibility, &text)?;
+            let mut many = WorkspaceSourcePolicy::for_sources(root, limits, &visibility, &text)?;
+            assert!(!many.visible(&root.join("src/kept.txt")));
             for path in [
                 "src/kept.txt",
                 "src/hidden.rs",
@@ -526,6 +528,13 @@ mod policy_tests {
                     "{path}"
                 );
                 assert!(!selected.visible(&root.join("other/file.rs")));
+                many.select_source(path)?;
+                assert_eq!(
+                    many.visible(&root.join(path)),
+                    selected.visible(&root.join(path)),
+                    "{path} after other paths"
+                );
+                assert!(!many.visible(&root.join("other/file.rs")));
             }
         }
         std::fs::write(root.join("other/.gitignore"), [0xff])?;
@@ -541,6 +550,14 @@ mod policy_tests {
             "src/kept.txt",
         )?;
         assert_eq!(selected.source_bytes("src/kept.txt")?.0, b"bytes");
+        let mut many =
+            WorkspaceSourcePolicy::for_sources(root, limits, &SourceVisibility::default(), &text)?;
+        for path in ["other/file.rs", "../escape", ".git/config"] {
+            assert!(many.select_source(path).is_err(), "{path}");
+            assert!(many.source_bytes("src/kept.txt").is_err(), "{path}");
+        }
+        many.select_source("src/kept.txt")?;
+        assert_eq!(many.source_bytes("src/kept.txt")?.0, b"bytes");
         assert!(
             WorkspaceSourcePolicy::for_source(
                 root,

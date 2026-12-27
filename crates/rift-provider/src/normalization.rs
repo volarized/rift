@@ -1,8 +1,10 @@
 mod admitted;
 mod file_rows;
+mod record_files;
 mod records;
 mod syntax_unit;
 pub use self::file_rows::{FileRuns, RowLayer};
+use self::record_files::RecordFiles;
 use self::records::Records;
 pub use syntax_unit::{NormalizedSyntaxUnit, SyntaxUnitKey, SyntaxUnitReceipt, VerifiedSyntaxUnit};
 
@@ -231,16 +233,8 @@ pub struct NormalizedGraph {
     reference_files: OnceLock<FileRuns>,
     /// Edges by the file that states them, made on the first read by file.
     edge_files: OnceLock<FileRuns>,
-    /// Record positions by each file a record is declared in, made on the first read by
-    /// file.
+    /// Where the records of each file are, made on the first read by file.
     record_files: OnceLock<RecordFiles>,
-}
-
-/// Record positions by source file. A record declared in several files is listed under
-/// each of them.
-#[derive(Debug, Default)]
-struct RecordFiles {
-    files: BTreeMap<SourceUnitId, Vec<usize>>,
 }
 
 #[derive(Debug)]
@@ -647,32 +641,13 @@ impl NormalizedGraph {
             .filter_map(|key| Some(self.contribution(key)?.source()?.unit()))
     }
 
-    fn record_files(&self) -> &RecordFiles {
-        self.record_files.get_or_init(|| {
-            let mut files = RecordFiles::default();
-            for (position, record) in self.records().iter().enumerate() {
-                for unit in self.record_units(record) {
-                    match files.files.get_mut(unit) {
-                        Some(rows) if rows.last() == Some(&position) => {}
-                        Some(rows) => rows.push(position),
-                        None => {
-                            files.files.insert(unit.clone(), vec![position]);
-                        }
-                    }
-                }
-            }
-            files
-        })
-    }
-
     /// Positions in [`Self::records`] of the records one file declares, in record order.
     /// A record declared in several files answers for each of them.
     #[must_use]
-    pub fn file_record_positions(&self, unit: &SourceUnitId) -> &[usize] {
-        self.record_files()
-            .files
-            .get(unit)
-            .map_or(&[], Vec::as_slice)
+    pub fn file_record_positions(&self, unit: &SourceUnitId) -> std::borrow::Cow<'_, [usize]> {
+        self.record_files
+            .get_or_init(|| RecordFiles::of(self))
+            .positions(self, unit)
     }
 
     /// Builds availability at one source position.
@@ -1508,18 +1483,8 @@ impl get_size2::GetSize for NormalizedGraph {
         for files in [&self.reference_files, &self.edge_files] {
             bytes = bytes.saturating_add(files.get().map_or(0, FileRuns::retained_bytes));
         }
-        if let Some(records) = self.record_files.get() {
-            let position = std::mem::size_of::<usize>();
-            let files = rift_protocol::btree_material_bytes::<SourceUnitId, Vec<usize>>(
-                records.files.len(),
-            );
-            bytes = records
-                .files
-                .values()
-                .fold(bytes.saturating_add(files), |bytes, rows| {
-                    bytes.saturating_add(rows.capacity().saturating_mul(position))
-                });
-        }
+        let files = self.record_files.get();
+        bytes = bytes.saturating_add(files.map_or(0, RecordFiles::retained_bytes));
         (bytes, tracker)
     }
 }

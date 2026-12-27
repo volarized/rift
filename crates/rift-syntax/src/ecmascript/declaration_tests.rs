@@ -479,6 +479,72 @@ fn test_commonjs_local_object_members_keep_callable_owners() {
     }
 }
 
+/// The declarations in a function assigned to a member spell the member's owner and name.
+#[test]
+fn test_a_member_name_repeated_past_the_text_bound_refuses_the_file() {
+    let long = "o".repeat(1 << 20);
+    for (owner, member) in [(long.as_str(), "set"), ("held", long.as_str())] {
+        let repeated = |constants: usize| {
+            let body = (0..constants)
+                .map(|index| format!("const c{index} = 1; "))
+                .collect::<Vec<_>>()
+                .concat();
+            let text = format!(
+                "var {owner} = {{}}; {owner}.{member} = function() {{ {body}}}; module.exports = {owner};"
+            );
+            JavaScriptSyntaxProvider::default()
+                .analyze(
+                    SyntaxSource {
+                        path: &rift_core::ProjectPath::new("owner.js").expect("fixture path"),
+                        text: &text,
+                        identity: None,
+                    },
+                    SyntaxLimits::default(),
+                )
+                .map(|document| {
+                    symbol(&document, &format!("{owner}.{member}.c0"))
+                        .container
+                        .clone()
+                })
+                .map_err(|error| error.slug())
+        };
+        assert_eq!(repeated(2), Ok(Some(format!("{owner}.{member}"))));
+        assert_eq!(
+            repeated(70),
+            Err(rift_error::errors::syntax::facts_text_exceeded::SLUG)
+        );
+    }
+}
+
+/// Each named function a callable returns spells the callable's name.
+#[test]
+fn test_an_owner_name_repeated_past_the_text_bound_by_returned_functions_refuses_the_file() {
+    let owner = "o".repeat(1 << 20);
+    let repeated = |functions: usize| {
+        let body = (0..functions)
+            .map(|index| format!("return function f{index}() {{}}; "))
+            .collect::<Vec<_>>()
+            .concat();
+        let text = format!("function {owner}() {{ {body}}}");
+        JavaScriptSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &rift_core::ProjectPath::new("owner.js").expect("fixture path"),
+                    text: &text,
+                    identity: None,
+                },
+                SyntaxLimits::default(),
+            )
+            .map(|document| symbol(&document, &format!("{owner}.f1")).container.clone())
+            .map_err(|error| error.slug())
+    };
+    assert_eq!(repeated(2), Ok(Some(owner.clone())));
+    assert_eq!(
+        repeated(70),
+        Err(rift_error::errors::syntax::facts_text_exceeded::SLUG)
+    );
+}
+
 #[test]
 fn test_commonjs_prototype_methods_refuse_constructors_with_colliding_lexical_identities() {
     let source = "unknown(function() { function View() {} View.prototype.render = function() {}; }); unknown(function() { function View() {} View.prototype.render = function() {}; });";

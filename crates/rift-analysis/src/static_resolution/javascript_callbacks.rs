@@ -255,7 +255,7 @@ impl<'source> Index<'source> {
                     }
                     let index = argument;
                     let callee = self.javascript_call(file, call, work)?;
-                    let declared = self.files.get(callee.file.path.as_str())?;
+                    let declared = self.files.of(callee)?;
                     let parameter = declared
                         .callbacks
                         .owned
@@ -308,7 +308,7 @@ impl<'source> Index<'source> {
         let call = file.callbacks.calls.get(&call).copied()?;
         work.javascript_lookup(|work| {
             let callee = self.javascript_call(file, call, work)?;
-            let declared = self.files.get(callee.file.path.as_str())?;
+            let declared = self.files.of(callee)?;
             let entries = declared
                 .callbacks
                 .returns
@@ -333,7 +333,7 @@ impl<'source> Index<'source> {
                             ReferenceRole::Read,
                             work,
                         )?;
-                        let holder = self.files.get(member.file.path.as_str())?;
+                        let holder = self.files.of(member)?;
                         let written = holder
                             .declared_types
                             .get(&member.symbol.name_range?)
@@ -358,7 +358,7 @@ impl<'source> Index<'source> {
         target: Target<'source>,
         work: &mut Work,
     ) -> bool {
-        let Some(file) = self.files.get(target.file.path.as_str()) else {
+        let Some(file) = self.files.of(target) else {
             return false;
         };
         let Some(&(None, call)) = target
@@ -384,7 +384,7 @@ impl<'source> Index<'source> {
         };
         work.javascript_lookup(|work| {
             let callee = self.javascript_call(file, call, work)?;
-            let declared = self.files.get(callee.file.path.as_str())?;
+            let declared = self.files.of(callee)?;
             let entries = declared
                 .callbacks
                 .returns
@@ -426,7 +426,7 @@ impl<'source> Index<'source> {
         while visited.insert((file.document.path.as_str(), annotation)) {
             work.charge();
             let named = self.javascript_target(file, annotation, ReferenceRole::Type, work)?;
-            let owner = self.files.get(named.file.path.as_str())?;
+            let owner = self.files.of(named)?;
             let name = named.symbol.name_range?;
             if let Some(written) = owner.callbacks.function_types.get(&name) {
                 return Some((owner, (*written)?));
@@ -488,7 +488,7 @@ impl<'source> Index<'source> {
             let call = file.callbacks.calls.get(&receiver).copied()?;
             return work.javascript_lookup(|work| {
                 let callee = self.javascript_call(file, call, work)?;
-                let declared = self.files.get(callee.file.path.as_str())?;
+                let declared = self.files.of(callee)?;
                 let element = declared
                     .callbacks
                     .element_returns
@@ -526,7 +526,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         let text = file.text(receiver)?.trim();
         if text == EcmaScriptKeyword::This.as_str() {
-            let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+            let scopes = self.javascript.scopes_of(file)?;
             let symbol = scopes.class(file, receiver.start, receiver.start.checked_add(1)?)?;
             return Some(Target {
                 file: file.document,
@@ -553,7 +553,7 @@ impl<'source> Index<'source> {
         name: &str,
         work: &mut Work,
     ) -> Option<(&'index File<'source>, ByteRange)> {
-        let file = self.files.get(owner.file.path.as_str())?;
+        let file = self.files.of(owner)?;
         if let Some(element) = file
             .qualified_target(&format!("{}.{name}", owner.symbol.qualified_name))
             .and_then(|field| field.symbol.name_range)
@@ -666,7 +666,7 @@ impl<'source> Index<'source> {
         work: &mut Work,
     ) -> Option<(Target<'source>, &File<'source>, &[Option<ByteRange>])> {
         let callee = self.javascript_call(file, call, work)?;
-        let declared = self.files.get(callee.file.path.as_str())?;
+        let declared = self.files.of(callee)?;
         let owner = callee.symbol.name_range?;
         if declared.callbacks.returns.contains_key(&owner)
             || declared.callbacks.element_returns.contains_key(&owner)
@@ -764,7 +764,7 @@ impl<'source> Index<'source> {
                 return (callee.symbol.kind == EcmaScriptSymbolKind::Class.as_str())
                     .then_some(callee);
             }
-            let declared = self.files.get(callee.file.path.as_str())?;
+            let declared = self.files.of(callee)?;
             let entries = declared
                 .callbacks
                 .returns

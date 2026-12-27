@@ -7,6 +7,7 @@ use rift_protocol::lock::ProductIdentity;
 use rift_protocol::query::{QueryAnswer, QueryResult};
 use rmcp::ErrorData;
 use rmcp::ServiceExt as _;
+use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ServerCapabilities, ServerConfig,
 };
@@ -14,6 +15,7 @@ use rmcp::service::{RequestContext, RoleServer, RunningService};
 use serde_json::{Value, json};
 
 use super::super::{RiftProxy, Upstream, projects::Registrations};
+use crate::failure::McpErrorExt as _;
 use crate::output::OutputPolicy;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -34,6 +36,8 @@ struct RecordingUpstream {
     symbol: Option<String>,
     /// Answers the revision a call asks for, with a symbol named after it.
     pinned: bool,
+    /// Refuses its candidates as a project does whose hits do not fit one message.
+    oversized: bool,
 }
 
 impl RecordingUpstream {
@@ -129,6 +133,17 @@ impl RecordingUpstream {
     }
 }
 
+impl RecordingUpstream {
+    fn refused_candidates(&self) -> Result<CallToolResponse, ErrorData> {
+        rift_error::errors::mcp::search_hits_too_large()
+            .limit(1_usize)
+            .searched(format!("the project at `{}`", self.root))
+            .mcp()
+            .tool_failure(rift_protocol::error::ErrorPhase::Read)
+            .into_call_tool_result()
+    }
+}
+
 impl rmcp::ServerHandler for RecordingUpstream {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -196,6 +211,7 @@ impl rmcp::ServerHandler for RecordingUpstream {
                 crate::server::candidates::set_retrieval_publication(&mut result, &publication);
                 Ok(result.into())
             }
+            "search_candidates" if self.oversized => self.refused_candidates(),
             "search_candidates" => Ok(self.candidate_response(&retrieval, publication, call)),
             "change" => {
                 let side = |name: &str| {
@@ -503,6 +519,44 @@ fn pattern_search(scope_input: &str) -> TestResult<CallToolRequestParams> {
         .with_arguments(serde_json::from_value(json!({"query": statement}))?))
 }
 
+/// A query over several projects reads through its searches alone: each other part is refused
+/// by name before a project is asked.
+#[tokio::test]
+async fn a_query_over_several_projects_names_the_part_it_does_not_serve() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let (local, _local_connection) = connect_recording_upstream(&proxy).await?;
+    let (api, _api_connection) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let search = "SERVICE :search { ?hit :pattern 'beacon'; :scope 'all'; :target 'symbol'; :symbol ?symbol }";
+    for (statement, named) in [
+        (
+            format!("SELECT ?name {{ {search} ?symbol :name ?name }}"),
+            "graph patterns outside SERVICE :search",
+        ),
+        (
+            format!(
+                "SELECT ?flow {{ {search} SERVICE :flows {{ ?flow :query 'beacon'; \
+                 :steps ?step . ?step :value ?symbol }} }}"
+            ),
+            "SERVICE :flows",
+        ),
+    ] {
+        let request = CallToolRequestParams::new("search")
+            .with_arguments(serde_json::from_value(json!({"query": statement}))?);
+        let error = proxy
+            .query_forward(&request)
+            .await
+            .err()
+            .ok_or("the combination is refused")?;
+        assert_eq!(error.slug().as_str(), "rift.server.read_unsupported");
+        assert!(error.message().contains(named), "{}", error.message());
+    }
+    assert!(local.received().is_empty());
+    assert!(api.received().is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn service_context_resolves_a_worktree_revision_before_forwarding() -> TestResult {
     let primary = tempfile::tempdir()?;
@@ -541,6 +595,371 @@ async fn service_context_resolves_a_worktree_revision_before_forwarding() -> Tes
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "search_retrieval");
     assert_eq!(calls[0].1["revision"], expected);
+
+    // `HEAD` belongs to one worktree, so the service names which; a branch does not need to.
+    let refused = proxy
+        .query_forward(&pattern_search(":context 'revision=HEAD~1';")?)
+        .await
+        .err()
+        .ok_or("a service context without worktree is refused")?;
+    assert_eq!(refused.slug().as_str(), "rift.server.context_required");
+    let response = proxy
+        .query_forward(&pattern_search(":context 'revision=agent-a~1';")?)
+        .await??;
+    assert_eq!(binding_count(response)?, 1);
+    let calls = local.received();
+    let (_tool, last) = calls.last().ok_or("a forwarded search")?;
+    assert_eq!(last["revision"], expected);
+    Ok(())
+}
+
+/// A pattern search for `beacon` in `context` with one service for each of `services`, their
+/// own contexts.
+fn services_search(context: &str, services: &[&str]) -> TestResult<CallToolRequestParams> {
+    let services = services
+        .iter()
+        .map(|service| {
+            format!(
+                "{{ SERVICE :search {{ ?hit :pattern 'beacon'; :context '{service}'; :target 'symbol'; :symbol ?symbol }} }}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ");
+    Ok(
+        CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
+            "query": format!("SELECT ?symbol {{ {services} }}"),
+            "context": context,
+        }))?),
+    )
+}
+
+/// A repository in `root` with one commit, the tag `v1` and a second worktree, `agent-a`.
+fn with_second_worktree(root: &Path) -> TestResult {
+    rift_history::fixture::init(root);
+    std::fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+    rift_history::fixture::commit_all(root, "baseline");
+    rift_history::fixture::git(root, &["tag", "v1"]);
+    let agent = root.join("agent-a");
+    let folder = agent.to_str().ok_or("worktree path")?;
+    rift_history::fixture::git(
+        root,
+        &["worktree", "add", "-q", "-b", "agent-a", folder, "HEAD"],
+    );
+    Ok(())
+}
+
+/// The own context of each service names a worktree when each one reads its own state, in a
+/// query of the served project, of a registered one and of its profile: also when it parses
+/// like the context of the call, and when a service before it is complete. The refusal comes
+/// before a backend is asked. A branch, a tag and a commit need no worktree.
+#[tokio::test]
+async fn every_service_context_names_its_worktree_before_a_backend_is_asked() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    with_second_worktree(primary.path())?;
+    with_second_worktree(registered.path())?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let (docs, _docs) = connect_recording_upstream(&proxy.backends["api:docs"]).await?;
+    let commit = |root: &Path| -> TestResult<String> {
+        Ok(rift_history::Repository::open(root)?
+            .resolve_named("v1")?
+            .revision()
+            .commit_id())
+    };
+
+    let refused: [(&str, &[&str]); 5] = [
+        ("worktree=agent-a", &["revision=HEAD"]),
+        ("worktree=agent-a", &["staged=true"]),
+        ("worktree=.&revision=HEAD", &["revision=HEAD"]),
+        ("worktree=.&staged=true", &["staged=true"]),
+        ("worktree=agent-a", &["revision=v1", "revision=HEAD"]),
+    ];
+    for (owner, root, upstream) in [
+        ("", primary.path(), &local),
+        ("&project=api", registered.path(), &api),
+        ("&project=api&profile=docs", registered.path(), &docs),
+    ] {
+        for (call, services) in refused {
+            let context = format!("{call}{owner}");
+            let refusal = proxy
+                .query_forward(&services_search(&context, services)?)
+                .await
+                .err()
+                .ok_or("a service context without worktree is refused")?;
+            assert_eq!(
+                refusal.slug().as_str(),
+                "rift.server.context_required",
+                "{context} {services:?}"
+            );
+        }
+        assert_eq!(tools(upstream), Vec::<String>::new(), "{owner}");
+
+        let accepted = [
+            "revision=agent-a".to_owned(),
+            "revision=v1".to_owned(),
+            format!("revision={}", commit(root)?),
+        ];
+        for service in &accepted {
+            let context = format!("worktree=.{owner}");
+            proxy
+                .query_forward(&services_search(&context, &[service])?)
+                .await??;
+        }
+        assert_eq!(tools(upstream).len(), accepted.len(), "{owner}");
+    }
+    Ok(())
+}
+
+/// A service in a query of a registered project or of its profile reads the checkout its own
+/// context names, live and staged. The proxy takes a ranked answer only from the folder it
+/// routed the read to, so an upstream that answers as `agent-a` proves the route.
+#[tokio::test]
+async fn a_service_in_a_project_query_reads_the_checkout_it_names() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api_profile(primary.path(), registered.path())?;
+    std::fs::write(
+        registered.path().join("docs/lib.rs"),
+        "pub fn beacon() {}\n",
+    )?;
+    with_second_worktree(registered.path())?;
+    let agent = registered.path().join("agent-a").canonicalize()?;
+    let folder = |path: &Path| -> TestResult<String> {
+        Ok(path.to_str().ok_or("a UTF-8 folder")?.to_owned())
+    };
+
+    for (owner, backend, root) in [
+        ("project=api", "api", agent.clone()),
+        ("project=api&profile=docs", "api:docs", agent.join("docs")),
+    ] {
+        let recording = RecordingUpstream {
+            root: folder(&root)?,
+            ..RecordingUpstream::default()
+        };
+        let (upstream, _connection) = connect_upstream(&proxy.backends[backend], recording).await?;
+        let search = |call: &str, service: &str| -> TestResult<CallToolRequestParams> {
+            let mut request = services_search(&format!("{call}&{owner}"), &[service])?;
+            let arguments = request.arguments.get_or_insert_default();
+            let statement = arguments["query"].as_str().ok_or("a statement")?;
+            let ranked = statement.replace(":pattern", ":query");
+            arguments.insert("query".to_owned(), json!(ranked));
+            Ok(request)
+        };
+
+        let live = proxy
+            .query_forward(&search("worktree=.", "worktree=agent-a")?)
+            .await??;
+        assert_eq!(binding_count(live)?, 1, "{owner}");
+        let staged = proxy
+            .query_forward(&search("worktree=.", "worktree=agent-a&staged=true")?)
+            .await??;
+        assert_eq!(binding_count(staged)?, 1, "{owner}");
+        // A search under a package reads the live files of the worktree beside it.
+        let package = "worktree=agent-a&package=pkg:cargo/serde@1.0.228";
+        let beside = proxy
+            .query_forward(&search("worktree=.", package)?)
+            .await??;
+        assert_eq!(binding_count(beside)?, 1, "{owner}");
+        assert_eq!(
+            tools(&upstream),
+            ["search_candidates", "search_retrieval", "search_candidates"]
+        );
+        let revision = serde_json::to_value(rift_protocol::revision::Revision::staged())?;
+        assert_eq!(upstream.received()[1].1["revision"], revision, "{owner}");
+
+        // The checkout of the call, by its name or its folder, stays with the backend.
+        let called = format!("worktree={}", folder(&agent)?);
+        proxy
+            .query_forward(&search(&called, "worktree=agent-a&staged=true")?)
+            .await??;
+        assert_eq!(tools(&upstream).last().map(String::as_str), Some("search"));
+    }
+    Ok(())
+}
+
+/// A search for `beacon` in `context` with one service for each of `services`, the inputs
+/// each one selects.
+fn selected_search(context: &str, services: &[&str]) -> TestResult<CallToolRequestParams> {
+    let services = services
+        .iter()
+        .map(|inputs| {
+            format!("{{ SERVICE :search {{ ?hit {inputs} :target 'symbol'; :symbol ?symbol }} }}")
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ");
+    Ok(
+        CallToolRequestParams::new("search").with_arguments(serde_json::from_value(json!({
+            "query": format!("SELECT ?symbol {{ {services} }}"),
+            "context": context,
+        }))?),
+    )
+}
+
+/// A service that selects packages keeps them in a query of a registered project whose other
+/// service reads another checkout, and so does one that leaves its scope to that project: the
+/// backend of the project gets the scope, and the served project is not read.
+#[tokio::test]
+async fn a_service_in_a_project_query_reads_the_packages_it_selects() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    std::fs::write(
+        registered.path().join("rift.toml"),
+        "[search]\ndefault_scope = \"all\"\n",
+    )?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    with_second_worktree(registered.path())?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let root = registered.path().canonicalize()?;
+    let recording = RecordingUpstream {
+        root: root.to_str().ok_or("a UTF-8 folder")?.to_owned(),
+        ..RecordingUpstream::default()
+    };
+    let (api, _api) = connect_upstream(&proxy.backends["api"], recording).await?;
+    let elsewhere = ":pattern 'lantern'; :scope 'local'; :context 'worktree=agent-a';";
+
+    for (selected, scope) in [
+        (":scope 'global';", "global"),
+        (":scope 'all';", "all"),
+        (":scope 'local';", "local"),
+        ("", "all"),
+    ] {
+        let before = api.received().len();
+        let pattern = format!(":pattern 'beacon'; {selected}");
+        let ranked = format!(":query 'beacon'; {selected}");
+        proxy
+            .query_forward(&selected_search(
+                "worktree=.&project=api",
+                &[&pattern, &ranked, elsewhere],
+            )?)
+            .await??;
+        let calls = api.received().split_off(before);
+        let mut read = calls
+            .iter()
+            .map(|(tool, arguments)| {
+                let request = match tool.as_str() {
+                    "search_candidates" => &arguments["params"],
+                    _ => arguments,
+                };
+                (
+                    tool.as_str(),
+                    request["scope"].as_str(),
+                    request["pattern"].as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        // The order in which the services are read says nothing about the answer.
+        read.sort_unstable();
+        assert_eq!(
+            read,
+            [
+                ("search_candidates", Some(scope), None),
+                ("search_retrieval", Some(scope), Some("beacon")),
+                ("search_retrieval", Some("local"), Some("lantern")),
+            ],
+            "{selected}"
+        );
+    }
+    assert_eq!(tools(&local), Vec::<String>::new());
+    Ok(())
+}
+
+/// A context that names only a package names no worktree for the live files a search reads
+/// under it, in the context of the service and in the one of the call. A search of packages
+/// alone reads no file and needs none.
+#[tokio::test]
+async fn a_search_under_a_package_names_its_worktree_unless_it_reads_packages_alone() -> TestResult
+{
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    with_second_worktree(primary.path())?;
+    with_second_worktree(registered.path())?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let package = "package=pkg:cargo/serde@1.0.228";
+
+    for (owner, upstream) in [("", &local), ("&project=api", &api)] {
+        for (call, own) in [
+            (
+                format!("worktree=agent-a{owner}"),
+                format!(":context '{package}';"),
+            ),
+            (format!("{package}{owner}"), String::new()),
+        ] {
+            let search = |scope: &str| {
+                selected_search(&call, &[&format!(":pattern 'beacon'; {scope} {own}")])
+            };
+            for scope in ["", ":scope 'local';", ":scope 'all';"] {
+                let refusal = proxy
+                    .query_forward(&search(scope)?)
+                    .await
+                    .err()
+                    .ok_or("live files of an unnamed worktree are refused")?;
+                assert_eq!(
+                    refusal.slug().as_str(),
+                    "rift.server.context_required",
+                    "{call} {own} {scope}"
+                );
+            }
+            let before = tools(upstream).len();
+            proxy.query_forward(&search(":scope 'global';")?).await??;
+            assert_eq!(tools(upstream).len(), before + 1, "{call} {own}");
+        }
+        assert_eq!(tools(upstream).len(), 2, "{owner}");
+    }
+    Ok(())
+}
+
+/// A query without a service under only a package names its worktree when it reads the
+/// project, as a list of symbols and a walk to callers do. One that follows a symbol of the
+/// package outwards reads the release and needs none.
+#[tokio::test]
+async fn a_query_under_a_package_names_its_worktree_when_it_reads_the_project() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    with_second_worktree(primary.path())?;
+    with_second_worktree(registered.path())?;
+    let (local, _local) = connect_recording_upstream(&proxy).await?;
+    let (api, _api) = connect_recording_upstream(&proxy.backends["api"]).await?;
+    let package = "package=pkg:cargo/serde@1.0.228";
+    let symbol = "<rift://symbol/rust/serde#beacon>";
+
+    for (owner, upstream) in [("", &local), ("&project=api", &api)] {
+        let search = |worktree: &str, statement: &str| -> TestResult<CallToolRequestParams> {
+            let context = format!("{worktree}{package}{owner}");
+            let arguments = json!({"query": statement, "context": context});
+            Ok(CallToolRequestParams::new("search")
+                .with_arguments(serde_json::from_value(arguments)?))
+        };
+        let listed = "SELECT ?symbol { ?symbol a :Symbol }";
+        for statement in [
+            listed.to_owned(),
+            "SELECT ?from ?to { ?from :calls+ ?to }".to_owned(),
+            format!("SELECT ?from {{ ?from :calls {symbol} }}"),
+        ] {
+            let refusal = proxy
+                .query_forward(&search("", &statement)?)
+                .await
+                .err()
+                .ok_or("a query of an unnamed worktree is refused")?;
+            assert_eq!(
+                refusal.slug().as_str(),
+                "rift.server.context_required",
+                "{statement}"
+            );
+            assert!(refusal.to_string().contains("agent-a"), "{refusal}");
+        }
+        assert_eq!(tools(upstream), Vec::<String>::new(), "{owner}");
+
+        let outwards = format!("SELECT ?to {{ {symbol} :calls ?to }}");
+        proxy.query_forward(&search("", &outwards)?).await??;
+        let named = search("worktree=.&", listed)?;
+        proxy.query_forward(&named).await??;
+        assert_eq!(tools(upstream), ["search", "search"], "{owner}");
+    }
     Ok(())
 }
 
@@ -805,7 +1224,7 @@ async fn test_combined_query_pages_read_the_context_they_name() -> TestResult {
     );
     let second = result(
         proxy
-            .query_forward(&paged(2, Some("worktree=agent-a"))?)
+            .query_forward(&paged(1, Some("worktree=agent-a"))?)
             .await??,
     )?;
     assert_eq!(
@@ -937,10 +1356,44 @@ fn query_retention_uses_configured_bytes_and_preserves_views_on_refusal() {
     assert!(store.retained(&retained_answer(0, 4).key, now).is_some());
     store.retain(retained_answer(2, 4), limits, now);
     assert!(store.retained(&retained_answer(1, 4).key, now).is_none());
-    store.retain(retained_answer(3, 73), limits, now);
+    assert!(!store.retain(retained_answer(3, 73), limits, now));
     assert!(store.retained(&retained_answer(0, 4).key, now).is_some());
     assert!(store.retained(&retained_answer(2, 4).key, now).is_some());
     assert!(store.retained(&retained_answer(3, 73).key, now).is_none());
+}
+
+/// An answer over the byte bound is refused when it has a later page, which nothing could
+/// answer, and stands when its one page is all of it.
+#[test]
+fn an_answer_too_large_to_keep_is_refused_only_with_later_pages() {
+    let store = super::QueryRoutes::default();
+    let limits = rift_server::RetainedViewLimits::new(2, 72);
+    let page = |total| {
+        rift_protocol::query::QueryReadResult::Results(Box::new(QueryResult {
+            context: None,
+            answer: rift_protocol::query::QueryAnswer::Bindings {
+                variables: Vec::new(),
+                bindings: Vec::new(),
+            },
+            view: None,
+            revision: None,
+            pagination: Some(rift_protocol::read::Pagination::new(1, 10, total)),
+            warnings: Vec::new(),
+        }))
+    };
+    let refused = store
+        .keep(&page(11), retained_answer(0, 73), limits)
+        .expect_err("the second page has no answer to read");
+    assert!(
+        refused.to_string().contains("too large to page"),
+        "{refused}"
+    );
+    assert!(
+        store
+            .keep(&page(10), retained_answer(0, 73), limits)
+            .is_ok()
+    );
+    assert!(store.keep(&page(11), retained_answer(0, 4), limits).is_ok());
 }
 
 #[test]
@@ -974,8 +1427,58 @@ async fn proxy_retention_uses_the_primary_project_configuration() -> TestResult 
     Ok(())
 }
 
+/// While both answers have a place, a query between two pages of another takes none of its
+/// rows.
 #[tokio::test]
-async fn combined_query_reads_each_page_after_another_query() -> TestResult {
+async fn combined_query_reads_a_later_page_after_another_query() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    std::fs::write(
+        primary.path().join("rift.toml"),
+        "[search]\ndefault_scope = 'all'\n[search.query]\nretained_views = 2\nretained_size = '1mb'\n",
+    )?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let revised = |digit: &str| RecordingUpstream {
+        revision: Some(format!("{}.1", digit.repeat(16))),
+        symbol: Some(format!("rift://symbol/rust/app#beacon_{digit}")),
+        ..RecordingUpstream::default()
+    };
+    let (_local, _local_connection) = connect_upstream(&proxy, revised("a")).await?;
+    let (_api, _api_connection) = connect_upstream(&proxy.backends["api"], revised("b")).await?;
+    let result = |response: CallToolResponse| -> TestResult<QueryResult> {
+        let CallToolResponse::Complete(answer) = response else {
+            return Err("the query answers a complete result".into());
+        };
+        tool_page(answer.structured_content.ok_or("typed query result")?, 1)
+    };
+    let mut query = pattern_search("")?;
+    query
+        .arguments
+        .get_or_insert_default()
+        .insert("max_results".to_owned(), json!(1));
+    let mut other = query.clone();
+    let arguments = other.arguments.get_or_insert_default();
+    let statement = format!(
+        "{} ORDER BY ?symbol",
+        arguments["query"].as_str().ok_or("statement")?
+    );
+    arguments.insert("query".to_owned(), json!(statement));
+
+    let first = result(proxy.query_forward(&query).await??)?;
+    result(proxy.query_forward(&other).await??)?;
+    query
+        .arguments
+        .get_or_insert_default()
+        .insert("page".to_owned(), json!(2));
+    let second = result(proxy.query_forward(&query).await??)?;
+    let pagination = second.pagination.ok_or("second page pagination")?;
+    assert_eq!((pagination.page, pagination.pages), (2, 2));
+    assert_ne!(first.answer, second.answer, "pages partition the answer");
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_query_refuses_a_later_page_of_a_released_answer() -> TestResult {
     let primary = tempfile::tempdir()?;
     let registered = tempfile::tempdir()?;
     std::fs::write(
@@ -1005,9 +1508,20 @@ async fn combined_query_reads_each_page_after_another_query() -> TestResult {
     assert_eq!(binding_count(proxy.query_forward(&other).await??)?, 1);
     let arguments = first.arguments.get_or_insert_default();
     arguments.insert("page".to_owned(), json!(2));
-    assert_eq!(binding_count(proxy.query_forward(&first).await??)?, 1);
-    assert_eq!(tools(&local), ["search_retrieval"; 3]);
-    assert_eq!(tools(&api), ["search_retrieval"; 3]);
+    let refused = proxy
+        .query_forward(&first)
+        .await
+        .expect_err("another answer took the only place");
+    assert!(
+        refused.to_string().contains("read page 1 again"),
+        "{refused}"
+    );
+    let arguments = first.arguments.get_or_insert_default();
+    arguments.insert("page".to_owned(), json!(9));
+    let past = proxy.query_forward(&first).await??;
+    assert_eq!(binding_count(past)?, 0, "a page past the last is empty");
+    assert_eq!(tools(&local), ["search_retrieval"; 4]);
+    assert_eq!(tools(&api), ["search_retrieval"; 4]);
     Ok(())
 }
 
@@ -1086,5 +1600,70 @@ async fn combined_graph_retrieval_requires_matching_publications_including_empty
             }
         }
     }
+    Ok(())
+}
+
+/// A project refuses hits that do not fit one message. The combined search answers that
+/// refusal as it is, and has asked each project once.
+#[tokio::test]
+async fn a_project_whose_hits_do_not_fit_one_message_is_asked_once() -> TestResult {
+    let primary = tempfile::tempdir()?;
+    let registered = tempfile::tempdir()?;
+    let proxy = proxy_with_api(primary.path(), registered.path())?;
+    let upstream = |root: &Path, oversized| -> TestResult<RecordingUpstream> {
+        Ok(RecordingUpstream {
+            root: root.canonicalize()?.to_string_lossy().into_owned(),
+            oversized,
+            ..Default::default()
+        })
+    };
+    let (local, _local_connection) =
+        connect_upstream(&proxy, upstream(primary.path(), false)?).await?;
+    let (api, _api_connection) =
+        connect_upstream(&proxy.backends["api"], upstream(registered.path(), true)?).await?;
+    let statement = "SELECT ?hit { SERVICE :search { ?hit :query 'beacon'; :scope 'all' } }";
+    let request = CallToolRequestParams::new("search")
+        .with_arguments(serde_json::from_value(json!({"query": statement}))?);
+
+    let CallToolResponse::Complete(refused) = proxy.query_forward(&request).await?? else {
+        return Err("the search must complete".into());
+    };
+
+    let (error, identity) =
+        crate::output::completed_failure(&refused).ok_or("the project refuses its hits")?;
+    assert_eq!(
+        identity,
+        rift_error::errors::mcp::search_hits_too_large::SLUG.as_str()
+    );
+    assert!(error.message.contains(&api.root), "{}", error.message);
+    assert_eq!(tools(&local), ["search_candidates"]);
+    assert_eq!(tools(&api), ["search_candidates"]);
+    Ok(())
+}
+
+/// The combined answer of several projects stops with its request while it writes their hits.
+#[test]
+fn a_cancelled_query_writes_no_hits_of_its_producers() -> TestResult {
+    use rift_error::errors;
+    use rift_search::sparql::{GraphLimits, GraphQuery, QueryCancellation};
+
+    let limits = GraphLimits::default();
+    let query = GraphQuery::parse(
+        "SELECT ?hit { SERVICE :search { ?hit :pattern 'beacon' } }",
+        &limits,
+    )?;
+    let result: rift_protocol::read::SearchResult = serde_json::from_value(json!({
+        "results": [{"hit": {"target": "file", "size": 1}, "path": "a.rs"}],
+        "pagination": {"page": 1, "pages": 1, "max_results": 1, "total": 1},
+    }))?;
+    let selected = [Box::new(result)];
+    let cancellation = QueryCancellation::new();
+    let (dataset, _) = super::retrieval_dataset(&query, &selected, limits, &cancellation)?;
+    assert!(dataset.triple_count() > 0);
+
+    cancellation.cancel();
+    let error = super::retrieval_dataset(&query, &selected, limits, &cancellation)
+        .expect_err("nobody waits for the query");
+    assert_eq!(error.slug(), errors::search::query_cancelled::SLUG);
     Ok(())
 }

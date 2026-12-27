@@ -609,6 +609,68 @@ async fn a_package_target_gets_its_source_from_the_global_index() -> TestResult 
     Ok(())
 }
 
+/// Answers each of `queries` over a `load` that calls `helper` of the project and `beacon` of a
+/// package without an installed source, whose edges the global index does not offer.
+async fn answers_past_unoffered_edges(queries: &[&str]) -> TestResult<Vec<Value>> {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        edges: global_api::EdgeFixture::Unavailable,
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n",
+        fixture.endpoint
+    );
+    let [manifest, lock, _] = DEMO_FILES;
+    let source = "pub fn load() { helper(); demo::beacon(); }\npub fn helper() {}\n";
+    let files = [manifest, lock, ("src/lib.rs", source)];
+    let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
+    captured_seed(&client, "load", "src/lib.rs").await?;
+    let mut answers = Vec::new();
+    for query in queries {
+        answers.push(answer(&client, query).await?);
+    }
+    client.cancel().await?;
+    task.await?;
+    Ok(answers)
+}
+
+#[tokio::test]
+async fn a_walk_keeps_its_project_rows_past_edges_the_index_does_not_offer() -> TestResult {
+    let answers = answers_past_unoffered_edges(&[
+        "SELECT ?to { <rift://symbol/rust/fixture#load> :calls+ ?to }",
+    ])
+    .await?;
+    assert_eq!(
+        targets(&answers[0])?,
+        BTreeSet::from([
+            "rift://symbol/rust/demo#beacon".to_owned(),
+            "rift://symbol/rust/fixture#helper".to_owned(),
+        ]),
+        "{answers:?}"
+    );
+    Ok(())
+}
+
+/// Without a row nothing was found. A count and an `ASK` state something about every edge, so
+/// neither is answered from the edges that are left.
+#[tokio::test]
+async fn a_walk_without_a_row_past_unoffered_edges_finds_no_results() -> TestResult {
+    let answers = answers_past_unoffered_edges(&[
+        "SELECT ?to { <rift://symbol/rust/fixture#load> :calls/:calls ?to }",
+        "SELECT (COUNT(?to) AS ?count) { <rift://symbol/rust/fixture#load> :calls+ ?to }",
+        "ASK { <rift://symbol/rust/fixture#load> :calls/:calls ?to }",
+    ])
+    .await?;
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    for answer in &answers {
+        assert_eq!(answer["outcome"], "unavailable", "{answer}");
+        assert_eq!(answer["reason"], "no_results_found", "{answer}");
+    }
+    Ok(())
+}
+
 /// The structured answer of one `symbols` read of the standard library address.
 async fn standard_symbols(client: &Client) -> TestResult<Value> {
     symbols_of(client, json!({ "symbol": STD_READ })).await
@@ -1547,6 +1609,76 @@ async fn every_read_of_a_project_symbol_answers_while_the_global_index_is_down()
         .filter(|body| body.to_string().contains("rift://symbol/python/app"))
         .collect::<Vec<_>>();
     assert!(named.is_empty(), "{named:?}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// A worktree whose `.venv` links to the environment of the main checkout keeps the edges
+/// the engine finds into the packages installed there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_call_into_a_package_of_a_linked_environment_keeps_its_edge() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+        problem: Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+        ..global_api::FixtureOptions::default()
+    })
+    .await?;
+    let configuration = format!(
+        "[source]\nexclude = ['.venv/**']\n[languages.python.lsp]\nembedded = 'ty'\n\
+         [global]\nendpoint = \"{}\"\n",
+        fixture.endpoint
+    );
+    let shared = tempfile::tempdir()?;
+    let environment = shared.path().join("environment");
+    let (_directory, client, task) = workspace_client::served_prepared_workspace(
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting>=1']\n",
+            ),
+            ("uv.lock", &python_lock("")),
+            (
+                ".venv/pyvenv.cfg",
+                "home = /usr/bin\nversion_info = 3.12.4\n",
+            ),
+            (
+                ".venv/lib/python3.12/site-packages/greeting/__init__.py",
+                "",
+            ),
+            (
+                ".venv/lib/python3.12/site-packages/greeting/core.py",
+                "def greet():\n    return None\n",
+            ),
+            (
+                ".venv/lib/python3.12/site-packages/greeting-1.0.0.dist-info/RECORD",
+                "greeting/__init__.py,,\ngreeting/core.py,,\ngreeting-1.0.0.dist-info/RECORD,,\n",
+            ),
+            (
+                "app.py",
+                "from greeting.core import greet\n\n\ndef hello():\n    greet()\n",
+            ),
+        ],
+        Some(configuration),
+        |root| {
+            let written = root.join(".venv");
+            std::fs::rename(&written, &environment).expect("the environment moves out");
+            std::os::unix::fs::symlink(&environment, &written).expect("the environment is linked");
+        },
+    )
+    .await?;
+    let hello = captured_seed(&client, "hello", "app.py").await?;
+    let query = "SELECT ?from ?to { ?from :calls ?to . ?edge a :Edge; :from ?from; :to ?to; \
+                 :kinds :calls; :provider 'engine' }";
+    let answered = workspace_client::call_retrying_acceptance(
+        &client,
+        workspace_client::tool_request("search", &json!({"query": query})),
+    )
+    .await?
+    .to_string();
+    for end in [hello.as_str(), "rift://symbol/python/greeting/core#greet"] {
+        assert!(answered.contains(end), "{end}: {answered}");
+    }
     client.cancel().await?;
     task.await?;
     Ok(())

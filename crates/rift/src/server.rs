@@ -21,10 +21,10 @@ use std::time::Duration;
 use crate::style::{Format, Glyph, Output, OutputStyle, Report, StatusLine, Stream};
 use rift_error::{ErrorContext, RiftError, errors};
 use rift_mcp::{
-    PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, ServerPresence,
+    ExitedServer, PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX, ServerPresence,
     SpawnPollOutcome, SpawnedServer, StaleReason, StartSpawns, StartedServer, StopRequestFailure,
     TokenCheck, WorkspaceStorage, probe, read_serving, serve_elected_with_storage,
-    spawn_detached_server,
+    spawn_detached_server, spawn_replacement_server,
 };
 use rift_protocol::lock::{SERVER_LOCK_FILE_NAME, ServerLock};
 use rift_tracing::{
@@ -134,6 +134,9 @@ pub(super) enum ServerCommand {
             requires_if("skip", "foreground")
         )]
         auth: AuthMode,
+        /// Replace a server that restarts itself: end again when a stop was asked meanwhile.
+        #[arg(long, hide = true, requires = "foreground")]
+        replacement: bool,
     },
     /// Stop this workspace's server.
     Stop,
@@ -586,7 +589,11 @@ pub(super) async fn run(
 ) -> Result<Option<ServerOutcome>, RiftError> {
     let root = Path::new(".");
     match command {
-        ServerCommand::Start { foreground, auth } => match start_mode(foreground) {
+        ServerCommand::Start {
+            foreground,
+            auth,
+            replacement,
+        } => match start_mode(foreground) {
             StartMode::Detached => {
                 let _spinner = output.spinner(&starting_line());
                 start_detached(root, STOP_POLL_ATTEMPT_COUNT)
@@ -600,11 +607,12 @@ pub(super) async fn run(
                 token_check(auth),
                 export,
                 output,
+                replacement,
             )
             .await
             .map(|()| None),
         },
-        ServerCommand::Stop => stop(root, STOP_POLL_ATTEMPT_COUNT).await.map(Some),
+        ServerCommand::Stop => stop_for_good(root).await.map(Some),
         ServerCommand::Restart => restart(root, output).await.map(Some),
         ServerCommand::List => {
             let listing = list::list(std::env::home_dir().as_deref()).await;
@@ -775,7 +783,11 @@ async fn start_detached(root: &Path, stop_attempt_count: u32) -> Result<ServerOu
     // Remember them so the wait below never answers with the old document
     // read in the instant the child already holds the election.
     let stale_bytes = std::fs::read(rift_mcp::document_path(root)).ok();
-    let mut spawns = StartSpawns::default();
+    let mut spawns = if holder_building {
+        StartSpawns::behind_holder()
+    } else {
+        StartSpawns::default()
+    };
     if !holder_building {
         spawns
             .spawn(|| spawn_detached_server(root))
@@ -818,6 +830,19 @@ impl ChildWatch for SpawnedServer {
     }
 }
 
+/// The failure of a start whose server exited before it served: what the server reported, or
+/// where to read about it when its stderr names no failure.
+fn start_failure(exited: ExitedServer) -> RiftError {
+    let ExitedServer { pid, reported } = exited;
+    match reported {
+        Some(reported) => errors::cli::server_start_refused()
+            .pid(pid)
+            .reported(reported)
+            .error(),
+        None => errors::cli::server_start_exited().pid(pid).error(),
+    }
+}
+
 /// Polls until the workspace serves, bounded by `attempt_count` probes and by
 /// the [`poll_window`] they span.
 ///
@@ -846,7 +871,7 @@ async fn await_serving<Spawned>(
     launch: impl FnMut() -> io::Result<Spawned>,
 ) -> Result<ServerOutcome, RiftError>
 where
-    Spawned: ChildWatch + StartedServer<Failure = u32>,
+    Spawned: ChildWatch + StartedServer<Failure = ExitedServer>,
 {
     await_serving_with_probe(root, attempt_count, stale_bytes, spawns, launch, |root| {
         std::future::ready(probe(root))
@@ -863,7 +888,7 @@ async fn await_serving_with_probe<Spawned, Observation>(
     mut observe: impl FnMut(&Path) -> Observation,
 ) -> Result<ServerOutcome, RiftError>
 where
-    Spawned: ChildWatch + StartedServer<Failure = u32>,
+    Spawned: ChildWatch + StartedServer<Failure = ExitedServer>,
     Observation: std::future::Future<Output = ServerPresence>,
 {
     let state = rift_mcp::repository::serving_state_directory(root);
@@ -889,9 +914,7 @@ where
                     pid: lock.pid,
                 });
             }
-            SpawnPollOutcome::Failed(pid) => {
-                return errors::cli::server_start_exited().pid(pid).fail();
-            }
+            SpawnPollOutcome::Failed(exited) => return Err(start_failure(exited)),
             SpawnPollOutcome::ElectionUnheld => spawns.spawn(&mut launch).map_err(|source| {
                 errors::cli::server_spawn_failed()
                     .operation("spawn detached server")
@@ -1168,6 +1191,7 @@ async fn serve_foreground(
     check: TokenCheck,
     export: rift_tracing::OtlpExport,
     output: &Output,
+    replacement: bool,
 ) -> Result<(), RiftError> {
     // A detached server's panic reaches its stderr file at best; the hook
     // records it through the same lane every other diagnostic takes.
@@ -1230,6 +1254,16 @@ async fn serve_foreground(
             return foreground_refused(root, error).fail();
         }
     };
+    let state_directory = rift_mcp::repository::serving_state_directory(&replacement_root);
+    if replacement {
+        // A stop asked while neither the replaced server nor this one held the election left
+        // its mark. Read after the claim: a later stop finds this server and stops it itself.
+        if rift_mcp::stop_marked(&state_directory) {
+            shutdown.cancel();
+        }
+    } else {
+        rift_mcp::clear_stop_mark(&state_directory);
+    }
     // Listed before it says so: whoever reads Listening finds it in `rift server list`.
     let registered = register_serving(root, repository);
     output.report(
@@ -1264,7 +1298,7 @@ async fn serve_foreground(
     // that arrives during the later stages: the listener runs until this decision.
     stop_signals.abort();
     let _ = stop_signals.await;
-    if restart && !signalled.is_cancelled() {
+    if restart && !signalled.is_cancelled() && !rift_mcp::stop_marked(&state_directory) {
         start_replacement(&replacement_root);
     }
     stopped.and(search).and(logs)
@@ -1274,7 +1308,7 @@ async fn serve_foreground(
 /// setting the server reads when it starts. The new server is detached, so it outlives this
 /// process, and retries its claim while this process still holds the retired election.
 fn start_replacement(root: &Path) {
-    if let Err(error) = spawn_detached_server(root) {
+    if let Err(error) = spawn_replacement_server(root) {
         rift_tracing::error!(
             component = "mcp",
             operation = "server.restart",
@@ -1584,6 +1618,19 @@ fn foreground_refused(root: &Path, error: RiftError) -> RiftError {
             .error();
     }
     error
+}
+
+/// Runs [`stop`] for a server nobody wants to come back: also a server that restarts itself
+/// at this moment, for an edit of `rift.toml`, stays stopped.
+async fn stop_for_good(root: &Path) -> Result<ServerOutcome, RiftError> {
+    let state_directory = rift_mcp::repository::serving_state_directory(root);
+    // Marked before the stop probes, as `mark_stop` asks.
+    let mark = rift_mcp::mark_stop(&state_directory);
+    let stopped = stop(root, STOP_POLL_ATTEMPT_COUNT).await?;
+    // A stop that failed or was interrupted leaves no mark: its server runs on, and restarts
+    // itself as before.
+    mark.finish();
+    Ok(stopped)
 }
 
 /// Stops the serving server, treating a workspace without one as done.
@@ -2389,7 +2436,7 @@ mod tests {
         token_check,
     };
     use rift_error::errors;
-    use rift_mcp::{START_SPAWN_COUNT_MAX, StartExit};
+    use rift_mcp::{ExitedServer, START_SPAWN_COUNT_MAX, StartExit};
     use rift_protocol::lock::{ProductIdentity, ServerLock, ServerLockViolation};
     use rift_tracing::{
         LOG_BATCH_RECORDS_MAX, LOG_LEVELS, LOG_PAGE_RECORDS_MAX, LogRecord, LogStore,
@@ -2675,9 +2722,9 @@ mod tests {
     }
 
     impl StartedServer for FakeChild {
-        type Failure = u32;
+        type Failure = ExitedServer;
 
-        fn observed_exit(&mut self) -> Option<StartExit<u32>> {
+        fn observed_exit(&mut self) -> Option<StartExit<ExitedServer>> {
             if self.running {
                 return None;
             }
@@ -2685,7 +2732,10 @@ mod tests {
                 FakeExit::LostElection => StartExit::LostElection {
                     stderr: String::new(),
                 },
-                FakeExit::Failed => StartExit::Failed(self.pid),
+                FakeExit::Failed => StartExit::Failed(ExitedServer {
+                    pid: self.pid,
+                    reported: None,
+                }),
             })
         }
     }
@@ -3194,6 +3244,13 @@ mod tests {
             (
                 errors::cli::server_start_exited().pid(7).error(),
                 "rift.cli.server_start_exited",
+            ),
+            (
+                errors::cli::server_start_refused()
+                    .pid(7)
+                    .reported("port 6 is in use")
+                    .error(),
+                "rift.cli.server_start_refused",
             ),
             (
                 errors::cli::server_start_timed_out()

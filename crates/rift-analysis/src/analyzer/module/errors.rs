@@ -44,7 +44,8 @@ pub(super) fn invalid_declarations(
     }
     // Retained facts release syntax elements. Validate only malformed captured files,
     // under the same bounds, including declarations with zero-width missing tokens.
-    // The facts keep the answer, so a held file is parsed again once, not on every build.
+    // The facts keep the answer of their analysis. Facts from storage and copies of facts
+    // parse the file again once, not on every build.
     file.syntax
         .invalid_declarations(file.syntax_source(), limits)
 }

@@ -1,12 +1,17 @@
 //! Compact syntax evidence for source-based name resolution.
 
+mod body_shift;
 mod call_positions;
 mod heritage_edges;
 mod javascript;
 mod python_edges;
 mod rust;
+
+pub(crate) use body_shift::{BodyShift, text as text_at};
 pub use call_positions::{StaticCallLookup, StaticCallMatch};
 pub use heritage_edges::HeritageEdge;
+pub(crate) use javascript::keeps_documentation;
+pub(crate) use rust::holds_binding_macro;
 
 use rift_core::ReferenceRole;
 use rift_error::{RiftError, errors};
@@ -507,7 +512,7 @@ impl StaticConditionalItem {
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
             range: shift.range(self.range)?,
-            attribute: shift.range(self.attribute)?,
+            attribute: shift.text(self.attribute)?,
         })
     }
 }
@@ -517,7 +522,7 @@ impl StaticInherentImpl {
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
             range: shift.range(self.range)?,
-            type_path: shift.range(self.type_path)?,
+            type_path: shift.text(self.type_path)?,
         })
     }
 }
@@ -530,16 +535,29 @@ impl StaticRustUse {
             path: self
                 .path
                 .iter()
-                .map(|range| shift.range(*range))
+                .map(|range| shift.text(*range))
                 .collect::<Option<Vec<_>>>()?,
             scope: shift.scope(self.scope)?,
             glob: self.glob,
-            visibility: shift.optional(self.visibility)?,
+            visibility: match self.visibility {
+                Some(range) => Some(shift.text(range)?),
+                None => None,
+            },
         })
     }
 }
 
 impl StaticRustMacroBarrier {
+    /// Whether this is an item or a statement of a block that lies in `body`, whose expansion
+    /// can write anything into that block, such as a macro call.
+    fn is_block_expansion(&self, body: ByteRange) -> bool {
+        self.block
+            && self.expands
+            && self.prelude == RustPreludeMacros::NONE
+            && body.encloses(self.item)
+            && matches!(self.scope, crate::document::ScopeRange::Inner(scope) if body.encloses(scope))
+    }
+
     /// The row moved through `shift`, or `None` when an end lies inside the edit.
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
@@ -554,7 +572,7 @@ impl StaticRustMacroDefinition {
     /// The row moved through `shift`, or `None` when an end lies inside the edit.
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
-            name: shift.range(self.name)?,
+            name: shift.text(self.name)?,
             item: shift.range(self.item)?,
             scope: shift.scope(self.scope)?,
         })
@@ -586,7 +604,7 @@ impl StaticBinding {
     /// The row moved through `shift`, or `None` when a position lies inside the edit.
     fn shifted(&self, shift: crate::EditShift) -> Option<Self> {
         Some(Self {
-            name: shift.range(self.name)?,
+            name: shift.text(self.name)?,
             scope: shift.range(self.scope)?,
             available_from: shift.position(self.available_from)?,
             kind: self.kind.shifted(shift)?,
@@ -670,7 +688,7 @@ impl StaticBindingKind {
             },
             Self::RustUse { path } => Self::RustUse { path: range(path)? },
             Self::RustExternCrate { crate_name } => Self::RustExternCrate {
-                crate_name: range(crate_name)?,
+                crate_name: shift.text(crate_name)?,
             },
             Self::RustReceiver { type_path } => Self::RustReceiver {
                 type_path: range(type_path)?,
@@ -958,7 +976,8 @@ pub struct StaticFactsParts {
     /// after later statements of the enclosing scope.
     pub expression_scopes: Vec<ByteRange>,
     /// Python scopes and the parts of each that the enclosing scope evaluates. Includes
-    /// function defaults evaluated outside the type parameter scope.
+    /// function defaults evaluated outside the type parameter scope, and for a loop its
+    /// iterable and its `else`, which run once.
     pub evaluated_outside: Vec<(ByteRange, ByteRange)>,
     /// Python names deleted in a function, with the function and the block that deletes them.
     pub python_deletions: Vec<PythonDeletion>,
@@ -978,9 +997,100 @@ pub struct StaticFactsParts {
     pub python_keyword_arguments: Vec<(ByteRange, ByteRange)>,
     /// Python names checked for a non-`None` value and the bodies the checks admit.
     pub non_none_guards: Vec<(ByteRange, ByteRange)>,
+    /// Python `isinstance` checks of a plain name.
+    pub class_checks: Vec<PythonClassCheck>,
     /// Rust calls with a closure argument and the range of every argument in order, which
     /// relate the closure's parameters to the callee's declared parameters.
     pub closure_calls: Vec<(ByteRange, Vec<ByteRange>)>,
+}
+
+crate::extract::row_lists! {
+    StaticFactsParts {
+        commonjs_writes,
+        skippable,
+        typescript_module_imports,
+        javascript_dynamic_imports,
+        references,
+        javascript_documented_types,
+        members,
+        member_aliases,
+        declared_types,
+        type_signatures,
+        parameters,
+        callback_pattern_parameters,
+        function_types,
+        return_types,
+        function_contexts,
+        member_callbacks,
+        member_type_shapes,
+        declared_returns,
+        destructured,
+        call_object_selectors,
+        function_values,
+        javascript_wrapped_arrow_bodies,
+        function_scopes,
+        static_blocks,
+        heritage_edges,
+        calls,
+        bindings,
+        reexports,
+        assignments,
+        assigned_calls,
+        assigned_objects,
+        function_writes,
+        member_copies,
+        element_types,
+        element_returns,
+        object_members,
+        body_members,
+        typescript_union_branches,
+        returned_objects,
+        plain_return_objects,
+        returned_branch_objects,
+        spread_values,
+        constructed_members,
+        valueless_fields,
+        unsupported_bindings,
+        rust_uses,
+        rust_value_reads,
+        rust_argument_value_reads,
+        rust_generic_references,
+        rust_crate_paths,
+        rust_crate_visibility,
+        rust_parent_module_references,
+        rust_local_values,
+        rust_local_types,
+        rust_field_sites,
+        rust_root_macro_calls,
+        rust_textual_macro_calls,
+        rust_macro_definitions,
+        rust_macro_barriers,
+        rust_mutable_locals,
+        inherent_impls,
+        conditional_items,
+        receiver_arguments,
+        loops,
+        expression_scopes,
+        evaluated_outside,
+        python_deletions,
+        python_local_reads,
+        python_captured_local_reads,
+        python_receiver_reads,
+        python_variadic_reads,
+        python_comprehension_reads,
+        python_initializers,
+        python_keyword_arguments,
+        non_none_guards,
+        class_checks,
+        closure_calls,
+    } values {
+        javascript_module_syntax,
+        javascript_module_statement,
+        commonjs_export,
+        commonjs_expression_export,
+        rust_crate_prelude,
+        rust_file_prelude,
+    }
 }
 
 /// Calls and binding evidence retained after the syntax tree is released.
@@ -1014,6 +1124,17 @@ pub struct PythonDeletion {
     pub function: ByteRange,
     /// The block that contains the statement.
     pub block: ByteRange,
+}
+
+/// A Python `isinstance` check and a part of the source that runs only when it found the class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PythonClassCheck {
+    /// The checked name.
+    pub name: ByteRange,
+    /// The class it is checked for.
+    pub annotation: ByteRange,
+    /// The part that runs only when the name held the class.
+    pub holds: ByteRange,
 }
 
 impl StaticFacts {
@@ -1498,6 +1619,11 @@ impl StaticFacts {
     /// source for each side, are left out on both sides unless named `std`: the pass reads
     /// a binding row by its `RustUse`, `RustExternCrate` or `RustTypeParameter` kind, and
     /// otherwise only to ask whether it binds `std` (`Scope::new` in `rust/macros.rs`).
+    /// So are the mutable locals inside it: the pass numbers them for a package release
+    /// (`LocalComponents` in `rust.rs`), and beside it only the references of the file itself
+    /// read them. And so are the macro barriers whose expansion can write only into a block of
+    /// it: the pass reads a barrier of a block by the prelude macros that name it alone
+    /// (`shadowed_scopes` in `rust.rs`), and these have none.
     pub(crate) fn rust_namespace_rows_shift(
         &self,
         new: &Self,
@@ -1505,13 +1631,22 @@ impl StaticFacts {
         (old_source, old_body): (&str, ByteRange),
         (new_source, new_body): (&str, ByteRange),
     ) -> bool {
-        fn rows<T: PartialEq>(old: &[T], new: &[T], map: impl Fn(&T) -> Option<T>) -> bool {
+        fn rows<T: PartialEq>(
+            old: &[T],
+            new: &[T],
+            shift: crate::EditShift,
+            map: impl Fn(&T, crate::EditShift) -> Option<T>,
+        ) -> bool {
             old.len() == new.len()
                 && old
                     .iter()
                     .zip(new)
-                    .all(|(old, new)| map(old).as_ref() == Some(new))
+                    .all(|(old, new)| shift.reads(|shift| map(old, shift).as_ref() == Some(new)))
         }
+        let outside = |locals: &[ByteRange], body: ByteRange| {
+            let locals = locals.iter().filter(|local| !body.encloses(**local));
+            locals.copied().collect::<Vec<_>>()
+        };
         let bindings = || {
             fn kept<'a>(
                 facts: &'a StaticFacts,
@@ -1529,36 +1664,122 @@ impl StaticFacts {
                 kept(new, new_source, new_body),
             );
             old.len() == new.len()
-                && old
-                    .iter()
-                    .zip(&new)
-                    .all(|(old, new)| old.shifted(shift).as_ref() == Some(*new))
+                && old.iter().zip(&new).all(|(old, new)| {
+                    shift.reads(|shift| old.shifted(shift).as_ref() == Some(*new))
+                })
+        };
+        let barriers = |facts: &Self, body: ByteRange| {
+            let barriers = facts.rust_macro_barriers().iter().copied();
+            let kept = barriers.filter(|barrier| !barrier.is_block_expansion(body));
+            kept.collect::<Vec<_>>()
         };
         self.rust_crate_prelude() == new.rust_crate_prelude()
             && self.rust_file_prelude() == new.rust_file_prelude()
-            && rows(self.rust_uses(), new.rust_uses(), |row| row.shifted(shift))
             && rows(
-                self.rust_macro_barriers(),
-                new.rust_macro_barriers(),
-                |row| row.shifted(shift),
+                self.rust_uses(),
+                new.rust_uses(),
+                shift,
+                StaticRustUse::shifted,
+            )
+            && rows(
+                &barriers(self, old_body),
+                &barriers(new, new_body),
+                shift,
+                StaticRustMacroBarrier::shifted,
             )
             && rows(
                 self.rust_macro_definitions(),
                 new.rust_macro_definitions(),
-                |row| row.shifted(shift),
+                shift,
+                StaticRustMacroDefinition::shifted,
             )
             && bindings()
-            && rows(self.conditional_items(), new.conditional_items(), |row| {
-                row.shifted(shift)
-            })
-            && rows(self.inherent_impls(), new.inherent_impls(), |row| {
-                row.shifted(shift)
-            })
             && rows(
-                self.rust_mutable_locals(),
-                new.rust_mutable_locals(),
-                |row| shift.range(*row),
+                self.conditional_items(),
+                new.conditional_items(),
+                shift,
+                StaticConditionalItem::shifted,
             )
+            && rows(
+                self.inherent_impls(),
+                new.inherent_impls(),
+                shift,
+                StaticInherentImpl::shifted,
+            )
+            && rows(
+                &outside(self.rust_mutable_locals(), old_body),
+                &outside(new.rust_mutable_locals(), new_body),
+                shift,
+                |row, shift| shift.range(*row),
+            )
+    }
+
+    /// Whether a type path written outside the edit finds in `new` the names it finds here:
+    /// every `use` item, every binding of a type or a crate, and every scope with a binding of
+    /// another shape lies where `shift` puts it. Those whose scope lies inside the edit are
+    /// left out on both sides, as no path outside it reads them. No type path reads the macro
+    /// barriers, so a derived or another attribute on a new item changes nothing here.
+    pub(crate) fn rust_type_names_shift(&self, new: &Self, shift: crate::EditShift) -> bool {
+        fn moved<'rows, T: PartialEq + 'rows>(
+            old: impl Iterator<Item = &'rows T>,
+            mut new: impl Iterator<Item = &'rows T>,
+            shift: crate::EditShift,
+            map: impl Fn(&T, crate::EditShift) -> Option<T>,
+        ) -> bool {
+            for old in old {
+                let is_kept = new
+                    .next()
+                    .is_some_and(|new| shift.reads(|shift| map(old, shift).as_ref() == Some(new)));
+                if !is_kept {
+                    return false;
+                }
+            }
+            new.next().is_none()
+        }
+        fn uses(facts: &StaticFacts, inside: ByteRange) -> impl Iterator<Item = &StaticRustUse> {
+            let uses = facts.rust_uses().iter();
+            uses.filter(move |item| {
+                !matches!(item.scope, crate::document::ScopeRange::Inner(scope)
+                    if inside.encloses(scope))
+            })
+        }
+        fn bindings(
+            facts: &StaticFacts,
+            inside: ByteRange,
+        ) -> impl Iterator<Item = &StaticBinding> {
+            let bindings = facts.bindings().iter();
+            bindings.filter(move |binding| {
+                let is_read = matches!(
+                    binding.kind,
+                    StaticBindingKind::RustUse { .. }
+                        | StaticBindingKind::RustExternCrate { .. }
+                        | StaticBindingKind::RustTypeParameter
+                        | StaticBindingKind::RustBlockType
+                );
+                is_read && !inside.encloses(binding.scope)
+            })
+        }
+        fn unsupported(facts: &StaticFacts, inside: ByteRange) -> impl Iterator<Item = &ByteRange> {
+            let scopes = facts.unsupported_bindings().iter();
+            scopes.filter(move |scope| !inside.encloses(**scope))
+        }
+        let (gone, came) = (shift.old_inside(), shift.new_inside());
+        moved(
+            uses(self, gone),
+            uses(new, came),
+            shift,
+            StaticRustUse::shifted,
+        ) && moved(
+            bindings(self, gone),
+            bindings(new, came),
+            shift,
+            StaticBinding::shifted,
+        ) && moved(
+            unsupported(self, gone),
+            unsupported(new, came),
+            shift,
+            |scope, shift| shift.range(*scope),
+        )
     }
 
     /// Sorted `let mut` declarations that this file names as plain locals. They keep
@@ -1624,7 +1845,7 @@ impl StaticFacts {
         &self.0.expression_scopes
     }
 
-    /// Python scopes and the ranges evaluated in their enclosing scopes.
+    /// Python scopes and loops with the ranges evaluated once outside them.
     #[must_use]
     pub fn evaluated_outside(&self) -> &[(ByteRange, ByteRange)] {
         &self.0.evaluated_outside
@@ -1690,6 +1911,12 @@ impl StaticFacts {
         &self.0.non_none_guards
     }
 
+    /// Python `isinstance` checks of a plain name, one row for each part that relies on it.
+    #[must_use]
+    pub fn class_checks(&self) -> &[PythonClassCheck] {
+        &self.0.class_checks
+    }
+
     fn retained_call_bytes(&self) -> usize {
         vector_capacity(&self.0.calls).saturating_add(
             self.1
@@ -1714,6 +1941,18 @@ impl StaticFacts {
                 .javascript_documented_types
                 .windows(2)
                 .all(|pair| pair[0].end <= pair[1].start)
+    }
+
+    /// The memory behind the lists that single rows hold.
+    fn retained_nested_bytes(&self) -> usize {
+        let fields = self.python_initializers().iter();
+        let paths = self.rust_uses().iter();
+        let arguments = self.0.closure_calls.iter();
+        fields
+            .map(|row| vector_capacity(&row.fields))
+            .chain(paths.map(|row| vector_capacity(&row.path)))
+            .chain(arguments.map(|(_, arguments)| vector_capacity(arguments)))
+            .fold(0, usize::saturating_add)
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -1792,31 +2031,14 @@ impl StaticFacts {
             vector_capacity(&self.0.python_initializers),
             vector_capacity(&self.0.python_keyword_arguments),
             vector_capacity(&self.0.non_none_guards),
+            vector_capacity(&self.0.class_checks),
             vector_capacity(&self.0.commonjs_writes),
             vector_capacity(&self.0.skippable),
             vector_capacity(&self.0.closure_calls),
         ]
         .into_iter()
         .fold(0, usize::saturating_add)
-        .saturating_add(
-            self.python_initializers()
-                .iter()
-                .map(|row| vector_capacity(&row.fields))
-                .fold(0, usize::saturating_add),
-        )
-        .saturating_add(
-            self.rust_uses()
-                .iter()
-                .map(|row| vector_capacity(&row.path))
-                .fold(0, usize::saturating_add),
-        )
-        .saturating_add(
-            self.0
-                .closure_calls
-                .iter()
-                .map(|(_, arguments)| vector_capacity(arguments))
-                .fold(0, usize::saturating_add),
-        )
+        .saturating_add(self.retained_nested_bytes())
     }
 
     fn validate_counts(&self, limits: &SyntaxLimits) -> Result<(), RiftError> {
@@ -1896,6 +2118,7 @@ impl StaticFacts {
             self.python_initializers().len(),
             self.python_keyword_arguments().len(),
             self.non_none_guards().len(),
+            self.class_checks().len(),
             self.commonjs_writes().len(),
             self.skippable().len(),
             self.closure_calls().len(),
@@ -2358,6 +2581,12 @@ impl StaticFacts {
                 .non_none_guards()
                 .iter()
                 .all(|(name, body)| valid(*name) && valid(*body) && name.end <= body.start)
+            && self.class_checks().iter().all(|check| {
+                valid(check.name)
+                    && valid(check.annotation)
+                    && valid(check.holds)
+                    && check.name.end <= check.annotation.start
+            })
     }
 }
 
@@ -2457,7 +2686,11 @@ enum Grammar<'source> {
         &'static python_edges::EdgePythonKinds,
         python_edges::Names<'source>,
     ),
-    JavaScript(&'static javascript::Kinds, javascript::Documentation),
+    JavaScript(
+        &'static javascript::Kinds,
+        javascript::Documentation,
+        javascript::ModuleRows,
+    ),
     /// With the places the parser could not read.
     Rust(
         &'static rust::Kinds,
@@ -2465,6 +2698,37 @@ enum Grammar<'source> {
         Vec<ByteRange>,
         rust::Macros<'source>,
     ),
+}
+
+/// Rows one walk captured, before the checks over the whole file.
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedRows {
+    facts: StaticFacts,
+    grammar: GrammarRows,
+}
+
+impl CapturedRows {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let grammar = match &self.grammar {
+            GrammarRows::Python(names) => names.retained_bytes(),
+            GrammarRows::Rust { macros, .. } => macros.retained_bytes(),
+            // Its rows are counted, not stored.
+            GrammarRows::JavaScript(_) => 0,
+        };
+        self.facts.retained_bytes() + grammar
+    }
+}
+
+/// Captured rows only one grammar has.
+#[derive(Debug, Clone)]
+enum GrammarRows {
+    Python(python_edges::NameRows),
+    Rust {
+        macros: rust::MacroRows,
+        /// What the imports took of their budget at most.
+        charged: usize,
+    },
+    JavaScript(javascript::ModuleRows),
 }
 
 pub(crate) struct Capture<'source> {
@@ -2477,7 +2741,11 @@ pub(crate) struct Capture<'source> {
 impl<'source> Capture<'source> {
     pub(crate) fn for_javascript(source: &'source str) -> Self {
         Self {
-            grammar: Grammar::JavaScript(javascript::kinds(), javascript::Documentation::default()),
+            grammar: Grammar::JavaScript(
+                javascript::kinds(),
+                javascript::Documentation::default(),
+                javascript::ModuleRows::default(),
+            ),
             edge_heritage: heritage_edges::edge_javascript_kinds(),
             source,
             facts: StaticFacts::default(),
@@ -2492,6 +2760,7 @@ impl<'source> Capture<'source> {
             grammar: Grammar::JavaScript(
                 javascript::edge_typescript_kinds(dialect),
                 javascript::Documentation::default(),
+                javascript::ModuleRows::default(),
             ),
             edge_heritage: heritage_edges::edge_typescript_kinds(dialect),
             source,
@@ -2539,7 +2808,7 @@ impl<'source> Capture<'source> {
             return Ok(());
         }
         if syntax_element.is_extra() {
-            if let Grammar::JavaScript(kinds, documentation) = &mut self.grammar {
+            if let Grammar::JavaScript(kinds, documentation, _) = &mut self.grammar {
                 kinds.record_comment(visited, self.source, documentation, &mut self.facts.0)?;
             }
             return Ok(());
@@ -2549,12 +2818,74 @@ impl<'source> Capture<'source> {
             Grammar::Python(kinds, names) => {
                 kinds.record_edge(visited, self.source, &mut self.facts.0, names)
             }
-            Grammar::JavaScript(kinds, documentation) => {
-                kinds.record(visited, self.source, documentation, &mut self.facts.0)
+            Grammar::JavaScript(kinds, documentation, modules) => {
+                kinds.record(visited, self.source, documentation, &mut self.facts.0)?;
+                modules.take(&mut self.facts.0);
+                Ok(())
             }
             Grammar::Rust(kinds, budget, _, macros) => {
                 kinds.record(visited, self.source, &mut self.facts.0, budget, macros)
             }
+        }
+    }
+
+    /// The facts captured so far.
+    pub(crate) const fn facts(&self) -> &StaticFacts {
+        &self.facts
+    }
+
+    /// Adds the length of every row list, in the order [`Self::join`] takes them.
+    pub(crate) fn lengths(&self, lengths: &mut Vec<usize>) {
+        self.facts.0.lengths(lengths);
+        match &self.grammar {
+            Grammar::Python(_, names) => names.rows.lengths(lengths),
+            Grammar::Rust(_, _, _, macros) => macros.rows.lengths(lengths),
+            Grammar::JavaScript(_, _, modules) => modules.lengths(lengths),
+        }
+    }
+
+    /// The rows captured so far.
+    pub(crate) fn rows(&self) -> CapturedRows {
+        let grammar = match &self.grammar {
+            Grammar::Python(_, names) => GrammarRows::Python(names.rows.clone()),
+            Grammar::Rust(_, budget, _, macros) => GrammarRows::Rust {
+                macros: macros.rows.clone(),
+                charged: budget.consumed(),
+            },
+            Grammar::JavaScript(_, _, modules) => GrammarRows::JavaScript(modules.clone()),
+        };
+        CapturedRows {
+            facts: self.facts.clone(),
+            grammar,
+        }
+    }
+
+    /// Puts the rows of `kept` that an edit left unchanged around the captured ones. `None`
+    /// when one has no clear new place, and when the imports can exceed their budget.
+    pub(crate) fn join(
+        &mut self,
+        kept: CapturedRows,
+        join: &mut crate::extract::Join,
+    ) -> Option<()> {
+        self.facts.0.join(kept.facts.0, join)?;
+        match (&mut self.grammar, kept.grammar) {
+            (Grammar::Python(_, names), GrammarRows::Python(rows)) => names.rows.join(rows, join),
+            (
+                Grammar::Rust(_, budget, _, macros),
+                GrammarRows::Rust {
+                    macros: rows,
+                    charged,
+                },
+            ) => {
+                for _ in 0..charged {
+                    budget.consume().ok()?;
+                }
+                macros.rows.join(rows, join)
+            }
+            (Grammar::JavaScript(_, _, modules), GrammarRows::JavaScript(rows)) => {
+                modules.join(rows, join)
+            }
+            _ => None,
         }
     }
 
@@ -2565,7 +2896,10 @@ impl<'source> Capture<'source> {
                 self.facts.0.rust_file_prelude = macros.shadowed();
                 self.facts.0.rust_crate_prelude = macros.crate_shadowed();
             }
-            Grammar::JavaScript(_, _) => {
+            Grammar::JavaScript(_, _, modules) => {
+                modules.settle(&mut self.facts.0);
+                let skippable = &mut self.facts.0.skippable;
+                skippable.dedup_by(|skipped, last| last.encloses(*skipped));
                 javascript::settle_class_values(self.source, &mut self.facts.0);
             }
             Grammar::Python(_, _) => {}
@@ -2582,7 +2916,7 @@ impl<'source> Capture<'source> {
             return Ok((self.facts, false));
         };
         kinds.close_lists(root, self.source, &mut self.facts.0)?;
-        let invalid_default = names.invalid_type_parameter_default;
+        let invalid_default = !names.rows.invalid_type_parameter_defaults.is_empty();
         names.close(self.source, &mut self.facts.0);
         Ok((self.facts, invalid_default))
     }

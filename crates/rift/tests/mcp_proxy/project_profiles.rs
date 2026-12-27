@@ -10,7 +10,7 @@ use crate::workspace_client::query;
 
 use crate::harness::{
     StopOnDrop, TestResult, await_workspace_ready, laid_out_workspace, proxied_call,
-    proxied_result, proxy_client, within,
+    proxied_result, proxy_client, tool_failure, within,
 };
 
 /// The context string that names the profile `docs` of the registered project `other`.
@@ -19,6 +19,8 @@ const PROFILE_CONTEXT: &str = "project=other&profile=docs";
 const PRIMARY_SOURCE: &str = "pub fn beacon() -> u32 { 11 }";
 const PROJECT_SOURCE: &str = "pub fn beacon() -> u32 { 22 }";
 const PROFILE_SOURCE: &str = "pub fn beacon() -> u32 { 33 }";
+const PROJECT_STAGED: &str = "pub fn beacon() -> u32 { 4400 }";
+const PROFILE_STAGED: &str = "pub fn beacon() -> u32 { 5500 }";
 const MANIFEST: &str =
     "[package]\nname=\"profile_fixture\"\nversion=\"1.0.0\"\n[lib]\npath=\"lib.rs\"\n";
 
@@ -59,15 +61,11 @@ async fn require_unregistered_scope(
         client.call_tool(crate::workspace_client::tool_request("search", &arguments)),
     )
     .await?;
-    let Err(rmcp::ServiceError::McpError(failure)) = response else {
-        return Err(format!("expected unregistered scope refusal: {response:?}").into());
-    };
+    let failure = tool_failure(&response?)?;
     assert!(
-        failure.message.contains("local@other"),
-        "{scope}: {failure:?}"
-    );
-    assert!(
-        failure.message.contains("local@other:docs"),
+        failure
+            .message
+            .contains("accepted local@other, local@other:docs, field scope"),
         "{scope}: {failure:?}"
     );
     Ok(())
@@ -90,6 +88,14 @@ async fn project_profiles_serve_distinct_scopes_through_one_connection() -> Test
     // A change compares states of a repository.
     rift_history::fixture::init(&registered_root);
     rift_history::fixture::commit_all(&registered_root, "add the project");
+    for (path, staged, saved) in [
+        ("lib.rs", PROJECT_STAGED, PROJECT_SOURCE),
+        ("docs/lib.rs", PROFILE_STAGED, PROFILE_SOURCE),
+    ] {
+        std::fs::write(registered_root.join(path), format!("{staged}\n"))?;
+        rift_history::fixture::git(&registered_root, &["add", path]);
+        std::fs::write(registered_root.join(path), format!("{saved}\n"))?;
+    }
     let registration = format!(
         "[projects]\nother = '{}'\n",
         registered_root.to_string_lossy()
@@ -148,6 +154,8 @@ async fn project_profiles_serve_distinct_scopes_through_one_connection() -> Test
     for scope in ["local@other:api", "local:docs"] {
         require_unregistered_scope(&client, scope).await?;
     }
+    let linked = tempfile::tempdir()?;
+    assert_services_read_their_worktree(&client, &registered_root, linked.path()).await?;
     client.cancel().await?;
     Ok(())
 }
@@ -277,6 +285,108 @@ fn answered_source(answer: &CallToolResult) -> TestResult<(serde_json::Value, St
     Ok((structured["symbols"][0].clone(), context))
 }
 
+/// The `:context` of a `SERVICE :search` reads the live or the staged files of the registered
+/// project and the profile it names, over the pages of one query too.
+async fn assert_service_context_reads(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+) -> TestResult {
+    // A service names its own context, beside a call that names none.
+    for (selector, context, source) in [
+        (":pattern", PROFILE_CONTEXT, PROFILE_SOURCE),
+        (":pattern", "project=other", PROJECT_SOURCE),
+        (":query", "project=other&staged=true", PROJECT_STAGED),
+    ] {
+        let answer = proxied_call(client, "search", &json!({"query": format!(
+            "SELECT ?source {{ SERVICE :search {{ ?hit {selector} 'beacon'; :context '{context}'; :target 'symbol'; :source ?source }} }}"
+        )}))
+        .await?;
+        let sources = query::rows(&answer)?
+            .iter()
+            .map(|row| query::literal(row, "source").map(str::to_owned))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(sources, [source], "{context}: {answer}");
+    }
+
+    // Each page reads the staged files anew, and the second continues the first.
+    let staged = |context: &str| {
+        format!(
+            "{{ SERVICE :search {{ ?hit :query 'beacon'; :context '{context}&staged=true'; :target 'symbol'; :source ?source }} }}"
+        )
+    };
+    let statement = format!(
+        "SELECT ?source {{ {} UNION {} }} ORDER BY ?source",
+        staged("project=other"),
+        staged(PROFILE_CONTEXT)
+    );
+    for (page, source) in [(1, PROJECT_STAGED), (2, PROFILE_STAGED)] {
+        let request = json!({"query": statement, "page": page, "max_results": 1});
+        let answer = proxied_call(client, "search", &request).await?;
+        let [row] = query::rows(&answer)? else {
+            return Err(format!("one declaration on a page: {answer}").into());
+        };
+        assert_eq!(query::literal(row, "source")?, source, "page {page}");
+    }
+    Ok(())
+}
+
+/// With a second worktree of the registered project, added in `folder`, a service reads the
+/// checkout it names beside a call that names the other one, live and staged.
+async fn assert_services_read_their_worktree(
+    client: &rmcp::service::RunningService<rmcp::service::RoleClient, ()>,
+    registered: &std::path::Path,
+    folder: &std::path::Path,
+) -> TestResult {
+    let agent = folder.join("agent-a");
+    let path = agent.to_str().ok_or("a UTF-8 worktree folder")?;
+    rift_history::fixture::git(
+        registered,
+        &["worktree", "add", "-q", "-b", "agent-a", path, "HEAD"],
+    );
+    let returning = |number: u32| format!("pub fn beacon() -> u32 {{ {number} }}");
+    for (owner, file, main, main_staged, live, staged) in [
+        (
+            "project=other",
+            "lib.rs",
+            PROJECT_SOURCE,
+            PROJECT_STAGED,
+            returning(66),
+            returning(6600),
+        ),
+        (
+            PROFILE_CONTEXT,
+            "docs/lib.rs",
+            PROFILE_SOURCE,
+            PROFILE_STAGED,
+            returning(77),
+            returning(7700),
+        ),
+    ] {
+        std::fs::write(agent.join(file), format!("{staged}\n"))?;
+        rift_history::fixture::git(&agent, &["add", file]);
+        std::fs::write(agent.join(file), format!("{live}\n"))?;
+        for (call, service, source) in [
+            ("worktree=.", "worktree=agent-a", live.as_str()),
+            (
+                "worktree=.",
+                "worktree=agent-a&staged=true",
+                staged.as_str(),
+            ),
+            ("worktree=agent-a", "worktree=.", main),
+            ("worktree=agent-a", "worktree=.&staged=true", main_staged),
+        ] {
+            let request = json!({"context": format!("{call}&{owner}"), "query": format!(
+                "SELECT ?source {{ SERVICE :search {{ ?hit :query 'beacon'; :context '{service}'; :target 'symbol'; :source ?source }} }}"
+            )});
+            let answer = proxied_call(client, "search", &request).await?;
+            let [row] = query::rows(&answer)? else {
+                return Err(format!("{owner} {service}: one declaration: {answer}").into());
+            };
+            assert_eq!(query::literal(row, "source")?, source, "{owner} {service}");
+        }
+    }
+    Ok(())
+}
+
 /// The `project` key of a context reads the registered project it names, alone and with
 /// that project's profile; the answer names the project in its context, that context read
 /// again answers the same rows, and a project no registration names is refused with the
@@ -300,6 +410,20 @@ async fn assert_project_context_reads(
             "worktree=.&project=other",
             None,
             PROJECT_SOURCE,
+        ),
+        (
+            "project=other&profile=docs&staged=true",
+            profile_id,
+            "worktree=.&staged=true&project=other&profile=docs",
+            Some("docs"),
+            PROFILE_STAGED,
+        ),
+        (
+            "project=other&staged=true",
+            project_id,
+            "worktree=.&staged=true&project=other",
+            None,
+            PROJECT_STAGED,
         ),
     ] {
         let request = json!({"symbol": id, "context": context});
@@ -340,21 +464,7 @@ async fn assert_project_context_reads(
         assert_eq!(query::literal(item, "source")?, source, "{context}");
     }
 
-    // A service names its own context, beside a call that names none.
-    for (context, source) in [
-        (PROFILE_CONTEXT, PROFILE_SOURCE),
-        ("project=other", PROJECT_SOURCE),
-    ] {
-        let answer = proxied_call(client, "search", &json!({"query": format!(
-            "SELECT ?source {{ SERVICE :search {{ ?hit :pattern 'beacon'; :context '{context}'; :target 'symbol'; :source ?source }} }}"
-        )}))
-        .await?;
-        let sources = query::rows(&answer)?
-            .iter()
-            .map(|row| query::literal(row, "source").map(str::to_owned))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(sources, [source], "{context}: {answer}");
-    }
+    assert_service_context_reads(client).await?;
 
     // A change names the project in both contexts of its answer.
     let change = proxied_call(
@@ -378,11 +488,7 @@ async fn assert_project_context_reads(
         client.call_tool(crate::workspace_client::tool_request("symbols", &arguments)),
     )
     .await?;
-    let refusal = match response {
-        Err(rmcp::ServiceError::McpError(failure)) => failure.message.to_string(),
-        Ok(answer) if answer.is_error == Some(true) => format!("{answer:?}"),
-        other => return Err(format!("expected unknown project refusal: {other:?}").into()),
-    };
+    let refusal = tool_failure(&response?)?.text;
     assert!(
         refusal.contains("There is no project missing registered in rift.toml"),
         "{refusal}"

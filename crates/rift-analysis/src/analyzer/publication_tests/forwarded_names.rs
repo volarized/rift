@@ -141,7 +141,11 @@ fn a_declaration_file_forwards_the_names_of_declaration_files() {
                 ("null", "beacon/lib/renamed.d.ts/_null"),
             ],
         ),
-        ("export * from './lib/two';", &[]),
+        // TypeScript takes the file before the index of the folder.
+        (
+            "export * from './lib/two';",
+            &[("a", "beacon/lib/two.d.ts/a")],
+        ),
         ("export * from './lib/only';", &[]),
         ("export * from './lib/esm.js';", &[]),
     ] {

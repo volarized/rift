@@ -42,15 +42,15 @@ impl RegistryDegradations {
     }
 }
 
-const NPMRC: &str = ".npmrc";
-const BUNFIG: &str = "bunfig.toml";
+pub(crate) const NPMRC: &str = ".npmrc";
+pub(crate) const BUNFIG: &str = "bunfig.toml";
 /// The project registry settings a node dependency read takes beside each manifest.
 pub(crate) const REGISTRY_SETTING_FILES: [&str; 2] = [NPMRC, BUNFIG];
 const PUBLIC_REGISTRY: &str = "npmjs.org";
 
 /// Observed project settings only. User configuration, environment variables, and
 /// command-line flags are not inputs to static resolution.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct RegistryConfig {
     default: Option<String>,
     scopes: BTreeMap<String, Option<String>>,
@@ -58,6 +58,23 @@ pub(crate) struct RegistryConfig {
 }
 
 impl RegistryConfig {
+    /// What the setting file `file_name` with `bytes` states on its own. The default starts
+    /// from a registry no file can name: one the file leaves out and one it names wrongly
+    /// then differ, as they do for a read that merges two files.
+    pub(crate) fn stated(file_name: &str, bytes: &[u8]) -> Self {
+        let mut config = Self {
+            default: Some(String::new()),
+            ..Self::default()
+        };
+        let accepted = if file_name == NPMRC {
+            config.read_npmrc(bytes)
+        } else {
+            config.read_bunfig(bytes)
+        };
+        config.failed = !accepted;
+        config
+    }
+
     pub(crate) fn read(
         directory: &Path,
         manifest: &ProjectPath,

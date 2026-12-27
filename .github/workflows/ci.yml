@@ -24,8 +24,10 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "false"
 
 # The job budget: GitHub's Free plan runs 20 jobs at once, 5 of them on macOS.
-# A run starts at most 14: 12 test jobs (4 on macOS), `lint`, and `generate`.
+# A run asks for at most 21 places: 19 of its 21 test jobs, `lint`, and `generate`, so
+# one job waits. Two macOS test jobs start when another one ends.
 # A push to `main` also starts the `deps` workflow: three jobs, one of them on macOS.
+# They come on top, 24 jobs for the 20 places, so up to four jobs wait.
 jobs:
   # Whether the Rust jobs run. A pull request that changes only files under
   # `docs/` and Markdown files at the repository root runs `generate`, `docs`,
@@ -297,7 +299,7 @@ jobs:
       - name: Test development tooling
         timeout-minutes: 2
         run: uv run --locked --project dev python -m unittest discover -s dev/tests -p 'test_*.py'
-      # Compares the recorded docs examples with a fresh capture as well.
+      # Captures the docs examples and checks their answers as well; `docs` builds from them.
       - name: Generated files
         run: just generate-check
       - name: Upload generated docs data
@@ -363,11 +365,16 @@ jobs:
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
 
-  # Each test job builds one group of workspace packages, only their own test
-  # targets, runs their unit tests, and then their live suites from the same
-  # build. The groups live in `dev/src/rift_dev/suites.py` (`TestGroup`); `server`
-  # holds every package no other group names. No job waits for another job's
-  # build. Linux builds under coverage and writes the group's report.
+  # Each test job builds a few workspace packages, only their own test targets,
+  # runs their unit tests, and then their live suites from the same build. The
+  # tests are divided into groups, each with a time limit and a result file of its
+  # own. `dev/src/rift_dev/suites.py` holds the groups (`TestGroup`) and the jobs
+  # that run them (`TestJob`): `analysis` runs three groups and
+  # `overlay-python-typescript` two, one after another from one build, and every
+  # other job runs the group of its name. A group that fails does not keep the next
+  # one from running. `server` holds every package no other group names, and the
+  # three `overlay` jobs run a part of the tests of `rift-server`. No job waits for
+  # another job's build. Linux builds under coverage and writes the job's report.
   #
   # Each system's Cargo registry and Git dependencies. `cargo fetch` downloads
   # them and runs no build script and no other third-party code, so this job is
@@ -382,17 +389,17 @@ jobs:
   # uploads the test results), every upload another job reads goes first, and
   # the job saves neither a Cargo registry nor a uv cache.
   test-linux:
-    name: test (linux, ${{ matrix.group }})
+    name: test (linux, ${{ matrix.job }})
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        group: [mcp, analysis, cli, server]
+        job: [mcp, analysis, cli, server, overlay-rust-angular, overlay-python-typescript, overlay-manifests]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      GROUP: ${{ matrix.group }}
+      JOB: ${{ matrix.job }}
       # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
       # from capturing one.
       RUST_BACKTRACE: 1
@@ -438,25 +445,25 @@ jobs:
       # Downloads and unpacks every dependency, so the build step's time is the build's.
       - name: Fetch dependencies
         run: cargo fetch --locked
-      - name: Build and run the group's unit tests
+      - name: Build and run the job's unit tests
         id: unit
         timeout-minutes: 30
-        run: uv run --locked --project dev rift-dev test group "$GROUP" --lcov "target/$GROUP.lcov"
+        run: uv run --locked --project dev rift-dev test job "$JOB" --lcov "target/$JOB.lcov"
       - name: Stop the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --stop-server
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ steps.unit.outcome == 'success' }}
         with:
-          name: unit-linux-${{ matrix.group }}
+          name: unit-linux-${{ matrix.job }}
           path: |
-            target/${{ matrix.group }}.lcov
-            target/nextest/ci/junit.xml
+            target/${{ matrix.job }}.lcov
+            target/nextest/ci/*.junit.xml
           if-no-files-found: error
           retention-days: 7
-      # `artifact` serves the CLI this group built.
+      # `artifact` serves the CLI this job built.
       - uses: actions/upload-artifact@v7.0.2
-        if: ${{ steps.unit.outcome == 'success' && matrix.group == 'cli' }}
+        if: ${{ steps.unit.outcome == 'success' && matrix.job == 'cli' }}
         with:
           name: rift-linux-debug
           path: target/llvm-cov-target/debug/rift
@@ -470,19 +477,19 @@ jobs:
           path: ~/.bun/install/cache
           key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: live-${{ runner.os }}-
-      - name: Run the group's live suites
+      - name: Run the job's live suites
         id: live
-        if: ${{ matrix.group != 'analysis' }}
+        if: ${{ matrix.job != 'analysis' && !startsWith(matrix.job, 'overlay-') }}
         timeout-minutes: 15
         env:
           RUSTC_WRAPPER: ""
-        run: uv run --locked --project dev rift-dev test group-live "$GROUP" --coverage
+        run: uv run --locked --project dev rift-dev test group-live "$JOB" --coverage
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
         with:
-          name: test-linux-${{ matrix.group }}
+          name: test-linux-${{ matrix.job }}
           path: |
-            target/nextest/ci/junit.xml
+            target/nextest/ci/*.junit.xml
             target/nextest/ci/failure-windows/
             target/nextest/live/junit.xml
             target/nextest/live/failure-windows/
@@ -492,21 +499,24 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The same groups on Apple Silicon macOS, without coverage. As on Linux, the
+  # The same jobs on Apple Silicon macOS, without coverage. As on Linux, the
   # live suites run last, after the build cache stops, and the job saves neither
   # a Cargo registry nor a uv cache.
   test-macos:
-    name: test (macos, ${{ matrix.group }})
+    name: test (macos, ${{ matrix.job }})
     needs: changes
     if: ${{ needs.changes.outputs.macos == 'true' }}
     strategy:
       fail-fast: false
+      # The plan's five macOS runners. GitHub cancels a job no runner took within 15
+      # minutes, so the other jobs are started when one ends.
+      max-parallel: 5
       matrix:
-        group: [mcp, analysis, cli, server]
+        job: [mcp, analysis, cli, server, overlay-rust-angular, overlay-python-typescript, overlay-manifests]
     runs-on: macos-15
     timeout-minutes: 40
     env:
-      GROUP: ${{ matrix.group }}
+      JOB: ${{ matrix.job }}
       # A panic prints its backtrace; `RUST_LIB_BACKTRACE` keeps error values
       # from capturing one.
       RUST_BACKTRACE: 1
@@ -549,10 +559,10 @@ jobs:
       # Downloads and unpacks every dependency, so the build step's time is the build's.
       - name: Fetch dependencies
         run: cargo fetch --locked
-      - name: Build and run the group's unit tests
+      - name: Build and run the job's unit tests
         id: unit
         timeout-minutes: 30
-        run: uv run --locked --project dev rift-dev test group "$GROUP"
+        run: uv run --locked --project dev rift-dev test job "$JOB"
       - name: Stop the build cache
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --stop-server
@@ -564,19 +574,19 @@ jobs:
           path: ~/.bun/install/cache
           key: live-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: live-${{ runner.os }}-
-      - name: Run the group's live suites
+      - name: Run the job's live suites
         id: live
-        if: ${{ matrix.group != 'analysis' }}
+        if: ${{ matrix.job != 'analysis' && !startsWith(matrix.job, 'overlay-') }}
         timeout-minutes: 15
         env:
           RUSTC_WRAPPER: ""
-        run: uv run --locked --project dev rift-dev test group-live "$GROUP"
+        run: uv run --locked --project dev rift-dev test group-live "$JOB"
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
         with:
-          name: test-macos-${{ matrix.group }}
+          name: test-macos-${{ matrix.job }}
           path: |
-            target/nextest/ci/junit.xml
+            target/nextest/ci/*.junit.xml
             target/nextest/ci/failure-windows/
             target/nextest/live/junit.xml
             target/nextest/live/failure-windows/
@@ -586,9 +596,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The same groups on x86-64 Windows, without coverage and without live suites:
+  # The same jobs on x86-64 Windows, without coverage and without live suites:
   # a detached server there inherits the starting process's output pipes (issue
-  # #388). The `cli` group also runs the running-binary update regression and the
+  # #388). The `cli` job also runs the running-binary update regression and the
   # installer tests.
   #
   # rustc links a proc-macro DLL with `/DEBUG` and no `/Brepro`, so link.exe
@@ -596,20 +606,20 @@ jobs:
   # that DLL into the key of each crate using the macro, and none of those
   # crates ever hit. `/Brepro` makes the link reproducible.
   test-windows:
-    name: test (windows, ${{ matrix.group }})
+    name: test (windows, ${{ matrix.job }})
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        group: [mcp, analysis, cli, server]
+        job: [mcp, analysis, cli, server, overlay-rust-angular, overlay-python-typescript, overlay-manifests]
     runs-on: windows-2025
     timeout-minutes: 40
     defaults:
       run:
         shell: bash
     env:
-      GROUP: ${{ matrix.group }}
+      JOB: ${{ matrix.job }}
       RUSTFLAGS: -C link-arg=/Brepro
       RIFT_UPDATE_TEST_BINARY: ${{ github.workspace }}/target/debug/rift.exe
       # Cargo's downloads and unpacked sources live on the runner's `D:` drive.
@@ -678,16 +688,16 @@ jobs:
           rustc --version
           rustc --print sysroot
           node --version
-      - name: Build and run the group's unit tests
+      - name: Build and run the job's unit tests
         id: unit
         timeout-minutes: 30
-        run: uv run --locked --project dev rift-dev test group "$GROUP"
+        run: uv run --locked --project dev rift-dev test job "$JOB"
       # The parent launches its ignored child probe with the fixture environment.
       # Select only the parent here; --run-ignored all on the unit suite would
       # also enable unrelated ignored regressions. Keep both JUnit reports.
       # https://github.com/volarized/rift/issues/477
       - name: Run the Windows running binary update regression
-        if: ${{ !cancelled() && matrix.group == 'cli' }}
+        if: ${{ !cancelled() && matrix.job == 'cli' }}
         run: >-
           uv run --locked --project dev
           rift-dev test nextest run --locked
@@ -695,7 +705,7 @@ jobs:
           --run-ignored all
           -E 'binary_id(=rift) and test(=update::tests::windows_publish_replaces_running_binary_and_cleans_backup)'
       - name: Test installers
-        if: ${{ !cancelled() && matrix.group == 'cli' }}
+        if: ${{ !cancelled() && matrix.job == 'cli' }}
         timeout-minutes: 2
         run: >-
           uv run --locked --project tools/rift-release pytest
@@ -703,9 +713,9 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
         with:
-          name: test-windows-${{ matrix.group }}
+          name: test-windows-${{ matrix.job }}
           path: |
-            target/nextest/ci/junit.xml
+            target/nextest/ci/*.junit.xml
             target/nextest/ci/failure-windows/
             target/nextest/ci-windows-update/junit.xml
             target/integration/nextest/
@@ -717,7 +727,7 @@ jobs:
         if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
         run: sccache --show-stats
 
-  # The Linux groups' reports merged per line: the one coverage report a run
+  # The Linux jobs' reports merged per line: the one coverage report a run
   # uploads, held to the line coverage floor. See the note in `codecov.yml`.
   coverage:
     needs: test-linux
@@ -731,7 +741,7 @@ jobs:
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: unit-linux-*
-          path: target/groups
+          path: target/jobs
       - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
@@ -748,8 +758,8 @@ jobs:
           R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.R2_BUILD_CACHE_WRITE_ACCESS_KEY_ID }}
           R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.R2_BUILD_CACHE_WRITE_SECRET_ACCESS_KEY }}
         run: uv run --locked --project dev rift-dev build-cache
-      - name: Merge the group reports and check the floor
-        run: uv run --locked --project dev rift-dev coverage-merge --output lcov.info target/groups/unit-linux-*/*.lcov
+      - name: Merge the job reports and check the floor
+        run: uv run --locked --project dev rift-dev coverage-merge --output lcov.info target/jobs/unit-linux-*/*.lcov
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: coverage
@@ -769,8 +779,8 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
       - name: Collect the groups' test results
         run: |
-          for group in target/groups/unit-linux-*; do
-            cp "$group/nextest/ci/junit.xml" "target/${group##*/}.junit.xml"
+          for report in target/jobs/unit-linux-*/nextest/ci/*.junit.xml; do
+            cp "$report" "target/unit-linux-${report##*/}"
           done
       - name: Upload Rust test results
         if: ${{ github.actor != 'dependabot[bot]' }}
@@ -778,13 +788,13 @@ jobs:
         with:
           disable_search: true
           fail_ci_if_error: true
-          files: target/unit-linux-mcp.junit.xml,target/unit-linux-analysis.junit.xml,target/unit-linux-cli.junit.xml,target/unit-linux-server.junit.xml
+          files: target/unit-linux-mcp.junit.xml,target/unit-linux-analysis.junit.xml,target/unit-linux-analysis-edits.junit.xml,target/unit-linux-analysis-modules.junit.xml,target/unit-linux-cli.junit.xml,target/unit-linux-server.junit.xml,target/unit-linux-overlay-rust-angular.junit.xml,target/unit-linux-overlay-python.junit.xml,target/unit-linux-overlay-typescript.junit.xml,target/unit-linux-overlay-manifests.junit.xml
           flags: gate
           name: rift-gate
           report_type: test_results
           token: ${{ secrets.CODECOV_TOKEN }}
 
-  # The debug CLI the Linux `cli` group built serves real requests: the
+  # The debug CLI the Linux `cli` job built serves real requests: the
   # artifact and agent checks, the MCP conformance runner, and cold first use in
   # a container. The checks assert function, not speed; their bounds are hang
   # guards. The binary is instrumented for coverage, so its profile data goes to

@@ -639,7 +639,7 @@ impl<'source> Index<'source> {
                             || Some(exported) != file.text(binding.name) =>
                     {
                         let selected =
-                            self.python_export_file(self.files.get(path)?, exported, work)?;
+                            self.python_export_file(self.files.names(path)?, exported, work)?;
                         Some(self.python_exported_name(
                             (selected.document.path.as_str(), exported),
                             followed,
@@ -700,7 +700,7 @@ impl<'source> Index<'source> {
         followed: &mut ImportedNames<'index, 'source>,
         work: &mut Work,
     ) -> Option<Name<'source>> {
-        let file = self.files.get(path)?;
+        let file = self.files.names(path)?;
         let bindings = file.python_held_bindings(name);
         if bindings.is_empty() {
             let identity = file.qualified_target(".")?.admitted_identity()?;
@@ -956,6 +956,7 @@ impl<'source> File<'source> {
     }
 
     fn local_deleted_before(&self, spelling: &str, scope: Scope, before: u64) -> bool {
+        self.by_name.record(spelling);
         self.python_deletions
             .get(&(spelling, scope.range))
             .into_iter()

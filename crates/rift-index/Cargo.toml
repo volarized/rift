@@ -16,7 +16,6 @@ workspace = true
 fixtures = []
 
 [dependencies]
-get-size2.workspace = true
 async-trait.workspace = true
 ignore.workspace = true
 tempfile.workspace = true
@@ -27,8 +26,6 @@ rift-error.workspace = true
 rift-history.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_json_lenient.workspace = true
-toml.workspace = true
 rift-protocol.workspace = true
 rift-provider.workspace = true
 rift-ranking.workspace = true
@@ -49,6 +46,7 @@ regex-syntax.workspace = true
 rift-history = { workspace = true, features = ["fixtures"] }
 rift-tracing = { workspace = true, features = ["fixtures"] }
 tokio = { workspace = true, features = ["test-util"] }
+toml.workspace = true
 
 [[test]]
 name = "it"

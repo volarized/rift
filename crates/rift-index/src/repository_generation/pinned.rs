@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rift_core::SourceVisibility;
 use rift_error::RiftError;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 
-use super::RepositoryView;
+use super::{RepositoryView, commit_selection};
 use crate::repository_content::{WRITE_WAIT, storage_error};
 
 /// A read-only WAL snapshot shared by the lexical operations of one admitted request.
@@ -12,6 +13,7 @@ use crate::repository_content::{WRITE_WAIT, storage_error};
 #[derive(Debug, Clone)]
 pub struct RepositoryRead {
     generation: i64,
+    selection: Arc<str>,
     path: PathBuf,
     reader: Arc<Mutex<Connection>>,
 }
@@ -21,6 +23,21 @@ impl RepositoryRead {
     #[must_use]
     pub const fn generation(&self) -> i64 {
         self.generation
+    }
+
+    /// The source selection whose retained commits a history read answers from.
+    pub(crate) fn selection(&self) -> &str {
+        &self.selection
+    }
+
+    /// This snapshot with its history read over the commits retained with the files
+    /// `visibility` admits.
+    #[must_use]
+    pub fn selecting(self, visibility: &SourceVisibility) -> Self {
+        Self {
+            selection: commit_selection(visibility),
+            ..self
+        }
     }
 
     /// Opens a second read transaction on the same generation, with its own connection.
@@ -38,6 +55,7 @@ impl RepositoryRead {
                 .exists([self.generation])?;
             Ok(held.then(|| Self {
                 generation: self.generation,
+                selection: Arc::clone(&self.selection),
                 path: self.path.clone(),
                 reader: Arc::new(Mutex::new(db)),
             }))
@@ -93,6 +111,7 @@ impl RepositoryView {
             let db = snapshot(path)?;
             Ok(select(&db)?.map(|generation| RepositoryRead {
                 generation,
+                selection: Arc::clone(&self.selection),
                 path: path.clone(),
                 reader: Arc::new(Mutex::new(db)),
             }))

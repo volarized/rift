@@ -73,15 +73,9 @@ impl SymbolAddress {
     }
 
     fn decode(value: &str) -> Result<(Language, SymbolPath), RiftError> {
-        let body = value
-            .strip_prefix(SYMBOL_URI_PREFIX)
-            .ok_or(SymbolAddressViolation::Structure)?;
-        let boundary = body.find(['/', '#']).unwrap_or(body.len());
-        let language = Language::from_identity_segment(&body[..boundary])
+        let (language, path) = split_address(value).ok_or(SymbolAddressViolation::Structure)?;
+        let language = Language::from_identity_segment(language)
             .map_err(|_| RiftError::from(SymbolAddressViolation::Language))?;
-        let path = body[boundary..]
-            .strip_prefix('/')
-            .unwrap_or(&body[boundary..]);
         Ok((language, SymbolPath::parse(path)?))
     }
 
@@ -97,7 +91,8 @@ impl SymbolAddress {
     /// Panics if a constructor admits a malformed address.
     #[must_use]
     pub fn language(&self) -> Language {
-        self.parts().0
+        let (language, _) = self.split();
+        Language::from_identity_segment(language).expect("validated logical symbol address")
     }
 
     /// The decoded module and member paths, preserving an absent or empty fragment.
@@ -106,7 +101,8 @@ impl SymbolAddress {
     /// Panics if a constructor admits a malformed address.
     #[must_use]
     pub fn path(&self) -> SymbolPath {
-        self.parts().1
+        let (_, path) = self.split();
+        SymbolPath::decode(path).expect("validated logical symbol address")
     }
 
     /// Replaces the module and member paths within the same semantic language.
@@ -129,9 +125,19 @@ impl SymbolAddress {
         self.0.to_string()
     }
 
-    fn parts(&self) -> (Language, SymbolPath) {
-        Self::decode(self.as_str()).expect("validated logical symbol address")
+    /// The language and the encoded path. Every constructor checked both, so reading one
+    /// part neither decodes the other nor checks its spelling again.
+    fn split(&self) -> (&str, &str) {
+        split_address(self.as_str()).expect("validated logical symbol address")
     }
+}
+
+/// The language segment and the encoded path of `value`, or `None` without the prefix of a
+/// symbol address.
+fn split_address(value: &str) -> Option<(&str, &str)> {
+    let body = value.strip_prefix(SYMBOL_URI_PREFIX)?;
+    let (language, path) = body.split_at(body.find(['/', '#']).unwrap_or(body.len()));
+    Some((language, path.strip_prefix('/').unwrap_or(path)))
 }
 
 // Source authorities are never semantic languages.

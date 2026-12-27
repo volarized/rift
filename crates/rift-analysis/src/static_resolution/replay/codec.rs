@@ -248,8 +248,12 @@ pub(super) fn restore(
     if analyzer != env!("RIFT_ANALYZER_REVISION")
         || document.path.as_str() != path
         || replay.path_witness(&path)? != PathWitness::Present(source)
-        || entry.files.len().saturating_add(entry.targets.len()) > super::READS_MAX
         || !entry.files.windows(2).all(|pair| pair[0] < pair[1])
+        || !entry.trees.windows(2).all(|pair| pair[0] < pair[1])
+        || !entry
+            .trees
+            .iter()
+            .all(|path| entry.files.binary_search(path).is_ok())
         || !entry
             .targets
             .windows(2)
@@ -385,6 +389,28 @@ pub(in crate::static_resolution) mod binding {
         d: D,
     ) -> Result<DeclarationBinding, D::Error> {
         StoredBinding::deserialize(d)?.restore().ok_or_else(invalid)
+    }
+}
+
+/// Rows that publications share, stored as a plain list.
+pub(super) mod shared_rows {
+    use super::{Arc, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(in crate::static_resolution::replay) fn serialize<T: Serialize, S: Serializer>(
+        rows: &Arc<Vec<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        rows.as_slice().serialize(serializer)
+    }
+
+    pub(in crate::static_resolution::replay) fn deserialize<'de, T, D>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<T>>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Vec::deserialize(deserializer).map(Arc::new)
     }
 }
 

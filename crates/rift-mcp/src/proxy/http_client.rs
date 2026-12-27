@@ -23,7 +23,8 @@ use rmcp::transport::streamable_http_client::{
 };
 use serde::Serialize;
 
-use crate::http::WORKSPACE_ROOT_HEADER;
+use crate::http::{OUTPUT_HEADER, OUTPUT_TEXT, WORKSPACE_ROOT_HEADER};
+use crate::output::OutputPolicy;
 use crate::transport::INBOUND_FRAME_BYTES_MAX;
 
 /// The worktree one forwarded request reads, carried in the extensions of the request and
@@ -65,6 +66,16 @@ impl WorktreeRoute {
             JsonRpcMessage::Request(request) => request.request.extensions().get::<Self>(),
             _ => None,
         }
+    }
+}
+
+/// Whether the proxy that sends `message` forwards the text of its answer alone.
+fn asks_for_text(message: &ClientJsonRpcMessage) -> bool {
+    match message {
+        JsonRpcMessage::Request(request) => {
+            request.request.extensions().get::<OutputPolicy>() == Some(&OutputPolicy::Text)
+        }
+        _ => false,
     }
 }
 
@@ -140,6 +151,9 @@ impl StreamableHttpClient for HttpClient {
         }
         if let Some(WorktreeRoute(root)) = route {
             request = request.header(WORKSPACE_ROOT_HEADER, root);
+        }
+        if asks_for_text(&message) {
+            request = request.header(OUTPUT_HEADER, OUTPUT_TEXT);
         }
         if let Some(token) = auth_header {
             request = request.bearer_auth(token);

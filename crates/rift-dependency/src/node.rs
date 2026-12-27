@@ -16,7 +16,7 @@ use crate::resolver::StaticInputs;
 
 mod registry;
 pub(crate) use registry::{
-    REGISTRY_SETTING_FILES, RegistryConfig, RegistryDegradations, npm_registry,
+    BUNFIG, NPMRC, REGISTRY_SETTING_FILES, RegistryConfig, RegistryDegradations, npm_registry,
 };
 
 /// The package namespace every npm and Bun entry belongs to: both install from the npm
@@ -181,7 +181,7 @@ pub(crate) fn npm_selector(version: &str) -> PackageSelector {
 
 /// The `package.json` document: its name, its `workspaces` globs, and the dependency
 /// maps the static context reads.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 pub(crate) struct PackageManifest {
     name: Option<String>,
     workspaces: Option<Workspaces>,
@@ -194,7 +194,7 @@ pub(crate) struct PackageManifest {
 }
 
 /// The `workspaces` value: the globs alone, or a table carrying them under `packages`.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(untagged)]
 enum Workspaces {
     Globs(Vec<String>),

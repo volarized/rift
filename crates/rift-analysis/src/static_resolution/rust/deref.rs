@@ -9,14 +9,15 @@ use rift_syntax::{
 };
 
 use super::receivers::ArgumentSite;
-use super::references::{ReceiverOwner, callee_parameters, source_text};
+use super::references::{ReceiverOwner, call_arguments, callee_parameters, source_text};
 use super::{
-    CallableReturn, Cell, Namespaces, Row, SelfKind, generic_end, is_type_binding,
-    is_value_binding, record_declarations, self_kind,
+    CallableReturn, Cell, DeclarationKey, Namespaces, Row, SelfKind, declaration_key, generic_end,
+    is_type_binding, is_value_binding, record_declaration, self_kind,
 };
 use crate::static_resolution::{Binding, File, Target, Work};
 
-pub(super) type WrapperKey<'source> = (&'source str, ByteRange, bool);
+/// A wrapper with whether it dereferences mutably.
+pub(super) type WrapperKey<'source> = (DeclarationKey<'source>, bool);
 type TraitHeaders<'source> = BTreeMap<ByteRange, Option<(ByteRange, &'source str, bool)>>;
 
 pub(super) struct Implementation<'source> {
@@ -87,13 +88,12 @@ impl<'source> Namespaces<'source> {
             return;
         }
         wrapper_path.push(RustStdName::Target.as_str().to_owned());
-        let target = self.members.get(&wrapper_path).copied().flatten();
+        let target = self.member_at(&wrapper_path);
         let proof =
             self.deref_implementation(file, implementation, target, *trait_range, name, work);
         self.local_deref
             .entry((
-                file.document.path.as_str(),
-                wrapper.symbol.item_range,
+                declaration_key(file.document.path.as_str(), wrapper.symbol),
                 *mutable,
             ))
             .and_modify(|entry| *entry = None)
@@ -168,11 +168,9 @@ impl<'source> Namespaces<'source> {
         wrapper: Target<'source>,
         member: &str,
         work: &mut Work,
-        depth: usize,
     ) -> Option<Target<'source>> {
-        let depth = depth.checked_sub(1)?;
-        let key = (wrapper.file.path.as_str(), wrapper.symbol.item_range);
-        let selected = self.local_deref.get(&(key.0, key.1, false))?.as_ref()?;
+        let key = declaration_key(wrapper.file.path.as_str(), wrapper.symbol);
+        let selected = self.local_deref.get(&(key, false))?.as_ref()?;
         let mut path = self.key_path(wrapper)?;
         let crate_name = self.module(file, receiver.start, work)?.first()?;
         let origin = file.document.placement.origin();
@@ -180,7 +178,7 @@ impl<'source> Namespaces<'source> {
             return None;
         }
         path.push(member.to_owned());
-        if self.methods.contains_key(&path) || self.members.contains_key(&path) {
+        if self.has_method(&path) || self.has_member(&path) {
             return None;
         }
         let Binding::Found(receiver_binding) =
@@ -195,7 +193,7 @@ impl<'source> Namespaces<'source> {
         if !matches!(call.callee, StaticCallee::Direct | StaticCallee::Qualified) {
             return None;
         }
-        let (callee, declared) = self.call_in_crate(file, call, work, depth)?;
+        let (callee, declared) = self.call_in_crate(file, call, work)?;
         let returned = self.returned(declared, callee)?;
         let _ = path.pop();
         let (_, wrapper_module) = path.split_last()?;
@@ -208,14 +206,12 @@ impl<'source> Namespaces<'source> {
         {
             return None;
         }
-        let parameter = matched_return_parameter(callee, returned, selected, work)?;
+        let parameter = matched_return_parameter(callee, &returned, selected, work)?;
         let argument = typed_argument(file, callee, call, parameter)?;
-        let ReceiverOwner::Target(target, _) =
-            self.receiver_owner_at_depth(file, argument, work, depth)?
-        else {
+        let ReceiverOwner::Target(target, _) = self.receiver_owner(file, argument, work)? else {
             return None;
         };
-        record_declarations(target.file.path.as_str());
+        record_declaration(target);
         if target.file.placement.origin() != origin
             || self.key_path(target)?.first() != Some(crate_name)
         {
@@ -233,7 +229,7 @@ impl<'source> Namespaces<'source> {
             SelfKind::Shared => Some(method),
             SelfKind::Unique => self
                 .local_deref
-                .get(&(key.0, key.1, true))?
+                .get(&(key, true))?
                 .as_ref()
                 .filter(|mutable| {
                     equal_parameters(mutable.application, selected.application)
@@ -333,7 +329,7 @@ fn matched_return_parameter<'source>(
     selected: &Implementation<'source>,
     work: &mut Work,
 ) -> Option<&'source str> {
-    record_declarations(callee.file.path.as_str());
+    record_declaration(callee);
     let source = callee.file.source;
     let name = callee.symbol.name_range?;
     let header_end = callee.symbol.body_range?.start;
@@ -372,11 +368,7 @@ fn typed_argument(
     let (Some(index), None) = (positions.next(), positions.next()) else {
         return None;
     };
-    let (_, arguments) = file
-        .facts
-        .closure_calls()
-        .iter()
-        .find(|(range, _)| *range == call.range)?;
+    let arguments = call_arguments(file.facts.closure_calls(), call.range)?;
     let first = arguments.first()?;
     if arguments.len() != parameters.len()
         || between(file.document.source, call.callee_range.end, first.start)?.trim()

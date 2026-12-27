@@ -202,6 +202,133 @@ fn links_and_linked_parents_are_refused_in_saved_index_and_commit() -> TestResul
     Ok(())
 }
 
+/// A folder that is a link to a folder outside the root serves no file of it, through the
+/// policy of one source that a request compiles as through the policy of the whole root, and
+/// through one reader of all the paths.
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_outside_the_root_serves_no_file() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    fs::create_dir(outside.path().join("deep"))?;
+    fs::write(outside.path().join("file"), "outside")?;
+    fs::write(outside.path().join("deep/file"), "outside")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    init(root);
+    fs::create_dir(root.join("real"))?;
+    fs::write(root.join("real/file"), "visible")?;
+    std::os::unix::fs::symlink(outside.path(), root.join("linked"))?;
+    std::os::unix::fs::symlink(outside.path(), root.join("real/linked"))?;
+    commit_all(root, "links that leave the root");
+    let (whole, cache) = reader(root);
+    let mut files = super::SourceFiles::new(reader(root).0);
+    for state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
+        let mut read = |path: &str| {
+            let alone = WorkspaceSourcePolicy::for_source(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+                path,
+            )
+            .and_then(|policy| super::resolved_file(&address(&state, path), &policy, &cache))
+            .map(|file| file.bytes);
+            let beside =
+                super::resolved_file(&address(&state, path), &whole, &cache).map(|file| file.bytes);
+            let among = files
+                .read(&address(&state, path), &cache)
+                .map(|(_, bytes)| bytes);
+            [alone, beside, among]
+        };
+        for path in ["linked/file", "linked/deep/file", "real/linked/deep/file"] {
+            for answer in read(path) {
+                assert!(answer.is_err(), "{state:?}: {path}: {answer:?}");
+            }
+        }
+        for answer in read("real/file") {
+            assert_eq!(&**answer?, b"visible");
+        }
+    }
+    Ok(())
+}
+
+/// One reader of several addresses answers each as a read of that address alone does: in the
+/// served checkout, a linked one and a profile, with the refused addresses among the others.
+#[test]
+fn one_reader_of_several_addresses_reads_each_as_if_alone() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = &directory.path().canonicalize()?;
+    init(root);
+    fs::create_dir_all(root.join("src/a"))?;
+    fs::create_dir(root.join("docs"))?;
+    fs::write(root.join("docs/file"), "docs file")?;
+    fs::write(root.join("rift.toml"), "[profiles.docs]\nroot = 'docs'\n")?;
+    for path in ["file", "src/file", "src/hidden", "src/a/hidden"] {
+        fs::write(root.join(path), format!("main {path}"))?;
+    }
+    commit_all(root, "main files");
+    fs::write(root.join("src/.gitignore"), "hidden\n")?;
+    let linked = tempfile::tempdir()?;
+    let linked = linked.path().canonicalize()?.join("agent");
+    let folder = linked.to_str().ok_or("worktree folder")?;
+    git(root, &["worktree", "add", "-q", "--detach", folder]);
+    fs::write(linked.join("file"), "agent file")?;
+    fs::write(linked.join("src/.gitignore"), "file\n")?;
+    let policy = |path: Option<&str>| {
+        let (limits, source) = (WorkspaceIndexLimits::default(), SourceVisibility::default());
+        let text = TextFileInclusion::default();
+        match path {
+            Some(path) => WorkspaceSourcePolicy::for_source(root, limits, &source, &text, path),
+            None => WorkspaceSourcePolicy::for_sources(root, limits, &source, &text),
+        }
+    };
+    let cache = WorkspaceContentCache::default();
+    let mut files = super::SourceFiles::new(policy(None)?);
+    let mut answers = Vec::new();
+    for state in [
+        vec![],
+        vec![("worktree", folder)],
+        vec![("profile", "docs")],
+        vec![("worktree", folder), ("profile", "docs")],
+        vec![("worktree", "/unserved")],
+        vec![("revision", "HEAD")],
+        vec![("worktree", folder), ("cached", "true")],
+    ] {
+        for path in ["file", "src/hidden", "src/a/hidden", "src/file", "gone"] {
+            let address = address(&state, path);
+            let text = |read: Result<(SourceAddress, Arc<Vec<u8>>), rift_error::RiftError>| {
+                read.map(|(address, bytes)| (address, String::from_utf8_lossy(&bytes).into_owned()))
+                    .map_err(|error| (error.slug(), error.message().to_owned()))
+            };
+            let alone = policy(Some(path))
+                .and_then(|policy| super::resolved_file(&address, &policy, &cache))
+                .map(|file| (file.address, file.bytes));
+            let among = text(files.read(&address, &cache));
+            assert_eq!(among, text(alone), "{address}");
+            answers.push(among.map(|(_, text)| text).ok());
+        }
+    }
+    let read = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        answers[..10],
+        [
+            read("main file"),
+            None,
+            None,
+            read("main src/file"),
+            None,
+            read("agent file"),
+            read("main src/hidden"),
+            read("main src/a/hidden"),
+            None,
+            None,
+        ]
+    );
+    assert_eq!(answers[10], read("docs file"), "the profile's own file");
+    assert_eq!(files.others.len(), 4, "each other root is resolved once");
+    Ok(())
+}
+
 #[test]
 fn nested_submodules_follow_parent_gitlinks_or_saved_child_checkouts() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -290,9 +417,14 @@ fn source_byte_bound_applies_to_whole_files_and_slices() -> TestResult {
     for state in [vec![], vec![("cached", "true")], vec![("revision", "HEAD")]] {
         let whole = address(&state, "file.bin");
         assert!(read(&whole).is_err());
-        let (_, bytes) = super::local_file_bytes(&whole, &policy, &cache)?;
-        assert_eq!(bytes.len(), bound + 1, "a whole file has its own bound");
-        let missing = super::local_file_bytes(&address(&state, "absent"), &policy, &cache)
+        let file = super::resolved_file(&whole, &policy, &cache)?;
+        assert_eq!(
+            file.bytes.len(),
+            bound + 1,
+            "a whole file has its own bound"
+        );
+        let missing = super::resolved_file(&address(&state, "absent"), &policy, &cache)
+            .map(|file| file.bytes)
             .expect_err("no such file");
         assert_eq!(
             missing.slug(),

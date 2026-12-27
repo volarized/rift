@@ -2,7 +2,7 @@
 
 use rift_protocol::language::ShippedLanguage;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rift_core::{FileKey, ProjectPath, is_portable_name};
 use rift_protocol::read::{
@@ -13,10 +13,17 @@ use crate::markdown::MarkdownFacts;
 use crate::rust::{RustGrammarSyntaxKind, RustSymbolKind};
 
 mod edit_shift;
+#[cfg(test)]
+mod invalid_declaration_tests;
+mod module_edit;
+mod python_edit;
+mod python_names;
 mod retained_size;
 mod syntax_element_places;
 
-pub use edit_shift::{EditShift, Mapped};
+pub use edit_shift::{DeclarationEdit, EditShift, Mapped};
+pub use module_edit::ModuleEdit;
+pub use python_edit::PythonBodyEdit;
 pub use syntax_element_places::{SyntaxHolder, SyntaxPlace};
 pub(crate) mod rust_macros;
 
@@ -585,6 +592,54 @@ pub struct SyntaxFacts {
     macro_invocation_ranges: MacroInvocationRanges,
     #[serde(skip)]
     inner_attribute_ranges: InnerAttributeRanges,
+    #[serde(skip)]
+    kept_body_edit: KeptBodyEdit,
+}
+
+/// What a compare of one facts value with earlier facts of its file answered last
+/// ([`SyntaxFacts::body_edit_from`]).
+///
+/// The earlier facts are known by their allocation. The weak reference holds none of their
+/// rows, and no other facts take their address while it stands.
+///
+/// A clone starts empty, as [`InvalidDeclarations`] does.
+#[derive(Debug, Default)]
+struct KeptBodyEdit(Mutex<Option<(Weak<SyntaxFacts>, Option<EditShift>)>>);
+
+impl Clone for KeptBodyEdit {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl KeptBodyEdit {
+    /// The kept answer for `before`, or the one of `compare`, which is kept in its place.
+    /// Another thread that asks meanwhile waits for it.
+    fn answer(
+        &self,
+        before: &Arc<SyntaxFacts>,
+        compare: impl FnOnce() -> Option<EditShift>,
+    ) -> Option<EditShift> {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((earlier, answer)) = kept.as_ref()
+            && std::ptr::eq(earlier.as_ptr(), Arc::as_ptr(before))
+        {
+            return *answer;
+        }
+        let answer = compare();
+        *kept = Some((Arc::downgrade(before), answer));
+        answer
+    }
+
+    /// The allocation of the earlier facts, once nothing else holds them.
+    fn retained_size<T: get_size2::GetSizeTracker>(&self, mut tracker: T) -> (usize, T) {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let gone = kept.as_ref().is_some_and(|(earlier, _)| {
+            earlier.strong_count() == 0 && tracker.track(earlier.as_ptr().cast::<()>())
+        });
+        let allocation = std::mem::size_of::<SyntaxFacts>() + 2 * std::mem::size_of::<usize>();
+        (if gone { allocation } else { 0 }, tracker)
+    }
 }
 
 /// The ranges of the inner attributes a Rust source writes for its own module, answered once
@@ -634,6 +689,8 @@ impl MacroInvocationRanges {
 
 /// Parse-error validation of one facts value's declarations, answered once and kept.
 ///
+/// An analysis that found an error answers it from its own tree.
+///
 /// A clone starts empty: a caller that copies facts through [`Arc::make_mut`] may change the
 /// declarations the copy holds, so the copy validates its own.
 #[derive(Debug, Default)]
@@ -651,6 +708,26 @@ impl Clone for InvalidDeclarations {
 }
 
 impl InvalidDeclarations {
+    /// Leaves the ranges of `symbols` in a kept answer, after others were taken out.
+    fn narrow(&mut self, symbols: &[SyntaxSymbol]) {
+        let Some((_, invalid)) = self.0.get_mut() else {
+            return;
+        };
+        let Some(invalid) = invalid else {
+            // Fewer declarations can pass a bound that refused all of them.
+            *self = Self::default();
+            return;
+        };
+        if invalid.is_empty() {
+            return;
+        }
+        let declared = symbols
+            .iter()
+            .map(|symbol| symbol.item_range)
+            .collect::<std::collections::BTreeSet<_>>();
+        invalid.retain(|range| declared.contains(range));
+    }
+
     fn retained_bytes(&self) -> usize {
         self.0
             .get()
@@ -685,6 +762,7 @@ impl PartialEq for SyntaxFacts {
             invalid_declarations: _,
             macro_invocation_ranges: _,
             inner_attribute_ranges: _,
+            kept_body_edit: _,
         } = self;
         *origin == other.origin
             && *language == other.language
@@ -912,6 +990,7 @@ impl SyntaxDocument {
                 invalid_declarations: InvalidDeclarations::default(),
                 macro_invocation_ranges: MacroInvocationRanges::default(),
                 inner_attribute_ranges: InnerAttributeRanges::default(),
+                kept_body_edit: KeptBodyEdit::default(),
             }),
         }
     }
@@ -925,9 +1004,9 @@ impl SyntaxDocument {
             .iter()
             .any(SyntaxSymbol::is_package_binding)
         {
-            Arc::make_mut(&mut self.facts)
-                .symbols
-                .retain(|symbol| !symbol.is_package_binding());
+            let facts = Arc::make_mut(&mut self.facts);
+            facts.symbols.retain(|symbol| !symbol.is_package_binding());
+            facts.invalid_declarations.narrow(&facts.symbols);
         }
         self
     }
@@ -992,6 +1071,35 @@ impl SyntaxDocument {
     ) -> Self {
         Arc::make_mut(&mut self.facts).inner_attribute_ranges =
             InnerAttributeRanges(std::sync::OnceLock::from(ranges));
+        self
+    }
+
+    /// Keeps which declarations the errors below `root` invalidate, so
+    /// [`SyntaxFacts::invalid_declarations`] answers under `limits` without parsing again.
+    ///
+    /// `root` is the tree of the whole `source` these facts were read from. Call this last:
+    /// the answer covers the declarations the document holds now. Facts without an error keep
+    /// nothing.
+    pub(crate) fn with_invalid_declarations(
+        mut self,
+        root: tree_sitter::Node<'_>,
+        source: crate::SyntaxSource<'_>,
+        limits: crate::SyntaxLimits,
+    ) -> Self {
+        if !self.facts.has_errors {
+            return self;
+        }
+        let ranges = self.facts.item_ranges();
+        let invalid = crate::parse_errors::invalid_declarations_in(
+            root,
+            &self.facts.language,
+            source,
+            limits,
+            &ranges,
+        )
+        .ok();
+        Arc::make_mut(&mut self.facts).invalid_declarations =
+            InvalidDeclarations(std::sync::OnceLock::from((limits, invalid)));
         self
     }
 
@@ -1320,13 +1428,21 @@ impl SyntaxFacts {
         self.has_errors
     }
 
+    fn item_ranges(&self) -> Vec<ByteRange> {
+        self.symbols
+            .iter()
+            .map(|symbol| symbol.item_range)
+            .collect()
+    }
+
     /// Item ranges of these facts' declarations that contain a parser error or sit inside an
     /// error subtree, as [`crate::SyntaxProvider::invalid_declarations`] answers them.
     ///
-    /// `source` must be the bytes these facts were parsed from. The first call under `limits`
-    /// parses `source` again; later calls under the same limits reuse that answer, so a pass
-    /// that runs on every index build validates a held file once. `None` is a refusal: no
-    /// provider for the language or a crossed syntax bound.
+    /// `source` must be the bytes these facts were parsed from. Facts an analysis under
+    /// `limits` built from a source with an error already hold the answer. Other facts parse
+    /// `source` again on the first call; later calls under the same limits reuse that answer,
+    /// so a pass that runs on every index build validates a held file once. `None` is a
+    /// refusal: no provider for the language or a crossed syntax bound.
     #[must_use]
     pub fn invalid_declarations(
         &self,
@@ -1334,13 +1450,8 @@ impl SyntaxFacts {
         limits: crate::SyntaxLimits,
     ) -> Option<std::collections::BTreeSet<ByteRange>> {
         let validate = || {
-            let ranges = self
-                .symbols
-                .iter()
-                .map(|symbol| symbol.item_range)
-                .collect::<Vec<_>>();
             crate::registry::provider_for_language(&self.language)?
-                .invalid_declarations(source, limits, &ranges)
+                .invalid_declarations(source, limits, &self.item_ranges())
                 .ok()
         };
         let (validated, invalid) = self
@@ -1487,6 +1598,7 @@ impl SyntaxFacts {
             invalid_declarations: InvalidDeclarations::default(),
             macro_invocation_ranges: MacroInvocationRanges::default(),
             inner_attribute_ranges: InnerAttributeRanges::default(),
+            kept_body_edit: KeptBodyEdit::default(),
         }
     }
 }

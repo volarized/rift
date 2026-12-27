@@ -3,8 +3,8 @@
 //! A [`Table`] keeps its rows private, so a step reads one only through a lookup that is
 //! recorded, misses included. A row is compared by the declarations it names, not by their
 //! positions: a declaration is its file, its name and its ordinal there. A step that reads
-//! more of a declaration than that, its text, its facts or a position, records the
-//! declaring file with [`record_declarations`].
+//! more of a declaration than that, its text, its facts or its position, records it with
+//! [`record_declaration`], and one that reads more of the file with [`record_declarations`].
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
@@ -13,7 +13,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, DocumentPlacement, ShippedLanguage, SyntaxSymbol};
+use rift_syntax::{DocumentPlacement, ShippedLanguage, SyntaxSymbol};
 
 use super::super::Target;
 use super::askers::{Askers, Form, Question, Stage};
@@ -22,7 +22,7 @@ use super::{READS, reads, record_file};
 
 /// One step can put this many distinct questions to the tables. A step with more keeps no
 /// list of them.
-const QUESTIONS_MAX: usize = 16_384;
+pub(super) const QUESTIONS_MAX: usize = 16_384;
 
 /// Workers share the questions of one publication through this many locks.
 const SHARDS: usize = 16;
@@ -169,14 +169,26 @@ pub(in crate::static_resolution) enum Key {
     File(Box<str>),
     /// A declaration of a file by its qualified name and its ordinal.
     Declaration(Box<str>, Box<str>, usize),
-    /// A position in a file.
-    Site(Box<str>, ByteRange),
-    /// A position in a file, read in the crate of one of its placements.
-    PlacedSite(Box<str>, SymbolAddress, ByteRange),
-    /// A position in a file, read in one of the other crates that declare the file.
-    ContextSite(Box<str>, usize, ByteRange),
-    /// The type at a position of a file, with whether it dereferences mutably.
-    Wrapper(Box<str>, ByteRange, bool),
+    /// The same, read in the crate of one of the placements of the file.
+    PlacedDeclaration(Box<str>, Box<str>, usize, SymbolAddress),
+    /// The same, read in one of the other crates that declare the file.
+    ContextDeclaration(Box<str>, Box<str>, usize, usize),
+    /// The same for a type, with whether it dereferences mutably.
+    Wrapper(Box<str>, Box<str>, usize, bool),
+}
+
+/// A declaration as the tables name it: the path of its file, its qualified name and its
+/// ordinal there. No two declarations of a file share both, and an edit beside a declaration
+/// leaves its key as it is.
+pub(in crate::static_resolution) type DeclarationKey<'a> = (&'a str, &'a str, usize);
+
+/// The key of the declaration `symbol` of the file at `path`.
+pub(in crate::static_resolution) fn declaration_key<'a>(
+    path: &'a str,
+    symbol: &'a SyntaxSymbol,
+) -> DeclarationKey<'a> {
+    let name = symbol.qualified_name.as_str();
+    (path, name, symbol.declaration_ordinal)
 }
 
 /// A key as a lookup spells it.
@@ -185,12 +197,6 @@ pub(in crate::static_resolution) trait Asked {
 
     /// The path this key is, so that a repeated miss is found without a copy.
     fn path(&self) -> Option<&[String]> {
-        None
-    }
-
-    /// The file a position in the key belongs to. The step learned the position there, so
-    /// it reads the file: an edit moves the row, and leaves another or none at the key.
-    fn placed_in(&self) -> Option<&str> {
         None
     }
 }
@@ -246,53 +252,40 @@ impl Asked for str {
     }
 }
 
-impl Asked for (&str, ByteRange) {
+impl Asked for DeclarationKey<'_> {
     fn key(&self) -> Key {
-        Key::Site(self.0.into(), self.1)
-    }
-
-    fn placed_in(&self) -> Option<&str> {
-        Some(self.0)
+        Key::Declaration(self.0.into(), self.1.into(), self.2)
     }
 }
 
-impl Asked for (&str, &SymbolAddress, ByteRange) {
+impl Asked for (DeclarationKey<'_>, &SymbolAddress) {
     fn key(&self) -> Key {
-        Key::PlacedSite(self.0.into(), self.1.clone(), self.2)
-    }
-
-    fn placed_in(&self) -> Option<&str> {
-        Some(self.0)
+        let ((path, name, ordinal), module) = *self;
+        Key::PlacedDeclaration(path.into(), name.into(), ordinal, module.clone())
     }
 }
 
-impl Asked for (&str, usize, ByteRange) {
+impl Asked for (DeclarationKey<'_>, usize) {
     fn key(&self) -> Key {
-        Key::ContextSite(self.0.into(), self.1, self.2)
-    }
-
-    fn placed_in(&self) -> Option<&str> {
-        Some(self.0)
+        let ((path, name, ordinal), context) = *self;
+        Key::ContextDeclaration(path.into(), name.into(), ordinal, context)
     }
 }
 
-impl Asked for (&str, ByteRange, bool) {
+impl Asked for (DeclarationKey<'_>, bool) {
     fn key(&self) -> Key {
-        Key::Wrapper(self.0.into(), self.1, self.2)
-    }
-
-    fn placed_in(&self) -> Option<&str> {
-        Some(self.0)
+        let ((path, name, ordinal), mutable) = *self;
+        Key::Wrapper(path.into(), name.into(), ordinal, mutable)
     }
 }
 
 /// The categories of a declaration.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::static_resolution) struct Kinds(Box<[SymbolKind]>);
 
 /// A declaration without its positions: everything a pass reads of a looked-up symbol
 /// before it records the declaring file.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::static_resolution) struct Declared {
     path: Box<str>,
     /// The module of the placement, which tells the placements of a shared source apart.
@@ -311,12 +304,11 @@ pub(in crate::static_resolution) struct Declared {
 }
 
 /// One part of a table row, in owned form.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::static_resolution) enum Cell {
     Nothing,
     Count(usize),
     Text(Box<str>),
-    Range(ByteRange),
     Declared(Box<Declared>),
 }
 
@@ -325,9 +317,9 @@ impl Cell {
         Self::Text(text.into())
     }
 
-    pub(super) fn heap_bytes(&self) -> usize {
+    pub(in crate::static_resolution) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Nothing | Self::Count(_) | Self::Range(_) => 0,
+            Self::Nothing | Self::Count(_) => 0,
             Self::Text(text) => text.len(),
             Self::Declared(declared) => {
                 let address = |address: &Option<SymbolAddress>| {
@@ -417,12 +409,6 @@ impl Row for String {
     }
 }
 
-impl Row for ByteRange {
-    fn cells(&self, cells: &mut Vec<Cell>) {
-        cells.push(Cell::Range(*self));
-    }
-}
-
 impl<R: Row> Row for Option<R> {
     fn cells(&self, cells: &mut Vec<Cell>) {
         match self {
@@ -448,30 +434,14 @@ impl<A: Row, B: Row> Row for (A, B) {
     }
 }
 
-pub(super) fn written_out(row: &(impl Row + ?Sized)) -> Box<[Cell]> {
+pub(in crate::static_resolution) fn written_out(row: &(impl Row + ?Sized)) -> Box<[Cell]> {
     let mut cells = Vec::new();
     row.cells(&mut cells);
     cells.into_boxed_slice()
 }
 
 impl Key {
-    /// The file whose position this key is.
-    pub(super) fn placed_in(&self) -> Option<&str> {
-        match self {
-            Self::Path(_)
-            | Self::Pair(..)
-            | Self::Member(..)
-            | Self::Name(_)
-            | Self::File(_)
-            | Self::Declaration(..) => None,
-            Self::Site(path, _)
-            | Self::PlacedSite(path, _, _)
-            | Self::ContextSite(path, _, _)
-            | Self::Wrapper(path, _, _) => Some(path),
-        }
-    }
-
-    pub(super) fn heap_bytes(&self) -> usize {
+    pub(in crate::static_resolution) fn heap_bytes(&self) -> usize {
         match self {
             Self::Path(path) => path_bytes(path),
             Self::Pair(first, second) => first.capacity().saturating_add(second.capacity()),
@@ -479,13 +449,11 @@ impl Key {
                 .len()
                 .saturating_add(class.len())
                 .saturating_add(member.len()),
-            Self::Declaration(path, name, _) => path.len().saturating_add(name.len()),
-            Self::Name(path)
-            | Self::File(path)
-            | Self::Site(path, _)
-            | Self::PlacedSite(path, _, _)
-            | Self::ContextSite(path, _, _)
-            | Self::Wrapper(path, _, _) => path.len(),
+            Self::Declaration(path, name, _)
+            | Self::PlacedDeclaration(path, name, _, _)
+            | Self::ContextDeclaration(path, name, _, _)
+            | Self::Wrapper(path, name, _, _) => path.len().saturating_add(name.len()),
+            Self::Name(path) | Self::File(path) => path.len(),
         }
     }
 }
@@ -576,6 +544,14 @@ pub(super) struct Asking {
     below: BTreeSet<(TableName, Vec<String>)>,
     /// Addresses of the paths and the symbols of modules.
     modules: HashSet<(usize, usize)>,
+    /// The same of the declarations the step reads.
+    declarations: HashSet<(usize, usize)>,
+    /// Addresses of the paths of the Rust files in which the step looks names up.
+    bindings: HashSet<usize>,
+    /// The names the step asked of each Python file.
+    names: BTreeMap<String, BTreeSet<Box<str>>>,
+    /// What the step asked of ECMAScript modules.
+    exports: BTreeSet<Question>,
     full: bool,
 }
 
@@ -594,6 +570,46 @@ impl Asking {
         }
     }
 
+    /// An empty list for one piece of the step.
+    pub(super) fn piece(&self) -> Self {
+        Self {
+            fills: self.fills,
+            ..Self::of(self.interned.as_ref())
+        }
+    }
+
+    /// Adds what the pieces of the step asked. `interned` gives every piece the same
+    /// allocation for a question, by which one that several pieces ask is listed once.
+    pub(super) fn join(&mut self, pieces: Vec<Self>) {
+        let listed = self
+            .held
+            .iter()
+            .map(|question| Arc::as_ptr(question).addr());
+        let mut listed = listed.collect::<HashSet<_>>();
+        for piece in pieces {
+            self.seen.extend(piece.seen);
+            for (table, paths) in piece.missed_paths {
+                self.missed_paths.entry(table).or_default().extend(paths);
+            }
+            self.missed_keys.extend(piece.missed_keys);
+            self.packages.extend(piece.packages);
+            self.below.extend(piece.below);
+            self.modules.extend(piece.modules);
+            self.declarations.extend(piece.declarations);
+            self.bindings.extend(piece.bindings);
+            for (path, names) in piece.names {
+                self.names.entry(path).or_default().extend(names);
+            }
+            self.exports.extend(piece.exports);
+            self.full |= piece.full;
+            for question in piece.held {
+                if listed.insert(Arc::as_ptr(&question).addr()) {
+                    self.push(question);
+                }
+            }
+        }
+    }
+
     /// The questions of the step; [`Question::Unlisted`] stands for more than
     /// [`QUESTIONS_MAX`].
     pub(super) fn finish(self) -> Vec<Arc<Question>> {
@@ -604,6 +620,59 @@ impl Asking {
             questions.map(Arc::new).collect()
         } else {
             self.held
+        }
+    }
+
+    /// Whether the step fills the tables.
+    pub(super) const fn fills(&self) -> bool {
+        self.fills
+    }
+
+    /// Whether every question so far is in the list. A step without a list names the files
+    /// it read instead of declarations and places in them.
+    pub(super) const fn is_complete(&self) -> bool {
+        self.interned.is_some() && !self.full
+    }
+
+    /// Lists that the step reads `symbol` of the file at `path`.
+    pub(super) fn declaration(&mut self, path: &str, symbol: &SyntaxSymbol) {
+        let at = (path.as_ptr().addr(), std::ptr::from_ref(symbol).addr());
+        if self.is_complete() && self.declarations.insert(at) {
+            let name = symbol.qualified_name.as_str().into();
+            let ordinal = symbol.declaration_ordinal;
+            self.ask(Question::Declaration(path.into(), name, ordinal));
+        }
+    }
+
+    /// Lists that the step asks what the Python file at `path` states of `name`.
+    pub(super) fn name(&mut self, path: &str, name: &str) {
+        if !self.is_complete() {
+            return;
+        }
+        if let Some(names) = self.names.get_mut(path) {
+            if names.contains(name) {
+                return;
+            }
+            names.insert(name.into());
+        } else {
+            let names = BTreeSet::from([name.into()]);
+            self.names.insert(path.to_owned(), names);
+        }
+        self.ask(Question::Declaration(path.into(), name.into(), 0));
+    }
+
+    /// Lists what the step asks an ECMAScript module.
+    pub(super) fn module(&mut self, question: Question) {
+        if self.is_complete() && !self.exports.contains(&question) {
+            self.exports.insert(question.clone());
+            self.ask(question);
+        }
+    }
+
+    /// Lists that the step looks up names written in the file at `path`.
+    pub(super) fn bindings(&mut self, path: &str) {
+        if self.is_complete() && self.bindings.insert(path.as_ptr().addr()) {
+            self.ask(Question::Bindings(path.into()));
         }
     }
 
@@ -672,11 +741,33 @@ impl Asking {
 /// Records that the step reads the text, the facts or a position of a declaration in the
 /// file at `path`.
 ///
-/// The file joins the files the step read, so any edit of it runs the step again. A body
-/// edit has to do so as well: it moves the later declarations of the file, and a lookup
-/// that found nothing at a position of before would go on finding nothing there.
+/// The file joins the files the step read, so an edit of it runs the step again. A body
+/// edit does not: the step reads the same of the file, and what it names there takes its
+/// present place.
 pub(in crate::static_resolution) fn record_declarations(path: &str) {
     record_file(path);
+}
+
+/// Records that the step reads `target` and nothing else of its file: its text, its facts,
+/// its place, whether the configuration admits it, and the headers of the items around it.
+///
+/// An edit of the file runs the step again when it touches the declaration
+/// (`SyntaxFacts::declaration_edit`), and always when it is not known what it touches. A
+/// step that also resolves the types written there records them with [`record_naming`]. One
+/// that goes through the items of the file reads more: it takes the file from `Files::get` or
+/// records it with [`record_declarations`].
+pub(in crate::static_resolution) fn record_declaration(target: Target<'_>) {
+    reads(|reads| reads.declaration(target));
+}
+
+/// Records that the step reads `target` as [`record_declaration`] does, and looks up what the
+/// types written there and in the headers around it name.
+///
+/// The names are found among the `use` items and the other bindings of the file, so an edit
+/// of these runs the step again as well (`DeclarationEdit::keeps_bindings`). What a name stands
+/// for outside the file the step asks the tables.
+pub(in crate::static_resolution) fn record_naming(target: Target<'_>) {
+    reads(|reads| reads.naming(target));
 }
 
 /// Records that the step asks whether the configuration admits the module `symbol` of the
@@ -698,8 +789,7 @@ pub(in crate::static_resolution) fn record_module(path: &str, symbol: &SyntaxSym
 
 /// The key of a module among the answers of [`TableName::ModuleAdmission`].
 pub(in crate::static_resolution) fn module_key(path: &str, symbol: &SyntaxSymbol) -> Key {
-    let name = symbol.qualified_name.as_str();
-    Key::Declaration(path.into(), name.into(), symbol.declaration_ordinal)
+    declaration_key(path, symbol).key()
 }
 
 /// Records a lookup in `table`, which finds its answers without rows of its own
@@ -717,21 +807,16 @@ pub(in crate::static_resolution) fn record_row<Q: Asked + ?Sized>(
     held: Option<usize>,
     files: impl FnOnce(&mut dyn FnMut(&str)),
 ) {
-    reads(|reads| {
-        if let Some(path) = key.placed_in() {
-            reads.file(path);
-        }
-        match held {
-            Some(address) => {
-                let first = reads
-                    .asking
-                    .found((address, false), || Question::Row(form, key.key()));
-                if first && reads.asking.fills {
-                    files(&mut |path| reads.file(path));
-                }
+    reads(|reads| match held {
+        Some(address) => {
+            let first = reads
+                .asking
+                .found((address, false), || Question::Row(form, key.key()));
+            if first && reads.asking.fills {
+                files(&mut |path| reads.file(path));
             }
-            None => reads.asking.missed(form, key),
         }
+        None => reads.asking.missed(form, key),
     });
 }
 
@@ -741,18 +826,13 @@ pub(in crate::static_resolution) fn record_presence<Q: Asked + ?Sized>(
     key: &Q,
     held: Option<usize>,
 ) {
-    reads(|reads| {
-        if let Some(path) = key.placed_in() {
-            reads.file(path);
+    reads(|reads| match held {
+        Some(address) => {
+            reads
+                .asking
+                .found((address, true), || Question::Present(form, key.key()));
         }
-        match held {
-            Some(address) => {
-                reads
-                    .asking
-                    .found((address, true), || Question::Present(form, key.key()));
-            }
-            None => reads.asking.missed(form, key),
-        }
+        None => reads.asking.missed(form, key),
     });
 }
 
@@ -770,7 +850,6 @@ pub(in crate::static_resolution) fn record_below(form: Form, prefix: &[String]) 
 #[derive(Debug)]
 pub(in crate::static_resolution) struct Table<K, V> {
     name: TableName,
-    stage: Stage,
     rows: BTreeMap<K, V>,
 }
 
@@ -778,20 +857,14 @@ impl<K: Ord, V> Table<K, V> {
     pub(in crate::static_resolution) const fn new(name: TableName) -> Self {
         Self {
             name,
-            stage: Stage::FINISHED,
             rows: BTreeMap::new(),
         }
-    }
-
-    /// States which form of the table the lookups from now on read.
-    pub(in crate::static_resolution) const fn set_stage(&mut self, stage: Stage) {
-        self.stage = stage;
     }
 
     pub(in crate::static_resolution) const fn form(&self) -> Form {
         Form {
             table: self.name,
-            stage: self.stage,
+            stage: Stage::FINISHED,
         }
     }
 
@@ -801,11 +874,6 @@ impl<K: Ord, V> Table<K, V> {
 
     pub(in crate::static_resolution) fn entry(&mut self, key: K) -> btree_map::Entry<'_, K, V> {
         self.rows.entry(key)
-    }
-
-    /// Takes the rows out to prepare them again.
-    pub(in crate::static_resolution) fn take_rows(&mut self) -> BTreeMap<K, V> {
-        std::mem::take(&mut self.rows)
     }
 
     pub(in crate::static_resolution) fn set_rows(&mut self, rows: BTreeMap<K, V>) {
@@ -920,43 +988,23 @@ impl Held for &str {
     }
 }
 
-impl Held for (&str, ByteRange) {
+impl Held for DeclarationKey<'_> {
     fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
-        let rows: &'row BTreeMap<(&'row str, ByteRange), V> = rows;
-        let Key::Site(path, range) = key else {
+        let rows: &'row BTreeMap<DeclarationKey<'row>, V> = rows;
+        let Key::Declaration(path, name, ordinal) = key else {
             return None;
         };
-        rows.get(&(&**path, *range))
+        rows.get(&(&**path, &**name, *ordinal))
     }
 }
 
-impl Held for (&str, &SymbolAddress, ByteRange) {
+impl Held for (DeclarationKey<'_>, bool) {
     fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
-        let rows: &'row BTreeMap<(&'row str, &'row SymbolAddress, ByteRange), V> = rows;
-        let Key::PlacedSite(path, module, range) = key else {
+        let rows: &'row BTreeMap<(DeclarationKey<'row>, bool), V> = rows;
+        let Key::Wrapper(path, name, ordinal, mutable) = key else {
             return None;
         };
-        rows.get(&(&**path, module, *range))
-    }
-}
-
-impl Held for (&str, usize, ByteRange) {
-    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
-        let rows: &'row BTreeMap<(&'row str, usize, ByteRange), V> = rows;
-        let Key::ContextSite(path, context, range) = key else {
-            return None;
-        };
-        rows.get(&(&**path, *context, *range))
-    }
-}
-
-impl Held for (&str, ByteRange, bool) {
-    fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
-        let rows: &'row BTreeMap<(&'row str, ByteRange, bool), V> = rows;
-        let Key::Wrapper(path, range, mutable) = key else {
-            return None;
-        };
-        rows.get(&(&**path, *range, *mutable))
+        rows.get(&((&**path, &**name, *ordinal), *mutable))
     }
 }
 
@@ -988,14 +1036,6 @@ impl<K: Held, V: Row> Answering for Table<K, V> {
     }
 }
 
-impl<V> Table<Vec<String>, V> {
-    /// Whether any path of the table starts with `prefix`.
-    pub(in crate::static_resolution) fn holds_below(&self, prefix: &[String]) -> bool {
-        record_below(self.form(), prefix);
-        Held::below(&self.rows, prefix)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::askers::{Asker, Questions, Step};
@@ -1016,39 +1056,33 @@ mod tests {
 
     #[test]
     fn a_pass_lists_each_question_once_with_its_misses() {
-        let mut table = bases(&["app::a"]);
-        let form = |stage| Form {
-            table: TableName::Bases,
-            stage,
-        };
-        for stage in [Stage::FINISHED, Stage(3)] {
-            table.set_stage(stage);
-            let interned = Arc::new(Interned::default());
-            let ((), reads) = record("src/lib.rs", Some(&interned), || {
-                for _ in 0..2 {
-                    assert!(table.get(&path("app::a")).is_some());
-                    assert!(table.contains_key(&path("app::a")));
-                    assert!(!table.contains_key(&path("app::b")));
-                    assert!(table.holds_below(&path("app")));
-                    assert_eq!(table.values().count(), 1);
-                    record_declarations("src/lib.rs");
-                    record_declarations("src/a.rs");
-                }
-                assert!(!unobserved(|| table.contains_key(&path("app::c"))));
-            });
-            assert_eq!(reads.files.iter().collect::<Vec<_>>(), ["src/a.rs"]);
-            assert_eq!(
-                reads.asking.finish(),
-                [
-                    Question::Row(form(stage), Key::Path(path("app::a"))),
-                    Question::Present(form(stage), Key::Path(path("app::a"))),
-                    Question::Row(form(stage), Key::Path(path("app::b"))),
-                    Question::Below(form(stage), path("app")),
-                    Question::Whole(form(stage)),
-                ]
-                .map(Arc::new)
-            );
-        }
+        let table = bases(&["app::a"]);
+        let form = table.form();
+        let interned = Arc::new(Interned::default());
+        let ((), reads) = record("src/lib.rs", Some(&interned), || {
+            for _ in 0..2 {
+                assert!(table.get(&path("app::a")).is_some());
+                assert!(table.contains_key(&path("app::a")));
+                assert!(!table.contains_key(&path("app::b")));
+                record_below(table.form(), &path("app"));
+                assert_eq!(table.values().count(), 1);
+                record_declarations("src/lib.rs");
+                record_declarations("src/a.rs");
+            }
+            assert!(!unobserved(|| table.contains_key(&path("app::c"))));
+        });
+        assert_eq!(reads.files.iter().collect::<Vec<_>>(), ["src/a.rs"]);
+        assert_eq!(
+            reads.asking.finish(),
+            [
+                Question::Row(form, Key::Path(path("app::a"))),
+                Question::Present(form, Key::Path(path("app::a"))),
+                Question::Row(form, Key::Path(path("app::b"))),
+                Question::Below(form, path("app")),
+                Question::Whole(form),
+            ]
+            .map(Arc::new)
+        );
     }
 
     #[test]

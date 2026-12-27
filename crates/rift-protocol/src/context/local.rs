@@ -40,6 +40,21 @@ impl ResolverInputs {
         Ok(Self { inputs: result })
     }
 
+    /// These observations with `inputs` in place of the ones held at the same addresses. An
+    /// input held at no address is left out.
+    #[must_use]
+    pub fn observed_again<'input>(
+        mut self,
+        inputs: impl Iterator<Item = &'input ResolverInput>,
+    ) -> Self {
+        for input in inputs {
+            if let Some(held) = self.inputs.get_mut(&input.source.to_string()) {
+                held.clone_from(input);
+            }
+        }
+        self
+    }
+
     /// Observations in canonical address order.
     pub fn inputs(&self) -> impl Iterator<Item = &ResolverInput> {
         self.inputs.values()

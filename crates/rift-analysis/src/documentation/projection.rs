@@ -5,7 +5,7 @@
 //! answers from and looks each ranked candidate up in them, so a read never rebuilds the
 //! mappings of collections that did not change.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_core::ProjectPath;
@@ -34,26 +34,14 @@ pub enum DocumentationProjectionTarget {
 enum HeldCollection<'collection> {
     Shared(Arc<DocumentationCollection>),
     Borrowed(&'collection DocumentationCollection),
-    /// Shared with its owner, read for every source but the hidden project paths.
-    Hiding(Arc<DocumentationCollection>, Arc<BTreeSet<ProjectPath>>),
 }
 
 impl HeldCollection<'_> {
     fn collection(&self) -> &DocumentationCollection {
         match self {
-            Self::Shared(collection) | Self::Hiding(collection, _) => collection,
+            Self::Shared(collection) => collection,
             Self::Borrowed(collection) => collection,
         }
-    }
-
-    /// Whether the layer reads nothing of `source`: a project file the collection's owner
-    /// replaced or removed.
-    fn hides(&self, source: &DocumentationContentIdentity) -> bool {
-        let Self::Hiding(_, hidden) = self else {
-            return false;
-        };
-        matches!(&source.source,
-            DocumentationSourceIdentity::Project { path } if hidden.contains(path.0.as_str()))
     }
 }
 
@@ -87,12 +75,66 @@ struct ResolvedMapping<'layer> {
 /// so the layer is built when its collections change and read by every projection until
 /// then. Collections are joined in the order given; a lookup answers mappings in that
 /// order.
+///
+/// A layer built by [`DocumentationLayer::shared_over`] holds the tables of its own
+/// collections alone and reads the rest from the layer below it.
 #[derive(Debug)]
 pub struct DocumentationLayer<'collection> {
     collections: Vec<HeldCollection<'collection>>,
     mappings: Vec<(DocumentIdentity, Mapping)>,
     blocks: Vec<(DocumentationRecordKey, BlockAddress)>,
     sources: Vec<(DocumentationContentIdentity, u32)>,
+    below: Option<LayerBelow>,
+}
+
+/// The layer another one lies over, read for every source but the hidden project paths.
+#[derive(Debug)]
+struct LayerBelow {
+    layer: Arc<DocumentationLayer<'static>>,
+    /// The project paths the owner of the layer above replaced or removed.
+    hidden: Arc<BTreeSet<ProjectPath>>,
+    /// The order of the blocks below among the owners of one identity, where the layer
+    /// above holds a block of that identity too. It replaces the one the layer below holds.
+    owner_orders: BTreeMap<DocumentIdentity, Vec<(BlockAddress, usize)>>,
+}
+
+impl LayerBelow {
+    fn hides(&self, source: &DocumentationContentIdentity) -> bool {
+        matches!(&source.source,
+            DocumentationSourceIdentity::Project { path }
+                if self.hidden.contains(path.0.as_str()))
+    }
+
+    fn mappings(&self, identity: &DocumentIdentity) -> impl Iterator<Item = ResolvedMapping<'_>> {
+        let orders = self.owner_orders.get(identity);
+        self.layer
+            .own_mappings(identity)
+            .map(move |mapping| {
+                let mut resolved = self.layer.resolved(mapping);
+                let order = orders
+                    .into_iter()
+                    .flatten()
+                    .find(|(block, _)| mapping.owner && *block == mapping.block);
+                if let Some((_, order)) = order {
+                    resolved.owner_order = *order;
+                }
+                resolved
+            })
+            .filter(move |mapping| !self.hides(&mapping.block.source))
+    }
+
+    fn block_address(&self, identity: &DocumentationRecordKey) -> Option<BlockAddress> {
+        self.layer
+            .block_address(identity)
+            .filter(|address| !self.hides(&self.layer.block_at(*address).source))
+    }
+
+    fn source(&self, identity: &DocumentationContentIdentity) -> Option<&DocumentationSource> {
+        if self.hides(identity) {
+            return None;
+        }
+        self.layer.own_source(identity)
+    }
 }
 
 mod retained_size;
@@ -116,27 +158,54 @@ impl DocumentationLayer<'static> {
 }
 
 impl DocumentationLayer<'static> {
-    /// Builds one layer over collections `own` and the collection of the base it lies on.
+    /// Builds one layer over collections `own` and the layer of the base they lie on.
     ///
     /// The layer answers for every block of `own` and for every block of `below` whose
     /// source is not a project path in `hidden`: the paths `own`'s owner replaced or removed.
-    /// A reader of the layer cannot tell it from one built over the collection a whole build
-    /// of the same tree makes.
+    /// Building it reads the blocks of `own` alone. Once the owners `own` shares with `below`
+    /// are ranked again, a reader of the layer cannot tell it from one built over the
+    /// collection a whole build of the same tree makes.
     ///
     /// # Errors
     ///
-    /// Refuses the conditions [`DocumentationLayer::shared`] refuses.
-    pub fn shared_below(
+    /// Refuses the conditions [`DocumentationLayer::shared`] refuses, and a `below` that lies
+    /// over a layer itself.
+    pub fn shared_over(
         own: impl IntoIterator<Item = Arc<DocumentationCollection>>,
-        below: Arc<DocumentationCollection>,
+        below: Arc<DocumentationLayer<'static>>,
         hidden: Arc<BTreeSet<ProjectPath>>,
     ) -> Result<Self, RiftError> {
-        Self::build(
-            own.into_iter()
-                .map(HeldCollection::Shared)
-                .chain([HeldCollection::Hiding(below, hidden)])
-                .collect(),
-        )
+        if below.below.is_some() {
+            return errors::analysis::documentation_limit_exceeded()
+                .field("projection.below")
+                .fail();
+        }
+        let mut layer = Self::shared(own)?;
+        let below = LayerBelow {
+            layer: below,
+            hidden,
+            owner_orders: BTreeMap::new(),
+        };
+        if layer
+            .sources
+            .iter()
+            .any(|(source, _)| below.source(source).is_some())
+        {
+            return errors::analysis::documentation_duplicate_source()
+                .field("projection.source")
+                .fail();
+        }
+        if layer
+            .blocks
+            .iter()
+            .any(|(block, _)| below.block_address(block).is_some())
+        {
+            return errors::analysis::documentation_identity_invalid()
+                .field("projection.block")
+                .fail();
+        }
+        layer.below = Some(below);
+        Ok(layer)
     }
 }
 
@@ -158,6 +227,10 @@ impl<'collection> DocumentationLayer<'collection> {
         )
     }
 
+    /// The whole build stays on the calling thread. An index holds its layer in a cell that
+    /// is filled once, and reads that run as jobs of a worker pool wait for it. If the build
+    /// waited for jobs of a pool, its thread could take up such a read meanwhile, and that
+    /// read would wait for the build it interrupts.
     fn build(collections: Vec<HeldCollection<'collection>>) -> Result<Self, RiftError> {
         if u32::try_from(collections.len()).is_err() {
             return errors::analysis::documentation_limit_exceeded()
@@ -172,6 +245,7 @@ impl<'collection> DocumentationLayer<'collection> {
             mappings,
             blocks,
             sources,
+            below: None,
         })
     }
 
@@ -261,7 +335,8 @@ impl<'collection> DocumentationLayer<'collection> {
     }
 
     /// Records a declaration's semantic order among one symbol's documentation owners.
-    /// Lower orders define the symbol before higher-order implementations.
+    /// Lower orders define the symbol before higher-order implementations. The block may be
+    /// one the layer below holds: its order is replaced for the readers of this layer.
     ///
     /// # Errors
     ///
@@ -272,6 +347,19 @@ impl<'collection> DocumentationLayer<'collection> {
         block_identity: &DocumentationRecordKey,
         order: usize,
     ) -> Result<(), RiftError> {
+        if let Some(below) = &mut self.below
+            && let Some(address) = below.block_address(block_identity)
+        {
+            if !below.layer.owner_mapping(identity, address).0 {
+                return errors::analysis::documentation_target_missing()
+                    .field("block.owner")
+                    .fail();
+            }
+            let orders = below.owner_orders.entry(identity.clone()).or_default();
+            orders.retain(|(block, _)| *block != address);
+            orders.push((address, order));
+            return Ok(());
+        }
         let address = self.owned_block_address(block_identity)?;
         let start = self
             .mappings
@@ -324,33 +412,65 @@ impl<'collection> DocumentationLayer<'collection> {
         (owned, end)
     }
 
-    /// Blocks this layer holds across its collections.
+    /// Blocks this layer answers for, counted across its collections and the layer below.
     #[must_use]
     pub fn block_count(&self) -> usize {
-        self.blocks.len()
+        let below = self.below.iter().flat_map(|below| {
+            let blocks = below.layer.blocks.iter();
+            blocks.filter(move |(_, block)| !below.hides(&below.layer.block_at(*block).source))
+        });
+        self.blocks.len() + below.count()
     }
 
-    /// Ranking identities this layer maps, one per identity and block.
+    /// Ranking identities this layer maps, one per identity and block, counted across its
+    /// collections and the layer below.
     #[must_use]
     pub fn mapping_count(&self) -> usize {
-        self.mappings.len()
+        let below = self.below.iter().flat_map(|below| {
+            let mappings = below.layer.mappings.iter();
+            mappings.filter(move |(_, held)| !below.hides(&below.layer.block_at(held.block).source))
+        });
+        self.mappings.len() + below.count()
     }
 
+    /// The attached-comment blocks the declaration `identity` owns.
+    pub fn owned_blocks(
+        &self,
+        identity: &DocumentIdentity,
+    ) -> impl Iterator<Item = &DocumentationBlock> {
+        self.mappings(identity)
+            .filter(|mapping| mapping.owner)
+            .map(|mapping| mapping.block)
+    }
+
+    /// The mappings of this layer's own collections, then those of the layer below.
     fn mappings(&self, identity: &DocumentIdentity) -> impl Iterator<Item = ResolvedMapping<'_>> {
+        let below = self.below.iter();
+        self.own_mappings(identity)
+            .map(move |mapping| self.resolved(mapping))
+            .chain(below.flat_map(move |below| below.mappings(identity)))
+    }
+
+    fn own_mappings(&self, identity: &DocumentIdentity) -> impl Iterator<Item = &Mapping> {
         let start = self
             .mappings
             .partition_point(|(existing, _)| existing < identity);
         self.mappings[start..]
             .iter()
             .take_while(move |(existing, _)| existing == identity)
-            .map(|(_, mapping)| ResolvedMapping {
-                block: self.block_at(mapping.block),
-                document_range: mapping.document_range.as_ref(),
-                owner: mapping.owner,
-                owner_order: mapping.owner_order,
-            })
+            .map(|(_, mapping)| mapping)
     }
 
+    fn resolved<'layer>(&'layer self, mapping: &'layer Mapping) -> ResolvedMapping<'layer> {
+        ResolvedMapping {
+            block: self.block_at(mapping.block),
+            document_range: mapping.document_range.as_ref(),
+            owner: mapping.owner,
+            owner_order: mapping.owner_order,
+        }
+    }
+
+    /// The address of a block in this layer's own collections.
     fn block_address(&self, identity: &DocumentationRecordKey) -> Option<BlockAddress> {
         let position = self
             .blocks
@@ -363,11 +483,21 @@ impl<'collection> DocumentationLayer<'collection> {
         &self,
         identity: &DocumentationRecordKey,
     ) -> Option<(&DocumentationCollection, &DocumentationBlock)> {
-        let address = self.block_address(identity)?;
-        Some((self.collection_at(address), self.block_at(address)))
+        if let Some(address) = self.block_address(identity) {
+            return Some((self.collection_at(address), self.block_at(address)));
+        }
+        let below = self.below.as_ref()?;
+        let address = below.block_address(identity)?;
+        let layer = &below.layer;
+        Some((layer.collection_at(address), layer.block_at(address)))
     }
 
     fn source(&self, identity: &DocumentationContentIdentity) -> Option<&DocumentationSource> {
+        self.own_source(identity)
+            .or_else(|| self.below.as_ref()?.source(identity))
+    }
+
+    fn own_source(&self, identity: &DocumentationContentIdentity) -> Option<&DocumentationSource> {
         let position = self
             .sources
             .binary_search_by(|(existing, _)| existing.cmp(identity))
@@ -557,13 +687,14 @@ impl<'layer> DocumentationProjection<'layer> {
         &self,
         identity: &DocumentIdentity,
     ) -> Option<(&DocumentationCollection, &DocumentationBlock)> {
-        let digest = DocumentationRecordKey(
+        let record_key = DocumentationRecordKey(
             identity
                 .as_str()
                 .strip_prefix("\u{1f}documentation-block/")?
                 .to_owned(),
         );
-        self.layers().find_map(|layer| layer.located_block(&digest))
+        self.layers()
+            .find_map(|layer| layer.located_block(&record_key))
     }
 }
 
@@ -611,7 +742,7 @@ impl Projected {
 #[derive(Default)]
 struct ProjectedOrder {
     order: Vec<RankedIdentity>,
-    positions: std::collections::BTreeMap<DocumentIdentity, usize>,
+    positions: BTreeMap<DocumentIdentity, usize>,
 }
 
 impl ProjectedOrder {
@@ -637,11 +768,10 @@ fn layer_sources(
                 .index()
                 .sources
                 .iter()
-                .filter(|source| !held.hides(&source.identity))
                 .map(|source| (source.identity.clone(), position)),
         );
     }
-    sort_by_key(&mut sources);
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
     if sources.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return errors::analysis::documentation_duplicate_source()
             .field("projection.source")
@@ -664,11 +794,10 @@ fn layer_blocks(
         blocks.extend(
             (0_u32..)
                 .zip(&held.collection().index().blocks)
-                .filter(|(_, found)| !held.hides(&found.source))
                 .map(|(block, found)| (found.identity.clone(), BlockAddress { collection, block })),
         );
     }
-    sort_by_key(&mut blocks);
+    blocks.sort_by(|left, right| left.0.cmp(&right.0));
     if blocks.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return errors::analysis::documentation_identity_invalid()
             .field("projection.block")
@@ -679,57 +808,15 @@ fn layer_blocks(
 
 /// Every ranking identity a layer maps, sorted by identity, in collection order within one
 /// identity, with a repeated block and owner kept once.
-///
-/// Each collection's mappings are derived independently, so with the `parallel` feature
-/// they are derived across the rayon pool and sorted with its stable parallel sort; the
-/// order a lookup answers in is the same either way.
 fn layer_mappings(
     collections: &[HeldCollection<'_>],
 ) -> Result<Vec<(DocumentIdentity, Mapping)>, RiftError> {
-    let derived = derive_mappings(collections)?;
-    let mut mappings = derived.into_iter().flatten().collect::<Vec<_>>();
-    sort_by_key(&mut mappings);
-    Ok(without_repeated_blocks(mappings))
-}
-
-#[cfg(feature = "parallel")]
-fn derive_mappings(
-    collections: &[HeldCollection<'_>],
-) -> Result<Vec<Vec<(DocumentIdentity, Mapping)>>, RiftError> {
-    use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
-
-    collections
-        .par_iter()
-        .enumerate()
-        .map(|(position, held)| collection_mappings(held, collection_position(position)))
-        .collect()
-}
-
-#[cfg(not(feature = "parallel"))]
-fn derive_mappings(
-    collections: &[HeldCollection<'_>],
-) -> Result<Vec<Vec<(DocumentIdentity, Mapping)>>, RiftError> {
-    collections
-        .iter()
-        .enumerate()
-        .map(|(position, held)| collection_mappings(held, collection_position(position)))
-        .collect()
-}
-
-/// A collection's position, which [`DocumentationLayer::build`] checked fits `u32`.
-fn collection_position(position: usize) -> u32 {
-    u32::try_from(position).unwrap_or(u32::MAX)
-}
-
-/// Stable sort on the first member, across the rayon pool with the `parallel` feature.
-fn sort_by_key<K: Ord + Send, V: Send>(entries: &mut [(K, V)]) {
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::slice::ParallelSliceMut;
-        entries.par_sort_by(|left, right| left.0.cmp(&right.0));
+    let mut mappings = Vec::new();
+    for (position, held) in (0_u32..).zip(collections) {
+        mappings.extend(collection_mappings(held, position)?);
     }
-    #[cfg(not(feature = "parallel"))]
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    mappings.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(without_repeated_blocks(mappings))
 }
 
 /// Keeps the first mapping for each identity, block, and owner, in sorted order.
@@ -764,9 +851,6 @@ fn collection_mappings(
     let collection = held.collection();
     let mut additions = Vec::new();
     for (block_position, block) in (0_u32..).zip(&collection.index().blocks) {
-        if held.hides(&block.source) {
-            continue;
-        }
         let address = BlockAddress {
             collection: position,
             block: block_position,
@@ -994,7 +1078,7 @@ fn collapse_input(input: &RankingInput) -> Vec<RankedIdentity> {
 /// The first entry's file range stands, and a later one fills it when the first held none.
 fn push_or_union(
     order: &mut Vec<RankedIdentity>,
-    positions: &mut std::collections::BTreeMap<DocumentIdentity, usize>,
+    positions: &mut BTreeMap<DocumentIdentity, usize>,
     ranked: RankedIdentity,
 ) {
     let Some(position) = positions.get(ranked.identity()).copied() else {
@@ -1843,7 +1927,7 @@ mod tests {
             )
         };
         let mut blocks = vec![owned("guide", 0), owned("other", 6), owned("third", 12)];
-        let digests = blocks.iter().map(|block| block.identity.clone()).collect();
+        let record_keys = blocks.iter().map(|block| block.identity.clone()).collect();
         let guide = source_named("guide.md");
         let plain = block(
             &guide,
@@ -1855,12 +1939,16 @@ mod tests {
         );
         let unowned = plain.identity.clone();
         blocks.push(plain);
-        (collection(vec![source, guide], blocks), digests, unowned)
+        (
+            collection(vec![source, guide], blocks),
+            record_keys,
+            unowned,
+        )
     }
 
     #[test]
     fn pairs_associated_in_one_pass_equal_pairs_associated_one_at_a_time() {
-        let (collection, digests, unowned) = owned_blocks();
+        let (collection, record_keys, unowned) = owned_blocks();
         let unknown = fixture_key(b"absent");
         let layer = || bounded(&[&collection]);
         let package = |name: &str| DocumentIdentity::new(name).expect("package identity");
@@ -1868,16 +1956,16 @@ mod tests {
         // Repeated pairs, identities out of order, one identity over several blocks, and
         // an identity the layer already maps to its own block.
         let accepted = vec![
-            (package("m"), &digests[1]),
-            (package("b"), &digests[0]),
-            (package("m"), &digests[0]),
-            (package("m"), &digests[1]),
-            (package("z"), &digests[2]),
-            (package("b"), &digests[2]),
-            (package("a"), &digests[1]),
-            (package("b"), &digests[0]),
-            (package(&guide), &digests[0]),
-            (package("m"), &digests[2]),
+            (package("m"), &record_keys[1]),
+            (package("b"), &record_keys[0]),
+            (package("m"), &record_keys[0]),
+            (package("m"), &record_keys[1]),
+            (package("z"), &record_keys[2]),
+            (package("b"), &record_keys[2]),
+            (package("a"), &record_keys[1]),
+            (package("b"), &record_keys[0]),
+            (package(&guide), &record_keys[0]),
+            (package("m"), &record_keys[2]),
         ];
         let mut refused_block = accepted.clone();
         refused_block.insert(4, (package("c"), &unowned));

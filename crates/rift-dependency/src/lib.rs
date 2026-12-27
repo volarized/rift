@@ -16,6 +16,7 @@ mod jvm;
 mod manifest;
 mod node;
 mod npm;
+mod reading;
 mod resolver;
 mod resolvers;
 mod stdlib;
@@ -33,6 +34,7 @@ pub use context::{
 pub use jvm::{JvmBuildFile, JvmBuildSystem};
 pub use node::node_workspace_globs;
 pub use npm::NpmResolver;
+pub use reading::InputReading;
 pub use resolver::{
     CommandFailure, CommandOutput, ContextInputs, ContextRequest, DependencyResolver,
     FileObservation, LOCKFILE_BYTES_MAX, PACKAGES_MAX, ResolverName, StaticInputs,
@@ -42,7 +44,7 @@ pub use resolvers::{is_claimed_manifest, is_context_input, resolvers};
 pub use stdlib::{
     LanguageVersion, LanguageVersionKind, STANDARD_LIBRARY_MANAGER, StandardLibrary,
     StandardLibraryAnswer, StandardLibraryRequest, python_environment_runtime,
-    rust_toolchain_channel, standard_library_answer,
+    refuse_project_toolchain, rust_toolchain_channel, standard_library_answer,
 };
 pub use uv::{
     PROJECT_ENVIRONMENT_DIRECTORY, PROJECT_ENVIRONMENT_MARKER, SitePackages, UvResolver,

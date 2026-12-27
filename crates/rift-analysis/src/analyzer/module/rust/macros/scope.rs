@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rift_syntax::{
     ByteRange, RustAttribute, RustGrammarSyntaxKind as K, RustKeyword, RustMacroName, RustStdName,
-    ScopeRange, StaticRustMacroBarrier,
+    RustSymbolKind, ScopeRange, StaticRustMacroBarrier,
 };
 
 use super::{Scope, SelectedFile, consume, group};
@@ -15,6 +15,9 @@ type Modules<'callback> = Option<&'callback mut dyn FnMut(ByteRange, &Scope) -> 
 
 pub(super) struct Tokens<'a> {
     rows: Vec<(ByteRange, &'a str)>,
+    /// The function bodies outside the crate-level macro calls, sorted and disjoint. No
+    /// macro that a body defines or imports by name is in textual scope after it.
+    bodies: Vec<ByteRange>,
     facts: Option<&'a rift_syntax::StaticFacts>,
     inert_items: BTreeSet<ByteRange>,
     bindings: BTreeSet<String>,
@@ -55,11 +58,13 @@ impl<'a> Tokens<'a> {
         }) {
             return None;
         }
+        let bodies = written_bodies(file);
         let mut result = Self {
             rows,
             facts: file.syntax.static_facts(),
             inert_items: BTreeSet::new(),
-            bindings: BTreeSet::new(),
+            bindings: exported_macros(file, &bodies),
+            bodies,
             complete: true,
             pending: (Vec::new(), false),
             depth: limits.syntax_depth_max(),
@@ -87,7 +92,7 @@ impl<'a> Tokens<'a> {
                 ScopeRange::File => range,
                 ScopeRange::Inner(inner) => *inner,
             };
-            if within_module(&isolated, scope_range) {
+            if within(&isolated, scope_range) {
                 continue;
             }
             let Some(children) = children else {
@@ -106,7 +111,7 @@ impl<'a> Tokens<'a> {
             }
         }
         for (range, _, children) in file.syntax.macro_invocations()? {
-            if within_module(&isolated, *range) {
+            if within(&isolated, *range) {
                 continue;
             }
             if let Some(bare) = thread_local_statics(&result.range(*range)?, result.depth)
@@ -258,6 +263,18 @@ impl<'a> Tokens<'a> {
     }
 
     pub(super) fn range(&self, range: ByteRange) -> Option<Vec<&'a str>> {
+        let rows = self.rows_in(range)?;
+        Some(rows.iter().map(|(_, token)| *token).collect())
+    }
+
+    /// The tokens of `range` outside the function bodies in it.
+    fn outside_bodies(&self, range: ByteRange) -> Option<Vec<&'a str>> {
+        let rows = self.rows_in(range)?.iter();
+        let outside = rows.filter(|(row, _)| !within(&self.bodies, *row));
+        Some(outside.map(|(_, token)| *token).collect())
+    }
+
+    fn rows_in(&self, range: ByteRange) -> Option<&[(ByteRange, &'a str)]> {
         let start = self
             .rows
             .partition_point(|(row, _)| row.start < range.start);
@@ -270,7 +287,7 @@ impl<'a> Tokens<'a> {
             return None;
         }
         self.charge(rows.len())?;
-        Some(rows.iter().map(|(_, token)| *token).collect())
+        Some(rows)
     }
 
     pub(super) fn outward_bindings(
@@ -765,6 +782,23 @@ impl<'a> Tokens<'a> {
         self.item_tokens(&tokens, scope, library, self.depth, true, &mut None)
     }
 
+    /// The effects of an item that the file itself writes, not one inside a macro call. A
+    /// function or method changes the textual scope of macros by its attributes and its
+    /// header at most, so its body is not read.
+    pub(super) fn written_item(
+        &self,
+        range: ByteRange,
+        scope: &mut Scope,
+        library: bool,
+        validate: bool,
+    ) -> Option<()> {
+        let tokens = self.outside_bodies(range)?;
+        if self.inert_item(range) {
+            return Some(());
+        }
+        self.item_tokens(&tokens, scope, library, self.depth, validate, &mut None)
+    }
+
     pub(super) fn empty_invocation(&self, range: ByteRange, name: &str) -> bool {
         let Some(tokens) = self.range(range) else {
             return false;
@@ -1116,8 +1150,9 @@ impl<'a> Tokens<'a> {
         {
             return false;
         }
-        !self.rows.iter().any(|(_, token)| {
+        !self.rows.iter().any(|(range, token)| {
             [RustAttribute::NO_STD, RustAttribute::NO_IMPLICIT_PRELUDE].contains(token)
+                && !within(&self.bodies, *range)
         })
     }
 
@@ -1259,8 +1294,8 @@ impl<'a> Tokens<'a> {
         validate: bool,
     ) -> Option<()> {
         self.charge(input.len())?;
-        let range = self.module_range(input)?;
         let start = input.iter().position(|token| *token == "{")?;
+        let range = self.module_range(input)?;
         let width = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
         if !rift_syntax::SyntaxDocument::function_header(&input[..start], (self.rows.len(), width))
         {
@@ -1629,11 +1664,32 @@ fn identifier(input: &mut &[&str]) -> Option<String> {
     Some(name)
 }
 
-fn within_module(isolated: &[ByteRange], range: ByteRange) -> bool {
-    let end = isolated.partition_point(|module| module.start <= range.start);
-    isolated[..end]
+/// The function bodies of `file` outside its crate-level macro calls. A macro receives the
+/// body of a function in its call as tokens and can use them in any way.
+fn written_bodies(file: &SelectedFile<'_>) -> Vec<ByteRange> {
+    let calls = file.syntax.macro_invocations().unwrap_or_default();
+    let calls = calls.iter().map(|(range, _, _)| *range).collect::<Vec<_>>();
+    let mut bodies = super::function_bodies(file);
+    bodies.retain(|body| !within(&calls, *body));
+    bodies
+}
+
+/// The macros defined in `bodies` that `macro_export` makes names of the crate root.
+fn exported_macros(file: &SelectedFile<'_>, bodies: &[ByteRange]) -> BTreeSet<String> {
+    let macros = file.syntax.symbols().iter().filter(|symbol| {
+        symbol.kind == RustSymbolKind::MACRO
+            && symbol.visibility.as_deref() == Some(RustKeyword::PUB)
+            && within(bodies, symbol.item_range)
+    });
+    macros.map(|symbol| symbol.name.clone()).collect()
+}
+
+/// Whether one of the sorted disjoint `outer` ranges encloses `range`.
+fn within(outer: &[ByteRange], range: ByteRange) -> bool {
+    let end = outer.partition_point(|outer| outer.start <= range.start);
+    outer[..end]
         .last()
-        .is_some_and(|module| module.encloses(range))
+        .is_some_and(|outer| outer.encloses(range))
 }
 
 /// Exact names an ordinary, fully bounded use item can introduce.

@@ -178,7 +178,8 @@ fn missing(
 
 /// Writes the edges of one requested address: its title and context line, then one group for
 /// each direction. Each row holds the kind, the other symbol, where that symbol is, and each
-/// line where the relation is written; the columns line up across both directions.
+/// line where the relation is written; the columns line up across both directions. A page past
+/// the last names itself and the number of pages.
 pub(super) fn edges(
     out: &mut crate::output::text::TextWriter,
     entry: &SymbolEdges,
@@ -192,7 +193,11 @@ pub(super) fn edges(
         entry.symbol.as_str(),
         &super::layout::context_label(context),
     )?;
-    out.raw_line(0, "edges:")?;
+    if entry.page > entry.pages {
+        out.raw_line(0, &format!("edges ({}/{}):", entry.page, entry.pages))?;
+    } else {
+        out.raw_line(0, "edges:")?;
+    }
     let groups = [
         ("in", &entry.edges.incoming),
         ("out", &entry.edges.outgoing),

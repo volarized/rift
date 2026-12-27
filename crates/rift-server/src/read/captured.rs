@@ -10,7 +10,7 @@ use rift_protocol::occurrence::StoredOccurrence;
 use rift_protocol::read::{EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions};
 
 /// One captured use: the symbol that owns it, the symbol it reaches, and where it is written.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CapturedEdge {
     from: SymbolAddress,
     to: SymbolAddress,
@@ -190,6 +190,11 @@ impl CapturedEdges {
     #[must_use]
     pub fn incoming(&self, to: &SymbolAddress) -> Vec<&CapturedEdge> {
         self.at(self.incoming.get(to))
+    }
+
+    /// Every captured edge, as [`Self::edges`] orders them.
+    pub(crate) fn into_edges(self) -> Vec<CapturedEdge> {
+        self.edges
     }
 
     /// Every captured edge.

@@ -7,17 +7,25 @@ use rift_protocol::map::{MapLanguage, MapPackage, MapVersionKind, MapWorktreeSta
 use rift_protocol::read::PathPattern;
 
 use super::facts::{quoted_value, wire_name};
-use super::layout::{Sections, counted};
-use crate::output::text::{TextError, TextWriter};
+use super::layout::{Sections, aligned_rows, counted};
+use super::symbol::indented;
+use crate::output::policy::OutputPolicy;
+use crate::output::text::{TextError, TextWriter, visible};
+use crate::skill::USAGE_COUNT_QUERY;
 
-/// Languages, directories, and entry points that help locate a starting point.
-pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), TextError> {
+/// How many of the most used symbols the text names. The JSON body holds every symbol.
+const MOST_REFERENCED_SHOWN: usize = 20;
+
+/// Languages, directories, and entry points that help locate a starting point. `output` is
+/// what the reader gets of this answer: the text alone, or the JSON body as well.
+pub(super) fn answer(
+    out: &mut TextWriter,
+    map: &WorkspaceMap,
+    output: OutputPolicy,
+) -> Result<(), TextError> {
     out.raw_line(0, "workspace map")?;
     let mut older = Vec::new();
-    {
-        let mut sections = Sections::new(out);
-        worktree_lines(&mut sections, &mut older, map)?;
-    }
+    worktree_lines(out, &mut older, map)?;
     worktree_note(out, &older, map.worktree_limit)?;
     let mut sections = Sections::new(out);
     if !map.languages.is_empty() {
@@ -52,20 +60,7 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
             sections.entry(0, symbol.as_str())?;
         }
     }
-    let mut hubs = map.hubs.iter().filter(|hub| hub.references > 0).peekable();
-    if hubs.peek().is_some() {
-        sections.open("most referenced")?;
-        for hub in hubs {
-            sections.entry(
-                0,
-                &format!(
-                    "{} | {}",
-                    hub.symbol.as_str(),
-                    counted(hub.references, "reference")
-                ),
-            )?;
-        }
-    }
+    most_referenced_lines(&mut sections, map, output)?;
     if !map.docs.is_empty() {
         sections.open("documentation")?;
         for path in &map.docs {
@@ -109,8 +104,50 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
     Ok(())
 }
 
-fn worktree_lines(
+fn most_referenced_lines(
     sections: &mut Sections<'_>,
+    map: &WorkspaceMap,
+    output: OutputPolicy,
+) -> Result<(), TextError> {
+    // Ranked by count, so the used symbols come first.
+    let used = map.hubs.partition_point(|hub| hub.references > 0);
+    if used > 0 {
+        sections.open("most referenced")?;
+        for hub in &map.hubs[..used.min(MOST_REFERENCED_SHOWN)] {
+            sections.entry(
+                0,
+                &format!(
+                    "{} | {}",
+                    hub.symbol.as_str(),
+                    counted(hub.references, "reference")
+                ),
+            )?;
+        }
+        if used > MOST_REFERENCED_SHOWN {
+            match output {
+                OutputPolicy::All => sections.entry(
+                    0,
+                    &format!("{} more in the JSON", used - MOST_REFERENCED_SHOWN),
+                )?,
+                OutputPolicy::Text => {
+                    sections.entry(
+                        0,
+                        &format!(
+                            "{MOST_REFERENCED_SHOWN} of {used} used symbols. Count the usages of \
+                             another with `search`, its address inside `<>`:"
+                        ),
+                    )?;
+                    sections.entry(1, USAGE_COUNT_QUERY)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The worktree rows, with their columns lined up over the whole block.
+fn worktree_lines(
+    out: &mut TextWriter,
     out_note: &mut Vec<String>,
     map: &WorkspaceMap,
 ) -> Result<(), TextError> {
@@ -132,7 +169,11 @@ fn worktree_lines(
     } else {
         String::new()
     };
-    sections.open(&format!("worktrees ({indexed}/{total} indexed{newest})"))?;
+    out.raw_line(
+        0,
+        &format!("worktrees ({indexed}/{total} indexed{newest}):"),
+    )?;
+    let mut rows = Vec::with_capacity(total);
     for (position, worktree) in map.worktrees.iter().enumerate() {
         let branch = worktree.branch.as_deref().unwrap_or("detached");
         let head = worktree.head.as_deref().unwrap_or("-");
@@ -147,13 +188,22 @@ fn worktree_lines(
             }
             MapWorktreeState::NotIndexed => "not indexed".to_owned(),
         };
-        sections.entry(
-            0,
-            &format!(
-                "context: {} | {} | {branch} | HEAD {head} | {state}",
-                worktree.context, worktree.folder,
-            ),
-        )?;
+        let cells = [
+            format!("context: {}", worktree.context),
+            worktree.folder.clone(),
+            branch.to_owned(),
+            format!("HEAD {head}"),
+            state,
+        ];
+        rows.push(
+            cells
+                .iter()
+                .map(|cell| Some(visible(cell).into_owned()))
+                .collect::<Vec<_>>(),
+        );
+    }
+    for line in aligned_rows(&rows) {
+        indented(out, 1, &line)?;
     }
     Ok(())
 }

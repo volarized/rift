@@ -38,6 +38,32 @@ pub struct PlacedAlias {
     pub visibility: Option<String>,
 }
 
+impl PlacedAlias {
+    /// Whether both export the same declaration under the same name, wherever it lies in
+    /// its source.
+    fn agrees_beside_place(&self, other: &Self) -> bool {
+        let Self {
+            name,
+            qualified_name,
+            identity,
+            target_identity,
+            target_source,
+            module_target,
+            range,
+            visibility,
+        } = self;
+        let unit = rift_core::DeclarationBinding::unit;
+        *name == other.name
+            && *qualified_name == other.qualified_name
+            && *identity == other.identity
+            && *target_identity == other.target_identity
+            && target_source.as_ref().map(unit) == other.target_source.as_ref().map(unit)
+            && *module_target == other.module_target
+            && *range == other.range
+            && *visibility == other.visibility
+    }
+}
+
 /// Logical identity and language supplied by an established declaration mapping.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogicalDeclaration {
@@ -525,6 +551,38 @@ impl DocumentPlacement {
         &self.aliases
     }
 
+    /// Whether `other` places the document alike, except that a declaration an alias names
+    /// may lie elsewhere in its source: an edit above it moves it.
+    #[must_use]
+    pub fn agrees_beside_alias_places(&self, other: &Self) -> bool {
+        let Self {
+            origin,
+            unit,
+            identity_path,
+            identity_anchors,
+            scoped_identity_anchors,
+            module,
+            module_path,
+            aliases,
+            logical_declarations,
+            rust_replaced_scopes,
+        } = self;
+        *origin == other.origin
+            && *unit == other.unit
+            && *identity_path == other.identity_path
+            && *identity_anchors == other.identity_anchors
+            && *scoped_identity_anchors == other.scoped_identity_anchors
+            && *module == other.module
+            && *module_path == other.module_path
+            && *logical_declarations == other.logical_declarations
+            && *rust_replaced_scopes == other.rust_replaced_scopes
+            && aliases.len() == other.aliases.len()
+            && aliases
+                .iter()
+                .zip(&other.aliases)
+                .all(|(alias, other)| alias.agrees_beside_place(other))
+    }
+
     /// Number of additional export alias declarations.
     #[must_use]
     pub fn aliases_count(&self) -> usize {
@@ -587,7 +645,9 @@ impl SyntaxPublicationBuilder {
     ///
     /// The caller compares the captured syntax and complete placement before offering
     /// the block. The builder checks its provider, physical unit, and revisions.
-    /// A refused block leaves this builder unchanged.
+    /// A refused block leaves this builder unchanged. `held` is the publication
+    /// [`Self::build_reusing`] is given; a block of another one is added by
+    /// [`Self::add_shared_source`].
     pub fn add_unchanged_source(
         &mut self,
         held: &ProviderPublication,
@@ -595,21 +655,9 @@ impl SyntaxPublicationBuilder {
         unit: &SourceUnitId,
         revision: (SourceRevision, TreeRevision),
     ) -> bool {
-        if held.provider() != &self.provider || range.start > range.end {
-            return false;
-        }
         let start = self.admitted;
-        let Some(block) = held.carry_source(
-            range.clone(),
-            unit,
-            revision,
-            (self.publication, self.source_revision, self.tree_revision),
-        ) else {
+        if !self.add_shared_source(held, range.clone(), unit, revision) {
             return false;
-        };
-        self.admitted += block.len();
-        if !block.is_empty() {
-            self.blocks.push(block);
         }
         if !range.is_empty() {
             if let Some((prior, target)) = self.carried.last_mut()
@@ -620,6 +668,34 @@ impl SyntaxPublicationBuilder {
             } else {
                 self.carried.push((range, start));
             }
+        }
+        true
+    }
+
+    /// Copies a source block of `other`, under the same comparison by the caller and the
+    /// same checks as [`Self::add_unchanged_source`]. `other` can be any publication of this
+    /// provider: its ordinals are not reused.
+    pub fn add_shared_source(
+        &mut self,
+        other: &ProviderPublication,
+        range: std::ops::Range<usize>,
+        unit: &SourceUnitId,
+        revision: (SourceRevision, TreeRevision),
+    ) -> bool {
+        if other.provider() != &self.provider || range.start > range.end {
+            return false;
+        }
+        let Some(block) = other.carry_source(
+            range,
+            unit,
+            revision,
+            (self.publication, self.source_revision, self.tree_revision),
+        ) else {
+            return false;
+        };
+        self.admitted += block.len();
+        if !block.is_empty() {
+            self.blocks.push(block);
         }
         true
     }

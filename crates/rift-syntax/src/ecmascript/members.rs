@@ -2,6 +2,7 @@
 
 use crate::EcmaScriptWellKnownName;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use rift_error::RiftError;
@@ -367,18 +368,30 @@ const MEMBER_OWNERS: [EcmaScriptSymbolKind; 3] = [
     EcmaScriptSymbolKind::Variable,
 ];
 
-pub(super) fn record<'tree>(
+/// Whether an assignment under `root` can write a member by name. Only then [`record`] reads the
+/// links of the tree. Without a syntax error such a target holds the `.` before the name.
+pub(super) fn written(root: Node<'_>, source: &str, facts: &StaticFacts) -> bool {
+    let named = |target| {
+        text(source, target).is_none_or(|target| target.contains(EcmaScriptNodeKind::Dot.as_str()))
+    };
+    let errors = root.has_error();
+    facts
+        .assignments()
+        .iter()
+        .any(|&target| errors || named(target))
+}
+
+pub(super) fn record(
     rules: &EcmaScriptRules<'_>,
     source: &str,
     language: &Language,
     facts: &StaticFacts,
-    visits: &Visits<'tree>,
-    assignments: &[Node<'tree>],
+    visits: &Visits<'_>,
     symbols: &mut Vec<SyntaxSymbol>,
 ) -> Result<Vec<StaticMemberAlias>, RiftError> {
-    let functions = assignments
-        .iter()
-        .filter_map(|&assignment| {
+    let functions = visits
+        .of_kind(rules.kinds.assignment_expression)
+        .filter_map(|assignment| {
             let visited = visits.containing(extract::byte_range(assignment).ok()?)?;
             (visited.syntax_element() == assignment)
                 .then(|| member_function(rules, visited, source))
@@ -393,6 +406,7 @@ pub(super) fn record<'tree>(
     let mut containers = BTreeMap::new();
     let mut aliases = Vec::new();
     let mut prototype_aliases = Vec::new();
+    let mut repeated = extract::RepeatedNames::within(rules.limits);
     // Assignments and declarations share the admitted syntax count. Renaming touches only
     // declarations in a callable's source interval, at most once per admitted ancestor depth.
     for function in functions {
@@ -426,11 +440,15 @@ pub(super) fn record<'tree>(
         } else {
             None
         };
+        let value = extract::byte_range(function.value)?;
+        let inside = declarations.within(symbols, value);
         let container = symbols[owner].qualified_name.clone();
         let Some(name) = source.get(function.name.byte_range()) else {
             continue;
         };
         let qualified = extract::qualify(".", &container, name);
+        // The method and each declaration inside spell it in two names.
+        repeated.count(qualified.len(), 2 * (inside.len() + 1))?;
         let declaration = method_declaration(
             rules,
             source,
@@ -440,16 +458,8 @@ pub(super) fn record<'tree>(
             target.is_some(),
         )?;
         let parent = qualification(rules, function.visited, source, &containers);
-        declarations
-            .outlined
-            .insert(extract::byte_range(function.value)?);
-        declarations.rename(
-            symbols,
-            extract::byte_range(function.value)?,
-            &parent,
-            &qualified,
-            rules,
-        );
+        declarations.outlined.insert(value);
+        declarations.rename(symbols, inside, value, &parent, &qualified, rules);
         containers.insert(assignment.id(), qualified.clone());
         *declarations.names.entry(qualified.clone()).or_default() += 1;
         let method = method(
@@ -724,21 +734,26 @@ impl<'walk, 'tree> DeclarationNames<'walk, 'tree> {
         true
     }
 
+    /// The places in `ordered` of the declarations that start in `range`.
+    fn within(&self, symbols: &[SyntaxSymbol], range: ByteRange) -> Range<usize> {
+        let place = |offset| {
+            self.ordered
+                .partition_point(|&index| symbols[index].range.start < offset)
+        };
+        place(range.start)..place(range.end)
+    }
+
+    /// Moves the declarations at the places `inside` that `range` encloses under `qualified`.
     fn rename(
         &mut self,
         symbols: &mut [SyntaxSymbol],
+        inside: Range<usize>,
         range: ByteRange,
         parent: &str,
         qualified: &str,
         rules: &EcmaScriptRules<'_>,
     ) {
-        let start = self
-            .ordered
-            .partition_point(|&index| symbols[index].range.start < range.start);
-        let end = self
-            .ordered
-            .partition_point(|&index| symbols[index].range.start < range.end);
-        for position in start..end {
+        for position in inside {
             let index = self.ordered[position];
             let symbol = &mut symbols[index];
             if !range.encloses(symbol.item_range) {

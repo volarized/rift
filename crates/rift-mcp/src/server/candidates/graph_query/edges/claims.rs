@@ -63,7 +63,7 @@ impl RiftMcp {
                 .map(flow_request)
                 .collect::<Vec<_>>();
             let next = self
-                .provider_claims(
+                .provider_claims_by(
                     resolved,
                     &requests,
                     &[rift_protocol::read::TraversalDirection::Out],
@@ -82,9 +82,31 @@ impl RiftMcp {
         Ok(claims)
     }
 
+    /// [`Self::provider_claims`], ended at `end`: the engines stop there on their own, but the
+    /// comparison of the tree after them does not. A read that asks no engine waits for nothing,
+    /// so it answers even when `end` is past.
+    pub(in crate::server) async fn provider_claims_by(
+        &self,
+        resolved: &ResolvedWorkspace,
+        requests: &[SymbolCandidatesParams],
+        directions: &[TraversalDirection],
+        end: tokio::time::Instant,
+    ) -> Result<ProviderClaims, RiftError> {
+        let claims = Box::pin(self.provider_claims(resolved, requests, directions, end));
+        tokio::time::timeout_at(end, claims)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(rift_error::errors::server::read_unavailable()
+                    .operation("engine references")
+                    .detail("the request readiness deadline elapsed")
+                    .error())
+            })
+    }
+
     /// Reads language-engine and server claims for the candidates each request selects, in
     /// `directions`, retaining every original row at its physical occurrence. Engine failures
-    /// propagate through the shared read deadline.
+    /// propagate through the shared read deadline. An answer that leaves the engines out gets
+    /// no claims, with the engines as not covering the read.
     pub(in crate::server) async fn provider_claims(
         &self,
         resolved: &ResolvedWorkspace,
@@ -105,6 +127,16 @@ impl RiftMcp {
         if requests.is_empty() {
             return Ok(claims);
         }
+        if crate::server::engines_left_out() {
+            claims.coverage.insert(EdgeProvider::Engine, false);
+            return Ok(claims);
+        }
+        // Outside an answer that starts over there is nothing to note it in.
+        let _ = crate::server::ANSWER_READS.try_with(|reads| {
+            reads
+                .asked_engine
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        });
         let reads = Arc::clone(&resolved.published.reads);
         let served = self
             .lanes

@@ -172,18 +172,18 @@ impl ReadService {
             })
     }
 
-    /// Reads one page of the edges `publication` holds. The publication is the one
-    /// [`Self::edge_publication`] gave for the same `request` and `directions`.
+    /// Reads every edge `publication` holds at once, without the line of an occurrence. The
+    /// publication is the one [`Self::edge_publication`] gave for the same `request` and
+    /// `directions`.
     ///
     /// # Errors
     /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
-    pub fn published_edges(
+    pub fn every_published_edge(
         &self,
         publication: &rift_provider::OccurrencePublication,
         request: &SymbolCandidatesParams,
         directions: &[TraversalDirection],
         include: EdgesInclude,
-        edge_cursor: Option<&str>,
         context: &LocalContext,
     ) -> Result<SymbolEdgesResult, RiftError> {
         request.check_page("edges")?;
@@ -227,19 +227,49 @@ impl ReadService {
         let Some(pagination) = pagination else {
             return unavailable(SymbolUnavailableReason::Selection);
         };
-        let mut candidates: Vec<_> = candidates
+        let candidates = candidates
             .into_iter()
             .map(|(identity, adjacency)| adjacency.finish(identity.binding()))
             .collect();
-        self.place_entries(&mut candidates);
+        let closest = if pagination.total == 0 && self.unread_library(&request.fqdn)?.is_none() {
+            self.closest_to_missing(&request.fqdn)?
+        } else {
+            Vec::new()
+        };
+        Ok(SymbolEdgesResult {
+            fqdn: request.fqdn.clone(),
+            candidates,
+            pagination,
+            next_cursor: None,
+            closest,
+        })
+    }
+
+    /// Reads one page of the edges [`Self::every_published_edge`] reads, each occurrence with
+    /// its line.
+    ///
+    /// # Errors
+    /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
+    pub fn published_edges(
+        &self,
+        publication: &rift_provider::OccurrencePublication,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+        include: EdgesInclude,
+        edge_cursor: Option<&str>,
+        context: &LocalContext,
+    ) -> Result<SymbolEdgesResult, RiftError> {
+        let mut read =
+            self.every_published_edge(publication, request, directions, include, context)?;
+        self.place_entries(&mut read.candidates);
         let mut selection = request.clone();
         selection.revision = Some(self.served_revision()?);
         let evidence = match self.index.occurrence_evidence() {
             Ok(evidence) => evidence,
-            Err(reason) => return unavailable(reason),
+            Err(reason) => return Err(edge_error(reason, request)),
         };
-        let next_cursor = match page_candidate_edges(
-            &mut candidates,
+        read.next_cursor = match page_candidate_edges(
+            &mut read.candidates,
             &selection,
             directions,
             edge_cursor,
@@ -256,20 +286,9 @@ impl ReadService {
                     ))
                     .error());
             }
-            Err(reason) => return unavailable(reason),
+            Err(reason) => return Err(edge_error(reason, request)),
         };
-        let closest = if pagination.total == 0 && self.unread_library(&request.fqdn)?.is_none() {
-            self.closest_to_missing(&request.fqdn)?
-        } else {
-            Vec::new()
-        };
-        Ok(SymbolEdgesResult {
-            fqdn: request.fqdn.clone(),
-            candidates,
-            pagination,
-            next_cursor,
-            closest,
-        })
+        Ok(read)
     }
 }
 
@@ -280,28 +299,9 @@ fn edge_error(reason: SymbolUnavailableReason, request: &SymbolCandidatesParams)
     )
 }
 
-/// The target `row` names outside the project, with the package or runtime that owns it.
-fn external_target(
-    row: rift_analysis::StaticUse<'_>,
-) -> Option<(
-    rift_protocol::identity::SymbolAddress,
-    rift_protocol::identity::SymbolAddressNamespace,
-)> {
-    let owner = row.target_owner?;
-    let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
-        return None;
-    };
-    matches!(
-        owner,
-        rift_protocol::identity::SymbolNamespace::Runtime { .. }
-            | rift_protocol::identity::SymbolNamespace::Package { .. }
-    )
-    .then(|| (target, owner.address_namespace()))
-}
-
 impl ReadService {
-    /// The part of [`Self::external_target_owners`] that names a target of `records` without
-    /// a source, looked up by address.
+    /// The owner outside the project, a runtime or a package, of each target of `records`
+    /// without a source, looked up by address.
     #[must_use]
     pub fn external_target_owners_of<'record>(
         &self,
@@ -323,30 +323,16 @@ impl ReadService {
             .collect()
     }
 
-    /// The owner outside the project of each target address that analysis named by syntax:
-    /// a runtime or a package.
+    /// The runtime or package that owns `address`, when a use of the project names it there,
+    /// looked up by address.
     #[must_use]
-    pub fn external_target_owners(
-        &self,
-    ) -> BTreeMap<
-        rift_protocol::identity::SymbolAddress,
-        rift_protocol::identity::SymbolAddressNamespace,
-    > {
-        self.index
-            .static_uses()
-            .filter_map(external_target)
-            .collect()
-    }
-
-    /// The owner [`Self::external_target_owners`] holds for `address`.
-    pub(super) fn external_target_owner(
+    pub fn external_target_owner(
         &self,
         address: &rift_protocol::identity::SymbolAddress,
     ) -> Option<rift_protocol::identity::SymbolAddressNamespace> {
         self.index
-            .static_uses()
-            .filter_map(external_target)
-            .find_map(|(target, owner)| (&target == address).then_some(owner))
+            .external_target_owner(address)
+            .map(rift_protocol::identity::SymbolNamespace::address_namespace)
     }
 
     /// Sets the line of each occurrence, read from the served file that holds it: the line of

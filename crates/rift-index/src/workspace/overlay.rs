@@ -14,16 +14,16 @@ use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use rift_core::{FileKey, ProjectPath};
-use rift_error::RiftError;
+use rift_core::{FileKey, PortableSymbolFacts, ProjectPath};
+use rift_error::{RiftError, errors};
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 
 use rift_analysis::WorkspaceSemantics;
 
-use super::widen::{Structure, rerooted};
+use super::widen::Structure;
 use super::{
-    IndexContents, IndexedFile, ReadRecord, ReadableSymbol, Resolution, SharedFiles,
-    SymbolDeclarations, TextSourceFile, WorkspaceIndex, WorkspaceIndexWarning,
+    IndexContents, IndexedFile, ReadRecord, ReadableSymbol, ReadableSymbolMissing, Resolution,
+    SharedFiles, SymbolDeclarations, TextSourceFile, WorkspaceIndex, WorkspaceIndexWarning,
     built_contents_resolving,
 };
 
@@ -217,16 +217,39 @@ impl<Value> LayeredMap<Value> {
 
     /// Whether an entry below `prefix` is not `hidden` by a layer above this map.
     fn any_below(&self, prefix: &str, hidden: &dyn Fn(&ProjectPath) -> bool) -> bool {
-        self.own
-            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
-            .take_while(|(path, _)| path.as_str().starts_with(prefix))
-            .any(|(path, _)| !hidden(path))
+        paths_below(&self.own, prefix).any(|path| !hidden(path))
             || self.under.as_ref().is_some_and(|under| {
                 under.map().any_below(prefix, &|path| {
                     hidden(path) || under.shadowed.contains(path)
                 })
             })
     }
+
+    /// The paths of both layers that start with `prefix`, this index's own ones first.
+    pub(super) fn keys_below<'map>(
+        &'map self,
+        prefix: &'map str,
+    ) -> Box<dyn Iterator<Item = &'map ProjectPath> + 'map> {
+        let own = paths_below(&self.own, prefix);
+        let Some(under) = &self.under else {
+            return Box::new(own);
+        };
+        let below = under.map().keys_below(prefix);
+        let below = below.filter(move |path| !under.shadowed.contains(*path));
+        Box::new(own.chain(below))
+    }
+}
+
+/// The paths of `entries` that start with `prefix`. The map is ordered by path, so no other
+/// entry is looked at.
+pub(super) fn paths_below<'map, Value>(
+    entries: &'map BTreeMap<ProjectPath, Value>,
+    prefix: &'map str,
+) -> impl Iterator<Item = &'map ProjectPath> {
+    entries
+        .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .map(|(path, _)| path)
+        .take_while(move |path| path.as_str().starts_with(prefix))
 }
 
 impl<Value: Sync> LayeredMap<Value> {
@@ -329,6 +352,9 @@ impl WorkspaceIndex {
     /// can name a file the base holds unchanged. Root, owner, revision, lineage and
     /// warnings stay this index's own. An index that already is an overlay moves to the
     /// new base and keeps the paths it shadowed.
+    ///
+    /// The overlay holds no file beside these. Those another one places elsewhere, as an
+    /// edit of a manifest can, are found by a build over the tree.
     #[must_use]
     pub fn over(self, base: WorkspaceBase, removed: BTreeSet<ProjectPath>) -> Self {
         self.laid_over(base, removed, &BTreeSet::new())
@@ -338,6 +364,7 @@ impl WorkspaceIndex {
     /// declare what the base's do and publish other names of other files. The overlay
     /// answers for their rows, and no reader of such a file is read again for its sake: a
     /// use of a published name is one of the declaration, which a changed file holds.
+    #[rift_tracing::timed("index.overlay_lay", component = "index")]
     fn laid_over(
         mut self,
         base: WorkspaceBase,
@@ -426,6 +453,7 @@ impl WorkspaceIndex {
     /// `contents` holds every file of the tree. A file the base holds under the same
     /// bytes is one the build took from it, and the overlay holds none of those. `edit`
     /// names what an edit of `prior` can have changed; without it every file is compared.
+    /// A build without `prior` can name an index in `edit` whose edges its own ones follow.
     ///
     /// A tree whose invalidated files are more than half of it is built whole, but not by an
     /// edit, which waits for the files it changed alone: the whole build is left to the next
@@ -478,7 +506,7 @@ impl WorkspaceIndex {
                 Arc::clone(&language),
                 text_inclusion.clone(),
                 (cache.clone(), lineage.clone(), proof.clone()),
-                (previous, cancelled),
+                (previous, super::SnapshotDocumentation::Collected, cancelled),
             )?;
             Ok::<_, RiftError>((index, removed, reads))
         };
@@ -506,11 +534,15 @@ impl WorkspaceIndex {
         index
             .laid_over(base.clone(), removed, &republished)
             .with_shared_reads(reads)
-            .resolved_after(prior, edit.is_some(), cancelled)
+            .resolved_after(
+                prior.or_else(|| edit.and_then(|edit| edit.resolved)),
+                edit.is_some(),
+                cancelled,
+            )
     }
 
-    /// This overlay with its edges resolved: the edges of `prior`, an earlier build of the
-    /// same tree, when this overlay answers for exactly the tree that build resolved, and
+    /// This overlay with its edges resolved: the edges of `prior`, another build over the
+    /// same base, when this overlay answers for exactly the tree that build resolved, and
     /// otherwise a resolution of the invalidated files over the base. A tree that outgrows
     /// its base is built whole unless this overlay is one of an edit.
     fn resolved_after(
@@ -522,7 +554,7 @@ impl WorkspaceIndex {
         match prior.filter(|prior| self.holds_tree_resolved_by(prior)) {
             Some(prior) => Ok(self.carrying_resolution_of(prior)),
             None if !edited && self.outgrows_base() => self.folded(cancelled),
-            None => self.resolve_edges_cancellable(cancelled),
+            None => self.resolve_edges_after(prior, cancelled),
         }
     }
 
@@ -860,12 +892,16 @@ impl WorkspaceIndex {
     ///
     /// Returns the build error of the resolution when the tree does not index.
     pub fn resolve_edges(self) -> Result<Self, RiftError> {
-        self.resolve_edges_cancellable(&|| false)
+        self.resolve_edges_after(None, &|| false)
     }
 
-    /// Resolves as [`Self::resolve_edges`] does, and asks `cancelled` between the phases.
-    fn resolve_edges_cancellable(
+    /// Resolves the edges as [`Self::resolve_edges`] does, and asks `cancelled` between the
+    /// phases. Over the base `prior` lies over, the passes `prior` recorded replay in place
+    /// of the base's, so a file that differs from the base is resolved again only when it,
+    /// or something its passes read, changed since `prior`.
+    fn resolve_edges_after(
         mut self,
+        prior: Option<&Self>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let IndexLayer::Overlay {
@@ -877,39 +913,45 @@ impl WorkspaceIndex {
         let invalidated = Arc::clone(invalidated);
         let base = base.index();
         let (build_path_requests, build_paths) = self.build_observations(base);
-        let contents = IndexContents {
-            files: self.files.flattened().into_owned(),
-            text_files: self.text_files.flattened().into_owned(),
-            framework_sources: self.framework_sources.flattened().into_owned(),
-            build_path_requests,
-            build_paths,
-            raw_syntax: self.raw_syntax.flattened().into_owned(),
-            left_out: self.left_out.flattened().into_owned(),
-            warnings: Vec::new(),
-            partial: false,
-            shared: SharedFiles::default(),
-        };
-        // Rust namespace lookups use the whole tree even when a module is added or
-        // removed. While every changed Rust file is a body edit, only the invalidated files
-        // and those the base holds no record of need primary and late Rust passes.
+        let contents =
+            rift_tracing::traced!(component = "index", operation = "index.overlay_tree", {
+                IndexContents {
+                    files: self.files.flattened().into_owned(),
+                    text_files: self.text_files.flattened().into_owned(),
+                    framework_sources: self.framework_sources.flattened().into_owned(),
+                    build_path_requests,
+                    build_paths,
+                    raw_syntax: self.raw_syntax.flattened().into_owned(),
+                    left_out: self.left_out.flattened().into_owned(),
+                    warnings: Vec::new(),
+                    partial: false,
+                    shared: SharedFiles::default(),
+                }
+                .sorted()
+            });
         let built = built_contents_resolving(
             (&self.root, &self.owner),
-            contents.sorted(),
+            contents,
             self.limits,
             Some(base.semantics.as_ref()),
             (&self.content_cache, cancelled),
             Resolution {
                 paths: Some(invalidated.as_ref()),
                 preparation: Some(self.semantics.as_ref()),
+                overlaid: Some(rift_analysis::OverlaidResolution {
+                    base: base.semantics.as_ref(),
+                    earlier: prior.and_then(Self::resolved_edges).map(Arc::as_ref),
+                }),
             },
         )?;
         let mut answered = built.semantics.files_stating_other_uses(&base.semantics);
         answered.extend(invalidated.iter().cloned());
+        let answering = built.semantics.answering(&answered, &base.semantics);
         if let IndexLayer::Overlay {
             edges, invalidated, ..
         } = &mut self.layer
         {
-            *edges = Some(Arc::new(built.semantics.answering(&answered)));
+            *edges = Some(Arc::new(answering));
             *invalidated = Arc::new(answered);
         }
         Ok(self)
@@ -1050,7 +1092,11 @@ impl WorkspaceIndex {
                 self.lineage.clone(),
                 self.read_proof.clone(),
             ),
-            (base.as_deref(), cancelled),
+            (
+                base.as_deref(),
+                super::SnapshotDocumentation::Collected,
+                cancelled,
+            ),
         )?;
         folded.revision = self.revision;
         Ok(folded)
@@ -1106,6 +1152,9 @@ pub(super) struct EditedPaths<'edit> {
     pub(super) read_again: &'edit BTreeSet<&'edit ProjectPath>,
     /// The publication's own reads of the files it shares with the base.
     pub(super) reads: Option<&'edit BTreeMap<ProjectPath, ReadRecord>>,
+    /// An index over the same base whose edges the ones of a build without a publication
+    /// before it follow. Nothing else of the build reads it.
+    pub(super) resolved: Option<&'edit WorkspaceIndex>,
 }
 
 impl EditedPaths<'_> {
@@ -1120,7 +1169,7 @@ impl EditedPaths<'_> {
 }
 
 /// Whether a tree takes `text` from its base, as [`shares_bytes`] tells of a source.
-fn shares_text(held: &TextSourceFile, text: &TextSourceFile) -> bool {
+pub(super) fn shares_text(held: &TextSourceFile, text: &TextSourceFile) -> bool {
     Arc::ptr_eq(&held.content, &text.content) && held.executable == text.executable
 }
 
@@ -1162,6 +1211,7 @@ impl IndexContents {
     /// bit at another address, so that it counts as shared: a file edited back to the text
     /// of the base leaves the overlay. The file keeps this tree's own read. Only the paths
     /// of `among` are looked at, when given, and only texts of one length are compared.
+    #[rift_tracing::timed("index.overlay_equal_files", component = "index")]
     pub(super) fn take_equal_files(
         &mut self,
         base: &WorkspaceIndex,
@@ -1202,6 +1252,95 @@ impl IndexContents {
         }
     }
 
+    /// The one of `earlier` that lies over `base` with its edges resolved and holds the
+    /// fewest other files than these contents, or `None` when `base` itself holds as few.
+    /// `touched` names every path at which these contents can differ from `base`.
+    pub(super) fn nearest_over<'index>(
+        &self,
+        base: &WorkspaceBase,
+        earlier: &[&'index WorkspaceIndex],
+        touched: &BTreeSet<&ProjectPath>,
+    ) -> Option<&'index WorkspaceIndex> {
+        let to_base = touched
+            .iter()
+            .filter(|path| self.differs_at(base.index(), path))
+            .count();
+        earlier
+            .iter()
+            .filter(|index| {
+                index.resolved_edges().is_some()
+                    && index
+                        .base()
+                        .is_some_and(|held| Arc::ptr_eq(held.index(), base.index()))
+            })
+            .map(|index| {
+                let near = index.paths_near(touched);
+                let differing = near.iter().filter(|path| self.differs_at(index, path));
+                (differing.count(), *index)
+            })
+            .filter(|(differing, _)| *differing < to_base)
+            .min_by_key(|(differing, _)| *differing)
+            .map(|(_, index)| index)
+    }
+
+    /// Whether these contents and `index` hold other bytes at `path`, or one of them none.
+    fn differs_at(&self, index: &WorkspaceIndex, path: &ProjectPath) -> bool {
+        let source = match (self.files.get(path), index.files.get(path)) {
+            (Some(file), Some(held)) => !shares_bytes(held, file) && !equal_source(held, file),
+            (None, None) => false,
+            _ => true,
+        };
+        source
+            || match (self.text_files.get(path), index.text_files.get(path)) {
+                (Some(file), Some(held)) => !shares_text(held, file) && !equal_text(held, file),
+                (None, None) => false,
+                _ => true,
+            }
+    }
+
+    /// Takes from `earlier` each file among `touched` that both hold with the same bytes and
+    /// executable bit, so that a recorded pass finds the file it read. The text, the syntax
+    /// and the file key come together: references and documentation of a file whose syntax was
+    /// read under another key than its own are lost.
+    ///
+    /// These contents keep what their read of the file captured, unless `earlier` could not
+    /// prove its own: a key made of such a read may name other bytes too, and no cache may keep
+    /// a text under it. A file whose syntax follows from a framework stays as it is.
+    pub(super) fn share_equal_files(
+        &mut self,
+        earlier: &WorkspaceIndex,
+        touched: &BTreeSet<&ProjectPath>,
+    ) {
+        for &path in touched {
+            let held = earlier.text_files.get(path);
+            let (Some(text), Some(held)) = (self.text_files.get(path), held) else {
+                continue;
+            };
+            let follows_framework = earlier.raw_syntax.contains_key(path)
+                || earlier.framework_sources.contains_key(path)
+                || self.framework_sources.contains_key(path);
+            if follows_framework || !equal_text(held, text) {
+                continue;
+            }
+            let captured = held.capture_identity.and(text.capture_identity);
+            match (self.files.get_mut(path), earlier.files.get(path)) {
+                (Some(file), Some(parsed)) => {
+                    let shared = (**parsed).clone().with_capture_identity(captured);
+                    *file = Arc::new(shared);
+                }
+                (None, None) => {}
+                _ => continue,
+            }
+            let shared = TextSourceFile {
+                content: Arc::clone(&held.content),
+                file_key: held.file_key.clone(),
+                capture_identity: captured,
+                ..(**text).clone()
+            };
+            self.text_files.insert(path.clone(), Arc::new(shared));
+        }
+    }
+
     /// The files of these contents that differ from `base`, the paths `base` holds that
     /// these contents do not, and this tree's reads of the files both share.
     ///
@@ -1209,10 +1348,7 @@ impl IndexContents {
     /// the same executable bit, which is how a read takes a file from the base. Those that
     /// do not are in `changed`, and a `forced` one is held all the same. Warnings and build
     /// observations stay whole: they describe the tree, not a file.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one comparison decides what an overlay holds"
-    )]
+    #[rift_tracing::timed("index.overlay_delta", component = "index")]
     pub(super) fn differing_from(
         &self,
         base: &WorkspaceIndex,
@@ -1350,22 +1486,23 @@ impl IndexContents {
         (delta, removed, reads)
     }
 
-    /// The files these contents share with `base` whose module placement the other files
-    /// change: a `mod` line, a `#[path]`, a manifest or a build path that puts an unchanged
-    /// file at another address.
+    /// The files these contents share with `base` whose module placement the source files of
+    /// `changed` can move: a `mod` line or a `#[path]` that puts an unchanged file at another
+    /// address. What a manifest or a build path moves is found once the tree is placed.
+    #[rift_tracing::timed("index.overlay_moved", component = "index")]
     fn moved_over(
         &self,
         base: &WorkspaceIndex,
         changed: &BTreeSet<ProjectPath>,
     ) -> BTreeSet<ProjectPath> {
-        let mut moved = Structure::new(self, base).placed(changed).moved;
-        moved.extend(rerooted(self, base));
+        let mut moved = Structure::new(self, base).moved(changed);
         moved.retain(|path| self.files.contains_key(path) && !changed.contains(path));
         moved
     }
 
     /// The source and text files that differ from `base`, those it alone holds included.
     /// With `near` no other path is compared.
+    #[rift_tracing::timed("index.overlay_changed", component = "index")]
     fn changed_over(
         &self,
         base: &WorkspaceIndex,
@@ -1480,6 +1617,7 @@ impl IndexContents {
     /// # Errors
     ///
     /// Returns the refusal of the framework resolution, or cancellation.
+    #[rift_tracing::timed("index.overlay_frameworks", component = "index")]
     pub(super) fn reframed_over(
         &self,
         (base, changed): (&WorkspaceIndex, &BTreeSet<ProjectPath>),
@@ -1524,6 +1662,10 @@ impl IndexContents {
                 && let Some(raw) = base.raw_syntax.get(path)
                 && let Some(file) = adjusted.files.get(path)
             {
+                // The file shares the text of the base, and one address of a text has one file
+                // key. References and documentation of a file whose syntax was read under
+                // another key than its own are lost.
+                debug_assert_eq!(raw.syntax.source_identity(), Some(file.file_key()));
                 let ordinary = IndexedFile::new_with_shared_syntax(
                     path.clone(),
                     Arc::clone(file.source_content()),
@@ -1596,10 +1738,138 @@ enum Held<'held> {
 }
 
 type Binding = (ProjectPath, usize);
-type HeldObject<'held> = (
-    &'held SymbolAddress,
-    &'held Result<ReadableSymbol, RiftError>,
-);
+type HeldObject<'held> = (&'held SymbolAddress, Object<'held>);
+
+/// The objects of one graph's records, each assembled when it is first read and then held.
+///
+/// The graph is the one the directory was built over, which no edit changes, so an object
+/// first read long after that still states the directory's own tree.
+#[derive(Debug)]
+pub(super) struct RecordObjects {
+    semantics: Arc<WorkspaceSemantics>,
+    /// Read once, by the first object with a declaration that states a reference or an edge.
+    sources: OnceLock<rift_provider::AssemblySources>,
+    rows: Vec<RecordObject>,
+}
+
+#[derive(Debug)]
+pub(super) struct RecordObject {
+    /// Whether the record assembles to an object with facts.
+    readable: bool,
+    object: OnceLock<Box<Result<ReadableSymbol, RiftError>>>,
+}
+
+impl RecordObjects {
+    pub(super) fn of(semantics: &Arc<WorkspaceSemantics>) -> Self {
+        let graph = semantics.graph();
+        Self {
+            semantics: Arc::clone(semantics),
+            sources: OnceLock::new(),
+            rows: (0..graph.record_count())
+                .map(|position| RecordObject {
+                    readable: graph.record_assembles_facts(position),
+                    object: OnceLock::new(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn readable(&self, position: usize) -> bool {
+        self.rows.get(position).is_some_and(|row| row.readable)
+    }
+
+    fn assemble(
+        &self,
+        identity: &SymbolAddress,
+        position: usize,
+    ) -> Result<ReadableSymbol, RiftError> {
+        #[cfg(any(test, feature = "fixtures"))]
+        OBJECTS_ASSEMBLED.set(OBJECTS_ASSEMBLED.get() + 1);
+        let semantics = &self.semantics;
+        let related = semantics
+            .graph()
+            .record_contributions(position)
+            .any(|held| !held.references().is_empty() || !held.edges().is_empty());
+        semantics
+            .graph()
+            .record_at(position)
+            .and_then(|record| {
+                if related {
+                    let sources = self.sources.get_or_init(|| semantics.assembly_sources());
+                    semantics.assembled_record_from(sources, &record)
+                } else {
+                    semantics.assembled_record(&record)
+                }
+            })
+            .and_then(ReadableSymbol::new)
+            .ok_or_else(|| {
+                errors::index::workspace_provider()
+                    .source(ReadableSymbolMissing {
+                        identity: identity.as_str().to_owned(),
+                    })
+                    .error()
+            })
+    }
+}
+
+/// The object one symbol has.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Object<'held> {
+    /// The one of a record of a layer's graph.
+    Record {
+        records: &'held RecordObjects,
+        row: &'held RecordObject,
+        position: usize,
+    },
+    /// The one of a [`Selected::Recovered`] symbol.
+    Recovered(&'held Result<ReadableSymbol, RiftError>),
+}
+
+impl<'held> Object<'held> {
+    /// The object of `identity`, the symbol the directory holds it under.
+    pub(super) fn read(self, identity: &SymbolAddress) -> &'held Result<ReadableSymbol, RiftError> {
+        match self {
+            Self::Record {
+                records,
+                row,
+                position,
+            } => row
+                .object
+                .get_or_init(|| Box::new(records.assemble(identity, position))),
+            Self::Recovered(object) => object,
+        }
+    }
+
+    /// Whether a declaration of the object can have facts `select` accepts, decided without
+    /// assembling it. An object that cannot be read is accepted, for its failure, and so is
+    /// one that is assembled from declarations of both layers.
+    pub(super) fn may_state(self, select: impl Fn(&PortableSymbolFacts) -> bool) -> bool {
+        match self {
+            Self::Record {
+                records,
+                row,
+                position,
+            } => {
+                let mut members = records.semantics.graph().record_member_facts(position);
+                !row.readable || members.any(|(_, facts)| facts.is_some_and(&select))
+            }
+            Self::Recovered(_) => true,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+thread_local! {
+    static OBJECTS_ASSEMBLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many objects of a declaration directory this thread assembled so far. A test uses it
+/// to tell which symbols a read touched.
+#[cfg(any(test, feature = "fixtures"))]
+#[must_use]
+pub fn objects_assembled() -> usize {
+    OBJECTS_ASSEMBLED.get()
+}
 
 impl SymbolDeclarations {
     /// The declarations of `identity` in rank order. An overlay that declares the symbol
@@ -1668,15 +1938,24 @@ impl SymbolDeclarations {
         }
     }
 
+    /// The object of one record of the graph this directory was built over.
+    fn record(&self, position: usize) -> Option<Object<'_>> {
+        let records = self.records.as_ref()?;
+        Some(Object::Record {
+            records,
+            row: records.rows.get(position)?,
+            position,
+        })
+    }
+
     /// The answer for `identity` from the visible records of both layers.
     fn held(&self, identity: &SymbolAddress) -> Held<'_> {
-        let own = || match self.objects.get(identity) {
+        let own = || match self.objects.get_key_value(identity) {
             None => Held::Absent,
-            Some(None) => Held::Ambiguous,
-            Some(Some(_)) => self
-                .assembled
-                .get_key_value(identity)
-                .map_or(Held::Absent, Held::Object),
+            Some((_, None)) => Held::Ambiguous,
+            Some((identity, Some(position))) => self
+                .record(*position)
+                .map_or(Held::Absent, |object| Held::Object((identity, object))),
         };
         let Some(under) = &self.under else {
             return own();
@@ -1687,7 +1966,7 @@ impl SymbolDeclarations {
             Some((_, Selected::Ambiguous)) => Held::Ambiguous,
             Some((_, Selected::Own)) => own(),
             Some((identity, Selected::Recovered(object))) => {
-                Held::Object((identity, object.as_ref()))
+                Held::Object((identity, Object::Recovered(object.as_ref())))
             }
         }
     }
@@ -1708,7 +1987,7 @@ impl SymbolDeclarations {
         matches!(self.held(identity), Held::Ambiguous)
     }
 
-    /// The assembled object of `identity` with the key the directory holds it under.
+    /// The object of `identity` with the key the directory holds it under.
     pub(super) fn object(&self, identity: &SymbolAddress) -> Option<HeldObject<'_>> {
         match self.held(identity) {
             Held::Object(object) => Some(object),
@@ -1756,22 +2035,30 @@ impl SymbolDeclarations {
         }
     }
 
-    /// The assembled objects of both layers in address order.
-    pub(super) fn assembled_objects(&self) -> Box<dyn Iterator<Item = HeldObject<'_>> + '_> {
-        let Some(under) = &self.under else {
-            return Box::new(self.assembled.iter());
+    /// The objects of both layers in address order, none of them assembled yet.
+    pub(super) fn held_objects<'held>(
+        &'held self,
+    ) -> Box<dyn Iterator<Item = HeldObject<'held>> + 'held> {
+        let own = move |(identity, position): (&'held SymbolAddress, &'held Option<usize>)| {
+            Some((identity, self.record((*position)?)?))
         };
-        let decided = under
-            .selected
-            .iter()
-            .filter_map(|(identity, selected)| match selected {
-                Selected::Own => self.assembled.get_key_value(identity),
-                Selected::Recovered(object) => Some((identity, object.as_ref())),
-                Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
-            });
+        let Some(under) = &self.under else {
+            return Box::new(self.objects.iter().filter_map(own));
+        };
+        let decided =
+            under
+                .selected
+                .iter()
+                .filter_map(move |(identity, selected)| match selected {
+                    Selected::Own => own(self.objects.get_key_value(identity)?),
+                    Selected::Recovered(object) => {
+                        Some((identity, Object::Recovered(object.as_ref())))
+                    }
+                    Selected::Hidden | Selected::Ambiguous | Selected::Base => None,
+                });
         Box::new(Ascending::new(
             decided,
-            under.base.assembled_objects().filter(|(identity, _)| {
+            under.base.held_objects().filter(|(identity, _)| {
                 under
                     .selected
                     .get(*identity)
@@ -2250,6 +2537,76 @@ mod tests {
     }
 
     #[test]
+    fn objects_over_a_base_equal_a_whole_builds_and_are_assembled_when_read() {
+        let (index, whole, _roots) = symbol_layers();
+        let whole_view = whole.symbol_view().expect("whole view");
+        let before = objects_assembled();
+        let view = index.symbol_view().expect("view");
+        let identities = view.established_identities().collect::<Vec<_>>();
+        assert_eq!(objects_assembled(), before);
+        assert!(
+            whole_view
+                .established_identities()
+                .eq(identities.iter().copied())
+        );
+
+        let facts = |view: &crate::WorkspaceSymbolView| {
+            view.objects()
+                .map(|(identity, object)| {
+                    let object = object.expect("readable");
+                    (identity.clone(), format!("{:?}", object.facts()))
+                })
+                .collect::<Vec<_>>()
+        };
+        for name in ["added", "removed", "shared", "stays"] {
+            let named = |view: &crate::WorkspaceSymbolView| {
+                view.objects_matching(|_, facts| facts.name() == name)
+                    .map(|(identity, object)| (identity.clone(), object.expect("readable")))
+                    .filter(|(_, object)| object.facts().name() == name)
+                    .map(|(identity, _)| identity)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(named(&view), named(&whole_view), "{name}");
+        }
+        let objects = facts(&view);
+        assert_eq!(objects, facts(&whole_view));
+        assert_eq!(objects.len(), identities.len());
+    }
+
+    /// An edit reads the objects of the files it leaves alone from the base, where the reads
+    /// of the state before it left them.
+    #[test]
+    fn an_edit_assembles_no_object_of_its_base_again() {
+        let (index, _whole, _roots) = symbol_layers();
+        let base = Arc::clone(index.base().expect("an overlay has a base").index());
+        let base_view = base.symbol_view().expect("base view");
+        let held = base_view.objects().count();
+        assert!(held > 0);
+
+        let view = index.symbol_view().expect("view");
+        let before = objects_assembled();
+        let objects = view
+            .objects()
+            .map(|(identity, object)| (identity, object.expect("readable")))
+            .collect::<Vec<_>>();
+        let assembled = objects_assembled() - before;
+        let shared = objects
+            .iter()
+            .filter(|(identity, object)| {
+                let below = base_view.objects().find(|(below, _)| below == identity);
+                below.is_some_and(|(_, below)| std::ptr::eq(below.expect("readable"), *object))
+            })
+            .count();
+        assert!(shared > 0, "the unchanged file's objects are the base's");
+        assert!(assembled > 0, "the edited files' objects are new");
+        assert!(assembled + shared <= objects.len(), "{assembled} {shared}");
+
+        let before = objects_assembled();
+        assert_eq!(view.objects().count(), objects.len());
+        assert_eq!(objects_assembled(), before, "each is assembled once");
+    }
+
+    #[test]
     fn completeness_of_an_untouched_package_is_the_bases() {
         let (index, whole, _roots) = symbol_layers();
         let base = Arc::clone(index.base().expect("an overlay has a base").index());
@@ -2279,6 +2636,73 @@ mod tests {
             index.identity_coverage_complete(&rust).expect("coverage"),
             whole.identity_coverage_complete(&rust).expect("coverage")
         );
+    }
+
+    /// A worktree adds a component over a template and removes it again.
+    #[test]
+    fn a_template_of_a_worktree_is_ordinary_markup_without_its_component() {
+        const COMPONENT: &str = "import { Component } from '@angular/core';\n@Component({ selector: 'app-view', templateUrl: './view.html' })\nexport class View {\n  note = 'view';\n}\n";
+        const OTHERS: [(&str, &str); 7] = [
+            ("package.json", "{}\n"),
+            ("a.ts", "export const a = 1;\n"),
+            ("b.ts", "export const b = 1;\n"),
+            ("c.ts", "export const c = 1;\n"),
+            ("d.ts", "export const d = 1;\n"),
+            ("e.ts", "export const e = 1;\n"),
+            ("f.ts", "export const f = 1;\n"),
+        ];
+        let template = ("view.html", "<p>{{ note }}</p>\n");
+        let markup = |index: &WorkspaceIndex| {
+            let file = index.file(&path("view.html")).expect("the template");
+            let names = file.syntax().symbols().iter();
+            (
+                file.syntax().language().identity_segment(),
+                names.map(|symbol| symbol.name.clone()).collect::<Vec<_>>(),
+            )
+        };
+        for (case, main, layered) in [
+            ("a template of the worktree", OTHERS.to_vec(), true),
+            (
+                "a worktree that outgrows main",
+                vec![OTHERS[0], template],
+                false,
+            ),
+        ] {
+            let roots = [(); 2].map(|()| tempfile::tempdir().expect("root"));
+            let base = indexed(roots[0].path(), &main);
+            let root = roots[1].path();
+            let ordinary = markup(&indexed(root, &[&main[..], &[template]].concat()));
+            let component = root.join("view.ts");
+            fs::write(&component, COMPONENT).expect("the component");
+
+            let mut preparation = crate::WorkspaceIndexPreparation::new(
+                root,
+                WorkspaceIndexLimits::default(),
+                &TextFileInclusion::default(),
+                &rift_core::LanguageFileSelections::default(),
+            )
+            .expect("preparation");
+            assert!(preparation.overlay_on(WorkspaceBase::new(Some(7), Arc::new(base))));
+            let total = preparation
+                .discover(&SourceVisibility::default(), &|| false)
+                .expect("discovery");
+            let owned = preparation
+                .advance_to(total, &|| false)
+                .expect("overlay build");
+            assert_eq!(owned.base().is_some(), layered, "{case}");
+            assert_eq!(markup(&owned).0, "html:angular", "{case}");
+
+            fs::remove_file(&component).expect("delete the component");
+            let capture = crate::capture_changes(
+                root,
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &owned,
+            )
+            .expect("capture");
+            let alone = owned.rebuilt(capture.changes()).expect("rebuild");
+            assert_eq!(markup(&alone), ordinary, "{case}");
+        }
     }
 
     #[test]
@@ -2321,6 +2745,351 @@ mod tests {
         }
     }
 
+    /// `files` as an index, then `edit` as an edit over it, next to a whole build.
+    fn edited_beside_whole(
+        files: &[(&str, &str)],
+        edit: (&str, &str),
+    ) -> (WorkspaceIndex, WorkspaceIndex, [tempfile::TempDir; 2]) {
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(root.path(), files));
+        let file = root.path().join(edit.0);
+        fs::create_dir_all(file.parent().expect("parent")).expect("folder");
+        fs::write(file, edit.1).expect("edit");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &base,
+        )
+        .expect("capture")
+        .into_changes();
+        let edited = base
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit");
+        let other = tempfile::tempdir().expect("other root");
+        indexed(other.path(), files);
+        let whole = indexed(other.path(), &[edit]);
+        (edited, whole, [root, other])
+    }
+
+    #[test]
+    fn the_uses_of_an_edited_file_are_resolved_with_the_whole_tree_alone() {
+        let trees = [
+            (
+                [
+                    ("shape.py", "def area():\n    return 1\n"),
+                    (
+                        "report.py",
+                        "from shape import area\n\n\ndef first():\n    return area()\n",
+                    ),
+                ],
+                (
+                    "report.py",
+                    "from shape import area\n\n\ndef first():\n    return area() + area()\n",
+                ),
+            ),
+            (
+                [
+                    ("shape.ts", "export function area() { return 1; }\n"),
+                    (
+                        "report.ts",
+                        "import { area } from './shape';\nexport function first() { return area(); }\n",
+                    ),
+                ],
+                (
+                    "report.ts",
+                    "import { area } from './shape';\nexport function first() { return area() + area(); }\n",
+                ),
+            ),
+        ];
+        for (files, edit) in trees {
+            let (edited, whole, _roots) = edited_beside_whole(&files, edit);
+            assert!(edited.base().is_some(), "{}", edit.0);
+            // The build of the edited file alone resolves none of them.
+            assert_eq!(edited.semantics.static_use_count(), 0, "{}", edit.0);
+            assert!(whole.static_use_count() > 0, "{}", edit.0);
+            assert_eq!(
+                edited.static_use_count(),
+                whole.static_use_count(),
+                "{}",
+                edit.0
+            );
+            assert_eq!(edited.usage_counts(), whole.usage_counts(), "{}", edit.0);
+        }
+    }
+
+    /// The edit of a Rust file takes the names of the JavaScript and TypeScript files over
+    /// from the base. The edges of these files stay those of a build from nothing, also after
+    /// the edits that follow.
+    #[test]
+    fn edits_beside_the_ecmascript_files_keep_their_names_and_edges() {
+        const FILES: [(&str, &str); 7] = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "package.json",
+                "{ \"name\": \"sample\", \"version\": \"0.1.0\" }\n",
+            ),
+            ("src/lib.rs", "pub fn start() -> u8 {\n    1\n}\n"),
+            ("pkg/names.ts", "export function first() { return 1; }\n"),
+            (
+                "pkg/index.ts",
+                "export { first as renamed } from './names';\n",
+            ),
+            (
+                "pkg/plain.js",
+                "function inner() { return 1; }\nexport function outer() { return inner(); }\n",
+            ),
+            (
+                "pkg/user.ts",
+                "import { renamed } from './index';\nexport function used() { return renamed(); }\n",
+            ),
+        ];
+        // The names are kept while no such file differs from the base.
+        const EDITS: [(&str, &str, Option<bool>); 3] = [
+            (
+                "src/lib.rs",
+                "pub fn start() -> u8 {\n    added()\n}\npub fn added() -> u8 {\n    2\n}\n",
+                Some(true),
+            ),
+            (
+                "pkg/names.ts",
+                "export function other() { return 2; }\nexport function first() { return other(); }\n",
+                Some(false),
+            ),
+            ("src/lib.rs", "pub fn start() {}\n", None),
+        ];
+        let edges = |index: &WorkspaceIndex| {
+            let uses = index.static_uses();
+            let uses = uses.filter(|row| row.source.unit().key().as_str().starts_with("pkg/"));
+            use_rows(uses)
+        };
+        let root = tempfile::tempdir().expect("root");
+        let mut index = Arc::new(indexed(root.path(), &FILES));
+        for (name, text, keeps) in EDITS {
+            fs::write(root.path().join(name), text).expect("edit");
+            let changes = crate::capture_changes(
+                root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &index,
+            )
+            .expect("capture")
+            .into_changes();
+            let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+                .capture("info")
+                .install()
+                .expect("recorder");
+            let edited = index
+                .edited_cancellable(&changes, &|| false)
+                .expect("the edit");
+            drop(recorder);
+            let records = drain.queued_records();
+            let decided = records
+                .iter()
+                .filter(|record| record.operation() == "analysis.ecmascript_placements")
+                .map(|record| record.fields().contains("\"kept\":\"true\""))
+                .collect::<BTreeSet<_>>();
+            if let Some(keeps) = keeps {
+                assert_eq!(decided, BTreeSet::from([keeps]), "{name}");
+            }
+            let cold = indexed(root.path(), &[]);
+            assert!(!edges(&cold).is_empty(), "{name}");
+            assert_eq!(edges(&edited), edges(&cold), "{name}");
+            assert_eq!(recorded(&edited), recorded(&cold), "{name}");
+            index = Arc::new(edited);
+        }
+    }
+
+    #[test]
+    fn an_edited_file_leaves_the_rest_of_its_package_as_complete_as_it_was() {
+        let files = [
+            ("beta/Cargo.toml", MANIFEST_B),
+            ("beta/src/lib.rs", LIB_B),
+            ("beta/src/broken.rs", BROKEN),
+        ];
+        let library = "pub mod broken;\npub fn other() -> u8 {\n    1\n}\n";
+        for (edit, expected) in [
+            (("beta/src/lib.rs", library), false),
+            (("beta/src/broken.rs", "pub fn stray() {}\n"), true),
+        ] {
+            let (edited, whole, _roots) = edited_beside_whole(&files, edit);
+            assert!(edited.base().is_some());
+            let other = symbol_of(&edited, "beta/src/lib.rs", "other").expect("beta's symbol");
+            for index in [&edited, &whole] {
+                assert_eq!(
+                    index.exact_coverage_complete(&other).expect("coverage"),
+                    expected,
+                    "{}",
+                    edit.0
+                );
+            }
+        }
+    }
+
+    /// Whichever file leaves a package or a language incomplete, an edit that repairs,
+    /// deletes, moves or adds one names the files a whole build does.
+    #[test]
+    fn the_incomplete_files_of_an_edit_are_those_of_a_whole_build() {
+        type Edit<'a> = &'a [(&'a str, Option<&'a str>)];
+        type Tree<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, &'a str);
+        const PYTHON: &str = "def stray():\n    pass\n\n\ndef broken(:\n    pass\n";
+        const SCRIPT: &str = "export function stray() {}\nexport const broken = { value: (globalThis as any)?.value ?? }\n";
+        let trees: [Tree<'_>; 3] = [
+            (
+                &[
+                    ("beta/Cargo.toml", MANIFEST_B),
+                    ("beta/src/lib.rs", LIB_B),
+                    ("beta/src/broken.rs", BROKEN),
+                ],
+                "beta/src/broken.rs",
+                "beta/src/second.rs",
+                "pub fn stray() {}\n",
+            ),
+            (
+                &[
+                    (
+                        "pyproject.toml",
+                        "[project]\nname = \"held\"\nversion = \"1\"\n",
+                    ),
+                    ("held/__init__.py", ""),
+                    ("held/sound.py", "def sound():\n    pass\n"),
+                    ("held/broken.py", PYTHON),
+                ],
+                "held/broken.py",
+                "held/second.py",
+                "def stray():\n    pass\n",
+            ),
+            (
+                &[
+                    (
+                        "package.json",
+                        "{\"name\": \"held\", \"version\": \"1.0.0\"}\n",
+                    ),
+                    ("src/sound.ts", "export function sound() {}\n"),
+                    ("src/broken.ts", SCRIPT),
+                ],
+                "src/broken.ts",
+                "src/second.ts",
+                "export function stray() {}\n",
+            ),
+        ];
+        for (files, broken, second, repaired) in trees {
+            let text = files
+                .iter()
+                .find(|(path, _)| *path == broken)
+                .map(|(_, text)| *text)
+                .expect("the broken file");
+            let edits: [Edit<'_>; 4] = [
+                &[(broken, Some(repaired))],
+                &[(broken, None)],
+                &[(broken, None), (second, Some(text))],
+                &[(second, Some(text))],
+            ];
+            for edit in edits {
+                let root = tempfile::tempdir().expect("root");
+                let base = Arc::new(indexed(root.path(), files));
+                let held = &base.declarations().expect("directory").incomplete;
+                assert!(!held.is_empty(), "{broken} leaves its language incomplete");
+                for (path, text) in edit {
+                    let file = root.path().join(path);
+                    match text {
+                        Some(text) => fs::write(file, text).expect("edit"),
+                        None => fs::remove_file(file).expect("removal"),
+                    }
+                }
+                let changes = crate::capture_changes(
+                    root.path(),
+                    WorkspaceIndexLimits::default(),
+                    &SourceVisibility::default(),
+                    &base,
+                )
+                .expect("capture")
+                .into_changes();
+                let edited = base
+                    .edited_cancellable(&changes, &|| false)
+                    .expect("the edit");
+                assert!(edited.base().is_some(), "{edit:?}");
+                let whole = indexed(root.path(), &[]);
+                assert_eq!(
+                    edited.declarations().expect("directory").incomplete,
+                    whole.declarations().expect("directory").incomplete,
+                    "{edit:?}"
+                );
+            }
+        }
+    }
+
+    /// The only file that leaves a package incomplete moves to a package of its own.
+    #[test]
+    fn a_package_is_complete_once_its_incomplete_file_has_left() {
+        let library = format!("{}pub mod absent;\n", RUST_MAIN[1].1);
+        let mut files = RUST_MAIN.to_vec();
+        files[1].1 = &library;
+        files.push(("tools/extra.rs", "pub fn helper() {}\n"));
+        let before = tempfile::tempdir().expect("root");
+        let base = indexed(before.path(), &files);
+        let manifest = "[package]\nname = \"tools\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let (edited, whole, _roots) = edited_beside_whole(&files, ("tools/Cargo.toml", manifest));
+
+        let callee = symbol_of(&base, "src/a.rs", "callee").expect("a declaration");
+        let complete =
+            |index: &WorkspaceIndex| index.exact_coverage_complete(&callee).expect("coverage");
+        assert!(!complete(&base));
+        assert!(complete(&whole));
+        assert!(complete(&edited));
+    }
+
+    /// A file the base could not read leaves the inventory of an edit or of a worktree
+    /// short only while that tree holds it so.
+    #[test]
+    fn each_tree_answers_for_the_files_it_leaves_out_itself() {
+        const HELD: [(&str, &str); 2] = [("src/kept.rs", KEPT), ("src/deleted.rs", DELETED)];
+        const BROKEN_FILE: &str = "src/broken.rs";
+        let trees = [
+            ((BROKEN_FILE, CHANGED_BASE), false),
+            (("src/added.rs", ADDED), true),
+        ];
+        for ((name, text), short) in trees {
+            let roots = [(); 2].map(|()| tempfile::tempdir().expect("root"));
+            for root in &roots {
+                fs::create_dir_all(root.path().join("src")).expect("source directory");
+                fs::write(root.path().join(BROKEN_FILE), [0xff, 0xfe, 0xff])
+                    .expect("left-out source");
+            }
+            let base = Arc::new(indexed(roots[0].path(), &HELD));
+            assert!(base.inventory_partial());
+
+            fs::write(roots[0].path().join(name), text).expect("edit");
+            let changes = crate::capture_changes(
+                roots[0].path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &base,
+            )
+            .expect("capture")
+            .into_changes();
+            let edited = base
+                .edited_cancellable(&changes, &|| false)
+                .expect("the edit");
+
+            let whole = indexed(roots[1].path(), &[HELD[0], HELD[1], (name, text)]);
+            let worktree = whole
+                .relaid_over(&WorkspaceBase::new(Some(7), Arc::clone(&base)), &|| false)
+                .expect("the worktree")
+                .expect("a base of the same inputs");
+
+            assert_eq!(whole.inventory_partial(), short, "{name}");
+            for index in [&edited, &worktree] {
+                assert!(index.base().is_some(), "{name}");
+                assert_eq!(index.inventory_partial(), short, "{name}");
+            }
+            assert!(base.inventory_partial(), "{name}");
+        }
+    }
+
     /// Lays a delta of `changed` files over a base of `main` files with `removed` paths
     /// gone, next to a whole build of `tree`, the worktree's every file.
     fn layers(
@@ -2336,6 +3105,72 @@ mod tests {
         let removed = removed.iter().map(|name| path(name)).collect();
         let index = delta.over(WorkspaceBase::new(Some(7), Arc::new(base)), removed);
         (index, whole, roots)
+    }
+
+    /// Files no edit touches, so that a worktree of a few edits stays an overlay.
+    const FILLERS: [(&str, &str); 8] = [
+        ("other/fill_a.py", "def fill_a():\n    return 1\n"),
+        ("other/fill_b.py", "def fill_b():\n    return 1\n"),
+        ("other/fill_c.py", "def fill_c():\n    return 1\n"),
+        ("other/fill_d.py", "def fill_d():\n    return 1\n"),
+        ("other/fill_e.py", "def fill_e():\n    return 1\n"),
+        ("other/fill_f.py", "def fill_f():\n    return 1\n"),
+        ("other/fill_g.py", "def fill_g():\n    return 1\n"),
+        ("other/fill_h.py", "def fill_h():\n    return 1\n"),
+    ];
+
+    /// The worktree `tree` built over the index of `main` as a server builds it, next to a
+    /// whole build of it. Unlike the delta of [`layers`], which knows its own files alone,
+    /// this one places the modules of the whole tree.
+    fn worktree_layers(
+        main: &[(&'static str, &'static str)],
+        tree: &[(&'static str, &'static str)],
+    ) -> (WorkspaceIndex, WorkspaceIndex, [tempfile::TempDir; 2]) {
+        let roots = [(); 2].map(|()| tempfile::tempdir().expect("root"));
+        let filled = |files: &[(&'static str, &'static str)]| [files, &FILLERS[..]].concat();
+        let base = indexed(roots[0].path(), &filled(main));
+        let whole = indexed(roots[1].path(), &filled(tree));
+        let mut preparation = crate::WorkspaceIndexPreparation::new(
+            roots[1].path(),
+            WorkspaceIndexLimits::default(),
+            &TextFileInclusion::default(),
+            &rift_core::LanguageFileSelections::default(),
+        )
+        .expect("preparation");
+        assert!(preparation.overlay_on(WorkspaceBase::new(Some(7), Arc::new(base))));
+        let total = preparation
+            .discover(&SourceVisibility::default(), &|| false)
+            .expect("discovery");
+        let index = preparation
+            .advance_to(total, &|| false)
+            .expect("overlay build");
+        assert!(index.base().is_some(), "the build lies over main");
+        (index, whole, roots)
+    }
+
+    /// The page of candidates a caller is answered for `identity`, in its order.
+    fn candidate_page(
+        index: &WorkspaceIndex,
+        identity: &SymbolAddress,
+    ) -> rift_protocol::symbol_read::SymbolCandidatesResult {
+        let request = serde_json::from_value(serde_json::json!({
+            "fqdn": identity,
+            "include": ["signatures", "documentation"],
+        }))
+        .expect("candidate request");
+        let catalog = index.symbol_candidates(&request).expect("catalog");
+        catalog.read(&request).expect("candidate page")
+    }
+
+    /// The sources of the candidates `index` reads for `identity`, in the order it answers.
+    fn sources(index: &WorkspaceIndex, identity: &SymbolAddress) -> Vec<String> {
+        let request = serde_json::from_value(serde_json::json!({ "fqdn": identity }))
+            .expect("candidate request");
+        let catalog = index.symbol_candidates(&request).expect("catalog");
+        catalog
+            .contributions()
+            .map(|row| format!("{:?}", row.source().uri))
+            .collect()
     }
 
     /// The candidate rows and completeness `index` reads for `identity`, in row order of
@@ -2408,32 +3243,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_declaration_in_the_overlay_joins_the_candidate_of_the_base() {
-        const LIB: &str = "#[cfg(unix)]\n#[path = \"one.rs\"]\npub mod system;\n#[cfg(not(unix))]\n#[path = \"two.rs\"]\npub mod system;\n";
-        const OPEN: &str = "pub fn open() {}\n";
-        let fixed = [("alpha/Cargo.toml", MANIFEST_A), ("alpha/src/lib.rs", LIB)];
-        let one = ("alpha/src/one.rs", OPEN);
-        let before = ("alpha/src/two.rs", "pub fn other() {}\n");
-        let after = ("alpha/src/two.rs", OPEN);
-        let (index, whole, _roots) = layers(
-            &[fixed[0], fixed[1], one, before],
-            &[fixed[0], fixed[1], after],
-            &[],
-            &[fixed[0], fixed[1], one, after],
-        );
-        let open = symbol_of(&whole, "alpha/src/one.rs", "open").expect("the function");
-        assert_eq!(
-            symbol_of(&index, "alpha/src/two.rs", "open").as_ref(),
-            Some(&open),
-            "both files declare one symbol"
-        );
-
-        let read = candidates(&index, &open);
-        assert_eq!(read.0.len(), 2, "one row for each file: {read:?}");
-        assert_eq!(read, candidates(&whole, &open));
-    }
-
-    #[test]
     fn a_symbol_spanning_both_layers_reads_candidates_as_a_whole_build() {
         const LIB: &str = "pub mod changed;\npub mod kept;\n";
         const TYPE_BASE: &str = "pub struct Thing;\npub fn removed() {}\n";
@@ -2466,52 +3275,215 @@ mod tests {
         assert_eq!(declared_in(&index, &thing), declared_in(&whole, &thing));
     }
 
-    /// The file that declares the name is main's and still declares it at its own address.
+    /// The base keeps the rows of a file the worktree deleted. A symbol that file alone
+    /// declared has no candidate left, and a type it implemented loses that one.
     #[test]
-    fn a_name_the_worktree_no_longer_publishes_has_no_object() {
-        let manifest = (
-            "Cargo.toml",
-            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
-        );
-        let area = ("src/area.rs", "pub fn scale() -> u32 {\n    1\n}\n");
-        let published = ("src/lib.rs", "pub mod area;\npub use area::scale;\n");
-        let edited = ("src/lib.rs", "pub mod area;\n");
-        let (index, whole, _roots) = layers(
-            &[manifest, area, published],
-            &[manifest, edited],
-            &[],
-            &[manifest, area, edited],
-        );
-        let base = index.base().expect("an overlay has a base").index();
-        let names = |index: &WorkspaceIndex| {
-            let view = index.symbol_view().expect("view");
-            view.objects()
-                .map(|(identity, _)| identity.clone())
-                .collect::<BTreeSet<_>>()
-        };
-        let gone = names(base)
-            .difference(&names(&whole))
-            .cloned()
-            .collect::<Vec<_>>();
-        let [gone] = gone.as_slice() else {
-            panic!("the published name alone goes: {gone:?}");
-        };
-        assert!(!names(&index).contains(gone));
-        assert!(index.object_by_identity(gone).expect("read").is_none());
-        let declared = symbol_of(&whole, "src/area.rs", "scale").expect("the function");
-        assert!(names(&index).contains(&declared));
+    fn symbols_of_a_deleted_file_read_candidates_as_a_whole_build() {
+        const TYPE: &str = "pub struct Thing;\n";
+        const DELETED: &str = "use crate::kept::Thing;\n\
+            impl Thing {\n    pub fn go(&self) {}\n}\npub fn lost() {}\n";
+        let main = [
+            ("alpha/Cargo.toml", MANIFEST_A),
+            ("alpha/src/lib.rs", "pub mod gone;\npub mod kept;\n"),
+            ("alpha/src/gone.rs", DELETED),
+            ("alpha/src/kept.rs", TYPE),
+        ];
+        let tree = [main[0], ("alpha/src/lib.rs", "pub mod kept;\n"), main[3]];
+        let (index, whole, _roots) = worktree_layers(&main, &tree);
+        let base = Arc::clone(index.base().expect("an overlay has a base").index());
+
+        for (file, name, before, after) in [
+            ("alpha/src/kept.rs", "Thing", 2, 1),
+            ("alpha/src/gone.rs", "lost", 1, 0),
+        ] {
+            let identity = symbol_of(&base, file, name).expect("the base's symbol");
+            assert_eq!(candidates(&base, &identity).0.len(), before, "{name}");
+            let read = candidates(&index, &identity);
+            assert_eq!(read.0.len(), after, "{name}: {read:?}");
+            assert_eq!(read, candidates(&whole, &identity), "{name}");
+            assert_eq!(
+                object(&index, &identity),
+                object(&whole, &identity),
+                "{name}"
+            );
+        }
     }
 
     #[test]
-    fn an_overlay_view_retains_only_its_own_documents() {
+    fn a_symbol_declared_in_both_layers_reads_as_the_one_of_a_whole_build() {
+        const TYPE: &str = "/// The type.\npub struct Thing {\n    pub size: u8,\n}\n";
+        const EDITED: &str = "/// The edited type.\npub struct Thing;\n";
+        const IMPLEMENTATION: &str =
+            "use crate::kept::Thing;\n/// Runs.\nimpl Thing {\n    pub fn go(&self) {}\n}\n";
+        const SECOND: &str =
+            "use crate::kept::Thing;\n/// Stops.\nimpl Thing {\n    pub fn stop(&self) {}\n}\n";
+        const EMPTY: &str = "pub fn empty() {}\n";
+        const LIB: &str = "pub mod added;\npub mod kept;\npub mod other;\n";
+        let crate_files = [("alpha/Cargo.toml", MANIFEST_A), ("alpha/src/lib.rs", LIB)];
+        let held_files = [
+            "alpha/src/added.rs",
+            "alpha/src/kept.rs",
+            "alpha/src/other.rs",
+        ];
+        for (edit, main, tree) in [
+            (
+                "an implementation of a type of main",
+                [EMPTY, TYPE, EMPTY],
+                [IMPLEMENTATION, TYPE, EMPTY],
+            ),
+            (
+                "a second implementation of a type of main",
+                [EMPTY, TYPE, SECOND],
+                [IMPLEMENTATION, TYPE, SECOND],
+            ),
+            (
+                "a changed type with an implementation of main",
+                [IMPLEMENTATION, TYPE, EMPTY],
+                [IMPLEMENTATION, EDITED, EMPTY],
+            ),
+            (
+                "a type of main that loses an implementation",
+                [IMPLEMENTATION, TYPE, SECOND],
+                [EMPTY, TYPE, SECOND],
+            ),
+        ] {
+            let files = |texts: [&'static str; 3]| {
+                let held = held_files.into_iter().zip(texts);
+                crate_files.into_iter().chain(held).collect::<Vec<_>>()
+            };
+            let (index, whole, _roots) = worktree_layers(&files(main), &files(tree));
+            let thing = symbol_of(&whole, "alpha/src/kept.rs", "Thing").expect("the type");
+
+            let read = object(&index, &thing);
+            assert_eq!(index.symbol_count(), whole.symbol_count(), "{edit}");
+            assert!(matches!(read, Ok(Some(_))), "{edit}: {read:?}");
+            assert_eq!(read, object(&whole, &thing), "{edit}");
+            assert_eq!(
+                declared_in(&index, &thing),
+                declared_in(&whole, &thing),
+                "{edit}"
+            );
+            assert_eq!(
+                candidates(&index, &thing),
+                candidates(&whole, &thing),
+                "{edit}"
+            );
+            assert_eq!(sources(&index, &thing), sources(&whole, &thing), "{edit}");
+            // The lookup also finds the members of the type, by their qualified names.
+            let named = index.symbols("Thing").expect("declarations");
+            let named = named
+                .into_iter()
+                .filter(|matched| matched.symbol.qualified_name == "Thing")
+                .collect::<Vec<_>>();
+            assert!(!named.is_empty(), "{edit}");
+            for matched in named {
+                let assembled = index.assembled_symbol(matched).expect("readable");
+                assert_eq!(
+                    Ok(Some(format!("{:?}", assembled.facts()))),
+                    read,
+                    "{edit}: {} reads the object of the symbol",
+                    matched.file.path().as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declarations_of_both_layers_make_the_candidates_of_a_whole_build() {
+        const LIB: &str = "#[cfg(unix)]\n#[path = \"one.rs\"]\npub mod system;\n#[cfg(not(unix))]\n#[path = \"two.rs\"]\npub mod system;\n";
+        const OPEN: &str = "/// Opens.\npub fn open() {}\n";
+        const OTHER: &str = "pub fn other() {}\n";
+        const PACKAGE: (&str, &str) = (
+            "package.json",
+            "{\"name\":\"beacon\",\"version\":\"1.0.0\",\"main\":\"index.js\",\"types\":\"index.d.ts\"}",
+        );
+        const SCRIPT: &str = "/** Implementation. */\nexport function open(path) {}\n";
+        const TYPES: &str = "export declare function open(path: string): void;\n";
+        const OVERLOADS: &str = "export declare function open(path: string): void;\nexport declare function open(path: number): void;\n";
+        let system = |one, two| {
+            vec![
+                ("alpha/Cargo.toml", MANIFEST_A),
+                ("alpha/src/lib.rs", LIB),
+                ("alpha/src/one.rs", one),
+                ("alpha/src/two.rs", two),
+            ]
+        };
+        let script = |source, types| vec![PACKAGE, ("index.js", source), ("index.d.ts", types)];
+        for (edit, main, tree, declared, count) in [
+            (
+                "the later file of two under conditions",
+                system(OPEN, OTHER),
+                system(OPEN, OPEN),
+                "alpha/src/one.rs",
+                2,
+            ),
+            (
+                "the earlier file of two under conditions",
+                system(OTHER, OPEN),
+                system(OPEN, OPEN),
+                "alpha/src/two.rs",
+                2,
+            ),
+            (
+                "the declarations of a script",
+                script(SCRIPT, TYPES),
+                script(SCRIPT, OVERLOADS),
+                "index.js",
+                3,
+            ),
+            (
+                "the script below its declarations",
+                script("export function open() {}\n", OVERLOADS),
+                script(SCRIPT, OVERLOADS),
+                "index.js",
+                3,
+            ),
+        ] {
+            let (index, whole, _roots) = worktree_layers(&main, &tree);
+            let open = symbol_of(&whole, declared, "open").expect("the function");
+            let page = candidate_page(&index, &open);
+
+            assert_eq!(page, candidate_page(&whole, &open), "{edit}");
+            assert_eq!(page.candidates.len(), 1, "{edit}: one symbol");
+            assert_eq!(page.candidates[0].sources.len(), count, "{edit}");
+            assert_eq!(
+                candidates(&index, &open),
+                candidates(&whole, &open),
+                "{edit}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kind_added_in_the_overlay_parts_the_declarations_of_a_type() {
+        const PACKAGE: (&str, &str) = (
+            "package.json",
+            "{\"name\":\"beacon\",\"version\":\"1.0.0\",\"main\":\"index.js\",\"types\":\"index.d.ts\"}",
+        );
+        let files = |source, types| [PACKAGE, ("index.js", source), ("index.d.ts", types)];
+        let types = "export declare class Shape {}\nexport declare namespace Shape {}\n";
+        let main = files("export class Other {}\n", types);
+        for script in ["export class Shape {}\n", "export function Shape() {}\n"] {
+            let (index, whole, _roots) = worktree_layers(&main, &files(script, types));
+            let shape = symbol_of(&whole, "index.js", "Shape").expect("the declaration");
+            assert_eq!(
+                candidate_page(&index, &shape),
+                candidate_page(&whole, &shape),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overlay_view_retains_only_its_own_files() {
         let (index, _whole, _roots) = symbol_layers();
         let base = Arc::clone(index.base().expect("an overlay has a base").index());
         let view = index.symbol_view().expect("view");
         let below = base.symbol_view().expect("base view");
 
-        assert!(!view.index_documents().is_empty());
-        assert!(view.index_documents().len() < below.index_documents().len());
-        assert!(view.retained_material_bytes() < below.retained_material_bytes());
+        let own = view.own_files();
+        assert!(!own.is_empty());
+        assert!(own.len() < below.own_files().len());
     }
 
     #[test]
@@ -2645,6 +3617,79 @@ mod tests {
             })
             .expect("the base holds the removed page");
         assert!(projection.source(&removed.identity).is_none());
+    }
+
+    /// The block that documents each symbol of `index`, by the symbol.
+    fn documenting_sources(index: &WorkspaceIndex) -> BTreeMap<String, String> {
+        let layer = index.documentation_layer().expect("documentation layer");
+        let projection = rift_index_projection(layer);
+        index
+            .visible_documentation_blocks()
+            .filter_map(|block| block.symbol.as_ref())
+            .map(|symbol| {
+                let identity =
+                    rift_ranking::DocumentIdentity::new(symbol.as_str()).expect("symbol identity");
+                let source = projection.document_source(&identity);
+                (symbol.as_str().to_owned(), format!("{source:?}"))
+            })
+            .collect()
+    }
+
+    /// One symbol is documented in three files. After an edit or the removal of one of them,
+    /// the file that documents the symbol is the one a cold build of the tree names, although
+    /// the base ranked its blocks in another tree.
+    #[test]
+    fn a_symbol_documented_in_two_layers_is_ranked_as_in_a_cold_build() {
+        const TYPE: &str = "/// The type.\npub struct Task;\n";
+        const FIRST: &str =
+            "use crate::task::Task;\n/// The first block.\nimpl Task { pub fn first() {} }\n";
+        const LAST: &str =
+            "use crate::task::Task;\n/// The last block.\nimpl Task { pub fn last() {} }\n";
+        let main = [
+            ("Cargo.toml", "[package]\nname='beacon'\nversion='1.0.0'\n"),
+            (
+                "src/lib.rs",
+                "pub mod first; pub mod last; pub mod task; pub mod a; pub mod b; pub mod c;\n",
+            ),
+            ("src/first.rs", FIRST),
+            ("src/last.rs", LAST),
+            ("src/task.rs", TYPE),
+            ("src/a.rs", "pub fn a() {}\n"),
+            ("src/b.rs", "pub fn b() {}\n"),
+            ("src/c.rs", "pub fn c() {}\n"),
+        ];
+        let cases = [
+            ("src/first.rs", Some("//! Moved down.\n\n"), FIRST),
+            ("src/last.rs", Some("//! Moved down.\n\n"), LAST),
+            ("src/task.rs", Some("//! Moved down.\n\n"), TYPE),
+            ("src/task.rs", Some(""), "pub struct Task;\n"),
+            ("src/first.rs", None, ""),
+        ];
+        for (edited, above, text) in cases {
+            let root = tempfile::tempdir().expect("root");
+            let whole = Arc::new(indexed(root.path(), &main));
+            let file = root.path().join(edited);
+            match above {
+                Some(above) => fs::write(file, format!("{above}{text}")).expect("edit"),
+                None => fs::remove_file(file).expect("removal"),
+            }
+            let changes = crate::capture_changes(
+                root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &whole,
+            )
+            .expect("capture")
+            .into_changes();
+            let index = whole
+                .edited_cancellable(&changes, &|| false)
+                .expect("the edit must land");
+            assert!(index.base().is_some(), "{edited} lies over the whole index");
+
+            let expected = documenting_sources(&indexed(root.path(), &[]));
+            assert!(!expected.is_empty(), "{edited}");
+            assert_eq!(documenting_sources(&index), expected, "{edited}");
+        }
     }
 
     #[test]
@@ -2958,6 +4003,85 @@ mod tests {
         assert!(!back.shadows(&library), "the base's rows answer again");
     }
 
+    /// The file that declares the name is main's and still declares it at its own address.
+    #[test]
+    fn a_name_the_worktree_no_longer_publishes_has_no_object() {
+        let manifest = (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        );
+        let area = ("src/area.rs", "pub fn scale() -> u32 {\n    1\n}\n");
+        let published = ("src/lib.rs", "pub mod area;\npub use area::scale;\n");
+        let edited = ("src/lib.rs", "pub mod area;\n");
+        let (index, whole, _roots) = layers(
+            &[manifest, area, published],
+            &[manifest, edited],
+            &[],
+            &[manifest, area, edited],
+        );
+        let base = index.base().expect("an overlay has a base").index();
+        let names = |index: &WorkspaceIndex| {
+            let view = index.symbol_view().expect("view");
+            view.objects()
+                .map(|(identity, _)| identity.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let gone = names(base)
+            .difference(&names(&whole))
+            .cloned()
+            .collect::<Vec<_>>();
+        let [gone] = gone.as_slice() else {
+            panic!("the published name alone goes: {gone:?}");
+        };
+        assert!(!names(&index).contains(gone));
+        assert!(index.object_by_identity(gone).expect("read").is_none());
+        let declared = symbol_of(&whole, "src/area.rs", "scale").expect("the function");
+        assert!(names(&index).contains(&declared));
+    }
+
+    /// A file that publishes the names of an edited one keeps its text and loses a name.
+    #[test]
+    fn a_name_a_file_no_longer_publishes_has_no_object() {
+        let root = tempfile::tempdir().expect("root");
+        let library = format!("{}pub use a::*;\n", RUST_MAIN[1].1);
+        let mut files = RUST_MAIN.to_vec();
+        files[1].1 = &library;
+        let base = Arc::new(indexed(root.path(), &files));
+        fs::write(root.path().join("src/a.rs"), "pub fn renamed() {}\n").expect("edit");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &base,
+        )
+        .expect("capture")
+        .into_changes();
+        let index = base
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit");
+        let whole = indexed(root.path(), &[]);
+
+        let names = |index: &WorkspaceIndex| {
+            let view = index.symbol_view().expect("view");
+            view.objects()
+                .map(|(identity, _)| identity.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&index), names(&whole));
+        let gone = names(&base)
+            .into_iter()
+            .filter(|identity| !names(&whole).contains(identity))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            gone.len(),
+            2,
+            "the function and its published name: {gone:?}"
+        );
+        for identity in gone {
+            assert_eq!(object(&index, &identity), object(&whole, &identity));
+        }
+    }
+
     /// A file edited back to the text of the base is read from the base again, and one edited
     /// back since a fold differs from the fold.
     #[test]
@@ -3000,6 +4124,54 @@ mod tests {
         assert!(laid.shadows(&own));
         assert_eq!(laid.tree_revision(), back.tree_revision());
         assert_eq!(recorded(&laid), recorded(&base));
+    }
+
+    /// A fold takes the place of its overlay, so a template a component stops owning after it
+    /// has the ordinary syntax it had before.
+    #[test]
+    fn a_template_reads_as_ordinary_markup_once_its_component_goes_after_a_fold() {
+        const COMPONENT: &str = "import { Component } from '@angular/core';\n@Component({ selector: 'app-loose', templateUrl: './loose.html' })\nexport class Loose {\n  note = 'loose';\n}\n";
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(
+            root.path(),
+            &[
+                ("package.json", "{}\n"),
+                ("loose.html", "<p>{{ note }}</p>\n"),
+                ("plain.ts", "export const plain = 1;\n"),
+            ],
+        ));
+        let rebuilt = |index: &Arc<WorkspaceIndex>| {
+            let changes = crate::capture_changes(
+                root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                index,
+            )
+            .expect("capture")
+            .into_changes();
+            Arc::new(
+                index
+                    .edited_cancellable(&changes, &|| false)
+                    .expect("the edit"),
+            )
+        };
+        let language = |index: &WorkspaceIndex| {
+            let template = index.file(&path("loose.html")).expect("the template");
+            template.syntax().language().identity_segment()
+        };
+        assert_eq!(language(&base), "html");
+
+        let component = root.path().join("loose.ts");
+        fs::write(&component, COMPONENT).expect("the component");
+        let owned = rebuilt(&base);
+        assert_eq!(language(&owned), "html:angular");
+        let folded = Arc::new(owned.folded(&|| false).expect("the fold"));
+        assert_eq!(language(&folded), "html:angular");
+
+        fs::remove_file(&component).expect("delete");
+        let back = rebuilt(&folded);
+        assert_eq!(language(&back), "html");
+        assert_eq!(back.symbol_count(), base.symbol_count());
     }
 
     /// Work on an overlay in the background ends in the resolution of its edges too, the
@@ -3497,8 +4669,9 @@ mod tests {
     }
 
     #[test]
-    fn a_dependency_change_widens_to_the_files_that_name_it() {
+    fn a_dependency_change_resolves_the_files_that_name_it() {
         let mut main = RUST_MAIN.to_vec();
+        main[1] = ("src/lib.rs", LIB_WITH_USER);
         main.push((
             "src/user.rs",
             "pub fn user() {\n    dependency::call();\n}\n",
@@ -3526,19 +4699,6 @@ mod tests {
     );
 
     #[test]
-    fn a_change_over_half_the_files_resolves_over_the_base() {
-        let (name, source) = RENAMED_LIBRARY;
-        let (index, whole, _roots) = built(RUST_MAIN, &[(name, Some(source))]);
-        assert!(index.outgrows_base(), "the change moves most of the tree");
-        assert!(index.resolved_edges().is_some());
-        assert_eq!(
-            use_rows(index.static_uses()),
-            use_rows(whole.static_uses()),
-            "a whole build of the tree"
-        );
-    }
-
-    #[test]
     fn an_edit_over_half_the_files_keeps_its_base_and_a_first_overlay_builds_whole() {
         let root = tempfile::tempdir().expect("root");
         let base = Arc::new(indexed(root.path(), RUST_MAIN));
@@ -3557,6 +4717,8 @@ mod tests {
             .expect("the edit");
         let held = edited.base().expect("an edit keeps its base").index();
         assert!(Arc::ptr_eq(held, &base));
+        assert!(edited.outgrows_base(), "the edit moves most of the tree");
+        assert!(edited.resolved_edges().is_some());
 
         // Another checkout with that manifest has no publication over this base yet.
         let other = tempfile::tempdir().expect("other root");
@@ -3583,6 +4745,51 @@ mod tests {
         let address = symbol_of(&edited, "src/a.rs", "callee");
         assert!(address.is_some());
         assert_eq!(address, symbol_of(&rebased, "src/a.rs", "callee"));
+    }
+
+    /// A manifest decides which package answers for a file no module reaches: the file states
+    /// the same declarations under the same names, and the package is no longer complete.
+    #[test]
+    fn a_file_that_is_no_build_script_any_more_counts_for_its_package() {
+        let manifest = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let scripted = format!("{manifest}build = \"tools/extra.rs\"\n");
+        let mut main = RUST_MAIN.to_vec();
+        // The module without a file leaves open which files the library holds.
+        let library = format!("{}pub mod absent;\n", main[1].1);
+        main[1].1 = &library;
+        main.push(("tools/extra.rs", "pub fn helper() {}\n"));
+        let mut tree = main.clone();
+        main[0].1 = &scripted;
+        tree[0].1 = manifest;
+
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(root.path(), &main));
+        fs::write(root.path().join("Cargo.toml"), manifest).expect("manifest");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &base,
+        )
+        .expect("capture")
+        .into_changes();
+        let edited = base
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit");
+        let other = tempfile::tempdir().expect("other root");
+        let whole = indexed(other.path(), &tree);
+
+        let invalidated = edited.invalidated().expect("an overlay invalidates");
+        assert!(invalidated.contains(&path("tools/extra.rs")));
+        assert!(!invalidated.contains(&path("src/f1.rs")));
+        let rust = symbol_of(&base, "src/a.rs", "callee")
+            .expect("a declaration")
+            .language();
+        let complete =
+            |index: &WorkspaceIndex| index.identity_coverage_complete(&rust).expect("coverage");
+        assert!(complete(&base));
+        assert!(!complete(&whole));
+        assert!(!complete(&edited));
     }
 
     /// The edit an overlay of `main` holds, next to a whole build, with the files that
@@ -3825,6 +5032,33 @@ mod tests {
         assert_eq!(Some(invalidated), first.invalidated());
     }
 
+    /// A read by symbol asks each layer for a directory of its uses. That of a prepared base
+    /// serves the overlays over it, so the first read of one builds the overlay's alone, and
+    /// the read of a worktree without a prepared base builds both.
+    #[test]
+    fn an_overlay_reads_its_uses_with_the_directory_of_its_base() {
+        let main_root = tempfile::tempdir().expect("main root");
+        let root = tempfile::tempdir().expect("worktree root");
+        let main = Arc::new(indexed(main_root.path(), RUST_MAIN));
+        let delta = indexed(
+            root.path(),
+            &[("src/a.rs", "pub fn renamed() -> u8 {\n    1\n}\n")],
+        );
+        let index = delta
+            .over(WorkspaceBase::new(None, Arc::clone(&main)), BTreeSet::new())
+            .resolve_edges()
+            .expect("resolved edges");
+        assert!(!main.uses_prepared() && !index.uses_prepared());
+
+        main.prepare_uses();
+        assert!(main.uses_prepared());
+        assert!(!index.uses_prepared(), "the overlay states uses of its own");
+        let held = std::ptr::from_ref(main.semantics.use_units());
+        index.prepare_uses();
+        assert!(index.uses_prepared());
+        assert!(std::ptr::eq(held, main.semantics.use_units()));
+    }
+
     /// Two test crates compile `tests/common/mod.rs`, whose uses in the second one come
     /// from a pass without a record.
     #[test]
@@ -3994,27 +5228,18 @@ mod tests {
     }
 
     #[test]
-    fn a_build_script_added_or_deleted_widens_its_package() {
+    fn a_build_script_added_or_deleted_resolves_itself_alone() {
         let script = ("build.rs", "fn main() {}\n");
         let with_script = RUST_MAIN
             .iter()
             .copied()
             .chain([script])
             .collect::<Vec<_>>();
-        for (main, edit, tree) in [
-            (RUST_MAIN.to_vec(), Some(script.1), with_script.clone()),
-            (with_script, None, RUST_MAIN.to_vec()),
-        ] {
-            let changed = edit.map(|source| ("build.rs", source));
-            let (index, _whole, _roots) = layers(
-                &main,
-                changed.as_slice(),
-                if edit.is_none() { &["build.rs"] } else { &[] },
-                &tree,
-            );
+        for (main, edit) in [(RUST_MAIN.to_vec(), Some(script.1)), (with_script, None)] {
+            let (index, whole, _roots) = built(&main, &[("build.rs", edit)]);
+            assert_edges_equal_a_whole_build(&index, &whole, &["build.rs"]);
             let invalidated = index.invalidated().expect("an overlay invalidates");
-            assert!(invalidated.contains(&path("src/a.rs")));
-            assert!(invalidated.contains(&path("src/f1.rs")));
+            assert_eq!(invalidated, &BTreeSet::from([path("build.rs")]));
         }
     }
 
@@ -4041,21 +5266,8 @@ mod tests {
             ),
         ];
         let updated = format!("{alpha}[dependencies]\ndependency = \"1\"\n");
-        let tree = main
-            .iter()
-            .map(|(name, source)| {
-                (
-                    *name,
-                    if *name == "alpha/Cargo.toml" {
-                        updated.as_str()
-                    } else {
-                        *source
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        let (index, _whole, _roots) =
-            layers(&main, &[("alpha/Cargo.toml", updated.as_str())], &[], &tree);
+        let (index, whole, _roots) = built(&main, &[("alpha/Cargo.toml", Some(updated.as_str()))]);
+        assert_edges_equal_a_whole_build(&index, &whole, &["alpha/Cargo.toml"]);
         let invalidated = index.invalidated().expect("an overlay invalidates");
         assert!(
             invalidated.contains(&path("alpha/src/user.rs")),
@@ -4171,5 +5383,80 @@ mod tests {
                 .all(|(path, kind)| index.build_paths.get(path) == Some(kind)),
             "every observation of the whole build is held"
         );
+    }
+
+    /// A name of the runtime has many uses, and an edit replaces every file that states one:
+    /// the overlay of main after the edit and a worktree both find its owner with a question
+    /// for each file, not one for each use.
+    #[test]
+    fn the_owner_of_a_widely_used_name_is_found_by_file_when_every_file_is_replaced() {
+        const USES: usize = 200;
+        let body = |edit: &str| {
+            let uses = "describe('runs');\n".repeat(USES);
+            format!("import {{ describe }} from 'node:test';\n{uses}{edit}")
+        };
+        let target = SymbolAddress::parse("rift://symbol/javascript/test#describe").expect("name");
+        for count in [1, 4] {
+            let paths = (0..count)
+                .map(|file| format!("f{file}.mjs"))
+                .collect::<Vec<_>>();
+            let (before, after) = (body(""), body("describe('edited');\n"));
+            let mut files = vec![("package.json", r#"{ "name": "app" }"#)];
+            files.extend(paths.iter().map(|path| (path.as_str(), before.as_str())));
+            let main_root = tempfile::tempdir().expect("main checkout");
+            let main = Arc::new(indexed(main_root.path(), &files));
+            let replaced = paths
+                .iter()
+                .map(|path| (path.as_str(), after.as_str()))
+                .collect::<Vec<_>>();
+            let worktree_root = tempfile::tempdir().expect("worktree");
+            let base = WorkspaceBase::new(Some(7), Arc::clone(&main));
+            let worktree = indexed(worktree_root.path(), &replaced)
+                .over(base, BTreeSet::new())
+                .resolve_edges()
+                .expect("resolved edges");
+            for path in &paths {
+                fs::write(main_root.path().join(path), &after).expect("edited file");
+            }
+            let changes = crate::capture_changes(
+                main_root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &main,
+            )
+            .expect("capture")
+            .into_changes();
+            let edited = main
+                .edited_cancellable(&changes, &|| false)
+                .expect("the edit must land");
+            for (checkout, index) in [("main", &edited), ("worktree", &worktree)] {
+                let base = index.base().expect("an overlay").index();
+                let named = rift_provider::NormalizedTarget::Symbol(target.clone());
+                let mut uses = 0;
+                for row in base.static_uses().filter(|row| row.target == named) {
+                    assert!(index.hides_base_uses(row.source.unit()), "{checkout}");
+                    uses += 1;
+                }
+                assert!(uses >= count * USES, "{checkout}: {uses}");
+
+                let asked = std::cell::Cell::new(0);
+                let owner = index.external_target_owner_within(&target, &|_| {
+                    asked.set(asked.get() + 1);
+                    true
+                });
+                assert!(owner.is_some(), "{checkout}");
+                assert_eq!(
+                    owner,
+                    index.external_target_owners().get(&target).copied(),
+                    "{checkout}"
+                );
+                // A file states its uses in a few runs, one for each pass that resolves them.
+                assert!(
+                    asked.get() <= 6 * (count + 1),
+                    "{checkout}: {} questions for {uses} uses in {count} files",
+                    asked.get()
+                );
+            }
+        }
     }
 }

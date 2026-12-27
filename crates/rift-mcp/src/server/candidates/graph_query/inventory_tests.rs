@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+use rift_protocol::query::{QUERY_MAX_RESULTS, QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
 use rift_protocol::read::ReadWarning;
 
 use super::RiftMcp;
@@ -56,6 +56,309 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
     let (seeds, coverage) = input.inventory_seeds()?;
     assert_eq!(input.semantic_seeds()?, seeds);
     assert_eq!(coverage, rift_server::InventoryCoverage::Complete);
+    Ok(())
+}
+
+/// `text` with each `@variable:name@` as a constant name, or as a filter on the name the
+/// variable has, which reads the whole inventory.
+fn named_query(text: &str, constant: bool) -> String {
+    text.split('@')
+        .enumerate()
+        .map(
+            |(position, part)| match part.split_once(':').filter(|_| position % 2 == 1) {
+                Some((variable, name)) if constant => format!("?{variable} :name '{name}'"),
+                Some((variable, name)) => {
+                    format!("?{variable} :name ?n{position} . FILTER (?n{position} = '{name}')")
+                }
+                None => part.to_owned(),
+            },
+        )
+        .collect()
+}
+
+/// Calls between modules and from a package of the workspace, names several modules declare,
+/// a function whose address a package has too, and a call of a package's function.
+async fn named_fixture() -> TestResult<(tempfile::TempDir, RiftMcp)> {
+    let directory = tempfile::tempdir()?;
+    crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"name":"fixture","version":"1.0.0","dependencies":{"lib":"1.0.0","ext":"1.0.0"}}"#,
+        ),
+        (
+            "packages/tool/package.json",
+            r#"{"name":"tool","version":"1.0.0"}"#,
+        ),
+        (
+            "packages/tool/index.mjs",
+            "import { leaf } from '../../leaf.mjs';\nexport function same() { leaf(); }\n",
+        ),
+        (
+            "one.mjs",
+            "import { leaf } from './leaf.mjs';\nexport function same() { leaf(); }\n",
+        ),
+        (
+            "outer.mjs",
+            "import { tool } from 'ext';\nexport function outer() { tool(); }\n",
+        ),
+        (
+            "leaf.mjs",
+            "export function leaf() {}\nexport class Shape {}\n",
+        ),
+        ("twin.mjs", "export function leaf() {}\nleaf();\n"),
+        (
+            "mid.mjs",
+            "import { leaf } from './leaf.mjs';\nexport function mid() { leaf(); }\nexport function again() { mid(); leaf(); again(); }\n",
+        ),
+        (
+            "app.mjs",
+            "import { Shape } from './leaf.mjs';\nimport { mid, again } from './mid.mjs';\nexport class Ring extends Shape {}\nexport function run() { mid(); again(); }\n",
+        ),
+        ("lib.mjs", "export function load() {}\n"),
+        (
+            "near.mjs",
+            "import { load } from './lib.mjs';\nexport function near() { load(); }\n",
+        ),
+        (
+            "far.mjs",
+            "import { load } from 'lib';\nexport function far() { load(); }\n",
+        ),
+    ] {
+        let path = directory.path().join(path);
+        std::fs::create_dir_all(path.parent().ok_or("a file lies in a folder")?)?;
+        std::fs::write(path, text)?;
+    }
+    let root = directory.path().canonicalize()?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    Ok((directory, server))
+}
+
+/// All rows of `query`, sorted unless it orders them, and the warnings of its answer. A true
+/// `ASK` is one row.
+async fn answered(server: &RiftMcp, query: &str) -> TestResult<(Vec<String>, Vec<ReadWarning>)> {
+    let result = server
+        .graph_query(QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
+            query: query.to_owned(),
+            max_results: QUERY_MAX_RESULTS,
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| format!("{query}: {error:?}"))?
+        .0
+        .result;
+    let QueryReadResult::Results(result) = result else {
+        return Err(format!("{query}: {result:?}").into());
+    };
+    // A page shows any part of the rows, so it can't be compared.
+    if let Some(cut) = result.pagination.filter(|pagination| pagination.pages > 1) {
+        return Err(format!("{query}: {cut:?}").into());
+    }
+    let mut rows = match &result.answer {
+        QueryAnswer::Bindings { bindings, .. } => bindings
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?,
+        QueryAnswer::Boolean { value } => value.then(|| "true".to_owned()).into_iter().collect(),
+        answer @ QueryAnswer::Graph { .. } => {
+            return Err(format!("{query}: {answer:?}").into());
+        }
+    };
+    // Without `ORDER BY` the evaluator gives the rows in no fixed order.
+    if !query.contains("ORDER BY") {
+        rows.sort();
+    }
+    Ok((rows, result.warnings))
+}
+
+#[tokio::test]
+async fn queries_by_constant_names_answer_as_the_whole_inventory_does() -> TestResult {
+    use rift_search::sparql::{GraphLimits, GraphQuery};
+
+    let (_directory, server) = named_fixture().await?;
+    for (text, rows) in [
+        ("SELECT ?a ?b { ?a :calls ?b . @b:leaf@ }", true),
+        ("SELECT ?a ?b { ?a :calls ?b . @a:run@ . @b:mid@ }", true),
+        ("SELECT ?a ?b { ?a :calls ?b . @a:again@ }", true),
+        ("SELECT ?a ?b { ?a :calls ?b . @b:missing@ }", false),
+        ("SELECT ?a ?b { ?a :calls ?b . @a:mid@ . @b:run@ }", false),
+        ("SELECT ?a ?b { ?a :calls ?b . @b:load@ }", true),
+        ("SELECT ?a ?b { ?a :references ?b . @b:Shape@ }", true),
+        ("SELECT ?a ?b { ?a :extends ?b . @b:Shape@ }", true),
+        (
+            "SELECT ?a ?k ?l { ?a a :Symbol; :kind ?k; :language ?l; :calls ?b . @a:mid@ }",
+            true,
+        ),
+        (
+            "SELECT ?a ?b { ?a a :Symbol . @a:leaf@ OPTIONAL { ?a :calls ?b . @b:mid@ } }",
+            true,
+        ),
+        (
+            "SELECT ?a ?b { ?a a :Symbol . @a:again@ OPTIONAL { ?a :calls ?b . @b:missing@ } }",
+            true,
+        ),
+        (
+            "SELECT ?a ?b { { ?a :calls ?b . @b:mid@ } UNION { ?a :extends ?b . @a:Ring@ } UNION { ?a :calls ?b . @b:missing@ } }",
+            true,
+        ),
+        (
+            "SELECT ?a { ?a :calls ?b . @b:mid@ MINUS { ?a :calls ?c . @c:leaf@ } }",
+            true,
+        ),
+        (
+            "SELECT ?a ?b { ?a :calls ?b . @a:again@ FILTER (?a != ?b) }",
+            true,
+        ),
+        (
+            "SELECT ?a ?c { { ?a :calls ?b . @b:mid@ } { ?b :calls ?c . @c:leaf@ } }",
+            true,
+        ),
+        (
+            "SELECT ?b (COUNT(?a) AS ?n) { ?a :calls ?b . @b:leaf@ } GROUP BY ?b",
+            true,
+        ),
+        (
+            "SELECT ?a ?b { ?a :calls ?b . @b:leaf@ } ORDER BY DESC(?a) ?b LIMIT 1 OFFSET 1",
+            true,
+        ),
+        // The other end of an edge shows its facts.
+        ("SELECT ?a ?n { ?a :calls ?b; :name ?n . @b:leaf@ }", true),
+        (
+            "SELECT ?a ?n ?k ?l ?r { ?a a :Symbol; :calls ?b; :name ?n; :kind ?k; :language ?l; :revision ?r . @b:leaf@ }",
+            true,
+        ),
+        (
+            "SELECT ?a ?n { ?a :calls ?b; :name ?n . @b:missing@ }",
+            false,
+        ),
+        ("SELECT ?a ?n { ?a :calls ?b; :name ?n . @b:load@ }", true),
+        (
+            "SELECT ?b ?n { ?a :calls ?b . ?b :name ?n . @a:again@ }",
+            true,
+        ),
+        (
+            "SELECT ?a ?b ?n { ?a :calls ?b . ?b :name ?n . @a:same@ }",
+            true,
+        ),
+        // The inventory holds no name of a package's function.
+        (
+            "SELECT ?b ?n { ?a :calls ?b . ?b :name ?n . @a:outer@ }",
+            false,
+        ),
+        ("SELECT ?b { ?a :calls ?b . @a:outer@ }", true),
+        (
+            "SELECT ?n (COUNT(?a) AS ?callers) { ?a :calls ?b; :name ?n . @b:leaf@ } GROUP BY ?n",
+            true,
+        ),
+        (
+            "SELECT ?a ?n { ?a :calls ?b; :name ?n . @b:leaf@ } ORDER BY ?n DESC(?a) LIMIT 3",
+            true,
+        ),
+        ("ASK { ?a :calls ?b . @a:run@ . @b:again@ }", true),
+        ("ASK { ?a :calls ?b . @b:missing@ }", false),
+    ] {
+        let mut answers = Vec::new();
+        for constant in [true, false] {
+            let query = named_query(text, constant);
+            let parsed = GraphQuery::parse(&query, &GraphLimits::default())?;
+            assert_eq!(parsed.constant_names().is_some(), constant, "{query}");
+            let answer = answered(&server, &query).await?;
+            assert_eq!(!answer.0.is_empty(), rows, "{query}");
+            answers.push(answer);
+        }
+        assert_eq!(answers[0], answers[1], "{text}");
+    }
+    Ok(())
+}
+
+/// A query for calls alone answers what it answers when the class of the callers, which every
+/// caller has, makes it read the uses of every kind.
+#[tokio::test]
+async fn queries_for_calls_alone_answer_as_every_kind_of_use_does() -> TestResult {
+    use rift_search::sparql::{GraphLimits, GraphQuery};
+
+    let (_directory, server) = named_fixture().await?;
+    for text in [
+        "SELECT ?a ?b { @ ?a :calls ?b }",
+        "SELECT ?a ?n ?m { @ ?a :calls ?b; :name ?n . ?b :name ?m }",
+        "SELECT ?a ?b { @ ?a :calls+ ?b }",
+        "SELECT ?a ?c { @ ?a :calls ?b OPTIONAL { ?b :calls ?c } }",
+        "SELECT ?a ?b { @ ?a :calls ?b FILTER NOT EXISTS { ?b :calls ?c } }",
+        "SELECT ?b (COUNT(?a) AS ?n) { @ ?a :calls ?b } GROUP BY ?b",
+        "SELECT ?a ?b { @ ?a :calls ?b } ORDER BY ?a ?b LIMIT 3 OFFSET 1",
+    ] {
+        let mut answers = Vec::new();
+        for (class, alone) in [("", true), ("?a a :Symbol .", false)] {
+            let query = text.replace('@', class);
+            let parsed = GraphQuery::parse(&query, &GraphLimits::default())?;
+            let required = parsed.semantic_inventory().ok_or("inventory")?;
+            assert_eq!(required.edge_kinds().is_some(), alone, "{query}");
+            let (rows, _) = answered(&server, &query).await?;
+            assert!(!rows.is_empty(), "{query}");
+            answers.push(rows);
+        }
+        assert_eq!(answers[0], answers[1], "{text}");
+    }
+    Ok(())
+}
+
+/// A module that another file declares by `declare module` is one candidate of its uses: their
+/// count is answered, and many such modules leave a query for all calls within its bounds.
+#[tokio::test]
+async fn uses_of_modules_another_file_declares_are_answered() -> TestResult {
+    use std::fmt::Write as _;
+
+    for modules in [1, 7] {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        let source = directory.path().join("src");
+        std::fs::create_dir_all(&source)?;
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"name":"room","version":"1.0.0","type":"module"}"#,
+        )?;
+        let (mut functions, mut imports) = (String::new(), String::new());
+        let (mut added, mut calls) = (String::from("export {};\n"), String::new());
+        for module in 0..modules {
+            writeln!(functions, "export function make{module}() {{}}")?;
+            writeln!(imports, "import {{ make{module} }} from './index{module}';")?;
+            writeln!(
+                added,
+                "declare module './index{module}' {{ export interface Claimed {{ fifth: number; }} }}"
+            )?;
+            write!(calls, "make{module}(); ")?;
+            std::fs::write(
+                source.join(format!("index{module}.ts")),
+                format!("export {{ make{module} }} from './a';\n"),
+            )?;
+        }
+        std::fs::write(source.join("a.ts"), functions)?;
+        std::fs::write(source.join("adds.ts"), added)?;
+        std::fs::write(
+            source.join("use.ts"),
+            format!("{imports}export function read() {{ {calls}}}\n"),
+        )?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let (rows, _) = answered(&server, "SELECT ?a ?b { ?a :calls ?b }").await?;
+        assert_eq!(rows.len(), modules, "{rows:?}");
+        // Each module re-exports a name from `a.ts`, and `use.ts` imports it and calls it.
+        let (listed, _) = answered(&server, "SELECT ?o { ?o a :Occurrence }").await?;
+        assert!(listed.len() > modules * 4, "{listed:?}");
+        for query in [
+            "SELECT (COUNT(*) AS ?n) { ?o a :Occurrence }",
+            "SELECT (COUNT(*) AS ?n) { ?t :usages ?o }",
+        ] {
+            let (rows, _) = answered(&server, query).await?;
+            let count = format!("\"value\":\"{}\"", listed.len());
+            assert!(
+                rows.len() == 1 && rows[0].contains(&count),
+                "{query}: {rows:?}"
+            );
+        }
+    }
     Ok(())
 }
 

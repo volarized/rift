@@ -2,6 +2,7 @@
 //! policies, tool round trips, the stop route, the idle timeout, and shutdown.
 
 use crate::hermetic_search;
+use crate::serving_port::assigned_port;
 use crate::workspace_client;
 
 use workspace_client::{await_workspace_ready, failed_call};
@@ -47,18 +48,6 @@ const PINNED_PORT_CONFIGURATION: &str = r"
 [server]
 port = 11777
 ";
-
-/// A loopback port the operating system assigned a moment ago and released.
-///
-/// Nextest runs each test in its own process, in parallel, so servers binding the first
-/// free port of the default range hand ports between tests; each test serves on a port of
-/// its own instead.
-fn assigned_port() -> TestResult<u16> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
-}
 
 /// One workspace whose `rift.toml` carries `configuration`. Without a configuration,
 /// the `[server]` table pins an [`assigned_port`].

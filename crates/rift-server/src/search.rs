@@ -21,12 +21,14 @@ use body::BodyMatching;
 use documentation::SearchDocumentation;
 
 mod candidates;
-pub use candidates::{SearchCandidateInput, SearchCandidateInputs, SearchCandidateItem};
+pub use candidates::{
+    SearchCandidateInput, SearchCandidateInputs, SearchCandidateItem, SearchCandidateMatches,
+};
 pub use pattern::{PatternBounds, PatternDeclaration, accepted_pattern};
 use rift_error::errors;
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rift_core::ProjectPath;
@@ -52,9 +54,10 @@ use rift_ranking::{
 use rift_syntax::{ByteRange, SyntaxSymbol};
 
 use crate::engine_read::EngineReferences;
+use crate::file_lines::FileLines;
 use crate::read::file_id;
 use crate::read::{
-    CURRENT_TREE_ALONE, ReadService, RiftError, accepted_limit, excerpt, is_git_revision, page,
+    LOCAL_SCOPE_NEEDED, ReadService, RiftError, accepted_limit, excerpt, is_git_revision, page,
     project_path, source_warnings, text_range, validate_requested_packages, wire_symbol,
 };
 use crate::traversal::{collect_traversal_hits, validate_traversal};
@@ -216,6 +219,19 @@ impl StoreAnswer {
         &self.broad
     }
 
+    /// The entries of the longest input: how much a search has to turn into hits at least.
+    #[must_use]
+    pub fn longest_input(&self) -> usize {
+        let ranked = self.precise.iter().chain(&self.broad);
+        let history = self
+            .history
+            .as_deref()
+            .map_or(0, |answer| answer.rows.len());
+        ranked
+            .map(|input| input.order().len())
+            .fold(history, usize::max)
+    }
+
     /// The shares the two inputs fuse under.
     #[must_use]
     pub const fn weights(&self) -> RankingWeights {
@@ -356,12 +372,30 @@ impl ReadService {
         store: &StoreAnswer,
         references: &EngineReferences,
     ) -> Result<SearchResult, RiftError> {
+        self.search_until(params, SearchRows::Page, store, references, &|| false)
+    }
+
+    /// Searches as [`Self::search_with_references`] does, answers with the hits `rows`
+    /// selects, and ends a `pattern` search with `read_cancelled` once `stopped` answers
+    /// true: it is asked before each file the pattern is matched against.
+    ///
+    /// # Errors
+    ///
+    /// Returns the search refusal, or `read_cancelled` for a stopped search.
+    pub fn search_until(
+        &self,
+        params: &SearchParams,
+        rows: SearchRows,
+        store: &StoreAnswer,
+        references: &EngineReferences,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<SearchResult, RiftError> {
         self.validate_dependency_scope(&params.scope, is_git_revision(params.revision.as_ref()))?;
         if params.target == SearchParamsTarget::Commit {
-            return self.search_commits(params);
+            return self.search_commit_rows(params, rows);
         }
         if let Some(pattern) = self.validated_pattern(params, store, references)? {
-            return self.search_pattern(params, &pattern, store);
+            return self.search_pattern((params, rows), &pattern, store, stopped);
         }
         if params.change.is_some() {
             // One snapshot holds one tree; a comparison needs two, and reaches its own
@@ -370,25 +404,22 @@ impl ReadService {
                 .capability("a revision comparison on a captured snapshot")
                 .fail();
         }
-        if self.revision().is_some() && force_include_requested(params) {
+        if (self.revision().is_some() || self.serves_staged()) && force_include_requested(params) {
             return errors::server::read_unsupported()
                 .capability("force_include at a revision")
                 .fail();
         }
         self.accept_revision(params.revision.as_ref())?;
-        let ((mut results, pagination), warnings) = self.ordered_search_hits(
-            params,
-            store,
-            references,
-            |results, selected, payloads, limit| {
+        let limit = rows.limit(params)?;
+        let ((mut results, pagination), warnings) =
+            self.ordered_search_hits(params, store, references, |results, selected, payloads| {
                 let (mut results, pagination) = page(results, params.page, limit);
                 let warnings = self.populate_search_payloads(&mut results, selected, payloads)?;
                 if payloads.source {
                     store.history().populate_sources(&mut results)?;
                 }
                 Ok(((results, pagination), warnings))
-            },
-        )?;
+            })?;
         if !params.include.providers {
             for hop in results
                 .iter_mut()
@@ -423,11 +454,9 @@ impl ReadService {
             Vec<SearchHit>,
             &SelectedPaths,
             HitPayloads,
-            usize,
         ) -> Result<(Output, Vec<ReadWarning>), RiftError>,
     ) -> Result<(Output, Vec<ReadWarning>), RiftError> {
         let query = accepted_query(params)?;
-        let limit = search_page_limit(params)?;
         let selected = self.selected_paths(params.paths.as_ref())?;
         let payloads = HitPayloads::requested(params);
 
@@ -468,7 +497,7 @@ impl ReadService {
             )?;
         }
         order_hits(&mut results, params.order);
-        let (output, payload_warnings) = finish(results, &selected, payloads, limit)?;
+        let (output, payload_warnings) = finish(results, &selected, payloads)?;
         warnings.extend(payload_warnings);
         Ok((output, warnings))
     }
@@ -480,7 +509,12 @@ impl ReadService {
         payloads: HitPayloads,
     ) -> Result<Vec<ReadWarning>, RiftError> {
         let mut warnings = Vec::new();
-        populate_symbol_lines(results, self.index(), selected.force_include.as_ref())?;
+        populate_symbol_lines(
+            results,
+            self.index(),
+            selected.force_include.as_ref(),
+            &mut FileLines::default(),
+        )?;
         if payloads.source {
             warnings.extend(documentation::populate_sources(
                 results,
@@ -645,6 +679,7 @@ impl ReadService {
                 documentation: documentation.as_ref(),
                 history: store.history(),
                 body: body.as_ref(),
+                stopped: &|| false,
             };
             let mut inputs = vec![rift_tracing::traced!(
                 component = "search",
@@ -703,23 +738,29 @@ impl ReadService {
     /// what lets the same change set be written twice: two rebuilds captured from one
     /// publication both write what they read, and the second leaves what the first left.
     ///
-    /// Each named path this snapshot holds is recorded with its file identity, so a later
-    /// process can compare its own build with what the store derived its rows from.
+    /// Each named path this snapshot holds is recorded with what its rows derive from, so a
+    /// later process can compare its own build with what the store holds.
     #[must_use]
     pub fn lexical_change(&self, changes: &PathChanges) -> LexicalChange {
-        let contextual = self.index().lexical_projection_changes();
-        if changes.is_empty() || contextual.is_empty() {
-            return self.lexical_change_for(changes.paths());
+        self.lexical_change_for(&self.lexical_paths(changes))
+    }
+
+    /// The paths whose stored units one change set replaces: those it names, and those
+    /// whose documents moved with the framework context. None for an empty change set.
+    #[must_use]
+    pub fn lexical_paths(&self, changes: &PathChanges) -> BTreeSet<ProjectPath> {
+        if changes.is_empty() {
+            return BTreeSet::new();
         }
-        let paths = changes
+        changes
             .paths()
-            .chain(contextual)
-            .collect::<std::collections::BTreeSet<_>>();
-        self.lexical_change_for(paths)
+            .chain(self.index().lexical_projection_changes())
+            .cloned()
+            .collect()
     }
 
     /// Derives the lexical write for `paths`, whatever moved them: the stored units under
-    /// every path go, and the units and file identities this snapshot holds for them land.
+    /// every path go, and the units and sources this snapshot holds for them land.
     ///
     /// A path this snapshot no longer holds contributes nothing but its deletion.
     #[must_use]
@@ -730,7 +771,7 @@ impl ReadService {
         let replaced: Vec<ProjectPath> = paths.into_iter().cloned().collect();
         let recorded = replaced
             .iter()
-            .filter_map(|path| Some((path.clone(), self.file_key(path)?.clone())))
+            .filter_map(|path| Some((path.clone(), self.index().lexical_source(path)?)))
             .collect();
         let inserted = self.index().index_documents_for(&replaced);
         LexicalChange::new(replaced, inserted).with_recorded(recorded)
@@ -749,30 +790,18 @@ fn force_include_requested(params: &SearchParams) -> bool {
 
 /// Which extra payload `params.include` asked to attach to every hit, derived once per
 /// request: `source` attaches the excerpt, `score` attaches the fused ranking value.
-/// Project symbol lines wait for pagination when this is a search request.
+/// Neither carries a line: a search finds the lines of its page, a comparison those of its hits.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HitPayloads {
     source: bool,
     score: bool,
-    defer_line: bool,
 }
 
 impl HitPayloads {
-    /// The payloads one comparison attaches. Its hits come from the compared revisions'
-    /// own indexes rather than the published one, so the line is resolved where the hit is
-    /// built instead of being deferred to the page.
-    pub(crate) fn for_change(params: &SearchParams) -> Self {
-        Self {
-            defer_line: false,
-            ..Self::requested(params)
-        }
-    }
-
-    fn requested(params: &SearchParams) -> Self {
+    pub(crate) fn requested(params: &SearchParams) -> Self {
         Self {
             source: params.include.source,
             score: params.include.score,
-            defer_line: true,
         }
     }
 }
@@ -875,6 +904,31 @@ fn lockfile_warning(lockfiles: &[ProjectPath]) -> Option<ReadWarning> {
     Some(ReadWarning::LockfileExcluded { files, detail })
 }
 
+/// Which of the hits it finds one search answers with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchRows {
+    /// The page the request names.
+    Page,
+    /// Every hit as one page, for a caller that reads them all, so no later page comes from
+    /// another tree. The request names page 1.
+    Every,
+}
+
+impl SearchRows {
+    /// The most hits the answer to `params` holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_request` for a page or a page size [`search_page_limit`] refuses.
+    pub fn limit(self, params: &SearchParams) -> Result<usize, RiftError> {
+        let limit = search_page_limit(params)?;
+        Ok(match self {
+            Self::Page => limit,
+            Self::Every => usize::MAX,
+        })
+    }
+}
+
 /// The page size one search answers with: its `limit`, or the default page size when it
 /// names none.
 ///
@@ -969,10 +1023,16 @@ fn validate_change(
             .violation("query and change select different result sets")
             .fail();
     }
+    if params.target == SearchParamsTarget::File {
+        return errors::server::read_invalid()
+            .field("target")
+            .violation("a comparison answers declarations, and a file search answers text")
+            .fail();
+    }
     if !params.scope.is_project() {
         return errors::server::read_invalid()
             .field("scope")
-            .violation(CURRENT_TREE_ALONE)
+            .violation(LOCAL_SCOPE_NEEDED)
             .fail();
     }
     for (field, state) in [("change.from", &change.from), ("change.to", &change.to)] {
@@ -1116,9 +1176,19 @@ struct CandidateScreen<'a> {
     /// Body matching for this request, when a file row can answer through the
     /// declarations inside it.
     body: Option<&'a BodyMatching<'a>>,
+    /// Whether nobody waits for this search any more, asked before each candidate.
+    stopped: &'a dyn Fn() -> bool,
 }
 
 impl CandidateScreen<'_> {
+    /// Refuses to go on with a search nobody waits for.
+    fn proceed(&self) -> Result<(), RiftError> {
+        if (self.stopped)() {
+            return errors::server::read_cancelled().fail();
+        }
+        Ok(())
+    }
+
     fn projected(
         &self,
         inputs: &[RankingInput],
@@ -1157,6 +1227,7 @@ impl CandidateScreen<'_> {
         for input in inputs {
             let mut order = Vec::with_capacity(input.order().len());
             for ranked in input.order() {
+                self.proceed()?;
                 if self.admits(ranked.identity())? {
                     order.push(ranked.clone());
                 }
@@ -1583,8 +1654,6 @@ fn assembled_symbol_hit(
     matched_by: Vec<MatchedField>,
     payloads: HitPayloads,
 ) -> SearchHit {
-    let line = (!payloads.defer_line)
-        .then(|| line::line_number_at(matched.file.source(), matched.symbol.range.start));
     SearchHit {
         hit: SearchHitTarget::Symbol {
             symbol: Box::new(symbol),
@@ -1595,7 +1664,7 @@ fn assembled_symbol_hit(
             .source
             .then(|| excerpt(matched.file, matched.symbol.range)),
         range: Some(text_range(matched.symbol.range)),
-        line,
+        line: None,
         path: Some(path),
         unit: None,
         traversal_path: None,
@@ -1607,10 +1676,12 @@ fn assembled_symbol_hit(
 
 /// Resolves project symbol lines only for the returned page. Line numbers never take part
 /// in ordering or merging, and source comes from the same held index that supplied the hit.
+/// `lines` holds the line starts of the files placed so far, for one answer.
 fn populate_symbol_lines(
     results: &mut [SearchHit],
     index: &WorkspaceIndex,
     force_include: Option<&WorkspaceIndex>,
+    lines: &mut FileLines,
 ) -> Result<(), RiftError> {
     rift_tracing::traced!(component = "search", operation = "search.symbol_lines", {
         for hit in results {
@@ -1638,7 +1709,7 @@ fn populate_symbol_lines(
                 .file(&path)
                 .or_else(|| force_include.and_then(|extra| extra.file(&path)))
                 .ok_or_else(|| errors::server::read_not_found().path(path.as_str()).error())?;
-            hit.line = Some(line::line_number_at(file.source(), range.start));
+            hit.line = Some(lines.line(path.as_str(), file.source(), range.start));
         }
         Ok(())
     })
@@ -1839,9 +1910,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        ByteRange, CURRENT_TREE_ALONE, CandidateScreen, HitPayloads, IdentifierSources,
-        ReadService, Resolution, SearchCriteria, SearchHit, SearchHitTarget, StoreAnswer,
+        ByteRange, CandidateScreen, HitPayloads, IdentifierSources, ReadService, Resolution,
+        SearchCriteria, SearchHit, SearchHitTarget, StoreAnswer,
     };
+    use crate::file_lines::FileLines;
     use crate::read::tests::{captured_rust_library, local_identity, project_fixture};
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -1931,6 +2003,7 @@ mod tests {
             documentation: None,
             history: super::HistoryRows::EMPTY,
             body: None,
+            stopped: &|| false,
         };
         let ranked = fuse(
             &screen.screened(inputs)?,
@@ -2242,7 +2315,12 @@ impl Tower {
         super::order_hits(&mut hits, ResultOrder::Identity);
         let (mut selected, _) = crate::read::page(hits, 2, 1);
         fs::write(directory.path().join("lib.rs"), "pub fn moved() {}\n")?;
-        super::populate_symbol_lines(&mut selected, service.index(), None)?;
+        super::populate_symbol_lines(
+            &mut selected,
+            service.index(),
+            None,
+            &mut FileLines::default(),
+        )?;
         assert_eq!(selected.len(), 1);
         assert_eq!(
             selected[0].line,
@@ -3872,13 +3950,13 @@ impl Tower {
         Ok(())
     }
 
-    /// A committed file the syntax provider refuses under its depth bound is absent from
-    /// the revision index, so a revision search still answers from the file beside it. A
-    /// bound left the file out, so the answer carries nothing for it (D37) and the revision
-    /// index keeps the omission.
+    /// A committed file the syntax provider refuses under its depth bound is held as text in
+    /// the revision index, so a revision search answers from the file beside it and from no
+    /// declaration of the refused one. A bound left those out, so the answer carries nothing
+    /// for them (D37) and the revision index keeps the omission.
     #[test]
-    fn search_at_a_revision_leaves_out_a_file_past_a_syntax_bound_and_serves_the_rest() -> TestResult
-    {
+    fn search_at_a_revision_holds_a_file_past_a_syntax_bound_as_text_and_serves_the_rest()
+    -> TestResult {
         let directory = tempfile::tempdir()?;
         rift_history::fixture::init(directory.path());
         let committed = "pub fn committed_probe() {}\n";
@@ -3923,6 +4001,7 @@ impl Tower {
                 .is_some_and(rift_index::WorkspaceIndexWarning::is_left_out_by_bound),
             "the revision index keeps the omission"
         );
+        assert!(service.index().text_file(&deep_path).is_some());
         let refused: SearchParams =
             serde_json::from_value(json!({"query": "deep_probe", "revision": "HEAD"}))?;
         let refused_answer = service.search(&refused, &StoreAnswer::identifier_only())?;
@@ -4886,7 +4965,7 @@ impl Tower {
             (
                 json!({"query": "beacon", "scope": "all", "revision": "main", "packages": packages}),
                 "scope",
-                "package facts are served for the current tree alone",
+                crate::read::LOCAL_SCOPE_NEEDED,
             ),
             (
                 json!({"change": {"from": {"revision": "main"}, "to": {"revision": "HEAD"}}, "packages": packages}),
@@ -4937,11 +5016,9 @@ impl Tower {
                     .context()
                     .any(|(key, value)| key == "field" && value == "scope")
             );
-            assert!(
-                error
-                    .context()
-                    .any(|(key, value)| key == "violation" && value == CURRENT_TREE_ALONE)
-            );
+            assert!(error.context().any(|(key, value)| {
+                key == "violation" && value == crate::read::LOCAL_SCOPE_NEEDED
+            }));
         }
         Ok(())
     }

@@ -48,7 +48,7 @@ pub(super) enum ConfigCommand {
         /// relative folder resolves against the current directory, `..` included.
         #[arg(long, value_name = "DIR", conflicts_with = "user")]
         path: Option<PathBuf>,
-        /// Write the file only: a running server keeps the value it started with until
+        /// Write the file only: a running server keeps a value that needs a restart until
         /// `rift server restart`.
         #[arg(long)]
         no_restart: bool,
@@ -236,35 +236,20 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
             running,
             root: None,
         } => {
-            let kept = running.as_ref().map_or_else(
-                || {
-                    StatusLine::new(Glyph::Hint)
-                        .text("The running server may keep its value of ")
-                        .value(property.clone())
-                },
-                |running| {
-                    StatusLine::new(Glyph::Hint)
-                        .text("The running server keeps ")
-                        .value(format!("{property} = {running}"))
-                },
-            );
-            lines.extend([
-                kept.text(" until it restarts:"),
-                StatusLine::bare(),
-                StatusLine::bare()
-                    .plain("    ")
-                    .command("rift server restart"),
-            ]);
+            lines.extend(restart_lines(property, running.as_deref()));
         }
         ServerAction::AppliesLive => {
-            if *application == Application::Live {
-                lines.push(
-                    StatusLine::new(Glyph::Hint)
-                        .text("The running server applies ")
-                        .value(property.clone())
-                        .text(" now and rebuilds the index. No restart is needed."),
-                );
-            }
+            let applies = match application {
+                Application::Live => " now and rebuilds the index. No restart is needed.",
+                Application::ServerLive => " now. No restart is needed.",
+                _ => return lines,
+            };
+            lines.push(
+                StatusLine::new(Glyph::Hint)
+                    .text("The running server applies ")
+                    .value(property.clone())
+                    .text(applies),
+            );
         }
         ServerAction::ReconnectClients => {
             let table = property.split('.').next().unwrap_or(property);
@@ -277,6 +262,27 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
         }
     }
     lines
+}
+
+/// The lines for a value the running server takes at its next start; `running` is the value
+/// it keeps until then, where it is known.
+fn restart_lines(property: &str, running: Option<&str>) -> [StatusLine; 3] {
+    let hint = StatusLine::new(Glyph::Hint);
+    let kept = match running {
+        Some(running) => hint
+            .text("The running server keeps ")
+            .value(format!("{property} = {running}")),
+        None => hint
+            .text("The running server may keep its value of ")
+            .value(property.to_owned()),
+    };
+    [
+        kept.text(" until it restarts:"),
+        StatusLine::bare(),
+        StatusLine::bare()
+            .plain("    ")
+            .command("rift server restart"),
+    ]
 }
 
 /// The line that names the file `rift config set` wrote.
@@ -764,14 +770,17 @@ async fn server_action(
     match written.application {
         Application::ClientReconnect => return Ok(ServerAction::ReconnectClients),
         Application::EveryRequest => return Ok(ServerAction::AppliesLive),
-        Application::Live | Application::ServerStart => {}
+        Application::ServerLive | Application::Live | Application::ServerStart => {}
     }
-    // Only the rift.toml at the main worktree's root restarts the server, `--no-restart` or
-    // not. A linked worktree's own file sets its history provider from the next start on; the
-    // server reads no other folder's file.
-    let main = (written.application == Application::ServerStart)
-        .then(|| rift_mcp::repository::other_than_main_worktree(&written.folder))
-        .flatten();
+    // The server follows only the rift.toml at the main worktree's root for its own settings,
+    // `--no-restart` or not. A linked worktree's own file sets its history provider from the
+    // next start on; the server reads no other folder's file.
+    let main = matches!(
+        written.application,
+        Application::ServerStart | Application::ServerLive
+    )
+    .then(|| rift_mcp::repository::other_than_main_worktree(&written.folder))
+    .flatten();
     let root = if rift_mcp::repository::set_per_worktree(&written.keys) {
         rift_mcp::repository::other_than_worktree_root(&written.folder)
     } else {
@@ -807,7 +816,8 @@ async fn server_action(
 /// Asks the running server of the repository whose main worktree's root is `folder` to keep
 /// its settings while that root's `rift.toml` holds `document`, before the file holds it: the
 /// server restarts on a server-start change of that file unless the change is held for its
-/// process. Another folder, or a folder no server runs for, holds nothing.
+/// process. Another folder, or a folder no server runs for, holds nothing. With
+/// `command_restarts` the hold covers the restart this command makes itself.
 ///
 /// # Errors
 ///
@@ -815,6 +825,7 @@ async fn server_action(
 fn hold_server_settings(
     folder: &Path,
     document: &str,
+    command_restarts: bool,
 ) -> Result<Option<rift_mcp::repository::ConfigurationHoldWrite>, RiftError> {
     if rift_mcp::repository::other_than_main_worktree(folder).is_some() {
         return Ok(None);
@@ -834,7 +845,13 @@ fn hold_server_settings(
                     "the starting server has not recorded its process yet",
                 ))
             },
-            |server| rift_mcp::repository::hold_configuration(folder, server, document),
+            |server| {
+                if command_restarts {
+                    rift_mcp::repository::hold_configuration_until_restart(folder, server, document)
+                } else {
+                    rift_mcp::repository::hold_configuration(folder, server, document)
+                }
+            },
         )
         .map_err(|source| hold_failure(folder, source))
 }
@@ -973,11 +990,21 @@ fn set_property(
     let property = keys.join(".");
     let given = toml_text(value.clone());
     let application = property::application(&keys, *user);
-    let hold = *no_restart && application == Application::ServerStart && !*user;
+    let hold = application == Application::ServerStart && !*user;
     let mut hold_write = None;
+    let projects = project_entries(&keys, &value);
     let written = set(&path, &keys, value, target, writing, &mut |document| {
+        for (name, folder) in &projects {
+            rift_mcp::index_management::accept_project(root, (name, folder), home)?;
+        }
         if hold {
-            hold_write = hold_server_settings(root, document)?;
+            match hold_server_settings(root, document, !*no_restart) {
+                Ok(write) => hold_write = write,
+                Err(error) if *no_restart => return Err(error),
+                // This command restarts the server. Without the hold the server's own watch
+                // may restart it first, on the same values.
+                Err(_) => {}
+            }
         }
         Ok(())
     });
@@ -1009,6 +1036,21 @@ fn set_property(
         keys,
         application,
     }))
+}
+
+/// The `[projects]` entries a set of `keys` to `value` writes, as name and folder.
+fn project_entries(keys: &[String], value: &Value) -> Vec<(String, String)> {
+    let entry = |name: &str, folder: &Value| Some((name.to_owned(), folder.as_str()?.to_owned()));
+    match keys {
+        [table, name] if table == "projects" => entry(name, value).into_iter().collect(),
+        [table] if table == "projects" => value
+            .as_inline_table()
+            .into_iter()
+            .flat_map(toml_edit::InlineTable::iter)
+            .filter_map(|(name, folder)| entry(name, folder))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `path` as every output names it: from the file system root, as a pipe or another folder

@@ -20,13 +20,13 @@ const BODIES_MAX: usize = 64;
 /// Returns the tree and whether bodies were left out. Recovery is accepted only when the
 /// remaining source parses without any error; otherwise the first tree is returned as the
 /// parser produced it. Each round parses the whole text once, at most `BODIES_MAX` times.
-/// Only the first parse reads `held`.
+/// Only the first parse reads `held`. The walk of another tree is not kept.
 pub(crate) fn parse(
     parser: &mut Parser,
     text: &str,
-    held: Option<&mut crate::HeldTree>,
+    mut held: Option<&mut crate::HeldTree>,
 ) -> Option<(Tree, bool)> {
-    let first = crate::held_tree::parse(parser, text, held)?;
+    let first = crate::held_tree::parse(parser, text, held.as_deref_mut())?;
     if !first.root_node().is_error() {
         return Some((first, false));
     }
@@ -81,10 +81,13 @@ pub(crate) fn parse(
     // Later parses with this parser read the whole text again.
     let reset = parser.set_included_ranges(&[]);
     debug_assert!(reset.is_ok(), "an empty range list is always accepted");
-    Some(match recovered {
-        Some(tree) => (tree, true),
-        None => (first, false),
-    })
+    let Some(tree) = recovered else {
+        return Some((first, false));
+    };
+    if let Some(held) = held {
+        held.leave_walk();
+    }
+    Some((tree, true))
 }
 
 /// Parses TypeScript, also checking standalone reexport names the grammar can mistake for
@@ -93,15 +96,19 @@ pub(super) fn parse_typescript(
     parser: &mut Parser,
     source: &str,
     limits: SyntaxLimits,
-    held: Option<&mut crate::HeldTree>,
+    mut held: Option<&mut crate::HeldTree>,
 ) -> Option<(Tree, bool)> {
-    let (tree, omitted_bodies) = parse(parser, source, held)?;
-    let tree = if !omitted_bodies && tree.root_node().has_error() {
-        contextual_reexports(parser, tree.root_node(), source, limits).unwrap_or(tree)
-    } else {
-        tree
+    let (tree, omitted_bodies) = parse(parser, source, held.as_deref_mut())?;
+    if omitted_bodies || !tree.root_node().has_error() {
+        return Some((tree, omitted_bodies));
+    }
+    let Some(contextual) = contextual_reexports(parser, tree.root_node(), source, limits) else {
+        return Some((tree, false));
     };
-    Some((tree, omitted_bodies))
+    if let Some(held) = held {
+        held.leave_walk();
+    }
+    Some((contextual, false))
 }
 
 /// Only a complete reparse can supply new facts, all read from the original source bytes.

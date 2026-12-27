@@ -19,9 +19,11 @@ use crate::provider::{SOURCE_BYTES_MAX_DEFAULT, SyntaxLimits, SyntaxProvider, Sy
 mod generics;
 mod keywords;
 pub(crate) mod local_bindings;
+mod outside_body;
 pub use keywords::{
     RustAttribute, RustKeyword, RustMacroName, RustStandardDerive, RustStdName, RustToolNamespace,
 };
+pub(crate) use outside_body::is_same_outside_body;
 
 /// Rust declaration kind emitted by the Tree-sitter provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray)]
@@ -874,24 +876,29 @@ impl RustSyntaxProvider {
         &self,
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
-        held: Option<&mut crate::HeldTree>,
+        mut held: Option<&mut crate::HeldTree>,
     ) -> Result<SyntaxDocument, RiftError> {
         limits.admit_source(source)?;
         let mut parser = rust_parser()?;
-        let tree = parse_tree(&mut parser, source.text, limits, held)
+        let tree = parse_tree(&mut parser, source.text, limits, held.as_deref_mut())
             .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
-        let mut capture = crate::static_analysis::Capture::for_rust(source.text, limits);
         let rules = RustGrammarRules {
             traits: file_traits(tree.root_node(), source.text),
+            binding_macro: crate::static_analysis::holds_binding_macro(
+                tree.root_node(),
+                source.text,
+            ),
         };
-        let (syntax_elements, mut symbols, _) = extract::extract_with_capture(
-            tree.root_node(),
+        let walk = extract::Walk {
+            root: tree.root_node(),
             source,
             limits,
-            &self.language,
-            &rules,
-            Some(&mut capture),
-        )?;
+            language: &self.language,
+            rules: &rules,
+        };
+        let capture = || crate::static_analysis::Capture::for_rust(source.text, limits);
+        let ((syntax_elements, mut symbols, _), capture, _) =
+            extract::extract_held(walk, capture, held)?;
         let mut facts = capture.finish();
         local_bindings::prepare(
             source.text,
@@ -918,7 +925,8 @@ impl RustSyntaxProvider {
             symbols,
             tree.root_node().has_error(),
         )
-        .with_static_facts(Some(facts));
+        .with_static_facts(Some(facts))
+        .with_invalid_declarations(tree.root_node(), source, limits);
         Ok(match ranges {
             Some((invocations, attributes)) => document
                 .with_rust_macro_invocation_ranges(invocations)
@@ -976,9 +984,28 @@ impl SyntaxProvider for RustSyntaxProvider {
 /// tree-sitter-rust's decisions for the shared bounded walk.
 #[derive(Debug)]
 struct RustGrammarRules {
-    /// The visibility of every trait the file declares, by name; `None`
-    /// for a name two traits share with different visibilities.
-    traits: BTreeMap<String, Option<RustVisibility>>,
+    traits: FileTraits,
+    /// Whether a macro the file defines can add bindings to the functions behind it.
+    binding_macro: bool,
+}
+
+/// The visibility of every trait the file declares, by name; `None` for a name two traits
+/// share with different visibilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileTraits(BTreeMap<String, Option<RustVisibility>>);
+
+impl FileTraits {
+    /// Whether the impls in the texts `kept` find the same here and in `old`: none of the
+    /// texts holds the name of a trait that differs.
+    pub(crate) fn agree(&self, old: &Self, kept: [&str; 2]) -> bool {
+        let changed = |traits: &Self, others: &Self| {
+            let traits = traits.0.iter();
+            let changed =
+                traits.filter(|(name, visibility)| others.0.get(*name) != Some(*visibility));
+            changed.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        };
+        extract::unwritten(&[changed(self, old), changed(old, self)].concat(), kept)
+    }
 }
 
 /// Where a declaration's visibility comes from.
@@ -998,7 +1025,7 @@ enum VisibilityOwner {
 /// the source root and the bodies of inline `mod` items, never function
 /// bodies - by trait name. Each syntax element is read once, so the work is linear in
 /// the parsed tree.
-fn file_traits(root: Node<'_>, text: &str) -> BTreeMap<String, Option<RustVisibility>> {
+fn file_traits(root: Node<'_>, text: &str) -> FileTraits {
     let mut traits: BTreeMap<String, Option<RustVisibility>> = BTreeMap::new();
     let mut pending = vec![root];
     let mut cursor = root.walk();
@@ -1026,7 +1053,7 @@ fn file_traits(root: Node<'_>, text: &str) -> BTreeMap<String, Option<RustVisibi
             }
         }
     }
-    traits
+    FileTraits(traits)
 }
 
 /// The trait path an impl's `trait` field spells, without generic arguments.
@@ -1079,7 +1106,7 @@ impl RustGrammarRules {
                     return VisibilityOwner::Own;
                 }
                 implemented_trait_name(implementation, text)
-                    .and_then(|name| self.traits.get(name).cloned().flatten())
+                    .and_then(|name| self.traits.0.get(name).cloned().flatten())
                     .map_or(VisibilityOwner::Unknown, VisibilityOwner::Inherited)
             }
             (
@@ -1251,8 +1278,44 @@ impl GrammarRules for RustGrammarRules {
         local_bindings::pattern(item).unwrap_or(item)
     }
 
+    fn signature_start(&self, visited: Visited<'_, '_>, text: &str) -> usize {
+        blanking::authored_start(text, self.declaration_syntax_element(visited).start_byte())
+    }
+
     fn qualification_separator(&self) -> &'static str {
         "::"
+    }
+
+    fn walk_context(&self) -> Option<extract::WalkContext> {
+        (!self.binding_macro).then(|| extract::WalkContext::Rust(self.traits.clone()))
+    }
+
+    /// An attribute and a comment belong to an item after them, wherever it stands.
+    fn closes_block(&self, statement: Node<'_>) -> bool {
+        !statement.is_extra()
+            && !statement.is_error()
+            && !matches!(
+                RustGrammarSyntaxKind::from_id(statement.kind_id()),
+                Some(
+                    RustGrammarSyntaxKind::AttributeItem
+                        | RustGrammarSyntaxKind::InnerAttributeItem
+                )
+            )
+    }
+
+    /// A macro the module defines can add bindings to the functions behind it.
+    fn member_context(
+        &self,
+        owner: Node<'_>,
+        body: Node<'_>,
+        text: &str,
+    ) -> Option<extract::MemberContext> {
+        let divided = matches!(
+            RustGrammarSyntaxKind::from_id(owner.kind_id()),
+            Some(RustGrammarSyntaxKind::ModItem | RustGrammarSyntaxKind::ImplItem)
+        ) && owner.child_by_field_name(RustGrammarField::Body.as_str()) == Some(body)
+            && !crate::static_analysis::holds_binding_macro(body, text);
+        divided.then(extract::MemberContext::default)
     }
 
     fn module_path(
@@ -1275,15 +1338,22 @@ pub(crate) fn parse_tree(
     parser: &mut Parser,
     text: &str,
     limits: SyntaxLimits,
-    held: Option<&mut crate::HeldTree>,
+    mut held: Option<&mut crate::HeldTree>,
 ) -> Option<tree_sitter::Tree> {
-    let prepared = blanking::blank_const_trait_keywords(text);
-    let tree = crate::held_tree::parse(parser, prepared.as_ref(), held)?;
-    let Some(repaired) = blanking::blank_empty_trait_bounds(
+    let prepared = blanking::blank_unknown_keywords(text);
+    let tree = crate::held_tree::parse(parser, prepared.as_ref(), held.as_deref_mut())?;
+    let repaired = blanking::blank_empty_trait_bounds(
         prepared.as_ref(),
         tree.root_node(),
         limits.syntax_elements_max(),
-    ) else {
+    );
+    // The walk reads the authored text, and the repaired tree when there is one.
+    if (matches!(prepared, std::borrow::Cow::Owned(_)) || repaired.is_some())
+        && let Some(held) = held
+    {
+        held.leave_walk();
+    }
+    let Some(repaired) = repaired else {
         return Some(tree);
     };
     parser.parse(repaired, None).or(Some(tree))
@@ -2395,6 +2465,43 @@ mod tests {
         assert_eq!(
             call.signatures[0].display,
             "pub fn call<F: [const] FnOnce() -> u8>(f: F) -> u8"
+        );
+    }
+
+    /// Each item of a foreign block may be `safe`, which the pinned grammar lacks. What a
+    /// reader is shown of it has the keyword, and its documentation stays attached.
+    #[test]
+    fn safe_items_of_a_foreign_block_parse() {
+        let text = "unsafe extern \"C\" {\n    pub safe fn outside(value: u8) -> u8;\n    \
+                    /// Shown.\n    safe fn inner();\n    pub safe static LIMIT: u8;\n    \
+                    safe static LOW: u8;\n    unsafe fn raw();\n}\n\
+                    pub fn after() {\n    let safe = 1;\n}\n";
+        let document = analyze(text);
+        assert!(!document.has_errors());
+        let declared = |name: &str| {
+            let mut symbols = document.symbols().iter();
+            symbols
+                .find(|symbol| symbol.qualified_name == name)
+                .unwrap_or_else(|| panic!("{name} is declared"))
+        };
+        for name in ["raw", "after", "after::safe#0"] {
+            declared(name);
+        }
+        for (name, authored) in [
+            ("outside", "pub safe fn outside(value: u8) -> u8;"),
+            ("inner", "/// Shown.\n    safe fn inner();"),
+            ("LIMIT", "pub safe static LIMIT: u8;"),
+            ("LOW", "safe static LOW: u8;"),
+        ] {
+            assert_eq!(text_at(text, declared(name).range), authored);
+        }
+        assert_eq!(declared("inner").signatures[0].display, "safe fn inner()");
+        assert_eq!(declared("inner").documentation.len(), 1);
+        let outside = declared("outside");
+        assert_eq!(outside.visibility.as_deref(), Some("pub"));
+        assert_eq!(
+            outside.signatures[0].display,
+            "pub safe fn outside(value: u8) -> u8"
         );
     }
 

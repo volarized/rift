@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use rift_protocol::context::ReadContext;
 use rmcp::handler::server::router::tool::ToolRouter;
 use serde_json::json;
 
@@ -51,6 +52,15 @@ impl RiftMcp {
 /// The argument that names what a tool reads.
 const CONTEXT_FIELD: &str = "context";
 
+/// The tool that reads the files of the project also under a context that names a package.
+const SEARCH_TOOL: &str = "search";
+
+/// The tool that compares two states, each named by a context of its own.
+const CHANGE_TOOL: &str = "change";
+
+/// The arguments of [`CHANGE_TOOL`] that each take a context.
+const CHANGE_SIDES: [&str; 2] = ["from", "to"];
+
 /// Whether `tool` reads code: its input takes a `context`.
 pub(crate) fn takes_context(tool: &rmcp::model::Tool) -> bool {
     tool.input_schema
@@ -60,8 +70,7 @@ pub(crate) fn takes_context(tool: &rmcp::model::Tool) -> bool {
 }
 
 /// Whether the served tool `name` reads code, by the schema the router declares for it.
-#[must_use]
-pub fn tool_takes_context(name: &str) -> bool {
+fn tool_takes_context(name: &str) -> bool {
     static READING_TOOLS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
         RiftMcp::tool_router()
             .list_all()
@@ -73,22 +82,102 @@ pub fn tool_takes_context(name: &str) -> bool {
     READING_TOOLS.iter().any(|tool| tool == name)
 }
 
+/// A context argument of a call that names no worktree although what it reads differs
+/// between worktrees.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnnamedContext {
+    /// The argument: `context`, or `from` or `to` of a `change`.
+    pub argument: &'static str,
+    /// What the argument reads. A side of a `change` left out reads the project the other
+    /// side names.
+    pub context: ReadContext,
+    /// Whether the call is refused without a worktree in a repository with several checkouts.
+    /// `false` for a search under a package: its query decides whether it reads packages
+    /// alone.
+    pub required: bool,
+}
+
+/// The context arguments of a call of the tool `name` that name no worktree although they
+/// need one, as [`ReadContext::lacks_worktree`] decides, and
+/// [`ReadContext::search_lacks_worktree`] for a search; one left out reads live files.
+///
+/// A context the tool refuses, such as a malformed one, is not listed: the tool names what is
+/// wrong with it.
+#[must_use]
+pub fn contexts_without_worktree(
+    name: &str,
+    arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<UnnamedContext> {
+    let names: &[&'static str] = if tool_takes_context(name) {
+        &[CONTEXT_FIELD]
+    } else if name == CHANGE_TOOL {
+        &CHANGE_SIDES
+    } else {
+        return Vec::new();
+    };
+    let written = |argument: &'static str| {
+        arguments
+            .and_then(|arguments| arguments.get(argument))
+            .filter(|value| !value.is_null())
+    };
+    let project = names
+        .iter()
+        .copied()
+        .filter_map(|argument| ReadContext::parse(written(argument)?.as_str()?).ok())
+        .find_map(|context| context.project().map(str::to_owned));
+    names
+        .iter()
+        .copied()
+        .filter_map(|argument| {
+            let (context, required) = match written(argument) {
+                None => (
+                    ReadContext::default().with_project(project.as_deref()),
+                    true,
+                ),
+                Some(value) => {
+                    let value = value.as_str()?;
+                    let required = ReadContext::lacks_worktree(value);
+                    let searched = name == SEARCH_TOOL && ReadContext::search_lacks_worktree(value);
+                    if !required && !searched {
+                        return None;
+                    }
+                    (ReadContext::parse(value).ok()?, required)
+                }
+            };
+            Some(UnnamedContext {
+                argument,
+                context,
+                required,
+            })
+        })
+        .collect()
+}
+
 /// The tools `tools/list` serves for a repository with `checkouts` checkouts: with more
-/// than one, every tool that reads code lists `context` as required, since a call must
-/// name the worktree it reads.
+/// than one, every tool that reads code lists `context` as required, and `change` lists
+/// `from` and `to`, since a call must name each worktree it reads.
 pub(crate) fn require_context(tools: &mut [rmcp::model::Tool], checkouts: usize) {
     if checkouts < 2 {
         return;
     }
-    for tool in tools.iter_mut().filter(|tool| takes_context(tool)) {
+    for tool in tools {
+        let arguments: &[&str] = if takes_context(tool) {
+            &[CONTEXT_FIELD]
+        } else if tool.name == CHANGE_TOOL {
+            &CHANGE_SIDES
+        } else {
+            continue;
+        };
         let schema = Arc::make_mut(&mut tool.input_schema);
         let required = schema
             .entry("required")
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-        if let serde_json::Value::Array(required) = required
-            && !required.iter().any(|field| field == CONTEXT_FIELD)
-        {
-            required.push(json!(CONTEXT_FIELD));
+        if let serde_json::Value::Array(required) = required {
+            for argument in arguments {
+                if !required.iter().any(|field| field == argument) {
+                    required.push(json!(argument));
+                }
+            }
         }
     }
 }
@@ -494,6 +583,27 @@ mod tests {
         }
     }
 
+    /// The example of the feedback tool reports about a tool the server has.
+    #[test]
+    fn the_feedback_example_names_a_served_tool() {
+        let tools = tool_listing();
+        let feedback = tools
+            .iter()
+            .find(|tool| tool.name == "feedback")
+            .expect("feedback");
+        let text = feedback.input_schema["examples"][0]["text"]
+            .as_str()
+            .expect("the example carries a report");
+        let named = text
+            .strip_prefix("The ")
+            .and_then(|rest| rest.split_once(" tool "))
+            .map(|(name, _)| name);
+        assert!(
+            tools.iter().any(|tool| Some(tool.name.as_ref()) == named),
+            "{text}"
+        );
+    }
+
     #[test]
     fn symbols_and_edges_serve_their_mock_descriptions() {
         let tools = tool_listing();
@@ -650,27 +760,28 @@ mod tests {
         }
     }
 
-    /// The names of the listed tools whose input lists `context` as required.
-    fn context_required_in(tools: &[rmcp::model::Tool]) -> Vec<String> {
+    /// The names of the listed tools whose input lists `argument` as required.
+    fn requiring(tools: &[rmcp::model::Tool], argument: &str) -> Vec<String> {
         tools
             .iter()
             .filter(|tool| {
                 tool.input_schema
                     .get("required")
                     .and_then(serde_json::Value::as_array)
-                    .is_some_and(|required| required.iter().any(|field| field == "context"))
+                    .is_some_and(|required| required.iter().any(|field| field == argument))
             })
             .map(|tool| tool.name.to_string())
             .collect()
     }
 
     /// With one checkout a call may leave `context` out; with two, every tool that reads code
-    /// requires it, and the rest of each schema is the one the router declares.
+    /// requires it, `change` requires both of its sides, and the rest of each schema is the
+    /// one the router declares.
     #[test]
     fn context_is_required_on_every_reading_tool_with_two_checkouts() {
         let mut one = tool_listing();
         super::require_context(&mut one, 1);
-        assert_eq!(context_required_in(&one), Vec::<String>::new());
+        assert_eq!(requiring(&one, "context"), Vec::<String>::new());
         assert_eq!(one, tool_listing());
 
         let mut two = tool_listing();
@@ -681,7 +792,7 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         reading.sort();
-        let mut required = context_required_in(&two);
+        let mut required = requiring(&two, "context");
         required.sort();
         assert_eq!(required, ["edges", "flows", "search", "sources", "symbols"]);
         assert_eq!(required, reading);
@@ -689,6 +800,12 @@ mod tests {
             assert!(super::tool_takes_context(name), "{name}");
         }
         assert!(!super::tool_takes_context("change"));
+        for side in ["from", "to"] {
+            assert!(
+                requiring(&two, side).contains(&"change".to_owned()),
+                "{side}"
+            );
+        }
         let declared = tool_listing();
         for tool in &two {
             let original = declared
@@ -698,7 +815,10 @@ mod tests {
                 .unwrap_or_else(|missing| panic!("{missing} {}", tool.name));
             let mut listed = tool.input_schema.as_ref().clone();
             if let Some(serde_json::Value::Array(required)) = listed.get_mut("required") {
-                required.retain(|field| field != "context");
+                let sides = tool.name == "change";
+                required.retain(|field| {
+                    field != "context" && !(sides && (field == "from" || field == "to"))
+                });
                 if required.is_empty() && !original.input_schema.contains_key("required") {
                     listed.remove("required");
                 }
@@ -708,5 +828,92 @@ mod tests {
         let mut again = two.clone();
         super::require_context(&mut again, 3);
         assert_eq!(again, two, "context is listed once");
+    }
+
+    /// A context left out, and one that needs a worktree and names none, is listed under its
+    /// argument. A side of a change left out reads the project the other side names, and a
+    /// context the tool refuses is left to it.
+    #[test]
+    fn a_call_lists_each_context_that_names_no_worktree() {
+        let unnamed = |tool: &str, arguments: &serde_json::Value| -> Vec<(&'static str, String)> {
+            super::contexts_without_worktree(tool, arguments.as_object())
+                .into_iter()
+                .map(|unnamed| (unnamed.argument, unnamed.context.value()))
+                .collect()
+        };
+        let live = "worktree=.".to_owned();
+        let head = "worktree=.&revision=HEAD".to_owned();
+        for tool in ["edges", "flows", "search", "sources", "symbols"] {
+            for (arguments, value) in [
+                (json!({}), &live),
+                (json!({"context": null}), &live),
+                (json!({"context": ""}), &live),
+                (json!({"context": "revision=HEAD"}), &head),
+            ] {
+                let expected = [("context", value.clone())];
+                assert_eq!(unnamed(tool, &arguments), expected, "{tool} {arguments}");
+            }
+            for arguments in [
+                json!({"context": "worktree=."}),
+                json!({"context": "revision=main"}),
+                json!({"context": "branch=main"}),
+                json!({"context": 1}),
+            ] {
+                assert!(unnamed(tool, &arguments).is_empty(), "{tool} {arguments}");
+            }
+        }
+        assert_eq!(
+            unnamed("change", &json!({})),
+            [("from", live.clone()), ("to", live.clone())]
+        );
+        assert_eq!(
+            unnamed("change", &json!({"from": "revision=HEAD", "to": null})),
+            [("from", head), ("to", live.clone())]
+        );
+        assert_eq!(
+            unnamed("change", &json!({"from": "revision=main"})),
+            [("to", live)]
+        );
+        assert_eq!(
+            unnamed(
+                "change",
+                &json!({"from": "worktree=agent-a&project=sample"})
+            ),
+            [("to", "worktree=.&project=sample".to_owned())]
+        );
+        for named in [
+            json!({"from": "worktree=.", "to": "context: worktree=agent-a"}),
+            json!({"from": "revision=main", "to": "revision=v0.0.126"}),
+            json!({"from": "worktree=.", "to": {"revision": "HEAD"}}),
+            json!({"from": "worktree=.", "to": "package=pkg:cargo/serde@1.0.228"}),
+        ] {
+            assert!(unnamed("change", &named).is_empty(), "{named}");
+        }
+        assert!(unnamed("feedback", &json!({})).is_empty());
+    }
+
+    /// A search under a package that names no worktree is listed and not required, since its
+    /// query may read packages alone. The other tools read the release itself.
+    #[test]
+    fn a_search_under_a_package_is_listed_without_being_required() {
+        let package = "package=pkg:cargo/serde@1.0.228";
+        let listed = |tool: &str, context: &str| -> Vec<(String, bool)> {
+            super::contexts_without_worktree(tool, json!({"context": context}).as_object())
+                .into_iter()
+                .map(|unnamed| (unnamed.context.value(), unnamed.required))
+                .collect()
+        };
+        assert_eq!(
+            listed("search", package),
+            [(format!("worktree=.&{package}"), false)]
+        );
+        assert_eq!(
+            listed("search", "staged=true"),
+            [("worktree=.&staged=true".to_owned(), true)]
+        );
+        assert!(listed("search", &format!("worktree=agent-a&{package}")).is_empty());
+        for tool in ["edges", "flows", "sources", "symbols"] {
+            assert!(listed(tool, package).is_empty(), "{tool}");
+        }
     }
 }

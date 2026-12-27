@@ -78,8 +78,8 @@ impl StoredHistory {
         };
         let head_missing = match self.strategy {
             HistoryStrategy::Everything => {
-                let head = Repository::open(root)?.resolve("HEAD")?;
-                reads.commit(&head.commit_id())?.is_none()
+                let head = Repository::open(root)?.resolve("HEAD")?.commit_id();
+                !holds(reads, &head)?
             }
             HistoryStrategy::Selective => false,
         };
@@ -119,8 +119,14 @@ impl StoredHistory {
     }
 }
 
+/// Whether the store holds what an analysis of the commit `id` answered: its comparison, or
+/// why that failed.
+fn holds(reads: &StoreReads, id: &str) -> Result<bool, RiftError> {
+    Ok(reads.commit(id)?.is_some() || reads.unanalyzed(id)?.is_some())
+}
+
 /// How far the history task's latest fill has got: the commits its plan
-/// selects and how many of them the store still lacks. The task records each
+/// selects and how many of them no fill has tried yet. The task records each
 /// plan and each written batch; readers take a consistent copy.
 #[derive(Debug, Default)]
 pub struct FillProgress {
@@ -129,7 +135,7 @@ pub struct FillProgress {
 }
 
 impl FillProgress {
-    /// Records one plan: it selects `selected` commits and the store lacks
+    /// Records one plan: it selects `selected` commits, and no fill has tried
     /// `owed` of them.
     pub fn record_plan(&self, selected: usize, owed: usize) {
         let counts = FillCounts {
@@ -140,7 +146,8 @@ impl FillProgress {
         self.changed.notify_waiters();
     }
 
-    /// Records one written batch of `commits` commits the latest plan owed.
+    /// Records one written batch of `commits` commits, analyzed or failed. A plan orders
+    /// the commits a fill tries again last, so they count after nothing is owed any more.
     pub fn record_written(&self, commits: usize) {
         if let Some(counts) = self.lock().as_mut() {
             counts.owed = counts
@@ -170,7 +177,7 @@ impl FillProgress {
     }
 }
 
-/// One plan's counts: the commits it selects and how many the store lacks.
+/// One plan's counts: the commits it selects and how many no fill has tried yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FillCounts {
     total: u64,
@@ -178,7 +185,7 @@ pub struct FillCounts {
 }
 
 impl FillCounts {
-    /// Commits the store holds of the ones the fill plan selects.
+    /// Commits of the ones the fill plan selects whose analysis has ended.
     #[must_use]
     pub const fn analyzed(self) -> u64 {
         self.total.saturating_sub(self.owed)
@@ -217,8 +224,9 @@ impl SymbolTimelines {
     ///
     /// Returns [`RiftError`]: `unsupported` when `[providers.history]` is
     /// disabled, the version-control fault when the workspace has no
-    /// repository or its head does not resolve, and the store fault when the
-    /// attached store cannot be read.
+    /// repository or its head does not resolve, the store fault when the
+    /// attached store cannot be read, and the refusal of a revision whose
+    /// history the store does not hold.
     pub(crate) fn open(
         root: &Path,
         revision: Option<&RevisionId>,
@@ -252,7 +260,7 @@ impl SymbolTimelines {
                 .capability("symbol history requires an attached contribution store")
                 .error()
         })?;
-        let source = StoredTimelines::open(stored, &start, revision.is_some())?;
+        let source = StoredTimelines::open(stored, &start, (root, history), revision.is_some())?;
         Ok(Self {
             _span: span,
             source,
@@ -378,11 +386,17 @@ impl StoredTimelines {
     /// Under `everything` they start at the served commit. Under `selective`
     /// a current-tree read starts at the newest release the store holds and
     /// a revision read at the served commit when it is a held release. A
-    /// start the store does not hold answers no edge, and a current-tree
-    /// read that meets one asks the history task to fill.
+    /// current-tree read whose start the store does not hold answers no edge
+    /// and asks the history task to fill.
+    ///
+    /// A revision read at a commit the store does not hold is refused: with the fill's
+    /// progress while that runs, and then with the selection that leaves the commit out.
+    /// One at a commit whose analysis failed is refused with the reason; a current-tree
+    /// read goes on to the commits before it.
     fn open(
         stored: &StoredHistory,
         served: &ResolvedRevision,
+        (root, history): (&Path, &HistoryConfiguration),
         revision_read: bool,
     ) -> Result<Self, RiftError> {
         let reads = stored.connect()?;
@@ -391,9 +405,16 @@ impl StoredTimelines {
             _ => Some(served.commit_id()),
         };
         let held = match &start {
-            Some(start) => reads.commit(start)?.is_some(),
+            Some(start) => holds(&reads, start)?,
             None => false,
         };
+        if revision_read && let Some(start) = &start {
+            if !held {
+                stored.require_ready(&reads, root)?;
+                refuse_unkept(&reads, start, history)?;
+            }
+            refuse_unanalyzed(&reads, start)?;
+        }
         if !held && !revision_read {
             (stored.lagging)();
         }
@@ -404,8 +425,17 @@ impl StoredTimelines {
         })
     }
 
+    /// The commit before the unanalyzed commit `id`, where the store reaches past it.
+    fn base_of_unanalyzed(&self, id: &str) -> Result<Option<String>, RiftError> {
+        let failed = self.reads.unanalyzed(id)?;
+        Ok(failed
+            .filter(|failed| !failed.boundary)
+            .and_then(|failed| failed.base))
+    }
+
     /// Follows captured contribution owners and paths through the selected commit chain.
-    /// Missing commits and incomplete comparisons end the timeline.
+    /// A missing commit ends the timeline. One whose analysis failed adds no edge, and the
+    /// timeline goes on at the commit before it.
     fn timeline(
         &self,
         matched: SymbolMatch<'_>,
@@ -429,7 +459,12 @@ impl StoredTimelines {
                 break;
             };
             let Some(commit) = self.reads.commit(&id)? else {
-                break;
+                next = self.base_of_unanalyzed(&id)?;
+                if next.is_none() {
+                    break;
+                }
+                incomplete = true;
+                continue;
             };
             incomplete |= !commit.complete;
             for record in self
@@ -452,6 +487,11 @@ impl StoredTimelines {
                 }
                 let owner = record.after.as_ref().or(record.before.as_ref());
                 if owner != Some(&identity) {
+                    continue;
+                }
+                if record.change.kind == ChangeKind::Added
+                    && !self.introduces(&commit, (&identity, path.as_str()), &mut incomplete)?
+                {
                     continue;
                 }
                 if let Some(previous) = record.before {
@@ -502,6 +542,40 @@ impl StoredTimelines {
         Ok(timeline)
     }
 
+    /// Whether the parts `commit` added to `identity` at `path` introduce the symbol. Parts
+    /// added beside an older one that changed or moved in the same commit do not. Parts added
+    /// while another file lost some can come from there: whether they do is unknown, so the
+    /// timeline is `incomplete` and the log says why.
+    fn introduces(
+        &self,
+        commit: &StoredCommit,
+        (identity, path): (&SymbolAddress, &str),
+        incomplete: &mut bool,
+    ) -> Result<bool, RiftError> {
+        let here = self
+            .reads
+            .contribution_changes_for(commit, identity, path)?;
+        if here.iter().any(|record| record.change.before.is_some()) {
+            return Ok(false);
+        }
+        let everywhere = self.reads.contribution_changes_of(commit, identity)?;
+        let unknown = everywhere
+            .iter()
+            .any(|record| record.change.kind == ChangeKind::Removed);
+        if unknown {
+            *incomplete = true;
+            rift_tracing::warn!(
+                component = "history",
+                operation = "history.timeline",
+                commit = commit.id.as_str(),
+                path,
+                symbol = %identity,
+                "a commit moved a symbol between several files, so its origin is unknown"
+            );
+        }
+        Ok(!unknown)
+    }
+
     /// Counts partners from captured owners, without resolving against the served tree.
     fn count_co_changes(
         &self,
@@ -517,6 +591,51 @@ impl StoredTimelines {
         }
         Ok(())
     }
+}
+
+/// Refuses a read at the commit `id`, which the store did not hold before the fill was seen
+/// to have ended, naming the selection that leaves it out. The fill may have written the
+/// commit in between, so the store is asked once more.
+fn refuse_unkept(
+    reads: &StoreReads,
+    id: &str,
+    history: &HistoryConfiguration,
+) -> Result<(), RiftError> {
+    if holds(reads, id)? {
+        return Ok(());
+    }
+    errors::server::read_history_outside_selection()
+        .revision(id)
+        .kept(kept_history(history))
+        .fail()
+}
+
+/// What the store keeps under `history`, naming the setting that bounds it.
+fn kept_history(history: &HistoryConfiguration) -> String {
+    let selected = match history.strategy {
+        HistoryStrategy::Everything => "commits of the default branch and of each worktree",
+        HistoryStrategy::Selective => "releases that `providers.history.releases` selects",
+    };
+    format!(
+        "`providers.history.max_revisions` = {} keeps that many of the newest {selected}",
+        history.max_revisions
+    )
+}
+
+/// Refuses a read at the commit `id` when its analysis failed, naming the reason.
+fn refuse_unanalyzed(reads: &StoreReads, id: &str) -> Result<(), RiftError> {
+    let Some(failure) = reads.unanalyzed(id)?.and_then(|held| held.failure) else {
+        return Ok(());
+    };
+    let reason = if failure.lasting {
+        failure.reason
+    } else {
+        format!("{}; the server tries this commit again", failure.reason)
+    };
+    errors::server::read_history_unanalyzed()
+        .revision(id)
+        .reason(reason)
+        .fail()
 }
 
 /// The commit one held commit names, at the path the declaration lived at in it.
@@ -1024,6 +1143,194 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The store of [`shared_path_fixture`] whose newest commit could not be analyzed, with
+    /// that commit's id.
+    fn store_with_an_unanalyzed_head(
+        root: &Path,
+        folder: &Path,
+        lasting: bool,
+    ) -> TestResult<(rift_history_store::HistoryStore, String)> {
+        let store = filled_store(root, folder, &HistoryConfiguration::default())?;
+        let repository = Repository::open(root)?;
+        let head = repository.resolve("HEAD")?.commit_id();
+        let parent = repository.resolve("HEAD~1")?.commit_id();
+        let mut filler = store.filler()?.ok_or("no other filler runs")?;
+        filler.trim(&std::iter::once(parent.clone()).collect())?;
+        filler.write_unanalyzed(&[rift_history_store::UnanalyzedCommit {
+            id: head.clone(),
+            base: Some(parent),
+            boundary: false,
+            failure: rift_history_store::AnalysisFailure {
+                reason: "an object is missing".to_owned(),
+                lasting,
+            },
+            facts: None,
+        }])?;
+        drop(filler);
+        Ok((store, head))
+    }
+
+    /// A read of the current tree goes on past a commit that could not be analyzed, and asks
+    /// for no fill: the store has tried the commit.
+    #[test]
+    fn a_timeline_goes_on_past_an_unanalyzed_commit() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let (directory, service) = shared_path_fixture()?;
+        let root = directory.path();
+        let folder = tempfile::tempdir()?;
+        let (store, _head) = store_with_an_unanalyzed_head(root, folder.path(), false)?;
+        let (stored, lagged) = stored(&store, HistoryStrategy::Everything);
+        stored.progress().record_plan(2, 0);
+
+        assert!(stored.ready(root)?, "every selected commit was tried");
+        let history = HistoryConfiguration::default();
+        let timeline = stored_timeline(root, &service, &history, &stored, "beacon_one")?;
+
+        let commits: Vec<_> = edge_rows(&timeline)
+            .into_iter()
+            .filter(|row| !row.starts_with("co_changes"))
+            .collect();
+        assert_eq!(commits, ["introduced_in lib.rs"]);
+        assert_eq!(lagged.load(Ordering::SeqCst), 0);
+        assert_operator_warning(&mut drain, "history.read");
+        Ok(())
+    }
+
+    #[test]
+    fn a_history_read_at_an_unanalyzed_commit_names_the_reason() -> TestResult {
+        let (directory, _service) = shared_path_fixture()?;
+        let root = directory.path();
+        for (lasting, tried_again) in [(true, false), (false, true)] {
+            let folder = tempfile::tempdir()?;
+            let (store, head) = store_with_an_unanalyzed_head(root, folder.path(), lasting)?;
+            let (stored, _) = stored(&store, HistoryStrategy::Everything);
+
+            let refused = SymbolTimelines::open(
+                root,
+                Some(&RevisionId(head.clone())),
+                &HistoryConfiguration::default(),
+                Some(&stored),
+            )
+            .err()
+            .ok_or("the commit has no comparison")?;
+
+            assert_eq!(
+                refused.slug(),
+                errors::server::read_history_unanalyzed::SLUG
+            );
+            let detail = refused.detail();
+            assert!(detail.contains(&head), "{detail}");
+            assert!(detail.contains("an object is missing"), "{detail}");
+            assert_eq!(detail.contains("tries this commit again"), tried_again);
+        }
+        Ok(())
+    }
+
+    /// A history read at a commit outside the kept ones is refused with the setting that
+    /// leaves it out; at the kept commit it answers, and while the fill runs it names that.
+    #[test]
+    fn a_history_read_at_a_commit_outside_the_kept_history_names_the_setting() -> TestResult {
+        let (directory, _service) = shared_path_fixture()?;
+        let root = directory.path();
+        let folder = tempfile::tempdir()?;
+        let history = HistoryConfiguration {
+            max_revisions: 1,
+            ..HistoryConfiguration::default()
+        };
+        let store = filled_store(root, folder.path(), &history)?;
+        let (stored, _) = stored(&store, HistoryStrategy::Everything);
+        let open = |revision: &str| {
+            let revision = RevisionId(revision.to_owned());
+            SymbolTimelines::open(root, Some(&revision), &history, Some(&stored))
+                .map(|_| ())
+                .map_err(|error| (error.slug(), error.detail()))
+        };
+
+        stored.progress().record_plan(1, 1);
+        let filling = open("HEAD~1").expect_err("the fill has not ended");
+        assert_eq!(
+            filling.0,
+            errors::server::read_unavailable::SLUG,
+            "{filling:?}"
+        );
+
+        stored.progress().record_plan(1, 0);
+        assert_eq!(open("HEAD"), Ok(()));
+        let refused = open("HEAD~1").expect_err("one commit is kept");
+        assert_eq!(
+            refused.0,
+            errors::server::read_history_outside_selection::SLUG
+        );
+        let older = Repository::open(root)?.resolve("HEAD~1")?.commit_id();
+        assert!(refused.1.contains(&older), "{refused:?}");
+        assert!(
+            refused.1.contains("`providers.history.max_revisions` = 1"),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
+    /// A commit written after the read first looked for it, by the fill that then ended, is
+    /// not refused as one the store does not keep.
+    #[test]
+    fn a_commit_written_while_a_read_looks_for_it_is_not_refused() -> TestResult {
+        let (directory, _service) = shared_path_fixture()?;
+        let root = directory.path();
+        let folder = tempfile::tempdir()?;
+        let history = HistoryConfiguration::default();
+        let head = Repository::open(root)?.resolve("HEAD")?.commit_id();
+        let location = rift_history_store::StoreLocation::new(folder.path(), "aa");
+        let store = rift_history_store::HistoryStore::open(&location)?;
+        let reads = store.reader().connect()?;
+        let refused = refuse_unkept(&reads, &head, &history).expect_err("nothing is written");
+        assert_eq!(
+            refused.slug(),
+            errors::server::read_history_outside_selection::SLUG
+        );
+
+        let _filled = filled_store(root, folder.path(), &history)?;
+
+        refuse_unkept(&reads, &head, &history)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_graph_history_refuses_while_the_store_lacks_the_served_commit() -> TestResult {
+        use rift_search::sparql::{GraphDataset, GraphLimits, QueryCancellation, SymbolSelection};
+
+        let (directory, service) = shared_path_fixture()?;
+        let folder = tempfile::tempdir()?;
+        let store = filled_store(
+            directory.path(),
+            folder.path(),
+            &HistoryConfiguration::default(),
+        )?;
+        let (stored, _) = stored(&store, HistoryStrategy::Everything);
+        stored.progress().record_plan(2, 0);
+        service.attach_history_store(&stored);
+        let id = timeline_identity(&service, service.index().symbols("beacon_one")?[0])?;
+        let input = service.local_search_view_input()?;
+        let project = || {
+            input.project_history(
+                &service,
+                SymbolSelection::Identified(id.as_str()),
+                &mut GraphDataset::builder(GraphLimits::default()),
+                &QueryCancellation::new(),
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+        };
+        project()?;
+
+        fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn beacon_one() { let _grown = 3; }\npub fn beacon_two() {}\n",
+        )?;
+        rift_history::fixture::commit_all(directory.path(), "grow one again");
+        let refused = project().expect_err("the store does not hold the new commit");
+        assert_eq!(refused.slug(), errors::server::read_unavailable::SLUG);
+        Ok(())
+    }
+
     #[test]
     fn a_stored_timeline_reaches_the_first_commit() -> TestResult {
         let (directory, service) = shared_path_fixture()?;
@@ -1117,6 +1424,191 @@ pub(crate) mod tests {
         );
         assert_operator_warning(&mut drain, "history.read");
         assert_eq!(lagged.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    const TASK: &str =
+        "pub struct Task {\n    pub id: u8,\n}\n\nimpl Task {\n    pub fn run(&self) {}\n}\n";
+    const CHANGED_TASK: &str = "pub struct Task {\n    pub id: u16,\n}\n\nimpl Task {\n    pub fn run(&self) {\n        let _grown = 1;\n    }\n}\n";
+
+    const TASK_ADDRESS: &str = "rift://symbol/rust/beacon/board#Task";
+
+    /// The symbols the log names for a commit that leaves their origin unknown.
+    fn unknown_origins(drain: &mut rift_tracing::LogDrain) -> TestResult<BTreeSet<String>> {
+        let mut symbols = BTreeSet::new();
+        for record in drain.queued_records() {
+            if record.message().contains("its origin is unknown") {
+                let fields: serde_json::Value = serde_json::from_str(record.fields())?;
+                assert!(fields["commit"].is_string(), "{fields}");
+                symbols.insert(fields["symbol"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        Ok(symbols)
+    }
+
+    /// The commit edges of the type `Task` once one commit wrote the files `before` and the
+    /// next one replaced them by the files `after`, beside the crate root `library`.
+    fn moved_task(
+        library: &str,
+        before: &[(&str, &str)],
+        after: &[(&str, &str)],
+    ) -> TestResult<Vec<String>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let write = |files: &[(&str, &str)]| -> TestResult {
+            for (path, text) in files {
+                let path = root.join(path);
+                fs::create_dir_all(path.parent().unwrap_or(root))?;
+                fs::write(path, text)?;
+            }
+            Ok(())
+        };
+        rift_history::fixture::init(root);
+        write(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\
+                 [lib]\npath = \"lib.rs\"\n",
+            ),
+            ("lib.rs", library),
+        ])?;
+        write(before)?;
+        rift_history::fixture::commit_all(root, "introduce");
+        for (path, _) in before {
+            fs::remove_file(root.join(path))?;
+        }
+        write(after)?;
+        rift_history::fixture::commit_all(root, "move");
+        let service = current(root)?;
+        let folder = tempfile::tempdir()?;
+        let history = HistoryConfiguration::default();
+        let store = filled_store(root, folder.path(), &history)?;
+        let (stored, _) = stored(&store, HistoryStrategy::Everything);
+        let timeline = stored_timeline(root, &service, &history, &stored, "Task")?;
+        Ok(edge_rows(&timeline)
+            .into_iter()
+            .filter(|row| !row.starts_with("co_changes"))
+            .collect())
+    }
+
+    /// A type stays the same type when its file moves and several of its parts change in the
+    /// same commit, also when the commit adds a part or takes one away, or adds one in front of
+    /// parts it leaves as they are.
+    #[test]
+    fn a_stored_timeline_follows_a_type_whose_parts_change_as_its_file_moves() -> TestResult {
+        let second = "\nimpl Clone for Task {\n    fn clone(&self) -> Self {\n        Task { id: self.id }\n    }\n}\n";
+        let changed_second = second.replace("Task { id: self.id }", "Self { id: self.id }");
+        let two = format!("{TASK}{second}");
+        let changed_two = format!("{CHANGED_TASK}{changed_second}");
+        let first_new = format!("{second}\n{TASK}");
+        for (case, before, after) in [
+            ("one implementation", TASK, CHANGED_TASK),
+            ("two implementations", two.as_str(), changed_two.as_str()),
+            ("a second one is new", TASK, changed_two.as_str()),
+            ("the second one is gone", two.as_str(), CHANGED_TASK),
+            ("a new one stands first", TASK, first_new.as_str()),
+        ] {
+            let edges = moved_task(
+                "pub mod board;\n",
+                &[("board.rs", before)],
+                &[("board/mod.rs", after)],
+            )?;
+            assert_eq!(
+                edges,
+                [
+                    "renamed_from board/mod.rs from board.rs",
+                    "introduced_in board.rs"
+                ],
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A type that moves to another module has another address there. The part that moved as it
+    /// was names the origin of the type, though the part in front of it changed.
+    #[test]
+    fn a_stored_timeline_follows_a_type_into_another_module_by_its_unchanged_part() -> TestResult {
+        let edges = moved_task(
+            "pub mod board;\n",
+            &[("board.rs", "pub struct Task;\n\nimpl Task {}\n")],
+            &[
+                ("lib.rs", "pub mod desk;\n"),
+                ("desk.rs", "pub struct Task {}\n\nimpl Task {}\n"),
+            ],
+        )?;
+        assert_eq!(
+            edges,
+            [
+                "renamed_from desk.rs from board.rs",
+                "introduced_in board.rs"
+            ]
+        );
+        Ok(())
+    }
+
+    /// A type first written in the commit that moves another file is introduced there.
+    #[test]
+    fn a_stored_timeline_introduces_a_new_type_beside_a_moved_file() -> TestResult {
+        const OTHER: &str = "pub struct Other {\n    pub id: u8,\n}\n\nimpl Other {}\n";
+        let changed = format!("{}\n{TASK}", OTHER.replace("u8", "u16"));
+        let edges = moved_task(
+            "pub mod board;\n",
+            &[("board.rs", OTHER)],
+            &[("board/mod.rs", changed.as_str())],
+        )?;
+        assert_eq!(edges, ["introduced_in board/mod.rs"]);
+        Ok(())
+    }
+
+    /// Two files move that both hold a part of one type, and both parts change: nothing tells
+    /// which part went where, so the log names the commit and the timeline states no origin.
+    #[test]
+    fn a_stored_timeline_states_no_origin_for_parts_moved_between_several_files() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let edges = moved_task(
+            "pub mod board;\npub mod jobs;\n",
+            &[
+                ("board.rs", "pub struct Task;\n"),
+                ("jobs.rs", "impl crate::board::Task {}\n"),
+            ],
+            &[
+                ("board/mod.rs", "pub struct Task {}\n"),
+                ("jobs/mod.rs", "impl crate::board::Task { }\n"),
+            ],
+        )?;
+        assert!(edges.is_empty(), "{edges:?}");
+        assert_eq!(
+            unknown_origins(&mut drain)?,
+            BTreeSet::from([TASK_ADDRESS.to_owned()])
+        );
+        Ok(())
+    }
+
+    /// The parts of a type that move into a file which held it already leave its history there:
+    /// the type was introduced in that file, not in the one the parts came from.
+    #[test]
+    fn a_stored_timeline_stays_in_the_file_that_parts_of_its_type_join() -> TestResult {
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let edges = moved_task(
+            "pub mod board;\npub mod jobs;\n",
+            &[
+                ("board.rs", "pub struct Task;\n"),
+                ("jobs.rs", "impl crate::board::Task {}\n"),
+            ],
+            &[
+                (
+                    "board.rs",
+                    "pub struct Task;\n\nimpl Task {}\n\nimpl Clone for Task {}\n",
+                ),
+                ("jobs.rs", "pub fn other() {}\n"),
+            ],
+        )?;
+        assert_eq!(edges, ["introduced_in board.rs"]);
+        assert_eq!(
+            unknown_origins(&mut drain)?,
+            BTreeSet::from([TASK_ADDRESS.to_owned()])
+        );
         Ok(())
     }
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use rift_history::fixture::{commit_all, git, init};
+use rift_history::fixture::{commit_all, git, hash_object, init, loose_object};
 use rift_history_store::{HistoryStore, StoreLocation};
 
 use super::{BuildCheckout, IndexProgress, SyncMode, history, info, prune, state, sync};
@@ -24,6 +24,27 @@ fn info_observes_only_the_held_sync_lock_and_never_creates_state() -> TestResult
     assert!(state::SyncLock::claim(&state).is_err());
     drop(lock);
     assert!(!info(root)?.workspaces[0].syncing);
+    Ok(())
+}
+
+/// `rift index info` holds the sync lock in shared mode for a moment. A sync that starts in
+/// that moment waits for it and runs.
+#[test]
+fn a_sync_claims_its_lock_after_an_info_read_lets_go() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let state = state::state_directory(directory.path())?;
+    drop(state::SyncLock::claim(&state)?);
+    let read = fs::File::open(state.join("index-sync.lock"))?;
+    read.try_lock_shared()?;
+    let (claimed, released) = std::thread::scope(|scope| {
+        let claiming = scope.spawn(|| state::SyncLock::claim(&state));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let released = read.unlock();
+        (claiming.join(), released)
+    });
+    released?;
+    let _lock = claimed.expect("the claim ends")?;
+    assert!(state::sync_running(&state)?);
     Ok(())
 }
 
@@ -97,7 +118,7 @@ async fn sync_writes_documentation_pages_while_source_preparation_is_held() -> T
         !source_indexed,
         "the source step stays held while the pages are written"
     );
-    assert_eq!(pages, 1, "the held publication holds the README page");
+    assert_eq!(pages, 1, "the held preparation read the README page");
     drop(held);
     let synced = running.await??;
     assert_eq!(synced.pages, 1, "the README is the one documentation page");
@@ -391,6 +412,21 @@ fn older_checkout(
     Ok((root, worktree, shared))
 }
 
+/// A worktree is found from every folder of its repository, also from one it does not have.
+#[test]
+fn a_worktree_is_found_from_a_folder_it_does_not_have() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let (root, worktree, _shared) = older_checkout(directory.path())?;
+    let started = root.join("packages").join("new");
+    fs::create_dir_all(&started)?;
+    assert_eq!(
+        super::worktree_folder(&started, "older")?,
+        worktree.canonicalize()?
+    );
+    assert_eq!(super::worktree_folder(&started, ".")?, root.canonicalize()?);
+    Ok(())
+}
+
 #[test]
 fn pruning_keeps_checkout_history() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -415,6 +451,37 @@ fn pruning_keeps_checkout_history() -> TestResult {
     assert_eq!(retained.len(), 4);
     for checkout in checkouts {
         assert!(retained.contains_key(&checkout));
+    }
+    Ok(())
+}
+
+/// A sync goes on past a commit whose object Git lacks, and counts the analyzed ones.
+#[test]
+fn a_sync_goes_on_past_a_commit_it_cannot_analyze() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fixture(root)?;
+    fs::write(root.join("side.rs"), "pub fn side() {}\n")?;
+    commit_all(root, "add side");
+    fs::remove_file(loose_object(root, &hash_object(root, "side.rs")))?;
+    let configuration = ConfigurationState::accept(root);
+
+    let written = history::sync(
+        root,
+        &configuration,
+        (SyncMode::Initial, None),
+        &tokio_util::sync::CancellationToken::new(),
+    )?;
+
+    assert_eq!(written, 4);
+    let revision = history::store_revision(&configuration);
+    let stored = held(&StoreLocation::repository(&root.join(".git"), &revision))?;
+    let head = rift_history::Repository::open(root)?
+        .resolve("HEAD")?
+        .commit_id();
+    assert_eq!(stored.len(), 5);
+    for (id, commit) in stored {
+        assert_eq!(commit.failure.is_some(), id == head, "{commit:?}");
     }
     Ok(())
 }

@@ -1,7 +1,10 @@
 """Recorded definition and call hierarchy responses for package-target inventory tests."""
 import json
+import os
 import re
 import sys
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 sources = {}
 
@@ -24,6 +27,22 @@ def item(name, uri, number, line, start):
                       'end': {'line': number, 'character': len(line)}},
             'selectionRange': {'start': {'line': number, 'character': start},
                                'end': {'line': number, 'character': start + len(name)}}}
+
+
+def edit_dependency(uri):
+    """Edits the installed file as often as `edits` beside the package manifest still says."""
+    path = url2pathname(urlparse(uri).path)
+    edits = os.path.join(os.path.dirname(os.path.dirname(path)), 'edits')
+    if not os.path.exists(edits):
+        return
+    with open(edits) as file:
+        left = int(file.read())
+    if left == 0:
+        return
+    with open(edits, 'w') as file:
+        file.write(str(left - 1))
+    with open(path, 'a') as file:
+        file.write('// edited\n')
 
 
 while True:
@@ -85,6 +104,7 @@ while True:
     elif method == 'callHierarchy/outgoingCalls':
         caller = params['item']
         if caller['name'] == 'to_string':
+            edit_dependency(caller['uri'])
             lines = sources.get(caller['uri'], '').splitlines()
             result = [{'to': item('helper', caller['uri'], number, line, line.index('helper')),
                        'fromRanges': []}

@@ -1,6 +1,7 @@
 //! Parsing and admission of one SPARQL query.
 
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::Arc;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::identity::SymbolAddress;
@@ -23,21 +24,44 @@ const PREDECLARED_PREFIXES: [(&str, &str); 5] = [
     ("xsd", "http://www.w3.org/2001/XMLSchema#"),
 ];
 
+/// The parsed algebra the copies of one query share. Copying, rendering and dropping it
+/// recurse once per level it nests, within the bounds the query thread's stack is sized for,
+/// so each happens there. Only [`Drop`] takes it.
+#[derive(Debug)]
+struct Algebra(Option<Query>);
+
+impl Drop for Algebra {
+    fn drop(&mut self) {
+        let algebra = self.0.take();
+        // A thread that can't start leaves the drop to this one.
+        let _ = query_thread::run(None, move || drop(algebra));
+    }
+}
+
 /// One admitted SPARQL 1.2 query over the fixed graph.
 ///
 /// The parser predeclares `:` and `r:` for the vocabulary, and `rdf:`, `rdfs:` and `xsd:`
 /// for standard namespaces. A query may redeclare these prefixes.
 #[derive(Clone, Debug)]
 pub struct GraphQuery {
-    query: Query,
+    algebra: Arc<Algebra>,
     admission: Admission,
 }
 
 impl GraphQuery {
-    /// Renders the admitted algebra with normalized SPARQL syntax.
-    #[must_use]
-    pub fn normalized_text(&self) -> String {
-        self.query.to_string()
+    fn new(query: Query, admission: Admission) -> Self {
+        Self {
+            algebra: Arc::new(Algebra(Some(query))),
+            admission,
+        }
+    }
+
+    /// Renders the admitted algebra with normalized SPARQL syntax, on the query thread.
+    ///
+    /// # Errors
+    /// Returns `query_evaluation_failed` when the query thread cannot start.
+    pub fn normalized_text(&self) -> Result<String, RiftError> {
+        query_thread::run(None, || self.query().to_string())
     }
 
     /// Parses `text` and refuses what the graph does not serve.
@@ -149,24 +173,27 @@ impl GraphQuery {
                 .into_iter()
                 .map(|mut query| {
                     let admission = admit(&mut query, limits)?;
-                    Ok(Self { query, admission })
+                    Ok(Self::new(query, admission))
                 })
                 .collect()
         })?
     }
 
     pub(super) fn for_evaluation(&self) -> Result<Self, RiftError> {
-        let mut query = self.clone();
-        super::identity::rewrite(&mut query.query, |iri| {
+        let mut query = self.query().clone();
+        super::identity::rewrite(&mut query, |iri| {
             SymbolAddress::parse(iri)?;
             Ok(iri.to_owned())
         })?;
-        Ok(query)
+        Ok(Self::new(query, self.admission.clone()))
     }
 
     /// The parsed query, for evaluation.
-    pub(super) const fn query(&self) -> &Query {
-        &self.query
+    pub(super) fn query(&self) -> &Query {
+        match &self.algebra.0 {
+            Some(query) => query,
+            None => unreachable!("only dropping a query takes its algebra"),
+        }
     }
 
     pub(super) const fn admission(&self) -> &Admission {
@@ -199,16 +226,39 @@ impl GraphQuery {
         &self.admission.retrieval
     }
 
-    /// Selects the search argument for every service without its own `:context`.
+    /// Records whether the search argument needs a worktree and names none, for every service
+    /// without its own `:context`. Call it before [`Self::with_default_context`].
+    #[must_use]
+    pub fn with_default_lacking_worktree(mut self, lacks_worktree: bool) -> Self {
+        for selection in &mut self.admission.retrieval {
+            if selection.context.is_none() {
+                selection.context_lacks_worktree = lacks_worktree;
+            }
+        }
+        self
+    }
+
+    /// Selects the search argument for every service without its own `:context`. A service
+    /// whose own names no project reads the project of the argument, and its profile unless it
+    /// names one.
     #[must_use]
     pub fn with_default_context(
         mut self,
         context: Option<&rift_protocol::context::ReadContext>,
     ) -> Self {
         for selection in &mut self.admission.retrieval {
-            if selection.context.is_none() {
-                selection.context = context.cloned();
-            }
+            selection.context = match (selection.context.take(), context) {
+                (None, context) => context.cloned(),
+                (Some(own), Some(context)) if own.project().is_none() => {
+                    let profile = own.profile().or_else(|| context.profile());
+                    let profile = profile.map(str::to_owned);
+                    Some(
+                        own.with_project(context.project())
+                            .with_profile(profile.as_deref()),
+                    )
+                }
+                (own, _) => own,
+            };
         }
         self
     }
@@ -259,9 +309,15 @@ impl GraphQuery {
         )
     }
 
+    /// Whether the query has an `ORDER BY`, also inside a sub-`SELECT`.
+    #[must_use]
+    pub const fn is_ordered(&self) -> bool {
+        self.admission.ordered
+    }
+
     /// The query without its outer slice, and that slice's offset and limit.
     pub(super) fn unsliced(&self) -> (Query, u64, Option<u64>) {
-        let mut query = self.query.clone();
+        let mut query = self.query().clone();
         let Query::Select(select) = &mut query else {
             return (query, 0, None);
         };
@@ -294,7 +350,7 @@ impl GraphQuery {
         match parser.parse_query(text) {
             Ok(mut query) => {
                 let admission = admit(&mut query, limits)?;
-                Ok(Self { query, admission })
+                Ok(Self::new(query, admission))
             }
             Err(_)
                 if parser
@@ -463,7 +519,7 @@ mod tests {
             assert_eq!(reads, 1);
             assert_eq!(resolved.len(), 1);
             for query in resolved {
-                let evaluated = query.for_evaluation()?.normalized_text();
+                let evaluated = query.for_evaluation()?.normalized_text()?;
                 assert!(evaluated.contains(&format!("<{address}>")));
                 if statement.contains("?text") {
                     assert!(evaluated.contains(&format!("\"<{address}>\"")));

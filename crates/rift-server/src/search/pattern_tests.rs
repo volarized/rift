@@ -1,19 +1,25 @@
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rift_core::{SourceVisibility, TextFileInclusion};
+use rift_error::errors;
 use rift_index::{LexicalIndexLimits, WorkspaceIndexLimits};
 use rift_protocol::configuration::{HistoryConfiguration, LargeFileStrategy};
 use rift_protocol::read::{
-    MatchedField, ReadWarning, SEARCH_PATTERN_CHARS_MAX, SearchHitTarget, SearchParams,
-    SearchResult,
+    MatchedField, PAGE_LIMIT_MAX, ReadWarning, SEARCH_PATTERN_CHARS_MAX, SearchHitTarget,
+    SearchParams, SearchResult,
 };
 use rift_search::{RevisionScoped, SearchIndex};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{PatternBounds, PatternDeclaration, StoreAnswer, accepted_pattern};
+use super::pattern::matching_threads;
+use super::{PatternBounds, PatternDeclaration, SearchRows, StoreAnswer, accepted_pattern};
+use crate::engine_read::EngineReferences;
+use crate::overlay_fixture::{Edit, LinkedWorktree, TREES};
 use crate::read::ReadService;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -464,12 +470,17 @@ fn refusals_name_the_field_and_the_bound() -> TestResult {
         ),
         (
             json!({"pattern": "TODO", "change": {"from": {"revision": "main"}}}),
-            "committed revisions",
+            "changed symbols",
             rift_error::errors::server::read_invalid::SLUG,
         ),
         (
             json!({"pattern": "TODO", "revision": "main"}),
-            "current tree alone",
+            "files on disk alone",
+            rift_error::errors::server::read_invalid::SLUG,
+        ),
+        (
+            json!({"pattern": "TODO", "revision": ":staged"}),
+            "files on disk alone",
             rift_error::errors::server::read_invalid::SLUG,
         ),
     ];
@@ -597,6 +608,136 @@ async fn unindexed_rows_refuse_until_the_trigram_index_catches_up() -> TestResul
     let answer = store_answer(&store, &service, &request, PatternBounds::default()).await?;
     let result = service.search(&request, &answer)?;
     assert_eq!(located(&result), located(&scanned));
+    Ok(())
+}
+
+/// A caller that reads every hit gets those past the largest page too, in one answer.
+#[test]
+fn every_row_of_a_pattern_answers_as_one_page() -> TestResult {
+    let matches = usize::try_from(PAGE_LIMIT_MAX)? + 1;
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("many.txt"), "x;\n".repeat(matches))?;
+    let service = service_over(directory.path())?;
+    let request = params(json!({"pattern": "x;", "target": "file"}))?;
+
+    let answer = service.search_until(
+        &request,
+        SearchRows::Every,
+        &StoreAnswer::identifier_only(),
+        &EngineReferences::default(),
+        &|| false,
+    )?;
+
+    assert_eq!(answer.pagination.total, u64::try_from(matches)?);
+    assert_eq!(answer.pagination.pages, 1);
+    let starts = located(&answer)
+        .into_iter()
+        .map(|(_, _, start, _)| start)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        starts,
+        (0..=PAGE_LIMIT_MAX)
+            .map(|index| index * 3)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// One search at a time matches on half of the pool's threads. A search that starts before it
+/// is done gets one thread, and the next one after it several again.
+#[test]
+fn a_search_beside_one_on_several_threads_gets_one() -> TestResult {
+    let several = Mutex::new(());
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    pool.install(|| {
+        let (first, held) = matching_threads(&several, 50);
+        assert_eq!(first, 2, "half of the pool");
+        let (second, beside) = matching_threads(&several, 50);
+        assert_eq!(second, 1, "the first search still has several");
+        drop(beside);
+        drop(held);
+        let (third, _held) = matching_threads(&several, 50);
+        assert_eq!(third, 2, "the first search is done");
+    });
+    Ok(())
+}
+
+/// A stopped search ends before the next file and answers nothing.
+#[test]
+fn a_stopped_pattern_search_reads_no_further_file() -> TestResult {
+    const FILES: usize = 200;
+    let directory = tempfile::tempdir()?;
+    for file in 0..FILES {
+        fs::write(directory.path().join(format!("{file:03}.txt")), "x;\n")?;
+    }
+    let service = service_over(directory.path())?;
+    let request = params(json!({"pattern": "x;", "target": "file"}))?;
+    let asked = AtomicUsize::new(0);
+    let error = service
+        .search_until(
+            &request,
+            SearchRows::Page,
+            &StoreAnswer::identifier_only(),
+            &EngineReferences::default(),
+            &|| asked.fetch_add(1, Ordering::Relaxed) >= 3,
+        )
+        .expect_err("the search was stopped");
+    assert_eq!(error.slug(), errors::server::read_cancelled::SLUG);
+    assert!(
+        asked.load(Ordering::Relaxed) < FILES,
+        "each thread stops at its first refusal"
+    );
+    Ok(())
+}
+
+/// The rows of a linked worktree served over its main checkout's index and the text the two
+/// layers hold answer a pattern alike, and as an index of the worktree alone does: with a
+/// changed, a removed and a renamed file, and one the main checkout does not hold.
+#[tokio::test]
+async fn a_worktree_over_its_base_answers_alike_from_its_rows_and_from_its_text() -> TestResult {
+    let added: &[Edit] = &[
+        ("docs/new.txt", Some("pub fn is only text here\n")),
+        (
+            "src/edited.rs",
+            Some("pub fn edited() {}\npub fn added() {}\n"),
+        ),
+        ("pkg/gone.py", None),
+    ];
+    let mixed = [("an edited, a new and a removed file", added)];
+    for (tree, edits) in TREES.iter().chain(&mixed) {
+        let worktree = LinkedWorktree::new(edits)?;
+        let (layered, whole) = (worktree.overlay()?, worktree.whole()?);
+        let state = tempfile::tempdir()?;
+        let store = published_store(&state, &layered).await?;
+        for pattern in [
+            "pub fn",
+            r"def \w+\(",
+            "return [1-9]",
+            "# (Title|Guide)",
+            "edited",
+        ] {
+            for target in ["file", "symbol", "all"] {
+                let request = params(json!({
+                    "pattern": pattern, "target": target, "include": {"source": true},
+                }))?;
+                let rows =
+                    store_answer(&store, &layered, &request, PatternBounds::default()).await?;
+                assert!(
+                    rows.pattern_candidates().is_some(),
+                    "{pattern} selects rows"
+                );
+                let stored = layered.search(&request, &rows)?;
+                let held = layered.search(&request, &StoreAnswer::identifier_only())?;
+                assert_eq!(stored, held, "{tree}: {pattern}, {target}");
+                let alone = whole.search(&request, &StoreAnswer::identifier_only())?;
+                assert_eq!(
+                    located(&held),
+                    located(&alone),
+                    "{tree}: {pattern}, {target}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -784,7 +925,10 @@ fn split_verifies_unparsed_text_and_names_it_only_where_selected() -> TestResult
                 .expect("source address")
         ]
     );
-    assert!(detail.contains("max_file"), "{detail}");
+    assert!(
+        detail.contains("1 past [providers.syntax] max_file;"),
+        "{detail}"
+    );
     Ok(())
 }
 

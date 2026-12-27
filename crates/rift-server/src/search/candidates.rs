@@ -2,14 +2,17 @@ use rift_error::{RiftError, errors};
 use rift_protocol::read::{
     ReadWarning, ResultOrder, SearchHit, SearchParams, SearchParamsTarget, SearchScope,
 };
-use rift_ranking::{QueryPhase, RankedCandidates, RankedIdentity, RankingInputKind};
+use rift_ranking::{
+    ParsedQuery, QueryPhase, RankedCandidates, RankedIdentity, RankingInput, RankingInputKind,
+};
 
 use super::{
     BodyMatching, CandidateScreen, HitPayloads, IdentifierSources, ReadService, Resolution,
-    SearchCriteria, SearchDocumentation, StoreAnswer, accepted_query, identifier_input,
-    parsed_query, populate_symbol_lines, resolve_candidate, search_page_limit,
+    SearchCriteria, SearchDocumentation, SelectedPaths, StoreAnswer, accepted_query,
+    identifier_input, parsed_query, populate_symbol_lines, resolve_candidate, search_page_limit,
 };
 use crate::engine_read::EngineReferences;
+use crate::file_lines::FileLines;
 
 /// One projected candidate and its original ranking evidence.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -47,6 +50,22 @@ pub struct SearchCandidateInputs {
     pub warnings: Vec<ReadWarning>,
 }
 
+/// The files one search selects and the names it matches in them, before any of its matches
+/// becomes a hit.
+pub struct SearchCandidateMatches {
+    query: ParsedQuery,
+    selected: SelectedPaths,
+    names: RankingInput,
+}
+
+impl SearchCandidateMatches {
+    /// How many names match.
+    #[must_use]
+    pub fn names(&self) -> usize {
+        self.names.order().len()
+    }
+}
+
 impl ReadService {
     /// Collects lexical candidate inputs without combining or paging them.
     ///
@@ -63,21 +82,56 @@ impl ReadService {
         store: &StoreAnswer,
         references: &EngineReferences,
     ) -> Result<SearchCandidateInputs, RiftError> {
-        self.selected_candidate_inputs(params, store, references)
+        let matches = self.search_candidate_matches(params, store, references)?;
+        self.selected_candidate_inputs(params, store, references, matches, &|| false)
             .map(|(inputs, _sources)| inputs)
     }
 
-    /// Captures candidate inputs and original source from one bounded file selection.
+    /// Selects the files of one search and matches its names in them, the first step of
+    /// [`Self::search_candidate_view_input`].
     ///
     /// # Errors
-    /// Returns the existing search, source selection or captured material refusal.
+    /// Returns the existing search or source selection refusal.
+    pub fn search_candidate_matches(
+        &self,
+        params: &SearchParams,
+        store: &StoreAnswer,
+        references: &EngineReferences,
+    ) -> Result<SearchCandidateMatches, RiftError> {
+        let query = self.candidate_query(params, store, references)?;
+        let selected = self.selected_paths(params.paths.as_ref())?;
+        let index = self.index();
+        let names = identifier_input(
+            index,
+            selected.matcher.as_ref(),
+            index.root(),
+            &query,
+            identifier_sources(params, &selected),
+        )?;
+        Ok(SearchCandidateMatches {
+            query,
+            selected,
+            names,
+        })
+    }
+
+    /// Captures candidate inputs and original source from one bounded file selection, the one
+    /// `matches` holds. `stopped` is asked before each candidate is screened and before each
+    /// becomes a hit.
+    ///
+    /// # Errors
+    /// Returns the existing search, source selection or captured material refusal, or
+    /// `read_cancelled` once `stopped` answers true.
     pub fn search_candidate_view_input(
         &self,
         params: &SearchParams,
         store: &StoreAnswer,
         references: &EngineReferences,
+        matches: SearchCandidateMatches,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<(SearchCandidateInputs, crate::LocalSymbolViewInput), RiftError> {
-        let (inputs, sources) = self.selected_candidate_inputs(params, store, references)?;
+        let (inputs, sources) =
+            self.selected_candidate_inputs(params, store, references, matches, stopped)?;
         let material = self.local_search_view_input()?;
         let material = match sources {
             Some(sources) if params.scope != SearchScope::Global => {
@@ -93,18 +147,17 @@ impl ReadService {
         params: &SearchParams,
         store: &StoreAnswer,
         references: &EngineReferences,
+        matches: SearchCandidateMatches,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<(SearchCandidateInputs, Option<rift_index::WorkspaceIndex>), RiftError> {
-        let query = self.candidate_query(params, store, references)?;
-        let selected = self.selected_paths(params.paths.as_ref())?;
+        let SearchCandidateMatches {
+            query,
+            selected,
+            names,
+        } = matches;
         let index = self.index();
-        let sources = IdentifierSources {
-            project: params.scope != SearchScope::Global,
-            force_include: (params.scope != SearchScope::Global)
-                .then_some(selected.force_include.as_ref())
-                .flatten(),
-        };
         let resolution = Resolution {
-            force_include: sources.force_include,
+            force_include: identifier_sources(params, &selected).force_include,
         };
         let documentation = matches!(
             params.target,
@@ -121,6 +174,7 @@ impl ReadService {
             documentation: documentation.as_ref(),
             history: store.history(),
             body: body.as_ref(),
+            stopped,
         };
         let mut answer = SearchCandidateInputs {
             warnings: self.initial_search_warnings(&selected, params.target, references),
@@ -131,19 +185,14 @@ impl ReadService {
                 .warnings
                 .extend(documentation.warnings().iter().cloned());
         }
-        let mut precise = vec![identifier_input(
-            index,
-            selected.matcher.as_ref(),
-            index.root(),
-            &query,
-            sources,
-        )?];
+        let mut precise = vec![names];
         precise.extend(store.precise().iter().cloned());
         let criteria = SearchCriteria {
             query: &query,
             target: params.target,
             payloads: HitPayloads::requested(params),
         };
+        let mut lines = FileLines::default();
         answer.precise = projected_inputs(
             &screen,
             &precise,
@@ -151,6 +200,7 @@ impl ReadService {
             QueryPhase::Precise,
             criteria,
             &mut answer.warnings,
+            &mut lines,
         )?;
         answer.broad = projected_inputs(
             &screen,
@@ -159,6 +209,7 @@ impl ReadService {
             QueryPhase::Broad,
             criteria,
             &mut answer.warnings,
+            &mut lines,
         )?;
         answer.history = projected_inputs(
             &screen,
@@ -167,6 +218,7 @@ impl ReadService {
             QueryPhase::Precise,
             criteria,
             &mut answer.warnings,
+            &mut lines,
         )?;
         if criteria.payloads.source {
             let page_end = usize::try_from(params.page)
@@ -184,7 +236,7 @@ impl ReadService {
         params: &SearchParams,
         store: &StoreAnswer,
         references: &EngineReferences,
-    ) -> Result<rift_ranking::ParsedQuery, RiftError> {
+    ) -> Result<ParsedQuery, RiftError> {
         self.accept_search_revision(params)?;
         self.validated_pattern(params, store, references)?;
         search_page_limit(params)?;
@@ -197,7 +249,9 @@ impl ReadService {
                 .capability("lexical candidate inputs for a non-lexical selector")
                 .fail();
         }
-        if self.revision().is_some() && super::force_include_requested(params) {
+        if (self.revision().is_some() || self.serves_staged())
+            && super::force_include_requested(params)
+        {
             return errors::server::read_unsupported()
                 .capability("force_include at a revision")
                 .fail();
@@ -209,6 +263,19 @@ impl ReadService {
                 .error()
         })?;
         parsed_query(query)
+    }
+}
+
+/// The indexes `params` matches names in: the project's own, and the one over the files its
+/// `force_include` selected.
+fn identifier_sources<'a>(
+    params: &SearchParams,
+    selected: &'a SelectedPaths,
+) -> IdentifierSources<'a> {
+    let project = params.scope != SearchScope::Global;
+    IdentifierSources {
+        project,
+        force_include: project.then_some(selected.force_include.as_ref()).flatten(),
     }
 }
 
@@ -246,19 +313,22 @@ fn history_sources(
 
 fn projected_inputs(
     screen: &CandidateScreen<'_>,
-    inputs: &[rift_ranking::RankingInput],
-    query: &rift_ranking::ParsedQuery,
+    inputs: &[RankingInput],
+    query: &ParsedQuery,
     phase: QueryPhase,
     criteria: SearchCriteria<'_>,
     warnings: &mut Vec<ReadWarning>,
+    lines: &mut FileLines,
 ) -> Result<Vec<SearchCandidateInput>, RiftError> {
     let inputs = screen.projected(inputs, query, phase)?;
     let mut results = Vec::with_capacity(inputs.len());
     for input in inputs {
         let projected = RankedCandidates::input(&input, phase);
         let projected = screen.with_body_matches(projected);
-        let mut order = Vec::with_capacity(projected.len());
+        let mut ranked = Vec::with_capacity(projected.len());
+        let mut hits = Vec::with_capacity(projected.len());
         for candidate in projected.candidates() {
+            screen.proceed()?;
             let hit = if let Some(hit) = screen
                 .documentation
                 .and_then(|documentation| documentation.hit(candidate))
@@ -274,23 +344,28 @@ fn projected_inputs(
                     },
                 }
             };
-            let mut hit = vec![hit];
-            populate_symbol_lines(&mut hit, screen.index, screen.resolution.force_include)?;
-            if criteria.payloads.source {
-                warnings.extend(super::documentation::populate_sources(
-                    &mut hit,
-                    screen.index,
-                    screen.resolution,
-                ));
-            }
-            if let Some(mut hit) = hit.pop() {
-                hit.score = None;
-                order.push(SearchCandidateItem {
-                    ranked: candidate.ranked_identity(),
-                    hit,
-                });
-            }
+            ranked.push(candidate.ranked_identity());
+            hits.push(SearchHit { score: None, ..hit });
         }
+        // Once for all hits: each call records a span, and an input can hold thousands of hits.
+        populate_symbol_lines(
+            &mut hits,
+            screen.index,
+            screen.resolution.force_include,
+            lines,
+        )?;
+        if criteria.payloads.source {
+            warnings.extend(super::documentation::populate_sources(
+                &mut hits,
+                screen.index,
+                screen.resolution,
+            ));
+        }
+        let order = ranked
+            .into_iter()
+            .zip(hits)
+            .map(|(ranked, hit)| SearchCandidateItem { ranked, hit })
+            .collect();
         results.push(SearchCandidateInput {
             kind: input.kind(),
             order,

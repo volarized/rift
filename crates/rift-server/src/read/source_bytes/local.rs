@@ -9,6 +9,7 @@ use rift_core::FileIdentity;
 use rift_error::{RiftError, errors};
 use rift_history::{GitSourceState, Repository};
 use rift_index::{WorkspaceContentCache, WorkspaceSourcePolicy};
+use rift_protocol::change::LocalState;
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget};
 
 /// The selected source address and its original bytes, before text decoding.
@@ -62,15 +63,62 @@ pub(super) fn local_source_bytes(
     LocalSourceBytes::new(resolved_file(address, policy, cache)?)
 }
 
-/// The resolved address of `address` and the original bytes of its whole file, whatever range
-/// it selects. The file is bounded by the per-file byte limit of `policy`.
-pub(super) fn local_file_bytes(
-    address: &SourceAddress,
-    policy: &WorkspaceSourcePolicy,
-    cache: &WorkspaceContentCache,
-) -> Result<(SourceAddress, Arc<Vec<u8>>), RiftError> {
-    let file = resolved_file(address, policy, cache)?;
-    Ok((file.address, file.bytes))
+/// Reads the files of several source addresses, one after another. The configuration, the
+/// checkout and the path policy of each project, profile and worktree they name are read once.
+#[derive(Debug)]
+pub struct SourceFiles {
+    served: WorkspaceSourcePolicy,
+    /// The policy of each other root an address named, or why it has none.
+    others: Vec<(LocalState, Result<WorkspaceSourcePolicy, RiftError>)>,
+}
+
+impl SourceFiles {
+    /// A reader for the root of `served`, a policy of [`WorkspaceSourcePolicy::for_sources`],
+    /// and for the roots that addresses name from there.
+    #[must_use]
+    pub const fn new(served: WorkspaceSourcePolicy) -> Self {
+        Self {
+            served,
+            others: Vec::new(),
+        }
+    }
+
+    /// Reads the whole file of `address` from saved files, stage 0 or a resolved commit, whatever
+    /// range it selects: the file's address as this reader resolves it, and its original bytes,
+    /// at most the per-file byte limit of the served policy.
+    ///
+    /// # Errors
+    /// Refuses what [`ReadService::read_source`](crate::ReadService::read_source) refuses,
+    /// without its bound on the bytes of one read. A file that does not exist is
+    /// `read_not_found`.
+    pub fn read(
+        &mut self,
+        address: &SourceAddress,
+        cache: &WorkspaceContentCache,
+    ) -> Result<(SourceAddress, Arc<Vec<u8>>), RiftError> {
+        let address = &address.without_range();
+        let relative = relative_path(address, local_path(address)?);
+        self.served.select_source(&relative)?;
+        let policy: &WorkspaceSourcePolicy = match other_root(address, &self.served) {
+            None => &self.served,
+            Some(state) => {
+                let known = self.others.iter().position(|(other, _)| *other == state);
+                let position = known.unwrap_or_else(|| {
+                    let policy = root_policy(&self.served, &state);
+                    self.others.push((state, policy));
+                    self.others.len() - 1
+                });
+                let policy = self.others[position]
+                    .1
+                    .as_mut()
+                    .map_err(|error| error.clone())?;
+                policy.select_source(&relative)?;
+                policy
+            }
+        };
+        let file = selected_file(address, policy, cache)?;
+        Ok((file.address, file.bytes))
+    }
 }
 
 /// One selected file: its resolved address, accepted root, identity and original bytes.
@@ -86,46 +134,75 @@ fn resolved_file(
     policy: &WorkspaceSourcePolicy,
     cache: &WorkspaceContentCache,
 ) -> Result<ResolvedFile, RiftError> {
-    if address.namespace() != SourceNamespace::Local {
-        return Err(unavailable(address));
-    }
-    let SourceTarget::Path(path) = address.target() else {
-        return Err(unavailable(address));
+    let relative = relative_path(address, local_path(address)?);
+    let Some(state) = other_root(address, policy) else {
+        return selected_file(address, policy, cache);
     };
-    let selection = rift_protocol::change::LocalState {
+    let mut policy = root_policy(policy, &state)?;
+    policy.select_source(&relative)?;
+    selected_file(address, &policy, cache)
+}
+
+/// The path of the file `address` names in its project, profile or submodule.
+fn local_path(address: &SourceAddress) -> Result<&str, RiftError> {
+    match address.target() {
+        SourceTarget::Path(path) if address.namespace() == SourceNamespace::Local => Ok(path),
+        _ => Err(unavailable(address)),
+    }
+}
+
+/// `path` of `address` from the source root that holds it.
+fn relative_path(address: &SourceAddress, path: &str) -> String {
+    address
+        .selector("submodule")
+        .map_or_else(|| path.to_owned(), |child| format!("{child}/{path}"))
+}
+
+/// The project, profile and worktree of `address`, when they name another root than `policy`
+/// reads.
+fn other_root(address: &SourceAddress, policy: &WorkspaceSourcePolicy) -> Option<LocalState> {
+    let state = LocalState {
         project: address.selector("project").map(str::to_owned),
         worktree: address.selector("worktree").map(str::to_owned),
         profile: address.selector("profile").map(str::to_owned),
         ..Default::default()
     };
-    let selected;
-    let policy = if selection
+    let other = state
         .project
         .as_deref()
         .is_some_and(|project| project != "local")
-        || selection.profile.is_some()
-        || selection.worktree.as_deref().is_some_and(|worktree| {
+        || state.profile.is_some()
+        || state.worktree.as_deref().is_some_and(|worktree| {
             worktree != "local" && Path::new(worktree) != policy.source_root()
-        }) {
-        let (root, configuration) = crate::local_source_root(policy.source_root(), &selection)?;
-        let relative = address
-            .selector("submodule")
-            .map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
-        selected = WorkspaceSourcePolicy::for_source(
-            &root,
-            policy.source_limits(),
-            &rift_core::SourceVisibility::from(&configuration.source),
-            &rift_core::TextFileInclusion::from(&configuration),
-            &relative,
-        )?;
-        &selected
-    } else {
-        policy
-    };
+        });
+    other.then_some(state)
+}
+
+/// The policy that reads sources of the root `state` names from the root of `policy`.
+fn root_policy(
+    policy: &WorkspaceSourcePolicy,
+    state: &LocalState,
+) -> Result<WorkspaceSourcePolicy, RiftError> {
+    let (root, configuration) = crate::local_source_root(policy.source_root(), state)?;
+    WorkspaceSourcePolicy::for_sources(
+        &root,
+        policy.source_limits(),
+        &rift_core::SourceVisibility::from(&configuration.source),
+        &rift_core::TextFileInclusion::from(&configuration),
+    )
+}
+
+/// Reads the file of `address` below the root of `policy`, which makes it visible.
+fn selected_file(
+    address: &SourceAddress,
+    policy: &WorkspaceSourcePolicy,
+    cache: &WorkspaceContentCache,
+) -> Result<ResolvedFile, RiftError> {
+    let path = local_path(address)?;
     let root = policy.source_root();
     let selected_root = root.to_str().ok_or_else(|| unavailable(address))?;
     let submodule = address.selector("submodule");
-    let relative = submodule.map_or_else(|| path.clone(), |child| format!("{child}/{path}"));
+    let relative = relative_path(address, path);
     if !policy.visible(&root.join(&relative)) {
         return Err(unavailable(address));
     }

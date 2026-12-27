@@ -1,163 +1,99 @@
 "use client";
 
-import { ListIcon } from "@phosphor-icons/react/dist/ssr";
-import { animated, easings, useSpring } from "@react-spring/web";
 import { useHomeLayout } from "fumadocs-ui/layouts/home";
 import { Header } from "fumadocs-ui/layouts/home/slots/header";
 import { LinkItem } from "fumadocs-ui/layouts/shared";
 import { usePathname } from "next/navigation";
-import { type ComponentProps, type ReactElement, type ReactNode, useEffect, useRef } from "react";
-import { buttonVariants } from "@/components/ui/button";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { cn } from "@/lib/utils";
+import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from "react";
+import { Logo } from "@/components/logo";
 
-export function LandingPanel({ children, className }: { children: ReactNode; className?: string }) {
-  const panel = useRef<HTMLDivElement>(null);
-  const [{ extent, opacity }, api] = useSpring(() => ({ extent: 1, opacity: 1 }));
+function LandingHeader() {
+  const { navItems, slots } = useHomeLayout();
+  const header = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [mode, setMode] = useState<"closed" | "preview" | "pinned">("closed");
+  const open = mode !== "closed";
 
   useEffect(() => {
-    const element = panel.current;
-    const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
-    if (!element || preference.matches || !window.IntersectionObserver) return;
-
-    api.set({ extent: 0, opacity: 0 });
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (!entry.isIntersecting) return;
-
-        observer.disconnect();
-        void api.start({
-          to: async (next) => {
-            await next({ extent: 1, config: { duration: 430, easing: easings.easeOutCubic } });
-            await next({ opacity: 1, config: { tension: 190, friction: 24, clamp: true } });
-          },
-        });
-      },
-      { threshold: 0.16 },
-    );
-    observer.observe(element);
-
-    const finish = () => {
-      observer.disconnect();
-      api.stop();
-      api.set({ extent: 1, opacity: 1 });
-    };
-
-    element.addEventListener("focusin", finish, { once: true });
-    preference.addEventListener("change", finish, { once: true });
+    if (!open) return;
+    function dismiss(event: PointerEvent | FocusEvent) {
+      if (event.target instanceof Node && !header.current?.contains(event.target))
+        setMode("closed");
+    }
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      if (header.current?.contains(document.activeElement)) trigger.current?.focus();
+      setMode("closed");
+    }
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("focusin", dismiss);
+    document.addEventListener("keydown", handleEscape);
     return () => {
-      element.removeEventListener("focusin", finish);
-      preference.removeEventListener("change", finish);
-      finish();
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("focusin", dismiss);
+      document.removeEventListener("keydown", handleEscape);
     };
-  }, [api]);
-
-  const size = extent.to((value) => `calc(${value * 100}% + ${(1 - value) * 18}px)`);
+  }, [open]);
 
   return (
-    <div ref={panel} className={cn("landing-panel", className)}>
-      <animated.div
-        className="landing-panel__frame"
-        aria-hidden="true"
-        style={{ width: size, height: size }}
+    <header
+      ref={header}
+      className="landing-header"
+      onPointerLeave={() => {
+        if (mode === "preview" && !header.current?.querySelector(":focus-visible"))
+          setMode("closed");
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        className="landing-trigger"
+        aria-label="Rift navigation"
+        aria-controls="landing-nav"
+        aria-expanded={open}
+        onPointerEnter={(event) => {
+          if (event.pointerType === "mouse" && !open) setMode("preview");
+        }}
+        onFocus={(event) => {
+          if (event.currentTarget.matches(":focus-visible") && !open) setMode("preview");
+        }}
+        onClick={() => setMode(mode === "pinned" ? "closed" : "pinned")}
       />
-      <animated.div className="landing-panel__content" style={{ opacity }}>
-        {children}
-      </animated.div>
-    </div>
-  );
-}
-
-function HomeNavLinks({ mobile = false }: { mobile?: boolean }) {
-  const { navItems, menuItems, slots } = useHomeLayout();
-  const items = mobile ? menuItems : navItems;
-  const links: ReactElement[] = [];
-  const icons: ReactElement[] = [];
-
-  for (const item of items) {
-    if (item.type === "custom" || item.type === "menu") continue;
-
-    const icon = item.type === "icon";
-    const link = (
-      <LinkItem
-        key={item.url}
-        item={item}
-        aria-label={icon ? item.label : undefined}
-        className="landing-header__link [&_svg]:size-5"
-      >
-        {icon ? item.icon : item.text}
-      </LinkItem>
-    );
-    (icon ? icons : links).push(link);
-  }
-
-  const controls = (
-    <>
-      {icons}
-      {slots.themeSwitch && <slots.themeSwitch />}
-    </>
-  );
-
-  if (mobile) {
-    return (
-      <nav aria-label="Mobile navigation">
-        <ul className="landing-header__menu-list">
-          {links.map((link) => (
-            <li key={link.key}>{link}</li>
-          ))}
-          <li className="landing-header__menu-actions">{controls}</li>
-        </ul>
-      </nav>
-    );
-  }
-
-  return (
-    <>
-      {links}
-      {controls}
-    </>
-  );
-}
-
-export function HomeHeader(props: ComponentProps<"header">) {
-  const pathname = usePathname();
-  const { slots } = useHomeLayout();
-
-  if (pathname !== "/") return <Header {...props} />;
-
-  return (
-    <header {...props} className={cn("landing-header", props.className)}>
-      <nav aria-label="Main navigation" className="landing-header__bar">
-        {slots.navTitle && <slots.navTitle className="landing-header__brand" />}
-        <div className="landing-header__desktop">
-          <HomeNavLinks />
-        </div>
-        <div className="landing-header__mobile">
-          <Popover>
-            <PopoverTrigger
-              aria-label="Toggle menu"
-              className={buttonVariants({
-                variant: "outline",
-                size: "icon-lg",
-                className: "size-11",
-              })}
-            >
-              <ListIcon className="size-5" />
-            </PopoverTrigger>
-            <PopoverContent align="end" aria-label="Navigation" className="landing-header__menu">
-              <HomeNavLinks mobile />
-            </PopoverContent>
-          </Popover>
+      <nav id="landing-nav" aria-label="Main navigation" inert={!open}>
+        <div className="landing-links">
+          {navItems.map((item) => {
+            if (item.type === "custom" || item.type === "menu") return null;
+            const icon = item.type === "icon";
+            return (
+              <LinkItem
+                key={item.url}
+                item={item}
+                aria-label={icon ? item.label : undefined}
+                onClick={() => setMode("closed")}
+              >
+                {icon ? item.icon : item.text}
+              </LinkItem>
+            );
+          })}
+          {slots.themeSwitch && <slots.themeSwitch />}
         </div>
       </nav>
     </header>
   );
 }
 
+export function HomeHeader(props: ComponentProps<"header">) {
+  return usePathname() === "/" ? <LandingHeader /> : <Header {...props} />;
+}
+
 export function HomeFooter({ children }: { children: ReactNode }) {
-  const pathname = usePathname();
-
-  if (pathname !== "/") return children;
-
-  return <LandingPanel className="landing-footer">{children}</LandingPanel>;
+  if (usePathname() !== "/") return <footer className="border-t border-border">{children}</footer>;
+  return (
+    <footer className="landing-footer">
+      <a href="#overview" aria-label="Rift, back to top" className="landing-signature">
+        <Logo aria-hidden="true" stitches={10} strokeWidth={2.2} />
+      </a>
+      {children}
+    </footer>
+  );
 }

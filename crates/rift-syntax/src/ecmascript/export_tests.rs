@@ -893,3 +893,127 @@ fn javascript_grammar_reads_reserved_words_as_module_export_names() {
     assert!(tokens.contains(&EcmaScriptKeyword::Default.as_str()));
     assert!(!tokens.contains(&EcmaScriptNodeKind::Identifier.as_str()));
 }
+
+/// What the `CommonJS` writes of `text` export, by value: read as every analysis reads them, or
+/// from a walk of the whole tree whatever the text names.
+fn commonjs_writes(
+    grammar: &tree_sitter::Language,
+    kinds: &EcmaScriptKinds,
+    text: &str,
+    walked: bool,
+) -> String {
+    let path = rift_core::ProjectPath::new("index.ts").expect("fixture path");
+    let mut parser = parser_for_ranges(grammar, &[]).expect("a shipped grammar");
+    let tree = parser.parse(text, None).expect("a parse");
+    let root = tree.root_node();
+    let source = SyntaxSource {
+        path: &path,
+        text,
+        identity: None,
+    };
+    let read = if walked {
+        commonjs::record_writes
+    } else {
+        commonjs::record
+    };
+    let mut bindings = ModuleExports::read(root, text, kinds)
+        .expect("exports")
+        .bindings;
+    let exports = read(
+        root,
+        source,
+        SyntaxLimits::default(),
+        kinds,
+        !root.has_error(),
+        &mut bindings,
+    )
+    .expect("writes");
+    let named = exports.named.iter().map(Node::byte_range);
+    format!(
+        "{:?} {:?} {:?} {}",
+        exports.state(&bindings).expect("a state"),
+        named.collect::<Vec<_>>(),
+        exports.closed_export,
+        exports.expression_export,
+    )
+}
+
+/// A text that names no export has no `CommonJS` write a walk of its tree finds.
+#[test]
+fn a_file_that_names_no_export_is_not_walked_for_its_writes() {
+    let grammars = [
+        (
+            crate::javascript::javascript_grammar(),
+            crate::javascript::javascript_kinds(),
+        ),
+        (
+            TypeScriptDialect::TypeScript.grammar(),
+            TypeScriptDialect::TypeScript.kinds(),
+        ),
+        (
+            TypeScriptDialect::Tsx.grammar(),
+            TypeScriptDialect::Tsx.kinds(),
+        ),
+    ];
+    for (text, named) in [
+        ("", false),
+        (
+            "export function area() { return 1; }\nexport { area as size };\n",
+            false,
+        ),
+        (
+            "let size = 1;\nsize = 2;\nsize += 1;\nfor (size of [1]) {}\n",
+            false,
+        ),
+        (
+            "class Shape { constructor() { this.size = () => 1; } }\n",
+            false,
+        ),
+        (
+            "function Shape() {}\nShape.prototype.area = function () {};\n",
+            false,
+        ),
+        (
+            "var app = module.other = function () {};\napp.open = open;\n",
+            false,
+        ),
+        (
+            "module = { size: 1 };\neval('size');\nrequire = null;\n",
+            false,
+        ),
+        (
+            "Object.defineProperty(app, 'open', { value: open });\n",
+            false,
+        ),
+        ("__star(require('./shapes'), app);\n", false),
+        ("module.exports = { size: 1, area() {} };\n", true),
+        (
+            "var app = exports = module.exports = {};\napp.open = function () {};\n",
+            true,
+        ),
+        ("module['exports'] = open;\nexports.open = open;\n", true),
+        (
+            "var app = exports;\napp.open = open;\nfunction open() {}\n",
+            true,
+        ),
+        ("__exportStar(require('./shapes'), exports);\n", true),
+        ("__export(require('./older'));\n", true),
+        (
+            "Object.defineProperty(exports, 'open', { value: open });\n",
+            true,
+        ),
+        (
+            "module.exports = condition ? require('./a') : require('./b');\n",
+            true,
+        ),
+    ] {
+        assert_eq!(commonjs::names_exports(text), named, "{text}");
+        for (grammar, kinds) in &grammars {
+            assert_eq!(
+                commonjs_writes(grammar, kinds, text, false),
+                commonjs_writes(grammar, kinds, text, true),
+                "{text}"
+            );
+        }
+    }
+}

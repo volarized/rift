@@ -11,7 +11,8 @@ use serde_json::json;
 
 use crate::harness::{
     StopOnDrop, TestResult, assigned_port_key, await_workspace_ready, laid_out_workspace,
-    proxied_call, proxy_client, require_success, resource_json, run_rift, within,
+    proxied_call, proxied_result, proxy_client, require_success, resource_json, run_rift,
+    tool_failure, within,
 };
 
 type Client = rmcp::service::RunningService<rmcp::service::RoleClient, ()>;
@@ -161,14 +162,11 @@ async fn map_profile_advice_requires_reconnect_before_named_project_reads() -> T
             "paths":{"include":["page.ts"]},
         }))?,
     )?)?)?;
-    let refused = proxied_call(&client, "search", &query)
-        .await
-        .expect_err("the existing connection has no docs profile");
-    let Some(rmcp::ServiceError::McpError(error)) = refused.downcast_ref::<rmcp::ServiceError>()
-    else {
-        return Err(format!("expected a named scope refusal: {refused:?}").into());
-    };
-    assert!(error.message.contains("scope"), "{error:?}");
+    let refused = tool_failure(&proxied_result(&client, "search", &query).await?)?;
+    assert!(
+        refused.message.contains("scope local:docs"),
+        "the existing connection has no docs profile: {refused:?}"
+    );
     client.cancel().await?;
     let child = proxy_client(&docs).await?;
     await_workspace_ready(&child).await?;

@@ -11,6 +11,7 @@
 //! `<path>`.
 
 use rift_protocol::language::ShippedLanguage;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -19,9 +20,10 @@ use std::sync::Arc;
 use lsp_types::{Position, Uri};
 use rift_core::{PackageIdentity, ProjectPath};
 use rift_dependency::{
-    DependencyContext, InstallFolder, InstallLocation, STANDARD_LIBRARY_MANAGER, StandardLibrary,
+    DependencyContext, InstallFolder, InstallLocation, LOCKFILE_BYTES_MAX,
+    STANDARD_LIBRARY_MANAGER, StandardLibrary,
 };
-use rift_error::{RiftError, errors};
+use rift_error::{ErrorContext, ErrorValue, RiftError, errors};
 use rift_lsp::capabilities::PositionEncoding;
 use rift_lsp::uri::{EngineAddress, EngineRoots, PackageRoot, TreeRoot};
 use rift_protocol::read::{
@@ -65,14 +67,15 @@ impl CalleeRoots {
     ///
     /// Each install folder becomes one root, and a folder below the root the index reads
     /// the tree by also becomes one below each engine's own spelling of the workspace
-    /// root, since an engine names the files it reads by the root it was started at. A
-    /// Cargo cache folder without an accepted defining registry remains unresolved.
-    /// A TypeScript engine adds the `typescript` package its program resolves when an
-    /// accepted install folder establishes its owner.
+    /// root, since an engine names the files it reads by the root it was started at. An
+    /// import folder also becomes a root below the folder its `site-packages` really
+    /// stands in. A Cargo cache folder without an accepted defining registry remains
+    /// unresolved. A TypeScript engine adds the `typescript` package its program resolves
+    /// when an accepted install folder establishes its owner.
     ///
     /// The work is one directory listing per configured Rust cache and the default cache,
-    /// one program lookup and at most one ancestor walk per TypeScript engine, and one
-    /// pass over the context's bounded install folders.
+    /// one resolved path per `site-packages`, one program lookup and at most one ancestor
+    /// walk per TypeScript engine, and one pass over the context's bounded install folders.
     #[must_use]
     pub fn read(reads: &ReadService, engines: &EnginePool) -> Self {
         let context: &DependencyContext = reads.dependency_context();
@@ -92,6 +95,7 @@ impl CalleeRoots {
         let mut packages: Vec<PackageRoot> = context
             .install_folders()
             .flat_map(|folder| folder_roots(folder, &registries, spellings))
+            .chain(linked_import_roots(context.install_folders()))
             .collect();
         packages.extend(engine_typescript_roots(engines, &packages));
         packages.sort_by(|left, right| root_order(left).cmp(&root_order(right)));
@@ -236,16 +240,32 @@ fn installed_source_unavailable() -> RiftError {
         .error()
 }
 
+/// The text of `relative` below `root`. Every refusal names the file, and one over the byte
+/// bound names its size and the bound.
 fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<String, RiftError> {
-    let unavailable = installed_source_unavailable;
+    let unavailable = || installed_source_unavailable().with(ErrorContext::new("path", relative));
+    let too_large = |bytes: u64| {
+        unavailable()
+            .with(ErrorContext::new(
+                "source_bytes",
+                ErrorValue::unsigned(bytes),
+            ))
+            .with(ErrorContext::new(
+                "source_bytes_max",
+                ErrorValue::unsigned(bytes_max),
+            ))
+    };
     let original = root.join(relative);
     let path = original.canonicalize().map_err(|_| unavailable())?;
     if path == root || !path.starts_with(root) {
         return Err(unavailable());
     }
     let observed = fs::metadata(&path).map_err(|_| unavailable())?;
-    if !observed.is_file() || observed.len() > bytes_max {
+    if !observed.is_file() {
         return Err(unavailable());
+    }
+    if observed.len() > bytes_max {
+        return Err(too_large(observed.len()));
     }
     let mut bytes = Vec::new();
     let source = fs::File::open(&path).map_err(|_| unavailable())?;
@@ -256,9 +276,11 @@ fn capture_admitted_text(root: &Path, relative: &str, bytes_max: u64) -> Result<
         .take(bytes_max.checked_add(1).ok_or_else(unavailable)?)
         .read_to_end(&mut bytes)
         .map_err(|_| unavailable())?;
-    if u64::try_from(bytes.len()).map_or(true, |length| length > bytes_max)
-        || original.canonicalize().map_err(|_| unavailable())? != path
-    {
+    let length = u64::try_from(bytes.len()).map_err(|_| unavailable())?;
+    if length > bytes_max {
+        return Err(too_large(length));
+    }
+    if original.canonicalize().map_err(|_| unavailable())? != path {
         return Err(unavailable());
     }
     String::from_utf8(bytes).map_err(|_| unavailable())
@@ -338,6 +360,36 @@ fn folder_roots(
                 .collect()
         }
     }
+}
+
+/// The import folders of `folders` below the real folder their `site-packages` stands in,
+/// each `site-packages` resolved once.
+///
+/// A worktree often links its `.venv` to the one of the main checkout, and the embedded ty
+/// engine names an installed file by its real path. An environment that no link leads to
+/// repeats the roots [`folder_roots`] already names, and one that does not resolve adds none.
+fn linked_import_roots<'folder>(
+    folders: impl Iterator<Item = &'folder InstallFolder>,
+) -> Vec<PackageRoot> {
+    let mut resolved: BTreeMap<&Path, Option<TreeRoot>> = BTreeMap::new();
+    folders
+        .filter_map(|folder| {
+            let InstallLocation::ImportRoot {
+                site_packages,
+                root,
+            } = &folder.location
+            else {
+                return None;
+            };
+            let base = resolved
+                .entry(site_packages.as_path())
+                .or_insert_with(|| TreeRoot::new(&site_packages.canonicalize().ok()?).ok())
+                .as_ref()?;
+            let within = ProjectPath::new(root.as_str()).ok()?;
+            let origin = folder.origin.clone();
+            Some(PackageRoot::within_origin(base, within, origin))
+        })
+        .collect()
 }
 
 /// Cargo's crates.io source directory, directly below `registry/src`.
@@ -445,24 +497,48 @@ fn engine_typescript_roots(engines: &EnginePool, known: &[PackageRoot]) -> Vec<P
 }
 
 /// The package `name` Node.js resolves for a module at `module`: the first
-/// `node_modules/<name>` holding a `package.json` with a version, over the module's
-/// ancestors. The walk is bounded by the module path's own depth.
+/// `node_modules/<name>` among `known` whose `package.json` names the known version, over
+/// the module's ancestors. The walk is bounded by the module path's own depth, and only the
+/// manifest of a known package is read.
 fn node_package_root(module: &Path, name: &str, known: &[PackageRoot]) -> Option<PackageRoot> {
     module.ancestors().skip(1).find_map(|folder| {
         let package = folder.join(NODE_MODULES_DIRECTORY_NAME).join(name);
-        let version = package_version(&package.join(PACKAGE_MANIFEST_FILE_NAME))?;
         let root = TreeRoot::new(&package).ok()?;
-        known.iter().find(|candidate| {
-            candidate.root() == &root && matches!(candidate.origin(),
+        let mut installed = known
+            .iter()
+            .filter_map(|candidate| match candidate.origin() {
                 rift_core::SourceLocation::Dependency { package }
-                if package.manager == NPM_MANAGER && package.name == name && package.version == version)
-        }).cloned()
+                    if candidate.root() == &root
+                        && package.manager == NPM_MANAGER
+                        && package.name == name =>
+                {
+                    Some((candidate, &package.version))
+                }
+                _ => None,
+            })
+            .peekable();
+        installed.peek()?;
+        let version = package_version(&package.join(PACKAGE_MANIFEST_FILE_NAME))?;
+        installed
+            .find(|(_, known_version)| **known_version == version)
+            .map(|(candidate, _)| candidate.clone())
     })
 }
 
-/// The `version` one `package.json` names, when it is a file naming one.
+/// The `version` one `package.json` names, when it is a regular file of at most
+/// [`LOCKFILE_BYTES_MAX`] bytes naming one.
 fn package_version(manifest: &Path) -> Option<String> {
-    let bytes = fs::read(manifest).ok()?;
+    // Asked before the file is opened: opening a named pipe waits for its writer.
+    let observed = fs::metadata(manifest).ok()?;
+    if !observed.is_file() || observed.len() > LOCKFILE_BYTES_MAX {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(manifest)
+        .ok()?
+        .take(LOCKFILE_BYTES_MAX)
+        .read_to_end(&mut bytes)
+        .ok()?;
     let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let version = manifest.get("version")?.as_str()?;
     (!version.is_empty()).then(|| version.to_owned())
@@ -790,8 +866,8 @@ mod tests {
 
     use super::{
         CalleeDeclaration, CalleeFile, CalleePackage, CalleeRoots, NamedCallee, PackageCallee,
-        RootSpellings, callee_file, folder_roots, node_package_root, package_version,
-        registry_sources,
+        RootSpellings, callee_file, folder_roots, linked_import_roots, node_package_root,
+        package_version, registry_sources,
     };
     use crate::EnginePool;
     #[cfg(unix)]
@@ -1121,6 +1197,40 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_package_manifest_past_the_byte_bound_names_no_version() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let manifest = directory.path().join("package.json");
+        let version = r#"{"version": "1.0.0"}"#;
+        let bound = usize::try_from(super::LOCKFILE_BYTES_MAX)?;
+        let mut text = version.to_owned() + &" ".repeat(bound - version.len());
+        std::fs::write(&manifest, &text)?;
+        assert_eq!(package_version(&manifest), Some("1.0.0".to_owned()));
+        text.push(' ');
+        std::fs::write(&manifest, &text)?;
+        assert_eq!(package_version(&manifest), None);
+        Ok(())
+    }
+
+    /// A named pipe without a writer answers at once: it is no regular file.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_manifest_that_is_no_regular_file_names_no_version() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let manifest = directory.path().join("package.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&manifest)
+            .status()?;
+        assert!(made.success(), "mkfifo must create the manifest");
+        let (sender, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(package_version(&manifest)));
+        assert_eq!(
+            answered.recv_timeout(std::time::Duration::from_secs(10))?,
+            None
+        );
+        Ok(())
+    }
+
     /// A TypeScript engine's program resolves to the `typescript` package its own install
     /// holds, while an engine for another language adds no root.
     #[cfg(unix)]
@@ -1222,7 +1332,15 @@ mod tests {
         assert_eq!(file.path().as_str(), "index.ts");
         assert_eq!(held, source);
         assert_eq!(context.as_deref(), Some(metadata));
-        assert!(roots.capture_package_call(&target, &[&tree], 4).is_err());
+        let refused = roots
+            .capture_package_call(&target, &[&tree], 4)
+            .expect_err("a source over the byte bound");
+        let named = refused
+            .context()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(named["path"], "index.ts");
+        assert_eq!(named["source_bytes"], source.len().to_string());
+        assert_eq!(named["source_bytes_max"], "4");
 
         fs::remove_file(&manifest)?;
         let outside = tree.join("other.json");
@@ -1318,6 +1436,110 @@ mod tests {
             assert_eq!(file.path().as_str(), "src/lib.rs");
             assert_eq!(file.origin(), &folder.origin);
         }
+        Ok(())
+    }
+
+    /// An environment shared through a link answers by the written and by the real folder,
+    /// and the next read follows the link to another environment.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_environment_answers_by_its_real_folder() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        const SITE: &str = "lib/python3.12/site-packages";
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let (first, second) = (base.join("first"), base.join("second"));
+        for environment in [&first, &second] {
+            let site = environment.join(SITE);
+            std::fs::create_dir_all(site.join("greeting"))?;
+            std::fs::create_dir_all(site.join("greeting-1.0.0.dist-info"))?;
+            std::fs::write(site.join("greeting/__init__.py"), "")?;
+            std::fs::write(
+                site.join("greeting-1.0.0.dist-info/RECORD"),
+                "greeting/__init__.py,,\n",
+            )?;
+        }
+        let root = base.join("worktree");
+        std::fs::create_dir(&root)?;
+        std::fs::write(
+            root.join("pyproject.toml"),
+            "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting']\n",
+        )?;
+        std::fs::write(
+            root.join("uv.lock"),
+            "version = 1\n[[package]]\nname = 'greeting'\nversion = '1.0.0'\n\
+             source = {registry = 'https://pypi.org/simple'}\n",
+        )?;
+        let link = root.join(".venv");
+        symlink(&first, &link)?;
+        let reads = crate::ReadService::build(
+            &root,
+            rift_index::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+            rift_protocol::configuration::HistoryConfiguration::default(),
+        )?;
+        let engines = EnginePool::new(&root, BTreeMap::new(), BTreeMap::new());
+        let module = ProjectPath::new("greeting/__init__.py")?;
+        let owner = |environment: &Path| -> Result<_, Box<dyn std::error::Error>> {
+            let uri = TreeRoot::new(&environment.join(SITE))?.document_uri(&module)?;
+            let roots = CalleeRoots::read(&reads, &engines);
+            Ok(match roots.address(&[&root], &uri)? {
+                Some(EngineAddress::Package(file)) if file.path() == &module => {
+                    Some(file.origin().clone())
+                }
+                _ => None,
+            })
+        };
+        let greeting = Some(rift_core::SourceLocation::Dependency {
+            package: identity("pypi", "greeting", "1.0.0"),
+        });
+        assert_eq!(owner(&link)?, greeting, "the written folder");
+        assert_eq!(owner(&first)?, greeting, "the real folder");
+        assert_eq!(owner(&second)?, None, "a folder no link leads to");
+        std::fs::remove_file(&link)?;
+        symlink(&second, &link)?;
+        assert_eq!(owner(&link)?, greeting, "the written folder, linked anew");
+        assert_eq!(owner(&second)?, greeting, "the new real folder");
+        assert_eq!(owner(&first)?, None, "the folder it led to before");
+        Ok(())
+    }
+
+    /// An engine that resolves links names the project's own environment by the real path
+    /// although the project was opened through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_opened_through_a_link_names_its_environment_by_the_real_folder() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let site = base.join("project/.venv/lib/python3.12/site-packages");
+        std::fs::create_dir_all(&site)?;
+        std::os::unix::fs::symlink(base.join("project"), base.join("opened"))?;
+        let import_root = |environment: &str, root: &str| {
+            installed(
+                identity("pypi", "greeting", "1.0.0"),
+                InstallLocation::ImportRoot {
+                    site_packages: base.join(environment).join("lib/python3.12/site-packages"),
+                    root: root.to_owned(),
+                },
+            )
+        };
+        let folders = [
+            import_root("opened/.venv", "greeting"),
+            import_root("opened/.venv", "../escape"),
+            import_root("absent/.venv", "greeting"),
+        ];
+        assert_eq!(
+            spelled(&linked_import_roots(folders.iter())),
+            [(
+                TreeRoot::new(&site.join("greeting"))?
+                    .root_uri()?
+                    .as_str()
+                    .to_owned(),
+                "pypi/greeting@1.0.0".to_owned()
+            )]
+        );
         Ok(())
     }
 

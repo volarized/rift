@@ -283,15 +283,13 @@ Engine selection belongs to each [language identity](/docs/developer/configurati
 Several identities can share one named process. Available facts depend on the syntax provider and
 engine selected for that language.
 
-For local Java and Kotlin analysis, run `rift-collect static` to record the source positions
-of calls, references, and imports. To resolve their targets, run the
-[JVM compiler collector](/docs/developer/implementation#jvm-compiler-collection) with
-`rift-collect collect`. It uses the Java compiler API and Kotlin K2 in a separate JVM with the
-supplied sources and build classpath.
+For Java and Kotlin, Rift reads the declarations in `.java`, `.kt`, and `.kts` files, and
+[search](/docs/mcp#tool-search) finds classes, methods, and functions by name.
 
-For JavaScript and TypeScript, run the Node.js collector with `rift-collect collect`. It uses
-the TypeScript checker to record calls and identify declarations in the same file as
-possible targets.
+For JavaScript and TypeScript, static analysis connects calls, references, and imports between the
+files of a project. A configured
+[language server](/docs/developer/configuration#languages-and-lsp) can add what static analysis
+cannot resolve.
 
 ## Index
 

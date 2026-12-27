@@ -20,6 +20,7 @@ use rift_protocol::{
 use rift_provider::traversal::{self, FlowEnd, FlowWalk, FlowWalkLimits, WalkStep};
 
 use super::ReadService;
+use crate::file_lines::FileLines;
 
 impl ReadService {
     /// Reads the symbol addresses reachable from the start through published and supplied
@@ -123,13 +124,14 @@ impl ReadService {
         } else {
             (Vec::new(), 0)
         };
+        let mut lines = FileLines::default();
         let flows = walked
             .flows
             .iter()
             .map(|steps| CandidateFlow {
                 steps: steps
                     .iter()
-                    .map(|step| flow_step(self.index(), &evidence, step))
+                    .map(|step| flow_step(self.index(), &evidence, step, &mut lines))
                     .collect(),
             })
             .collect();
@@ -365,7 +367,7 @@ fn endpoint_error(
         let closest = super::symbol::closest_symbols(
             symbol,
             super::symbol::ClosestScope::Module,
-            view.objects().map(|(id, _)| id),
+            view.established_identities(),
         );
         if !closest.is_empty() {
             detail.push_str(". Closest:");
@@ -461,6 +463,7 @@ fn flow_step(
     index: &rift_index::WorkspaceIndex,
     evidence: &OccurrenceFlowEvidence<'_>,
     step: &WalkStep,
+    lines: &mut FileLines,
 ) -> CandidateFlowStep {
     let choices = evidence.choices(&step.visit);
     let source = step
@@ -468,7 +471,7 @@ fn flow_step(
         .scope
         .clone()
         .or_else(|| step.visit.source.clone());
-    let (path, line) = place(index, step.visit.source.as_ref().or(source.as_ref()));
+    let (path, line) = place(index, step.visit.source.as_ref().or(source.as_ref()), lines);
     CandidateFlowStep {
         symbol: step.visit.symbol.clone(),
         kind: step.kind.clone(),
@@ -489,6 +492,7 @@ fn flow_step(
 fn place(
     index: &rift_index::WorkspaceIndex,
     source: Option<&rift_protocol::identity::SourceAddress>,
+    lines: &mut FileLines,
 ) -> (Option<rift_protocol::read::ProjectPath>, Option<u64>) {
     use rift_protocol::identity::{SourceNamespace, SourceTarget};
     let Some(source) = source.filter(|source| source.namespace() == SourceNamespace::Local) else {
@@ -501,7 +505,7 @@ fn place(
         .ok()
         .and_then(|path| index.file(&path))
         .zip(source.range())
-        .map(|(file, range)| rift_core::line::line_number_at(file.source(), range.start));
+        .map(|(file, range)| lines.line(path, file.source(), range.start));
     (Some(rift_protocol::read::ProjectPath(path.clone())), line)
 }
 

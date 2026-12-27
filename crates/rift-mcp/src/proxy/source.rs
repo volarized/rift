@@ -3,8 +3,8 @@
 use rift_protocol::identity::{SourceAddress, SourceNamespace};
 use rmcp::ErrorData;
 use rmcp::model::{
-    ClientRequest, ReadResourceRequest, ReadResourceRequestParams, ReadResourceResponse,
-    ResourceContents, ServerResult,
+    ClientRequest, GetExtensions as _, ReadResourceRequest, ReadResourceRequestParams,
+    ReadResourceResponse, ResourceContents, ServerResult,
 };
 
 use super::RiftProxy;
@@ -24,19 +24,24 @@ impl RiftProxy {
                 return self.read_local_resource(request, address).await;
             }
         }
-        self.forward(
-            ClientRequest::ReadResourceRequest(ReadResourceRequest::new(request)),
-            |result| match result {
-                ServerResult::ReadResourceResult(result) => {
-                    Some(ReadResourceResponse::Complete(result))
-                }
-                ServerResult::InputRequiredResult(result) => {
-                    Some(ReadResourceResponse::InputRequired(result))
-                }
-                _ => None,
-            },
-        )
+        self.forward(self.resource_request(request), |result| match result {
+            ServerResult::ReadResourceResult(result) => {
+                Some(ReadResourceResponse::Complete(result))
+            }
+            ServerResult::InputRequiredResult(result) => {
+                Some(ReadResourceResponse::InputRequired(result))
+            }
+            _ => None,
+        })
         .await
+    }
+
+    /// The `resources/read` this proxy forwards, carrying the policy that selects from its
+    /// answer, so the server need not send what the policy drops.
+    fn resource_request(&self, request: ReadResourceRequestParams) -> ClientRequest {
+        let mut request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(request));
+        request.extensions_mut().insert(self.output);
+        request
     }
 
     pub(in crate::proxy) fn source_backend(

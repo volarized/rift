@@ -589,6 +589,11 @@ impl WorkspaceDatabase {
         self.name
     }
 
+    /// The database file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The pool bounds this database opened under.
     #[must_use]
     pub const fn pool(&self) -> DatabasePool {
@@ -1829,7 +1834,7 @@ mod tests {
                     connection.execute_batch(statement)?;
                 }
                 connection.execute_batch(
-                    "INSERT INTO lexical_files VALUES ('dropped', x'00');
+                    "INSERT INTO lexical_files VALUES ('dropped', x'00', '');
                      CREATE TABLE other_store(value TEXT);
                      INSERT INTO other_store VALUES ('kept');
                      CREATE INDEX other_store_index ON other_store(value);
@@ -1890,7 +1895,7 @@ mod tests {
         let count = |sql: &str| reader.query_row(sql, [], |row| row.get::<_, i64>(0));
         assert_eq!(
             count("SELECT count(*) FROM pragma_table_info('lexical_files')")?,
-            2,
+            3,
             "the rebuilt table holds the current columns"
         );
         assert_eq!(
@@ -1986,6 +1991,7 @@ mod tests {
         LexicalFileRecord::create()
             .project_path("committed".to_owned())
             .file_key(vec![0_u8; 4])
+            .lexical_context(String::new())
             .exec(&mut transaction)
             .await?;
         transaction.commit().await?;
@@ -2660,8 +2666,10 @@ mod tests {
             .shutdown(tokio::time::Instant::now() + HELD_POOL_READ_MAX)
             .await?;
         drop(first);
-        rusqlite::Connection::open(&path)?
-            .execute("INSERT INTO lexical_files VALUES ('kept.rs', x'00')", [])?;
+        rusqlite::Connection::open(&path)?.execute(
+            "INSERT INTO lexical_files VALUES ('kept.rs', x'00', '')",
+            [],
+        )?;
 
         let reopened = WorkspaceDatabase::open(&path, DatabaseName::Index, pool()).await?;
         reopened
@@ -2737,6 +2745,7 @@ mod tests {
         LexicalFileRecord::create()
             .project_path("held".to_owned())
             .file_key(vec![0_u8; 4])
+            .lexical_context(String::new())
             .exec(&mut transaction)
             .await?;
 
@@ -2982,6 +2991,7 @@ mod tests {
         LexicalFileRecord::create()
             .project_path("uncommitted".to_owned())
             .file_key(vec![0_u8; 4])
+            .lexical_context(String::new())
             .exec(&mut transaction)
             .await?;
         let reader_database = Arc::clone(&database);
@@ -3115,7 +3125,7 @@ mod tests {
     /// and one blob `payload` become in it.
     const fn scratch_table(name: DatabaseName) -> (&'static str, &'static str) {
         match name {
-            DatabaseName::Index => ("lexical_files", "'scratch-' || i, payload"),
+            DatabaseName::Index => ("lexical_files", "'scratch-' || i, payload, ''"),
         }
     }
 

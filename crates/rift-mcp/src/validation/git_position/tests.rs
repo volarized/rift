@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind};
 use rift_core::ProjectPath;
@@ -14,16 +15,16 @@ use rift_history::fixture::{commit_all, git, init};
 use rift_index::{ChangeSet, WorkspaceIndexLimits};
 
 use super::super::tests::{
-    initial_preparation_context, pinned_workspace, published_facts, stable_candidate,
-    with_read_context,
+    compare_with_head, initial_preparation_context, pinned_workspace, published_facts,
+    stable_candidate, with_read_context,
 };
 use super::super::{
     CaptureWorkspace, CapturedRebuild, IndexSupervisorContext, IndexValidation, PublishedWorkspace,
     RebuildOutcome, RebuildRequest, WatchRoots, WorkspaceCandidate, build_workspace_candidate,
-    capture_rebuild_with, prepare_initial_workspace, rebuild_workspace, report_watch_outcome,
-    run_index_supervisor_with, unwatched, workspace_capture,
+    capture_rebuild_with, prepare_commit_behind, prepare_initial_workspace, rebuild_workspace,
+    report_watch_outcome, run_index_supervisor_with, unwatched, workspace_capture,
 };
-use super::compare_commits;
+use super::{compare_commits, head_commit};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -752,5 +753,132 @@ fn a_linked_worktree_is_told_of_its_branch_alone() -> TestResult {
     assert!(receiver.try_recv().is_ok(), "the supervisor is woken");
     assert!(validation.locked_git().owed);
     assert_eq!(validation.observed_epoch(), 0);
+    Ok(())
+}
+
+/// The id of the commit the checkout at `root` stands on.
+fn head(root: &Path) -> TestResult<String> {
+    let (_, head) = head_commit(root).ok_or("HEAD names a commit")?;
+    Ok(head.commit_id())
+}
+
+/// Once a comparison read `HEAD`, the supervisor prepares it for the next one: after a commit
+/// of indexed files, after a commit made while another one is prepared, and after the checkout
+/// took a new base.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_supervisor_prepares_head_for_the_next_comparison() -> TestResult {
+    let directory = pinned_workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    init(&root);
+    fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
+    fs::write(root.join("other.rs"), "pub fn other() {}\n")?;
+    commit_all(&root, "add the sources");
+    fs::write(root.join("lib.rs"), "pub fn after() {}\n")?;
+    fs::write(root.join("other.rs"), "pub fn another() {}\n")?;
+    let (context, invalidations) = initial_preparation_context(&root)?;
+    let validation = Arc::clone(&context.validation);
+    let published = Arc::clone(&context.published);
+    let gate = context.lanes.gate.clone();
+    let roots = WatchRoots::resolve(&root)?;
+    let branch = root.join(".git/refs/heads/main");
+    let watcher = unwatched(&root, &validation)?;
+    let supervisor = tokio::spawn(run_index_supervisor_with(
+        watcher,
+        invalidations,
+        context,
+        workspace_capture(),
+    ));
+    until("the preparation publishes every file", async || {
+        let current = Arc::clone(&published.read().await.current);
+        current.preparation.is_none() && current.reads.workspace_index().file_count() > 0
+    })
+    .await?;
+    let reads = Arc::clone(&published.read().await.current.reads);
+    compare_with_head(&root, &reads)?;
+
+    // `other.rs` stays edited, so each preparation has a file to read.
+    git(&root, &["commit", "-q", "-m", "first", "lib.rs"]);
+    let first = head(&root)?;
+    assert!(reads.owes_commit(&first));
+    report_control_file(&roots, &validation, &branch);
+    until("a commit of indexed files is prepared", async || {
+        !reads.owes_commit(&first)
+    })
+    .await?;
+
+    // The preparation of the second commit gives way to this turn.
+    let turn = gate.turn(&root, gate.priority(&root), &validation.cancellation);
+    let turn = turn.await.ok_or("the gate grants a turn")?;
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    report_control_file(&roots, &validation, &branch);
+    until("the second commit is under preparation", async || {
+        reads.comparing().now_or_never().is_none()
+    })
+    .await?;
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "third"]);
+    let third = head(&root)?;
+    report_control_file(&roots, &validation, &branch);
+    until("the third commit is compared", async || {
+        validation.compared_commit().as_ref() == Some(&third)
+    })
+    .await?;
+    assert!(reads.owes_commit(&third));
+    drop(turn);
+    until(
+        "the third commit is prepared after the second",
+        async || !reads.owes_commit(&third),
+    )
+    .await?;
+
+    let found = published
+        .read()
+        .await
+        .current
+        .reads
+        .workspace_index_handle();
+    let folded = Arc::new(found.folded(&|| false)?);
+    validation.take_base(found, Arc::clone(&folded))?;
+    until("HEAD is prepared over the new base", async || {
+        let current = Arc::clone(&published.read().await.current);
+        Arc::ptr_eq(&current.reads.workspace_index_handle(), &folded)
+            && !current.reads.owes_commit(&third)
+    })
+    .await?;
+    validation.cancellation.cancel();
+    tokio::time::timeout(STEP_MAX, supervisor).await??;
+    Ok(())
+}
+
+/// `HEAD` moves on before its preparation reads it: the newer commit is prepared, and the
+/// supervisor is asked for no turn, for the event of that commit brings one.
+#[tokio::test]
+async fn a_commit_prepared_before_its_event_asks_for_no_turn() -> TestResult {
+    let directory = pinned_workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    init(&root);
+    fs::write(root.join("lib.rs"), "pub fn before() {}\n")?;
+    commit_all(&root, "add the source");
+    fs::write(root.join("lib.rs"), "pub fn after() {}\n")?;
+    let (context, _invalidations) = initial_preparation_context(&root)?;
+    prepare_initial_workspace(&context).await?;
+    let reads = Arc::clone(&current(&context).await.reads);
+    compare_with_head(&root, &reads)?;
+
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "second"]);
+    let second = head(&root)?;
+    context.validation.observe_git_control()?;
+    compare_commits(&context).await?;
+    assert_eq!(context.validation.compared_commit(), Some(second.clone()));
+    git(&root, &["commit", "-q", "--allow-empty", "-m", "third"]);
+    let third = head(&root)?;
+    let preparing = prepare_commit_behind(&context).await;
+    let preparing = preparing.ok_or("the second commit is owed")?;
+    tokio::time::timeout(STEP_MAX, preparing).await??;
+    assert!(!reads.owes_commit(&third), "the commit HEAD names is held");
+    assert!(reads.owes_commit(&second));
+    assert!(
+        !context.validation.locked_git().owed,
+        "no turn is asked for"
+    );
     Ok(())
 }

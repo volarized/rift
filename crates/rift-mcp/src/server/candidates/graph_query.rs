@@ -1,13 +1,14 @@
 //! Graph query execution and retention under the captured workspace owners.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::query::{
-    QueryAnswer, QueryConfiguration, QueryParams, QueryReadResult, QueryResult,
+    QUERY_MAX_RESULTS, QueryAnswer, QueryConfiguration, QueryParams, QueryReadResult, QueryResult,
 };
-use rift_protocol::read::{Pagination, ReadWarning, SearchResult};
+use rift_protocol::read::{Pagination, ReadWarning, SearchHit, SearchHitTarget, SearchResult};
 use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::{CapturedView, SymbolUnavailableReason};
 use rift_search::sparql::{
@@ -25,7 +26,10 @@ mod installed;
 mod inventory_tests;
 pub(crate) mod retrieval;
 
-use super::super::RequestDeadline;
+use super::super::{
+    AttemptEnd, RequestDeadline, StoreRead, moving_tree_failure, note_later_comparison,
+    noting_moved_tree, refuse_moved_tree, tree_ended_attempt,
+};
 use edges::AcquiredAdjacency;
 pub(crate) use edges::EngineInventoryCache;
 
@@ -56,8 +60,31 @@ fn has_project_edge(
     reads: &rift_server::ReadService,
     address: &rift_protocol::identity::SymbolAddress,
 ) -> Result<bool, RiftError> {
-    let edges = reads.edges()?;
-    Ok(!edges.incoming(address).is_empty() || !edges.outgoing(address).is_empty())
+    use rift_protocol::read::TraversalDirection;
+    for direction in [TraversalDirection::Out, TraversalDirection::In] {
+        if !reads.edges_at(address, direction)?.list().is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What `query` reads beside the published tree. A query whose searches all match a
+/// `pattern` reads file text alone.
+fn store_read(query: &GraphQuery) -> StoreRead {
+    let searches = query.retrieval_requests();
+    if query.history_selection().is_some() {
+        StoreRead::History
+    } else if searches.is_empty() {
+        StoreRead::Unread
+    } else if searches
+        .iter()
+        .all(|search| search.request.pattern.is_some())
+    {
+        StoreRead::Text
+    } else {
+        StoreRead::Rows
+    }
 }
 
 /// What the dependencies answered for the addresses the project does not declare.
@@ -70,14 +97,6 @@ struct ReleasedCandidates {
     >,
     /// The refusal of a query no address of which resolves.
     refusal: Option<ToolFailure>,
-}
-
-struct QueryGuard(QueryCancellation);
-
-impl Drop for QueryGuard {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
 }
 
 impl RiftMcp {
@@ -237,30 +256,23 @@ impl RiftMcp {
     > {
         let text = params.query.clone();
         let released = !params.context.is_local();
-        let (addresses, history) = tokio::time::timeout_at(
+        let (parsed, addresses, read) = tokio::time::timeout_at(
             deadline.at(),
             self.lanes.read.run("graph query parse", move || {
-                let history = GraphQuery::parse(&text, &limits)?
-                    .history_selection()
-                    .is_some();
-                Ok((GraphQuery::symbol_addresses(&text, &limits)?, history))
+                let query = GraphQuery::parse(&text, &limits)?;
+                let read = store_read(&query);
+                let addresses = GraphQuery::symbol_addresses(&text, &limits)?;
+                Ok((query, addresses, read))
             }),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
         .map_err(read_failure)?;
-        let resolved = self.graph_workspace(params, history, deadline).await?;
-        if released && history {
-            return Ok(Err(SearchUnavailable::Unavailable {
-                reason: SymbolUnavailableReason::NoResultsFound,
-                view: None,
-                warnings: vec![rift_protocol::read::ReadWarning::GlobalPageWarning {
-                    warning_code: rift_protocol::read::GlobalPageWarningCode::FeatureUnavailable,
-                    detail: Some(
-                        "history for released packages and runtimes is unavailable".to_owned(),
-                    ),
-                }],
-            }));
+        let resolved = self.graph_workspace(params, read, deadline).await?;
+        if released && read == StoreRead::History {
+            return Err(read_failure(not_served(
+                "history of released packages and runtimes",
+            )));
         }
 
         if let Some(requested) = &params.revision
@@ -273,6 +285,9 @@ impl RiftMcp {
                 .is_err()
         {
             return Ok(Err(unavailable(SymbolUnavailableReason::Selection)));
+        }
+        if addresses.is_empty() {
+            return Ok(Ok((resolved, vec![parsed.with_default_context(context)])));
         }
         let ReleasedCandidates {
             owners: released,
@@ -305,7 +320,7 @@ impl RiftMcp {
                         .contributions()
                         .map(|row| row.identity().owner().clone())
                         .collect::<std::collections::BTreeSet<_>>();
-                    if has_project_edge(&reads, address)? {
+                    if !owners.contains(address) && has_project_edge(&reads, address)? {
                         owners.insert(address.clone());
                     }
                     owners.extend(released.get(address).into_iter().flatten().cloned());
@@ -333,35 +348,39 @@ impl RiftMcp {
     async fn graph_workspace(
         &self,
         params: &QueryParams,
-        history: bool,
+        read: StoreRead,
         deadline: RequestDeadline,
     ) -> Result<super::super::ResolvedWorkspace, ToolFailure> {
+        let files = crate::server::git_files(params.revision.as_ref());
+        if files.is_none() {
+            note_later_comparison();
+        }
         let resolved = self
-            .published_workspace(
-                super::super::wire::ErrorPhase::Read,
-                deadline,
-                crate::server::HistoryRead::of(history),
-            )
+            .published_workspace(super::super::wire::ErrorPhase::Read, deadline, read)
             .await?;
         let mut resolved = self.with_known_dependency_context(resolved, deadline).await;
-        if let Some(revision) = params
-            .revision
-            .as_ref()
-            .and_then(rift_protocol::revision::Revision::git_revision)
-        {
+        if let Some(files) = files {
             let reads = self
                 .source_state_snapshot(
                     &resolved,
-                    rift_server::SourceStateSelection {
-                        revision: Some(revision),
-                        cached: false,
-                        submodule: None,
-                    },
+                    files,
+                    // The searches of the query read the same snapshot.
+                    rift_index::SnapshotDocumentation::Collected,
                 )
                 .await?;
             resolved.published = Arc::new(resolved.published.at_reads(reads));
             resolved.stale = None;
             resolved.current_tree_refusal = None;
+        }
+        // The wait for the dependency context can return another publication, so the store is
+        // attached to the reads this query keeps.
+        if read == StoreRead::History
+            && let Some(history) = &self.history
+        {
+            resolved
+                .published
+                .reads
+                .attach_history_store(history.stored());
         }
         Ok(resolved)
     }
@@ -374,26 +393,60 @@ impl RiftMcp {
         self.graph_query_in_context(params, None).await
     }
 
+    /// Answers one query from one publication, and starts it over on the newer one when the
+    /// tree moved under one of its reads, until the deadline of the request.
+    ///
+    /// Each attempt waits for a publication that holds the tree, so one follows another only
+    /// after a further edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of the answer, and `read_unavailable` when the tree kept moving
+    /// until the deadline.
     pub(in crate::server) async fn graph_query_in_context(
         &self,
-        mut params: QueryParams,
+        params: QueryParams,
         context: Option<rift_protocol::context::ReadContext>,
     ) -> Result<Json<QueryOutput>, ToolFailure> {
         accept_query_page(&params)?;
         let deadline = self.request_deadline().await;
+        let mut reread_until = deadline.halfway();
+        loop {
+            let attempt = self.graph_query_attempt(params.clone(), context.as_ref(), deadline);
+            let (answer, end) = noting_moved_tree(reread_until, Box::pin(attempt)).await;
+            match end {
+                AttemptEnd::Answered => return answer,
+                AttemptEnd::TreeMoved => {}
+                AttemptEnd::DependencyMoved => reread_until = None,
+            }
+            if deadline.is_spent() {
+                return Err(moving_tree_failure("search"));
+            }
+            rift_tracing::debug!(
+                component = "read",
+                operation = "read.query",
+                ?end,
+                "files moved during a query, which starts over"
+            );
+        }
+    }
+
+    /// The body of [`Self::graph_query_in_context`], over one publication.
+    async fn graph_query_attempt(
+        &self,
+        mut params: QueryParams,
+        context: Option<&rift_protocol::context::ReadContext>,
+        deadline: RequestDeadline,
+    ) -> Result<Json<QueryOutput>, ToolFailure> {
         let limits = GraphLimits::default();
-        let (resolved, queries) = match Box::pin(self.resolved_graph_queries(
-            &params,
-            context.as_ref(),
-            limits,
-            deadline,
-        ))
+        let (resolved, queries) = match Box::pin(
+            self.resolved_graph_queries(&params, context, limits, deadline),
+        )
         .await?
         {
             Ok(selected) => selected,
             Err(reason) => return Ok(Json(QueryReadResult::Unavailable(reason).into())),
         };
-        let paging = (params.page, params.max_results, params.include.clone());
         let Some(query) = queries.first() else {
             return Ok(Json(
                 QueryReadResult::Unavailable(unavailable(SymbolUnavailableReason::NoResultsFound))
@@ -422,10 +475,16 @@ impl RiftMcp {
             .map(|query| query.with_default_scope(&search_configuration.default_scope))
             .collect::<Vec<_>>();
         let query = &queries[0];
+        // Each read of the staged files names a tree of its own, so a later page finds the
+        // answer of its first page under what the request names.
+        let staged = params
+            .revision
+            .as_ref()
+            .filter(|_| resolved.published.reads.serves_staged());
         let key = query_key(
             query,
             params.language,
-            &revision,
+            staged.unwrap_or(&revision),
             resolved.published.epoch,
             &params.context,
         )
@@ -436,48 +495,97 @@ impl RiftMcp {
             .search_configuration()
             .query;
         let limits = limits.with_resolutions_max(configuration.resolutions);
-        if params.revision.as_ref() == Some(&revision)
+        let continues = params.page > 1;
+        let named = params.revision.as_ref() == Some(&revision)
             && query
                 .retrieval_requests()
                 .iter()
-                .all(|selection| selection.context.is_none())
-            && let Some(output) = self
+                .all(|selection| selection.context.is_none());
+        if continues || named {
+            let paging = (params.page, params.max_results, params.include.clone());
+            let kept = self
                 .retained_query_page(
                     key.clone(),
-                    paging.clone(),
+                    paging,
                     revision.clone(),
                     configuration,
                     deadline,
                 )
-                .await?
-        {
-            return Ok(output);
-        }
-        let graphs =
-            match Box::pin(self.prepare_graphs(&resolved, queries, limits, deadline, &params))
-                .await?
-            {
-                Ok(graphs) => graphs,
-                Err(reason) => return Ok(Json(QueryReadResult::Unavailable(reason).into())),
-            };
-        let views = Arc::clone(&self.local_views);
-        let cancellation = QueryCancellation::new();
-        let _guard = QueryGuard(cancellation.clone());
-        tokio::time::timeout_at(
-            deadline.at(),
-            self.lanes.read.run("graph query", move || {
-                AcquiredGraph::evaluate(graphs, deadline, &cancellation, &views, paging, key)
-            }),
-        )
-        .await
-        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
-        .map(|mut output| {
-            if let QueryReadResult::Results(answer) = &mut output.result {
-                answer.revision = Some(revision);
+                .await?;
+            if let Some(output) = kept {
+                return Ok(output);
             }
-            Json(output)
-        })
-        .map_err(read_failure)
+        }
+        let answer =
+            Box::pin(self.evaluate_queries(&resolved, queries, limits, deadline, &params, key))
+                .await;
+        let answered = answer
+            .as_ref()
+            .is_ok_and(|output| !matches!(output.result, QueryReadResult::Unavailable(_)));
+        if !answered {
+            self.note_tree_moved_under(&resolved, deadline).await;
+        }
+        let mut output = answer?;
+        if let QueryReadResult::Results(answer) = &mut output.result {
+            answer.revision = Some(revision);
+        }
+        Ok(Json(output))
+    }
+
+    /// Compares the tree with `resolved` after a read of it gave no answer. A file that moves
+    /// under a read fails it for a reason of that read; the comparison notes the move, and the
+    /// query starts over.
+    async fn note_tree_moved_under(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
+        deadline: RequestDeadline,
+    ) {
+        if resolved.stale.is_some() || deadline.is_spent() || tree_ended_attempt() {
+            return;
+        }
+        let compared = Box::pin(self.accept_unmoved_tree(resolved));
+        if let Ok(Err(error)) = tokio::time::timeout_at(deadline.at(), compared).await {
+            rift_tracing::debug!(
+                component = "read",
+                operation = "read.query",
+                %error,
+                "a read of a query failed, and the tree is not the one it read"
+            );
+        }
+    }
+
+    /// Reads what `queries` select from `resolved`, and evaluates them over it.
+    async fn evaluate_queries(
+        &self,
+        resolved: &super::super::ResolvedWorkspace,
+        queries: Vec<GraphQuery>,
+        limits: GraphLimits,
+        deadline: RequestDeadline,
+        params: &QueryParams,
+        key: QueryKey,
+    ) -> Result<QueryOutput, ToolFailure> {
+        let prepared = self.prepare_graphs(resolved, queries, limits, deadline, params);
+        let graphs = match Box::pin(prepared).await? {
+            Ok(graphs) => graphs,
+            Err(reason) => return Ok(QueryReadResult::Unavailable(reason).into()),
+        };
+        let paging = (params.page, params.max_results, params.include.clone());
+        let views = Arc::clone(&self.local_views);
+        let lists_few_hits = lists_few_hits(&graphs);
+        let evaluate = move |cancellation: &QueryCancellation| {
+            AcquiredGraph::evaluate(graphs, deadline, cancellation, &views, paging, key)
+        };
+        let answer = async {
+            if lists_few_hits {
+                self.lanes.run_short_query("search hits", evaluate).await
+            } else {
+                self.lanes.run_graph_query("graph query", evaluate).await
+            }
+        };
+        tokio::time::timeout_at(deadline.at(), Box::pin(answer))
+            .await
+            .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+            .map_err(read_failure)
     }
 
     async fn prepare_graphs(
@@ -508,9 +616,11 @@ impl RiftMcp {
         Ok(Ok(graphs))
     }
 
+    /// A page of the kept answer `key` names; `None` when none is kept. A later page reads
+    /// the answer its first page came from. A first page takes one only from its own epoch.
     async fn retained_query_page(
         &self,
-        key: Vec<u8>,
+        key: QueryKey,
         paging: (u64, u64, rift_protocol::query::QueryInclude),
         revision: rift_protocol::revision::Revision,
         configuration: QueryConfiguration,
@@ -520,13 +630,17 @@ impl RiftMcp {
         tokio::time::timeout_at(
             deadline.at(),
             self.lanes.read.run("retained query page", move || {
-                let Some((view, bytes)) = views.get().and_then(|views| views.query(&key)) else {
+                let Some((view, bytes)) = views.get().and_then(|views| views.query(&key.answer))
+                else {
                     return Ok(None);
                 };
-                let (answer, warnings, display): (QueryAnswer, Vec<ReadWarning>, QueryDisplay) =
+                let (epoch, answer, warnings, display): KeptAnswer =
                     serde_json::from_slice(&bytes).map_err(encoding_failure)?;
+                if paging.0 == 1 && epoch != key.epoch {
+                    return Ok(None);
+                }
                 let mut output = query_page(
-                    &view,
+                    Some(&view),
                     &answer,
                     QueryPageOptions {
                         include: paging.2,
@@ -583,7 +697,7 @@ impl RiftMcp {
         {
             Ok(Ok(exact)) => exact,
             Ok(Err(reason)) => return Ok(Err(reason)),
-            Err(error) if lacks_coverage(&error) => {
+            Err(error) if error.slug() == errors::server::search_coverage_unavailable::SLUG => {
                 return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
             }
             Err(error) => return Err(read_failure(error)),
@@ -592,9 +706,9 @@ impl RiftMcp {
             && selected.is_none()
             && needs_local_symbol_inventory(query, local_semantics)
         {
-            return Ok(Err(coverage_unavailable(vec![
-                ReadWarning::LocalSymbolInventoryUnavailable,
-            ])));
+            return Err(read_failure(not_served(
+                "a query over all local symbols ([search.query] local_symbol_inventory is false)",
+            )));
         }
         let mut acquired = match self
             .prepare_edges(
@@ -610,14 +724,18 @@ impl RiftMcp {
             Ok(acquired) => acquired,
             Err(reason) => return Ok(Err(reason)),
         };
+        let reads_current_tree = !resolved.published.serves_git_files();
+        // The searches take over the publication this query compared with the tree only where
+        // the comparison after them starts the query over for a tree that moved meanwhile.
+        let compared = reads_current_tree.then_some(resolved);
         let retrieved = match tokio::time::timeout_at(
             deadline.at(),
             // A search of its own deadline would outlast this one, and a request to the global
             // index that ends here leaves no failure for the next read.
-            Box::pin(
-                crate::server::LIST_DEADLINE
-                    .scope(deadline, self.prepare_retrievals(resolved, query, deadline)),
-            ),
+            Box::pin(crate::server::LIST_DEADLINE.scope(
+                deadline,
+                self.prepare_retrievals(resolved, compared, query, deadline),
+            )),
         )
         .await
         .map_err(|_| read_failure(deadline_failure(deadline.budget())))??
@@ -626,16 +744,12 @@ impl RiftMcp {
             Err(reason) => return Ok(Err(reason)),
         };
         if !retrieved.is_empty()
-            && resolved
-                .published
-                .reads
-                .served_revision()
-                .map_err(read_failure)?
-                .git_revision()
-                .is_none()
-            && !self.engine_tree_matches(&resolved.published).await?
+            && reads_current_tree
+            && !self
+                .searched_tree_matches(&resolved.published, deadline)
+                .await?
         {
-            return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
+            return Err(read_failure(refuse_moved_tree("search")));
         }
         if let Err(reason) = accept_acquired_publications(&acquired, exact.as_ref(), &retrieved) {
             return Ok(Err(unavailable(reason.reason())));
@@ -657,9 +771,27 @@ impl RiftMcp {
         }))
     }
 
+    /// Whether the tree still matches `published` once the searches of a query are done. A
+    /// query whose time ends before that is known took too long: the same query would again.
+    pub(super) async fn searched_tree_matches(
+        &self,
+        published: &Arc<super::super::PublishedWorkspace>,
+        deadline: RequestDeadline,
+    ) -> Result<bool, ToolFailure> {
+        let late = || read_failure(deadline_failure(deadline.budget()));
+        if deadline.is_spent() {
+            return Err(late());
+        }
+        let matches = Box::pin(self.engine_tree_matches(published));
+        tokio::time::timeout_at(deadline.at(), matches)
+            .await
+            .map_err(|_elapsed| late())?
+    }
+
     async fn prepare_retrievals(
         &self,
         resolved: &super::super::ResolvedWorkspace,
+        compared: Option<&super::super::ResolvedWorkspace>,
         query: &GraphQuery,
         deadline: RequestDeadline,
     ) -> Result<Result<Vec<AcquiredRetrieval>, SearchUnavailable>, ToolFailure> {
@@ -668,7 +800,8 @@ impl RiftMcp {
         let mut retrieved = Vec::new();
         let acquisition = FlowAcquisition::new(self, resolved, deadline);
         for selection in query.retrieval_requests() {
-            let (result, publication) = match Box::pin(self.query_retrieval(selection)).await? {
+            let retrieval = Box::pin(self.query_retrieval(selection, compared));
+            let (result, publication) = match retrieval.await? {
                 Ok(result) => result,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -712,13 +845,25 @@ impl RiftMcp {
         deadline: RequestDeadline,
         context: &rift_protocol::identity::SymbolNamespace,
     ) -> Result<Result<AcquiredAdjacency, SearchUnavailable>, ToolFailure> {
+        if selected.is_some() && query.names_local_graph() {
+            return Err(read_failure(not_served(
+                "a walk over edges in a query that selects its graph with FROM or GRAPH; leave out \
+                 that clause",
+            )));
+        }
         let acquire = async {
             if let Some(selected) = selected {
-                self.acquire_adjacency(resolved, selected, deadline, context)
+                let rows_stand = !query.is_exact();
+                self.acquire_adjacency(resolved, selected, rows_stand, deadline, context)
                     .await
             } else if let Some(required) = local_semantics {
                 Ok(Ok(self
-                    .acquire_semantic_inventory(resolved, required, deadline)
+                    .acquire_semantic_inventory(
+                        resolved,
+                        required,
+                        query.constant_names(),
+                        deadline,
+                    )
                     .await?))
             } else if query.symbol_selection().is_some()
                 || query.history_selection().is_some()
@@ -743,13 +888,41 @@ impl RiftMcp {
             Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => Err(self
                 .readiness_failure(super::super::wire::ErrorPhase::Read, deadline)
                 .await),
-            Ok(acquired) => Ok(acquired),
+            Ok(acquired) => acquired.map(Ok).map_err(read_failure),
             Err(error) if lacks_coverage(&error) => {
                 Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)))
             }
             Err(error) => Err(read_failure(error)),
         }
     }
+}
+
+/// Whether evaluating `graphs` only turns the few hits of one search into rows.
+fn lists_few_hits(graphs: &[(GraphQuery, AcquiredGraph)]) -> bool {
+    let [(query, graph)] = graphs else {
+        return false;
+    };
+    let hits = graph.retrieved.iter();
+    query.lists_hits() && few_separate_hits(hits.flat_map(|search| &search.result.results))
+}
+
+/// Whether `hits` are no more than one answer page holds rows, and no two describe the same
+/// symbol, as the declarations of an overloaded function do.
+///
+/// Every hit becomes facts first, whatever the query's own `LIMIT` is. Hits of one symbol
+/// share its facts, so each of them meets the values of all the others.
+fn few_separate_hits<'a>(hits: impl Iterator<Item = &'a SearchHit>) -> bool {
+    let mut symbols = HashSet::new();
+    (1..).zip(hits).all(|(count, hit)| {
+        let separate = match &hit.hit {
+            SearchHitTarget::Symbol { symbol } => symbol
+                .fqdn
+                .as_ref()
+                .is_none_or(|address| symbols.insert(address)),
+            _ => true,
+        };
+        separate && count <= QUERY_MAX_RESULTS
+    })
 }
 
 fn accept_query_page(params: &QueryParams) -> Result<(), ToolFailure> {
@@ -896,7 +1069,7 @@ fn selected_query_revision(
         _ => None,
     };
     let dependencies = resolved.published.reads.dependency_context();
-    if query.names_local_graph() || exact::selected_symbol(query).is_none() {
+    if query.names_local_graph() || query.selected_symbol().is_none() {
         // The release the workspace records is the one its served index already reads.
         let recorded = dependencies
             .select_release_origin(&owner, registry.as_ref(), None)
@@ -977,12 +1150,14 @@ fn project_retrievals(
     warnings: &mut Vec<ReadWarning>,
 ) -> Result<(), RiftError> {
     for (selection, entry) in query.retrieval_requests().iter().zip(retrieved) {
-        let Some(flows) = entry.flows.take() else {
+        if let Some(flows) = entry.flows.take() {
+            let flows = flows.finish(warnings);
+            dataset.insert_flows(selection, &flows)?;
+        } else {
             dataset.insert_retrieval(selection, &entry.result)?;
-            continue;
-        };
-        let flows = flows.finish(warnings);
-        dataset.insert_flows(selection, &flows)?;
+        }
+        // From here on the facts stand for the hits, and only the view of the result is read.
+        entry.result.results = Vec::new();
     }
     Ok(())
 }
@@ -1031,13 +1206,16 @@ fn project_semantic_inventory(
     deadline: RequestDeadline,
 ) -> Result<(), RiftError> {
     if required.symbols {
-        input.project_symbols(
-            reads,
-            rift_search::sparql::SymbolSelection::All,
-            dataset,
-            cancellation,
-            deadline.at().into_std(),
-        )?;
+        use rift_search::sparql::SymbolSelection;
+        let end = deadline.at().into_std();
+        if let Some(symbols) = acquired.named_symbols() {
+            for symbol in symbols {
+                let selection = SymbolSelection::Identified(symbol.as_str());
+                input.project_symbols(reads, selection, dataset, cancellation, end)?;
+            }
+        } else {
+            input.project_symbols(reads, SymbolSelection::All, dataset, cancellation, end)?;
+        }
     }
     acquired.project_captured_inventory(dataset, input, reads, cancellation, deadline)?;
     acquired.project_local(
@@ -1180,7 +1358,7 @@ impl AcquiredGraph {
         cancellation: &QueryCancellation,
         views: &std::sync::OnceLock<rift_server::LocalSymbolViews>,
         paging: (u64, u64, rift_protocol::query::QueryInclude),
-        key: Vec<u8>,
+        key: QueryKey,
     ) -> Result<QueryOutput, RiftError> {
         let (query, first) = &graphs[0];
         let query = query.clone();
@@ -1248,19 +1426,25 @@ impl AcquiredGraph {
             }
             project_retrievals(query, &mut retrieved, &mut dataset, &mut warnings)?;
             if query.names_local_graph() {
-                if selected.is_some() {
-                    return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
-                }
                 dataset.publish_local_graph();
             }
             extend_warnings(&mut all_warnings, warnings);
             all_acquired.push(acquired);
             all_retrieved.extend(retrieved);
         }
-        let answer = match evaluate_acquired_query(&dataset.build(), &query, cancellation)? {
+        let answer = match evaluate_acquired_query(
+            &dataset.build_cancellable(cancellation)?,
+            &query,
+            cancellation,
+        )? {
             Ok(answer) => answer,
             Err(reason) => return Ok(query_unavailable(reason).into()),
         };
+        let no_rows =
+            matches!(&answer, QueryAnswer::Bindings { bindings, .. } if bindings.is_empty());
+        if no_rows && all_acquired.iter().any(AcquiredAdjacency::left_out_steps) {
+            return Ok(query_unavailable(SymbolUnavailableReason::NoResultsFound).into());
+        }
         let views = views.get().ok_or_else(retention_failure)?;
         let retention = QueryRetention {
             key,
@@ -1268,7 +1452,6 @@ impl AcquiredGraph {
             configuration: &configuration,
             paging,
             warnings: all_warnings,
-            display: QueryDisplay::for_answer(&answer),
             acquired: &all_acquired,
             retrieved: &all_retrieved,
         };
@@ -1291,7 +1474,7 @@ fn local_graph(
     reads: &rift_server::ReadService,
     cancellation: &QueryCancellation,
 ) -> Result<rift_search::sparql::GraphDatasetBuilder, RiftError> {
-    let mut dataset = GraphDataset::builder(limits);
+    let mut dataset = GraphDataset::builder(limits).cancelled_by(cancellation);
     if query.reads_package_namespaces() {
         for namespace in reads.dependency_context().package_namespaces() {
             if cancellation.is_cancelled() {
@@ -1303,33 +1486,118 @@ fn local_graph(
     Ok(dataset)
 }
 
+/// Names one answer, and the epoch of the publication it is read from.
+///
+/// The epoch stands apart from the name: files the index leaves out move it too, and the
+/// later pages of an answer keep their first page's answer across such a move.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct QueryKey {
+    answer: Vec<u8>,
+    epoch: u64,
+    /// Whether the query orders its rows.
+    ordered: bool,
+}
+
+/// What a kept answer holds for its pages, with the epoch it was read at.
+type KeptAnswer = (u64, QueryAnswer, Vec<ReadWarning>, QueryDisplay);
+
+/// Most kept answers one evaluation is compared with before it is stored.
+const COMPARISONS_MAX: usize = 8;
+
 struct QueryRetention<'answer> {
-    key: Vec<u8>,
+    key: QueryKey,
     answer: &'answer QueryAnswer,
     configuration: &'answer QueryConfiguration,
     paging: (u64, u64, rift_protocol::query::QueryInclude),
     warnings: Vec<ReadWarning>,
-    display: QueryDisplay,
     acquired: &'answer [AcquiredAdjacency],
     retrieved: &'answer [AcquiredRetrieval],
 }
 
 impl QueryRetention<'_> {
+    /// Keeps the answer for its later pages and answers the page asked for.
+    ///
+    /// For a query without an order, a kept answer with the same rows keeps the order it has:
+    /// another reader may be between two of its pages. An ordered query and an answer of one
+    /// page always answer anew. The two are compared outside the lock, so that a large answer
+    /// holds up no other reader; when another reader stored one meanwhile, that one is
+    /// compared, at most [`COMPARISONS_MAX`] times in all.
+    ///
+    /// A later page is asked here only when the answer of its first page is not kept. It is
+    /// answered by [`unkept_page`], and nothing is kept: the pages after it must not continue
+    /// an answer whose first page nobody read.
     fn store(
         self,
         views: &rift_server::LocalSymbolViews,
         input: rift_server::LocalSymbolViewInput,
         cancellation: &QueryCancellation,
     ) -> Result<QueryOutput, RiftError> {
-        let bytes = serde_json::to_vec(&(self.answer, &self.warnings, &self.display))
-            .map_err(encoding_failure)?;
+        static STORING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        if self.paging.0 > 1 {
+            let display = QueryDisplay::for_answer(self.answer);
+            return unkept_page(self.answer, self.page_options(display));
+        }
+        let rows = match self.answer {
+            QueryAnswer::Bindings { bindings, .. } => bindings.len(),
+            QueryAnswer::Graph { triples } => triples.len(),
+            QueryAnswer::Boolean { .. } => 1,
+        };
+        let paged = u64::try_from(rows).unwrap_or(u64::MAX) > self.paging.1;
+        let compares = paged && !self.key.ordered;
+        let mut held = compares.then(|| views.query(&self.key.answer)).flatten();
+        let mut comparisons = 1;
+        loop {
+            let alike = match &held {
+                Some((view, bytes)) => {
+                    let kept: KeptAnswer =
+                        serde_json::from_slice(bytes).map_err(encoding_failure)?;
+                    (sorted_rows(&kept.1)? == sorted_rows(self.answer)?).then_some((view, kept))
+                }
+                None => None,
+            };
+            if let Some((view, (epoch, older, warnings, display))) = &alike
+                && *epoch == self.key.epoch
+                && *warnings == self.warnings
+            {
+                return query_page(Some(view), older, self.page_options(display.clone()));
+            }
+            let answer = alike
+                .as_ref()
+                .map_or(self.answer, |(_, (_, older, ..))| older);
+            let display = QueryDisplay::for_answer(answer);
+            let kept = (self.key.epoch, answer, &self.warnings, &display);
+            let bytes = serde_json::to_vec(&kept).map_err(encoding_failure)?;
+            let storing = STORING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = views.query(&self.key.answer);
+            let same = match (&held, &now) {
+                (Some((_, before)), Some((_, stored))) => Arc::ptr_eq(before, stored),
+                (_, stored) => stored.is_none(),
+            };
+            if same || !compares || comparisons == COMPARISONS_MAX {
+                return self.capture(views, input, (answer, bytes, display), cancellation);
+            }
+            drop(storing);
+            held = now;
+            comparisons += 1;
+        }
+    }
+
+    fn capture(
+        &self,
+        views: &rift_server::LocalSymbolViews,
+        input: rift_server::LocalSymbolViewInput,
+        (answer, bytes, display): (&QueryAnswer, Vec<u8>, QueryDisplay),
+        cancellation: &QueryCancellation,
+    ) -> Result<QueryOutput, RiftError> {
         let expires = self
             .provider_views()
             .map(crate::proxy::captured_expiry)
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .min();
-        let input = input.with_query(self.key.clone(), bytes, expires);
+        let input = input.with_query(self.key.answer.clone(), bytes, expires);
         let mut response = None;
         let limits = rift_server::RetainedViewLimits::from(self.configuration);
         views.capture_with(input, limits, |view| {
@@ -1341,21 +1609,21 @@ impl QueryRetention<'_> {
             if cancellation.is_cancelled() {
                 return errors::search::query_cancelled().fail();
             }
-            response = Some(query_page(
-                &view,
-                self.answer,
-                QueryPageOptions {
-                    include: self.paging.2,
-                    configuration: self.configuration,
-                    page: self.paging.0,
-                    max_results: self.paging.1,
-                    warnings: self.warnings,
-                    display: self.display,
-                },
-            )?);
+            response = Some(query_page(Some(&view), answer, self.page_options(display))?);
             Ok(true)
         })?;
         response.ok_or_else(retention_failure)
+    }
+
+    fn page_options(&self, display: QueryDisplay) -> QueryPageOptions<'_> {
+        QueryPageOptions {
+            include: self.paging.2.clone(),
+            configuration: self.configuration,
+            page: self.paging.0,
+            max_results: self.paging.1,
+            warnings: self.warnings.clone(),
+            display,
+        }
     }
 
     fn provider_views(&self) -> impl Iterator<Item = &CapturedView> {
@@ -1370,29 +1638,47 @@ impl QueryRetention<'_> {
     }
 }
 
+/// The rows of `answer` in one order, whichever order the evaluation gave them.
+fn sorted_rows(answer: &QueryAnswer) -> Result<Vec<String>, RiftError> {
+    let rows: Result<Vec<_>, _> = match answer {
+        QueryAnswer::Bindings { bindings, .. } => {
+            bindings.iter().map(serde_json::to_string).collect()
+        }
+        QueryAnswer::Graph { triples } => triples.iter().map(serde_json::to_string).collect(),
+        QueryAnswer::Boolean { value } => Ok(vec![value.to_string()]),
+    };
+    let mut rows = rows.map_err(encoding_failure)?;
+    rows.sort_unstable();
+    Ok(rows)
+}
+
 fn query_key(
     query: &GraphQuery,
     language: rift_protocol::query::QueryLanguage,
     revision: &rift_protocol::revision::Revision,
     epoch: u64,
     context: &rift_protocol::identity::SymbolNamespace,
-) -> Result<Vec<u8>, RiftError> {
+) -> Result<QueryKey, RiftError> {
     let selected = query
         .retrieval_requests()
         .iter()
-        .map(|selection| &selection.request)
+        .map(|selection| (&selection.request, selection.context.as_ref()))
         .collect::<Vec<_>>();
-    // Publication movement invalidates dependency and configuration selections even
-    // when a git commit remains the served revision.
-    serde_json::to_vec(&(
-        query.normalized_text(),
+    let answer = serde_json::to_vec(&(
+        query.normalized_text()?,
         language,
         revision,
-        epoch,
         selected,
         context,
     ))
-    .map_err(encoding_failure)
+    .map_err(encoding_failure)?;
+    // Publication movement invalidates dependency and configuration selections even
+    // when a git commit remains the served revision.
+    Ok(QueryKey {
+        answer,
+        epoch,
+        ordered: query.is_ordered(),
+    })
 }
 
 fn evaluate_acquired_query(
@@ -1410,7 +1696,7 @@ fn evaluate_acquired_query(
 
 /// Selects one fixed-size answer page within the accepted response byte bound.
 pub(crate) fn query_page(
-    view: &CapturedView,
+    view: Option<&CapturedView>,
     answer: &QueryAnswer,
     options: QueryPageOptions<'_>,
 ) -> Result<QueryOutput, RiftError> {
@@ -1454,7 +1740,7 @@ pub(crate) fn query_page(
         QueryReadResult::Results(Box::new(QueryResult {
             context: None,
             answer,
-            view: Some(view.clone()),
+            view: view.cloned(),
             revision: None,
             pagination: paged.then_some(pagination),
             warnings: options.warnings,
@@ -1466,7 +1752,7 @@ pub(crate) fn query_page(
     crate::proxy::encode_bounded(&output, maximum).map_err(|_| page_failure())?;
     Ok(output)
 }
-fn deadline_failure(budget: std::time::Duration) -> RiftError {
+pub(super) fn deadline_failure(budget: std::time::Duration) -> RiftError {
     errors::search::query_deadline_exceeded()
         .timeout_ms(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
         .error()
@@ -1482,12 +1768,60 @@ fn page_failure() -> RiftError {
         .violation("one query row exceeds the accepted page limit; select fewer or smaller fields")
         .error()
 }
+
+/// A later page of `answer`, evaluated because the answer of its first page is not kept.
+///
+/// A page past the last holds no row, so any evaluation answers it. So does a boolean, which
+/// has no pages.
+///
+/// # Errors
+/// Refuses a page with rows, see [`page_not_kept`].
+pub(crate) fn unkept_page(
+    answer: &QueryAnswer,
+    options: QueryPageOptions<'_>,
+) -> Result<QueryOutput, RiftError> {
+    let page = options.page;
+    let output = query_page(None, answer, options)?;
+    let without_rows = match &output.result {
+        QueryReadResult::Results(result) => result
+            .pagination
+            .as_ref()
+            .is_none_or(|pagination| pagination.page > pagination.pages),
+        QueryReadResult::Unavailable(_) => false,
+    };
+    if without_rows {
+        Ok(output)
+    } else {
+        Err(page_not_kept(page))
+    }
+}
+
+/// Refuses a later page whose first page's answer is no longer kept. Another evaluation
+/// gives the rows in another order, so its pages would repeat some rows and miss others.
+fn page_not_kept(page: u64) -> RiftError {
+    errors::server::read_invalid()
+        .field("page")
+        .violation(format!(
+            "page {page} continues the answer of page 1, which is not kept: files changed \
+             since, it expired, other answers took its place, or page 1 was not read; read page 1 \
+             again"
+        ))
+        .error()
+}
+
 fn retention_failure() -> RiftError {
     errors::server::read_unavailable()
         .operation("query retention")
         .detail("retained query material is unavailable; repeat the original query")
         .error()
 }
+/// Refuses a request whose cause is known, by the capability that is off or not supported.
+fn not_served(capability: impl std::fmt::Display) -> RiftError {
+    errors::server::read_unsupported()
+        .capability(capability)
+        .error()
+}
+
 fn lacks_coverage(error: &RiftError) -> bool {
     matches!(
         error.slug(),
@@ -1514,25 +1848,45 @@ fn query_unavailable(reason: SymbolUnavailableReason) -> QueryReadResult {
     QueryReadResult::Unavailable(unavailable(reason))
 }
 
-fn coverage_unavailable(warnings: Vec<ReadWarning>) -> SearchUnavailable {
-    let SearchUnavailable::Unavailable { reason, view, .. } =
-        unavailable(SymbolUnavailableReason::NoResultsFound);
-    SearchUnavailable::Unavailable {
-        reason,
-        view,
-        warnings,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rift_protocol::{identity::SymbolNamespace, query::QueryLanguage};
+    use rift_protocol::{identity::SymbolNamespace, query::QueryLanguage, read::PAGE_LIMIT_MAX};
     use serde_json::{Value, json};
+
+    #[test]
+    fn hits_of_one_symbol_or_past_a_page_are_not_few_separate_hits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let symbol = |name: &str| {
+            serde_json::from_value::<SearchHit>(json!({"hit": {"target": "symbol", "symbol": {
+                "fqdn": format!("rift://symbol/typescript/@scope/parser/sub#{name}"), "name": name,
+                "kind": "function", "language": "typescript"
+            }}}))
+        };
+        let file =
+            serde_json::from_value::<SearchHit>(json!({"hit": {"target": "file", "size": 1}}))?;
+        let (one, other) = (symbol("one")?, symbol("other")?);
+        let page = usize::try_from(QUERY_MAX_RESULTS)?;
+
+        assert!(few_separate_hits([&one, &other, &file, &file].into_iter()));
+        assert!(!few_separate_hits([&one, &other, &one].into_iter()));
+        assert!(few_separate_hits(std::iter::repeat_n(&file, page)));
+        assert!(!few_separate_hits(std::iter::repeat_n(&file, page + 1)));
+        Ok(())
+    }
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
     pub(super) mod dependency_inventory;
+
+    /// The code a client reads for a registered failure.
+    fn wire_code(failure: &ToolFailure) -> Option<rift_protocol::error::ErrorCode> {
+        use crate::failure::WireFailure as _;
+        match failure {
+            ToolFailure::Registered(failure, phase) => Some(failure.wire_error(*phase).code),
+            ToolFailure::Router(_) => None,
+        }
+    }
 
     #[test]
     fn query_pages_project_requested_providers_before_counting_graph_rows() -> TestResult {
@@ -1579,7 +1933,7 @@ mod tests {
         for included in [false, true] {
             for page in [1, 2] {
                 let output = query_page(
-                    &view,
+                    Some(&view),
                     &answer,
                     QueryPageOptions {
                         include: included
@@ -1730,7 +2084,7 @@ mod tests {
             .published_workspace(
                 super::super::super::wire::ErrorPhase::Read,
                 deadline,
-                crate::server::HistoryRead::Skipped,
+                crate::server::StoreRead::Rows,
             )
             .await
             .map_err(|failure| format!("{failure:?}"))?;
@@ -1865,6 +2219,295 @@ mod tests {
         Ok(())
     }
 
+    /// The same rows keep the order another reader pages through, unless the query orders them:
+    /// a changed ranking answers in its new order. An answer of one page is always the new one.
+    #[tokio::test]
+    async fn an_ordered_query_answers_in_its_new_order() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let resolved = server
+            .published_workspace(
+                super::super::super::wire::ErrorPhase::Read,
+                server.request_deadline().await,
+                crate::server::StoreRead::Rows,
+            )
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+        let reads = &resolved.published.reads;
+        let revision = reads.served_revision()?;
+        let configuration = QueryConfiguration::default();
+        let answer = |names: [&str; 3]| QueryAnswer::Bindings {
+            variables: vec!["name".to_owned()],
+            bindings: names
+                .into_iter()
+                .map(|name| {
+                    let value = name.to_owned();
+                    let term = rift_protocol::query::RdfTerm::Iri { value };
+                    std::collections::BTreeMap::from([("name".to_owned(), term)])
+                })
+                .collect(),
+        };
+        let first = answer(["urn:a", "urn:b", "urn:c"]);
+        let later = answer(["urn:c", "urn:a", "urn:b"]);
+        for (order, max_results, kept) in [
+            ("", 2, true),
+            ("", 3, false),
+            ("ORDER BY DESC(COUNT(?caller))", 2, false),
+        ] {
+            let query = GraphQuery::parse(
+                &format!("SELECT ?name {{ ?caller :calls ?name }} GROUP BY ?name {order}"),
+                &GraphLimits::default(),
+            )?;
+            let views = rift_server::LocalSymbolViews::new([7; 32]);
+            let read = |answer: &QueryAnswer| -> TestResult<QueryAnswer> {
+                let retention = QueryRetention {
+                    key: query_key(
+                        &query,
+                        QueryLanguage::Sparql,
+                        &revision,
+                        resolved.published.epoch,
+                        &SymbolNamespace::Local,
+                    )?,
+                    answer,
+                    configuration: &configuration,
+                    paging: (
+                        1,
+                        max_results,
+                        rift_protocol::query::QueryInclude::default(),
+                    ),
+                    warnings: Vec::new(),
+                    acquired: &[],
+                    retrieved: &[],
+                };
+                let input = reads.local_search_view_input()?;
+                let output = retention.store(&views, input, &QueryCancellation::new())?;
+                match output.result {
+                    QueryReadResult::Results(result) => Ok(result.answer),
+                    other @ QueryReadResult::Unavailable(_) => {
+                        Err(format!("query result: {other:?}").into())
+                    }
+                }
+            };
+            read(&first)?;
+            let QueryAnswer::Bindings { bindings, .. } = read(&later)? else {
+                return Err("the rows of a SELECT".into());
+            };
+            let QueryAnswer::Bindings { bindings: rows, .. } = (if kept { &first } else { &later })
+            else {
+                return Err("the rows of a SELECT".into());
+            };
+            assert_eq!(bindings, rows[..bindings.len()], "{order} {max_results}");
+        }
+        Ok(())
+    }
+
+    /// The pages of one answer hold each of its rows once, whatever the form of the query and
+    /// without a revision in the request. After an edit a later page is refused.
+    #[tokio::test]
+    async fn the_pages_of_a_query_hold_every_row_once() -> TestResult {
+        const FUNCTIONS: usize = 40;
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='graph_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        let source = (0..FUNCTIONS)
+            .map(|position| format!("pub fn beacon_{position}() {{}}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        std::fs::write(directory.path().join("lib.rs"), &source)?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let read = |query: &str, page: u64| {
+            let request = QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
+                query: query.to_owned(),
+                page,
+                max_results: 7,
+                ..Default::default()
+            };
+            let server = server.clone();
+            async move {
+                let output = server
+                    .graph_query(request)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?
+                    .0;
+                let QueryReadResult::Results(answer) = output.result else {
+                    return Err(format!("query result: {:?}", output.result));
+                };
+                let rows: Vec<String> = match answer.answer {
+                    QueryAnswer::Bindings { bindings, .. } => {
+                        bindings.iter().map(|row| format!("{row:?}")).collect()
+                    }
+                    QueryAnswer::Graph { triples } => {
+                        triples.iter().map(|triple| format!("{triple:?}")).collect()
+                    }
+                    QueryAnswer::Boolean { .. } => Vec::new(),
+                };
+                let pagination = answer.pagination.ok_or("a paged answer")?;
+                Ok::<_, String>((rows, pagination))
+            }
+        };
+        let functions = "?symbol a :Symbol; :name ?name; :kind 'function'";
+        let forms = [
+            (format!("SELECT ?name {{ {functions} }}"), Some(FUNCTIONS)),
+            (format!("SELECT ?name {{ {functions} }} LIMIT 20"), Some(20)),
+            (
+                format!("SELECT ?name {{ {{ SELECT ?name {{ {functions} }} LIMIT 20 }} }}"),
+                Some(20),
+            ),
+            (
+                format!("CONSTRUCT {{ ?symbol :name ?name }} WHERE {{ {functions} }}"),
+                Some(FUNCTIONS),
+            ),
+            (format!("DESCRIBE ?symbol {{ {functions} }}"), None),
+        ];
+        for (query, expected) in &forms {
+            let (mut rows, pagination) = read(query, 1).await?;
+            for page in 2..=pagination.pages {
+                // Another reader asks the same query between two pages of this one. A LIMIT
+                // without an order can give that reader other rows.
+                if expected.is_some() && !query.contains("LIMIT") {
+                    let (first, _) = read(query, 1).await?;
+                    assert_eq!(first, rows[..first.len()], "{query}");
+                }
+                let (more, later) = read(query, page).await?;
+                assert_eq!(later.total, pagination.total, "{query}");
+                rows.extend(more);
+            }
+            let total = usize::try_from(pagination.total)?;
+            assert!(total >= expected.unwrap_or(FUNCTIONS), "{query}: {total}");
+            assert!(
+                expected.is_none_or(|expected| expected == total),
+                "{query}: {total}"
+            );
+            assert_eq!(rows.len(), total, "{query}");
+            let distinct = rows.iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(distinct.len(), total, "{query}: {rows:?}");
+        }
+        std::fs::write(
+            root.join("lib.rs"),
+            format!("{source}pub fn gamma() {{}}\n"),
+        )?;
+        server.validation.observe_whole_workspace()?;
+        let query = &forms[0].0;
+        let refused = read(query, 2).await.expect_err("the files changed");
+        assert!(refused.contains("read page 1 again"), "{refused}");
+        let moved = read(query, 1).await?.1.total;
+        assert_eq!(usize::try_from(moved)?, FUNCTIONS + 1);
+        Ok(())
+    }
+
+    /// A query at both structure bounds answers, and answers again from what was retained: no
+    /// thread its request passes needs more stack than it has.
+    #[tokio::test]
+    async fn a_query_at_the_structure_bounds_answers() -> TestResult {
+        use rift_search::sparql::{BRACKETS_MAX, OPERATORS_MAX};
+        let directory = tempfile::tempdir()?;
+        // An unoptimized build parses this text slowly.
+        crate::server::hermetic_workspace(
+            directory.path(),
+            "[server]\nreadiness_timeout = '2m'\n",
+        )?;
+        std::fs::write(directory.path().join("lib.py"), "def alpha():\n    pass\n")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let (open, close) = ("(".repeat(BRACKETS_MAX - 2), ")".repeat(BRACKETS_MAX - 2));
+        let chain = "+1".repeat(OPERATORS_MAX);
+        let mut params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
+            query: format!("SELECT ?x {{ BIND({open}1{chain}{close} AS ?x) }}"),
+            ..Default::default()
+        };
+        let sum = (OPERATORS_MAX + 1).to_string();
+        for _ in 0..2 {
+            let QueryReadResult::Results(answer) = server
+                .graph_query(params.clone())
+                .await
+                .map_err(|error| format!("{error:?}"))?
+                .0
+                .result
+            else {
+                return Err("query result".into());
+            };
+            assert!(
+                matches!(&answer.answer, QueryAnswer::Bindings { bindings, .. }
+                    if matches!(&bindings[0]["x"], rift_protocol::query::RdfTerm::Literal { value, .. } if *value == sum)),
+                "{:?}",
+                answer.answer
+            );
+            params.revision = answer.revision;
+        }
+        Ok(())
+    }
+
+    /// Every edit replaces the publication, and a search after it retains its answer. What
+    /// stays is the current publication and the whole index it may lie over.
+    #[tokio::test]
+    async fn searches_between_edits_hold_no_earlier_publication() -> TestResult {
+        const HELD_MAX: usize = 2;
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='graph_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(directory.path().join("lib.rs"), "pub fn first() {}\n")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let mut publications = Vec::new();
+        for edit in 1..=6 {
+            let functions = (0..=edit)
+                .map(|function| format!("pub fn held_{function}() {{}}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(root.join("lib.rs"), functions)?;
+            server.validation.observe_whole_workspace()?;
+            let output = server
+                .graph_query(QueryParams {
+                    context: SymbolNamespace::Local,
+                    query: "SELECT ?name { ?symbol a :Symbol; :name ?name; :kind 'function' }"
+                        .to_owned(),
+                    max_results: 1,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| format!("{error:?}"))?
+                .0;
+            let QueryReadResult::Results(answer) = output.result else {
+                return Err("query result".into());
+            };
+            assert_eq!(answer.pagination, Some(Pagination::new(1, 1, edit + 1)));
+            publications.push(Arc::downgrade(
+                &server.published_index().await.symbol_view()?,
+            ));
+        }
+        let held = || {
+            publications
+                .iter()
+                .filter(|publication| publication.strong_count() > 0)
+                .count()
+        };
+        // A background pass may still read the publication before the last one.
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while held() > HELD_MAX {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(), "{} publications are held", held());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn repeated_query_pages_do_not_exhaust_retained_views() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -1896,7 +2539,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn distinct_queries_past_the_view_bound_release_and_evaluate_again() -> TestResult {
+    async fn distinct_queries_past_the_view_bound_release_the_oldest_answer() -> TestResult {
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(
@@ -1954,12 +2597,12 @@ mod tests {
         let mut released = query(0);
         released.page = 2;
         released.revision = first.revision.clone();
-        let answer = read(released).await?;
-        assert_eq!(answer.pagination, Some(Pagination::new(2, 1, 2)));
+        let refused = read(released).await.expect_err("a released answer");
+        assert!(refused.contains("read page 1 again"), "{refused}");
         assert_eq!(
             evaluations(),
             1,
-            "a later page of a released view evaluates the query again"
+            "a released answer is evaluated again to tell a page past its last"
         );
         let mut retained = query(50);
         retained.page = 2;
@@ -1971,6 +2614,55 @@ mod tests {
             0,
             "a retained view still answers its later page"
         );
+        Ok(())
+    }
+
+    /// A page past the last is empty, also when nobody read page 1. It keeps no answer, so a
+    /// page with rows is still refused after it.
+    #[tokio::test]
+    async fn a_page_past_the_last_is_empty_without_a_kept_answer() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let read = |query: &str, page: u64| {
+            let server = server.clone();
+            let request = QueryParams {
+                context: rift_protocol::identity::SymbolNamespace::Local,
+                query: query.to_owned(),
+                max_results: 1,
+                page,
+                ..Default::default()
+            };
+            async move {
+                let output = server
+                    .graph_query(request)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?
+                    .0;
+                match output.result {
+                    QueryReadResult::Results(answer) => Ok::<_, String>(answer),
+                    QueryReadResult::Unavailable(unavailable) => Err(format!("{unavailable:?}")),
+                }
+            }
+        };
+        let rows = "SELECT ?value { VALUES ?value { 1 2 } } ORDER BY ?value";
+        let past = read(rows, 99).await?;
+        assert_eq!(past.pagination, Some(Pagination::new(99, 1, 2)));
+        assert!(
+            matches!(&past.answer, QueryAnswer::Bindings { bindings, .. } if bindings.is_empty()),
+            "{past:?}"
+        );
+        let refused = read(rows, 2).await.expect_err("page 1 was not read");
+        assert!(refused.contains("read page 1 again"), "{refused}");
+        read(rows, 1).await?;
+        let past = read(rows, 3).await?;
+        assert_eq!(past.pagination, Some(Pagination::new(3, 1, 2)));
+        let boolean = read("ASK { VALUES ?value { 1 } }", 2).await?;
+        assert_eq!(boolean.answer, QueryAnswer::Boolean { value: true });
+        assert_eq!(boolean.pagination, None);
         Ok(())
     }
 
@@ -2807,20 +3499,20 @@ mod tests {
         assert_eq!(row["end"]["value"], "29");
         assert_eq!(row["revision"]["value"], "pkg:cargo/demo@1.0.0");
 
-        let metadata = server.graph_query(QueryParams {
+        let Err(metadata) = server.graph_query(QueryParams {
             context: SymbolNamespace::registry_package("cargo", "crates.io", "demo")?,
             query: format!("SELECT ?kind {{ <{ROOT}> :calls ?target . ?syntax_element :of ?target; :index 0; :kind ?kind }}"),
             language: QueryLanguage::Sparql,
         ..Default::default()
-        }).await.map_err(|failure| format!("{failure:?}"))?.0.result;
+        }).await else {
+            return Err("the kind of a reached syntax element is not served".into());
+        };
+        assert_eq!(
+            wire_code(&metadata),
+            Some(rift_protocol::error::ErrorCode::CapabilityUnavailable)
+        );
         assert!(
-            matches!(
-                metadata,
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    ..
-                })
-            ),
+            format!("{metadata:?}").contains("kind or language of the syntax elements"),
             "{metadata:?}"
         );
         let requests = requests.lock().await;
@@ -3039,6 +3731,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_walk_in_a_query_with_from_is_refused_by_that_combination() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='graph_fixture'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        std::fs::write(
+            directory.path().join("lib.rs"),
+            "pub fn alpha() { beta(); }\npub fn beta() {}\n",
+        )?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let caller = static_endpoint(&server, "alpha").await?;
+        let Err(failure) = server
+            .graph_query(QueryParams {
+                query: format!(
+                    "SELECT ?target ?source FROM <urn:rift:graph:local> {{ \
+                     <{caller}> :calls ?target . \
+                     ?element :of ?target; :index 0; :source ?source }}"
+                ),
+                ..Default::default()
+            })
+            .await
+        else {
+            return Err("a walk beside FROM is not served".into());
+        };
+        assert_eq!(
+            wire_code(&failure),
+            Some(rift_protocol::error::ErrorCode::CapabilityUnavailable)
+        );
+        assert!(
+            format!("{failure:?}").contains("selects its graph with FROM"),
+            "{failure:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn graph_projects_only_manifest_package_links_and_keeps_symbols_local() -> TestResult {
         use rift_protocol::identity::SymbolAddress;
         use rift_protocol::query::RdfTerm;
@@ -3176,6 +3908,105 @@ pub fn beta() {}
             })
             .collect::<Vec<_>>();
         assert_eq!(positions, ["12", "19"]);
+        Ok(())
+    }
+
+    /// A server over one text file of `lines` lines, each one match of [`ROW_PATTERN`].
+    async fn server_over_rows(lines: usize) -> TestResult<(tempfile::TempDir, RiftMcp)> {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "")?;
+        std::fs::write(directory.path().join("rows.txt"), "x;\n".repeat(lines))?;
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        Ok((directory, server))
+    }
+
+    /// Matches each line of [`server_over_rows`] once.
+    const ROW_PATTERN: &str = "x;";
+
+    /// How many matches of [`ROW_PATTERN`] a query over `scope` finds.
+    async fn rows_found(server: &RiftMcp, scope: &str) -> TestResult<u64> {
+        let params = QueryParams {
+            context: rift_protocol::identity::SymbolNamespace::Local,
+            query: format!(
+                "SELECT ?start {{ SERVICE :search {{ ?hit :pattern '{ROW_PATTERN}'; \
+                 :scope '{scope}'; :target 'file'; :start ?start }} }}"
+            ),
+            max_results: 1,
+            ..Default::default()
+        };
+        let result = server
+            .graph_query(params)
+            .await
+            .map_err(|failure| format!("{failure:?}"))?
+            .0
+            .result;
+        let QueryReadResult::Results(result) = result else {
+            return Err(format!("expected rows, received {result:?}").into());
+        };
+        Ok(result.pagination.ok_or("bindings are paged")?.total)
+    }
+
+    /// A query finds every match of a pattern with more matches than the largest page holds,
+    /// before and after an edit, and in a scope that reaches packages as well.
+    #[tokio::test]
+    async fn a_query_finds_the_matches_past_the_largest_page() -> TestResult {
+        let lines = usize::try_from(PAGE_LIMIT_MAX)? + 1;
+        let (directory, server) = server_over_rows(lines).await?;
+        assert_eq!(rows_found(&server, "local").await?, PAGE_LIMIT_MAX + 1);
+
+        std::fs::write(directory.path().join("rows.txt"), "x;\n".repeat(lines + 1))?;
+        server.validation.observe_whole_workspace()?;
+        for scope in ["local", "all"] {
+            assert_eq!(
+                rows_found(&server, scope).await?,
+                PAGE_LIMIT_MAX + 2,
+                "{scope}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Pages read one by one hold the matches of one tree: an edit between two of them
+    /// starts the read again, and every row comes from the tree after it.
+    #[tokio::test]
+    async fn an_edit_between_two_pages_reads_them_all_from_the_new_tree() -> TestResult {
+        let lines = usize::try_from(PAGE_LIMIT_MAX)? + 1;
+        let (directory, server) = server_over_rows(lines).await?;
+        let path = directory.path().join("rows.txt");
+        let mut pages = Vec::new();
+        let request = serde_json::from_value(json!({"pattern": ROW_PATTERN, "target": "file"}))?;
+
+        let read = |request: rift_protocol::read::SearchParams| {
+            pages.push(request.page);
+            if pages.len() == 2 {
+                std::fs::write(&path, format!("\n{}", "x;\n".repeat(lines)))
+                    .expect("the fixture write must land");
+                server
+                    .validation
+                    .observe_whole_workspace()
+                    .expect("the edit is observed");
+            }
+            server.graph_search(request)
+        };
+        let collected = Box::pin(retrieval::collect_retrieval(request, read_failure, read))
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+
+        let held = collected.map_err(|reason| format!("{reason:?}"))?.0;
+        assert!(pages.starts_with(&[1, 2, 1]), "{pages:?}");
+        let starts = held
+            .results
+            .iter()
+            .filter_map(|hit| hit.range.as_ref().map(|range| range.start))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            starts,
+            (0..=PAGE_LIMIT_MAX)
+                .map(|index| 1 + index * 3)
+                .collect::<Vec<_>>()
+        );
         Ok(())
     }
 
@@ -3483,6 +4314,72 @@ pub fn beta() {}
             ],
         ))
         .await
+    }
+
+    #[tokio::test]
+    async fn graph_walks_read_a_project_symbol_whose_address_a_package_has_too() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        for (path, text) in [
+            (
+                "package.json",
+                "{\"name\":\"fixture\",\"version\":\"1.0.0\",\"dependencies\":{\"lib\":\"1.0.0\"}}",
+            ),
+            ("leaf.mjs", "export function leaf() {}\n"),
+            (
+                "lib.mjs",
+                "import { leaf } from './leaf.mjs';\nexport function load() { leaf(); }\n",
+            ),
+            (
+                "app.mjs",
+                "import { load } from './lib.mjs';\nexport function run() { load(); }\n",
+            ),
+            (
+                "other.mjs",
+                "import { load } from 'lib';\nexport function far() { load(); }\n",
+            ),
+        ] {
+            std::fs::write(directory.path().join(path), text)?;
+        }
+        let root = directory.path().canonicalize()?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let [leaf, load, run, far] = ["leaf#leaf", "lib#load", "app#run", "other#far"]
+            .map(|name| format!("rift://symbol/javascript/{name}"));
+        for (pattern, expected) in [
+            // One address names the project's function and the package's.
+            (format!("?found :calls <{load}>"), vec![&run, &far]),
+            (format!("?found :calls/:calls <{leaf}>"), vec![&run, &far]),
+            (format!("<{run}> :calls/:calls ?found"), vec![&leaf]),
+            (format!("<{far}> :calls/:calls ?found"), vec![&leaf]),
+        ] {
+            let result = server
+                .graph_query(QueryParams {
+                    context: rift_protocol::identity::SymbolNamespace::Local,
+                    query: format!("SELECT DISTINCT ?found {{ {pattern} }}"),
+                    language: QueryLanguage::Sparql,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|failure| format!("{pattern}: {failure:?}"))?
+                .0
+                .result;
+            let QueryReadResult::Results(result) = result else {
+                return Err(format!("{pattern}: {result:?}").into());
+            };
+            let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+                return Err(format!("{pattern}: expected bindings").into());
+            };
+            let found = bindings
+                .iter()
+                .filter_map(|row| match row.get("found") {
+                    Some(rift_protocol::query::RdfTerm::Iri { value }) => Some(value),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(found, expected.into_iter().collect(), "{pattern}");
+        }
+        Ok(())
     }
 
     pub(super) async fn static_endpoint(

@@ -17,6 +17,19 @@ pub(crate) fn invalid_declarations(
     checked_declarations(language, source, limits, declarations, false)
 }
 
+/// Answers what [`invalid_declarations`] answers, from the tree an analysis of the whole
+/// `source` under the same limits holds at `root`.
+pub(crate) fn invalid_declarations_in(
+    root: Node<'_>,
+    language: &Language,
+    source: SyntaxSource<'_>,
+    limits: SyntaxLimits,
+    declarations: &[ByteRange],
+) -> Result<BTreeSet<ByteRange>, RiftError> {
+    admit_declarations(source, limits, declarations)?;
+    declarations_with_errors(root, language, source, limits, declarations, false)
+}
+
 pub(crate) fn incomplete_declarations(
     language: &Language,
     source: SyntaxSource<'_>,
@@ -34,12 +47,7 @@ fn checked_declarations(
     whole_item: bool,
 ) -> Result<BTreeSet<ByteRange>, RiftError> {
     limits.admit_source(source)?;
-    if declarations.len() > limits.syntax_elements_max() {
-        return errors::syntax::too_many_syntax_elements()
-            .path(source.path)
-            .syntax_elements_max(limits.syntax_elements_max())
-            .fail();
-    }
+    admit_declarations(source, limits, declarations)?;
     let names =
         SyntaxNames::new(language).ok_or_else(|| errors::syntax::facts_kind_invalid().error())?;
     let grammar = names.grammar();
@@ -52,14 +60,7 @@ fn checked_declarations(
             .error()
     })?;
     // Validation reads the tree extraction read: a recovered ECMAScript document.
-    let ecmascript = [
-        ShippedLanguage::JavaScript,
-        ShippedLanguage::TypeScript,
-        ShippedLanguage::TypeScriptTsx,
-    ]
-    .iter()
-    .any(|shipped| shipped.language() == *language);
-    let tree = if ecmascript {
+    let tree = if is_ecmascript(language) {
         crate::ecmascript::recovery::parse(&mut parser, source.text, None).map(|(tree, _)| tree)
     } else if ShippedLanguage::Rust.language() == *language {
         crate::rust::parse_tree(&mut parser, source.text, limits, None)
@@ -67,6 +68,50 @@ fn checked_declarations(
         parser.parse(source.text, None)
     }
     .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
+    declarations_with_errors(
+        tree.root_node(),
+        language,
+        source,
+        limits,
+        declarations,
+        whole_item,
+    )
+}
+
+fn admit_declarations(
+    source: SyntaxSource<'_>,
+    limits: SyntaxLimits,
+    declarations: &[ByteRange],
+) -> Result<(), RiftError> {
+    if declarations.len() > limits.syntax_elements_max() {
+        return errors::syntax::too_many_syntax_elements()
+            .path(source.path)
+            .syntax_elements_max(limits.syntax_elements_max())
+            .fail();
+    }
+    Ok(())
+}
+
+fn is_ecmascript(language: &Language) -> bool {
+    [
+        ShippedLanguage::JavaScript,
+        ShippedLanguage::TypeScript,
+        ShippedLanguage::TypeScriptTsx,
+    ]
+    .iter()
+    .any(|shipped| shipped.language() == *language)
+}
+
+/// The `declarations` that the errors below `root` invalidate.
+fn declarations_with_errors(
+    root: Node<'_>,
+    language: &Language,
+    source: SyntaxSource<'_>,
+    limits: SyntaxLimits,
+    declarations: &[ByteRange],
+    whole_item: bool,
+) -> Result<BTreeSet<ByteRange>, RiftError> {
+    let grammar = root.language();
     let declarations = declarations.iter().copied().collect::<BTreeSet<_>>();
     let header_terminator = [ShippedLanguage::Python, ShippedLanguage::Cython]
         .iter()
@@ -94,7 +139,7 @@ fn checked_declarations(
         })
         .flatten();
     invalid_ranges(
-        tree.root_node(),
+        root,
         source,
         limits,
         &declarations,
@@ -102,7 +147,7 @@ fn checked_declarations(
             whole_item,
             terminator: header_terminator,
             recovered: recovered_header,
-            value: ecmascript
+            value: is_ecmascript(language)
                 .then(|| grammar.field_id_for_name("value"))
                 .flatten(),
             // Zero in JavaScript, which has no object type.

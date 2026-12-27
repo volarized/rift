@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use rift_error::{RiftError, errors};
+use rift_protocol::context::PublicationAgreement;
 use rift_protocol::read::{SearchHit, SearchHitTarget, SearchParams, SearchResult};
 use rift_protocol::symbol_read::CapturedView;
 use rift_ranking::{
@@ -10,6 +11,31 @@ use rift_server::SearchCandidateInputs;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CANDIDATE_BYTES_MAX: usize = 16 * 1024 * 1024;
+
+/// Encodes `hits`, the hits of `searched`, in at most `limit` bytes.
+///
+/// # Errors
+/// Returns `search_hits_too_large` for hits past the bound, and `answer_structure_failed`
+/// for hits that do not encode.
+pub(crate) fn bounded_hits(
+    hits: &impl Serialize,
+    limit: usize,
+    searched: &str,
+) -> Result<Vec<u8>, RiftError> {
+    crate::proxy::encode_bounded(hits, limit).map_err(|source| {
+        // The bounded buffer refuses a write, which reads as an input or output failure.
+        if source.is_io() {
+            errors::mcp::search_hits_too_large()
+                .limit(limit)
+                .searched(searched)
+                .error()
+        } else {
+            errors::mcp::answer_structure_failed()
+                .source(source)
+                .error()
+        }
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,11 +118,25 @@ pub(crate) fn merge_candidate_pools(
     pools: &[SearchCandidatePool],
     weights: RankingWeights,
 ) -> Result<SearchResult, RiftError> {
-    crate::proxy::encode_bounded(&pools, CANDIDATE_BYTES_MAX)
-        .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
-    let limit = rift_server::search_page_limit(params)?;
+    let rows = rift_server::SearchRows::Page;
+    merge_candidate_rows(params, rows, pools, weights, &|| Ok(()))
+}
+
+/// Combines every captured input order, then selects the hits `rows` names. `proceed` is
+/// asked before each hit is read or copied and before the hits are sorted.
+///
+/// # Errors
+/// Returns the refusal of `proceed`, and refuses pools that do not combine.
+pub(crate) fn merge_candidate_rows(
+    params: &SearchParams,
+    rows: rift_server::SearchRows,
+    pools: &[SearchCandidatePool],
+    weights: RankingWeights,
+    proceed: &dyn Fn() -> Result<(), RiftError>,
+) -> Result<SearchResult, RiftError> {
+    let limit = rows.limit(params)?;
     accept_publications(pools)?;
-    let mut payloads = BTreeMap::new();
+    let mut payloads: BTreeMap<_, &SearchHit> = BTreeMap::new();
     let mut precise = Vec::new();
     let mut broad = Vec::new();
     let mut history = Vec::new();
@@ -111,10 +151,9 @@ pub(crate) fn merge_candidate_pools(
             for input in inputs {
                 let mut order = Vec::with_capacity(input.order.len());
                 for item in &input.order {
+                    proceed()?;
                     let identity = captured_identity(pool, &item.hit)?;
-                    payloads
-                        .entry(identity.clone())
-                        .or_insert_with(|| item.hit.clone());
+                    payloads.entry(identity.clone()).or_insert(&item.hit);
                     order.push(item.ranked.clone().with_identity(identity));
                 }
                 destination.push(RankingInput::new(input.kind, order));
@@ -128,17 +167,17 @@ pub(crate) fn merge_candidate_pools(
         ranked.append_phase(fuse(&history, weights, QueryPhase::Precise));
     }
     let include_score = params.include.score;
-    let mut hits = ranked
-        .candidates()
-        .iter()
-        .filter_map(|candidate| {
-            payloads.get(candidate.identity()).cloned().map(|mut hit| {
-                hit.matched_by = rift_server::matched_fields(candidate);
-                hit.score = include_score.then(|| candidate.score());
-                hit
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut hits = Vec::with_capacity(ranked.candidates().len());
+    for candidate in ranked.candidates() {
+        proceed()?;
+        if let Some(hit) = payloads.get(candidate.identity()) {
+            let mut hit = SearchHit::clone(hit);
+            hit.matched_by = rift_server::matched_fields(candidate);
+            hit.score = include_score.then(|| candidate.score());
+            hits.push(hit);
+        }
+    }
+    proceed()?;
     super::order_search_hits(&mut hits, params.order);
     let (results, pagination) = super::page_window(hits, params.page, limit);
     Ok(SearchResult {
@@ -148,6 +187,25 @@ pub(crate) fn merge_candidate_pools(
         pagination,
         warnings,
     })
+}
+
+/// The package publication the captured `pools` were read at.
+///
+/// # Errors
+/// Refuses package candidates without publication evidence, and two publications.
+pub(crate) fn captured_publication(
+    pools: &[SearchCandidatePool],
+) -> Result<PublicationAgreement, RiftError> {
+    let mut publication = PublicationAgreement::default();
+    for pool in pools.iter().filter(|pool| pool.backend == "global") {
+        let evidence = pool.publication.as_ref().ok_or_else(|| {
+            super::publication_failure(rift_protocol::context::SelectionUnavailable::NoResultsFound)
+        })?;
+        publication
+            .observe(evidence)
+            .map_err(super::publication_failure)?;
+    }
+    Ok(publication)
 }
 
 fn accept_publications(pools: &[SearchCandidatePool]) -> Result<(), RiftError> {
@@ -277,6 +335,41 @@ mod tests {
         assert_eq!(result.results.len(), 2);
     }
 
+    /// Two hits are asked about twice each, as they are read and as they are copied, and the
+    /// sort once. Whichever of these is refused, the merge ends there with that refusal.
+    #[test]
+    fn a_merge_ends_at_the_first_step_that_may_not_proceed() {
+        const STEPS: usize = 5;
+
+        let params: SearchParams =
+            serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
+        let pools = [pool("local", 0, None), pool("local", 20, None)];
+        let merged = |allowed: usize| {
+            let asked = std::cell::Cell::new(0);
+            let proceed = || {
+                asked.set(asked.get() + 1);
+                if asked.get() > allowed {
+                    return rift_error::errors::server::read_cancelled().fail();
+                }
+                Ok(())
+            };
+            let rows = rift_server::SearchRows::Every;
+            let weights = RankingWeights::fixed(0.5, 0.5, 0.0);
+            let merged = super::merge_candidate_rows(&params, rows, &pools, weights, &proceed);
+            (merged.map(|result| result.results.len()), asked.get())
+        };
+        for allowed in 0..STEPS {
+            let (refused, asked) = merged(allowed);
+            assert_eq!(
+                refused.expect_err("a refused step").slug(),
+                rift_error::errors::server::read_cancelled::SLUG
+            );
+            assert_eq!(asked, allowed + 1);
+        }
+        let (answered, asked) = merged(STEPS);
+        assert_eq!((answered.expect("every step proceeds"), asked), (2, STEPS));
+    }
+
     #[test]
     fn captured_pool_merge_keeps_raw_ranges_and_deduplicates_same_physical_fact() {
         let params: SearchParams =
@@ -309,20 +402,24 @@ mod tests {
         assert_ne!(identity(&original), identity(&edited));
     }
 
+    /// The byte bound belongs to the messages between projects and to retained rows: hits
+    /// held in memory are merged whatever their size.
     #[test]
-    fn candidate_aggregate_bound_counts_json_escaping() {
+    fn hits_past_the_message_bound_are_merged() {
         let params: SearchParams =
             serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
         let mut pool = pool("local", 0, None);
         pool.inputs.precise[0].order[0].hit.source =
             Some("\u{0001}".repeat(CANDIDATE_BYTES_MAX / 6));
-        let failure = merge_candidate_pools(&params, &[pool], RankingWeights::fixed(0.5, 0.5, 0.0))
-            .expect_err("escaped aggregate exceeds bound");
+        let pools = [pool];
+        assert!(crate::proxy::encode_bounded(&pools, CANDIDATE_BYTES_MAX).is_err());
+        let result = merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 0.0))
+            .expect("hits in memory have no byte bound");
+        assert_eq!(result.results.len(), 1);
         assert_eq!(
-            failure.slug(),
-            rift_error::errors::mcp::forward_failed::SLUG
+            result.results[0].source,
+            pools[0].inputs.precise[0].order[0].hit.source
         );
-        assert!(std::error::Error::source(&failure).is_some());
     }
 
     #[test]

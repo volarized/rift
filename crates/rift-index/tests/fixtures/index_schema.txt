@@ -104,7 +104,11 @@ sql: CREATE VIRTUAL TABLE lexical_documents_vocabulary USING fts5vocab('lexical_
 type: table
 name: lexical_files
 tbl_name: lexical_files
-sql: CREATE TABLE lexical_files(path TEXT PRIMARY KEY NOT NULL, file_key BLOB NOT NULL) STRICT
+sql: CREATE TABLE lexical_files(
+        path TEXT PRIMARY KEY NOT NULL,
+        file_key BLOB NOT NULL,
+        lexical_context TEXT NOT NULL
+    ) STRICT
 
 type: table
 name: lexical_index_state

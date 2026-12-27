@@ -11,6 +11,9 @@ use crate::identity::{
 };
 use crate::read::RevisionId;
 
+/// How a request spells the staged files: Git accepts no reference with a colon.
+const STAGED_SPELLING: &str = ":staged";
+
 /// Scheme that starts the Package URL of a release.
 pub const RELEASE_SCHEME: &str = "pkg:";
 
@@ -49,7 +52,9 @@ pub const REVISION_FIELD: &str = "revision";
 ///
 /// A commit, a release, and a working tree name a point exactly. A git reference names
 /// a point through the repository it is resolved in, so only a request carries one: the
-/// server resolves it to a commit and answers with that commit.
+/// server resolves it to a commit and answers with that commit. The staged files are no
+/// point of the history either: a request whose context names them carries them here, and
+/// the answer names the tree it read.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Revision(Point);
 
@@ -58,6 +63,7 @@ enum Point {
     Commit(String),
     Reference(String),
     Release(SymbolAddressNamespace, String),
+    Staged,
     Tree(String),
 }
 
@@ -67,6 +73,7 @@ impl get_size2::GetSize for Revision {
             Point::Commit(value) | Point::Reference(value) | Point::Tree(value) => {
                 value.get_heap_size_with_tracker(tracker)
             }
+            Point::Staged => (0, tracker),
             Point::Release(namespace, version) => {
                 let (namespace, tracker) = namespace.get_heap_size_with_tracker(tracker);
                 let (version, tracker) = version.get_heap_size_with_tracker(tracker);
@@ -85,6 +92,8 @@ pub enum RevisionPoint<'a> {
     Reference(&'a str),
     /// One package or runtime release: the versionless owner and the release's version.
     Release(&'a SymbolAddressNamespace, &'a str),
+    /// The staged files of a worktree: its Git index.
+    Staged,
     /// The `<origin>.<serial>` revision of one served working tree.
     Tree(&'a str),
 }
@@ -140,6 +149,12 @@ impl Revision {
         Ok(Self(Point::Commit(id.to_owned())))
     }
 
+    /// The staged files of the worktree a request reads.
+    #[must_use]
+    pub const fn staged() -> Self {
+        Self(Point::Staged)
+    }
+
     /// The revision of one served working tree, `<origin>.<serial>`.
     ///
     /// # Errors
@@ -187,6 +202,7 @@ impl Revision {
             Some(release) => parse_release_namespace(release)
                 .map(|(namespace, version)| Point::Release(namespace, version))
                 .map_err(|_| RevisionViolation::Release),
+            None if value == STAGED_SPELLING => Ok(Point::Staged),
             None if is_tree_revision(value) => Ok(Point::Tree(value.to_owned())),
             None => git_point(value),
         }
@@ -200,6 +216,7 @@ impl Revision {
             Point::Commit(id) => RevisionPoint::Commit(id),
             Point::Reference(name) => RevisionPoint::Reference(name),
             Point::Release(namespace, version) => RevisionPoint::Release(namespace, version),
+            Point::Staged => RevisionPoint::Staged,
             Point::Tree(digest) => RevisionPoint::Tree(digest),
         }
     }
@@ -211,7 +228,7 @@ impl Revision {
         match &self.0 {
             Point::Release(release, _) => release == &owner.address_namespace(),
             Point::Commit(_) | Point::Tree(_) => owner.is_local(),
-            Point::Reference(_) => false,
+            Point::Reference(_) | Point::Staged => false,
         }
     }
 
@@ -221,20 +238,20 @@ impl Revision {
     pub fn owner(&self) -> Option<SymbolAddressNamespace> {
         match &self.0 {
             Point::Release(owner, _) => Some(owner.clone()),
-            Point::Commit(_) | Point::Tree(_) => Some(SymbolNamespace::Local),
+            Point::Commit(_) | Point::Staged | Point::Tree(_) => Some(SymbolNamespace::Local),
             Point::Reference(_) => None,
         }
     }
 
-    /// The spelling git resolves for a commit or reference revision; absent for a release
-    /// or a working tree.
+    /// The spelling git resolves for a commit or reference revision; absent for a release,
+    /// the staged files or a working tree.
     #[must_use]
     pub fn git_revision(&self) -> Option<RevisionId> {
         match &self.0 {
             Point::Commit(spelling) | Point::Reference(spelling) => {
                 Some(RevisionId(spelling.clone()))
             }
-            Point::Release(..) | Point::Tree(_) => None,
+            Point::Release(..) | Point::Staged | Point::Tree(_) => None,
         }
     }
 
@@ -243,7 +260,7 @@ impl Revision {
     pub fn release_version(&self) -> Option<&str> {
         match &self.0 {
             Point::Release(_, version) => Some(version),
-            Point::Commit(_) | Point::Reference(_) | Point::Tree(_) => None,
+            Point::Commit(_) | Point::Reference(_) | Point::Staged | Point::Tree(_) => None,
         }
     }
 
@@ -253,7 +270,7 @@ impl Revision {
     pub fn release_name(&self) -> Option<String> {
         match &self.0 {
             Point::Release(owner, version) => Some(owner.release_spelling(version)),
-            Point::Commit(_) | Point::Reference(_) | Point::Tree(_) => None,
+            Point::Commit(_) | Point::Reference(_) | Point::Staged | Point::Tree(_) => None,
         }
     }
 }
@@ -308,6 +325,7 @@ impl fmt::Display for Revision {
                 formatter.write_str(RELEASE_SCHEME)?;
                 formatter.write_str(&owner.release_spelling(version))
             }
+            Point::Staged => formatter.write_str(STAGED_SPELLING),
         }
     }
 }

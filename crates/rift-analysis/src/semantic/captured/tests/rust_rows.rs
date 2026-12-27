@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rift_core::ProjectPath;
 
 use super::{
-    Draws, assert_same_uses, project_with_metadata, rust_preparation, source_file, static_outputs,
+    Edits, assert_same_uses, project_with_metadata, rust_preparation, source_file, static_outputs,
 };
 use crate::{IndexedFile, PackageSource, WorkspaceSemantics};
 
@@ -208,6 +208,81 @@ fn an_edit_reads_again_only_the_files_it_touches() {
     }
 }
 
+/// The number of unchanged files the Rust preparation recorded in `records` built the lookup
+/// tables of.
+fn built_tables(records: &[rift_tracing::LogRecord]) -> String {
+    let built = records
+        .iter()
+        .filter(|record| record.message() == "Built the tables of unchanged Rust files")
+        .collect::<Vec<_>>();
+    let [built] = built.as_slice() else {
+        panic!("one preparation, not {}", built.len());
+    };
+    let fields: serde_json::Value = serde_json::from_str(built.fields()).expect("fields");
+    fields["files"].as_str().expect("a count").to_owned()
+}
+
+/// The headers of an unchanged file come from the publication before, so its tables are built
+/// only where a header names a type to look up.
+#[test]
+fn an_edit_builds_the_tables_of_the_files_whose_headers_name_a_type() {
+    const MEMBERS: &[Text] = &[
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod bound;\npub mod edited;\npub mod reference;\npub mod wrapper;\n",
+        ),
+        (
+            "src/a.rs",
+            "pub trait Go { fn go(&self) -> u8; }\npub struct Item { pub size: u8 }\n\
+             impl Item { pub fn size(&self) -> u8 { self.size } }\n",
+        ),
+        (
+            "src/bound.rs",
+            "use crate::a::Go;\npub fn run<T: Go>(item: T) -> u8 { item.go() }\n",
+        ),
+        (
+            "src/edited.rs",
+            "pub struct Other;\nimpl Other { pub fn one(&self) -> u8 { 1 } }\n",
+        ),
+        (
+            "src/reference.rs",
+            "use crate::a::{Go, Item};\nimpl Go for &Item { fn go(&self) -> u8 { 1 } }\n",
+        ),
+        (
+            "src/wrapper.rs",
+            "use crate::a::Item;\npub struct Held<T>(T);\n\
+             impl<T> std::ops::Deref for Held<T> {\n    type Target = T;\n    \
+             fn deref(&self) -> &T { &self.0 }\n}\n\
+             pub fn size(held: Held<Item>) -> u8 { held.size() }\n",
+        ),
+    ];
+    let before = tree(MEMBERS);
+    let edit = Edit {
+        name: "a function body changes",
+        files: &[(
+            "src/edited.rs",
+            Some("pub struct Other;\nimpl Other { pub fn one(&self) -> u8 { 2 } }\n"),
+        )],
+        read_again: &[],
+    };
+    let after = edited(&before, &edit);
+    let first = build(&before, &[APP], 1, None);
+    let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+        .install()
+        .expect("recorder");
+    let warm = build(&after, &[APP], 2, Some(&first));
+    drop(recorder);
+    // Those of `reference.rs` and `wrapper.rs`; `a.rs` and `bound.rs` have members too.
+    assert_eq!(built_tables(&drain.queued_records()), "2");
+    let cold = build(&after, &[APP], 2, None);
+    assert_equals_cold(&warm, &cold, edit.name);
+    let used = |view: &WorkspaceSemantics| {
+        let replay = view.static_replay().expect("a record");
+        replay.rust_namespace_used.expect("the work")
+    };
+    assert_eq!(used(&warm), used(&cold));
+}
+
 #[test]
 fn an_edit_in_another_language_prepares_no_rust_file() {
     const OTHERS: [[Text; 3]; 2] = [
@@ -387,7 +462,7 @@ const CHAIN_MANIFESTS: &[&str] = &[
 /// unchanged file keeps its rows from one publication to the next.
 #[test]
 fn a_chain_of_edits_keeps_the_rows_a_whole_preparation_reads() {
-    const LAST_REVISION: u64 = 161;
+    const REVISIONS_MAX: u64 = 129;
     let texts = CHAIN
         .iter()
         .map(|(path, texts)| {
@@ -397,43 +472,64 @@ fn a_chain_of_edits_keeps_the_rows_a_whole_preparation_reads() {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let publish =
-        |manifest: usize, chosen: &[usize], revision, previous: Option<&WorkspaceSemantics>| {
-            let files = texts
-                .iter()
-                .zip(chosen)
-                .filter_map(|(texts, &at)| texts[at].clone())
-                .collect::<Vec<_>>();
-            build(
-                &files,
-                &[("Cargo.toml", CHAIN_MANIFESTS[manifest])],
-                revision,
-                previous,
-            )
-        };
-    let (mut manifest, mut chosen) = (0_usize, vec![0_usize; CHAIN.len()]);
-    let mut draws = Draws(0x2545_F491_4F6C_DD1D);
-    let mut previous = publish(manifest, &chosen, 1, None);
+    let publish = |chosen: &[usize], revision, previous: Option<&WorkspaceSemantics>| {
+        let files = texts
+            .iter()
+            .zip(chosen)
+            .filter_map(|(texts, &at)| texts[at].clone())
+            .collect::<Vec<_>>();
+        let manifest = CHAIN_MANIFESTS[chosen[CHAIN.len()]];
+        build(&files, &[("Cargo.toml", manifest)], revision, previous)
+    };
+    // The text of the manifest stands behind those of the files.
+    let paths = CHAIN.iter().map(|(path, _)| *path);
+    let paths = paths.chain(["Cargo.toml"]).collect::<Vec<_>>();
+    let counts = CHAIN.iter().map(|(_, texts)| texts.len());
+    let mut chosen = vec![0_usize; paths.len()];
+    let mut edits = Edits::new(counts.chain([CHAIN_MANIFESTS.len()]).collect());
+    let mut previous = publish(&chosen, 1, None);
     let (mut kept, mut read) = (0_usize, 0_usize);
-    for revision in 2..=LAST_REVISION {
-        let at = draws.below(CHAIN.len());
-        let (path, texts) = CHAIN[at];
-        chosen[at] = (chosen[at] + 1 + draws.below(texts.len() - 1)) % texts.len();
-        let mut name = format!("revision {revision}: {path} takes text {}", chosen[at]);
-        if draws.below(8) == 0 {
-            manifest =
-                (manifest + 1 + draws.below(CHAIN_MANIFESTS.len() - 1)) % CHAIN_MANIFESTS.len();
-            name.push_str(" beside another manifest");
-        }
-        let warm = publish(manifest, &chosen, revision, Some(&previous));
-        let cold = publish(manifest, &chosen, revision, None);
+    for revision in 2..=REVISIONS_MAX {
+        // A second edit could have a file read again whose rows the first one kept wrongly.
+        let made = edits.make(1, &mut chosen);
+        let name = format!("revision {revision}: {}", Edits::named(&made, &paths));
+        let warm = publish(&chosen, revision, Some(&previous));
+        let cold = publish(&chosen, revision, None);
         assert_equals_cold(&warm, &cold, &name);
         let again = rust_preparation(&warm).read_again(rust_preparation(&previous));
         read += again.len();
         kept += usize::from(!again.contains(&"src/a.rs"));
         previous = warm;
+        if edits.are_all_made() {
+            break;
+        }
     }
+    assert!(edits.are_all_made(), "an edit was not made");
     assert!(read > 0 && kept > 0, "read {read}, kept {kept}");
+}
+
+/// The imports of a file are put in order by the first lookup of one, so an edit that reads
+/// no Rust file orders none.
+///
+/// The tree has no file of several crates. Beside one, a test build compares the tables it
+/// takes over with new ones, and building those reads the imports of every file.
+#[test]
+fn an_edit_in_another_language_orders_no_rust_imports() {
+    let library = TREE.iter().filter(|(path, _)| path.starts_with("src/"));
+    let rust = tree(&library.copied().collect::<Vec<_>>());
+    let publish = |tool: &'static str, revision, previous: Option<&WorkspaceSemantics>| {
+        let mut files = rust.clone();
+        files.extend(tree(&[("tool.py", tool)]));
+        build(&files, &[APP], revision, previous)
+    };
+    let ordered = |view: &WorkspaceSemantics| {
+        let replay = view.static_resolution.replay.as_deref().expect("a record");
+        replay.built_rust_imports
+    };
+    let first = publish("def one():\n    return 1\n", 1, None);
+    assert!(ordered(&first) >= 2, "`b.rs` and `user.rs` import");
+    let warm = publish("def one():\n    return 2\n", 2, Some(&first));
+    assert_eq!(ordered(&warm), 0);
 }
 
 /// A file in which a macro makes a function is as it was when another file changes, so an

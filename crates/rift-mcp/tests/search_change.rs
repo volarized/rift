@@ -323,26 +323,6 @@ async fn search_change_with_base_alone_compares_against_head() -> TestResult {
     Ok(())
 }
 
-/// A comparison reaches declarations alone, so a `file` target carries no change hit.
-#[tokio::test]
-async fn search_change_with_a_file_target_answers_an_empty_page() -> TestResult {
-    let (_directory, client, _server_task) = served_change_workspace().await?;
-
-    let structured = call_retrying_acceptance(
-        &client,
-        tool_request(
-            "search_retrieval",
-            &json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "target": "file"}),
-        ),
-    )
-    .await?;
-
-    assert!(results(&structured).is_empty(), "{structured}");
-
-    client.cancel().await?;
-    Ok(())
-}
-
 /// The refusals a comparison answers, each with the wire code the served surface carries.
 #[tokio::test]
 async fn search_change_refuses_the_requests_it_cannot_answer() -> TestResult {
@@ -357,6 +337,10 @@ async fn search_change_refuses_the_requests_it_cannot_answer() -> TestResult {
         ),
         (
             json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "query": "kept"}),
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            json!({"change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}, "target": "file"}),
             ErrorCode::InvalidRequest,
         ),
         (

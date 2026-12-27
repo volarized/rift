@@ -50,6 +50,8 @@ pub struct RetrievalSelection {
     pub request: SearchParams,
     /// What this service reads; absent, the search argument supplies it.
     pub context: Option<ReadContext>,
+    /// Whether the context this service reads needs a worktree and names none.
+    pub context_lacks_worktree: bool,
     /// Maximum complete flow records, when the service selects call paths.
     pub flow_limit: Option<usize>,
     /// Displayed flow page; seed retrieval always starts at its first page.
@@ -58,6 +60,12 @@ pub struct RetrievalSelection {
 }
 
 impl RetrievalSelection {
+    /// Whether the service selects its scope itself, rather than the workspace for it.
+    #[must_use]
+    pub fn names_scope(&self) -> bool {
+        self.scope_choice == ScopeChoice::Service
+    }
+
     /// Selects `scope` when the service left the choice to the workspace.
     pub(super) fn select_default_scope(&mut self, scope: &SearchScope) {
         match self.scope_choice {
@@ -97,7 +105,11 @@ pub(super) fn rewrite(
         return super::query::refused(&format!("SERVICE {name}"));
     }
     let flows = service == FLOWS_SERVICE;
-    let (mut request, scope_choice, context) = request(inner, flows)?;
+    let (mut request, scope_choice, written) = request(inner, flows)?;
+    let (context, context_lacks_worktree) = match written {
+        Some((context, lacks_worktree)) => (Some(context), lacks_worktree),
+        None => (None, false),
+    };
     let flow_page = request.page;
     let flow_limit = flows
         .then(|| prepare_flow_request(&mut request))
@@ -117,6 +129,7 @@ pub(super) fn rewrite(
         graph,
         request,
         context,
+        context_lacks_worktree,
         flow_limit,
         flow_page,
         scope_choice,
@@ -148,10 +161,13 @@ fn prepare_flow_request(request: &mut SearchParams) -> Result<usize, RiftError> 
     usize::try_from(limit).map_err(|error| invalid(&error.to_string()))
 }
 
+/// The context a service names, and whether it needs a worktree and names none.
+type ServiceContext = (ReadContext, bool);
+
 fn request(
     inner: &mut QueryExpression,
     flows: bool,
-) -> Result<(SearchParams, ScopeChoice, Option<ReadContext>), RiftError> {
+) -> Result<(SearchParams, ScopeChoice, Option<ServiceContext>), RiftError> {
     let mut fields = Map::new();
     let mut inferred = SearchInclude::default();
     let mut pending = vec![(inner, true)];
@@ -244,14 +260,17 @@ fn decode_request(
     mut fields: Map<String, Value>,
     inferred: SearchInclude,
     flows: bool,
-) -> Result<(SearchParams, ScopeChoice, Option<ReadContext>), RiftError> {
+) -> Result<(SearchParams, ScopeChoice, Option<ServiceContext>), RiftError> {
     let context = fields
         .remove("context")
         .map(|value| {
             let value = value
                 .as_str()
                 .ok_or_else(|| invalid("context must be a string literal"))?;
-            ReadContext::parse(value)
+            Ok::<_, RiftError>((
+                ReadContext::parse(value)?,
+                ReadContext::search_lacks_worktree(value),
+            ))
         })
         .transpose()?;
     let include = fields

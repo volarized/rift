@@ -1,4 +1,4 @@
-//! Length-preserving blanking of the const-trait syntax the pinned grammar lacks.
+//! Length-preserving blanking of the keywords the pinned grammar lacks.
 //!
 //! tree-sitter-rust 0.24.2 accepts no `const` in `impl_item`, `trait_item`,
 //! `closure_expression`, `trait_bounds`, or `abstract_type` (`grammar.js`
@@ -9,20 +9,46 @@
 //! overwritten by spaces of the same length: every byte offset the tree
 //! reports is an offset of the authored text, which the walk reads names,
 //! signatures, and documentation from.
+//!
+//! Nor does it accept `safe` before the functions and statics of a foreign block
+//! (`function_modifiers`, `static_item`), so each `safe fn` marked its file as one with
+//! errors.
 
 use std::borrow::Cow;
 use std::ops::Range;
 
 use super::{RustGrammarSyntaxKind as K, RustKeyword};
 
+/// The source with each keyword the grammar lacks blanked: the const-trait forms and
+/// `safe` before `fn` or `static`. Borrowed when none occurs.
+pub(super) fn blank_unknown_keywords(text: &str) -> Cow<'_, str> {
+    match blank_const_trait_keywords(text) {
+        Cow::Borrowed(text) => blank_keyword(text, RustKeyword::Safe, safe_range),
+        Cow::Owned(text) => {
+            let blanked = blank_keyword(&text, RustKeyword::Safe, safe_range);
+            Cow::Owned(blanked.into_owned())
+        }
+    }
+}
+
 /// The source with each const-trait form blanked: `[const]`, `~const`,
 /// `const` before `impl`, `trait`, `unsafe impl`, `unsafe trait`, or a
 /// closure, and `const` after `impl`. Borrowed when no form occurs.
-pub(super) fn blank_const_trait_keywords(text: &str) -> Cow<'_, str> {
+fn blank_const_trait_keywords(text: &str) -> Cow<'_, str> {
+    blank_keyword(text, RustKeyword::Const, blanked_range)
+}
+
+/// The source with the bytes blanked that `blanked_range` answers for each place at which
+/// `keyword` is spelled.
+fn blank_keyword(
+    text: &str,
+    keyword: RustKeyword,
+    blanked_range: impl Fn(&[u8], usize) -> Option<Range<usize>>,
+) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let mut blanked: Option<String> = None;
     let mut copied = 0;
-    for (start, _) in text.match_indices(RustKeyword::Const.as_str()) {
+    for (start, _) in text.match_indices(keyword.as_str()) {
         let Some(range) = blanked_range(bytes, start) else {
             continue;
         };
@@ -108,6 +134,40 @@ fn blanked_range(bytes: &[u8], start: usize) -> Option<Range<usize>> {
     (precedes_blanked_form(bytes, end)
         || previous_word(bytes, start) == RustKeyword::Impl.as_str().as_bytes())
     .then_some(start..end)
+}
+
+/// The bytes of the `safe` spelled at `start` when it qualifies a function or a static;
+/// `None` for a name, such as `safe` in `let safe = 1`, for part of a longer identifier, as
+/// in `unsafe fn`, and for a macro variable `$safe`.
+fn safe_range(bytes: &[u8], start: usize) -> Option<Range<usize>> {
+    let end = start + RustKeyword::Safe.as_str().len();
+    let before = start.checked_sub(1).map(|before| bytes[before]);
+    if before.is_some_and(|byte| is_identifier_byte(byte) || matches!(byte, b'$' | b'#'))
+        || bytes
+            .get(end)
+            .is_none_or(|after| !after.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let next = word_at(bytes, skip_whitespace(bytes, end));
+    [RustKeyword::Fn, RustKeyword::Static]
+        .iter()
+        .any(|keyword| next == keyword.as_str().as_bytes())
+        .then_some(start..end)
+}
+
+/// Where the item starts in the authored `text` whose element starts at `start`: at its
+/// `safe` when the parsed copy has none there, and otherwise at `start`.
+pub(super) fn authored_start(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let safe = RustKeyword::Safe.as_str().as_bytes();
+    let before = bytes.get(..start).unwrap_or_default().trim_ascii_end();
+    before
+        .ends_with(safe)
+        .then(|| before.len() - safe.len())
+        .and_then(|at| safe_range(bytes, at))
+        .filter(|blanked| skip_whitespace(bytes, blanked.end) == start)
+        .map_or(start, |blanked| blanked.start)
 }
 
 /// Whether the tokens after a `const` ending at `end` are `impl`, `trait`,
@@ -205,6 +265,47 @@ mod tests {
                     fn é() { let éconst = 1; }\n\
                     fn bare<T: Copy + const SimdExt, F: const FnOnce()>() {}\n";
         assert!(matches!(blank_const_trait_keywords(text), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn test_safe_is_blanked_only_before_a_function_or_a_static() {
+        for (authored, parsed) in [
+            ("pub safe fn at();", "pub      fn at();"),
+            ("safe static mut A: u8;", "     static mut A: u8;"),
+            (
+                "const impl A for B {}\nsafe  fn at();",
+                "      impl A for B {}\n      fn at();",
+            ),
+        ] {
+            assert_eq!(blank_unknown_keywords(authored), parsed);
+        }
+        for kept in [
+            "unsafe fn at();",
+            "fn safe() { let safe = 1; safe; }",
+            "éunsafe fn at();",
+            "$safe fn at();",
+            "safe fnord",
+            "safe",
+        ] {
+            assert!(
+                matches!(blank_unknown_keywords(kept), Cow::Borrowed(_)),
+                "{kept}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_an_item_starts_at_its_authored_safe() {
+        for (text, start, authored) in [
+            ("a; safe  fn at();", 9, 3),
+            ("safe static A: u8;", 5, 0),
+            ("unsafe fn at();", 7, 7),
+            ("pub safe fn at();", 0, 0),
+            ("fn at();", 0, 0),
+            ("safe; fn at();", 6, 6),
+        ] {
+            assert_eq!(authored_start(text, start), authored, "{text}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Proves `[source].exclude` reaches an already-indexed file through the live reconcile
 //! path, with no server restart: `reconcile_workspace` (`crates/rift-mcp/src/server.rs`)
-//! captures the configuration fingerprint beside the tree fingerprint on every request, and
-//! a mismatch triggers a full rebuild whose lexical commit lands before the rebuild
+//! captures the state of the configuration file beside the tree on every request, and a
+//! mismatch triggers a full rebuild whose lexical commit lands before the rebuild
 //! publishes - so a single request issued after `rift.toml` names an exclusion already
 //! answers from the narrowed set. `[source].force_include` reaches the same path the other
 //! way: a file the workspace's `.gitignore` hides joins the index on the next request after

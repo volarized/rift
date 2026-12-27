@@ -440,6 +440,9 @@ pub fn local_source_root(
         selected = selected
             .canonicalize()
             .map_err(|_| unavailable(&selected.to_string_lossy()))?;
+        if !rift_history::Repository::may_resolve(&selected, Path::new(worktree)) {
+            return Err(unavailable(worktree));
+        }
         let worktree = Path::new(worktree)
             .canonicalize()
             .map_err(|_| unavailable(worktree))?;

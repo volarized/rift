@@ -12,7 +12,9 @@ use rmcp::model::{
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use crate::global::candidates::{CANDIDATE_BYTES_MAX, SearchCandidatePool};
+use crate::global::candidates::{
+    CANDIDATE_BYTES_MAX, SearchCandidatePool, bounded_hits, captured_publication,
+};
 use crate::server::candidates::{
     SearchCandidateRequest, SearchCandidateResponse, SearchCandidateResult,
 };
@@ -106,11 +108,7 @@ impl CandidateViews {
             captured: captured.clone(),
             revision,
         };
-        let bytes = super::encode_bounded(
-            &SavedCandidateRead::Search(Box::new(saved)),
-            CANDIDATE_BYTES_MAX,
-        )
-        .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+        let bytes = combined_hits(&SavedCandidateRead::Search(Box::new(saved)))?;
         self.retain(&view, expires, bytes, limits, now)?;
         Ok(view)
     }
@@ -356,6 +354,12 @@ fn captured_view(captured: &CapturedCandidates) -> Result<(CapturedView, SystemT
 }
 
 impl RiftProxy {
+    /// The projects and profiles `params` searches, by backend name. The scope `all` leaves out
+    /// one that the worktree of the call does not have, and one whose folder there is read
+    /// already, as for a second worktree registered as a project.
+    ///
+    /// # Errors
+    /// Returns the refusal of a scope no registration serves.
     pub(super) fn candidate_backends<'a>(
         &'a self,
         params: &SearchParams,
@@ -366,13 +370,24 @@ impl RiftProxy {
                 .get_key_value(&key)
                 .map(|(name, backend)| vec![(name.as_str(), backend)])
                 .ok_or_else(|| self.registrations.refusal(&key, "search", "scope")),
-            (SearchScope::All, None) => Ok(std::iter::once(("local", self))
-                .chain(
-                    self.backends
-                        .iter()
-                        .map(|(name, backend)| (name.as_str(), backend)),
-                )
-                .collect()),
+            (SearchScope::All, None) => {
+                let mut roots = std::collections::BTreeSet::new();
+                Ok(std::iter::once(("local", self))
+                    .chain(
+                        self.backends
+                            .iter()
+                            .map(|(name, backend)| (name.as_str(), backend)),
+                    )
+                    .filter(|(_, backend)| {
+                        !backend.is_absent()
+                            && roots.insert(
+                                backend
+                                    .call_root()
+                                    .unwrap_or_else(|| std::sync::Arc::clone(&backend.root)),
+                            )
+                    })
+                    .collect())
+            }
             (_, None) => Ok(vec![("local", self)]),
         }
     }
@@ -437,11 +452,7 @@ impl RiftProxy {
         };
         let view = match previous {
             Some(saved) => {
-                if super::encode_bounded(&saved.captured, CANDIDATE_BYTES_MAX)
-                    .map_err(|source| errors::mcp::forward_failed().source(source).error())?
-                    != super::encode_bounded(&captured, CANDIDATE_BYTES_MAX)
-                        .map_err(|source| errors::mcp::forward_failed().source(source).error())?
-                {
+                if combined_hits(&saved.captured)? != combined_hits(&captured)? {
                     return Err(invalid("view", "captured backend context does not match"));
                 }
                 saved.view
@@ -501,9 +512,9 @@ impl RiftProxy {
         }
         for (name, backend) in accepted {
             let root = backend
-                .accepted_root
-                .as_deref()
-                .ok_or_else(|| invalid("root", "accepted project root is unavailable"))?
+                .call_root()
+                .ok_or_else(|| invalid("root", "accepted project root is unavailable"))?;
+            let root = root
                 .to_str()
                 .ok_or_else(|| invalid("root", "project root is not UTF-8"))?;
             if !projects
@@ -526,9 +537,9 @@ impl RiftProxy {
         let mut ranking = None;
         for (name, backend) in self.candidate_backends(params)? {
             let root = backend
-                .accepted_root
-                .as_deref()
-                .ok_or_else(|| invalid("root", "accepted project root is unavailable"))?
+                .call_root()
+                .ok_or_else(|| invalid("root", "accepted project root is unavailable"))?;
+            let root = root
                 .to_str()
                 .ok_or_else(|| invalid("root", "project root is not UTF-8"))?;
             let request = dispatch_candidate_request(params, name, root, previous)?;
@@ -568,8 +579,7 @@ impl RiftProxy {
                 publication: None,
                 inputs: response.inputs,
             });
-            super::encode_bounded(&pools, CANDIDATE_BYTES_MAX)
-                .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
+            combined_hits(&pools)?;
         }
         let ranking = ranking.ok_or_else(|| invalid("scope", "primary project is unavailable"))?;
         Ok(Ok(CandidateAnswer::Captured(CapturedCandidates {
@@ -628,9 +638,17 @@ fn dispatch_candidate_request(
     })
 }
 
+/// Encodes the hits of every project a combined search selects under their byte bound.
+///
+/// # Errors
+/// As [`bounded_hits`].
+fn combined_hits(hits: &impl serde::Serialize) -> Result<Vec<u8>, RiftError> {
+    bounded_hits(hits, CANDIDATE_BYTES_MAX, "all searched projects together")
+}
+
+/// Reads the answer of one project to its part of a combined search. The project refuses
+/// hits that do not fit the message, so the answer read here is bounded.
 fn decode_response(result: &CallToolResult) -> Result<SearchCandidateResult, RiftError> {
-    super::encode_bounded(&result, CANDIDATE_BYTES_MAX)
-        .map_err(|source| errors::mcp::forward_failed().source(source).error())?;
     let value = result.structured_content.clone().ok_or_else(|| {
         invalid(
             "structuredContent",
@@ -752,21 +770,6 @@ fn invalid(field: &str, detail: &str) -> RiftError {
         .field(field)
         .violation(detail)
         .error()
-}
-
-fn captured_publication(pools: &[SearchCandidatePool]) -> Result<PublicationAgreement, RiftError> {
-    let mut publication = PublicationAgreement::default();
-    for pool in pools.iter().filter(|pool| pool.backend == "global") {
-        let evidence = pool.publication.as_ref().ok_or_else(|| {
-            crate::global::publication_failure(
-                rift_protocol::context::SelectionUnavailable::NoResultsFound,
-            )
-        })?;
-        publication
-            .observe(evidence)
-            .map_err(crate::global::publication_failure)?;
-    }
-    Ok(publication)
 }
 
 fn retrieval_response(
@@ -1177,13 +1180,35 @@ mod tests {
         let mut captured = captured();
         captured.pools[1].root = "\u{0001}".repeat(CANDIDATE_BYTES_MAX / 4);
         let store = CandidateViews::default();
-        assert!(
-            store
-                .save(&params(), &captured, None, limits(), SystemTime::UNIX_EPOCH)
-                .is_err()
-        );
+        let refused = store
+            .save(&params(), &captured, None, limits(), SystemTime::UNIX_EPOCH)
+            .expect_err("the escaped search passes the bound");
+        assert_eq!(refused.slug(), errors::mcp::search_hits_too_large::SLUG);
         assert!(store.rows.lock().expect("rows").is_empty());
     }
+
+    /// The bound counts the bytes of the encoded hits, and its refusal names whose hits
+    /// passed it.
+    #[test]
+    fn hits_past_the_bound_of_a_combined_search_are_refused_by_name() {
+        let hits = "\u{0001}".repeat(CANDIDATE_BYTES_MAX / 6 + 1);
+        assert!(hits.len() < CANDIDATE_BYTES_MAX);
+        let refused = combined_hits(&hits).expect_err("the combined bound");
+        assert_eq!(refused.slug(), errors::mcp::search_hits_too_large::SLUG);
+        assert!(
+            refused
+                .to_string()
+                .contains("all searched projects together"),
+            "{refused}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains(&CANDIDATE_BYTES_MAX.to_string()),
+            "{refused}"
+        );
+    }
+
     fn selected_view(store: &CandidateViews, view: &CapturedView) -> bool {
         let mut request = params();
         request.view = Some(view.id.clone());

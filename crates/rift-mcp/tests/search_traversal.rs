@@ -2327,9 +2327,7 @@ async fn search_traversal_outgoing_names_a_callee_installed_after_the_first_walk
 #[tokio::test]
 async fn search_traversal_outgoing_over_an_unavailable_global_api_drops_package_callees()
 -> TestResult {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
+    let port = crate::serving_port::assigned_port()?;
     let configuration = format!(
         "{}\n{OUTGOING_ENGINE}",
         global_table(&format!("http://127.0.0.1:{port}/rift/rest"))

@@ -192,26 +192,6 @@ fn facts_refused(error: &RiftError) -> bool {
     .contains(&slug)
 }
 
-impl get_size2::GetSize for ResolvedFramework {
-    fn get_size(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(get_size2::GetSize::get_heap_size(self))
-    }
-
-    fn get_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (heap, tracker) = get_size2::GetSize::get_heap_size_with_tracker(self, tracker);
-        (std::mem::size_of::<Self>().saturating_add(heap), tracker)
-    }
-
-    fn get_heap_size_with_tracker<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        (
-            self.templates
-                .capacity()
-                .saturating_mul(std::mem::size_of::<ByteRange>()),
-            tracker,
-        )
-    }
-}
-
 impl FrameworkContext {
     /// Resolves Angular component ownership and explicit framework selections.
     ///
@@ -359,6 +339,10 @@ impl FrameworkContext {
                     errors::syntax::source_too_large::SLUG
                         | errors::syntax::too_many_syntax_elements::SLUG
                         | errors::syntax::too_deep::SLUG
+                        | errors::syntax::facts_count_exceeded::SLUG
+                        | errors::syntax::facts_depth_exceeded::SLUG
+                        | errors::syntax::facts_source_too_large::SLUG
+                        | errors::syntax::facts_text_exceeded::SLUG
                 ) =>
             {
                 stated.oversized = true;
@@ -423,6 +407,20 @@ impl FrameworkContext {
     /// The paths an interpretation applies to.
     pub fn paths(&self) -> impl Iterator<Item = &ProjectPath> {
         self.files.keys()
+    }
+
+    /// Every source that holds an Angular component with each template file it names, whether
+    /// the tree holds that file or not.
+    pub fn component_templates(&self) -> impl Iterator<Item = (&ProjectPath, ProjectPath)> {
+        self.stated.iter().flat_map(|(component, stated)| {
+            stated.templates.iter().filter_map(move |template| {
+                let AngularTemplate::External { path } = template else {
+                    return None;
+                };
+                let target = relative_source(component, path)?;
+                is_template(&target).then_some((component, target))
+            })
+        })
     }
 
     /// Context for one captured path, absent when ordinary syntax alone applies.

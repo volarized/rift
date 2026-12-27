@@ -50,6 +50,16 @@ impl Fixture {
     /// Serves a main checkout of the shared file and `files`, and a worktree of it that
     /// changed the files `edited` names.
     async fn serve_files(files: &[(&str, &str)], edited: &[(&str, &str)]) -> TestResult<Self> {
+        Self::serve_worktree("agent-a", files, edited).await
+    }
+
+    /// [`Self::serve_files`] with the worktree in the folder `worktree`, beside the main
+    /// checkout `example-project` or below it.
+    async fn serve_worktree(
+        worktree: &str,
+        files: &[(&str, &str)],
+        edited: &[(&str, &str)],
+    ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let main = directory.path().join("example-project");
         fs::create_dir(&main)?;
@@ -60,9 +70,7 @@ impl Fixture {
             fs::create_dir_all(path.parent().ok_or("the file has a folder")?)?;
             fs::write(path, text)?;
         }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        drop(listener);
+        let port = crate::serving_port::assigned_port()?;
         fs::write(
             main.join("rift.toml"),
             format!(
@@ -74,7 +82,7 @@ impl Fixture {
         let paths = files.iter().map(|(path, _)| *path);
         let paths = paths.chain([SHARED_PATH, "rift.toml"]);
         commit_settled(&main, "add source files", paths.clone());
-        let agent = directory.path().join("agent-a");
+        let agent = directory.path().join(worktree);
         git(
             &main,
             &[
@@ -224,6 +232,15 @@ async fn ready(client: &RunningService<RoleClient, ()>, context: &str) -> TestRe
     Ok(())
 }
 
+/// Stages `text` as the shared file of `worktree` and leaves the file itself as it is.
+fn stage(worktree: &Path, text: &str) -> TestResult {
+    let files = tempfile::tempdir()?;
+    fs::write(files.path().join(SHARED_PATH), text)?;
+    let folder = files.path().to_str().ok_or("temporary path is UTF-8")?;
+    git(worktree, &["--work-tree", folder, "add", SHARED_PATH]);
+    Ok(())
+}
+
 fn text(result: &CallToolResult) -> TestResult<&str> {
     result
         .content
@@ -287,6 +304,69 @@ async fn answers_name_the_worktree() -> TestResult {
         assert_eq!(fixture.source_text(uri).await?, SHARED_TEXT);
         let source = crate::workspace_client::query::literal(row, "source")?;
         assert!(SHARED_TEXT.contains(source), "{row}");
+    }
+    fixture.stop().await
+}
+
+/// Every tool reads the staged files of the worktree its context names: not the files on
+/// disk, and not what the main worktree has staged.
+#[tokio::test]
+async fn a_staged_context_reads_the_staged_files_of_the_worktree_in_every_tool() -> TestResult {
+    const ADDED: &str = "rift://symbol/javascript/flow#added";
+    let fixture = Fixture::serve().await?;
+    stage(
+        &fixture.main,
+        "export function entry() { finish(); }\nfunction finish() { return 'main'; }\n",
+    )?;
+    stage(
+        &fixture.agent,
+        "export function entry() { added(); }\nfunction added() { return 'staged'; }\n",
+    )?;
+    let read = async |tool: &'static str, mut arguments: Value| -> TestResult<Value> {
+        arguments["context"] = json!("worktree=agent-a&staged=true");
+        let request = tool_request(tool, &arguments);
+        let answer = call_retrying_acceptance(&fixture.agent_client, request).await?;
+        assert_eq!(
+            answer["context"]["value"], "worktree=agent-a&staged=true",
+            "{tool}: {answer}"
+        );
+        Ok(answer)
+    };
+
+    let file = "rift://source?namespace=local&worktree=agent-a&path=flow.mjs";
+    let sources = read("sources", json!({"source": file})).await?;
+    assert_eq!(
+        sources["sources"][0]["text"],
+        "export function entry() { added(); }\nfunction added() { return 'staged'; }"
+    );
+
+    let symbols = read("symbols", json!({"symbol": ADDED})).await?;
+    let [address] = source_addresses(&symbols)[..] else {
+        return Err(format!("one staged declaration: {symbols}").into());
+    };
+    let address = SourceAddress::parse(address)?;
+    assert_eq!(address.selector("cached"), Some("true"), "{symbols}");
+    assert_eq!(address.selector("worktree"), Some("agent-a"), "{symbols}");
+
+    let edges = read("edges", json!({"symbol": ENTRY, "direction": "out"})).await?;
+    let called = edges["symbols"][0]["edges"]["out"].to_string();
+    assert!(called.contains(ADDED), "{edges}");
+    assert!(!called.contains("#middle"), "{edges}");
+
+    let flows = read("flows", json!({"from": ENTRY, "to": ADDED})).await?;
+    let steps = flows["flows"][0]["steps"].as_array().ok_or("flow steps")?;
+    assert_eq!(steps.len(), 2, "{flows}");
+
+    // Each page reads the staged files anew, and the second continues the first.
+    let functions = "SELECT ?symbol { ?symbol a :Symbol; :kind 'function' } ORDER BY ?symbol";
+    for (page, symbol) in [(1, ADDED), (2, ENTRY)] {
+        let query = json!({"query": functions, "page": page, "max_results": 1});
+        let search = read("search", query).await?;
+        let [row] = crate::workspace_client::query::rows(&search)? else {
+            return Err(format!("one function on a page: {search}").into());
+        };
+        let found = crate::workspace_client::query::iri(row, "symbol")?;
+        assert_eq!(found, symbol, "page {page}: {search}");
     }
     fixture.stop().await
 }
@@ -433,6 +513,69 @@ async fn shared_file_text_is_the_worktrees() -> TestResult {
     assert_eq!(
         fs::read_to_string(fixture.agent.join(SHARED_PATH))?,
         SHARED_TEXT
+    );
+    fixture.stop().await
+}
+
+/// A worktree below the main checkout's `.rift` folder, whose own `.gitignore` leaves out
+/// everything in it, holds each of its files: unchanged, edited and untracked, before the
+/// server opens it and while it is served.
+#[tokio::test]
+async fn a_worktree_below_the_ignored_state_folder_holds_all_its_files() -> TestResult {
+    const MIDDLE: &str = "rift://symbol/javascript/flow#middle";
+    const FUNCTIONS: &str =
+        "SELECT ?symbol { ?symbol a :Symbol; :kind 'function' } ORDER BY ?symbol";
+    let fixture = Fixture::serve_worktree(
+        "example-project/.rift/worktrees/agent-a",
+        &[("changed.mjs", "export function original() {}\n")],
+        &[
+            ("changed.mjs", "export function edited() {}\n"),
+            ("untracked.mjs", "export function added() {}\n"),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        fs::read_to_string(fixture.main.join(".rift/.gitignore"))?,
+        "*\n",
+        "the state folder leaves out everything below it"
+    );
+    let functions = async || -> TestResult<Vec<String>> {
+        let request = tool_request("search", &json!({"query": FUNCTIONS, "context": CONTEXT}));
+        let answer = call_retrying_acceptance(&fixture.agent_client, request).await?;
+        crate::workspace_client::query::rows(&answer)?
+            .iter()
+            .map(|row| crate::workspace_client::query::iri(row, "symbol").map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        functions().await?,
+        [
+            "rift://symbol/javascript/changed#edited",
+            ENTRY,
+            FINISH,
+            MIDDLE,
+            "rift://symbol/javascript/untracked#added",
+        ]
+    );
+
+    fs::write(
+        fixture.agent.join("changed.mjs"),
+        "export function edited_again() {}\n",
+    )?;
+    fs::write(
+        fixture.agent.join("untracked_too.mjs"),
+        "export function added_later() {}\n",
+    )?;
+    assert_eq!(
+        functions().await?,
+        [
+            "rift://symbol/javascript/changed#edited_again",
+            ENTRY,
+            FINISH,
+            MIDDLE,
+            "rift://symbol/javascript/untracked#added",
+            "rift://symbol/javascript/untracked_too#added_later",
+        ]
     );
     fixture.stop().await
 }

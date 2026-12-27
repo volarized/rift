@@ -41,6 +41,7 @@ mod dataset;
 mod dispatch;
 mod evaluation;
 mod expression;
+mod hits;
 mod identity;
 mod inventory;
 mod limits;

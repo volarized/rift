@@ -4,20 +4,30 @@ use rift_error::RiftError;
 use tree_sitter::{Language, Node};
 
 use crate::extract::{Visited, byte_range};
-use crate::static_analysis::{StaticBinding, StaticBindingKind, StaticFactsParts, field, kind};
-use crate::{PythonBuiltin, PythonKeyword, PythonNodeKind};
+use crate::static_analysis::{
+    PythonClassCheck, StaticBinding, StaticBindingKind, StaticFactsParts, field, kind,
+};
+use crate::{ByteRange, PythonBuiltin, PythonKeyword, PythonNodeKind};
 
 pub(super) struct TypeGuards {
     statement: u16,
+    elif: u16,
+    repeated: u16,
+    conditional: u16,
+    assertion: u16,
+    call: u16,
     negative: u16,
     boolean: u16,
     comparison: u16,
     none: u16,
     parenthesized: u16,
     returns: [u16; 2],
+    /// The statements after which the rest of a block does not run.
+    leaves: [u16; 4],
     names: [u16; 2],
     condition: u16,
     consequence: u16,
+    body: u16,
     alternative: u16,
     argument: u16,
     left: u16,
@@ -34,6 +44,11 @@ impl TypeGuards {
         let field = |name| field(grammar, name);
         Self {
             statement: id(PythonNodeKind::IfStatement),
+            elif: id(PythonNodeKind::ElifClause),
+            repeated: id(PythonNodeKind::WhileStatement),
+            conditional: id(PythonNodeKind::ConditionalExpression),
+            assertion: id(PythonNodeKind::AssertStatement),
+            call: id(PythonNodeKind::Call),
             negative: id(PythonNodeKind::NotOperator),
             boolean: id(PythonNodeKind::BooleanOperator),
             comparison: id(PythonNodeKind::ComparisonOperator),
@@ -43,12 +58,19 @@ impl TypeGuards {
                 id(PythonNodeKind::ReturnStatement),
                 id(PythonNodeKind::RaiseStatement),
             ],
+            leaves: [
+                id(PythonNodeKind::ReturnStatement),
+                id(PythonNodeKind::RaiseStatement),
+                id(PythonNodeKind::ContinueStatement),
+                id(PythonNodeKind::BreakStatement),
+            ],
             names: [
                 id(PythonNodeKind::Identifier),
                 id(PythonNodeKind::Attribute),
             ],
             condition: field("condition"),
             consequence: field("consequence"),
+            body: field("body"),
             alternative: field("alternative"),
             argument: field("argument"),
             left: field("left"),
@@ -67,6 +89,9 @@ impl TypeGuards {
         facts: &mut StaticFactsParts,
     ) -> Result<(), RiftError> {
         let statement = visited.syntax_element();
+        if statement.kind_id() == self.call {
+            return self.record_class_check(visited, source, facts);
+        }
         if statement.kind_id() != self.statement {
             return Ok(());
         }
@@ -76,7 +101,7 @@ impl TypeGuards {
         };
         facts.bindings.push(StaticBinding {
             name: byte_range(name)?,
-            scope: crate::ByteRange {
+            scope: ByteRange {
                 start: byte_range(name)?.start,
                 end: byte_range(scope)?.end,
             },
@@ -86,6 +111,127 @@ impl TypeGuards {
             },
         });
         Ok(())
+    }
+
+    /// Records the parts that run only when an `isinstance` call found the class: the other
+    /// side of an `and`, a branch, or what follows a statement that leaves otherwise.
+    fn record_class_check(
+        &self,
+        visited: Visited<'_, '_>,
+        source: &str,
+        facts: &mut StaticFactsParts,
+    ) -> Result<(), RiftError> {
+        let mut condition = visited.syntax_element();
+        let Some((name, annotation)) = self
+            .checked_class(condition, source)
+            .filter(|_| !condition.has_error())
+        else {
+            return Ok(());
+        };
+        let (name, annotation) = (byte_range(name)?, byte_range(annotation)?);
+        let mut hold = |holds: ByteRange| {
+            if holds.start < holds.end {
+                facts.class_checks.push(PythonClassCheck {
+                    name,
+                    annotation,
+                    holds,
+                });
+            }
+        };
+        // What `condition` is when the call found the class. `not` turns it around.
+        let mut found = true;
+        let mut parent = visited.parent();
+        // Each step ascends within the admitted tree.
+        while let Some(current) = parent {
+            let around = current.syntax_element();
+            let kind = around.kind_id();
+            if kind == self.negative {
+                found = !found;
+            } else if kind == self.boolean {
+                // An `and` is true, and an `or` false, only when both sides are.
+                let is_and = around
+                    .child_by_field_id(self.operator)
+                    .is_some_and(|operator| PythonNodeKind::And.matches(operator.kind()));
+                if is_and != found {
+                    return Ok(());
+                }
+                if let Some(right) = around
+                    .child_by_field_id(self.right)
+                    .filter(|right| right.id() != condition.id())
+                {
+                    hold(byte_range(right)?);
+                }
+            } else if kind != self.parenthesized {
+                if let Some(holds) = self.part_that_holds(current, condition, found)? {
+                    hold(holds);
+                }
+                return Ok(());
+            }
+            condition = around;
+            parent = current.parent();
+        }
+        Ok(())
+    }
+
+    /// The part of `visited`, or behind it, that runs only when its `condition` is `found`.
+    fn part_that_holds(
+        &self,
+        visited: Visited<'_, '_>,
+        condition: Node<'_>,
+        found: bool,
+    ) -> Result<Option<ByteRange>, RiftError> {
+        let element = visited.syntax_element();
+        let kind = element.kind_id();
+        let around = visited.parent().map(Visited::syntax_element);
+        if kind == self.conditional || kind == self.assertion {
+            let mut cursor = element.walk();
+            let parts = element
+                .named_children(&mut cursor)
+                .filter(|part| !part.is_extra())
+                .collect::<Vec<_>>();
+            let is_condition = |index: usize| {
+                parts
+                    .get(index)
+                    .is_some_and(|part| part.id() == condition.id())
+            };
+            if kind == self.conditional {
+                let part = parts.get(if found { 0 } else { 2 });
+                return part
+                    .filter(|_| is_condition(1))
+                    .map(|part| byte_range(*part))
+                    .transpose();
+            }
+            return match around.filter(|_| found && is_condition(0)) {
+                Some(block) => behind(element, block).map(Some),
+                None => Ok(None),
+            };
+        }
+        if element
+            .child_by_field_id(self.condition)
+            .is_none_or(|own| own.id() != condition.id())
+        {
+            return Ok(None);
+        }
+        if kind == self.repeated {
+            let body = element.child_by_field_id(self.body).filter(|_| found);
+            return body.map(byte_range).transpose();
+        }
+        if kind != self.statement && kind != self.elif {
+            return Ok(None);
+        }
+        let Some(consequence) = element.child_by_field_id(self.consequence) else {
+            return Ok(None);
+        };
+        if found {
+            return byte_range(consequence).map(Some);
+        }
+        // The later branches run then, and what follows when this one leaves the block.
+        let end = if kind == self.statement && !ends_with(consequence, &self.leaves) {
+            Some(element)
+        } else {
+            around
+        };
+        end.map(|end| behind(consequence, end)).transpose()
     }
 
     /// Collects the checks that must pass for the if statement's body to run.
@@ -176,6 +322,21 @@ impl TypeGuards {
             return None;
         }
         let call = condition.child_by_field_id(self.argument)?;
+        let (name, annotation) = self.checked_class(call, source)?;
+        let body = statement.child_by_field_id(self.consequence)?;
+        if !ends_with(body, &self.returns) {
+            return None;
+        }
+        let scope = visited.parent()?.syntax_element();
+        Some((name, annotation, scope))
+    }
+
+    /// The plain name and the class an `isinstance` call asks for.
+    fn checked_class<'tree>(
+        &self,
+        call: Node<'tree>,
+        source: &str,
+    ) -> Option<(Node<'tree>, Node<'tree>)> {
         if !PythonBuiltin::Isinstance.matches(statement_text(
             call.child_by_field_id(self.function)?,
             source,
@@ -188,18 +349,25 @@ impl TypeGuards {
         }
         let name = arguments.named_child(0)?;
         let annotation = arguments.named_child(1)?;
-        if name.kind_id() != self.names[0] || !self.names.contains(&annotation.kind_id()) {
-            return None;
-        }
-        let body = statement.child_by_field_id(self.consequence)?;
-        let last =
-            body.named_child(u32::try_from(body.named_child_count().checked_sub(1)?).ok()?)?;
-        if !self.returns.contains(&last.kind_id()) {
-            return None;
-        }
-        let scope = visited.parent()?.syntax_element();
-        Some((name, annotation, scope))
+        (name.kind_id() == self.names[0] && self.names.contains(&annotation.kind_id()))
+            .then_some((name, annotation))
     }
+}
+
+/// Whether the last statement of `body` is one of `kinds`.
+fn ends_with(body: Node<'_>, kinds: &[u16]) -> bool {
+    body.named_child_count()
+        .checked_sub(1)
+        .and_then(|last| body.named_child(u32::try_from(last).ok()?))
+        .is_some_and(|last| kinds.contains(&last.kind_id()))
+}
+
+/// What `around` holds behind `element`.
+fn behind(element: Node<'_>, around: Node<'_>) -> Result<ByteRange, RiftError> {
+    Ok(ByteRange {
+        start: byte_range(element)?.end,
+        end: byte_range(around)?.end,
+    })
 }
 
 fn statement_text<'source>(element: Node<'_>, source: &'source str) -> Option<&'source str> {

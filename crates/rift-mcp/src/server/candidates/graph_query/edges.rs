@@ -1,6 +1,6 @@
 //! Acquisition of complete adjacency from the selected providers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use rift_error::{RiftError, errors};
@@ -12,7 +12,6 @@ use rift_protocol::read::{
     EdgeKind, PackageIdentity, ReadWarning, RuntimeIdentity, Symbol, TraversalDirection,
 };
 use rift_protocol::revision::RevisionPoint;
-use rift_protocol::search_read::SearchUnavailable;
 use rift_protocol::symbol_read::CapturedView;
 use rift_search::sparql::{
     AdjacencySelection, AdjacencyStep, EdgeReification, GraphDatasetBuilder, GraphFact,
@@ -20,7 +19,10 @@ use rift_search::sparql::{
     SyntaxLocation,
 };
 
-use super::super::super::{RequestDeadline, ResolvedWorkspace, RiftMcp};
+use super::super::super::{
+    RequestDeadline, ResolvedWorkspace, RiftMcp, first_moved_dependency, refuse_moved_dependency,
+    refuse_moved_tree,
+};
 use super::exact::{candidate_pages, candidate_request, candidate_symbol};
 use super::installed::{InstalledAnalyses, InstalledTarget};
 
@@ -50,6 +52,12 @@ pub(super) struct AcquiredAdjacency {
     /// Captured occurrence records a walk reached, with the relation each step read.
     records: Vec<(StoredOccurrence, SymbolRelation)>,
     captured_inventory: Option<rift_search::sparql::SemanticInventory>,
+    /// The captured occurrence records an inventory projects, once its acquisition read them:
+    /// every one, or those at the symbols with the constant names of the query.
+    captured_records: Option<Arc<Vec<StoredOccurrence>>>,
+    /// The only symbols whose facts a query reads that selects them by constant names: those
+    /// that carry the names and the other ends of their edges.
+    named_symbols: Option<BTreeSet<SymbolAddress>>,
     named_package_symbols: BTreeMap<SymbolAddress, (Symbol, RevisionIri)>,
     standard_targets: targets::StandardTargets,
     installed: BTreeMap<SymbolAddress, Arc<InstalledTarget>>,
@@ -59,6 +67,9 @@ pub(super) struct AcquiredAdjacency {
     view: Option<CapturedView>,
     pub(super) publication: rift_protocol::context::PublicationAgreement,
     warnings: Vec<ReadWarning>,
+    /// The dependency symbols of each step a walk left out, because the global index does not
+    /// offer the edges of that direction and kind.
+    unoffered: BTreeMap<AdjacencyStep, BTreeSet<SymbolAddress>>,
     incomplete: bool,
     partial: bool,
 }
@@ -89,14 +100,24 @@ impl AcquiredAdjacency {
         Ok(())
     }
 
+    /// Takes in the package symbols `read` named. One this walk already holds stays as it is:
+    /// the project can use two releases or two copies of a package, and each edge names the
+    /// release its own position lies in.
+    ///
+    /// # Errors
+    ///
+    /// Ends the attempt of a query when a file both reads captured changed between them.
     fn admit_package_details(&mut self, read: &InventoryRead) -> Result<(), RiftError> {
         for (identity, target) in &read.installed {
-            if let Some(held) = self.installed.get(identity)
-                && !held.same_capture(target)
-            {
-                return Err(coverage_failure());
+            match self.installed.entry(identity.clone()) {
+                Entry::Vacant(vacant) => {
+                    vacant.insert(Arc::clone(target));
+                }
+                Entry::Occupied(held) if held.get().changed_before(target) => {
+                    accept_changed_dependency(target, 1, &"two reads of it differ")?;
+                }
+                Entry::Occupied(_) => {}
             }
-            self.installed.insert(identity.clone(), Arc::clone(target));
         }
         self.named_package_symbols.extend(
             read.named_package_symbols
@@ -143,14 +164,20 @@ impl AcquiredAdjacency {
         let Some(required) = self.captured_inventory else {
             return Ok(());
         };
-        for record in captured_records(reads)? {
+        let records = match &self.captured_records {
+            Some(records) => Arc::clone(records),
+            None => Arc::new(captured_records(reads, required, &|| {
+                cancellation.is_cancelled()
+            })?),
+        };
+        for record in records.iter() {
             if cancellation.is_cancelled() {
                 return errors::search::query_cancelled().fail();
             }
             if std::time::Instant::now() >= deadline.at().into_std() {
                 return Err(super::deadline_failure(deadline.budget()));
             }
-            let record = self.standard_targets.apply(&record);
+            let record = self.standard_targets.apply(record);
             if required.edges.metadata {
                 dataset.insert_occurrence_row(&record)?;
             }
@@ -199,6 +226,32 @@ impl AcquiredAdjacency {
             }
         }
         Ok(())
+    }
+
+    pub(super) const fn named_symbols(&self) -> Option<&BTreeSet<SymbolAddress>> {
+        self.named_symbols.as_ref()
+    }
+
+    /// Whether a walk left out a step whose edges the global index does not offer.
+    pub(super) fn left_out_steps(&self) -> bool {
+        !self.unoffered.is_empty()
+    }
+
+    fn log_steps_left_out(&self) {
+        for (step, symbols) in &self.unoffered {
+            let Some(first) = symbols.first() else {
+                continue;
+            };
+            rift_tracing::warn!(
+                component = "edges",
+                direction = ?step.direction,
+                kind = step.kind.as_ref(),
+                symbols = symbols.len(),
+                first = %first,
+                "the global index does not offer these edges of the dependency symbols a walk \
+                 reached, so the walk goes on without them"
+            );
+        }
     }
 
     pub(super) const fn is_incomplete(&self) -> bool {
@@ -258,6 +311,34 @@ impl AcquiredAdjacency {
             .collect()
     }
 
+    /// Leaves out the edges that start at a dependency symbol and have an end in `changed`,
+    /// the symbols whose installed files changed under the walk, and logs how many.
+    ///
+    /// The engine places the target of such an edge by a position in the text the walk gave
+    /// it. In a file read later, another declaration can stand there.
+    fn leave_out_edges_of(&mut self, changed: &BTreeSet<SymbolAddress>) {
+        let installed = &self.installed;
+        let stands = |from: &SymbolAddress, to: &SymbolAddress| {
+            !installed.contains_key(from) || !(changed.contains(from) || changed.contains(to))
+        };
+        let before = self.edge_facts.len();
+        self.edge_facts.retain(|edge| stands(&edge.from, &edge.to));
+        self.local.retain(|occurrence| {
+            let from = occurrence.enclosing.as_ref();
+            from.is_none_or(|from| stands(from, &occurrence.target))
+        });
+        let left_out = before.saturating_sub(self.edge_facts.len());
+        if left_out > 0 {
+            rift_tracing::warn!(
+                component = "edges",
+                edges = left_out,
+                "edges between symbols of a changed dependency are left out of a query"
+            );
+        }
+    }
+
+    /// Adds what the walk reached to `dataset`. A dependency symbol whose source `selected`
+    /// asks for and nothing here holds is logged; its other facts stand.
     pub(super) fn project(
         &self,
         dataset: &mut GraphDatasetBuilder,
@@ -285,16 +366,23 @@ impl AcquiredAdjacency {
             })?;
         }
         let mut captured = BTreeSet::new();
+        let mut unsourced = BTreeSet::new();
         if let Some(syntax_elements) = selected.syntax_elements {
-            captured = self.project_captured_declarations(dataset, syntax_elements)?;
-            for endpoint in self.local_endpoints() {
-                if self.owner(endpoint).is_some_and(|owner| !owner.is_local())
+            (captured, unsourced) = self.project_captured_declarations(dataset, syntax_elements)?;
+            unsourced.extend(self.local_endpoints().into_iter().filter(|endpoint| {
+                self.owner(endpoint).is_some_and(|owner| !owner.is_local())
                     && !captured.contains(endpoint)
-                    && !self.installed.contains_key(endpoint)
-                {
-                    return Err(coverage_failure());
-                }
-            }
+                    && !self.installed.contains_key(*endpoint)
+            }));
+        }
+        if let Some(first) = unsourced.first() {
+            rift_tracing::warn!(
+                component = "edges",
+                symbols = unsourced.len(),
+                first = %first,
+                "dependency symbols of a query have no source at hand, so it answers without \
+                 their syntax elements"
+            );
         }
         for (id, target) in &self.installed {
             if !captured.contains(id) {
@@ -397,11 +485,14 @@ impl AcquiredAdjacency {
         Ok(())
     }
 
+    /// Adds the declarations of the released symbols the walk read. Answers the symbols they
+    /// belong to, and those with a declaration whose source the release did not give. A
+    /// symbol whose installed source stands in for the released one is in neither.
     fn project_captured_declarations(
         &self,
         dataset: &mut GraphDatasetBuilder,
         syntax_elements: ReachedContributions,
-    ) -> Result<BTreeSet<&SymbolAddress>, RiftError> {
+    ) -> Result<(BTreeSet<&SymbolAddress>, BTreeSet<&SymbolAddress>), RiftError> {
         if syntax_elements.syntax_metadata && !self.pages.is_empty() {
             return Err(coverage_failure());
         }
@@ -426,41 +517,50 @@ impl AcquiredAdjacency {
                 }
             }
         }
-        for (id, item) in &symbols {
-            if let Some(installed) = self.installed.get(*id) {
-                let source = sources
-                    .get(&installed.unit)
-                    .and_then(|source| source.text.as_deref())
-                    .ok_or_else(coverage_failure)?;
-                if source != installed.source.as_ref() {
-                    return Err(coverage_failure());
-                }
-            }
-            if item.declarations.is_empty()
-                && item.symbol.origin.source_kind != rift_protocol::read::SourceKind::Synthetic
+        let texts = sources
+            .iter()
+            .filter_map(|(&unit, item)| Some((unit, item.text.as_deref()?)))
+            .collect::<BTreeMap<_, _>>();
+        let mut captured = BTreeSet::new();
+        let mut unsourced = BTreeSet::new();
+        for (&id, item) in &symbols {
+            let released = item
+                .declarations
+                .iter()
+                .filter_map(|declaration| {
+                    let unit = declaration.unit.as_ref()?;
+                    let text = texts.get(unit).copied()?;
+                    let excerpt = source_slice(text, &declaration.range).ok()?;
+                    Some((unit, &declaration.range, excerpt))
+                })
+                .collect::<Vec<_>>();
+            let synthetic =
+                item.symbol.origin.source_kind == rift_protocol::read::SourceKind::Synthetic;
+            let whole =
+                released.len() == item.declarations.len() && (synthetic || !released.is_empty());
+            // The released source differs from the installed one: the project patched the
+            // package, or uses another release of it. The installed source stands in.
+            if let Some(installed) = self.installed.get(id)
+                && !(whole
+                    && texts.get(&installed.unit).copied() == Some(installed.source.as_str()))
             {
-                return Err(coverage_failure());
+                continue;
+            }
+            if !whole {
+                unsourced.insert(id);
             }
             let revision = &self.remote_revision(id)?.iri;
-            for declaration in &item.declarations {
-                let unit = declaration.unit.as_ref().ok_or_else(coverage_failure)?;
-                let text = sources
-                    .get(unit)
-                    .and_then(|source| source.text.as_deref())
-                    .ok_or_else(coverage_failure)?;
-                let excerpt = source_slice(text, &declaration.range)?;
+            for (unit, range, excerpt) in released {
                 dataset.insert_contribution_excerpt(
                     id,
                     revision,
-                    SyntaxLocation {
-                        unit,
-                        range: &declaration.range,
-                    },
+                    SyntaxLocation { unit, range },
                     syntax_elements.source.then_some(excerpt),
                 )?;
             }
+            captured.insert(id);
         }
-        Ok(symbols.into_keys().collect())
+        Ok((captured, unsourced))
     }
 
     fn project_remote(
@@ -567,6 +667,44 @@ impl AcquiredAdjacency {
             .map(|owner| owner.address_namespace())
     }
 
+    /// Gives each of `addresses` without an owner the package or runtime the project names it
+    /// from, when it lies outside the project.
+    fn name_owners(
+        &mut self,
+        reads: &rift_server::ReadService,
+        addresses: impl IntoIterator<Item = SymbolAddress>,
+    ) -> Result<(), RiftError> {
+        for address in addresses {
+            if self.owner(&address).is_none()
+                && let Some(owner) = reads.external_target_owner(&address)
+            {
+                self.name_owner(reads, &address, owner)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `owner` for `address` unless a step recorded one before. A dependency can have
+    /// the address of a symbol the project declares: the project owns it then, so a walk reads
+    /// its captured edges whichever use it met first.
+    fn name_owner(
+        &mut self,
+        reads: &rift_server::ReadService,
+        address: &SymbolAddress,
+        owner: SymbolAddressNamespace,
+    ) -> Result<(), RiftError> {
+        if self.owners.contains_key(address) {
+            return Ok(());
+        }
+        let owner = if !owner.is_local() && reads.declares(address)? {
+            SymbolAddressNamespace::Local
+        } else {
+            owner
+        };
+        self.owners.insert(address.clone(), owner);
+        Ok(())
+    }
+
     fn remote_revision(&self, identity: &SymbolAddress) -> Result<&RemoteRevision, RiftError> {
         self.revisions
             .get(&self.owner(identity).ok_or_else(coverage_failure)?)
@@ -637,31 +775,47 @@ impl AcquiredAdjacency {
 }
 
 impl RiftMcp {
+    /// Refuses what was read beside the files of the tree unless they are still those of the
+    /// publication `resolved` serves. A read of files Git keeps takes nothing from the tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of the comparison, or why the read does not stand.
+    pub(super) async fn accept_unmoved_tree(
+        &self,
+        resolved: &ResolvedWorkspace,
+    ) -> Result<(), RiftError> {
+        if resolved.published.serves_git_files() || self.tree_matches(&resolved.published).await? {
+            return Ok(());
+        }
+        Err(refuse_moved_tree("engine references"))
+    }
+
+    /// Walks `selected` over captured and released facts. The inner error refuses a step no
+    /// index answers and names the reason; the client reads it as it is.
+    ///
+    /// With `rows_stand`, each row is true without the others: a walk that starts in the
+    /// project then leaves out the outgoing steps the global index does not offer.
     pub(super) async fn acquire_adjacency(
         &self,
         resolved: &ResolvedWorkspace,
         selected: &AdjacencySelection,
+        rows_stand: bool,
         deadline: RequestDeadline,
         context: &rift_protocol::identity::SymbolNamespace,
-    ) -> Result<Result<AcquiredAdjacency, SearchUnavailable>, RiftError> {
+    ) -> Result<Result<AcquiredAdjacency, RiftError>, RiftError> {
         let mut walk =
             AdjacencyWalk::new(self, resolved, Some(selected), selected.step(0), deadline);
         walk.acquired
             .owners
             .insert(selected.seed.clone(), context.address_namespace());
-        for edge in resolved.published.reads.edges()?.edges() {
-            if let Some(owner) = edge.target_owner() {
-                walk.acquired
-                    .owners
-                    .entry(edge.to().clone())
-                    .or_insert(owner);
-            }
-        }
+        walk.leaves_out_unoffered = rows_stand && context.is_local();
         let mut frontier = BTreeSet::from([selected.seed.clone()]);
         let mut visited = BTreeSet::new();
         let mut depth = 0u32;
         while !frontier.is_empty() && selected.depth.is_none_or(|maximum| depth < maximum) {
             walk.step = selected.step(depth);
+            walk.capture_step(&frontier).await?;
             let mut remote_seeds = Vec::new();
             for seed in std::mem::take(&mut frontier) {
                 let key = (seed.clone(), walk.step);
@@ -678,22 +832,11 @@ impl RiftMcp {
                     }
                     frontier.extend(reached);
                     visited.insert(seed);
-                } else if walk.step.direction == TraversalDirection::Out
-                    && walk.step.kind == EdgeKind::Calls
-                    && (!walk.configuration.enabled
-                        || depth > 0 && walk.index_capabilities().await.is_none())
-                {
-                    // With global access off, or an index that does not answer, an outgoing
-                    // call step reads a dependency target only from its installed source. A
-                    // target without one leaves its calls out of the walk, and every fact
-                    // acquired so far stands.
+                } else if let Some(detail) = walk.calls_left_out(depth).await {
                     walk.acquired.partial = true;
                     let warning = ReadWarning::EdgeCoverageMissing {
                         kinds: vec![EdgeKind::Calls],
-                        detail: "the global index is off or does not answer, and some dependency \
-                                 targets of this walk have no installed source, so their calls \
-                                 are missing from this answer"
-                            .to_owned(),
+                        detail: detail.to_owned(),
                     };
                     if !walk.acquired.warnings.contains(&warning) {
                         walk.acquired.warnings.push(warning);
@@ -705,23 +848,25 @@ impl RiftMcp {
                 }
             }
             if !remote_seeds.is_empty() {
-                let remote = walk.remote_steps(&remote_seeds, &mut frontier).await;
-                if let Some(unavailable) = remote? {
-                    return Ok(Err(unavailable));
+                if resolved.published.serves_git_files() {
+                    return Ok(Err(super::not_served(
+                        "edges of dependencies and standard libraries at a commit or in \
+                         staged files",
+                    )));
                 }
+                if let Err(refusal) = accept_remote_step(&walk.configuration, walk.step, selected) {
+                    return Ok(Err(refusal));
+                }
+                walk.remote_steps(&remote_seeds, &mut frontier).await?;
             }
             if !selected.has_distinct_steps() {
                 frontier.retain(|seed| !visited.contains(seed));
             }
             depth = depth.checked_add(1).ok_or_else(coverage_failure)?;
         }
-        if walk.local.is_some()
-            && !self
-                .engine_tree_matches(&resolved.published)
-                .await
-                .map_err(|_| coverage_failure())?
-        {
-            return Err(coverage_failure());
+        walk.acquired.log_steps_left_out();
+        if walk.local.is_some() {
+            self.accept_unmoved_tree(resolved).await?;
         }
         if (walk.local.is_some() || walk.local_reverse.is_some())
             && let Some(warning) = resolved.published.reads.edge_identity_warning()
@@ -730,11 +875,20 @@ impl RiftMcp {
             walk.acquired.partial = true;
         }
         walk.verify_installed().await?;
+        let reads = &resolved.published.reads;
+        let endpoints = walk.acquired.local_endpoints();
+        let endpoints = endpoints.into_iter().cloned().collect::<Vec<_>>();
+        walk.acquired.name_owners(reads, endpoints)?;
+        if let Err(refusal) = walk.accept_commit_sources() {
+            return Ok(Err(refusal));
+        }
+        let owners =
+            reads.external_target_owners_of(walk.acquired.records.iter().map(|(record, _)| record));
         walk.acquired.standard_targets = self
             .name_standard_targets(
                 resolved,
                 walk.acquired.records.iter().map(|(record, _)| record),
-                &resolved.published.reads.external_target_owners(),
+                &owners,
                 &mut walk.acquired.publication,
                 walk.deadline.graph_walk_end(resolved.capture_elapsed),
             )
@@ -758,13 +912,15 @@ struct AdjacencyWalk<'request> {
         rift_server::CalleeRoots,
     )>,
     neighbors: BTreeMap<(SymbolAddress, AdjacencyStep), Vec<SymbolAddress>>,
-    /// Every captured occurrence record of the snapshot, read at the first static step.
-    captured: Option<Vec<StoredOccurrence>>,
+    /// The captured uses of the seeds of this step, in its direction.
+    captured: BTreeMap<SymbolAddress, Arc<rift_server::AddressUses>>,
     local_reverse: Option<BTreeMap<SymbolAddress, BTreeSet<SymbolAddress>>>,
     /// Each local step has proved it used only its accepted capture after a readiness refusal.
     use_installed: Option<bool>,
     /// A request of this walk to the global index failed, so the walk asks it nothing more.
     index_failed: bool,
+    /// Whether an outgoing step the global index does not offer is left out of the answer.
+    leaves_out_unoffered: bool,
     /// Package analyses this walk's installed targets were placed in, one per source set.
     installed_analyses: InstalledAnalyses,
 }
@@ -788,10 +944,11 @@ impl<'request> AdjacencyWalk<'request> {
             remote: None,
             local: None,
             neighbors: BTreeMap::new(),
-            captured: None,
+            captured: BTreeMap::new(),
             local_reverse: None,
             use_installed: None,
             index_failed: false,
+            leaves_out_unoffered: false,
             installed_analyses: InstalledAnalyses::default(),
         }
     }
@@ -828,6 +985,91 @@ impl<'request> AdjacencyWalk<'request> {
                 && self.acquired.installed.contains_key(seed))
     }
 
+    /// Why this step leaves out the calls of a dependency target without an installed source,
+    /// or `None` when the global index answers them. Every fact acquired so far stands.
+    async fn calls_left_out(&mut self, depth: u32) -> Option<&'static str> {
+        if self.step.direction != TraversalDirection::Out || self.step.kind != EdgeKind::Calls {
+            return None;
+        }
+        if depth > 0 && self.resolved.published.serves_git_files() {
+            return Some(
+                "a read at a commit or of staged files holds the edges of the project alone, so \
+                 the calls of the dependencies this walk reached are missing from this answer",
+            );
+        }
+        (!self.configuration.enabled || depth > 0 && self.index_capabilities().await.is_none())
+            .then_some(
+                "the global index is off or does not answer, and some dependency targets of this \
+                 walk have no installed source, so their calls are missing from this answer",
+            )
+    }
+
+    /// Accepts the symbols this walk reached when the query reads their source: a commit and
+    /// the staged files hold the source of the project alone.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a symbol of a dependency at a commit or in staged files.
+    fn accept_commit_sources(&self) -> Result<(), RiftError> {
+        let sources = self
+            .selected
+            .is_some_and(|selected| selected.syntax_elements.is_some());
+        if !sources || !self.resolved.published.serves_git_files() {
+            return Ok(());
+        }
+        let acquired = &self.acquired;
+        let outside = |endpoint| {
+            acquired
+                .owner(endpoint)
+                .is_some_and(|owner| !owner.is_local())
+        };
+        if acquired.local_endpoints().into_iter().any(outside) {
+            return Err(super::not_served(
+                "syntax elements of dependencies and standard libraries at a commit or in \
+                 staged files",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads the captured uses this step needs, for all seeds of `frontier` together.
+    async fn capture_step(&mut self, frontier: &BTreeSet<SymbolAddress>) -> Result<(), RiftError> {
+        self.captured.clear();
+        self.acquired
+            .name_owners(&self.resolved.published.reads, frontier.iter().cloned())?;
+        let seeds = frontier
+            .iter()
+            .filter(|seed| {
+                !self
+                    .neighbors
+                    .contains_key(&(SymbolAddress::clone(seed), self.step))
+                    && self.steps_locally(seed)
+            })
+            .cloned()
+            .collect();
+        self.capture_uses(seeds).await
+    }
+
+    /// Reads the captured uses of `seeds` in the direction of this step, on the read lane:
+    /// the files that state them are read and bound, which no async worker waits for.
+    async fn capture_uses(&mut self, seeds: BTreeSet<SymbolAddress>) -> Result<(), RiftError> {
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        let direction = self.step.direction;
+        let reads = Arc::clone(&self.resolved.published.reads);
+        let uses = self
+            .server
+            .lanes
+            .read
+            .run("graph captured uses", move || {
+                reads.adjacent_uses(&seeds, direction)
+            })
+            .await?;
+        self.captured.extend(uses);
+        Ok(())
+    }
+
     async fn local_step(
         &mut self,
         seed: &SymbolAddress,
@@ -835,7 +1077,8 @@ impl<'request> AdjacencyWalk<'request> {
     ) -> Result<(), RiftError> {
         self.ensure_local().await?;
         let direction = self.step.direction;
-        self.edge_static_step(seed, self.step.kind, frontier)?;
+        self.edge_static_step(seed, self.step.kind, frontier)
+            .await?;
         match (direction, self.step.kind) {
             (TraversalDirection::In, EdgeKind::References) => {
                 self.incoming_references(seed, frontier).await?;
@@ -1094,24 +1337,38 @@ impl<'request> AdjacencyWalk<'request> {
         Ok(())
     }
 
-    /// Reads one step of `kind` from the captured occurrence records, read once per walk.
-    fn edge_static_step(
+    /// Reads one step of `kind` from the captured uses of `seed`.
+    async fn edge_static_step(
         &mut self,
         seed: &SymbolAddress,
         kind: EdgeKind,
         frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
-        if self.captured.is_none() {
-            self.captured = Some(captured_records(&self.resolved.published.reads)?);
-        }
         let relation = relation(kind)?;
         let incoming = self.step.direction == TraversalDirection::In;
-        for record in self.captured.iter().flatten() {
+        if !self.captured.contains_key(seed) {
+            self.capture_uses(BTreeSet::from([seed.clone()])).await?;
+        }
+        let Some(uses) = self.captured.get(seed) else {
+            return Ok(());
+        };
+        for edge in uses.edges() {
+            if let Some(owner) = edge.target_owner() {
+                self.acquired
+                    .name_owner(&self.resolved.published.reads, edge.to(), owner)?;
+            }
+            // The owner of a captured use is a symbol or a file module of the project.
+            self.acquired
+                .owners
+                .entry(edge.from().clone())
+                .or_insert(SymbolAddressNamespace::Local);
+        }
+        for record in uses.records() {
             let Some(owner) = &record.owner else {
                 continue;
             };
             let (from, to) = (&owner.candidate.owner, &record.target.candidate.owner);
-            let (near, far) = if incoming { (to, from) } else { (from, to) };
+            let far = if incoming { from } else { to };
             let selected = record.kinds.contains(&kind)
                 || kind == EdgeKind::References
                     && record.kinds.iter().any(|kind| {
@@ -1127,7 +1384,7 @@ impl<'request> AdjacencyWalk<'request> {
                                 | EdgeKind::HasType
                         )
                     });
-            if near == seed && selected {
+            if selected {
                 frontier.insert(far.clone());
                 self.acquired.records.push((record.clone(), relation));
             }
@@ -1189,7 +1446,13 @@ impl<'request> AdjacencyWalk<'request> {
         frontier.extend(calls.local.into_iter().map(|(neighbor, _)| neighbor));
     }
 
-    async fn verify_installed(&self) -> Result<(), RiftError> {
+    /// Compares the installed dependency files this walk captured with those on disk.
+    ///
+    /// # Errors
+    ///
+    /// Ends the attempt of a query when one changed, once. A later attempt keeps what it
+    /// captured, except the edges [`AcquiredAdjacency::leave_out_edges_of`] names.
+    async fn verify_installed(&mut self) -> Result<(), RiftError> {
         if self.acquired.installed.is_empty() {
             return Ok(());
         }
@@ -1203,16 +1466,28 @@ impl<'request> AdjacencyWalk<'request> {
             .chain(&self.acquired.installed_witnesses)
             .cloned()
             .collect();
-        self.server
+        let changed = self
+            .server
             .lanes
             .read
             .run("verify installed dependency sources", move || {
-                for target in targets {
-                    target.verify(&roots, &tree)?;
-                }
-                Ok(())
+                let changed = targets.into_iter().filter_map(|target| {
+                    let error = target.verify(&roots, &tree).err()?;
+                    Some((target, error))
+                });
+                Ok(changed.collect::<Vec<_>>())
             })
-            .await
+            .await?;
+        let Some((target, error)) = changed.first() else {
+            return Ok(());
+        };
+        accept_changed_dependency(target, changed.len(), error)?;
+        let changed = changed
+            .iter()
+            .filter_map(|(target, _)| target.id().ok().cloned())
+            .collect();
+        self.acquired.leave_out_edges_of(&changed);
+        Ok(())
     }
 
     async fn acquire_local_reverse(&mut self) -> Result<(), RiftError> {
@@ -1227,6 +1502,8 @@ impl<'request> AdjacencyWalk<'request> {
             .lanes
             .read
             .run("local reverse caller seeds", move || {
+                // The calls of every seed follow, so their captured edges are read together.
+                capture.edges()?;
                 capture.local_search_view_input()?.semantic_seeds()
             })
             .await?;
@@ -1251,6 +1528,8 @@ impl<'request> AdjacencyWalk<'request> {
             }
 
             self.acquired.edge_facts.extend(calls.edges);
+            let targets = calls.local.iter().map(|(target, _)| target.clone());
+            self.acquired.name_owners(reads, targets)?;
             for (target, _) in calls.local {
                 if self
                     .acquired
@@ -1335,27 +1614,31 @@ impl<'request> AdjacencyWalk<'request> {
         &mut self,
         remote_seeds: &[SymbolAddress],
         frontier: &mut BTreeSet<SymbolAddress>,
-    ) -> Result<Option<SearchUnavailable>, RiftError> {
+    ) -> Result<(), RiftError> {
         let selected = self.selected.ok_or_else(coverage_failure)?;
         let step = self.step;
         let incoming = step.direction == TraversalDirection::In;
-        if !self.configuration.enabled
-            || (incoming && step.kind != EdgeKind::Calls)
-            || selected
-                .syntax_elements
-                .is_some_and(|syntax_elements| syntax_elements.syntax_metadata)
-        {
-            return Err(coverage_failure());
-        }
         self.ensure_remote().await?;
         let remote = self.remote.as_ref().ok_or_else(coverage_failure)?;
         if incoming && !remote.domain.complete {
             return Err(coverage_failure());
         }
-        let bounds =
-            remote
-                .client
-                .edge_bounds(&remote.capabilities, step.direction, &[step.kind])?;
+        let bounds = remote
+            .client
+            .edge_bounds(&remote.capabilities, step.direction, &[step.kind]);
+        let bounds = match bounds {
+            // What the index advertises states this; no request of the walk failed.
+            Err(error)
+                if self.leaves_out_unoffered
+                    && !incoming
+                    && error.slug() == errors::server::read_unsupported::SLUG =>
+            {
+                let left_out = self.acquired.unoffered.entry(step).or_default();
+                left_out.extend(remote_seeds.iter().cloned());
+                return Ok(());
+            }
+            bounds => bounds?,
+        };
         let needs_source = selected.syntax_elements.is_some()
             || selected.occurrences.is_some_and(|usage| usage.source);
         let ids_max = usize::try_from(bounds.max_ids)
@@ -1401,8 +1684,40 @@ impl<'request> AdjacencyWalk<'request> {
                 self.remember_remote_neighbors(step)?;
             }
         }
-        Ok(None)
+        Ok(())
     }
+}
+
+/// Accepts a step from symbols of packages or runtimes, whose edges the global index holds.
+///
+/// # Errors
+///
+/// Refuses, by its reason, a step that no index answers.
+fn accept_remote_step(
+    configuration: &rift_protocol::configuration::GlobalConfiguration,
+    step: AdjacencyStep,
+    selected: &AdjacencySelection,
+) -> Result<(), RiftError> {
+    if !configuration.enabled {
+        return Err(super::not_served(
+            "edges of released packages and runtimes ([global] enabled is false)",
+        ));
+    }
+    if step.direction == TraversalDirection::In && step.kind != EdgeKind::Calls {
+        return Err(super::not_served(format!(
+            "incoming {} edges of released packages and runtimes",
+            step.kind.as_ref()
+        )));
+    }
+    if selected
+        .syntax_elements
+        .is_some_and(|syntax_elements| syntax_elements.syntax_metadata)
+    {
+        return Err(super::not_served(
+            "the kind or language of the syntax elements a walk over released facts reaches",
+        ));
+    }
+    Ok(())
 }
 
 fn call_occurrences(calls: &rift_server::GraphCalls) -> Vec<QueryOccurrence> {
@@ -1454,9 +1769,16 @@ fn call_occurrences(calls: &rift_server::GraphCalls) -> Vec<QueryOccurrence> {
     occurrences.into_values().collect()
 }
 
-/// Every captured use of the snapshot as candidate-bound records.
-fn captured_records(reads: &rift_server::ReadService) -> Result<Vec<StoredOccurrence>, RiftError> {
-    reads.occurrence_records()?.map_err(records_unavailable)
+/// The captured uses of the snapshot that a query with `required` reads, as candidate-bound
+/// records. The read stops soon after `cancelled` holds.
+fn captured_records(
+    reads: &rift_server::ReadService,
+    required: rift_search::sparql::SemanticInventory,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<StoredOccurrence>, RiftError> {
+    reads
+        .occurrence_records_cancellable(required.edge_kinds(), cancelled)?
+        .map_err(records_unavailable)
 }
 
 fn records_unavailable(reason: SymbolUnavailableReason) -> RiftError {
@@ -1628,6 +1950,26 @@ fn source_slice<'source>(
     let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
     let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
     text.get(start..end).ok_or_else(coverage_failure)
+}
+
+/// Accepts that the installed files of `target`, the first of `targets`, changed while a query
+/// read them, for `reason`: the query keeps what it captured, and logs the first change.
+///
+/// # Errors
+///
+/// Ends the attempt instead while the query can start over for the change.
+fn accept_changed_dependency(
+    target: &InstalledTarget,
+    targets: usize,
+    reason: &dyn std::fmt::Display,
+) -> Result<(), RiftError> {
+    if let Some(refusal) = refuse_moved_dependency("installed dependency sources") {
+        return Err(refusal);
+    }
+    if first_moved_dependency() {
+        target.log_changed(targets, reason);
+    }
+    Ok(())
 }
 
 pub(super) fn coverage_failure() -> RiftError {

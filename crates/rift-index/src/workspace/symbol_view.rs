@@ -1,22 +1,21 @@
 use super::overlay::Ascending;
 use super::{
     Arc, BTreeMap, BTreeSet, DocumentationCollection, DocumentationContentIdentity,
-    DocumentationSourceIdentity, IdentifierMatcher, IndexDocument, IndexedFile, Language,
-    NormalizedGraph, NotebookFiles, Path, PathBuf, ProjectPath, ReadableSymbol, RiftError,
+    DocumentationSourceIdentity, IdentifierMatcher, IndexedFile, Language, NormalizedGraph,
+    NotebookFiles, Path, PathBuf, PortableSymbolFacts, ProjectPath, ReadableSymbol, RiftError,
     SymbolAddress, SymbolDeclarations, SymbolMatch, SymbolNamespace, TextSourceFile,
     WorkspaceIndex, WorkspaceIndexLimits, WorkspaceSemantics, errors, symbol_rank,
 };
 
 pub(in crate::workspace) mod candidates;
 pub(crate) use candidates::module_identity;
-mod retained_size;
 
 pub(super) use candidates::CandidateReads;
 
 #[cfg(test)]
 mod tests;
 
-/// Immutable source, semantic and ranking material from one admitted workspace publication.
+/// Immutable source and semantic material from one admitted workspace publication.
 ///
 /// Build-only path matchers, weak rebuild caches and operation observations are not retained.
 #[derive(Clone, Debug)]
@@ -30,12 +29,10 @@ pub struct WorkspaceSymbolView {
     semantics: Arc<WorkspaceSemantics>,
     declarations: Arc<SymbolDeclarations>,
     documentation: Arc<DocumentationCollection>,
-    documents: Arc<[IndexDocument]>,
     limits: WorkspaceIndexLimits,
     identity_complete: bool,
-    retained_bytes: usize,
-    /// The base's view an overlay reads for every path it does not shadow. The maps and
-    /// documents above then hold the overlay's own files alone.
+    /// The base's view an overlay reads for every path it does not shadow. The maps above
+    /// then hold the overlay's own files alone.
     under: Option<ViewUnder>,
 }
 
@@ -60,6 +57,7 @@ impl WorkspaceIndex {
             .map_err(Clone::clone)
     }
 
+    #[rift_tracing::timed("index.symbol_view", component = "index")]
     fn build_symbol_view(&self) -> Result<WorkspaceSymbolView, RiftError> {
         let declarations = self.declarations()?;
         let under = match self.under() {
@@ -69,12 +67,7 @@ impl WorkspaceIndex {
             }),
             None => None,
         };
-        let documents = if under.is_some() {
-            self.index_documents_for(self.files.own().keys().chain(self.text_files.own().keys()))
-        } else {
-            self.index_documents()
-        };
-        let mut view = WorkspaceSymbolView {
+        Ok(WorkspaceSymbolView {
             root: self.root.clone(),
             owner: self.owner.clone(),
             files: self.files.own().clone(),
@@ -93,14 +86,10 @@ impl WorkspaceIndex {
             semantics: Arc::clone(&self.semantics),
             declarations: Arc::clone(declarations),
             documentation: Arc::clone(&self.documentation),
-            documents: Arc::from(documents),
             limits: self.limits,
             identity_complete: !self.inventory_partial(),
-            retained_bytes: 0,
             under,
-        };
-        view.retained_bytes = retained_size::measure(&view);
-        Ok(view)
+        })
     }
 }
 
@@ -118,6 +107,12 @@ impl SymbolDeclarations {
 }
 
 impl WorkspaceSymbolView {
+    /// Paths of the files this view holds itself, without those it reads from a base's view.
+    #[cfg(test)]
+    pub(super) fn own_files(&self) -> Vec<&ProjectPath> {
+        self.files.keys().chain(self.text_files.keys()).collect()
+    }
+
     /// Retains already captured source bytes without adding semantic facts.
     ///
     /// # Errors
@@ -142,7 +137,6 @@ impl WorkspaceSymbolView {
                 view.text_files.insert(path.clone(), Arc::clone(file));
             }
         }
-        view.retained_bytes = retained_size::measure(&view);
         Ok(view)
     }
 
@@ -297,13 +291,6 @@ impl WorkspaceSymbolView {
         self.semantics.graph()
     }
 
-    /// Ranking documents derived from the captured source and declaration facts of the
-    /// files this view holds itself; an overlay's view holds none of its base's.
-    #[must_use]
-    pub fn index_documents(&self) -> &[IndexDocument] {
-        &self.documents
-    }
-
     /// Captured documentation facts, including original source ownership.
     #[must_use]
     pub fn documentation(&self) -> &DocumentationCollection {
@@ -342,7 +329,7 @@ impl WorkspaceSymbolView {
         }
         self.declarations
             .object(identity)
-            .map(|(_, object)| object.as_ref().cloned().map_err(Clone::clone))
+            .map(|(identity, object)| object.read(identity).clone())
             .transpose()
     }
 
@@ -354,13 +341,43 @@ impl WorkspaceSymbolView {
             .map(|(identity, _)| identity)
     }
 
-    /// Iterates established objects without cloning their captured presentation.
+    /// The address of every established object in address order. No object is assembled.
+    pub fn established_identities(&self) -> impl Iterator<Item = &SymbolAddress> {
+        self.declarations
+            .held_objects()
+            .map(|(identity, _)| identity)
+    }
+
+    /// Every established object in address order, without cloning its captured
+    /// presentation. One no read asked for before is assembled as the iterator reaches it.
     pub fn objects(
         &self,
     ) -> impl Iterator<Item = (&SymbolAddress, Result<&ReadableSymbol, RiftError>)> {
+        self.objects_matching(|_, _| true)
+    }
+
+    /// The established objects of which one declaration has facts `select` accepts, in
+    /// address order. The others are not assembled.
+    ///
+    /// An object takes its name, language and kind from one of its declarations, so a caller
+    /// that looks for one of them asks here and compares the object itself: others can be
+    /// among them. An object that cannot be assembled always is, with its failure.
+    pub fn objects_matching<'view>(
+        &'view self,
+        select: impl Fn(&SymbolAddress, &PortableSymbolFacts) -> bool + 'view,
+    ) -> impl Iterator<
+        Item = (
+            &'view SymbolAddress,
+            Result<&'view ReadableSymbol, RiftError>,
+        ),
+    > + 'view {
         self.declarations
-            .assembled_objects()
-            .map(|(identity, object)| (identity, object.as_ref().map_err(Clone::clone)))
+            .held_objects()
+            .filter(move |(identity, object)| object.may_state(|facts| select(identity, facts)))
+            .map(|(identity, object)| {
+                let object = object.read(identity).as_ref();
+                (identity, object.map_err(Clone::clone))
+            })
     }
 
     /// Whether the captured object inventory covers all sources selected for indexing.

@@ -30,7 +30,7 @@ fn symbol(identity: &str, path: &str, name: &str, signature: &str) -> Fallible<I
     ))
 }
 
-/// The digests an apply records are what the next build compares its files against, so
+/// The file keys an apply records are what the next build compares its files against, so
 /// the store answers them back unchanged, and a clear leaves none for any build to keep.
 #[tokio::test]
 async fn recorded_lexical_files_answer_what_an_apply_recorded_until_a_clear() -> TestResult {
@@ -47,9 +47,9 @@ async fn recorded_lexical_files_answer_what_an_apply_recorded_until_a_clear() ->
     let root = tempfile::tempdir()?;
     let index = SearchIndex::open(root.path(), lexical_limits()).await?;
     let path = ProjectPath::new("src/lib.rs")?;
-    let digest = fixture_file_key_1.clone();
+    let source = rift_index::LexicalSource::new(fixture_file_key_1, "");
     let change = rift_index::LexicalChange::new(vec![path.clone()], Vec::new())
-        .with_recorded(vec![(path.clone(), digest.clone())]);
+        .with_recorded(vec![(path.clone(), source.clone())]);
     index
         .apply_lexical(
             &change,
@@ -58,7 +58,7 @@ async fn recorded_lexical_files_answer_what_an_apply_recorded_until_a_clear() ->
         .await?;
     assert_eq!(
         index.recorded_lexical_files("derivation-a").await?,
-        Some(rift_index::WorkspaceFileKeys::new([(path, digest)]))
+        Some(rift_index::WorkspaceFileKeys::new([(path, source)]))
     );
 
     index.clear_lexical("derivation-a").await?;

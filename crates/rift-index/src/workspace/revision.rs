@@ -349,6 +349,72 @@ pub(crate) struct BuildRead {
     proof: ReadProof,
     git: Option<GitIndexSnapshot>,
     base: Option<BaseRead>,
+    /// The index whose files these reads share where the texts are equal.
+    texts: Option<Arc<WorkspaceIndex>>,
+    ahead: Option<Arc<ReadAhead>>,
+}
+
+/// The bytes the workers of one parallel batch may still read before the in-order fold
+/// counts them.
+#[derive(Debug)]
+struct ReadAhead {
+    left: AtomicUsize,
+}
+
+/// The bytes of one file taken from a [`ReadAhead`]. They are given back when the file is
+/// left out, and stay taken once [`Self::keep`] says the batch holds the file.
+#[derive(Debug)]
+pub(crate) struct ReadBytes<'batch> {
+    ahead: Option<&'batch ReadAhead>,
+    length: usize,
+}
+
+impl ReadBytes<'_> {
+    /// Leaves the bytes taken: the batch holds the file until its fold.
+    pub(crate) fn keep(mut self) {
+        self.ahead = None;
+    }
+}
+
+impl Drop for ReadBytes<'_> {
+    fn drop(&mut self) {
+        if let Some(ahead) = self.ahead {
+            ahead.left.fetch_add(self.length, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Why a worker read no byte of a file: the files of its batch read so far leave no room
+/// for it. The fold reads the file in its turn.
+#[derive(Debug)]
+struct PastReadAhead;
+
+impl std::fmt::Display for PastReadAhead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the files read beside it leave no room for the file")
+    }
+}
+
+impl std::error::Error for PastReadAhead {}
+
+/// What a worker read of one file, or what `again` reads in the file's turn when the worker
+/// left it for lack of room.
+pub(crate) fn read_in_turn<File>(
+    read: Result<File, RiftError>,
+    again: impl FnOnce() -> Result<File, RiftError>,
+) -> Result<File, RiftError> {
+    use std::error::Error as _;
+
+    match read {
+        Err(error)
+            if error
+                .source()
+                .is_some_and(|source| source.downcast_ref::<PastReadAhead>().is_some()) =>
+        {
+            again()
+        }
+        read => read,
+    }
 }
 
 /// The index of the main checkout a build lays its tree over, and how many files this
@@ -370,17 +436,63 @@ impl BuildRead {
             },
             git: git.and_then(GitIndexSource::snapshot),
             base: None,
+            texts: None,
+            ahead: None,
         }
     }
 
+    /// These reads for the workers of one batch, which hold at most `bytes` before its fold
+    /// counts them.
+    pub(crate) fn ahead(&self, bytes: usize) -> Self {
+        Self {
+            ahead: Some(Arc::new(ReadAhead {
+                left: AtomicUsize::new(bytes),
+            })),
+            ..self.clone()
+        }
+    }
+
+    /// Takes the `length` bytes of the file at `path` from the room of the batch.
+    ///
+    /// # Errors
+    /// Refuses a file the batch has no room for, which [`read_in_turn`] reads later.
+    pub(crate) fn take_bytes(&self, path: &Path, length: u64) -> Result<ReadBytes<'_>, RiftError> {
+        let length = usize::try_from(length).unwrap_or(usize::MAX);
+        let ahead = self.ahead.as_deref();
+        if let Some(ahead) = ahead
+            && ahead
+                .left
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(length)
+                })
+                .is_err()
+        {
+            return errors::index::workspace_changed_during_capture()
+                .path(path)
+                .source(PastReadAhead)
+                .fail();
+        }
+        Ok(ReadBytes { ahead, length })
+    }
+
     /// These reads, taking from `base` every file Git proves holds the blob `base` holds
-    /// at the same path.
+    /// at the same path, and sharing every other file whose text equals the one there.
     pub(crate) fn beside(mut self, base: Option<Arc<WorkspaceIndex>>) -> Self {
+        self.texts.clone_from(&base);
         self.base = base.map(|index| BaseRead {
             index,
             taken: Arc::default(),
         });
         self
+    }
+
+    /// These reads, sharing every file whose text equals the one `base` holds at the same
+    /// path. It adds no file taken by its stat: the bytes read decide.
+    pub(crate) fn sharing(&self, base: &Arc<WorkspaceIndex>) -> Self {
+        Self {
+            texts: Some(Arc::clone(base)),
+            ..self.clone()
+        }
     }
 
     /// How many files these reads took from the base without reading their bytes.
@@ -421,6 +533,27 @@ impl BuildRead {
                 proven: true,
             },
         ))
+    }
+
+    /// `file` as the base holds it, when both hold the same text and executable bit: the
+    /// base's text and key under this read, so that the tree shares the file and derives
+    /// nothing from it. This covers the files [`Self::take_from_base`] can't prove equal,
+    /// such as those of a worktree whose index names only whole seconds. The text was read
+    /// already, and only texts of one length are compared.
+    pub(crate) fn share_with_base(&self, file: TextSourceFile) -> TextSourceFile {
+        let Some(base) = &self.texts else {
+            return file;
+        };
+        match base.held_text(file.path()) {
+            Some(held)
+                if held.executable() == file.executable()
+                    && !Arc::ptr_eq(held.shared_content(), file.shared_content())
+                    && held.shared_content() == file.shared_content() =>
+            {
+                held.reread(file.read_record(), file.executable())
+            }
+            _ => file,
+        }
     }
 
     /// The blob the Git index entry at `path` stages, when the stat of the open `file`

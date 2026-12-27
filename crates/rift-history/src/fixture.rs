@@ -8,7 +8,7 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// One git invocation in `root` with `arguments`, and the fixture identity, clock, and
@@ -124,6 +124,18 @@ fn plumb(root: &Path, arguments: &[&str], stdin: &[u8]) -> String {
 #[must_use]
 pub fn hash_object(root: &Path, path: &str) -> String {
     plumb(root, &["hash-object", path], b"")
+}
+
+/// The file Git keeps the unpacked object `id` in, below the `.git` folder of `root`. A
+/// fixture that moves it away leaves the repository as a clone that holds not every object.
+///
+/// # Panics
+///
+/// Panics when `id` is not an object id.
+#[must_use]
+pub fn loose_object(root: &Path, id: &str) -> PathBuf {
+    let (folder, name) = id.split_at(2);
+    root.join(".git/objects").join(folder).join(name)
 }
 
 /// Initializes a repository in `root` on branch `main`, with line-ending conversion off

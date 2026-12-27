@@ -10,6 +10,9 @@ use crate::{ByteRange, StaticBindingKind, StaticFacts, SyntaxLimits, SyntaxSymbo
 
 use super::{FUNCTION_KIND_WORD, METHOD_KIND_WORD, VARIABLE_KIND_WORD};
 
+/// The classes and functions under each qualified name, by where they start.
+type Scopes<'symbols> = BTreeMap<&'symbols str, BTreeMap<u64, &'symbols SyntaxSymbol>>;
+
 pub(super) fn apply(
     symbols: &mut [SyntaxSymbol],
     facts: &StaticFacts,
@@ -24,7 +27,7 @@ pub(super) fn apply(
         return Ok(());
     }
     let mut work = LoopBudget::new(limits.syntax_elements_max());
-    let mut scopes = BTreeMap::<_, Vec<_>>::new();
+    let mut scopes = Scopes::new();
     for symbol in symbols.iter() {
         charge(&mut work)?;
         if matches!(
@@ -34,7 +37,7 @@ pub(super) fn apply(
             scopes
                 .entry(symbol.qualified_name.as_str())
                 .or_default()
-                .push(symbol);
+                .insert(symbol.item_range.start, symbol);
         }
     }
     let mut names = BTreeSet::new();
@@ -101,7 +104,7 @@ pub(super) fn apply(
 fn nonlocal_container(
     symbol: &SyntaxSymbol,
     scope: ByteRange,
-    scopes: &BTreeMap<&str, Vec<&SyntaxSymbol>>,
+    scopes: &Scopes<'_>,
     names: &BTreeSet<(ByteRange, &str)>,
     declarations: &BTreeMap<(ByteRange, &str), StaticBindingKind>,
     work: &mut LoopBudget,
@@ -112,15 +115,14 @@ fn nonlocal_container(
         let Some(candidates) = scopes.get(name) else {
             break;
         };
-        let mut enclosing = None;
-        for &candidate in candidates {
-            charge(work)?;
-            if candidate.item_range.encloses(symbol.item_range) {
-                enclosing = Some(candidate);
-                break;
-            }
-        }
-        let Some(candidate) = enclosing else {
+        // Scopes of one qualified name lie beside each other, so only the last one that
+        // starts before the symbol can enclose it.
+        let Some(candidate) = candidates
+            .range(..=symbol.item_range.start)
+            .next_back()
+            .map(|(_, &candidate)| candidate)
+            .filter(|candidate| candidate.item_range.encloses(symbol.item_range))
+        else {
             break;
         };
         let key = (candidate.item_range, symbol.name.as_str());

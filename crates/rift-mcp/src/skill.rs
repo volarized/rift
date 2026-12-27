@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 
 /// Skill directory name below an agent's skills folder, and the plugin's name.
 pub const SKILL_NAME: &str = "rift";
+/// The query that counts the usages of one symbol, whose address goes inside the `<>`.
+pub(crate) const USAGE_COUNT_QUERY: &str = "SELECT (COUNT(?u) AS ?n) {<symbol-address> :usages ?u}";
 /// Sidecar file carrying every served tool's parameters.
 pub const TOOLS_REFERENCE_FILE: &str = "tools.md";
 /// Frontmatter `description`: Claude Code reads this to decide when to load
@@ -248,11 +250,13 @@ fn skill_markdown(form: SkillForm) -> String {
          - Third-level callees: `SELECT ?s {<symbol-address> :calls/:calls/:calls ?s}`\n\
          - Flows: `SELECT ?flow ?index ?symbol {SERVICE :flows {?flow :query \"load_config\"; \
          :max_results 2; :steps ?step . ?step :index ?index; :value ?symbol}} ORDER BY ?flow ?index`\n\
-         - Regex: `SELECT ?p {SERVICE :search {?h :pattern \"TODO|FIXME\"; :target \"file\"; :path ?p}}`\n\
-         - Count: `SELECT (COUNT(?u) AS ?n) {<symbol-address> :usages ?u}`\n\n\
-         Pass `page` and `max_results` to read another page with the same `context`. Live files can \
-         change between pages, so an entry can repeat or be missed. Use `revision` inside `context` \
-         for committed source.\n\n\
+         - Regex: `SELECT ?p {SERVICE :search {?h :pattern \"TODO|FIXME\"; :target \"file\"; :path ?p}}`\n",
+    );
+    let _ = writeln!(rendered, "- Count: `{USAGE_COUNT_QUERY}`\n");
+    rendered.push_str(
+        "Read page 1 first, then pass `page` with the same `query` and `context`: later pages \
+         continue the answer of page 1. When one is refused, read page 1 again. Use `revision` \
+         inside `context` for committed source.\n\n\
          `symbols` shows documentation, up to 5 edges per direction and the \
          first 100 lines of each source by default. Use `sources` for code and `edges` for all edges.\n\n",
     );
@@ -325,15 +329,18 @@ fn worktree_guidance_markdown() -> String {
      selects the deepest worktree containing that folder.\n\n\
      Each answer repeats the context \
      it read; copy that value for later calls and check it against your working directory.\n\n\
-     With one checkout, an omitted context reads its live files. With several, a call without \
-     context is refused and lists the worktree names, folders and branches. Client helpers \
+     With one checkout, an omitted context reads its live files. With several, live files, \
+     staged files and `HEAD` differ between worktrees: a call that reads them without \
+     `worktree` is refused, and the refusal lists the worktree names, folders and branches. A \
+     branch, a tag or a commit ID needs no worktree, as in `revision=main`. Client helpers \
      can fill a missing value: Codex supplies its working folder, and \
      `rift configure mcp --agent claude` installs a hook for Claude Code in linked worktrees.\n\n\
      An explicit context wins. The plugin alone installs no hook.\n\n\
      Join context keys with `&`: `worktree=agent-a&revision=HEAD~1` reads a commit, \
      `worktree=.&staged=true` reads the Git index, and `package=pkg:cargo/serde@1.0.228` \
      selects a package release. `project=docs-site&profile=docs` selects a registered \
-     project's profile. `change` takes a context on each side as `from` and `to`.\n\n"
+     project's profile. `change` takes a context on each side as `from` and `to`, each \
+     under the same rule.\n\n"
         .to_owned()
 }
 

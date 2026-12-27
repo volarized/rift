@@ -1,6 +1,6 @@
 //! Candidate facts and selected source syntax for remote graph reads.
 use super::super::super::ResolvedWorkspace;
-use super::{RequestDeadline, RiftMcp, edges::coverage_failure, unavailable};
+use super::{RequestDeadline, RiftMcp, edges::coverage_failure, not_served, unavailable};
 use rift_error::RiftError;
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 use rift_protocol::mcp_symbol::SymbolsRequest;
@@ -12,8 +12,7 @@ use rift_protocol::symbol_read::{
     SYMBOL_MAX_RESULTS, SymbolCandidate, SymbolCandidatesResult, SymbolUnavailableReason,
 };
 use rift_search::sparql::{
-    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolNode, SymbolSelection,
-    SyntaxLocation,
+    GraphDatasetBuilder, GraphFact, GraphQuery, RevisionIri, SymbolNode, SyntaxLocation,
 };
 
 pub(super) struct ExactFacts {
@@ -54,18 +53,6 @@ impl ExactFacts {
     }
 }
 
-pub(super) fn selected_symbol(query: &GraphQuery) -> Option<&str> {
-    let selection = query
-        .syntax_element_selection()
-        .map(|selected| selected.symbols)
-        .or_else(|| query.history_selection())
-        .or_else(|| query.symbol_selection());
-    match selection {
-        Some(SymbolSelection::Identified(id)) => Some(id),
-        _ => None,
-    }
-}
-
 impl RiftMcp {
     pub(super) async fn acquire_exact_graph(
         &self,
@@ -75,7 +62,7 @@ impl RiftMcp {
         selected_owner: &SymbolNamespace,
         deadline: RequestDeadline,
     ) -> Result<Result<Option<ExactFacts>, SearchUnavailable>, RiftError> {
-        let Some(id) = selected_symbol(query) else {
+        let Some(id) = query.selected_symbol() else {
             return Ok(Ok(None));
         };
         if selected_owner.is_local() {
@@ -99,19 +86,32 @@ impl RiftMcp {
             Ok(release) => release,
             Err(reason) => return Ok(Err(unavailable(reason.reason()))),
         };
-        let Some((revision, registry)) = release
-            .filter(|_| configuration.enabled && !query.names_local_graph())
-            .filter(|_| {
-                crate::global::served_release(
-                    context,
-                    &selected_owner.address_namespace(),
-                    registry.as_ref(),
-                    requested_revision,
-                    &configuration.registries,
-                )
-                .is_ok()
-            })
-        else {
+        if !configuration.enabled {
+            return Err(not_served(
+                "facts of released packages and runtimes ([global] enabled is false)",
+            ));
+        }
+        if query.names_local_graph() {
+            return Err(not_served(
+                "facts of a released package or runtime in a query that selects its graph with \
+                 FROM or GRAPH",
+            ));
+        }
+        if crate::global::served_release(
+            context,
+            &selected_owner.address_namespace(),
+            registry.as_ref(),
+            requested_revision,
+            &configuration.registries,
+        )
+        .is_err()
+        {
+            return Err(not_served(
+                "facts of a package that does not come from the registry [global.registries] names \
+                 for its manager",
+            ));
+        }
+        let Some((revision, registry)) = release else {
             return Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)));
         };
         let request = candidate_request(&identity, &revision, registry.as_ref());

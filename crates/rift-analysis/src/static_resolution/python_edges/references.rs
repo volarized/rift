@@ -277,7 +277,7 @@ impl<'source> Index<'source> {
         else {
             return None;
         };
-        let module = self.files.get(self.python.module_path(&name)?)?;
+        let module = self.files.names(self.python.module_path(&name)?)?;
         let mut declaration: Option<Target<'source>> = None;
         for binding in module.by_name.get(member.trim())? {
             work.charge();

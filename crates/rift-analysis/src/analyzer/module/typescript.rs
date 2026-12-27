@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use rift_core::ProjectPath;
+use rift_core::{ProjectPath, constants::PROJECT_PATH_BYTES_MAX};
 use rift_protocol::identity::{SymbolAddress, SymbolNamespace, SymbolPath};
 use rift_protocol::read::SymbolKind;
 use rift_syntax::{
@@ -33,7 +33,7 @@ pub(crate) use entry::{
     Manifest, PACKAGE_MANIFEST, PackageFileField, PackageFileFields, PackageFiles, folder_path,
     manifest_directory, nested_runtime_candidates, package_file_candidates,
 };
-pub(crate) use resolution::ResolutionModes;
+pub(crate) use resolution::{ResolutionModes, configuration_sources, states_no_configuration};
 
 /// The shipped ECMAScript entry language of a physical module.
 fn module_language(language: &rift_protocol::read::Language) -> Option<ShippedLanguage> {
@@ -45,6 +45,28 @@ fn module_language(language: &rift_protocol::read::Language) -> Option<ShippedLa
         } else {
             ShippedLanguage::JavaScript
         })
+}
+
+/// The dependents of the package manifest among the ECMAScript files of `documents`, which are
+/// all that the preparation of these files states in `dependents`.
+pub(crate) fn manifest_dependents(
+    dependents: &BTreeMap<String, BTreeSet<String>>,
+    documents: &[&crate::IndexedFile],
+) -> Arc<BTreeMap<String, BTreeSet<String>>> {
+    let is_ecmascript = |path: &str| {
+        documents
+            .binary_search_by(|document| document.path().as_str().cmp(path))
+            .is_ok_and(|at| module_language(documents[at].syntax().language()).is_some())
+    };
+    let files = dependents
+        .get(PACKAGE_MANIFEST)
+        .into_iter()
+        .flatten()
+        .filter(|path| is_ecmascript(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let stated = (!files.is_empty()).then(|| (PACKAGE_MANIFEST.to_owned(), files));
+    Arc::new(stated.into_iter().collect())
 }
 
 pub(super) fn manifest_path(directory: &str) -> String {
@@ -84,7 +106,7 @@ pub(super) fn prepare(
         let module = format!("./{}", file.path.as_str());
         prepare_file(input, file, &module, prepared);
     });
-    retain_unique_scoped_identities(&mut prepared, |_, _, _| true);
+    ScopedCheck::of(&prepared, |_, _, _| true).apply(&mut prepared);
     prepared
 }
 
@@ -114,7 +136,11 @@ fn prepare_with(
     let metadata = captured_metadata(input);
     let mut prepared = PreparedModule::default();
     // Every entry of the package is decided over the files captured once here.
-    let files = PackageFiles::captured(input);
+    let files = rift_tracing::traced!(
+        component = "analysis",
+        operation = "analysis.typescript_package_files",
+        { PackageFiles::captured(input) }
+    );
     let mut imported = BTreeSet::new();
     // Each file an entry names, with a module or without one the entries settle.
     let mut entry_files = BTreeSet::new();
@@ -225,6 +251,7 @@ fn prepare_local_files(
 /// TypeScript's checker resolves an augmentation's name from its containing file
 /// (`mergeModuleAugmentation` calls `resolveExternalModuleName` on `moduleAugmentation.name`).
 /// An augmentation whose module resolves to no file holding a module takes no identity.
+#[rift_tracing::timed("analysis.typescript_augmentations", component = "analysis")]
 fn prepare_relative_augmentations(
     input: &ModulePlacementInput<'_>,
     files: &PackageFiles<'_>,
@@ -320,7 +347,7 @@ fn prepare_relative_files(
 
 // Equal identities share the owner, language and namespace. Escaped declaration names
 // cannot contain `#`, so the first `#` starts the fragment.
-fn scope_prefix(identity: &SymbolAddress) -> Option<&str> {
+pub(crate) fn scope_prefix(identity: &SymbolAddress) -> Option<&str> {
     let wire = identity.as_str();
     wire.strip_prefix("rift://symbol/")?;
     // The fragment names the declaration; everything before it names the namespace.
@@ -330,14 +357,252 @@ fn scope_prefix(identity: &SymbolAddress) -> Option<&str> {
     )
 }
 
-#[rift_tracing::timed("analysis.typescript_scoped_identities", component = "analysis")]
-fn retain_unique_scoped_identities(
-    prepared: &mut PreparedModule,
-    may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolAddress>>, &HashSet<&str>) -> bool,
-) {
-    if prepared.scoped_anchors.is_empty() {
-        return;
+/// What the check of the scoped identities read, and the names it refused.
+///
+/// The check compares identities across every file of the tree and nothing else: where a
+/// name stands in its file is no part of it. While each file states the same names with the
+/// same identities, the check decides the same.
+#[derive(Debug, Default)]
+struct ScopedCheck {
+    anchors: super::Anchors,
+    scoped: BTreeMap<String, Arc<ScopedIdentityAnchors>>,
+    exported: Vec<SymbolAddress>,
+    /// The refused names of each file.
+    refused: BTreeMap<String, Vec<String>>,
+}
+
+impl ScopedCheck {
+    fn of(
+        prepared: &PreparedModule,
+        may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolAddress>>, &HashSet<&str>) -> bool,
+    ) -> Self {
+        if prepared.scoped_anchors.is_empty() {
+            return Self::default();
+        }
+        Self::reading(prepared, refused_scoped_identities(prepared, may_own))
     }
+
+    /// The check that read `prepared` and refused the `refused` names.
+    fn reading(prepared: &PreparedModule, refused: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            refused,
+            anchors: prepared.anchors.clone(),
+            scoped: prepared.scoped_anchors.clone(),
+            exported: prepared
+                .exports
+                .iter()
+                .map(|binding| binding.identity.clone())
+                .collect(),
+        }
+    }
+
+    /// Whether `prepared` states what this check read. The files no edit reached hold the
+    /// same allocations and are equal without a look at them.
+    fn holds_for(&self, prepared: &PreparedModule) -> bool {
+        if prepared.scoped_anchors.is_empty() && self.scoped.is_empty() {
+            return true;
+        }
+        same_in_every_file(
+            &self.scoped,
+            &prepared.scoped_anchors,
+            same_scoped_identities,
+        ) && same_in_every_file(&self.anchors, &prepared.anchors, PartialEq::eq)
+            && self
+                .exported
+                .iter()
+                .eq(prepared.exports.iter().map(|binding| &binding.identity))
+    }
+
+    /// The check of `prepared`, made from this one by checking the changed modules again.
+    ///
+    /// Two names have one identity only inside one module, whose files share a scope. So a
+    /// changed file reaches the files of its own scopes, before and after, and no other.
+    /// `scope_of` answers the one scope of a file where it is known. `None` when a file with
+    /// names of several modules has one of a changed module: then every file is checked.
+    fn after<'a>(
+        &self,
+        prepared: &'a PreparedModule,
+        scope_of: impl Fn(&str, &Arc<BTreeMap<String, SymbolAddress>>) -> Option<&'a str>,
+    ) -> Option<Self> {
+        if self.anchors.is_empty() || prepared.scoped_anchors.is_empty() {
+            return None;
+        }
+        let scopes = self.changed_scopes(prepared)?;
+        let mut part = PreparedModule::default();
+        for (path, anchors) in &prepared.anchors {
+            let identities = || identities_of(&prepared.anchors, &prepared.scoped_anchors, path);
+            let Some(scope) = scope_of(path, anchors).or_else(|| common_scope(identities())) else {
+                if identities()
+                    .any(|id| scope_prefix(id).is_none_or(|scope| scopes.contains(scope)))
+                {
+                    return None;
+                }
+                continue;
+            };
+            if scopes.contains(scope) {
+                part.anchors.insert(path.clone(), Arc::clone(anchors));
+                if let Some(scoped) = prepared.scoped_anchors.get(path) {
+                    part.scoped_anchors.insert(path.clone(), Arc::clone(scoped));
+                }
+            }
+        }
+        part.exports = prepared
+            .exports
+            .iter()
+            .filter(|export| {
+                scope_prefix(&export.identity).is_none_or(|scope| scopes.contains(scope))
+            })
+            .cloned()
+            .collect();
+        let mut refused = self.refused.clone();
+        refused.retain(|path, _| {
+            prepared.anchors.contains_key(path) && !part.anchors.contains_key(path)
+        });
+        refused.extend(refused_scoped_identities(&part, |_, _, _| true));
+        Some(Self::reading(prepared, refused))
+    }
+
+    /// The scopes of the files and exports that differ in `prepared`, those they had here
+    /// included. `None` when a changed file has names in several.
+    fn changed_scopes<'a>(&'a self, prepared: &'a PreparedModule) -> Option<BTreeSet<&'a str>> {
+        let mut changed = changed_files(
+            &self.scoped,
+            &prepared.scoped_anchors,
+            same_scoped_identities,
+        );
+        changed.extend(changed_files(
+            &self.anchors,
+            &prepared.anchors,
+            PartialEq::eq,
+        ));
+        let mut scopes = BTreeSet::new();
+        for path in changed {
+            for (anchors, scoped) in [
+                (&self.anchors, &self.scoped),
+                (&prepared.anchors, &prepared.scoped_anchors),
+            ] {
+                let mut identities = identities_of(anchors, scoped, path).peekable();
+                if identities.peek().is_some() {
+                    scopes.insert(common_scope(identities)?);
+                }
+            }
+        }
+        // The exports stand in the order of their files: an edit changes one run of them.
+        let held = self.exported.iter().collect::<Vec<_>>();
+        let now = prepared
+            .exports
+            .iter()
+            .map(|export| &export.identity)
+            .collect::<Vec<_>>();
+        let first = held
+            .iter()
+            .zip(&now)
+            .take_while(|(held, now)| held == now)
+            .count();
+        let (held, now) = (&held[first..], &now[first..]);
+        let last = held
+            .iter()
+            .rev()
+            .zip(now.iter().rev())
+            .take_while(|(held, now)| held == now)
+            .count();
+        let (held, now) = (&held[..held.len() - last], &now[..now.len() - last]);
+        for identity in held.iter().chain(now).copied() {
+            scopes.insert(scope_prefix(identity)?);
+        }
+        Some(scopes)
+    }
+
+    /// Takes the refused names out of `prepared`.
+    fn apply(&self, prepared: &mut PreparedModule) {
+        for (path, names) in &self.refused {
+            let Some(scoped) = prepared.scoped_anchors.get_mut(path) else {
+                continue;
+            };
+            if names.len() == scoped.len() {
+                prepared.scoped_anchors.remove(path);
+                continue;
+            }
+            let scoped = Arc::make_mut(scoped);
+            for name in names {
+                scoped.remove(name);
+            }
+        }
+    }
+}
+
+/// Whether both maps scope the same names and give them the same identities.
+fn same_scoped_identities(held: &ScopedIdentityAnchors, now: &ScopedIdentityAnchors) -> bool {
+    held.len() == now.len()
+        && held
+            .iter()
+            .zip(now)
+            .all(|((held_name, held), (name, now))| {
+                held_name == name && held.values().eq(now.values())
+            })
+}
+
+/// Every identity the file at `path` states.
+fn identities_of<'a>(
+    anchors: &'a super::Anchors,
+    scoped: &'a BTreeMap<String, Arc<ScopedIdentityAnchors>>,
+    path: &str,
+) -> impl Iterator<Item = &'a SymbolAddress> {
+    let named = anchors.get(path).into_iter();
+    let scoped = scoped.get(path).into_iter();
+    named
+        .flat_map(|anchors| anchors.values())
+        .chain(scoped.flat_map(|scoped| scoped.values().flat_map(BTreeMap::values)))
+}
+
+/// The scope all `identities` have, or `None` for several scopes or no identity.
+fn common_scope<'a>(mut identities: impl Iterator<Item = &'a SymbolAddress>) -> Option<&'a str> {
+    let scope = scope_prefix(identities.next()?)?;
+    identities
+        .all(|identity| scope_prefix(identity) == Some(scope))
+        .then_some(scope)
+}
+
+/// The files only one of the maps holds, and those with another value by `same`.
+fn changed_files<'a, V>(
+    held: &'a BTreeMap<String, Arc<V>>,
+    now: &'a BTreeMap<String, Arc<V>>,
+    same: impl Fn(&V, &V) -> bool,
+) -> BTreeSet<&'a str> {
+    let changed = now.iter().filter(|(path, now)| {
+        held.get(*path)
+            .is_none_or(|held| !Arc::ptr_eq(held, now) && !same(held, now))
+    });
+    let gone = held.keys().filter(|path| !now.contains_key(*path));
+    changed
+        .map(|(path, _)| path)
+        .chain(gone)
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether both maps hold the same files, each with the same value by `same`.
+fn same_in_every_file<V>(
+    held: &BTreeMap<String, Arc<V>>,
+    now: &BTreeMap<String, Arc<V>>,
+    same: impl Fn(&V, &V) -> bool,
+) -> bool {
+    held.len() == now.len()
+        && held
+            .iter()
+            .zip(now)
+            .all(|((held_path, held), (path, now))| {
+                held_path == path && (Arc::ptr_eq(held, now) || same(held, now))
+            })
+}
+
+/// The names of each file whose scoped identities another declaration shares. A file with
+/// no scoped name left is named as well.
+#[rift_tracing::timed("analysis.typescript_scoped_identities", component = "analysis")]
+fn refused_scoped_identities(
+    prepared: &PreparedModule,
+    may_own: impl Fn(&str, &Arc<BTreeMap<String, SymbolAddress>>, &HashSet<&str>) -> bool,
+) -> BTreeMap<String, Vec<String>> {
     // Only an original or override mentioned by a scoped group can disqualify it.
     // A path can be skipped only when its established namespace excludes every candidate.
     let mut candidates = HashSet::new();
@@ -391,7 +656,7 @@ fn retain_unique_scoped_identities(
         }
     }
     let anchors = &prepared.anchors;
-    prepared.scoped_anchors.retain(|path, scoped| {
+    let refused_in = |(path, scoped): (&String, &Arc<ScopedIdentityAnchors>)| {
         let accepted = |name: &String, overrides: &BTreeMap<usize, SymbolAddress>| {
             let Some(anchors) = anchors.get(path) else {
                 return false;
@@ -415,17 +680,13 @@ fn retain_unique_scoped_identities(
             .filter(|(name, overrides)| !accepted(name, overrides))
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
-        if refused.len() == scoped.len() {
-            return false;
-        }
-        if !refused.is_empty() {
-            let scoped = std::sync::Arc::make_mut(scoped);
-            for name in refused {
-                scoped.remove(&name);
-            }
-        }
-        true
-    });
+        (refused.len() == scoped.len() || !refused.is_empty()).then(|| (path.clone(), refused))
+    };
+    prepared
+        .scoped_anchors
+        .iter()
+        .filter_map(refused_in)
+        .collect()
 }
 
 /// Names what the files of a package declare in ambient modules.
@@ -461,6 +722,17 @@ fn prepare_file(
     prepared: &mut PreparedModule,
 ) -> bool {
     let anchors = declaration_anchors(input, file, Some(module));
+    prepare_named_file(input, file, module, anchors.into(), prepared)
+}
+
+/// Prepares a file whose names have `anchors` already.
+fn prepare_named_file(
+    input: &ModulePlacementInput<'_>,
+    file: &SelectedFile<'_>,
+    module: &str,
+    anchors: Arc<BTreeMap<String, SymbolAddress>>,
+    prepared: &mut PreparedModule,
+) -> bool {
     let class_members = internal_modules::class_member_identities(file, &anchors);
     prepare_anchors(input, file, module, anchors, class_members, prepared)
 }
@@ -469,7 +741,7 @@ fn prepare_anchors(
     input: &ModulePlacementInput<'_>,
     file: &SelectedFile<'_>,
     module: &str,
-    mut anchors: BTreeMap<String, SymbolAddress>,
+    mut anchors: Arc<BTreeMap<String, SymbolAddress>>,
     class_members: ScopedIdentityAnchors,
     prepared: &mut PreparedModule,
 ) -> bool {
@@ -481,13 +753,14 @@ fn prepare_anchors(
             rift_protocol::identity::SymbolNamespace::Package { .. }
         )
     {
-        place_scoped_function_parameters(file, &mut anchors, &scoped);
+        place_scoped_function_parameters(file, Arc::make_mut(&mut anchors), &scoped);
         scoped_returns::place(file, &anchors, &mut scoped);
         scoped_assignment_properties::place(file, &anchors, &mut scoped);
     }
     if let Some(previous) = prepared.anchors.get(file.path.as_str()) {
-        prepared.unresolved_exports |= previous.as_ref() != &anchors;
-        return previous.as_ref() == &anchors;
+        let is_same = *previous == anchors;
+        prepared.unresolved_exports |= !is_same;
+        return is_same;
     }
     let (exports, unresolved) = export_bindings(input.namespace(), file, module, &anchors);
     if !scoped.is_empty() {
@@ -499,7 +772,7 @@ fn prepare_anchors(
     prepared.exports.extend(exports);
     prepared
         .anchors
-        .insert(file.path.as_str().to_owned(), anchors.into());
+        .insert(file.path.as_str().to_owned(), anchors);
     true
 }
 
@@ -1052,6 +1325,20 @@ fn pattern_candidates(
     Some(candidates)
 }
 
+/// The longest expanded target that can name a file: a project path behind `./`.
+const EXPANDED_TARGET_BYTES_MAX: usize = PROJECT_PATH_BYTES_MAX + "./".len();
+
+/// `pattern` with `capture` in place of every star, or `None` when that is longer than
+/// `bytes_max`. The length is known before the text is built.
+fn expanded_pattern(pattern: &str, capture: &str, bytes_max: usize) -> Option<String> {
+    let stars = pattern.bytes().filter(|byte| *byte == b'*').count();
+    let bytes = capture
+        .len()
+        .checked_mul(stars)?
+        .checked_add(pattern.len() - stars)?;
+    (bytes <= bytes_max).then(|| pattern.replace('*', capture))
+}
+
 /// Every star in a Node target repeats the same subpath capture, including slashes.
 fn target_pattern_match<'path>(pattern: &str, path: &'path str) -> Option<&'path str> {
     let (prefix, _) = pattern.split_once('*')?;
@@ -1206,6 +1493,7 @@ fn entry_path(metadata: &PackageMetadata, language: ShippedLanguage) -> Option<P
 /// Associates explicit declared types with one captured defining export.
 /// Callable facts establish category, not parameter or return equivalence.
 /// Export conditions that name several implementation files associate none of them.
+#[rift_tracing::timed("analysis.typescript_declared_types", component = "analysis")]
 fn map_declared_types(
     files: &PackageFiles<'_>,
     metadata: &PackageMetadata,
@@ -1674,7 +1962,8 @@ impl PackageImports {
                     .and_then(|suffix| suffix.strip_suffix(&pattern.suffix))
                     .filter(|matched| !matched.is_empty())
                 {
-                    selected = Some(chosen(&pattern.targets)?.replace('*', matched));
+                    let target = chosen(&pattern.targets)?;
+                    selected = expanded_pattern(&target, matched, EXPANDED_TARGET_BYTES_MAX);
                     break;
                 }
             }
@@ -1768,7 +2057,11 @@ impl Exports {
         else {
             return false;
         };
-        let expanded = target.replace('*', matched);
+        // The target names `path` with a runtime extension, so a much longer one does not.
+        let bytes_max = spelled.len().saturating_add(PROJECT_PATH_BYTES_MAX);
+        let Some(expanded) = expanded_pattern(target, matched, bytes_max) else {
+            return false;
+        };
         let Some(expanded) = expanded.strip_prefix("./") else {
             return false;
         };
@@ -2083,7 +2376,9 @@ impl ExportTarget {
     /// in place of `*`. Conditions no static consumer enables count when it enables none.
     fn names_other(&self, file: &str, matched: Option<&str>, language: ShippedLanguage) -> bool {
         let is_file = |path: &str| match matched {
-            Some(matched) => path.replace('*', matched) == file,
+            Some(matched) => {
+                expanded_pattern(path, matched, file.len()).is_some_and(|expanded| expanded == file)
+            }
             None => path == file,
         };
         let mut unmatched = true;
@@ -2278,6 +2573,33 @@ fn declaration_anchors_with_public(
     public: &BTreeSet<String>,
 ) -> BTreeMap<String, SymbolAddress> {
     declaration_anchors_in(input, file, module, public, &BTreeMap::new())
+}
+
+/// Whether [`declaration_anchors`] gives the names of `now` the addresses it gave those of
+/// `held`, for one path and owner: both declare the same names in the same order.
+///
+/// The address of a name follows from the names around it. Only an assignment and an ambient
+/// module are read from their places or from the text as well, and in a file with a syntax
+/// error the places decide which declarations are valid. This answers `false` for them.
+fn declares_the_same_names(held: &SyntaxFacts, now: &SyntaxFacts) -> bool {
+    let reads_its_place = |symbol: &SyntaxSymbol| {
+        symbol.syntax_element_kind.is_some_and(|kind| {
+            EcmaScriptNodeKind::AssignmentExpression.matches(kind)
+                || EcmaScriptNodeKind::Module.matches(kind)
+        })
+    };
+    held.language() == now.language()
+        && !held.has_errors()
+        && !now.has_errors()
+        && held.symbols().len() == now.symbols().len()
+        && held.symbols().iter().zip(now.symbols()).all(|(held, now)| {
+            held.kind == now.kind
+                && held.syntax_element_kind == now.syntax_element_kind
+                && held.name == now.name
+                && held.qualified_name == now.qualified_name
+                && held.container == now.container
+                && !reads_its_place(now)
+        })
 }
 
 /// The same, with the module each relative augmentation of the file resolves to, by the

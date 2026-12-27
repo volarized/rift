@@ -47,6 +47,9 @@ const SERVER_ELECTION_FILE_NAME: &str = "server.lock";
 /// written when the election is claimed, so a stop reaches a server that has published no
 /// document yet.
 const ELECTION_RECORD_FILE_NAME: &str = "server.pid";
+/// The stop mark's name under the `.rift` state directory: locked while a stop runs, and
+/// written by a stop that finished. It then stands until the next asked start.
+const STOP_MARK_FILE_NAME: &str = "server.stop";
 /// Most bytes read from one election record: a decimal process id.
 const ELECTION_RECORD_BYTES_MAX: u64 = 32;
 /// Most bytes read from one lock or registration document. Both carry only server fields
@@ -73,6 +76,11 @@ static PROBE_WAIT_DURATION: rift_tracing::Histogram<3> = rift_tracing::Histogram
 const PROBE_LOCK_MODE: &str = "shared";
 /// The `error.type` of a probe that found no free election.
 const PROBE_REFUSED: &str = "refused";
+
+/// The pauses of a claim whose lock file only probes hold, about one second in all. A probe
+/// holds its shared lock for a moment only.
+const PROBE_PAUSES_MAX: usize = 100;
+const PROBE_PAUSE: Duration = Duration::from_millis(10);
 
 /// Longest wait for a server that failed to publish to shut down again.
 const UNPUBLISHED_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
@@ -112,6 +120,16 @@ pub fn claim(root: &Path) -> Result<ElectionGuard, RiftError> {
     claim_state_directory(&root.join(RIFT_STATE_DIRECTORY))
 }
 
+/// Claims the election as [`claim`] does, and waits for probes that hold its file, as
+/// [`lock_past_probes`] does. It blocks the calling thread, so it runs on a blocking one.
+///
+/// # Errors
+///
+/// Returns the same failures as [`claim`].
+pub(crate) fn claim_past_probes(root: &Path) -> Result<ElectionGuard, RiftError> {
+    claim_with_lock(&root.join(RIFT_STATE_DIRECTORY), lock_past_probes)
+}
+
 /// Claims the independent election for a validated local owner and root.
 ///
 /// # Errors
@@ -128,8 +146,16 @@ pub fn claim_with_owner(
     Ok(guard)
 }
 
-/// Claims an election whose files live in `state_directory`.
+/// Claims an election whose files live in `state_directory`, in one attempt.
 pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGuard, RiftError> {
+    claim_with_lock(state_directory, std::fs::File::try_lock)
+}
+
+/// Claims the election in `state_directory`, taking the exclusive lock of its file with `lock`.
+fn claim_with_lock(
+    state_directory: &Path,
+    lock: impl FnOnce(&std::fs::File) -> Result<(), TryLockError>,
+) -> Result<ElectionGuard, RiftError> {
     let state_directory = state_directory.to_path_buf();
     std::fs::create_dir_all(&state_directory).map_err(|source| {
         errors::mcp::election_storage_failed()
@@ -154,13 +180,14 @@ pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGu
         })?;
     let claimed = rift_tracing::lock(SERVER_ELECTION_LOCK)
         .lifelong()
-        .try_acquire(|| election_file.try_lock().map(|()| election_file));
+        .try_acquire(|| lock(&election_file).map(|()| election_file));
     match claimed {
         Ok(election_file) => {
             let guard = ElectionGuard {
                 election_file,
                 document_path: document_path_in(&state_directory),
                 state_directory,
+                published: std::sync::Mutex::new(false),
                 workspace: None,
             };
             // The free election proves any leftover document stale. Scrub it
@@ -188,6 +215,36 @@ pub(crate) fn claim_state_directory(state_directory: &Path) -> Result<ElectionGu
             .source(source)
             .fail(),
     }
+}
+
+/// Takes the exclusive lock of `file` for a claim, past the shared locks of probes.
+///
+/// A probe reads whether a lock is held by taking it in shared mode for a moment, and refuses
+/// an exclusive attempt in that moment. A refused attempt therefore asks in shared mode: a
+/// second refusal names an exclusive holder and returns at once, and a shared lock that is
+/// granted shows that only probes are there, so the claim tries again after a pause. It
+/// blocks the calling thread for at most [`PROBE_PAUSES_MAX`] pauses.
+///
+/// # Errors
+///
+/// Returns [`TryLockError::WouldBlock`] beside an exclusive holder, or when probes held the
+/// file at every attempt, and the lock's own failure.
+pub(crate) fn lock_past_probes(file: &std::fs::File) -> Result<(), TryLockError> {
+    lock_between_probes(file, || std::thread::sleep(PROBE_PAUSE))
+}
+
+/// [`lock_past_probes`], running `pause` between two attempts.
+fn lock_between_probes(file: &std::fs::File, mut pause: impl FnMut()) -> Result<(), TryLockError> {
+    for _ in 0..PROBE_PAUSES_MAX {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {}
+            settled => return settled,
+        }
+        file.try_lock_shared()?;
+        file.unlock().map_err(TryLockError::Error)?;
+        pause();
+    }
+    file.try_lock()
 }
 
 /// Records a claim refused because another process holds the election, with
@@ -228,6 +285,9 @@ pub struct ElectionGuard {
     election_file: rift_tracing::Held<std::fs::File>,
     state_directory: PathBuf,
     document_path: PathBuf,
+    /// Whether the document stands: a later version of it never follows its retirement.
+    /// Held across each write of the document.
+    published: std::sync::Mutex<bool>,
     workspace: Option<(PathBuf, rift_protocol::identity::SymbolNamespace)>,
 }
 
@@ -296,6 +356,34 @@ impl ElectionGuard {
     /// Returns a registered error when the document breaks the [`ServerLock`]
     /// contract or staging or renaming fails.
     pub fn publish(&self, lock: &ServerLock) -> Result<(), RiftError> {
+        let mut published = self.published();
+        self.write_document(lock)?;
+        *published = true;
+        Ok(())
+    }
+
+    /// Replaces the published document by `lock`, this process's later version of it. A
+    /// document already retired stays retired.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::publish`].
+    fn publish_again(&self, lock: &ServerLock) -> Result<(), RiftError> {
+        let published = self.published();
+        if *published {
+            self.write_document(lock)?;
+        }
+        Ok(())
+    }
+
+    fn published(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Validates `lock` and writes it as the document.
+    fn write_document(&self, lock: &ServerLock) -> Result<(), RiftError> {
         if let Some((root, owner)) = &self.workspace {
             validate_workspace_lock(root, owner, lock)?;
         }
@@ -332,6 +420,8 @@ impl ElectionGuard {
     /// once the election lock releases with this guard, [`probe`] classifies
     /// the leftover as stale and the next starter replaces it.
     pub fn retire(&self) {
+        let mut published = self.published();
+        *published = false;
         match std::fs::remove_file(&self.document_path) {
             Ok(()) => return,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -429,6 +519,114 @@ pub(crate) fn stage_and_rename_in(
             .source(error)
             .error()
     })
+}
+
+/// What a finished stop leaves in its mark.
+const STOP_MARK_FINISHED: &[u8] = b"stopped\n";
+/// The attempts of a stop at the lock of its mark. A server that reads the mark holds the
+/// lock for a moment only; another stop holds it until it ends, and its mark serves both.
+const STOP_MARK_ATTEMPTS_MAX: usize = 10;
+const STOP_MARK_PAUSE: Duration = Duration::from_millis(10);
+
+/// The mark of a stop in progress: the lock this process holds on the mark's file. A stop
+/// that fails, or whose process is ended, releases the lock and leaves no mark.
+#[derive(Debug)]
+pub struct StopMark {
+    file: Option<std::fs::File>,
+}
+
+/// Marks in `state_directory` that a stop of its server is in progress, best effort.
+///
+/// A server that restarts itself leaves a moment in which no process holds the election and
+/// no process can be asked to stop. A stop therefore marks first and probes after it, and the
+/// replacement reads [`stop_marked`] after it claimed the election: either the replacement
+/// finds the mark, or the stop finds the replacement. [`StopMark::finish`] keeps the mark
+/// after the stop.
+#[must_use]
+pub fn mark_stop(state_directory: &Path) -> StopMark {
+    match lock_stop_mark(&state_directory.join(STOP_MARK_FILE_NAME)) {
+        Ok(file) => StopMark { file },
+        Err(error) => {
+            // Without the directory no server ever served here.
+            if error.kind() != io::ErrorKind::NotFound {
+                warn_unmarked_stop(&error);
+            }
+            StopMark { file: None }
+        }
+    }
+}
+
+/// Opens and locks the mark at `path`; `None` while another stop holds it.
+fn lock_stop_mark(path: &Path) -> io::Result<Option<std::fs::File>> {
+    // Opening for writing would follow a link planted at the path.
+    if std::fs::symlink_metadata(path).is_ok_and(|held| !held.is_file()) {
+        return Err(io::Error::other("the stop mark is not a regular file"));
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    for _ in 0..STOP_MARK_ATTEMPTS_MAX {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(STOP_MARK_PAUSE),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn warn_unmarked_stop(error: &io::Error) {
+    rift_tracing::warn!(
+        component = "mcp",
+        operation = "server.stop",
+        %error,
+        "the stop could not be marked; a server that restarts now may come up again"
+    );
+}
+
+impl StopMark {
+    /// Keeps the mark until the next asked start: the stop is done, and a replacement still on
+    /// its way must not serve.
+    pub fn finish(self) {
+        if let Some(mut file) = self.file
+            && let Err(error) = file.write_all(STOP_MARK_FINISHED)
+        {
+            warn_unmarked_stop(&error);
+        }
+    }
+}
+
+/// Whether a stop of the server of `state_directory` is in progress, or finished since the
+/// last [`clear_stop_mark`]. The mark of a stop that ended before it finished counts for
+/// nothing, so it never keeps a server from coming back.
+#[must_use]
+pub fn stop_marked(state_directory: &Path) -> bool {
+    let Ok(file) = open_regular_file(&state_directory.join(STOP_MARK_FILE_NAME)) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        // The mark is written before the lock is released, so an unlocked file is settled.
+        Ok(()) => file.metadata().is_ok_and(|mark| mark.len() > 0),
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
+/// Removes the stop mark: a server was started on request.
+pub fn clear_stop_mark(state_directory: &Path) {
+    if let Err(error) = std::fs::remove_file(state_directory.join(STOP_MARK_FILE_NAME))
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        rift_tracing::warn!(
+            component = "mcp",
+            operation = "server.start",
+            state_directory = %state_directory.display(),
+            %error,
+            "the mark of an earlier stop could not be removed"
+        );
+    }
 }
 
 /// The process that holds an election, as its election record names it.
@@ -1022,6 +1220,11 @@ fn election_state_in(state_directory: &Path) -> (ElectionState, Option<ReadFailu
     }
 }
 
+/// Whether a process holds the election in `state_directory`. Another probe is no holder.
+pub(crate) fn election_held(state_directory: &Path) -> bool {
+    election_state_in(state_directory).0 == ElectionState::Held
+}
+
 /// Checks whether an existing lock blocks an exclusive election claim.
 ///
 /// A shared presence probe succeeds alongside another shared lock. A starter
@@ -1215,10 +1418,13 @@ pub async fn serve_repository_elected(
         server.port(),
         server.token(),
         server.product_identity().clone(),
-        server.server_configuration().clone(),
+        server.server_configuration(),
     );
     match guard.publish(&document) {
-        Ok(()) => Ok(ElectedServer { server, guard }),
+        Ok(()) => {
+            follow_settings(&server, &guard, document);
+            Ok(ElectedServer { server, guard })
+        }
         Err(error) => shut_down_unpublished(server, &serving_stop, error)
             .await
             .fail(),
@@ -1364,16 +1570,57 @@ async fn elect_and_serve_with_owner(
         server.port(),
         server.token(),
         server.product_identity().clone(),
-        server.server_configuration().clone(),
+        server.server_configuration(),
     );
     document.root = Some(canonical_root);
     document.namespace = Some(owner);
     match guard.publish(&document) {
-        Ok(()) => Ok(ElectedServer { server, guard }),
+        Ok(()) => {
+            follow_settings(&server, &guard, document);
+            Ok(ElectedServer { server, guard })
+        }
         Err(error) => shut_down_unpublished(server, &serving_stop, error)
             .await
             .fail(),
     }
+}
+
+/// Starts the task that publishes `document` again whenever `server` took over other
+/// `[server]` values: a command reads the values in force from it. The task ends with the
+/// server's stop and holds no election.
+fn follow_settings(server: &HttpServer, guard: &Arc<ElectionGuard>, mut document: ServerLock) {
+    let mut changes = server.settings.subscribe();
+    let stop = server.stop.clone();
+    let guard = Arc::downgrade(guard);
+    drop(tokio::spawn(async move {
+        loop {
+            let settings = changes.borrow_and_update().clone();
+            if settings != document.server {
+                document.server = settings;
+                let (guard, document) = (std::sync::Weak::clone(&guard), document.clone());
+                let written = tokio::task::spawn_blocking(move || {
+                    guard
+                        .upgrade()
+                        .map_or(Ok(()), |guard| guard.publish_again(&document))
+                })
+                .await;
+                if let Ok(Err(error)) = written {
+                    rift_tracing::warn!(
+                        component = "mcp",
+                        operation = "server.settings",
+                        %error,
+                        "the lock document keeps the earlier [server] values"
+                    );
+                }
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                ended = changes.changed() => if ended.is_err() {
+                    return;
+                },
+            }
+        }
+    }));
 }
 
 /// Stops a server whose document never published and returns the publish
@@ -1485,9 +1732,10 @@ mod tests {
     use crate::metrics::tests::recorded;
 
     use super::{
-        ELECTION_RECORD_FILE_NAME, RIFT_STATE_DIRECTORY, SERVER_ELECTION_FILE_NAME,
-        SERVER_ELECTION_LOCK, ServerPresence, StaleReason, claim, claim_state_directory,
-        election_claim_blocked, election_record, probe, probe_state_directory, read_serving,
+        ELECTION_RECORD_FILE_NAME, PROBE_PAUSE, PROBE_PAUSES_MAX, RIFT_STATE_DIRECTORY,
+        SERVER_ELECTION_FILE_NAME, SERVER_ELECTION_LOCK, ServerPresence, StaleReason, claim,
+        claim_past_probes, claim_state_directory, election_claim_blocked, election_held,
+        election_record, lock_between_probes, probe, probe_state_directory, read_serving,
         serve_elected, serve_elected_at, serve_http, served_document, shut_down_unpublished,
     };
 
@@ -1524,6 +1772,26 @@ mod tests {
             root: None,
             namespace: None,
         }
+    }
+
+    /// The mark of a stop holds while the stop runs and after it finished. A stop that ended
+    /// before that, as one whose process was killed, leaves no mark.
+    #[test]
+    fn a_stop_that_never_finished_leaves_no_mark() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state = directory.path();
+        assert!(!super::stop_marked(state));
+
+        let interrupted = super::mark_stop(state);
+        assert!(super::stop_marked(state), "a stop in progress is marked");
+        drop(interrupted);
+        assert!(!super::stop_marked(state), "a stop that broke off is not");
+
+        super::mark_stop(state).finish();
+        assert!(super::stop_marked(state), "a finished stop stays marked");
+        super::clear_stop_mark(state);
+        assert!(!super::stop_marked(state));
+        Ok(())
     }
 
     #[test]
@@ -2001,6 +2269,26 @@ mod tests {
         Ok(())
     }
 
+    /// A later version replaces the published document, and never brings a retired one back.
+    #[test]
+    fn a_later_document_replaces_the_published_one_and_never_a_retired_one() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let guard = claim(directory.path())?;
+        let mut document = valid_document();
+        guard.publish(&document)?;
+
+        document.server.workspaces = 5;
+        guard.publish_again(&document)?;
+        let written: ServerLock =
+            serde_json::from_slice(&fs::read(document_path(directory.path()))?)?;
+        assert_eq!(written, document);
+
+        guard.retire();
+        guard.publish_again(&document)?;
+        assert!(!document_path(directory.path()).exists(), "retired");
+        Ok(())
+    }
+
     #[test]
     fn publish_writes_a_validating_document_and_retire_removes_it() -> TestResult {
         let directory = tempfile::tempdir()?;
@@ -2093,6 +2381,82 @@ mod tests {
         let owner = claim_state_directory(state)?;
         assert!(election_claim_blocked(state));
         drop(owner);
+        Ok(())
+    }
+
+    /// Two handles of one lock file in `directory`: a claim's, and another process's.
+    fn lock_handles(directory: &std::path::Path) -> TestResult<(fs::File, fs::File)> {
+        let path = directory.join(SERVER_ELECTION_FILE_NAME);
+        let open = || {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+        };
+        Ok((open()?, open()?))
+    }
+
+    #[test]
+    fn a_claim_takes_its_lock_after_the_probe_that_held_it() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (claimed, probe) = lock_handles(directory.path())?;
+        probe.try_lock_shared()?;
+        let mut pauses = 0_usize;
+        lock_between_probes(&claimed, || {
+            pauses += 1;
+            if pauses == 3 {
+                probe.unlock().expect("the probe lets go");
+            }
+        })?;
+        assert_eq!(pauses, 3);
+        assert!(probe.try_lock_shared().is_err(), "the claim holds the lock");
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_beside_an_exclusive_holder_is_refused_without_a_pause() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (claimed, holder) = lock_handles(directory.path())?;
+        holder.try_lock()?;
+        let mut pauses = 0_usize;
+        let refused = lock_between_probes(&claimed, || pauses += 1);
+        assert!(matches!(refused, Err(fs::TryLockError::WouldBlock)));
+        assert_eq!(pauses, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_gives_up_on_a_shared_lock_that_stays() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let (claimed, probe) = lock_handles(directory.path())?;
+        probe.try_lock_shared()?;
+        let mut pauses = 0_usize;
+        let refused = lock_between_probes(&claimed, || pauses += 1);
+        assert!(matches!(refused, Err(fs::TryLockError::WouldBlock)));
+        assert_eq!(pauses, PROBE_PAUSES_MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn an_election_claim_outlasts_a_probe() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let state = directory.path().join(RIFT_STATE_DIRECTORY);
+        fs::create_dir(&state)?;
+        let (_, probe) = lock_handles(&state)?;
+        probe.try_lock_shared()?;
+        assert!(!election_held(&state), "a probe is no holder");
+        let (claimed, released) = std::thread::scope(|scope| {
+            let claiming = scope.spawn(|| claim_past_probes(directory.path()));
+            std::thread::sleep(PROBE_PAUSE * 5);
+            let released = probe.unlock();
+            (claiming.join(), released)
+        });
+        released?;
+        let guard = claimed.expect("the claim ends")?;
+        assert!(election_held(&state));
+        drop(guard);
         Ok(())
     }
 
@@ -2685,7 +3049,7 @@ mod tests {
             port: SERVER_PORT_MIN,
             token: "a".repeat(SERVER_TOKEN_LENGTH),
             identity: valid_document().identity,
-            server_configuration: rift_protocol::configuration::ServerConfiguration::default(),
+            settings: crate::server_settings::ServerSettings::default(),
             stop: serving_stop.clone(),
             serving: tokio::spawn(std::future::ready(Ok::<(), std::io::Error>(()))),
             idle_watch: tokio::spawn(std::future::ready(())),

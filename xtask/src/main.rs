@@ -135,16 +135,9 @@ const DOCS_EXAMPLES: Capture = Capture {
 /// count as an installed server.
 const EXAMPLES_PATH: &str = "/usr/bin:/bin";
 
-/// The mode of each capture `docs` runs. Git ignores the CLI reference, so every run writes
-/// it. The docs examples are tracked: with `check`, their one capture is compared with the
-/// recorded answers and leaves them as they are.
-const fn docs_captures(check: bool) -> [(&'static str, Capture); 2] {
-    let examples = if check { "check" } else { "generate" };
-    [("generate", CLI_REFERENCE), (examples, DOCS_EXAMPLES)]
-}
-
-/// Exports the docs data and runs both captures from one build; with `check`, also checks
-/// the tracked plugin files, the global contract and the recorded docs examples.
+/// Exports the docs data and runs both captures from one build. Git ignores what they write,
+/// and the docs example capture fails on a wrong answer. With `check`, also checks the tracked
+/// plugin files and the global contract.
 fn docs(root: &Path, check: bool) -> TaskResult {
     let exporter = build_exporter(root)?;
     let export = |arguments: &[&str]| -> TaskResult {
@@ -163,9 +156,12 @@ fn docs(root: &Path, check: bool) -> TaskResult {
         export(&["--check", "--global-contract", "docs"])?;
     }
     export_errors(root, "generate")?;
-    for (mode, selected) in docs_captures(check) {
-        capture(root, mode, &[selected], shown_output)?;
-    }
+    capture(
+        root,
+        "generate",
+        &[CLI_REFERENCE, DOCS_EXAMPLES],
+        shown_output,
+    )?;
     export_typescript(root)
 }
 
@@ -406,8 +402,8 @@ mod tests {
     use std::process::{ExitStatus, Output};
 
     use super::{
-        CLI_REFERENCE, DOCS_EXAMPLES, SELECTION, USAGE, capture, docs_captures, examples_command,
-        executable, export_errors, finish, run, test_executable,
+        CLI_REFERENCE, DOCS_EXAMPLES, SELECTION, USAGE, capture, examples_command, executable,
+        export_errors, finish, run, test_executable,
     };
 
     /// What Cargo prints for a capture: the binary that holds the test, and the other one of
@@ -494,21 +490,6 @@ mod tests {
         std::fs::write(root.join("docs/public/errors.json"), "{}\n").expect("a stale registry");
         let error = export_errors(root, "check").expect_err("a stale registry must fail");
         assert!(error.to_string().contains("differs from the Rust registry"));
-    }
-
-    /// `just generate-check` compares the recorded docs examples and does not write them.
-    #[test]
-    fn docs_check_compares_the_tracked_examples_and_writes_the_ignored_reference() {
-        for (check, examples) in [(false, "generate"), (true, "check")] {
-            let modes = docs_captures(check).map(|(mode, capture)| (capture.test, mode));
-            assert_eq!(
-                modes,
-                [
-                    ("capture_cli_reference", "generate"),
-                    ("capture_docs_examples", examples)
-                ]
-            );
-        }
     }
 
     #[test]

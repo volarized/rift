@@ -224,6 +224,29 @@ fn mcp_contexts_select_known_registries() {
     }
 }
 
+/// A context of staged files reads the project it names; a package beside them, or beside a
+/// revision, is refused, because it names a release of its own.
+#[test]
+fn staged_files_are_the_projects_and_no_packages() -> Result<(), Box<dyn std::error::Error>> {
+    use super::candidate_context;
+    use crate::context::ReadContext;
+
+    let staged = ReadContext::parse("project=docs-site&staged=true")?;
+    let project = SymbolNamespace::NamedLocal {
+        name: "docs-site".to_owned(),
+    };
+    assert_eq!(candidate_context(Some(&staged))?, (project, None));
+    for files in ["staged=true", "revision=main"] {
+        let context = ReadContext::parse(&format!("package=pkg:cargo/serde@1.0.228&{files}"))?;
+        let refusal = candidate_context(Some(&context))
+            .err()
+            .ok_or("a package beside files of the project is refused")?;
+        assert_eq!(refusal.slug().as_str(), "rift.server.context_invalid");
+        assert!(refusal.to_string().contains("package"), "{refusal}");
+    }
+    Ok(())
+}
+
 /// A context string selects its profile, or the served project for a worktree alone; a
 /// string naming what this read does not take is refused.
 #[test]

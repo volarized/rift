@@ -7,7 +7,9 @@ use rift_protocol::{
 };
 use rift_syntax::{RustSyntaxProvider, SyntaxProvider, SyntaxSource};
 
-use crate::{ExactPackageInput, ExactPackageLimits, ModulePlacementInput, PackageSource};
+use crate::{
+    ExactPackageInput, ExactPackageLimits, ModulePlacementInput, PackageSource, RequestedSources,
+};
 
 const MANIFEST: &str = "[package]\nname='crate-root'\nversion='1.0.0'\n";
 
@@ -151,7 +153,7 @@ fn prepared_for_context(
         .collect::<Vec<_>>();
     let selected_keys = selected
         .iter()
-        .map(|(_, text)| crate::test_capture::digest(text))
+        .map(|(_, text)| crate::test_capture::captured_key(text))
         .collect::<Vec<_>>();
     let files = paths
         .iter()
@@ -165,7 +167,7 @@ fn prepared_for_context(
         .collect::<Vec<_>>();
     let metadata_keys = metadata
         .iter()
-        .map(|(_, text)| crate::test_capture::digest(text))
+        .map(|(_, text)| crate::test_capture::captured_key(text))
         .collect::<Vec<_>>();
     let context = metadata_paths
         .iter()
@@ -1156,6 +1158,101 @@ fn transparent_item_macros_refuse_shadowing_unknown_order_and_changed_items() {
     }
 }
 
+/// The library file that reads `runtime` through a macro from the modules below `next`, and
+/// `levels` files below each other, each with the items `items` gives for its level.
+fn nested_macro_modules(levels: usize, items: impl Fn(usize) -> String) -> Vec<(String, String)> {
+    let root = "#[macro_use] mod next;\ncfg_rt! { pub mod runtime; }\n";
+    let mut files = vec![
+        ("src/lib.rs".to_owned(), root.to_owned()),
+        (
+            "src/runtime.rs".to_owned(),
+            "pub fn start() {}\n".to_owned(),
+        ),
+    ];
+    let nested =
+        (0..levels).map(|level| (format!("src{}.rs", "/next".repeat(level + 1)), items(level)));
+    files.extend(nested);
+    files
+}
+
+fn finds_runtime(files: &[(String, String)]) -> bool {
+    let files = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()));
+    let files = files.collect::<Vec<_>>();
+    let found = selected_anchors(&[("Cargo.toml", MANIFEST)], &files, None, false);
+    found.contains_key("src/runtime.rs")
+}
+
+const CFG_RT: &str =
+    "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }\n";
+
+/// Reading a level twice for each time the one above it is read would take 2^40 readings.
+#[test]
+fn macros_come_up_through_many_levels_of_modules() {
+    for levels in [1, 2, 3, 40] {
+        let last = levels - 1;
+        let chain = nested_macro_modules(levels, |level| {
+            if level == last {
+                CFG_RT.to_owned()
+            } else {
+                "#[macro_use] mod next;\n".to_owned()
+            }
+        });
+        assert!(finds_runtime(&chain), "{levels} levels");
+        // The first file below the root gives the name another meaning, after its modules.
+        let mut shadowed = chain;
+        shadowed[2]
+            .1
+            .push_str("macro_rules! cfg_rt { () => {}; }\n");
+        assert!(!finds_runtime(&shadowed), "{levels} levels, shadowed");
+    }
+}
+
+/// Each level imports macros from several modules, and defines one between them, so each
+/// module is read under another scope than the one beside it.
+#[test]
+fn macros_come_up_through_many_levels_of_several_modules() {
+    const LEVELS: usize = 40;
+    let mut files = nested_macro_modules(LEVELS, |level| {
+        let next = if level + 1 == LEVELS {
+            CFG_RT
+        } else {
+            "#[macro_use] mod next;\n"
+        };
+        format!(
+            "#[macro_use] mod first;\nmacro_rules! own{level} {{ () => {{}}; }}\n{next}\
+             #[macro_use] mod last;\n"
+        )
+    });
+    for level in 0..LEVELS {
+        let folder = format!("src{}", "/next".repeat(level + 1));
+        for name in ["first", "last"] {
+            let text = format!("macro_rules! {name}{level} {{ () => {{}}; }}\n");
+            files.push((format!("{folder}/{name}.rs"), text));
+        }
+    }
+    assert!(finds_runtime(&files));
+}
+
+/// No valid file names one module twice. Here each level does, with a definition between, so
+/// the number of scopes a file could be read under doubles with each level. The macros of
+/// such modules stay unproved.
+#[test]
+fn macros_of_a_module_named_twice_on_many_levels_stay_unproved() {
+    const LEVELS: usize = 40;
+    let files = nested_macro_modules(LEVELS, |level| {
+        if level + 1 == LEVELS {
+            return CFG_RT.to_owned();
+        }
+        format!(
+            "#[macro_use] mod next;\nmacro_rules! own{level} {{ () => {{}}; }}\n\
+             #[macro_use] mod next;\n"
+        )
+    });
+    assert!(!finds_runtime(&files));
+}
+
 #[test]
 fn transparent_item_macros_keep_direct_modules_in_mixed_item_bodies() {
     let definition =
@@ -1269,7 +1366,7 @@ fn transparent_item_macros_refuse_unproved_forwarding_and_changed_items() {
 
 #[test]
 fn selected_non_test_library_context_requires_original_owner_manifest_and_root() {
-    let fixture_file_key_1 = crate::test_capture::digest(
+    let fixture_file_key_1 = crate::test_capture::captured_key(
         "pub struct Example;
 ",
     );
@@ -1297,7 +1394,7 @@ fn selected_non_test_library_context_requires_original_owner_manifest_and_root()
     let files =
         [PackageSource::new(&root_path, "pub struct Example;\n")
             .with_identity(&fixture_file_key_1)];
-    let manifest_key = crate::test_capture::digest(MANIFEST);
+    let manifest_key = crate::test_capture::captured_key(MANIFEST);
     let metadata = [keyed(&manifest_path, MANIFEST, &manifest_key)];
     let input = ExactPackageInput::new(
         &owner,
@@ -1404,7 +1501,7 @@ fn selected_library_context_refuses_admitted_manifest_with_wrong_release_or_targ
         "[package]\nname='crate-root'\nversion='1.0.0'\nautolib=false\n",
         "[package",
     ] {
-        let manifest_key = crate::test_capture::digest(text);
+        let manifest_key = crate::test_capture::captured_key(text);
         let metadata = [keyed(&manifest_path, text, &manifest_key)];
         let input = ExactPackageInput::new(
             &owner,
@@ -2040,6 +2137,77 @@ fn cfg_expression_preserves_unknown_predicate_and_original_const_branches() {
     }
 }
 
+/// A local of a function has the name of an attribute of the crate and is none.
+#[test]
+fn a_word_in_a_function_body_is_no_attribute_of_the_crate() {
+    for name in ["no_std", "no_implicit_prelude", "macro_use"] {
+        let suffix = format!("pub fn plain() {{ let {name} = 1; drop({name}); }}");
+        let found = cfg_expression_anchors("", &suffix, "cfg!(debug_assertions)");
+        assert!(found["src/runtime.rs"].contains_key("Runtime"), "{name}");
+    }
+}
+
+/// Whether the module that a macro call below `item` declares is found.
+fn finds_the_module_below(item: &str) -> bool {
+    let definition =
+        "macro_rules! cfg_rt { ($($item:item)*) => { $( #[cfg(feature = \"rt\")] $item )* } }";
+    let source = format!("#[macro_use] mod macros; {item} cfg_rt! {{ pub mod runtime; }}");
+    let found = selected_anchors(
+        &[("Cargo.toml", MANIFEST)],
+        &[
+            ("src/lib.rs", source.as_str()),
+            ("src/macros.rs", definition),
+            ("src/runtime.rs", "pub struct Runtime;"),
+        ],
+        None,
+        false,
+    );
+    found.contains_key("src/runtime.rs")
+}
+
+#[test]
+fn a_function_body_keeps_the_macros_in_scope_below_it() {
+    for item in [
+        "",
+        "pub fn fail() { panic!(\"x\"); }",
+        "pub fn list() -> Vec<u8> { vec![1] }",
+        "pub fn unknown() { unknown! {}; other::unknown!(); }",
+        "pub fn defines() { macro_rules! cfg_rt { () => {}; } }",
+        "pub fn imports() { use other::Macro as cfg_rt; }",
+        "pub fn negates(x: bool) -> bool { if !(x) { true } else { false } }",
+        "pub fn never() -> ! { loop {} }",
+        "pub fn outer() { fn inner() { vec![1]; } vec![2]; }",
+        "impl Timer { #[inline] pub fn poll(&self) { assert!(true); } fn stop(&self) -> ! { panic!() } }",
+        "trait Poll { fn poll(&self) { assert!(true); } fn stop(&self); }",
+    ] {
+        assert!(finds_the_module_below(item), "{item}");
+    }
+}
+
+#[test]
+fn a_function_header_or_attribute_with_unknown_effects_ends_the_macro_scope() {
+    for item in [
+        "#[unknown] pub fn plain() {}",
+        "pub fn sized(x: [u8; size!()]) {}",
+        "impl Timer { #[unknown] fn poll(&self) {} }",
+        "impl Timer { items! {} fn poll(&self) {} }",
+        "const SIZE: u8 = { size!() };",
+    ] {
+        assert!(!finds_the_module_below(item), "{item}");
+    }
+}
+
+/// `macro_export` makes a macro a name of the crate root, wherever its definition stands.
+#[test]
+fn a_macro_exported_from_a_function_body_can_replace_a_prelude_macro() {
+    for (name, found) in [("cfg", false), ("other", true)] {
+        let prefix =
+            format!("pub fn plain() {{ #[macro_export] macro_rules! {name} {{ () => {{}}; }} }} ");
+        let anchors = cfg_expression_anchors(&prefix, "", "cfg!(debug_assertions)");
+        assert_eq!(anchors.contains_key("src/runtime.rs"), found, "{name}");
+    }
+}
+
 #[test]
 fn cfg_expression_refuses_shadow_import_unknown_effect_and_prelude_changes() {
     for (prefix, suffix) in [
@@ -2625,7 +2793,7 @@ fn local_alias_analysis(selected: &[(&str, &str)], manifest: &str) -> crate::Pac
         .collect::<Vec<_>>();
     let selected_keys = selected
         .iter()
-        .map(|(_, text)| crate::test_capture::digest(text))
+        .map(|(_, text)| crate::test_capture::captured_key(text))
         .collect::<Vec<_>>();
     let files = paths
         .iter()
@@ -2634,7 +2802,7 @@ fn local_alias_analysis(selected: &[(&str, &str)], manifest: &str) -> crate::Pac
         .map(|((path, (_, text)), key)| keyed(path, text, key))
         .collect::<Vec<_>>();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let manifest_key = crate::test_capture::digest(manifest);
+    let manifest_key = crate::test_capture::captured_key(manifest);
     let metadata = keyed(&manifest_path, manifest, &manifest_key);
     let context = [metadata];
     let root = files
@@ -2878,7 +3046,7 @@ fn external_alias_analysis(
         .collect::<Vec<_>>();
     let selected_keys = selected
         .iter()
-        .map(|(_, text)| crate::test_capture::digest(text))
+        .map(|(_, text)| crate::test_capture::captured_key(text))
         .collect::<Vec<_>>();
     let files = paths
         .iter()
@@ -2887,7 +3055,7 @@ fn external_alias_analysis(
         .map(|((path, (_, text)), key)| keyed(path, text, key))
         .collect::<Vec<_>>();
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let manifest_key = crate::test_capture::digest(manifest);
+    let manifest_key = crate::test_capture::captured_key(manifest);
     let metadata = keyed(&manifest_path, manifest, &manifest_key);
     let context = [metadata];
     let root = *files
@@ -2922,7 +3090,7 @@ fn external_alias_analysis(
             (
                 ProjectPath::new(unit.path.0.as_str()).expect("admitted target path"),
                 rift_core::SourceUnitId::parse(unit.unit.as_str()).expect("admitted target unit"),
-                crate::test_capture::digest(&unit.source),
+                crate::test_capture::captured_key(&unit.source),
             )
         })
         .collect::<Vec<_>>();
@@ -3099,10 +3267,10 @@ fn relative_public_reexports_alias_the_child_module_item() {
 fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
     let path = ProjectPath::new("src/lib.rs").expect("source path");
     let text = "mod shapes { pub struct Circle; }\npub use shapes::Circle as Round;\n";
-    let source_key = crate::test_capture::digest(text);
+    let source_key = crate::test_capture::captured_key(text);
     let files = [keyed(&path, text, &source_key)];
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let manifest_key = crate::test_capture::digest(MANIFEST);
+    let manifest_key = crate::test_capture::captured_key(MANIFEST);
     let metadata = [keyed(&manifest_path, MANIFEST, &manifest_key)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Toml.language();
@@ -3149,10 +3317,10 @@ fn rust_public_reexports_keep_rust_identity_in_a_mixed_workspace() {
 fn public_reexports_resolve_only_one_public_declaration_per_target() {
     let path = ProjectPath::new("src/lib.rs").expect("source path");
     let text = "mod shapes { pub struct Circle; pub struct Square; struct Hidden; pub fn twice() {} pub fn twice() {} }\npub use shapes::Circle as Round;\npub use shapes::Square;\npub use shapes::Hidden;\npub use shapes::twice;\npub use shapes::Circle as Disc;\n";
-    let source_key = crate::test_capture::digest(text);
+    let source_key = crate::test_capture::captured_key(text);
     let files = [keyed(&path, text, &source_key)];
     let manifest_path = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let manifest_key = crate::test_capture::digest(MANIFEST);
+    let manifest_key = crate::test_capture::captured_key(MANIFEST);
     let metadata = [keyed(&manifest_path, MANIFEST, &manifest_key)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Rust.language();
@@ -4567,7 +4735,7 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
     let paths = ["src/lib.rs", "src/child.rs", "src/child/hidden.rs"]
         .map(|path| ProjectPath::new(path).expect("source path"));
     let texts = ["mod child;", "mod hidden;", "pub struct Hidden;"];
-    let source_keys = texts.map(crate::test_capture::digest);
+    let source_keys = texts.map(crate::test_capture::captured_key);
     let files = paths
         .iter()
         .zip(texts)
@@ -4575,7 +4743,7 @@ fn skipped_library_files_do_not_exempt_their_hidden_children() {
         .map(|((path, text), key)| keyed(path, text, key))
         .collect::<Vec<_>>();
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let manifest_key = crate::test_capture::digest(MANIFEST);
+    let manifest_key = crate::test_capture::captured_key(MANIFEST);
     let metadata = [keyed(&manifest, MANIFEST, &manifest_key)];
     let owner = SymbolNamespace::Local;
     let language = rift_syntax::ShippedLanguage::Rust.language();
@@ -6995,7 +7163,7 @@ fn guarded_manifest_publication(
     )
     .expect("fixture source origin");
     let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
-    let manifest_key = crate::test_capture::digest(manifest_source);
+    let manifest_key = crate::test_capture::captured_key(manifest_source);
     let metadata = [keyed(&manifest, manifest_source, &manifest_key)];
     let language = rift_syntax::ShippedLanguage::Rust.language();
     let paths = files
@@ -7004,7 +7172,7 @@ fn guarded_manifest_publication(
         .collect::<Vec<_>>();
     let files_keys = files
         .iter()
-        .map(|(_, text)| crate::test_capture::digest(text))
+        .map(|(_, text)| crate::test_capture::captured_key(text))
         .collect::<Vec<_>>();
     let sources = paths
         .iter()
@@ -7374,4 +7542,81 @@ fn a_cycle_of_glob_re_exports_gives_each_module_the_names_of_the_others() {
     );
     let (globs, _) = super::EXPORT_WORK.get();
     assert!(globs <= 60, "{globs}");
+}
+
+/// The files one request for the module sources of `src/held.rs` names while the build holds
+/// `held`, and the steps the placement of the modules took for it.
+fn requested_sources(held: &[(&str, &str)], requested: RequestedSources) -> (Vec<String>, usize) {
+    let language = rift_syntax::ShippedLanguage::Rust.language();
+    let captured = held
+        .iter()
+        .chain(&[("Cargo.toml", MANIFEST)])
+        .map(|(path, text)| {
+            let path = ProjectPath::new(*path).expect("captured path");
+            (path, *text, crate::test_capture::captured_key(text))
+        })
+        .collect::<Vec<_>>();
+    let sources = captured
+        .iter()
+        .map(|(path, text, key)| keyed(path, text, key))
+        .collect::<Vec<_>>();
+    let (files, metadata) = sources.split_at(held.len());
+    let limits = ExactPackageLimits::new(20, 16 * 1024 * 1024);
+    let input = ModulePlacementInput::project(
+        &SymbolNamespace::Local,
+        &language,
+        files,
+        metadata,
+        &[],
+        limits,
+    )
+    .expect("bounded project context");
+    let documents = files
+        .iter()
+        .map(|file| {
+            crate::IndexedFile::new_with_shared_syntax(
+                file.path().clone(),
+                std::sync::Arc::new(file.text().to_owned()),
+                file.identity().expect("captured fixture").clone(),
+                false,
+                keyed_facts(*file, input.syntax()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let selected = std::iter::once(ProjectPath::new("src/held.rs").expect("selected path"));
+    super::WALK_WORK.set((0, 0));
+    let sources = input
+        .module_source_paths(
+            &documents.iter().collect::<Vec<_>>(),
+            (
+                &|path| ["src/lib.rs", "src/held.rs", "src/shape.rs"].contains(&path),
+                &|_| Ok(Vec::new()),
+            ),
+            &selected.collect(),
+            requested,
+        )
+        .expect("bounded request");
+    let names = sources.iter().map(|path| path.as_str().to_owned());
+    (names.collect(), super::WALK_WORK.get().1)
+}
+
+#[test]
+fn a_request_places_the_modules_only_to_find_the_missing_file_of_a_type() {
+    let files = [
+        ("src/lib.rs", "pub mod held;\npub mod shape;\n"),
+        (
+            "src/held.rs",
+            "impl crate::shape::Held { pub fn held(&self) {} }\n",
+        ),
+        ("src/shape.rs", "pub struct Held;\n"),
+    ];
+    let (modules, steps) = requested_sources(&files[..2], RequestedSources::Modules);
+    assert_eq!(modules, ["src/held.rs", "src/lib.rs"]);
+    assert_eq!(steps, 0);
+    let (types, steps) = requested_sources(&files[..2], RequestedSources::ModulesAndTypes);
+    assert_eq!(types, ["src/held.rs", "src/lib.rs", "src/shape.rs"]);
+    assert!(steps > 0);
+    let (all, steps) = requested_sources(&files, RequestedSources::ModulesAndTypes);
+    assert_eq!(all, ["src/held.rs", "src/lib.rs"]);
+    assert_eq!(steps, 0);
 }

@@ -69,7 +69,7 @@ fn angular_component_ownership_keeps_plain_html_and_package_boundaries() {
     let paths = paths(&files);
     let keys = files
         .iter()
-        .map(|(_, text)| super::test_capture::static_digest(text))
+        .map(|(_, text)| super::test_capture::static_key(text))
         .collect::<Vec<_>>();
     let sources = sources(&paths, &files, &keys);
     let context = FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| false)
@@ -141,7 +141,7 @@ fn explicit_angular_context_detects_conflicting_selections() {
     let paths = paths(&files);
     let keys = files
         .iter()
-        .map(|(_, text)| super::test_capture::static_digest(text))
+        .map(|(_, text)| super::test_capture::static_key(text))
         .collect::<Vec<_>>();
     let sources = sources(&paths, &files, &keys);
     let selections = [SyntaxFrameworkConfiguration {
@@ -169,7 +169,7 @@ fn changed_tree(mut tree: Tree, changes: &[Change]) -> Tree {
     for (path, text) in changes {
         let path = ProjectPath::new(*path).expect("fixture path");
         match text {
-            Some(text) => tree.insert(path, (*text, super::test_capture::static_digest(text))),
+            Some(text) => tree.insert(path, (*text, super::test_capture::static_key(text))),
             None => tree.remove(&path),
         };
     }
@@ -334,12 +334,12 @@ fn analyze_package(
     let metadata_paths = self::paths(metadata);
     let keys = files
         .iter()
-        .map(|(_, text)| super::test_capture::static_digest(text))
+        .map(|(_, text)| super::test_capture::static_key(text))
         .collect::<Vec<_>>();
     let sources = sources(&paths, files, &keys);
     let metadata_keys = metadata
         .iter()
-        .map(|(_, text)| super::test_capture::static_digest(text))
+        .map(|(_, text)| super::test_capture::static_key(text))
         .collect::<Vec<_>>();
     let metadata_sources = self::sources(&metadata_paths, metadata, &metadata_keys);
     let bytes = files
@@ -393,7 +393,7 @@ fn package_framework_publication_matches_fresh_supplied_and_restored_syntax() {
             let text = files
                 .iter()
                 .find(|(_, text)| {
-                    super::test_capture::static_digest(text) == syntax.identity().source_identity
+                    super::test_capture::static_key(text) == syntax.identity().source_identity
                 })
                 .expect("source witness")
                 .1;
@@ -461,7 +461,7 @@ fn framework_application_checks_source_witness_and_aggregate_bounds() {
     let paths = paths(&files);
     let keys = files
         .iter()
-        .map(|(_, text)| super::test_capture::static_digest(text))
+        .map(|(_, text)| super::test_capture::static_key(text))
         .collect::<Vec<_>>();
     let sources = sources(&paths, &files, &keys);
     let explicit = [SyntaxFrameworkConfiguration {
@@ -577,15 +577,15 @@ fn framework_selection_uses_captured_git_and_stat_identities() {
         },
         FileIdentity::Stat(stat),
     ] {
-        let digest = FileKey::captured(std::path::Path::new(path.as_str()), identity);
+        let file_key = FileKey::captured(std::path::Path::new(path.as_str()), identity);
         let context = FrameworkContext::resolve(
-            &[source.with_identity(&digest)],
+            &[source.with_identity(&file_key)],
             &explicit,
             SyntaxLimits::default(),
             &|| false,
         )
         .expect("context");
-        assert!(context.for_source(&path, Some(&digest)).is_some());
+        assert!(context.for_source(&path, Some(&file_key)).is_some());
         assert!(
             context
                 .for_source(

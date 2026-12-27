@@ -119,6 +119,7 @@ text_enum! {
         Null => "null",
         Private => "private",
         Protected => "protected",
+        As => "as",
     }
 }
 
@@ -145,6 +146,7 @@ text_enum! {
         Required => "Required",
         ModuleExports => "module.exports",
         Object => "Object",
+        Symbol => "Symbol",
         ObjectDefineProperty => "Object.defineProperty",
         ObjectAssign => "Object.assign",
         Prototype => "prototype",
@@ -179,7 +181,10 @@ text_enum! {
         ConstructorType => "constructor_type",
         ForStatement => "for_statement",
         Get => "get",
+        ImportAlias => "import_alias",
+        ImportRequireClause => "import_require_clause",
         ImportSpecifier => "import_specifier",
+        NamedImports => "named_imports",
         IndexTypeQuery => "index_type_query",
         LiteralType => "literal_type",
         LookupType => "lookup_type",

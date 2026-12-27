@@ -1,0 +1,380 @@
+//! Edits outside function bodies: the files that asked the edited one for a name the edit
+//! reaches are resolved again, and no others.
+
+use super::*;
+
+const BASES: &str = "class Leaf:\n    def leaf(self):\n        return 1\n\n\nclass Base:\n    \
+                     def area(self):\n        return 1\n\n    def rest(self):\n        \
+                     return self.area()\n";
+const LATE: &str = "def run():\n    return 1\n\n\ndef helper():\n    return run()\n";
+const OTHER: &str = "def late():\n    return 1\n\n\ndef again():\n    return late()\n";
+
+/// The parts of `app/__init__.py`, in the order they are written. Without the class above it
+/// a method belongs to a function or is an error, and that has to be followed as well.
+const BLOCKS: &[&str] = &[
+    "from .base import Base, Leaf\n",
+    "import json\n",
+    "from .late import *\n",
+    "from .other import late\n",
+    "LIMIT = 1\n",
+    "ROWS = []\n",
+    "__all__ = ['helper', 'Shape']\n",
+    "\n\ndef helper():\n    return 1\n",
+    "\n\ndef make() -> Leaf:\n    return Leaf()\n",
+    "\n\nclass Shape(Base):\n    size: int\n\n    def __init__(self, part: Leaf):\n        \
+     self.part = part\n",
+    "\n    def area(self):\n        return 1\n",
+    "\n    @property\n    def whole(self) -> Leaf:\n        return self.part\n",
+    "\n\nclass Shape:\n    def area(self):\n        return 2\n",
+    "\n\n# A comment outside every body.\n",
+    "\n\ndef fill():\n    ROWS.append(Leaf())\n",
+    "\n\ndef hides(type, list, Leaf):\n    return type\n",
+    "\n\ndef setup():\n    global helper\n    helper = make\n",
+    "\n\nShape = wrap(Shape)\n",
+    "\n\nLeaf = Base\n",
+    "\n\ntry:\n    from .late import helper\nexcept ImportError:\n    helper = None\n",
+    "\n\ndef kind() -> type[Leaf]:\n    return Leaf\n\n\ndef rows() -> list[Leaf]:\n    \
+     return ROWS\n",
+    "\n\nfrom dataclasses import dataclass\n\n\n@dataclass\nclass Row(Base):\n    size: int\n",
+    "\n\ndel helper\n",
+];
+
+const AROUND: &[(&str, &str)] = &[
+    ("app/base.py", BASES),
+    ("app/late.py", LATE),
+    ("app/other.py", OTHER),
+    (
+        "child.py",
+        "from app import Row, Shape\n\n\nclass Child(Shape):\n    def run(self):\n        \
+         return self.area()\n\n\nclass Wide(Row):\n    more: int\n\n\ndef fill():\n    \
+         return Wide(size=1, more=2)\n",
+    ),
+    (
+        "module.py",
+        "import app\n\n\ndef run(one: app.Leaf):\n    app.helper()\n    one.leaf()\n    \
+         app.LIMIT = 2\n    app.kind()().leaf()\n    for row in app.rows():\n        \
+         row.leaf()\n    return app.Row(size=1)\n",
+    ),
+    (
+        "star.py",
+        "from app import *\n\n\ndef run():\n    helper()\n    return Shape(1).area()\n",
+    ),
+    (
+        "use.py",
+        "from app import Shape, helper, late, make\n\n\ndef run():\n    helper()\n    \
+         late.run()\n    make().leaf()\n    shape = Shape(make())\n    shape.part.leaf()\n    \
+         shape.whole.leaf()\n    return shape.area()\n",
+    ),
+];
+
+/// `app/__init__.py` with the blocks that `held` names.
+fn package(held: &[bool]) -> &'static str {
+    let blocks = BLOCKS.iter().zip(held).filter(|(_, held)| **held);
+    let text = blocks.map(|(block, _)| *block).collect::<String>();
+    text.leak()
+}
+
+fn tree_of(package: &'static str) -> Tree {
+    let mut tree = Tree::of(AROUND);
+    tree.edit(("app/__init__.py", Some(package)));
+    tree
+}
+
+/// A project that holds `tree`.
+fn project_of(tree: &Tree) -> WorkspaceSemantics {
+    let files = tree.files.values().collect::<Vec<_>>();
+    project_with_metadata(&files, &[], 1, None)
+}
+
+/// Publishes one edit of a tree over `held`, a project that holds the tree before it.
+fn assert_overlaid(
+    held: &WorkspaceSemantics,
+    tree: &Tree,
+    (path, text): (&'static str, &str),
+    step: &str,
+) {
+    let mut files = tree.files.values().collect::<Vec<_>>();
+    let after = source_file(path, text);
+    let changed = BTreeSet::from([after.path().clone()]);
+    let edited = |file: &&IndexedFile| file.path() == after.path();
+    let at = files.iter().position(edited).expect("the edited file");
+    files[at] = &after;
+    let warm = OverlaidProject::build(&files, &[], 2, (held, None), &changed);
+    let cold = project_with_metadata(&files, &[], 2, None);
+    assert_eq!(warm.uses(held), sorted_uses(cold.static_uses()), "{step}");
+}
+
+/// Every block changes sides in the package file and goes back, where all the others are
+/// held or none is. The edits share the builds of the tree they start from and go back to.
+fn assert_each_block(others: bool) {
+    let before = package(&[others; BLOCKS.len()]);
+    let unedited = tree_of(before);
+    let project = project_of(&unedited);
+    let first = unedited.publish(1, None);
+    let last = unedited.publish(3, None);
+    for at in 0..BLOCKS.len() {
+        let mut held = [others; BLOCKS.len()];
+        held[at] = !others;
+        let after = package(&held);
+        let step = format!("block {at} beside {others}");
+        assert_overlaid(&project, &unedited, ("app/__init__.py", after), &step);
+        let mut tree = Tree {
+            files: unedited.files.clone(),
+            ..Tree::default()
+        };
+        tree.edit(("app/__init__.py", Some(after)));
+        let edited = tree.warm(2, &first, &step);
+        tree.edit(("app/__init__.py", Some(before)));
+        let back = tree.publish(3, Some(&edited));
+        assert_equal(&back, &last, &step);
+        assert_eq!(static_outputs(&first), static_outputs(&back), "{step}");
+    }
+}
+
+#[test]
+fn each_part_of_a_package_file_reaches_its_importers() {
+    assert_each_block(true);
+}
+
+#[test]
+fn each_part_alone_in_a_package_file_reaches_its_importers() {
+    assert_each_block(false);
+}
+
+/// A file that kept its result is read again many edits later, and the edits meet in every
+/// combination.
+#[test]
+fn a_chain_of_edits_outside_bodies_equals_a_cold_build_at_every_step() {
+    // A fixed sequence, so a failure names a step that can be run again.
+    let mut state = 0x9e37_79b9_u32;
+    let mut draw = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        usize::try_from(state).expect("a word") % below
+    };
+    let mut held = vec![true; BLOCKS.len()];
+    let mut tree = tree_of(package(&held));
+    let mut previous = tree.publish(1, None);
+    for step in 0..120_u64 {
+        let mut toggled = Vec::new();
+        for _ in 0..=draw(3) {
+            let at = draw(BLOCKS.len());
+            held[at] = !held[at];
+            toggled.push(at);
+        }
+        tree.edit(("app/__init__.py", Some(package(&held))));
+        previous = tree.warm(step + 2, &previous, &format!("step {step}: {toggled:?}"));
+    }
+}
+
+/// Half of the files import from the package file and half from the module it re-exports.
+#[test]
+fn an_edit_outside_bodies_runs_the_importers_that_asked_for_its_names_only() {
+    const IMPORTERS: usize = 40;
+    const PACKAGE: &str = "from .shapes import Shape\n\n\ndef setup():\n    return 1\n\n\n\
+                           def make():\n    return Shape()\n";
+    const MODULE: &str = "def early():\n    return 1\n\n\ndef spare():\n    return early()\n\n\n\
+                          class Shape:\n    def __init__(self, part):\n        \
+                          self.part = part\n\n    def area(self):\n        return early()\n";
+    let mut files = vec![("web/__init__.py", PACKAGE), ("web/shapes.py", MODULE)];
+    for number in 0..IMPORTERS {
+        let (from, name) = match number % 2 {
+            0 => ("web", "make"),
+            _ => ("web.shapes", "early"),
+        };
+        let text = format!(
+            "from {from} import Shape, {name}\n\n\ndef use{number}():\n    {name}()\n    \
+             shape = Shape(1)\n    shape.part\n    return shape.area()\n"
+        );
+        let path = format!("use{number:02}.py");
+        files.push((&*path.leak(), &*text.leak()));
+    }
+    let mut tree = Tree::of(&files);
+    let first = tree.publish(1, None);
+    let mut previous = tree.warm(2, &first, "no edit");
+    let mut revision = 2;
+    let half = 1 + IMPORTERS / 2;
+    for (path, written, edited, resolved) in [
+        (
+            "web/__init__.py",
+            "\n\n\ndef make",
+            "\n\n\ndef fresh():\n    return 1\n\n\ndef make",
+            1,
+        ),
+        (
+            "web/__init__.py",
+            "import Shape\n",
+            "import Shape\nimport json\n",
+            1,
+        ),
+        (
+            "web/__init__.py",
+            "def setup():",
+            "def setup(count: int = 1) -> int:",
+            1,
+        ),
+        (
+            "web/__init__.py",
+            "\n\n\ndef make",
+            "\n\n\n# Makes one.\n\n\ndef make",
+            1,
+        ),
+        ("web/__init__.py", "def setup():", "def renamed():", 1),
+        ("web/__init__.py", "def make():", "def make(count=1):", half),
+        ("web/shapes.py", "def early", "LIMIT = 1\n\n\ndef early", 1),
+        ("web/shapes.py", "def spare():", "def spare(count):", 1),
+        ("web/shapes.py", "def early():", "def early(count=1):", half),
+    ] {
+        let source = if path == "web/shapes.py" {
+            MODULE
+        } else {
+            PACKAGE
+        };
+        assert_eq!(source.matches(written).count(), 1, "{written}");
+        let after = &*source.replacen(written, edited, 1).leak();
+        for text in [after, source] {
+            tree.edit((path, Some(text)));
+            revision += 1;
+            previous = tree.warm(revision, &previous, edited);
+            assert_eq!(counts(&previous).0, resolved, "{edited}");
+        }
+    }
+    assert_eq!(static_outputs(&first), static_outputs(&previous));
+}
+
+/// What `use.py` finds in the package file, or beside it where that states nothing. Each
+/// edit gives it other uses.
+#[test]
+fn a_name_that_comes_or_goes_reaches_the_files_that_asked_for_it() {
+    const LATE_USER: &str = "from app import late\n\n\ndef run():\n    return late.run()\n";
+    const FRESH_USER: &str = "from app import fresh\n\n\ndef run():\n    return fresh()\n";
+    const STAR_USER: &str = "from app import *\n\n\ndef run():\n    return fresh()\n";
+    const AREA_USER: &str = "from app import Shape\n\n\ndef run():\n    return Shape().area()\n";
+    const LEAF_USER: &str = "from app import make\n\n\ndef run():\n    return make().leaf()\n";
+    const FRESH: &str = "def one():\n    return 1\n\n\ndef fresh():\n    return one()\n";
+    const LISTED: &str = "__all__ = ['one']\n\n\ndef one():\n    return 1\n\n\n\
+                          def fresh():\n    return one()\n";
+    const ONE: &str = "def one():\n    return 1\n";
+    const OWN: &str = "from .base import Base\n\n\nclass Shape(Base):\n    size = 1\n";
+    for (user, before, after) in [
+        // A submodule gives way to a declaration of its name.
+        (
+            LATE_USER,
+            ONE,
+            "def one():\n    return 1\n\n\ndef late():\n    return one()\n",
+        ),
+        (FRESH_USER, ONE, FRESH),
+        (FRESH_USER, FRESH, ""),
+        (
+            FRESH_USER,
+            FRESH,
+            "from .late import run as fresh\n\n\ndef one():\n    return 1\n",
+        ),
+        (STAR_USER, ONE, FRESH),
+        (STAR_USER, FRESH, LISTED),
+        // The member of the class stands before the one of its base.
+        (
+            AREA_USER,
+            OWN,
+            "from .base import Base\n\n\nclass Shape(Base):\n    size = 1\n\n    \
+             def area(self):\n        return 2\n",
+        ),
+        (
+            AREA_USER,
+            OWN,
+            "from .base import Base\n\n\nclass Shape:\n    size = 1\n",
+        ),
+        (
+            LEAF_USER,
+            "from .base import Base, Leaf\n\n\ndef make() -> Leaf:\n    return Leaf()\n",
+            "from .base import Base, Leaf\n\n\ndef make() -> Base:\n    return Leaf()\n",
+        ),
+    ] {
+        let tree = [
+            ("app/__init__.py", before),
+            ("app/base.py", BASES),
+            ("app/late.py", LATE),
+            ("use.py", user),
+        ];
+        assert_edits(&tree, &[("app/__init__.py", Some(after))], Some("use.py"));
+        let tree = Tree::of(&tree);
+        let edit = ("app/__init__.py", after);
+        assert_overlaid(&project_of(&tree), &tree, edit, after);
+    }
+}
+
+#[test]
+fn a_changed_link_in_a_chain_of_reexports_reaches_its_end() {
+    let tree = [
+        ("app/__init__.py", "from .first import Leaf\n"),
+        ("app/first.py", "from .second import Leaf\n"),
+        ("app/second.py", "from .base import Leaf\n"),
+        ("app/base.py", BASES),
+        (
+            "use.py",
+            "from app import Leaf\n\n\ndef run():\n    return Leaf().leaf()\n",
+        ),
+    ];
+    for middle in [
+        "from .base import Base as Leaf\n",
+        "Leaf = None\n",
+        "import json\n",
+        // A circle of the two modules.
+        "from . import Leaf\n",
+    ] {
+        assert_edits(&tree, &[("app/second.py", Some(middle))], Some("use.py"));
+    }
+    // The name leaves one file and appears in another at once.
+    let moved = [
+        ("app/first.py", Some("import json\n")),
+        ("app/__init__.py", Some("from .second import Leaf\n")),
+    ];
+    assert_edits(&tree, &moved, None);
+}
+
+/// A stub answers for the names its module does not state.
+#[test]
+fn a_name_the_module_states_comes_before_its_stub() {
+    let tree = [
+        ("lib/__init__.py", "import json\n"),
+        ("lib/tools.py", "def other():\n    return 1\n"),
+        ("lib/tools.pyi", "def helper() -> int: ...\n"),
+        (
+            "use.py",
+            "from lib.tools import helper\n\n\ndef run():\n    return helper()\n",
+        ),
+    ];
+    let own = "def other():\n    return 1\n\n\ndef helper():\n    return other()\n";
+    assert_edits(&tree, &[("lib/tools.py", Some(own))], Some("use.py"));
+    let broken = "def other(:\n    return 1\n";
+    assert_edits(&tree, &[("lib/tools.py", Some(broken))], None);
+}
+
+/// An importer that comes after an edit, and one that was kept over several.
+#[test]
+fn an_importer_follows_the_places_of_the_last_edit() {
+    const USER: &str = "from app import helper\n\n\ndef run():\n    return helper()\n";
+    const APP: &str = "def helper():\n    return 1\n\n\ndef other():\n    return helper()\n";
+    let mut tree = Tree::of(&[("app/__init__.py", APP), ("use.py", USER)]);
+    let mut previous = tree.publish(1, None);
+    let mut text = APP.to_owned();
+    for step in 0..4_u64 {
+        text = format!("import json\n\n\ndef new{step}():\n    return 1\n\n\n{text}");
+        tree.edit(("app/__init__.py", Some(text.clone().leak())));
+        previous = tree.warm(step + 2, &previous, "a new name above");
+        assert_eq!(counts(&previous).0, 1, "{step}");
+    }
+    tree.edit(("late.py", Some(USER)));
+    previous = tree.warm(6, &previous, "a new importer");
+    let renamed = text.replace("helper", "renamed");
+    tree.edit(("app/__init__.py", Some(renamed.leak())));
+    let renamed = tree.warm(7, &previous, "the name goes");
+    for user in ["use.py", "late.py"] {
+        assert_ne!(used_by(&previous, user), used_by(&renamed, user), "{user}");
+    }
+    tree.edit(("app/__init__.py", None));
+    let gone = tree.warm(8, &renamed, "the file goes");
+    tree.edit(("app/__init__.py", Some(APP)));
+    tree.warm(9, &gone, "the file is back");
+}

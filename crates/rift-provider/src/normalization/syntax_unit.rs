@@ -76,6 +76,30 @@ pub struct SyntaxUnitReceipt {
     key: SyntaxUnitKey,
 }
 
+impl SyntaxUnitReceipt {
+    /// The declarations at these unit-local ordinals with the places the accepted
+    /// publication gave them. `None` when that publication is no longer held, or when a row
+    /// of the unit had no positive result.
+    #[must_use]
+    pub fn declarations(
+        &self,
+        locals: &[u32],
+    ) -> Option<Vec<(ContributionReference, DeclarationBinding)>> {
+        if !self.key.all_positive {
+            return None;
+        }
+        let set = self.publication.upgrade()?;
+        let bindings =
+            admitted::sole_provider(&set)?.source_bindings(self.range.clone(), &self.key.unit)?;
+        let mut declarations = Vec::with_capacity(locals.len());
+        for &local in locals {
+            let (_, reference, binding) = bindings.at(local as usize)?;
+            declarations.push((reference.clone(), binding.clone()));
+        }
+        Some(declarations)
+    }
+}
+
 /// A source block checked under its captured identity and normalization scope.
 #[derive(Debug)]
 pub struct VerifiedSyntaxUnit<'view, 'graph>(&'view NormalizedSyntaxUnit<'graph>);

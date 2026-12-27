@@ -88,7 +88,7 @@ Pass a symbol ID to symbols.
 Use the checked-in command help and actual behavior when documenting `rift index`. `sync` runs
 `--initial` by default or `--full` when given, refuses both together, accepts
 `--max-revisions=N` in place of the configured `max_revisions`, and can run with
-`--background`. `prune` takes `--all`. `info` presents index size in MB or GB, the worktrees,
+`--background`. `prune` takes `--projects`. `info` presents index size in MB or GB, the worktrees,
 symbol and edge totals, and whether a background indexer is running.
 
 Show actual `docs` and `source` progress on separate, aligned rows, with status and bars where

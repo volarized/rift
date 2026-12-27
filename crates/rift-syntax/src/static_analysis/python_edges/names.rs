@@ -10,6 +10,7 @@ use super::{EdgePythonKinds, edge_enclosing};
 use crate::extract::{Visited, byte_range};
 use crate::static_analysis::{
     PythonDeletion, StaticBinding, StaticBindingKind, StaticFactsParts, StaticReference, kind,
+    vector_capacity,
 };
 use crate::{ByteRange, PythonKeyword, PythonNodeKind};
 
@@ -89,22 +90,55 @@ impl NameKinds {
     }
 }
 
-/// Python names and syntax checks collected during one walk.
-#[derive(Default)]
-pub(in crate::static_analysis) struct Names<'source> {
+/// Python names and syntax checks the checks over the whole file read, in the order of the walk.
+#[derive(Debug, Clone, Default)]
+pub(in crate::static_analysis) struct NameRows {
     deleted: Vec<StaticBinding>,
     /// The scope of each class body.
-    classes: BTreeSet<ByteRange>,
-    comprehensions: BTreeSet<ByteRange>,
+    classes: Vec<ByteRange>,
+    comprehensions: Vec<ByteRange>,
     reads: Vec<ByteRange>,
+    /// Written names with the scope that holds the target.
+    writes: Vec<(ByteRange, ByteRange, NameUse)>,
+    pub(in crate::static_analysis) invalid_type_parameter_defaults: Vec<ByteRange>,
+}
+
+crate::extract::row_lists! {
+    NameRows {
+        deleted,
+        classes,
+        comprehensions,
+        reads,
+        writes,
+        invalid_type_parameter_defaults,
+    } values {}
+}
+
+impl NameRows {
+    pub(in crate::static_analysis) fn retained_bytes(&self) -> usize {
+        [
+            vector_capacity(&self.deleted),
+            vector_capacity(&self.classes),
+            vector_capacity(&self.comprehensions),
+            vector_capacity(&self.reads),
+            vector_capacity(&self.writes),
+            vector_capacity(&self.invalid_type_parameter_defaults),
+        ]
+        .into_iter()
+        .sum()
+    }
+}
+
+/// Python names collected during one walk. Names outside `rows` are read again only in the
+/// function that holds them.
+#[derive(Default)]
+pub(in crate::static_analysis) struct Names<'source> {
+    pub(in crate::static_analysis) rows: NameRows,
     direct_locals: BTreeMap<&'source str, BTreeMap<ByteRange, DirectLocal>>,
     body_locals: BTreeMap<&'source str, BTreeMap<ByteRange, BodyLocal>>,
     scoped_aliases: BTreeMap<&'source str, BTreeMap<ByteRange, BodyLocal>>,
     assignment_expressions: BTreeMap<&'source str, BTreeMap<ByteRange, AssignmentExpressionLocal>>,
     receivers: BTreeMap<ByteRange, ByteRange>,
-    /// Written names with the scope that holds the target.
-    writes: Vec<(ByteRange, ByteRange, NameUse)>,
-    pub(in crate::static_analysis) invalid_type_parameter_default: bool,
 }
 
 impl<'source> Names<'source> {
@@ -200,7 +234,7 @@ pub(super) enum DirectBindingKind {
 }
 
 /// What one name does where it is written.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NameUse {
     Read,
     /// A target of an assignment, a loop or `:=`.
@@ -216,13 +250,15 @@ enum NameUse {
     Stated,
 }
 
+crate::extract::unmoved!(NameUse);
+
 impl Names<'_> {
     pub(super) fn class(&mut self, scope: ByteRange) {
-        self.classes.insert(scope);
+        self.rows.classes.push(scope);
     }
 
     pub(super) fn comprehension(&mut self, scope: ByteRange) {
-        self.comprehensions.insert(scope);
+        self.rows.comprehensions.push(scope);
     }
 
     /// Binds each deleted name its scope does not bind otherwise: beside another binding a
@@ -236,7 +272,8 @@ impl Names<'_> {
             start: 0,
             end: u64::try_from(source.len()).unwrap_or(u64::MAX),
         };
-        let held = |scope: &ByteRange| *scope == module || self.classes.contains(scope);
+        let classes = self.rows.classes.iter().collect::<BTreeSet<_>>();
+        let held = |scope: &ByteRange| *scope == module || classes.contains(scope);
         let mut shared = BTreeSet::new();
         let mut global = BTreeSet::new();
         // A star import of the module can bind any name it reads.
@@ -253,14 +290,14 @@ impl Names<'_> {
                 shared.insert(name);
             }
         }
-        let reads = self.reads.iter().filter(|name| {
+        let reads = self.rows.reads.iter().filter(|name| {
             let name = text(source, **name);
             name.is_some_and(|name| star || shared.contains(name))
         });
         facts
             .references
             .extend(reads.map(|name| reference(*name, ReferenceRole::Read)));
-        for (name, scope, name_use) in &self.writes {
+        for (name, scope, name_use) in &self.rows.writes {
             let declared = text(source, *name).is_some_and(|name| global.contains(&(*scope, name)));
             let changed = matches!(name_use, NameUse::Augmented | NameUse::Deleted);
             let written = declared || (changed && held(scope));
@@ -277,12 +314,13 @@ impl Names<'_> {
     }
 
     fn close_comprehensions(&self, source: &str, facts: &mut StaticFactsParts) {
-        if self.comprehensions.is_empty() {
+        if self.rows.comprehensions.is_empty() {
             return;
         }
+        let comprehensions = self.rows.comprehensions.iter().collect::<BTreeSet<_>>();
         let mut scopes = BTreeMap::<&str, Vec<ByteRange>>::new();
         for binding in &facts.bindings {
-            if self.comprehensions.contains(&binding.scope)
+            if comprehensions.contains(&binding.scope)
                 && let Some(name) = text(source, binding.name)
             {
                 scopes.entry(name).or_default().push(binding.scope);
@@ -300,7 +338,7 @@ impl Names<'_> {
         }
         facts
             .python_comprehension_reads
-            .extend(self.reads.iter().copied().filter(|&read| {
+            .extend(self.rows.reads.iter().copied().filter(|&read| {
                 let Some(regions) = text(source, read).and_then(|name| scopes.get(name)) else {
                     return false;
                 };
@@ -310,7 +348,7 @@ impl Names<'_> {
     }
 
     fn close_deleted(&mut self, source: &str, facts: &mut StaticFactsParts) {
-        if self.deleted.is_empty() {
+        if self.rows.deleted.is_empty() {
             return;
         }
         let key =
@@ -321,7 +359,7 @@ impl Names<'_> {
             .filter(|binding| !matches!(binding.kind, StaticBindingKind::PythonMemberWrite { .. }))
             .map(key)
             .collect::<BTreeSet<_>>();
-        let deleted = self.deleted.drain(..);
+        let deleted = self.rows.deleted.drain(..);
         let added = deleted.filter(|binding| bound.insert(key(binding)));
         let added = added.collect::<Vec<_>>();
         facts.bindings.extend(added);
@@ -532,7 +570,7 @@ impl EdgePythonKinds {
         match name_use {
             NameUse::Stated => return Ok(()),
             NameUse::Read => {
-                names.reads.push(range);
+                names.rows.reads.push(range);
                 return self.edge_local_read(visited, source, range, facts, names);
             }
             NameUse::Assigned | NameUse::Bound | NameUse::Augmented | NameUse::Deleted => {}
@@ -561,7 +599,7 @@ impl EdgePythonKinds {
             }
             facts.bindings.push(binding);
         } else if name_use == NameUse::Deleted {
-            names.deleted.push(StaticBinding {
+            names.rows.deleted.push(StaticBinding {
                 available_from: binding.scope.start,
                 ..binding
             });
@@ -575,7 +613,7 @@ impl EdgePythonKinds {
                 });
             }
         }
-        names.writes.push((range, binding.scope, name_use));
+        names.rows.writes.push((range, binding.scope, name_use));
         Ok(())
     }
 

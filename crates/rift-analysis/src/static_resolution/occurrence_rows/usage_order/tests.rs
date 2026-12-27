@@ -21,7 +21,7 @@ fn index(rows: &OccurrenceRows, sorted: &UsageOrder, target: &SymbolAddress) -> 
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn changed_middle_and_fresh_tail_merge_in_cold_order() {
-    let wanted = target(&occurrence(0)).expect("usage").clone();
+    let wanted = occurrence(0).usage_target().expect("usage").clone();
     let different = SymbolAddress::parse("rift://symbol/typescript/file.ts#other").expect("target");
     let mut before = OccurrenceRows::default();
     let left = sealed(&mut before, vec![occurrence(12), occurrence(10)]);
@@ -61,7 +61,7 @@ fn changed_middle_and_fresh_tail_merge_in_cold_order() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn exact_chunks_share_the_whole_order_and_reordered_or_duplicate_chunks_fall_back() {
-    let wanted = target(&occurrence(0)).expect("usage").clone();
+    let wanted = occurrence(0).usage_target().expect("usage").clone();
     let mut before = OccurrenceRows::default();
     let a = sealed(&mut before, vec![occurrence(1)]);
     let b = sealed(&mut before, vec![occurrence(2)]);
@@ -99,8 +99,31 @@ fn exact_chunks_share_the_whole_order_and_reordered_or_duplicate_chunks_fall_bac
 }
 
 #[test]
+fn a_target_counts_each_place_that_uses_it_once() {
+    let run = occurrence(0).usage_target().expect("usage").clone();
+    let other = SymbolAddress::parse("rift://symbol/typescript/file.ts#other").expect("target");
+    let mut contained = occurrence(9);
+    contained.edge_kind = Some(rift_protocol::read::EdgeKind::Contains);
+    let mut single = occurrence(7);
+    single.target = NormalizedTarget::Symbol(other.clone());
+    let mut rows = OccurrenceRows::default();
+    rows.extend(vec![occurrence(3), occurrence(5)]);
+    let _ = rows.seal();
+    rows.extend(vec![occurrence(3), contained, single]);
+    let order = UsageOrder::build(&rows, None);
+    for _ in 0..2 {
+        assert_eq!(
+            order.counts(&rows).collect::<Vec<_>>(),
+            [(&other, 1), (&run, 2)]
+        );
+    }
+    let none = OccurrenceRows::default();
+    assert_eq!(UsageOrder::build(&none, None).counts(&none).count(), 0);
+}
+
+#[test]
 fn flat_tail_matches_checked_canonical_order() {
-    let wanted = target(&occurrence(0)).expect("usage").clone();
+    let wanted = occurrence(0).usage_target().expect("usage").clone();
     let rows = OccurrenceRows::from(vec![occurrence(6), occurrence(3)]);
     let flat = UsageOrder::build(&rows, None);
     assert!(matches!(flat.positions, Positions::Flat(_)));
@@ -110,7 +133,7 @@ fn flat_tail_matches_checked_canonical_order() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn sparse_insert_merges_equal_targets_at_chunk_boundaries() {
-    let target = target(&occurrence(0)).expect("usage").clone();
+    let target = occurrence(0).usage_target().expect("usage").clone();
     let mut before = OccurrenceRows::default();
     let left = sealed(&mut before, (0..64).map(occurrence).collect());
     let right = sealed(&mut before, (64..128).map(occurrence).collect());
@@ -125,4 +148,59 @@ fn sparse_insert_merges_equal_targets_at_chunk_boundaries() {
     assert_eq!(index(&after, &warm, &target), index(&after, &cold, &target));
     assert_eq!(index(&after, &warm, &target)[64], 300);
     assert_eq!(index(&before, &held, &target), (0..128).collect::<Vec<_>>());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_uses_of_one_address_stand_in_the_order_of_their_owners() {
+    let runtime = || SymbolNamespace::Runtime {
+        runtime: "node".to_owned(),
+    };
+    let package = || SymbolNamespace::Package {
+        manager: "npm".to_owned(),
+        registry: "registry.npmjs.org".to_owned(),
+        name: "test".to_owned(),
+    };
+    let external = |start: u64, target_owner: SymbolNamespace| {
+        let used = occurrence(start);
+        ExternalOccurrence {
+            target: used.usage_target().expect("usage").clone(),
+            binding: used.binding,
+            target_owner,
+            target_binding: None,
+            target_revision: None,
+            source_identity: used.source_identity,
+            callee_range: used.callee_range,
+            role: used.role,
+            edge_from: None,
+            edge_kind: None,
+            declared: false,
+        }
+    };
+    let wanted = occurrence(0).usage_target().expect("usage").clone();
+    let starts = |rows: &OccurrenceRows<ExternalOccurrence>,
+                  order: &UsageOrder<ExternalOccurrence>| {
+        let used = order.for_target(rows, &wanted);
+        used.map(|row| row.binding.range().start())
+            .collect::<Vec<_>>()
+    };
+
+    let mut before = OccurrenceRows::default();
+    before.extend([external(1, runtime()), external(2, package())]);
+    let kept = Arc::clone(before.seal().expect("nonempty chunk"));
+    before.extend([external(3, package())]);
+    let _ = before.seal();
+    let held = UsageOrder::build(&before, None);
+    assert_eq!(starts(&before, &held), [2, 3, 1]);
+
+    let mut after = OccurrenceRows::default();
+    after.append_chunk(kept);
+    after.extend([external(4, package()), external(5, runtime())]);
+    let _ = after.seal();
+    let next = UsageOrder::build(&after, Some(&held));
+    assert_eq!(starts(&after, &next), [2, 4, 1, 5]);
+    assert_eq!(
+        starts(&after, &UsageOrder::build(&after, None)),
+        [2, 4, 1, 5]
+    );
 }

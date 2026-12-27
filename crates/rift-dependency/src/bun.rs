@@ -75,7 +75,7 @@ pub(crate) fn parse_lockfile(bytes: &[u8]) -> Result<BunLock, StaticFileFailure>
 }
 
 /// The `bun.lock` document, the field this resolver reads.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 pub(crate) struct BunLock {
     /// Every pinned package keyed by its install location below `node_modules`.
     #[serde(default)]
@@ -98,9 +98,20 @@ impl BunLock {
 /// One `packages` tuple: its first element spells `<name>@<version>`, and for a registry
 /// package the second names the registry, empty for the default one. The metadata and
 /// integrity after it are not read.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(transparent)]
 struct LockedPackage(Vec<Value>);
+
+/// The elements of a `packages` tuple the resolver reads: the reference and the registry.
+const READ_ELEMENTS: usize = 2;
+
+/// Two tuples are equal when the elements the resolver reads are.
+impl PartialEq for LockedPackage {
+    fn eq(&self, other: &Self) -> bool {
+        let read = |package: &Self| package.0.len().min(READ_ELEMENTS);
+        self.0[..read(self)] == other.0[..read(other)]
+    }
+}
 
 impl LockedPackage {
     /// What the tuple pins.

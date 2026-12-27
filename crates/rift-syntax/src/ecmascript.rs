@@ -1277,6 +1277,10 @@ fn named_children(syntax_element: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 /// nested in a block or a function is not read.
 #[derive(Debug, Default)]
 struct ModuleExports<'text> {
+    /// Id of the file's body.
+    program: usize,
+    /// What the `CommonJS` writes decide, by value, for a walk that is kept.
+    commonjs: commonjs::CommonJsState,
     /// Names an export gives to declarations, keyed by their file or namespace body.
     names: BTreeSet<(usize, &'text str)>,
     /// File or namespace body ids whose export lists or assignments disable implicit exports.
@@ -1306,7 +1310,14 @@ impl<'text> ModuleExports<'text> {
         text: &'text str,
         kinds: &EcmaScriptKinds,
     ) -> Result<Self, RiftError> {
-        let mut exports = Self::default();
+        let mut exports = Self {
+            program: program.id(),
+            ..Self::default()
+        };
+        // Every statement read below spells `export` or `exports`.
+        if !program.has_error() && !text.contains(EcmaScriptKeyword::Export.as_str()) {
+            return Ok(exports);
+        }
         for statement in named_children(program) {
             exports.record_default(statement, kinds);
             for exported in kinds.statement_exports(statement, text) {
@@ -1477,9 +1488,10 @@ impl<'text> ModuleExports<'text> {
                 .filter_map(|name| text.get(name.byte_range()))
                 .map(|name| (program.id(), name)),
         );
-        self.declared.extend(&exports.declared);
-        self.members.extend(&exports.objects);
-        self.shadowing.extend(&exports.shadowing);
+        self.declared.extend(exports.declared.iter().map(Node::id));
+        self.members.extend(exports.objects.iter().map(Node::id));
+        self.shadowing
+            .extend(exports.shadowing.iter().map(Node::id));
     }
 
     /// Records one exported syntax element: an identifier's name, or an object literal
@@ -1500,6 +1512,34 @@ impl<'text> ModuleExports<'text> {
                 .filter_map(|name| text.get(name.byte_range()))
                 .map(|name| (scope, name)),
         );
+    }
+}
+
+/// What a top-level statement reads from the rest of its file, by value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModuleContext {
+    /// Names an export gives to declarations of the file.
+    names: BTreeSet<String>,
+    /// Whether a declaration file states what it exports; `None` for any other file, whose
+    /// declarations are exported by an export only.
+    closed: Option<bool>,
+    commonjs: commonjs::CommonJsState,
+}
+
+impl ModuleContext {
+    /// Whether the statements `place` keeps of `text` read the same here and in `old`.
+    pub(crate) fn agrees(&self, old: &Self, place: extract::Place, text: &str) -> bool {
+        let changed = self.names.symmetric_difference(&old.names);
+        let changed = changed.cloned().collect::<Vec<_>>();
+        self.closed == old.closed
+            && self.commonjs.agrees(&old.commonjs, place)
+            && place
+                .kept(text)
+                .is_some_and(|kept| extract::unwritten(&changed, kept))
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.names.iter().map(String::len).sum::<usize>() + self.commonjs.retained_bytes()
     }
 }
 
@@ -1541,8 +1581,10 @@ fn field_id(language: &tree_sitter::Language, field: &str) -> NonZeroU16 {
 #[derive(Debug)]
 pub(crate) struct EcmaScriptRules<'text> {
     kinds: &'static EcmaScriptKinds,
+    text: &'text str,
     declaration_file: bool,
     exports: ModuleExports<'text>,
+    limits: SyntaxLimits,
 }
 
 /// One unescaped written property name, excluding its quote delimiters.
@@ -1566,6 +1608,21 @@ pub(crate) fn literal_property_fragment<'tree>(
 }
 
 impl EcmaScriptRules<'_> {
+    /// Whether no documentation comment in or before `statement` can describe a function after
+    /// it: the statement ends with a character that parts the two.
+    fn parts_documentation(&self, statement: Node<'_>) -> bool {
+        let mut cursor = statement.walk();
+        while cursor.goto_last_child() {
+            if cursor.node().is_extra() {
+                return false;
+            }
+        }
+        let written = self.text.get(statement.byte_range());
+        written
+            .and_then(|written| written.chars().next_back())
+            .is_some_and(|last| !crate::static_analysis::keeps_documentation(last))
+    }
+
     /// The name range of a named function a module-scope assignment gives to
     /// `module.exports`: the function is declared under the name it is written with.
     fn default_function_name(&self, assignment: Node<'_>) -> Option<crate::ByteRange> {
@@ -2385,14 +2442,17 @@ impl GrammarRules for EcmaScriptRules<'_> {
         }))
     }
 
-    fn child_qualification(&self, syntax_element: Node<'_>, text: &str, parent: &str) -> String {
+    fn child_qualification(
+        &self,
+        syntax_element: Node<'_>,
+        text: &str,
+        parent: &str,
+    ) -> Option<String> {
         if self.kinds.is_global_augmentation(syntax_element) {
-            return GLOBAL_AUGMENTATION_NAME.to_owned();
+            return Some(GLOBAL_AUGMENTATION_NAME.to_owned());
         }
-        self.container_name(syntax_element, text).map_or_else(
-            || parent.to_owned(),
-            |name| extract::qualify(self.qualification_separator(), parent, &name),
-        )
+        self.container_name(syntax_element, text)
+            .map(|name| extract::qualify(self.qualification_separator(), parent, &name))
     }
 
     fn container_name(&self, syntax_element: Node<'_>, text: &str) -> Option<String> {
@@ -2462,6 +2522,62 @@ impl GrammarRules for EcmaScriptRules<'_> {
 
     fn qualification_separator(&self) -> &'static str {
         "."
+    }
+
+    fn walk_context(&self) -> Option<extract::WalkContext> {
+        let exports = &self.exports;
+        let names = exports.names.iter();
+        Some(extract::WalkContext::EcmaScript(ModuleContext {
+            names: names
+                .filter(|(scope, _)| *scope == exports.program)
+                .map(|(_, name)| (*name).to_owned())
+                .collect(),
+            closed: self
+                .declaration_file
+                .then(|| exports.closed_bodies.contains(&exports.program)),
+            commonjs: exports.commonjs.clone(),
+        }))
+    }
+
+    /// A comment and the decorator of a member belong to what follows them. Only JavaScript
+    /// reads types from a comment.
+    fn closes_block(&self, statement: Node<'_>) -> bool {
+        let typed = !self.kinds.formal_parameter_kinds.is_empty();
+        !statement.is_extra()
+            && !statement.has_error()
+            && statement.kind_id() != self.kinds.decorator
+            && (typed || self.parts_documentation(statement))
+    }
+
+    /// The name of a class expression comes from the statement around it, which can change
+    /// with a member.
+    fn member_context(
+        &self,
+        owner: Node<'_>,
+        body: Node<'_>,
+        _text: &str,
+    ) -> Option<extract::MemberContext> {
+        if self.kinds.child(owner, EcmaScriptGrammarField::Body) != Some(body) {
+            return None;
+        }
+        let modules = self.kinds.module_scopes.as_ref();
+        if modules.is_some_and(|modules| modules.declarations.contains(&owner.kind_id())) {
+            let names = self.exports.names.iter();
+            return Some(extract::MemberContext {
+                exported: names
+                    .filter(|(scope, _)| *scope == body.id())
+                    .map(|(_, name)| (*name).to_owned())
+                    .collect(),
+                closed: self.exports.closed_bodies.contains(&body.id()),
+            });
+        }
+        matches!(
+            EcmaScriptNodeKind::parse(owner.kind()),
+            Some(
+                EcmaScriptNodeKind::ClassDeclaration | EcmaScriptNodeKind::AbstractClassDeclaration
+            )
+        )
+        .then(extract::MemberContext::default)
     }
 }
 
@@ -2571,33 +2687,29 @@ fn analyze_ranges(
     limits: SyntaxLimits,
     source: SyntaxSource<'_>,
     ranges: &[tree_sitter::Range],
-    held: Option<&mut crate::HeldTree>,
+    mut held: Option<&mut crate::HeldTree>,
 ) -> Result<SyntaxDocument, RiftError> {
-    if source.text.len() > limits.source_bytes_max() {
-        return errors::syntax::source_too_large()
-            .path(source.path)
-            .source_bytes(source.text.len())
-            .source_bytes_max(limits.source_bytes_max())
-            .fail();
-    }
+    limits.admit_source(source)?;
     let mut parser = parser_for_ranges(grammar, ranges)?;
-    // A host grammar's ranges already select what this parser reads.
-    let parsed = if !ranges.is_empty() {
-        parser.parse(source.text, None).map(|tree| (tree, false))
-    } else if ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript) {
-        recovery::parse_typescript(&mut parser, source.text, limits, held)
-    } else {
-        recovery::parse(&mut parser, source.text, held)
-    };
+    let parsed = parse(
+        &mut parser,
+        language,
+        limits,
+        source.text,
+        ranges,
+        held.as_deref_mut(),
+    );
     let (tree, recovered) =
         parsed.ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
     let mut rules = EcmaScriptRules {
         kinds,
+        text: source.text,
         declaration_file: matches!(
             syntax_cache_path_mode(language, source.path),
             DECLARATION_TS | DECLARATION_MTS_CTS
         ),
         exports: ModuleExports::read(tree.root_node(), source.text, kinds)?,
+        limits,
     };
     let commonjs = commonjs::record(
         tree.root_node(),
@@ -2610,46 +2722,31 @@ fn analyze_ranges(
     rules
         .exports
         .add_commonjs(tree.root_node(), &commonjs, source.text);
-    let mut capture = ranges
-        .is_empty()
-        .then(|| package_capture(language, source.text));
+    if held.is_some() {
+        rules.exports.commonjs = commonjs.state(&rules.exports.bindings)?;
+    }
+    let walk = extract::Walk {
+        root: tree.root_node(),
+        source,
+        limits,
+        language,
+        rules: &rules,
+    };
+    let ((syntax_elements, mut symbols, export_bindings), mut capture, visits) =
+        collect(walk, ranges.is_empty(), held)?;
     if let Some(capture) = &mut capture
         && !recovered
         && !tree.root_node().has_error()
     {
         capture.record_commonjs_exports(commonjs.closed_export, commonjs.expression_export);
     }
-    let ((syntax_elements, mut symbols, export_bindings), visits) = extract::extract_with_visits(
-        tree.root_node(),
-        source,
-        limits,
-        language,
-        &rules,
-        capture.as_mut(),
-    )?;
     let parameters = take_parameters(&mut symbols);
     let mut static_facts = capture.map(crate::static_analysis::Capture::finish);
     if let Some(facts) = &mut static_facts {
-        let aliases = members::record(
-            &rules,
-            source.text,
-            language,
-            facts,
-            &visits,
-            &commonjs.assignments,
-            &mut symbols,
-        )?;
+        let aliases = members::record(&rules, source.text, language, facts, &visits, &mut symbols)?;
         facts.set_member_aliases(aliases);
         if !recovered {
-            append_package_declarations(
-                language,
-                tree.root_node(),
-                source,
-                &mut symbols,
-                parameters,
-                facts,
-                &visits,
-            )?;
+            append_package_declarations(walk, &mut symbols, parameters, facts, &visits)?;
         }
     }
     let variance_errors_only = finish_package_type_recovery(
@@ -2662,7 +2759,7 @@ fn analyze_ranges(
         &mut symbols,
     );
     symbols.sort_by_key(|symbol| symbol.range.start);
-    Ok(SyntaxDocument::new(
+    let document = SyntaxDocument::new(
         language.clone(),
         source.path.clone(),
         syntax_elements,
@@ -2674,7 +2771,73 @@ fn analyze_ranges(
     .with_variance_errors_only(variance_errors_only)
     .with_export_bindings(export_bindings)
     .with_static_facts(static_facts)
-    .with_syntax_limits(limits))
+    .with_syntax_limits(limits);
+    // Validation reads a whole source. Ranges of a host file are only a part of it.
+    Ok(if ranges.is_empty() {
+        document.with_invalid_declarations(tree.root_node(), source, limits)
+    } else {
+        document
+    })
+}
+
+/// Parses one source. Returns the tree and whether recovery left bodies out of it.
+fn parse(
+    parser: &mut Parser,
+    language: &Language,
+    limits: SyntaxLimits,
+    text: &str,
+    ranges: &[tree_sitter::Range],
+    held: Option<&mut crate::HeldTree>,
+) -> Option<(tree_sitter::Tree, bool)> {
+    if !ranges.is_empty() {
+        // A host grammar's ranges already select what this parser reads.
+        return parser.parse(text, None).map(|tree| (tree, false));
+    }
+    if ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_typescript) {
+        return recovery::parse_typescript(parser, text, limits, held);
+    }
+    recovery::parse(parser, text, held)
+}
+
+/// Walks one source and links its syntax elements for the passes after the walk. Only a source
+/// parsed `whole` has facts, and can follow the walk `held` keeps.
+fn collect<'source, 'tree>(
+    walk: extract::Walk<'source, 'tree>,
+    whole: bool,
+    held: Option<&mut crate::HeldTree>,
+) -> Result<
+    (
+        extract::Extraction,
+        Option<crate::static_analysis::Capture<'source>>,
+        extract::Visits<'tree>,
+    ),
+    RiftError,
+> {
+    let extract::Walk {
+        root,
+        source,
+        limits,
+        language,
+        rules,
+    } = walk;
+    if !whole {
+        let (extraction, visits) =
+            extract::extract_with_visits(root, source, limits, language, rules, None)?;
+        return Ok((extraction, None, visits));
+    }
+    let capture = || package_capture(language, source.text);
+    let (extraction, capture, visits) = extract::extract_held(walk, capture, held)?;
+    let visits = match visits {
+        Some(visits) => visits,
+        // TypeScript reads the links of member assignments only.
+        None if !is_javascript(language)
+            && !members::written(root, source.text, capture.facts()) =>
+        {
+            extract::Visits::default()
+        }
+        None => extract::Visits::of(root),
+    };
+    Ok((extraction, Some(capture), visits))
 }
 
 fn package_capture<'source>(
@@ -2845,21 +3008,20 @@ fn is_javascript(language: &Language) -> bool {
 }
 
 fn append_package_declarations(
-    language: &Language,
-    root: Node<'_>,
-    source: SyntaxSource<'_>,
+    walk: extract::Walk<'_, '_>,
     symbols: &mut Vec<crate::SyntaxSymbol>,
     candidates: ParameterDeclarations,
     facts: &crate::StaticFacts,
     visits: &extract::Visits<'_>,
 ) -> Result<(), RiftError> {
+    let (root, language) = (walk.root, walk.language);
     if root.has_error() {
-        if syntax_cache_path_mode(language, source.path) == DECLARATION_TS {
+        if syntax_cache_path_mode(language, walk.source.path) == DECLARATION_TS {
             append_parameters(symbols, candidates.values, facts, Some(root));
         }
         return Ok(());
     }
-    let source = source.text;
+    let source = walk.source.text;
     let ParameterDeclarations {
         values: mut parameters,
         types: type_parameters,
@@ -2949,10 +3111,7 @@ fn append_package_declarations(
     checked_parameters::append_under_checked_owner(symbols, arrow_wrapped, facts, |owner, name| {
         wrapped_parameters::arrow_binding_scope(root, owner, name)
     });
-    if is_javascript(language) {
-        returned_functions::append(source, language, facts, visits, symbols)?;
-    }
-    Ok(())
+    returned_functions::append(walk, facts, visits, symbols)
 }
 
 #[derive(Default)]

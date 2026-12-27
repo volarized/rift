@@ -1,0 +1,452 @@
+//! Lookups that ask for one another: each ends, and the work of a chain is in proportion to
+//! its length.
+//!
+//! A lookup without an end overflows the stack, which ends the test process and not the test
+//! alone.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use rift_core::ReferenceRole;
+
+use super::{resolution, resolution_by, target};
+use crate::static_resolution::{File, Index, StaticResolution, Work, resolve_by};
+
+const PACKAGE: (&str, &str) = (
+    "package.json",
+    r#"{"name":"app","version":"0.1.0","type":"module"}"#,
+);
+
+/// One lookup of a call, with the work it took.
+type Lookup<'lookup> = dyn for<'source> Fn(&Index<'source>, &File<'source>, &rift_syntax::StaticCall, &mut Work) -> usize
+    + 'lookup;
+
+/// The work `lookup` takes on each call of one file, each call on its own: the most that
+/// one of them takes.
+fn most_work(
+    (language, path, source): (&str, &str, &str),
+    metadata: (&str, &str),
+    lookup: &Lookup<'_>,
+) -> usize {
+    let most = Cell::new(None);
+    resolution_by(
+        language,
+        &[(path, source)],
+        &[metadata],
+        &|graph, documents, input| {
+            resolve_by(graph, (documents, &[]), input, |index, _, _| {
+                let file = index.files.get(path).expect("the file");
+                let work = file.facts.calls().iter().map(|call| {
+                    let mut work = Work::new();
+                    lookup(index, file, call, &mut work)
+                });
+                most.set(work.max());
+            })
+        },
+    );
+    most.get().expect("a call")
+}
+
+fn javascript_work(source: &str) -> usize {
+    most_work(
+        ("javascript", "src/index.js", source),
+        PACKAGE,
+        &|index, file, call, work| {
+            index.javascript_call(file, call, work);
+            work.used
+        },
+    )
+}
+
+/// Whether a call of the fixture has a target that ends with `name`.
+fn calls(result: &StaticResolution, name: &str) -> bool {
+    result.occurrences.iter().any(|occurrence| {
+        occurrence.role == ReferenceRole::Call && target(occurrence).ends_with(name)
+    })
+}
+
+#[test]
+fn ecmascript_values_that_depend_on_themselves_end() {
+    let rest = "class Zed { static read() {} }\nexport function run() { Zed.read(); A.go(); }\n";
+    for source in [
+        "class A extends A.B {}\n",
+        "class A extends B.X {}\nclass B extends A.Y {}\n",
+        "class A extends A.B { constructor() { super(); } go() { super.go(); } }\n",
+        "class A { static m() {} }\nconst q = new A.m();\nq.m = 1;\nA.m();\n",
+    ] {
+        let source = format!("{source}{rest}");
+        let result = resolution("javascript", &[("src/index.js", &source)], &[PACKAGE]);
+        assert!(calls(&result, "#Zed/read"), "{source}: {result:?}");
+    }
+    let source = "namespace N { export class A extends N.A.B {} }\n\
+                  class Zed { static read() {} }\n\
+                  export function run() { N.A.go(); Zed.read(); }\n";
+    let result = resolution("typescript", &[("src/index.ts", source)], &[PACKAGE]);
+    assert!(calls(&result, "#Zed/read"), "{result:?}");
+}
+
+#[test]
+fn ecmascript_chains_take_work_in_proportion_to_their_length() {
+    let bases = |links: usize| {
+        let mut source = "class A0 {}\n".to_owned();
+        for link in 0..links {
+            writeln!(source, "class A{} extends A{link}.X {{}}", link + 1).expect("source");
+        }
+        writeln!(source, "export function run() {{ A{links}.go(); }}").expect("source");
+        source
+    };
+    let values = |links: usize| {
+        let mut source = "export function run(a0) {\n".to_owned();
+        for link in 0..links {
+            writeln!(source, "  const a{} = a{link}.f();", link + 1).expect("source");
+        }
+        writeln!(source, "  a{links}.go();\n}}").expect("source");
+        source
+    };
+    let constructed = |links: usize| {
+        let mut source = "class K {}\nconst a0 = new K();\n".to_owned();
+        for link in 0..links {
+            writeln!(source, "const a{} = new a{link}.X();", link + 1).expect("source");
+        }
+        writeln!(source, "a{links}.go();").expect("source");
+        source
+    };
+    let shapes: [&dyn Fn(usize) -> String; 3] = [&bases, &values, &constructed];
+    for (shape, chain) in shapes.into_iter().enumerate() {
+        let (short, long) = (javascript_work(&chain(10)), javascript_work(&chain(40)));
+        // Every class also reads the heritage of its file, which grows with the chain.
+        assert!(long < short * 64, "shape {shape}: {long} after {short}");
+    }
+}
+
+const CARGO: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+);
+
+fn rust_work(source: &str) -> usize {
+    most_work(
+        ("rust", "src/lib.rs", source),
+        CARGO,
+        &|index, file, call, work| {
+            index.rust().call(file, call, work);
+            work.used
+        },
+    )
+}
+
+/// How many receiver owners the call that reads the most of them reads on its own.
+fn rust_owners_read(source: &str) -> usize {
+    most_work(
+        ("rust", "src/lib.rs", source),
+        CARGO,
+        &|index, file, call, work| {
+            index.rust().call(file, call, work);
+            work.rust_owners.read
+        },
+    )
+}
+
+/// A type whose own `clone` is found, so that the standard one is not taken for it.
+const CLONED: &str = "pub struct K;\nimpl K {\n    pub fn clone(&self) -> K { K }\n    \
+                      pub fn go(&self) {}\n}\n";
+
+/// Closures inside one another, each with a parameter whose type follows from the call that
+/// takes the closure.
+fn rust_closures(links: usize) -> String {
+    let mut source = "pub struct N;\nimpl N {\n    \
+                      pub fn with<T, F: FnOnce(T)>(&self, value: T, f: F) { f(value) }\n    \
+                      pub fn end(&self) {}\n}\npub fn run(v0: N) {\n    "
+        .to_owned();
+    for link in 0..links {
+        write!(source, "v{link}.with(v{link}, |v{}| ", link + 1).expect("source");
+    }
+    writeln!(source, "v{links}.end(){};\n}}", ")".repeat(links)).expect("source");
+    source
+}
+
+#[test]
+fn rust_receivers_asked_for_twice_are_read_once() {
+    let clones = |value: &'static str| {
+        move |links: usize| {
+            let clones = ".clone()".repeat(links);
+            format!("{CLONED}pub fn run(k: K) {{ let v = {value}{clones}; v.go(); }}\n")
+        }
+    };
+    let (unknown, known) = (clones("unknown()"), clones("k"));
+    let shapes: [&dyn Fn(usize) -> String; 3] = [&unknown, &known, &rust_closures];
+    for (shape, chain) in shapes.into_iter().enumerate() {
+        let (short, long) = (rust_owners_read(&chain(10)), rust_owners_read(&chain(60)));
+        assert!(long < short * 16, "shape {shape}: {long} after {short}");
+    }
+    for (source, method) in [(known(5), "#K/go"), (rust_closures(5), "#N/end")] {
+        let result = resolution("rust", &[("src/lib.rs", &source)], &[CARGO]);
+        assert!(calls(&result, method), "{method}: {result:?}");
+    }
+}
+
+/// A type whose method gives a value of the same type.
+const LINKED: &str = "pub struct K;\nimpl K {\n    pub fn next(&self) -> K { K }\n    \
+                      pub fn go(&self) {}\n}\n";
+
+/// How many calls of the fixture have a target that ends with `name`.
+fn call_count(result: &StaticResolution, name: &str) -> usize {
+    let calls = result.occurrences.iter().filter(|occurrence| {
+        occurrence.role == ReferenceRole::Call && target(occurrence).ends_with(name)
+    });
+    let ranges = calls.map(|occurrence| {
+        let range = occurrence.binding.range();
+        (range.start(), range.end())
+    });
+    ranges.collect::<BTreeSet<_>>().len()
+}
+
+/// A function that takes `v0` and gives each value a name of its own, each one `link` of the
+/// name before it.
+fn rust_locals(links: usize, link: impl Fn(&str) -> String) -> String {
+    let mut source = format!("{LINKED}pub fn run(v0: K) {{\n");
+    for at in 0..links {
+        writeln!(source, "let v{}={};", at + 1, link(&format!("v{at}"))).expect("source");
+    }
+    writeln!(source, "v{links}.go();\n}}").expect("source");
+    source
+}
+
+/// Every link of a chain keeps its type, however many come before it.
+#[test]
+fn rust_receivers_are_known_to_the_end_of_a_long_chain() {
+    const LINKS: usize = 200;
+    // Each closure is several levels of syntax, of which a file may nest a few hundred.
+    const CLOSURES: usize = 120;
+
+    let methods = rust_locals(LINKS, |value| format!("{value}.next()"));
+    let paths = rust_locals(LINKS, |value| format!("K::next(&{value})"));
+    let names = rust_locals(LINKS, str::to_owned);
+    let one_name = format!(
+        "{LINKED}pub fn run(v: K) {{\n{}v.go();\n}}\n",
+        "let v = v.next();\n".repeat(LINKS)
+    );
+    let one_expression = format!(
+        "{LINKED}pub fn run(v: K) {{ v{}.go(); }}\n",
+        ".next()".repeat(LINKS)
+    );
+    let clones = format!(
+        "{CLONED}pub fn run(v: K) {{ v{}.go(); }}\n",
+        ".clone()".repeat(LINKS)
+    );
+    let standard_clones = format!(
+        "{LINKED}pub fn run(v: K) {{ v{}.go(); }}\n",
+        ".clone()".repeat(LINKS)
+    );
+    let shapes = [
+        (&methods, "#K/next", LINKS),
+        (&paths, "#K/next", LINKS),
+        (&names, "#K/go", 1),
+        (&one_name, "#K/next", LINKS),
+        (&one_expression, "#K/next", LINKS),
+        (&clones, "#K/clone", LINKS),
+        (&standard_clones, "#K/go", 1),
+    ];
+    for (source, method, count) in shapes {
+        let result = resolution("rust", &[("src/lib.rs", source)], &[CARGO]);
+        assert_eq!(call_count(&result, method), count, "{source}");
+        assert_eq!(call_count(&result, "#K/go"), 1, "{source}");
+    }
+    let closures = rust_closures(CLOSURES);
+    let result = resolution("rust", &[("src/lib.rs", &closures)], &[CARGO]);
+    assert_eq!(call_count(&result, "#N/with"), CLOSURES);
+    assert_eq!(call_count(&result, "#N/end"), 1);
+}
+
+/// One name stands for another value after each `let`, in a block of its own and as the
+/// parameter of a closure. Each use has the type of the value it stands for there.
+#[test]
+fn rust_receivers_of_one_name_keep_their_own_types() {
+    const PAIRS: usize = 100;
+
+    let source = format!(
+        "pub struct A;\npub struct B;\n\
+         impl A {{\n    pub fn step(&self) -> B {{ B }}\n    \
+         pub fn with<T, F: FnOnce(T)>(&self, value: T, f: F) {{ f(value) }}\n}}\n\
+         impl B {{ pub fn step(&self) -> A {{ A }} }}\n\
+         pub fn run(v: A, w: B) {{\n{}\
+         {{ let v = w.step(); v.step(); }}\n\
+         v.with(w, |v| {{ v.step(); }});\nv.step();\n}}\n",
+        "let v = v.step();\nlet v = v.step();\n".repeat(PAIRS)
+    );
+    let result = resolution("rust", &[("src/lib.rs", &source)], &[CARGO]);
+    let steps = result.occurrences.iter().filter_map(|occurrence| {
+        let owner = target(occurrence).strip_suffix("/step")?;
+        (occurrence.role == ReferenceRole::Call).then(|| {
+            (
+                occurrence.binding.range().start(),
+                &owner[owner.len() - 1..],
+            )
+        })
+    });
+    let steps = steps.collect::<BTreeSet<_>>();
+    let owners = steps.into_iter().map(|(_, owner)| owner);
+    let mut expected = ["A", "B"].repeat(PAIRS);
+    expected.extend(["B", "A", "B", "A"]);
+    assert_eq!(owners.collect::<Vec<_>>(), expected);
+}
+
+/// The stack holds a bounded part of a chain, and each owner is read about once for all the
+/// calls of a file. These files are large enough for several workers to share their calls.
+#[test]
+fn rust_receivers_end_after_thousands_of_links() {
+    /// The longest chains of each kind that a fixture has room for.
+    const NAMES: usize = 20_000;
+    const CALLS: usize = 10_000;
+
+    // Three characters that are no keyword, since the second one is no small letter.
+    let name = |at: usize| {
+        let digit = |value: usize| {
+            let digit = u32::try_from(value % 36).expect("a digit");
+            char::from_digit(digit, 36).expect("a digit")
+        };
+        let (second, third) = (digit(at / 36), digit(at));
+        let first = digit(10 + at / (36 * 36));
+        format!("{first}{}{third}", second.to_ascii_uppercase())
+    };
+    let mut names = format!("{LINKED}pub fn run({}: K) {{\n", name(0));
+    for at in 0..NAMES {
+        write!(names, "let {}={};", name(at + 1), name(at)).expect("source");
+    }
+    write!(names, "{}.go(); }}", name(NAMES)).expect("source");
+    let result = resolution("rust", &[("src/lib.rs", &names)], &[CARGO]);
+    assert_eq!(call_count(&result, "#K/go"), 1);
+
+    let calls = rust_locals(CALLS, |value| format!("{value}.next()"));
+    let result = resolution("rust", &[("src/lib.rs", &calls)], &[CARGO]);
+    assert_eq!(call_count(&result, "#K/next"), CALLS);
+    assert_eq!(call_count(&result, "#K/go"), 1);
+
+    // The last call alone reads the whole chain, and all the calls of a pass read no more.
+    let source = rust_locals(1_000, |value| format!("{value}.next()"));
+    let alone = rust_owners_read(&source);
+    let pass = RefCell::new(Work::new());
+    let together = most_work(
+        ("rust", "src/lib.rs", &source),
+        CARGO,
+        &|index, file, call, _| {
+            let mut work = pass.borrow_mut();
+            index.rust().call(file, call, &mut work);
+            work.rust_owners.read
+        },
+    );
+    assert!(alone < 6_000, "{alone}");
+    assert!(together < 6_000, "{together}");
+}
+
+#[test]
+fn rust_type_aliases_written_twice_are_compared_once() {
+    let aliases = |levels: usize| {
+        let mut source = "pub type A0 = u8;\npub type B0 = u8;\n".to_owned();
+        for level in 0..levels {
+            let next = level + 1;
+            writeln!(source, "pub type A{next} = (A{level}, A{level});").expect("source");
+            writeln!(source, "pub type B{next} = (B{level}, B{level});").expect("source");
+        }
+        writeln!(
+            source,
+            "pub struct S<T>(T);\nimpl S<A{levels}> {{ pub fn go(&self) {{}} }}\n\
+             impl S<u16> {{ pub fn go(&self) {{}} }}\npub fn run(x: &S<B{levels}>) {{ x.go(); }}"
+        )
+        .expect("source");
+        source
+    };
+    let (short, long) = (rust_work(&aliases(10)), rust_work(&aliases(40)));
+    assert!(long < short * 64, "{long} after {short}");
+    let source = aliases(20);
+    let result = resolution("rust", &[("src/lib.rs", &source)], &[CARGO]);
+    assert!(calls(&result, "#S/go"), "{result:?}");
+}
+
+/// Each import is found by its place in the file, not among all the others.
+#[test]
+fn rust_imports_charge_work_in_proportion_to_their_file() {
+    let pass = |imports: usize| {
+        let mut source = "pub mod m { pub struct One; }\n".to_owned();
+        for import in 0..imports {
+            writeln!(
+                source,
+                "use crate::m::One as N{import};\nuse absent::a::B{import};"
+            )
+            .expect("source");
+        }
+        let used = Cell::new(0);
+        let result = resolution_by(
+            "rust",
+            &[("src/lib.rs", source.as_str())],
+            &[CARGO],
+            &|graph, documents, input| {
+                resolve_by(graph, (documents, &[]), input, |index, work, resolution| {
+                    index.resolve_files(work, resolution);
+                    used.set(work.used);
+                })
+            },
+        );
+        let found = result.occurrences.iter().filter(|occurrence| {
+            occurrence.role == ReferenceRole::Import && target(occurrence).ends_with("One")
+        });
+        assert!(found.count() >= imports, "{result:?}");
+        used.get()
+    };
+    let (small, large) = (pass(50), pass(200));
+    assert!(large < small * 6, "{large} is not in proportion to {small}");
+}
+
+fn python_work(source: &str) -> usize {
+    most_work(
+        ("python", "main.py", source),
+        ("pyproject.toml", "[project]\nname = \"app\"\n"),
+        &|index, file, call, work| {
+            index.edge_python_call(file, call, work);
+            work.used
+        },
+    )
+}
+
+const LEAF: &str = "class K:\n    def go(self):\n        pass\n\n\n";
+
+/// Lists that each take the elements of the next one, `appends` times.
+fn python_lists(levels: usize, appends: usize) -> String {
+    let mut source = format!("{LEAF}def run():\n    v{levels} = []\n    v{levels}.append(K())\n");
+    for level in (0..levels).rev() {
+        let next = level + 1;
+        writeln!(source, "    v{level} = []\n    for x{next} in v{next}:").expect("source");
+        source.push_str(&format!("        v{level}.append(x{next})\n").repeat(appends));
+    }
+    source.push_str("    for x0 in v0:\n        x0.go()\n");
+    source
+}
+
+/// Names that each take the value of the one before, in every one of `branches`.
+fn python_joins(levels: usize, branches: usize) -> String {
+    let mut source = format!("{LEAF}def run(c):\n    x0 = K()\n");
+    for level in 0..levels {
+        for branch in 0..branches {
+            let word = if branch == 0 { "if" } else { "elif" };
+            let next = level + 1;
+            writeln!(source, "    {word} c:\n        x{next} = x{level}").expect("source");
+        }
+    }
+    writeln!(source, "    x{levels}.go()").expect("source");
+    source
+}
+
+#[test]
+fn python_values_asked_for_again_are_read_once() {
+    let lists = |appends: usize| python_work(&python_lists(5, appends));
+    let (short, long) = (lists(3), lists(9));
+    assert!(long < short * 27, "lists: {long} after {short}");
+    let joins = |branches: usize| python_work(&python_joins(8, branches));
+    let (short, long) = (joins(2), joins(4));
+    assert!(long < short * 16, "joins: {long} after {short}");
+    for source in [python_lists(2, 3), python_joins(3, 2)] {
+        let result = resolution("python", &[("main.py", &source)], &[]);
+        assert!(calls(&result, "#K/go"), "{source}: {result:?}");
+    }
+}

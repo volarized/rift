@@ -8,11 +8,26 @@
 
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
-const STORED: &str =
-    "WITH live AS NOT MATERIALIZED (SELECT path,lexical FROM repo_live WHERE view=?1)";
+/// The documents of earlier projections the set serves, by the runs that name them. Only an
+/// edited large file has any.
+macro_rules! kept {
+    () => {
+        ", kept AS MATERIALIZED (
+            SELECT live.path,r.origin,r.first,r.last,r.shift
+            FROM repo_lexical_projections v CROSS JOIN live CROSS JOIN repo_lexical_runs r
+            WHERE v.kept>0 AND live.lexical=v.id AND r.projection=v.id
+        )"
+    };
+}
+
+const STORED: &str = concat!(
+    "WITH live AS NOT MATERIALIZED (SELECT path,lexical FROM repo_live WHERE view=?1)",
+    kept!()
+);
 
 // Filtering a missing or replaced projection before the window would resurrect a parent.
-const DERIVED: &str = "WITH RECURSIVE ancestors(id,depth) AS (
+const DERIVED: &str = concat!(
+    "WITH RECURSIVE ancestors(id,depth) AS (
     VALUES(?1,0) UNION ALL SELECT g.parent,a.depth+1 FROM ancestors a
     JOIN repo_generations g ON g.id=a.id WHERE g.parent IS NOT NULL
 ), ranked AS (
@@ -20,7 +35,22 @@ const DERIVED: &str = "WITH RECURSIVE ancestors(id,depth) AS (
     FROM ancestors a JOIN repo_paths p ON p.generation=a.id
 ), live AS MATERIALIZED (
     SELECT path,lexical FROM ranked WHERE ordinal=1 AND lexical IS NOT NULL
-)";
+)",
+    kept!()
+);
+
+/// Joins each document `d` with the set and drops the ones it does not serve. A served
+/// document belongs to a projection of the set or to one of its kept runs, never to both:
+/// the set has one projection per path. A query appends its further conditions.
+pub(super) const SERVED: &str = " LEFT JOIN live ON live.lexical=d.projection
+    LEFT JOIN kept ON kept.origin=d.projection AND kept.first<=d.id AND kept.last>=d.id
+    WHERE (live.path IS NOT NULL OR kept.path IS NOT NULL)";
+
+/// The path a served document is found at.
+pub(super) const PATH: &str = "coalesce(live.path,kept.path)";
+
+/// The first byte of a served document in its file.
+pub(super) const OFFSET: &str = "d.byte_offset+coalesce(kept.shift,0)";
 
 /// What the projections of one set hold together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,8 +73,9 @@ impl Totals {
 /// How a query reads the projections one generation serves.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Live {
-    /// The `WITH` clause that names them `live(path,lexical)`. A query appends its own
-    /// expressions to it.
+    /// The `WITH` clause that names them `live(path,lexical)`, and the runs of documents they
+    /// keep `kept`. A query appends its own expressions to it and reads both through
+    /// [`SERVED`].
     pub(super) with: &'static str,
     /// The value the clause reads as `?1`.
     pub(super) key: i64,

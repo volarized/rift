@@ -26,6 +26,45 @@ fn npm_package(name: &str, version: &str) -> PackageIdentity {
 }
 
 #[test]
+fn an_expanded_pattern_ends_at_its_bound() {
+    use super::expanded_pattern;
+    assert_eq!(
+        expanded_pattern("./*/*.js", "ab", 10).as_deref(),
+        Some("./ab/ab.js")
+    );
+    assert_eq!(expanded_pattern("./*/*.js", "ab", 9), None);
+    assert_eq!(
+        expanded_pattern("./a.js", "ab", 6).as_deref(),
+        Some("./a.js")
+    );
+    let (stars, long) = ("*".repeat(1_000_000), "a".repeat(1_000_000));
+    assert_eq!(expanded_pattern(&stars, &long, 1_000_000), None);
+}
+
+#[test]
+fn an_import_pattern_names_a_path_up_to_the_path_bound() {
+    use rift_core::constants::PROJECT_PATH_BYTES_MAX;
+    let named = |target: &str, capture: &str| {
+        let target = Some(target.to_owned());
+        let imports = super::PackageImports {
+            exact: BTreeMap::new(),
+            patterns: vec![super::PackageImportPattern {
+                prefix: "#".to_owned(),
+                suffix: String::new(),
+                targets: [[target.clone(), target.clone()], [target.clone(), target]],
+            }],
+        };
+        imports.destination(&format!("#{capture}"), true, false, || {})
+    };
+    // Twice the capture, a slash and the extension.
+    let capture = "a".repeat((PROJECT_PATH_BYTES_MAX - "/.ts".len()) / 2);
+    let path = named("./*/*.ts", &capture).expect("a path at the bound");
+    assert_eq!(path.as_str(), format!("{capture}/{capture}.ts"));
+    assert_eq!(path.as_str().len(), PROJECT_PATH_BYTES_MAX);
+    assert_eq!(named("./*/*.tsx", &capture), None);
+}
+
+#[test]
 fn selected_conditions_keep_runtime_and_types_projections_separate() {
     let metadata: super::PackageMetadata = serde_json::from_str(
         r#"{"name":"prettier","version":"3.8.5","exports":{".":{"types":"./index.d.ts","require":"./index.cjs","browser":{"import":"./standalone.mjs","default":"./standalone.js"},"default":"./index.mjs"}}}"#,

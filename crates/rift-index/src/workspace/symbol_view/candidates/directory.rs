@@ -91,6 +91,21 @@ impl CandidateReads {
         })
     }
 
+    /// Builds the directory of every segment `graph` reads that has none yet.
+    pub(in crate::workspace) fn prepare(&self, graph: &NormalizedGraph) {
+        for (records, directory) in graph.record_segments().iter().zip(self.directories(graph)) {
+            directory.get_or_init(|| Directory::of(records));
+        }
+    }
+
+    /// Whether every segment of this publication's graph has its directory.
+    pub(in crate::workspace) fn is_prepared(&self) -> bool {
+        self.directories.get().is_some_and(|directories| {
+            let mut directories = directories.iter();
+            directories.all(|directory| directory.get().is_some())
+        })
+    }
+
     /// Current positions of the records `address` names, in position order.
     pub(in crate::workspace) fn positions(
         &self,

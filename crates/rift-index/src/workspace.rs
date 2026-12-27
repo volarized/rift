@@ -1,14 +1,20 @@
 use rift_core::FileState;
+mod committed;
 mod layers;
 mod overlay;
+mod release;
 mod revision;
 mod symbol_view;
 mod walk;
 mod widen;
+pub use committed::EarlierTree;
 pub use layers::GraphLayer;
 pub use overlay::WorkspaceBase;
-use overlay::{DeclarationsUnder, IndexLayer, LayeredMap};
+#[cfg(any(test, feature = "fixtures"))]
+pub use overlay::objects_assembled;
+use overlay::{DeclarationsUnder, IndexLayer, LayeredMap, RecordObjects};
 pub use revision::WorkspaceRevision;
+use revision::read_in_turn;
 pub(crate) use revision::{BuildRead, IndexLineage, ReadProof};
 pub use symbol_view::WorkspaceSymbolView;
 pub(crate) use symbol_view::module_identity;
@@ -21,9 +27,11 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use rayon::prelude::{IntoParallelRefIterator, ParallelIterator, ParallelSlice};
+use rayon::prelude::{
+    IntoParallelIterator, IntoParallelRefIterator, ParallelIterator, ParallelSlice,
+};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, Match, Walk, WalkBuilder};
@@ -31,7 +39,7 @@ pub use rift_analysis::IndexedFile;
 use rift_analysis::documentation::{DocumentationCollection, DocumentationLayer};
 use rift_core::constants::{
     VCS_IGNORE_FILE, WORKSPACE_BYTES_MAX_DEFAULT, WORKSPACE_CONFIGURATION_FILE,
-    WORKSPACE_FILES_MAX_DEFAULT, WORKSPACE_IGNORED_DIRECTORIES,
+    WORKSPACE_FILES_MAX_DEFAULT,
 };
 use rift_core::{
     CompositionId, FileIdentity, FileStat, LanguageFileSelections, PortableSymbolFacts,
@@ -45,6 +53,7 @@ use rift_protocol::documentation::{
 };
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::identity::SymbolNamespace;
+use rift_protocol::language::ShippedLanguage;
 use rift_protocol::read::Language;
 use rift_protocol::search::FORCE_INCLUDE_FIELD;
 use rift_protocol::source::{SOURCE_FILES_FIELD, SOURCE_WORKSPACE_SIZE_FIELD};
@@ -69,8 +78,9 @@ use crate::capture::StatusChangeTime;
 use crate::capture::recheck_denied_capture;
 use crate::capture::{
     CaptureBoundary, CaptureProof, CaptureSelection, CapturedPath, DiscoveryInputs, HeldRecord,
-    LastCapture, RootIdentity, SelectionInputs, Verdict, WalkedFolders, after_catalog_read,
-    capture_io_error, capture_path, open_capture_file, path_was_removed, rewritten_path,
+    LastCapture, MovedFolder, RootIdentity, SelectionInputs, Verdict, WalkedFolders,
+    after_catalog_read, capture_io_error, capture_path, closed_folder, closed_on_disk,
+    in_closed_folder, open_capture_file, path_was_removed, read_denied, rewritten_path,
     root_identity,
 };
 
@@ -80,7 +90,9 @@ use crate::content_cache::WorkspaceContentCache;
 use crate::documentation::{
     AcceptedDeclarations, AttachmentSelection, DeclarationFiles, HeldNotebook, NotebookFiles,
 };
+use crate::held_trees::{HELD_AHEAD_FILE_BYTES_MAX, HELD_FILE_BYTES_MIN};
 use crate::language::{ClassifiedPath, WorkspaceLanguagePolicy};
+use crate::lexical::LexicalSource;
 use crate::semantic::{BuiltSemantics, WorkspaceSemantics};
 use rift_analysis::{DocumentationSelection, ForceIncludeReach, PathMatcher, PathVerdict};
 
@@ -284,14 +296,29 @@ impl Default for WorkspaceIndexLimits {
     }
 }
 
-/// The documentation and notebooks of `previous` a build may reuse: none when `previous`
-/// holds pages alone, because its references were resolved against no declaration.
+/// What an index of a commit holds of the documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotDocumentation {
+    /// The pages, the blocks declarations attach and the references they resolve.
+    Collected,
+    /// Nothing, for reads that ask for none, as those of symbols, edges and flows. No search
+    /// reads such an index, and no build takes it as its base or its previous index.
+    LeftOut,
+}
+
+impl SnapshotDocumentation {
+    /// Whether an index that holds this answers a read that asks for `wanted`.
+    #[must_use]
+    pub fn serves(self, wanted: Self) -> bool {
+        self == Self::Collected || self == wanted
+    }
+}
+
+/// The documentation and notebooks of `previous` a build may reuse.
 fn reusable_documentation(
     previous: Option<&WorkspaceIndex>,
 ) -> Option<(&DocumentationCollection, &NotebookFiles)> {
-    previous
-        .filter(|index| index.documentation_phase == DocumentationPhase::Attached)
-        .map(|index| (&*index.documentation, index.notebooks.own()))
+    previous.map(|index| (&*index.documentation, index.notebooks.own()))
 }
 
 /// Whether the source of `block` is a project file `shadowed` names.
@@ -306,6 +333,16 @@ fn source_is_shadowed(
 ) -> bool {
     matches!(&source.source,
         DocumentationSourceIdentity::Project { path } if shadowed.contains(path.0.as_str()))
+}
+
+/// The ranking identity a symbol owns its attached documentation blocks under.
+fn documentation_owner(symbol: &SymbolAddress) -> Result<DocumentIdentity, RiftError> {
+    DocumentIdentity::new(symbol.as_str()).map_err(|error| {
+        errors::analysis::documentation_identity_invalid()
+            .field("block.symbol")
+            .source(error)
+            .error()
+    })
 }
 
 /// The documentation selection the `[documentation]` table `inclusion` carries compiles
@@ -642,11 +679,23 @@ impl WorkspaceSourcePolicy {
         text_inclusion: &TextFileInclusion,
         path: &str,
     ) -> Result<Self, RiftError> {
-        if !rift_protocol::identity::source_unit_path_is_valid(path)
-            || path.matches('/').count() > limits.directory_depth_max()
-        {
-            return errors::server::read_source_unavailable().path(path).fail();
-        }
+        let mut policy = Self::for_sources(root, limits, visibility, text_inclusion)?;
+        policy.select_source(path)?;
+        Ok(policy)
+    }
+
+    /// Compiles access for source paths named one after another by [`Self::select_source`],
+    /// without walking directories. No source is visible before the first is selected.
+    ///
+    /// # Errors
+    /// Refuses an invalid root or configuration, and unreadable repository exclusions or an
+    /// unreadable ignore file of the root.
+    pub fn for_sources(
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        visibility: &SourceVisibility,
+        text_inclusion: &TextFileInclusion,
+    ) -> Result<Self, RiftError> {
         let selection = SourceVisibility::new(
             visibility.include().to_vec(),
             visibility.exclude().to_vec(),
@@ -654,16 +703,34 @@ impl WorkspaceSourcePolicy {
         )
         .with_force_include(visibility.force_include().to_vec());
         let mut policy = Self::build(root, limits, &selection, text_inclusion)?;
-        let selected = policy.root.join(path);
-        if !hard_floor_includes_path(&policy.root, &selected) {
-            return errors::server::read_source_unavailable().path(path).fail();
-        }
         policy.gitignore = visibility
             .respect_gitignore()
-            .then(|| GitignoreChain::for_path(&policy.root, limits, &selected))
+            .then(|| GitignoreChain::for_root(&policy.root, limits))
             .transpose()?;
-        policy.selected_source = Some(selected);
+        policy.selected_source = Some(policy.root.clone());
         Ok(policy)
+    }
+
+    /// Makes `path` the one visible path of a policy that [`Self::for_sources`] compiled. Of the
+    /// ignore files of its ancestors, those no earlier path needed are read. After an error no
+    /// path is visible.
+    ///
+    /// # Errors
+    /// Refuses an invalid path, depth overflow and unreadable ignore files.
+    pub fn select_source(&mut self, path: &str) -> Result<(), RiftError> {
+        self.selected_source = Some(self.root.clone());
+        let selected = self.root.join(path);
+        if !rift_protocol::identity::source_unit_path_is_valid(path)
+            || path.matches('/').count() > self.limits.directory_depth_max()
+            || !hard_floor_includes_path(&self.root, &selected)
+        {
+            return errors::server::read_source_unavailable().path(path).fail();
+        }
+        if let Some(gitignore) = &mut self.gitignore {
+            gitignore.read_ancestors(&selected, self.limits)?;
+        }
+        self.selected_source = Some(selected);
+        Ok(())
     }
 
     /// Compiles path policy with configured language entries.
@@ -707,7 +774,7 @@ impl WorkspaceSourcePolicy {
         let root = canonical_root(root)?;
         let source_root_identity = crate::source_bytes::root_identity(&root)?;
         let matcher = Arc::new(PathMatcher::build_with_force_include(
-            &root,
+            visibility.pattern_root(&root),
             visibility.include(),
             visibility.exclude(),
             visibility.force_include(),
@@ -793,6 +860,7 @@ impl WorkspaceSourcePolicy {
             self.limits.directory_depth_max,
             GitignorePolicy::Ignore,
             Some(Arc::clone(&self.matcher)),
+            None,
         );
         let selected = projected_walk(
             &self.root,
@@ -875,6 +943,17 @@ impl WorkspaceSourcePolicy {
             .collect()
     }
 
+    /// Whether an index built under this policy reads a visible file at `path`: a language or
+    /// the text selection takes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RiftError`] when two language entries match `path`.
+    pub fn selects(&self, path: &ProjectPath) -> Result<bool, RiftError> {
+        let class = self.language.classifies(&self.root.join(path.as_str()))?;
+        Ok(class.is_some())
+    }
+
     /// The stat of one visible regular file within the file bound, or nothing for a path
     /// the policy hides, one gone from the disk, or a link, which a whole scan leaves out.
     pub(crate) fn visible_stat(&self, path: &Path) -> Result<Option<FileStat>, RiftError> {
@@ -913,7 +992,7 @@ impl WorkspaceSourcePolicy {
         self.visible_keys_cancellable(&|| false)
     }
 
-    /// Captures visible file digests, checking cancellation between files.
+    /// Captures the visible files' states, checking cancellation between files.
     ///
     /// # Errors
     /// Returns the same refusals as [`Self::visible_keys`], plus cancellation.
@@ -939,12 +1018,12 @@ impl WorkspaceSourcePolicy {
         cancelled: &(dyn Fn() -> bool + Sync),
         project: impl Fn(FileState) -> K,
     ) -> Result<WorkspaceFileKeys<K>, RiftError> {
-        let mut digests = Vec::new();
+        let mut file_keys = Vec::new();
         for path in self.visible_paths_cancellable(cancelled)? {
             check_cancelled(cancelled)?;
             let absolute = self.root.join(path.as_str());
             match self.capture_file_state(&absolute) {
-                Ok(Some(state)) => digests.push((path, project(state))),
+                Ok(Some(state)) => file_keys.push((path, project(state))),
                 Ok(None) => {}
                 Err(error) => match left_out_file(error, path.clone()) {
                     Ok(Some(_)) => {}
@@ -953,7 +1032,7 @@ impl WorkspaceSourcePolicy {
                 },
             }
         }
-        Ok(WorkspaceFileKeys::new(digests))
+        Ok(WorkspaceFileKeys::new(file_keys))
     }
 
     /// Whether both policies compiled the same repository ignore files and bytes.
@@ -988,14 +1067,7 @@ impl WorkspaceSourcePolicy {
 
     /// Applies source selection to a path whose traversal already checked the hard floor.
     fn visible_selection(&self, path: &Path) -> bool {
-        match self.matcher.verdict(path) {
-            PathVerdict::Excluded | PathVerdict::NotIncluded => false,
-            PathVerdict::ForceIncluded => true,
-            PathVerdict::Included => self
-                .gitignore
-                .as_ref()
-                .is_none_or(|gitignore| !gitignore.excludes(path, false)),
-        }
+        selection_includes(&self.matcher, self.gitignore.as_ref(), path)
     }
 
     /// Returns whether one directory can contain visible Rust source.
@@ -1100,6 +1172,10 @@ pub enum WorkspaceIndexWarning {
     },
     /// File bytes contain a NUL byte.
     BinarySource(ProjectPath),
+    /// This process has no permission to read the file.
+    UnreadableSource(ProjectPath),
+    /// This process has no permission to list the folder, so no file below it is read.
+    UnreadableFolder(ProjectPath),
     /// File exceeds the configured per-file byte bound.
     FileTooLarge {
         /// Workspace-relative path.
@@ -1107,11 +1183,10 @@ pub enum WorkspaceIndexWarning {
         /// Registered failure details.
         error: Arc<RiftError>,
     },
-    /// The syntax provider refused the file under one of its bounds. A file refused for its
-    /// source size stays in the index as text the provider does not parse; see
-    /// [`Self::holds_text`].
+    /// The syntax provider refused the file under one of its bounds. The file stays in the
+    /// index as text without declarations; see [`Self::holds_text`].
     SyntaxTooLarge {
-        /// The file left out.
+        /// The file held as text.
         path: ProjectPath,
         /// Which bound the provider's refusal names.
         error: Arc<RiftError>,
@@ -1185,7 +1260,9 @@ impl PartialEq for WorkspaceIndexWarning {
                     error: right_error,
                 },
             ) => left_path == right_path && same_error(left_error, right_error),
-            (Self::BinarySource(left), Self::BinarySource(right)) => left == right,
+            (Self::BinarySource(left), Self::BinarySource(right))
+            | (Self::UnreadableSource(left), Self::UnreadableSource(right))
+            | (Self::UnreadableFolder(left), Self::UnreadableFolder(right)) => left == right,
             _ => false,
         }
     }
@@ -1209,6 +1286,9 @@ fn left_out_file(
 ) -> Result<Option<WorkspaceIndexWarning>, RiftError> {
     let slug = error.slug();
     match slug {
+        errors::index::workspace_filesystem::SLUG if read_denied(&error) => {
+            Ok(Some(WorkspaceIndexWarning::UnreadableSource(path)))
+        }
         errors::index::workspace_file_too_large::SLUG => {
             Ok(Some(WorkspaceIndexWarning::FileTooLarge {
                 path,
@@ -1261,6 +1341,8 @@ fn source_rift_error(error: &RiftError) -> Option<&RiftError> {
     None
 }
 
+/// Whether a syntax provider refuses a file under a bound: one on the source, on its syntax
+/// tree, or on the facts read from it and the work of reading them.
 fn is_syntax_bound(slug: ErrorSlug) -> bool {
     matches!(
         slug,
@@ -1270,6 +1352,10 @@ fn is_syntax_bound(slug: ErrorSlug) -> bool {
             | errors::syntax::too_many_captures::SLUG
             | errors::syntax::too_many_markdown_inline_ranges::SLUG
             | errors::syntax::markdown_progress_exceeded::SLUG
+            | errors::syntax::facts_count_exceeded::SLUG
+            | errors::syntax::facts_depth_exceeded::SLUG
+            | errors::syntax::facts_source_too_large::SLUG
+            | errors::syntax::facts_text_exceeded::SLUG
     )
 }
 
@@ -1429,6 +1515,7 @@ impl IndexContents {
     ) -> Result<Self, RiftError> {
         let mut workspace_bytes = 0_usize;
         let mut contents = Self::default();
+        contents.leave_out_denied(root, &classified.denied)?;
         contents.hold_parsed_sources(
             root,
             &classified.source,
@@ -1458,14 +1545,51 @@ impl IndexContents {
         Ok(contents)
     }
 
-    /// Observes the paths the build manifests request. A manifest is parsed once, and
-    /// `content_cache` keeps what it requests; the state of each path is read every time.
+    /// Observes the paths the build manifests request. The state of each path is read every
+    /// time.
     fn capture_build_paths(
         &mut self,
         root: &Path,
         limits: WorkspaceIndexLimits,
         (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
     ) -> Result<(), RiftError> {
+        let paths =
+            self.requested_build_paths(root, limits, (content_cache, cancelled), &|_| true)?;
+        self.build_paths = observed_build_paths(root, &paths, cancelled)?;
+        self.build_path_requests = paths;
+        Ok(())
+    }
+
+    /// [`Self::capture_build_paths`] for the Python projects of a Git tree, which `states`
+    /// answers for in place of the disk.
+    ///
+    /// What other manifests request stays unknown: the entry of an npm package can be a file
+    /// that a build writes and Git ignores, which the tree cannot tell from an absent one.
+    pub(crate) fn capture_committed_build_paths(
+        &mut self,
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        content_cache: &WorkspaceContentCache,
+        states: &crate::revision::BuildPathStates<'_>,
+    ) -> Result<(), RiftError> {
+        let is_python =
+            |manifest: &ProjectPath| manifest.as_str().rsplit('/').next() == Some("pyproject.toml");
+        let paths =
+            self.requested_build_paths(root, limits, (content_cache, &|| false), &is_python)?;
+        self.build_paths = states(&paths);
+        self.build_path_requests = paths;
+        Ok(())
+    }
+
+    /// The paths requested by the build manifests that `asks` accepts. A manifest is parsed
+    /// once, and `content_cache` keeps what it requests.
+    fn requested_build_paths(
+        &self,
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
+        asks: &dyn Fn(&ProjectPath) -> bool,
+    ) -> Result<BTreeSet<rift_protocol::read::ProjectPath>, RiftError> {
         let files = self
             .files
             .values()
@@ -1492,7 +1616,7 @@ impl IndexContents {
         let manifests = sources
             .map(|file| (file.path(), file.source_content()))
             .chain(metadata.values().map(|file| (file.path(), &file.content)))
-            .filter(|(path, _)| rift_analysis::BuildPathRequest::is_manifest(path));
+            .filter(|(path, _)| rift_analysis::BuildPathRequest::is_manifest(path) && asks(path));
         // The entry paths of a package manifest come last: they fit the remaining bounds or
         // stay unobserved, which leaves the entry unresolved and never refuses the build.
         let npm_manifest =
@@ -1551,9 +1675,7 @@ impl IndexContents {
                 }
             }
         }
-        self.build_paths = observed_build_paths(root, &paths, cancelled)?;
-        self.build_path_requests = paths;
-        Ok(())
+        Ok(paths)
     }
 
     fn build_with_frameworks(
@@ -1821,16 +1943,6 @@ fn framework_warnings(
         .collect()
 }
 
-/// What one index's documentation holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocumentationPhase {
-    /// The pages alone, built before any declaration: no block is attached to a
-    /// declaration and no reference is resolved.
-    Pages,
-    /// The pages with the blocks declarations attach and the references they resolve.
-    Attached,
-}
-
 /// One cancellable workspace preparation, retaining every completed file for later
 /// immutable snapshots.
 pub struct WorkspaceIndexPreparation {
@@ -1854,11 +1966,9 @@ pub struct WorkspaceIndexPreparation {
     /// Prepared files a capture found rewritten while it read them. Each keeps the bytes
     /// this preparation read, and later captures of this preparation leave it out.
     pending: BTreeSet<PathBuf>,
-    /// The documentation of the pages [`Self::read_pages`] read ahead, which every
-    /// publication before the complete one carries.
-    pages: Option<Arc<DocumentationCollection>>,
-    /// How many pages [`Self::read_pages`] read ahead of the sources.
-    pages_ahead: usize,
+    /// Whether the selection holds the documentation pages ahead of the other files of
+    /// their kind, as [`Self::read_pages`] orders it.
+    pages_ahead: bool,
     /// The publication of the main checkout this preparation lays its tree over, when
     /// [`Self::overlay_on`] accepted one.
     base: Option<WorkspaceBase>,
@@ -1869,23 +1979,26 @@ pub struct WorkspaceIndexPreparation {
 /// `files` counts files found while discovery runs, then files prepared, per file.
 /// `symbols` grows per parsed batch by the batch's syntax symbols. Each assembled snapshot
 /// sets `files`, `symbols` and `edges` to its own true values; edges exist only once a
-/// snapshot resolved them.
+/// snapshot resolved them. `pages` is the documentation pages held, once every one is read.
 #[derive(Debug)]
 pub struct PreparationProgress {
     files: AtomicUsize,
     symbols: AtomicU64,
     edges: AtomicU64,
+    pages: AtomicU64,
 }
 
-/// The `edges` value before any snapshot was assembled.
-const EDGES_UNCOUNTED: u64 = u64::MAX;
+/// The `edges` value before any snapshot was assembled, and the `pages` value before every
+/// page was read.
+const UNCOUNTED: u64 = u64::MAX;
 
 impl Default for PreparationProgress {
     fn default() -> Self {
         Self {
             files: AtomicUsize::new(0),
             symbols: AtomicU64::new(0),
-            edges: AtomicU64::new(EDGES_UNCOUNTED),
+            edges: AtomicU64::new(UNCOUNTED),
+            pages: AtomicU64::new(UNCOUNTED),
         }
     }
 }
@@ -1908,7 +2021,14 @@ impl PreparationProgress {
     #[must_use]
     pub fn edges(&self) -> Option<u64> {
         let edges = self.edges.load(Ordering::Relaxed);
-        (edges != EDGES_UNCOUNTED).then_some(edges)
+        (edges != UNCOUNTED).then_some(edges)
+    }
+
+    /// The documentation pages the preparation holds; `None` until every page is read.
+    #[must_use]
+    pub fn pages(&self) -> Option<u64> {
+        let pages = self.pages.load(Ordering::Relaxed);
+        (pages != UNCOUNTED).then_some(pages)
     }
 
     fn found_file(&self) {
@@ -1917,6 +2037,11 @@ impl PreparationProgress {
 
     fn set_files(&self, files: usize) {
         self.files.store(files, Ordering::Relaxed);
+    }
+
+    fn set_pages(&self, pages: usize) {
+        self.pages
+            .store(u64::try_from(pages).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     fn add_symbols(&self, symbols: usize) {
@@ -2008,8 +2133,7 @@ impl WorkspaceIndexPreparation {
             lockfile_position: 0,
             progress: Arc::default(),
             pending: BTreeSet::new(),
-            pages: None,
-            pages_ahead: 0,
+            pages_ahead: false,
             base: None,
         })
     }
@@ -2112,51 +2236,24 @@ impl WorkspaceIndexPreparation {
             .lineage
             .read(&self.root)
             .beside(self.base.as_ref().map(|base| Arc::clone(base.index())));
-        self.discovered = Some(discover_counted(
+        let discovered = discover_counted(
             &self.root,
             self.limits,
             visibility,
             &self.language,
             &self.progress,
             cancelled,
-        )?);
+        )?;
+        self.contents
+            .leave_out_denied(&self.root, &discovered.denied)?;
+        self.discovered = Some(discovered);
         self.progress.set_files(self.prepared());
         Ok(self.total().expect("discovery has completed"))
     }
 
-    /// Next bounded publication count: the first completed batch, then the selected file
-    /// total.
-    ///
-    /// Every publication builds semantic facts, documentation, and the declaration
-    /// inventory over all of its prepared files. A publication of a growing part of the
-    /// files builds them again for the files the one before it held, so preparation
-    /// publishes the first batch for early reads and then the complete index.
-    #[must_use]
-    pub fn next_checkpoint(&self) -> Option<usize> {
-        if self.base.is_some() {
-            // An overlay derives little, so it publishes once, complete.
-            let total = self.total()?;
-            return (self.prepared() < total).then_some(total);
-        }
-        let ahead = self.pages_read_ahead();
-        checkpoint_after(
-            self.prepared().saturating_sub(ahead),
-            self.total()?.saturating_sub(ahead),
-        )
-        .map(|checkpoint| checkpoint.saturating_add(ahead))
-    }
-
-    /// The documentation pages [`Self::read_pages`] read ahead of every source.
-    fn pages_read_ahead(&self) -> usize {
-        self.pages.as_ref().map_or(0, |_| self.pages_ahead)
-    }
-
-    /// Reads every discovered documentation page ahead of the sources and answers an index
-    /// over those pages alone: their documentation is built with no declaration, so it
-    /// carries the pages and none of the blocks a declaration attaches. Every publication
-    /// before the complete one keeps this documentation, and the complete one replaces it.
-    ///
-    /// The pages stay prepared: the preparation reads each of them once.
+    /// Reads every discovered documentation page ahead of the other files, so the count
+    /// [`PreparationProgress::pages`] answers is known while the sources are still read. The
+    /// pages stay prepared: the preparation reads each of them once.
     ///
     /// # Errors
     ///
@@ -2165,52 +2262,31 @@ impl WorkspaceIndexPreparation {
     /// # Panics
     ///
     /// Panics before discovery or after any file was prepared.
-    pub fn read_pages(
-        &mut self,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<WorkspaceIndex, RiftError> {
+    pub fn read_pages(&mut self, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), RiftError> {
         assert_eq!(self.prepared(), 0, "pages are read before any other file");
         let mut paths = self.discovered.take().unwrap_or_else(|| {
             unreachable!("documentation pages cannot be read before discovery completes")
         });
-        let (source_count, text_count) = match self.pages_first(&mut paths) {
-            Ok(counts) => counts,
-            Err(error) => {
-                self.discovered = Some(paths);
-                return Err(error);
-            }
-        };
-        let read = (|| {
-            let completed = self.contents.hold_parsed_sources_progress(
-                &self.root,
-                &paths.source[..source_count],
-                (self.limits, &self.read),
-                &mut self.workspace_bytes,
-                None,
-                &self.content_cache,
-                (&*self.progress, cancelled),
-            );
-            self.source_position = batch_completed(&completed);
-            completed.map(|_| ()).map_err(|(_, error)| error)?;
-            let completed = self.contents.hold_read_texts_progress(
-                &self.root,
-                &paths.text[..text_count],
-                (self.limits, &self.read),
-                &mut self.workspace_bytes,
-                (None, &self.content_cache),
-                (&*self.progress, cancelled),
-            );
-            self.text_position = batch_completed(&completed);
-            completed.map(|_| ()).map_err(|(_, error)| error)?;
-            self.snapshot(None, false)
-        })();
+        let read = self
+            .pages_first(&mut paths)
+            .and_then(|(source_count, text_count)| {
+                self.pages_ahead = true;
+                while self.source_position < source_count {
+                    check_cancelled(cancelled)?;
+                    self.advance_sources(&paths, source_count, cancelled)?;
+                }
+                let pages = source_count.saturating_add(text_count);
+                while self.text_position < text_count {
+                    check_cancelled(cancelled)?;
+                    self.advance_text(&paths, pages, cancelled)?;
+                }
+                Ok(())
+            });
         self.discovered = Some(paths);
         self.progress.set_files(self.prepared());
-        let index = read?;
-        let pages = index.documentation_snapshot();
-        self.pages_ahead = source_count.saturating_add(text_count);
-        self.pages = Some(Arc::clone(&pages));
-        Ok(index.with_pages(pages))
+        read?;
+        self.progress.set_pages(self.contents.text_files.len());
+        Ok(())
     }
 
     /// Moves the documentation pages of `paths` ahead of the other files of their kind and
@@ -2397,37 +2473,6 @@ impl WorkspaceIndexPreparation {
         }
     }
 
-    /// Project-relative paths whose completed reads form this snapshot, split by index class.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RiftError`] when a discovered path cannot be made project-relative.
-    pub fn prepared_path_classes(&self) -> Result<(Vec<ProjectPath>, Vec<ProjectPath>), RiftError> {
-        let Some(paths) = &self.discovered else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let (source_count, text_count, lockfile_count) = self.prepared_of_each_kind();
-        let project_path = |path: &PathBuf| {
-            let relative = path.strip_prefix(&self.root).map_err(|error| {
-                errors::index::workspace_invalid_path()
-                    .path(path)
-                    .source(error)
-                    .error()
-            })?;
-            relative_path(relative)
-        };
-        let source = paths.source[..source_count]
-            .iter()
-            .map(|(path, _)| project_path(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        let other = paths.text[..text_count]
-            .iter()
-            .chain(&paths.lockfiles[..lockfile_count])
-            .map(project_path)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((source, other))
-    }
-
     /// Verifies the complete preparation's selected paths and retains its discovery inputs.
     /// The first request still checks current root, policy inputs and every selected path.
     ///
@@ -2446,6 +2491,7 @@ impl WorkspaceIndexPreparation {
             && last.selection_for(self.limits).is_some()
             && let Some(boundary) = last.recorded_boundary()
             && let Some(inputs) = current.inputs
+            && let Some((matcher, ignore_chain)) = current.policy
             && let Some(selection) = &mut last.selection
             && selection.root == self.root
             && selection
@@ -2459,6 +2505,11 @@ impl WorkspaceIndexPreparation {
         {
             let selection = Arc::make_mut(selection);
             selection.inputs = Some(inputs);
+            selection.rules = Some(Arc::new(SelectionRules {
+                matcher,
+                ignore_chain,
+                language: Arc::clone(&self.language),
+            }));
             selection.boundary = Some(boundary);
         }
         Ok(true)
@@ -2485,7 +2536,7 @@ impl WorkspaceIndexPreparation {
             &self.language,
             cancelled,
         )?;
-        if self.pages.is_some() {
+        if self.pages_ahead {
             // The preparation holds its selection with the pages read ahead of the
             // sources, so the current one is compared in that order.
             self.pages_first(&mut current)?;
@@ -2712,7 +2763,7 @@ impl WorkspaceIndexPreparation {
                 self.read.proof(),
             ),
         );
-        let index = match &self.base {
+        match &self.base {
             Some(base) if complete => WorkspaceIndex::built_over(
                 base,
                 (self.root.clone(), self.owner.clone()),
@@ -2720,7 +2771,7 @@ impl WorkspaceIndexPreparation {
                 parts,
                 (previous, None),
                 &|| false,
-            )?,
+            ),
             _ => WorkspaceIndex::from_parts_with_owner(
                 (self.root.clone(), self.owner.clone()),
                 contents,
@@ -2730,12 +2781,8 @@ impl WorkspaceIndexPreparation {
                 parts.3,
                 parts.4,
                 previous.filter(|index| self.accepts_previous(index)),
-            )?,
-        };
-        Ok(match (&self.pages, complete) {
-            (Some(pages), false) => index.with_pages(Arc::clone(pages)),
-            _ => index,
-        })
+            ),
+        }
     }
 
     fn accepts_previous(&self, previous: &WorkspaceIndex) -> bool {
@@ -2758,7 +2805,6 @@ impl WorkspaceIndexPreparation {
             && self.language.selects_as(&base.language)
             && self.composition.id() == base.composition.id()
             && self.composition.steps() == base.composition.steps()
-            && base.documentation_phase == DocumentationPhase::Attached
             && base.under().is_none()
     }
 }
@@ -2789,7 +2835,11 @@ impl IndexContents {
     /// The previous index's contents, less every path `changes` names: a rebuild reads
     /// those again, and a warning the previous index carried for one of them goes with it.
     fn carried_from(index: &WorkspaceIndex, changes: &PathChanges) -> Self {
-        let touched: BTreeSet<&ProjectPath> = changes.paths().collect();
+        Self::without(index, &changes.paths().collect())
+    }
+
+    /// The contents of `index` less every path of `touched`, and less the warnings of these.
+    fn without(index: &WorkspaceIndex, touched: &BTreeSet<&ProjectPath>) -> Self {
         let mut contents = Self {
             files: index.files.flattened().into_owned(),
             text_files: index.text_files.flattened().into_owned(),
@@ -2807,12 +2857,12 @@ impl IndexContents {
             partial: false,
             shared: SharedFiles::default(),
         };
-        for path in changes.paths() {
-            contents.files.remove(path);
-            contents.text_files.remove(path);
-            contents.framework_sources.remove(path);
-            contents.raw_syntax.remove(path);
-            contents.left_out.remove(path);
+        for path in touched {
+            contents.files.remove(*path);
+            contents.text_files.remove(*path);
+            contents.framework_sources.remove(*path);
+            contents.raw_syntax.remove(*path);
+            contents.left_out.remove(*path);
         }
         contents
     }
@@ -2875,7 +2925,7 @@ impl IndexContents {
         &self,
         owner: &SymbolNamespace,
         limits: WorkspaceIndexLimits,
-        contains: &dyn Fn(&str) -> bool,
+        tree: (&dyn Fn(&str) -> bool, &rift_analysis::FolderNames<'_>),
         selected: &BTreeSet<ProjectPath>,
     ) -> Result<BTreeSet<ProjectPath>, RiftError> {
         let documents = self.files.values().map(Arc::as_ref).collect::<Vec<_>>();
@@ -2911,12 +2961,17 @@ impl IndexContents {
                 limits.syntax(),
             ),
         )?
-        .module_source_paths(&documents, contains, selected)
+        .module_source_paths(
+            &documents,
+            tree,
+            selected,
+            rift_analysis::RequestedSources::ModulesAndTypes,
+        )
     }
 
     /// Holds one cataloged file a provider claims: in both maps when its syntax facts fit
     /// the provider's bounds. A file the provider refuses under one of its bounds keeps
-    /// only its digests, so a capture of the tree still agrees with the index, and
+    /// only its file key, so a capture of the tree still agrees with the index, and
     /// `warnings` names it.
     #[cfg(test)]
     pub(crate) fn hold_source_file(
@@ -2926,40 +2981,58 @@ impl IndexContents {
         provider: &dyn SyntaxProvider,
         syntax: SyntaxLimits,
     ) -> Result<(), RiftError> {
-        self.hold_source_file_with_cache(
-            text_file,
-            context_path,
-            provider,
-            syntax,
-            &WorkspaceContentCache::default(),
-            WORKSPACE_FILES_MAX_DEFAULT,
-        )
-    }
-
-    pub(crate) fn hold_source_file_with_cache(
-        &mut self,
-        text_file: TextSourceFile,
-        context_path: &Path,
-        provider: &dyn SyntaxProvider,
-        syntax_limits: SyntaxLimits,
-        cache: &WorkspaceContentCache,
-        entries_max: usize,
-    ) -> Result<(), RiftError> {
         let parsed = ParsedSource::parse(
             text_file,
             context_path,
             provider,
-            (syntax_limits, entries_max),
+            (syntax, WORKSPACE_FILES_MAX_DEFAULT),
             None,
-            cache,
+            &WorkspaceContentCache::default(),
         );
         self.hold_parsed_source(parsed.text_file, parsed.parsed?);
         Ok(())
     }
 
+    /// Parses `sources` and holds them in the order given, on [`source_parsers`] workers. Of
+    /// several files that do not parse, the first one's failure is the answer.
+    pub(crate) fn hold_unparsed_sources(
+        &mut self,
+        sources: Vec<UnparsedSource>,
+        limits: WorkspaceIndexLimits,
+        cache: &WorkspaceContentCache,
+    ) -> Result<(), RiftError> {
+        let context = (limits.syntax(), limits.files_max());
+        let parse = |(at, (text_file, path, provider)): (usize, UnparsedSource)| {
+            let parsed = ParsedSource::parse(text_file, &path, provider, context, None, cache);
+            (at, parsed)
+        };
+        let parsers = source_parsers().min(sources.len());
+        let sources = sources.into_iter().enumerate();
+        let mut parsed: Vec<_> = if parsers > 1 {
+            let waiting = Mutex::new(sources);
+            let next = || {
+                waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .next()
+            };
+            let parsers = (0..parsers).into_par_iter();
+            parsers
+                .flat_map_iter(|_| std::iter::from_fn(&next).map(&parse))
+                .collect()
+        } else {
+            sources.map(parse).collect()
+        };
+        parsed.sort_unstable_by_key(|(at, _)| *at);
+        for (_, ParsedSource { text_file, parsed }) in parsed {
+            self.hold_parsed_source(text_file, parsed?);
+        }
+        Ok(())
+    }
+
     /// Holds one cataloged file with the syntax outcome already read for it. A file the
-    /// provider refused for its source size alone is held as text, since its text still
-    /// answers search; any other refusal keeps only its digests.
+    /// provider refused under one of its bounds is held as text, since its text still
+    /// answers search; any other refusal keeps only its file key.
     fn hold_parsed_source(
         &mut self,
         text_file: TextSourceFile,
@@ -2989,8 +3062,8 @@ impl IndexContents {
     /// Each batch of [`SOURCE_BATCH_FILES`] paths is read and parsed across the rayon
     /// pool, then held in walk order: `workspace_bytes` counts each kept file before its
     /// parse outcome is held, so the `workspace_bytes_max` refusal and every other failure
-    /// name the path a sequential read would name. The refusal stops the build after the
-    /// batch that crossed it, so at most one batch is read past the bound.
+    /// name the path a sequential read would name. The workers of a batch together read no
+    /// more bytes than the bound leaves, and the fold reads each file they left in its turn.
     #[expect(
         clippy::too_many_arguments,
         reason = "Inputs carry one bounded source-read operation through the batch."
@@ -3034,29 +3107,33 @@ impl IndexContents {
         content_cache: &WorkspaceContentCache,
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
-        let read: Vec<Result<IndexRead<ParsedSource>, RiftError>> = sources
+        let parse = |path: &Path, provider: &dyn SyntaxProvider, read: &BuildRead| {
+            ParsedSource::read(
+                root,
+                path,
+                provider,
+                (limits, read),
+                previous,
+                content_cache,
+            )
+        };
+        let ahead = read.ahead(bytes_left(*workspace_bytes, limits));
+        let parsed: Vec<Result<IndexRead<ParsedSource>, RiftError>> = sources
             .par_iter()
             .map(|(path, provider)| {
                 check_cancelled(cancelled)?;
-                let parsed = ParsedSource::read(
-                    root,
-                    path,
-                    *provider,
-                    (limits, read),
-                    previous,
-                    content_cache,
-                );
+                let parsed = parse(path, *provider, &ahead);
                 progress.found_file();
                 parsed
             })
             .collect();
         let mut completed = 0;
         let mut symbols = 0_usize;
-        for ((path, _), read) in sources.iter().zip(read) {
+        for ((path, provider), parsed) in sources.iter().zip(parsed) {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
-            let read = match read {
+            let read = match read_in_turn(parsed, || parse(path, *provider, read)) {
                 Ok(read) => read,
                 Err(error) => return Err((completed, error)),
             };
@@ -3122,21 +3199,26 @@ impl IndexContents {
         (previous, content_cache): (Option<&WorkspaceIndex>, &WorkspaceContentCache),
         (progress, cancelled): (&PreparationProgress, &(dyn Fn() -> bool + Sync)),
     ) -> PreparedBatch {
-        let read: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
+        let catalog = |path: &Path, read: &BuildRead| {
+            catalog_file_beside(root, path, (limits, read), previous, content_cache)
+                .map(|file| file.map(|file| read.share_with_base(file)))
+        };
+        let ahead = read.ahead(bytes_left(*workspace_bytes, limits));
+        let files: Vec<Result<IndexRead<TextSourceFile>, RiftError>> = texts
             .par_iter()
             .map(|path| {
                 check_cancelled(cancelled)?;
-                let file = catalog_file_beside(root, path, (limits, read), previous, content_cache);
+                let file = catalog(path, &ahead);
                 progress.found_file();
                 file
             })
             .collect();
         let mut completed = 0;
-        for (path, read) in texts.iter().zip(read) {
+        for (path, file) in texts.iter().zip(files) {
             if let Err(error) = check_cancelled(cancelled) {
                 return Err((completed, error));
             }
-            let read = match read {
+            let read = match read_in_turn(file, || catalog(path, read)) {
                 Ok(read) => read,
                 Err(error) => return Err((completed, error)),
             };
@@ -3156,7 +3238,7 @@ impl IndexContents {
         Ok(completed)
     }
 
-    /// Reads every lockfile search leaves out, in walk order, keeping each one's digests
+    /// Reads every lockfile search leaves out, in walk order, keeping each one's file key
     /// alone: the bytes count against `workspace_bytes_max` exactly as a text file's do,
     /// so a request-time capture of the tree agrees with the index.
     fn hold_read_lockfiles(
@@ -3212,7 +3294,7 @@ impl IndexContents {
         Ok(completed)
     }
 
-    /// Keeps one lockfile search leaves out by its digests alone: the index serves nothing
+    /// Keeps one lockfile search leaves out by its file key alone: the index serves nothing
     /// from it, and the capture and the dependency context still see it move.
     pub(crate) fn hold_lockfile(&mut self, text_file: &TextSourceFile) {
         if text_file.path().as_str().rsplit('/').next() == Some("package-lock.json") {
@@ -3235,8 +3317,21 @@ impl IndexContents {
         self.warnings.push(warning);
     }
 
+    /// Names each folder a walk of `root` had no permission to list.
+    fn leave_out_denied(
+        &mut self,
+        root: &Path,
+        denied: &BTreeSet<PathBuf>,
+    ) -> Result<(), RiftError> {
+        for folder in denied {
+            let folder = project_path_below(root, folder)?;
+            self.leave_out(WorkspaceIndexWarning::UnreadableFolder(folder));
+        }
+        Ok(())
+    }
+
     /// Leaves one held source file out after its declarations were refused: the file
-    /// leaves both maps and keeps only its digests, and `warnings` names it. Answers
+    /// leaves both maps and keeps only its file key, and `warnings` names it. Answers
     /// whether `path` named a held file.
     fn leave_out_held(&mut self, path: &ProjectPath, warning: WorkspaceIndexWarning) -> bool {
         let Some(file) = self.files.remove(path) else {
@@ -3276,9 +3371,10 @@ impl WorkspaceIndexWarning {
     }
 
     /// Whether a bound left the file's declarations out: the file's byte size or a syntax
-    /// provider bound. Such a file is outside the
-    /// indexed set, as a file the source policy excludes is, so it neither makes an
-    /// inventory partial nor reaches an answer; the build names it in the log instead.
+    /// provider bound. These declarations are outside the indexed set, as those of a file the
+    /// source policy excludes are, so they make no inventory partial, and the build names the
+    /// file in the log. The text of a file past a syntax provider bound stays in the index;
+    /// see [`Self::holds_text`].
     #[must_use]
     pub const fn is_left_out_by_bound(&self) -> bool {
         matches!(
@@ -3294,19 +3390,31 @@ impl WorkspaceIndexWarning {
         self.leaves_declarations_out() && !self.is_left_out_by_bound()
     }
 
-    /// Whether the file keeps its text in the index: the provider refused its source for
-    /// its size alone, so the file is held as text no declaration was extracted from.
+    /// Whether the file keeps its text in the index: the provider refused it under one of
+    /// its bounds, so the file is held as text no declaration was extracted from.
     #[must_use]
-    pub fn holds_text(&self) -> bool {
-        matches!(
-            self,
-            Self::SyntaxTooLarge { error, .. }
-                if std::error::Error::source(error.as_ref()).is_some_and(|source| {
-                    source.downcast_ref::<RiftError>().is_some_and(|source| {
-                        source.slug() == errors::syntax::source_too_large::SLUG
-                    })
-                })
-        )
+    pub const fn holds_text(&self) -> bool {
+        matches!(self, Self::SyntaxTooLarge { .. })
+    }
+
+    /// The `[providers.syntax]` key whose limit the file is past, or `None` when the bound
+    /// that refused it is fixed or is not one of the syntax provider's.
+    #[must_use]
+    pub fn syntax_limit_key(&self) -> Option<&'static str> {
+        let Self::SyntaxTooLarge { error, .. } = self else {
+            return None;
+        };
+        match source_rift_error(error)?.slug() {
+            errors::syntax::source_too_large::SLUG
+            | errors::syntax::facts_source_too_large::SLUG
+            | errors::syntax::facts_text_exceeded::SLUG => Some("max_file"),
+            errors::syntax::too_many_syntax_elements::SLUG
+            | errors::syntax::facts_count_exceeded::SLUG => Some("max_syntax_elements"),
+            errors::syntax::too_deep::SLUG | errors::syntax::facts_depth_exceeded::SLUG => {
+                Some("max_depth")
+            }
+            _ => None,
+        }
     }
 
     /// The file this warning names.
@@ -3316,6 +3424,8 @@ impl WorkspaceIndexWarning {
             Self::FrameworkContextUnresolved { path, .. }
             | Self::InvalidUtf8Source { path, .. }
             | Self::BinarySource(path)
+            | Self::UnreadableSource(path)
+            | Self::UnreadableFolder(path)
             | Self::FileTooLarge { path, .. }
             | Self::SyntaxTooLarge { path, .. }
             | Self::Contribution { path, .. } => path,
@@ -3330,6 +3440,9 @@ impl WorkspaceIndexWarning {
             Self::FrameworkContextUnresolved { detail, .. } => detail.clone(),
             Self::InvalidUtf8Source { .. } => "holds bytes that are not valid UTF-8".to_owned(),
             Self::BinarySource(_) => "contains a NUL byte".to_owned(),
+            Self::UnreadableSource(_) | Self::UnreadableFolder(_) => {
+                "cannot be read: permission denied".to_owned()
+            }
             Self::FileTooLarge { error, .. }
             | Self::SyntaxTooLarge { error, .. }
             | Self::Contribution { error, .. } => error.detail(),
@@ -3372,14 +3485,15 @@ pub struct WorkspaceIndex {
     read_proof: ReadProof,
     semantics: Arc<WorkspaceSemantics>,
     documentation: Arc<DocumentationCollection>,
-    /// Whether `documentation` holds the pages alone or the blocks declarations attach.
-    documentation_phase: DocumentationPhase,
     documentation_declarations: DeclarationFiles,
     /// The documentation layer over `documentation`, built by the first read that projects
     /// onto it; the next publication is a new index and builds its own.
-    documentation_layer: OnceLock<Result<DocumentationLayer<'static>, RiftError>>,
+    documentation_layer: OnceLock<Result<Arc<DocumentationLayer<'static>>, RiftError>>,
     symbol_declarations: OnceLock<Result<Arc<SymbolDeclarations>, RiftError>>,
     symbol_view: OnceLock<Result<Arc<WorkspaceSymbolView>, RiftError>>,
+    /// Whether a left-out file leaves the inventory short, found by the first read that
+    /// asks; the next publication is a new index and finds its own.
+    inventory_partial: OnceLock<bool>,
     candidate_reads: Arc<symbol_view::CandidateReads>,
     canonical_examples: Vec<SymbolAddress>,
     /// The held text files holding a line longer than `[search.text] max_chunk`, found by
@@ -3389,6 +3503,9 @@ pub struct WorkspaceIndex {
     /// The held notebooks: this index's own, over its base's unshadowed ones.
     notebooks: LayeredMap<HeldNotebook>,
     warnings: Vec<WorkspaceIndexWarning>,
+    /// What this index hands on as it ends. The last field: the ones before it are dropped
+    /// first.
+    leftover: release::Leftover,
 }
 
 pub(crate) const CANONICAL_EXAMPLES_MAX: usize = 2;
@@ -3401,8 +3518,13 @@ struct SymbolDeclarations {
     incomplete: BTreeMap<String, BTreeMap<Option<String>, BTreeSet<Option<ProjectPath>>>>,
     canonical: BTreeMap<SymbolAddress, Vec<(ProjectPath, usize)>>,
     provider: BTreeMap<String, Vec<(ProjectPath, usize)>>,
+    /// The record each symbol has in the graph of this directory's own files; `None` when
+    /// independent records share it.
     objects: BTreeMap<SymbolAddress, Option<usize>>,
-    assembled: BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
+    /// The object of each of those records, assembled when it is first read. An overlay
+    /// reads the ones of its base from the base's directory, so an edit assembles none of
+    /// them again.
+    records: Option<RecordObjects>,
     addresses: BTreeMap<(ProjectPath, usize), SymbolAddress>,
     /// The base's directory an overlay reads for every path it does not shadow. The maps
     /// above then hold the overlay's own files alone.
@@ -3459,13 +3581,13 @@ impl SymbolDeclarations {
     }
 }
 
-/// The assembled record one declaration belongs to, as the directory build already holds it.
-enum HeldRecordObject<'a> {
-    /// The record's identity has this readable object.
-    Assembled(&'a ReadableSymbol),
+/// The symbol of the record one declaration belongs to, as the directory build knows it.
+enum DeclaredRecord<'a> {
+    /// The record has this identity and assembles to its one object.
+    Identified(&'a SymbolAddress),
     /// The record assembles with portable facts and has no identity.
     Unidentified,
-    /// The held objects do not answer; the declaration is assembled on its own.
+    /// The records do not answer; the declaration is assembled on its own.
     Unknown,
 }
 
@@ -3645,11 +3767,12 @@ impl WorkspaceIndex {
     ///
     /// A folder created or removed, a directory renamed, or an ignore file rewritten names
     /// no set of files a rebuild could read alone, so the whole tree is walked and every
-    /// visible file read and digested again, under the visibility the ignore files decide
+    /// visible file read again, under the visibility the ignore files decide
     /// now. Parsing is what the scan saves: a file this index parsed from the same bytes is
-    /// shared, not parsed again. The caller keeps this index's language entries, bounds,
-    /// and text selection, so it rescans only when index-owned configuration is unchanged;
-    /// a configuration change takes a full build instead.
+    /// shared, not parsed again. An overlay stays one of its base: a file whose bytes equal
+    /// the base's is the base's, whatever its stat says. The caller keeps this index's language
+    /// entries, bounds, and text selection, so it rescans only when index-owned configuration
+    /// is unchanged; a configuration change takes a full build instead.
     ///
     /// # Errors
     ///
@@ -3728,7 +3851,6 @@ impl WorkspaceIndex {
             && self.language.selects_as(&base.language)
             && self.composition.id() == base.composition.id()
             && self.composition.steps() == base.composition.steps()
-            && base.documentation_phase == DocumentationPhase::Attached
             && base.under().is_none()
     }
 
@@ -3761,7 +3883,8 @@ impl WorkspaceIndex {
         if let Some(base) = rebase.or_else(|| previous.and_then(Self::under).map(|(base, _)| base))
         {
             // A rebase takes the files Git proves clean from the new base, as a build over
-            // it does.
+            // it does. A scan over the same base reads every file, so it finds a write that no
+            // stat shows.
             let read = read.beside(rebase.map(|base| Arc::clone(base.index())));
             return Self::scanned_over(
                 base,
@@ -3838,16 +3961,17 @@ impl WorkspaceIndex {
             read_proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
-            documentation_phase: DocumentationPhase::Attached,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            inventory_partial: OnceLock::new(),
             candidate_reads: Arc::default(),
             canonical_examples,
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
             warnings,
+            leftover: release::Leftover::default(),
         })
     }
 
@@ -3914,6 +4038,9 @@ impl WorkspaceIndex {
                     .is_some_and(|(held, _)| held.index().root() == base.index().root())
             })
             .unwrap_or(base.index());
+        // The base can be the index of another checkout, whose stats tell nothing of the files
+        // here: where Git proves nothing, the text tells that a file is the base's.
+        let read = &read.sharing(base.index());
         let mut contents =
             rift_tracing::traced!(component = "index", operation = "index.parse", {
                 IndexContents::held_scan(
@@ -3997,7 +4124,7 @@ impl WorkspaceIndex {
     /// Builds the next index by reading only the paths `changes` names, sharing every
     /// other file with this one.
     ///
-    /// The caller resolved `changes` against this index's own digests under the same
+    /// The caller resolved `changes` against this index's own file keys under the same
     /// visibility policy this index was built with, so a path here is already one the
     /// workspace includes; a configuration change takes a full rebuild and the whole scan
     /// instead. Work is one read and one parse per named path plus one map clone,
@@ -4083,12 +4210,8 @@ impl WorkspaceIndex {
             Some(&self.documentation_declarations),
         );
         check_cancelled(cancelled)?;
-        let (documentation, notebooks) = match self.documentation_phase {
-            DocumentationPhase::Pages => self.rebuild_pages(&files, &text_files, changes)?,
-            DocumentationPhase::Attached => {
-                self.rebuild_documentation(&files, &text_files, &declarations)?
-            }
-        };
+        let (documentation, notebooks) =
+            self.rebuild_documentation(&files, &text_files, &declarations)?;
         let documentation_declarations = declarations.into_filed();
         check_cancelled(cancelled)?;
         let lexical_projection_changes = self.projection_changes(&files, &raw_syntax, &frameworks);
@@ -4118,16 +4241,17 @@ impl WorkspaceIndex {
             read_proof,
             semantics: Arc::new(semantics),
             documentation,
-            documentation_phase: self.documentation_phase,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            inventory_partial: OnceLock::new(),
             candidate_reads,
             canonical_examples,
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
             warnings,
+            leftover: release::Leftover::default(),
         })
     }
 
@@ -4140,8 +4264,7 @@ impl WorkspaceIndex {
     /// neither this build nor its first read derives them again. An overlay stays over the
     /// base it has.
     ///
-    /// The caller passes a complete index: one that holds a part of the sources, or pages
-    /// alone, is no base.
+    /// The caller passes a complete index: one that holds a part of the sources is no base.
     ///
     /// # Errors
     ///
@@ -4151,10 +4274,7 @@ impl WorkspaceIndex {
         changes: &PathChanges,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        if changes.is_empty()
-            || self.under().is_some()
-            || self.documentation_phase != DocumentationPhase::Attached
-        {
+        if changes.is_empty() || self.under().is_some() {
             return self.rebuilt_cancellable(changes, cancelled);
         }
         let mut contents = IndexContents::carried_from(self, changes);
@@ -4204,9 +4324,9 @@ impl WorkspaceIndex {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<Self>, RiftError> {
         let laid = self.edited_over_cancellable(base, &PathChanges::default(), cancelled)?;
-        Ok(laid.map(|laid| Self {
-            revision: self.revision,
-            ..laid
+        Ok(laid.map(|mut laid| {
+            laid.revision = self.revision;
+            laid
         }))
     }
 
@@ -4233,8 +4353,19 @@ impl WorkspaceIndex {
             near: same_base.then(|| self.paths_near(&touched)),
             read_again: &touched,
             reads: self.shared_reads(),
+            resolved: None,
         };
-        contents.capture_build_paths(&self.root, self.limits, (&self.content_cache, cancelled))?;
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.incremental_build_paths",
+            {
+                contents.capture_build_paths(
+                    &self.root,
+                    self.limits,
+                    (&self.content_cache, cancelled),
+                )
+            }
+        )?;
         let mut rebuilt = Self::built_over(
             base,
             (self.root.clone(), self.owner.clone()),
@@ -4255,10 +4386,16 @@ impl WorkspaceIndex {
         )?;
         // The overlay holds the changed files alone, so the paths its projections moved
         // are found over the tree both publications answer for.
-        rebuilt.lexical_projection_changes = self.projection_changes(
-            &rebuilt.files.flattened(),
-            &rebuilt.raw_syntax.flattened(),
-            &rebuilt.frameworks,
+        rebuilt.lexical_projection_changes = rift_tracing::traced!(
+            component = "index",
+            operation = "index.projection_changes",
+            {
+                self.projection_changes(
+                    &rebuilt.files.flattened(),
+                    &rebuilt.raw_syntax.flattened(),
+                    &rebuilt.frameworks,
+                )
+            }
         );
         // A rebuild that names no file, or read again what this index holds, holds the tree
         // this index does. No row moves, so it answers for the revision the store already holds.
@@ -4293,39 +4430,6 @@ impl WorkspaceIndex {
                 }
             }
         )
-    }
-
-    /// The pages of a rebuild of an index holding pages alone: the stored pages and their
-    /// notebooks while no changed path is a page, and otherwise the pages built again with
-    /// no declaration, so the rebuild still holds pages alone, of the files it read.
-    fn rebuild_pages(
-        &self,
-        files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
-        text: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
-        changes: &PathChanges,
-    ) -> Result<(Arc<DocumentationCollection>, NotebookFiles), RiftError> {
-        let selection = documentation_selection(&self.text_inclusion)?;
-        let is_page = |path: &ProjectPath| selection.format(path.as_str()).is_some();
-        if !changes.paths().any(is_page) {
-            return Ok((
-                Arc::clone(&self.documentation),
-                self.notebooks.own().clone(),
-            ));
-        }
-        let pages: BTreeMap<ProjectPath, Arc<IndexedFile>> = files
-            .iter()
-            .filter(|(path, _)| is_page(path))
-            .map(|(path, file)| (path.clone(), Arc::clone(file)))
-            .collect();
-        let (documentation, notebooks) = crate::documentation::build(
-            &pages,
-            text,
-            crate::documentation::DeclarationInputs::Scanned(&[]),
-            &selection,
-            checked_chunk_bytes_max(self.text_inclusion.chunk_bytes_max()),
-            None,
-        )?;
-        Ok((Arc::new(documentation), notebooks))
     }
 
     fn rebuild_documentation(
@@ -4385,6 +4489,22 @@ impl WorkspaceIndex {
         read: &BuildRead,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), RiftError> {
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.read_changed",
+            files = changes.indexed().count(),
+            { self.read_changed_batches(changes, contents, read, cancelled) }
+        )
+    }
+
+    /// The body of [`Self::read_changed_paths`].
+    fn read_changed_batches(
+        &self,
+        changes: &PathChanges,
+        contents: &mut IndexContents,
+        read: &BuildRead,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), RiftError> {
         let mut workspace_bytes =
             Self::indexed_bytes(&contents.files, &contents.text_files, &contents.left_out);
         let mut folders = WalkedFolders::below(&self.root);
@@ -4393,15 +4513,16 @@ impl WorkspaceIndex {
             .filter(|path| !folders.link_above(&self.root.join(path.as_str())))
             .collect();
         for batch in paths.chunks(SOURCE_BATCH_FILES) {
-            let read = batch
+            let ahead = read.ahead(bytes_left(workspace_bytes, self.limits));
+            let files = batch
                 .par_iter()
                 .map(|path| {
                     check_cancelled(cancelled)?;
-                    self.read_changed_path(path, read)
+                    self.read_changed_path(path, &ahead)
                 })
                 .collect::<Vec<_>>();
-            for (path, read) in batch.iter().zip(read) {
-                match read? {
+            for (path, file) in batch.iter().zip(files) {
+                match read_in_turn(file, || self.read_changed_path(path, read))? {
                     None => {}
                     Some(IndexRead::Skipped(warning)) => contents.leave_out(warning),
                     Some(IndexRead::Included(file)) => {
@@ -4426,6 +4547,50 @@ impl WorkspaceIndex {
         Ok(())
     }
 
+    /// The large Rust sources whose first edit gains from a tree made ahead, the largest first.
+    ///
+    /// Rust files parse slowest per byte, and large sources of the other languages are mostly
+    /// tests and generated text.
+    #[must_use]
+    pub fn large_sources(&self) -> Vec<ProjectPath> {
+        let bounds = HELD_FILE_BYTES_MIN..=HELD_AHEAD_FILE_BYTES_MAX;
+        let mut large = self
+            .files
+            .iter()
+            .filter(|(_, file)| bounds.contains(&file.source().len()))
+            .filter(|(_, file)| {
+                ShippedLanguage::of(file.syntax().language()) == Some(ShippedLanguage::Rust)
+            })
+            .map(|(path, file)| (std::cmp::Reverse(file.source().len()), path))
+            .collect::<Vec<_>>();
+        large.sort_unstable();
+        large.into_iter().map(|(_, path)| path.clone()).collect()
+    }
+
+    /// Parses the source at `path` and holds its tree for the first edit, unless one is held or
+    /// the room for trees is taken. Answers whether it is held now.
+    #[must_use]
+    pub fn hold_ahead(&self, path: &ProjectPath) -> bool {
+        let Some(file) = self.files.get(path) else {
+            return false;
+        };
+        let Ok(Some(ClassifiedPath::Source(provider))) =
+            self.language.classifies(&self.root.join(path.as_str()))
+        else {
+            return false;
+        };
+        rift_tracing::traced!(
+            component = "index",
+            operation = "index.hold_ahead",
+            bytes = file.source().len(),
+            {
+                let source = file.syntax_source();
+                self.content_cache
+                    .hold_ahead(source, provider, self.limits.syntax())
+            }
+        )
+    }
+
     /// Reads a changed path on the worker pool. The caller admits the results in path order.
     fn read_changed_path(
         &self,
@@ -4433,12 +4598,24 @@ impl WorkspaceIndex {
         read: &BuildRead,
     ) -> Result<Option<IndexRead<ChangedFile>>, RiftError> {
         let absolute = self.root.join(path.as_str());
-        if !fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_file()) {
-            return Ok(None);
-        }
+        let closed = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) if metadata.is_file() => false,
+            Ok(_) if closed_folder(&absolute) => {
+                return Ok(Some(IndexRead::left_out(
+                    WorkspaceIndexWarning::UnreadableFolder(path.clone()),
+                )));
+            }
+            Err(_) if in_closed_folder(&absolute) => true,
+            _ => return Ok(None),
+        };
         let Some(class) = self.language.classifies(&absolute)? else {
             return Ok(None);
         };
+        if closed {
+            return Ok(Some(IndexRead::left_out(
+                WorkspaceIndexWarning::UnreadableSource(path.clone()),
+            )));
+        }
         let file = match (self.language.excludes_lockfile(&absolute), class) {
             (true, _) => self
                 .catalog_reread(&absolute, read)?
@@ -4566,17 +4743,17 @@ impl WorkspaceIndex {
             language,
             text_inclusion,
             reads,
-            (previous, &|| false),
+            (previous, SnapshotDocumentation::Collected, &|| false),
         )
     }
 
-    /// Builds as [`Self::from_parts_with_owner`] does, and asks `cancelled` between the
-    /// phases of the build.
+    /// Builds as [`Self::from_parts_with_owner`] does, with the documentation `held` names,
+    /// and asks `cancelled` between the phases of the build.
     #[expect(
         clippy::too_many_arguments,
         reason = "Inputs define one accepted workspace build and its cancellation boundary."
     )]
-    fn from_parts_cancellable(
+    pub(crate) fn from_parts_cancellable(
         (root, owner): (PathBuf, SymbolNamespace),
         mut contents: IndexContents,
         composition: ProviderComposition,
@@ -4584,7 +4761,11 @@ impl WorkspaceIndex {
         language: Arc<WorkspaceLanguagePolicy>,
         text_inclusion: TextFileInclusion,
         (content_cache, lineage, proof): (WorkspaceContentCache, IndexLineage, ReadProof),
-        (previous, cancelled): (Option<&Self>, &(dyn Fn() -> bool + Sync)),
+        (previous, held, cancelled): (
+            Option<&Self>,
+            SnapshotDocumentation,
+            &(dyn Fn() -> bool + Sync),
+        ),
     ) -> Result<Self, RiftError> {
         validate_project_owner(&owner)?;
         let revision = lineage.next()?;
@@ -4622,14 +4803,26 @@ impl WorkspaceIndex {
             previous.map(|index| &index.documentation_declarations),
         );
         check_cancelled(cancelled)?;
-        let (documentation, notebooks) = crate::documentation::build(
-            &files,
-            &text_files,
-            declarations.inputs(),
-            &documentation_selection(&text_inclusion)?,
-            checked_chunk_bytes_max(text_inclusion.chunk_bytes_max()),
-            reusable_documentation(previous),
-        )?;
+        let selection = documentation_selection(&text_inclusion)?;
+        let chunk_bytes_max = checked_chunk_bytes_max(text_inclusion.chunk_bytes_max());
+        let (documentation, notebooks) = match held {
+            SnapshotDocumentation::Collected => crate::documentation::build(
+                &files,
+                &text_files,
+                declarations.inputs(),
+                &selection,
+                chunk_bytes_max,
+                reusable_documentation(previous),
+            )?,
+            SnapshotDocumentation::LeftOut => crate::documentation::build(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                crate::documentation::DeclarationInputs::Scanned(&[]),
+                &selection,
+                chunk_bytes_max,
+                None,
+            )?,
+        };
         let documentation_declarations = declarations.into_filed();
         // The projection changes name what moved since this root's own last publication.
         // A base of another root is no such publication, so over one the list is the
@@ -4662,16 +4855,17 @@ impl WorkspaceIndex {
             read_proof: proof,
             semantics: Arc::new(semantics),
             documentation: Arc::new(documentation),
-            documentation_phase: DocumentationPhase::Attached,
             documentation_declarations,
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            inventory_partial: OnceLock::new(),
             candidate_reads: Arc::default(),
             canonical_examples,
             split_line_files: OnceLock::new(),
             notebooks: notebooks.into(),
             warnings,
+            leftover: release::Leftover::default(),
         })
     }
 
@@ -4687,6 +4881,7 @@ impl WorkspaceIndex {
         &self.root
     }
 
+    #[rift_tracing::timed("index.projection_changes", component = "index")]
     fn projection_changes(
         &self,
         files: &BTreeMap<ProjectPath, Arc<IndexedFile>>,
@@ -4783,18 +4978,44 @@ impl WorkspaceIndex {
     /// is published, so its first `search` or `symbols` finds them built. The symbol
     /// view and the documentation layer both read the declaration inventory, so it is
     /// built first and the two then build side by side on the calling pool.
+    ///
+    /// An index that holds every file assembles its objects here too. The edits laid over it
+    /// share them, so neither they nor a read that follows assemble one of them again.
     pub fn prepare_reads(&self) {
         let _ = self
             .symbol_declarations
             .get_or_init(|| self.build_symbol_declarations().map(Arc::new));
         rayon::join(
             || {
-                let _ = self.symbol_view();
+                if let Ok(view) = self.symbol_view()
+                    && self.base().is_none()
+                {
+                    view.objects().for_each(drop);
+                }
             },
             || {
                 let _ = self.documentation_layer();
             },
         );
+    }
+
+    /// Builds the symbol view behind the publication of an edit, so the first query over it
+    /// finds the view built or waits for the build that runs.
+    ///
+    /// The declaration inventory comes first. `is_replaced` is asked before each of the two:
+    /// nothing more is built for an index that a later one replaces. Both are built on the
+    /// calling thread.
+    pub fn prepare_view(&self, is_replaced: &dyn Fn() -> bool) {
+        if is_replaced() || self.declarations().is_err() || is_replaced() {
+            return;
+        }
+        let _ = self.symbol_view();
+    }
+
+    /// Whether the symbol view of this index is built.
+    #[must_use]
+    pub fn view_prepared(&self) -> bool {
+        self.symbol_view.get().is_some()
     }
 
     /// Whether the declaration inventory, the symbol view, and the documentation layer of
@@ -4806,16 +5027,65 @@ impl WorkspaceIndex {
             && self.documentation_layer.get().is_some()
     }
 
+    /// Builds what the first edit laid over this index asks for, as
+    /// [`WorkspaceSemantics::prepare_edits`] names it, and the addresses of its records, which
+    /// the declarations of the edited files are looked up in. It runs behind the publication
+    /// of an index that holds every file, and before a fold is handed on.
+    pub fn prepare_edits(&self) {
+        self.semantics.prepare_edits();
+        self.candidate_reads.prepare(self.own_graph());
+    }
+
+    /// Whether what the first edit laid over this index asks for is built.
+    #[must_use]
+    pub fn edits_prepared(&self) -> bool {
+        self.semantics.edits_prepared() && self.candidate_reads.is_prepared()
+    }
+
+    /// Whether the counts of the uses in this index, which holds every file, are made.
+    #[must_use]
+    pub fn counts_prepared(&self) -> bool {
+        self.semantics.counts_prepared()
+    }
+
+    /// Builds what the first read of the edges of a symbol asks for, as
+    /// [`WorkspaceSemantics::prepare_uses`] names it, in this index and in the one it lies
+    /// over. Each layer holds its own, so every overlay of a base finds that of the base
+    /// built.
+    pub fn prepare_uses(&self) {
+        self.stated_uses().prepare_uses();
+        if let Some(base) = self.base() {
+            base.index().prepare_uses();
+        }
+    }
+
+    /// Whether everything [`Self::prepare_uses`] builds is held.
+    #[must_use]
+    pub fn uses_prepared(&self) -> bool {
+        self.stated_uses().uses_prepared()
+            && self.base().is_none_or(|base| base.index().uses_prepared())
+    }
+
+    /// The publication that states the uses this layer answers for.
+    fn stated_uses(&self) -> &Arc<WorkspaceSemantics> {
+        self.resolved_edges().unwrap_or(&self.semantics)
+    }
+
     /// The documentation layer over this snapshot's collection.
     ///
     /// The first call builds the layer and every later call answers it, so the reads one
-    /// publication serves share its mappings.
+    /// publication serves share its mappings. An overlay's layer lies over its base's, which
+    /// every overlay of that base shares, and is built from the overlay's own files.
     ///
     /// # Errors
     ///
     /// Returns the refusal the build met, kept for every later call: a layer bound
     /// crossed.
     pub fn documentation_layer(&self) -> Result<&DocumentationLayer<'static>, &RiftError> {
+        self.held_documentation_layer().map(Arc::as_ref)
+    }
+
+    fn held_documentation_layer(&self) -> Result<&Arc<DocumentationLayer<'static>>, &RiftError> {
         self.documentation_layer
             .get_or_init(|| {
                 rift_tracing::traced!(
@@ -4824,15 +5094,18 @@ impl WorkspaceIndex {
                     corpus = "project",
                     {
                         let mut layer = match self.under() {
-                            Some((base, shadowed)) => DocumentationLayer::shared_below(
+                            Some((base, shadowed)) => DocumentationLayer::shared_over(
                                 [Arc::clone(&self.documentation)],
-                                Arc::clone(&base.index().documentation),
+                                base.index()
+                                    .held_documentation_layer()
+                                    .map(Arc::clone)
+                                    .map_err(Clone::clone)?,
                                 Arc::clone(shadowed),
                             )?,
                             None => DocumentationLayer::shared([Arc::clone(&self.documentation)])?,
                         };
                         self.associate_documentation_owners(&mut layer)?;
-                        Ok(layer)
+                        Ok(Arc::new(layer))
                     }
                 )
             })
@@ -4841,6 +5114,7 @@ impl WorkspaceIndex {
 
     /// The documentation blocks of both layers: this index's own, then its base's whose
     /// source is not a shadowed path.
+    #[cfg(test)]
     pub(crate) fn visible_documentation_blocks(&self) -> impl Iterator<Item = &DocumentationBlock> {
         let below = self.under().into_iter().flat_map(|(base, shadowed)| {
             let blocks = &base.index().documentation.index().blocks;
@@ -4863,15 +5137,39 @@ impl WorkspaceIndex {
         self.documentation.index().warnings.iter().chain(below)
     }
 
+    /// Associates the declarations of this index with the blocks attached to them, and ranks
+    /// the blocks of one symbol by the order of its declarations.
+    ///
+    /// The layer below associated and ranked its own blocks. Their order among each other
+    /// stays, so they are ranked again only for a symbol a block of this index is attached
+    /// to as well.
     fn associate_documentation_owners(
         &self,
         layer: &mut DocumentationLayer<'static>,
     ) -> Result<(), RiftError> {
-        if !self
-            .visible_documentation_blocks()
-            .any(|block| block.symbol.is_some())
-        {
+        let own = &self.documentation.index().blocks;
+        let owners = own
+            .iter()
+            .filter_map(|block| block.symbol.as_ref())
+            .collect::<BTreeSet<_>>();
+        if owners.is_empty() {
             return Ok(());
+        }
+        let mut below = Vec::new();
+        if let Some((base, shadowed)) = self.under() {
+            let held = base
+                .index()
+                .held_documentation_layer()
+                .map_err(Clone::clone)?;
+            for owner in owners {
+                below.extend(
+                    held.owned_blocks(&documentation_owner(owner)?)
+                        .filter(|block| {
+                            block.symbol.as_ref() == Some(owner)
+                                && !block_is_shadowed(block, shadowed)
+                        }),
+                );
+            }
         }
         let declarations = self
             .symbol_declarations
@@ -4880,7 +5178,8 @@ impl WorkspaceIndex {
             .map_err(Clone::clone)?;
         let mut owners = Vec::new();
         let mut owner_order = Vec::new();
-        for block in self.visible_documentation_blocks() {
+        let blocks = own.iter().map(|block| (block, true));
+        for (block, is_own) in blocks.chain(below.into_iter().map(|block| (block, false))) {
             let Some(owner) = &block.symbol else {
                 continue;
             };
@@ -4897,17 +5196,10 @@ impl WorkspaceIndex {
                 {
                     continue;
                 }
-                owners.push((declaration_identity(matched), &block.identity));
-                owner_order.push((
-                    DocumentIdentity::new(owner.as_str()).map_err(|error| {
-                        errors::analysis::documentation_identity_invalid()
-                            .field("block.symbol")
-                            .source(error)
-                            .error()
-                    })?,
-                    &block.identity,
-                    order,
-                ));
+                if is_own {
+                    owners.push((declaration_identity(matched), &block.identity));
+                }
+                owner_order.push((documentation_owner(owner)?, &block.identity, order));
             }
         }
         layer.associate_documents(owners)?;
@@ -4921,22 +5213,6 @@ impl WorkspaceIndex {
     #[must_use]
     pub fn documentation_snapshot(&self) -> Arc<DocumentationCollection> {
         Arc::clone(&self.documentation)
-    }
-
-    /// Whether this index's documentation holds the pages alone or the blocks
-    /// declarations attach.
-    #[must_use]
-    pub const fn documentation_phase(&self) -> DocumentationPhase {
-        self.documentation_phase
-    }
-
-    /// This index with `pages` as its documentation, the pages a preparation read ahead
-    /// of its sources.
-    fn with_pages(mut self, pages: Arc<DocumentationCollection>) -> Self {
-        self.documentation = pages;
-        self.documentation_phase = DocumentationPhase::Pages;
-        self.documentation_layer = OnceLock::new();
-        self
     }
 
     /// Returns bytes addressed by one documentation content owner.
@@ -5009,8 +5285,7 @@ impl WorkspaceIndex {
     /// Every file's identity this build holds, the files it left out included, in project-path
     /// order.
     ///
-    /// The identity includes the captured executable bit. The lexical store records it beside a
-    /// file's rows and uses it to recognize unchanged files.
+    /// The identity includes the captured executable bit.
     #[must_use]
     pub fn file_keys(&self) -> WorkspaceFileKeys {
         WorkspaceFileKeys::new(
@@ -5028,6 +5303,27 @@ impl WorkspaceIndex {
                         .map(|(path, file)| (path.clone(), file.file_key().clone())),
                 ),
         )
+    }
+
+    /// What the lexical rows of every file this build holds are derived from, the files it
+    /// left out included, in project-path order.
+    ///
+    /// The lexical store records it beside a file's rows and keeps the rows of a file whose
+    /// source is the same.
+    #[must_use]
+    pub fn lexical_sources(&self) -> WorkspaceFileKeys<LexicalSource> {
+        WorkspaceFileKeys::new(self.file_keys().iter().map(|(path, file_key)| {
+            let context = self.lexical_context(path);
+            (path.clone(), LexicalSource::new(file_key, context))
+        }))
+    }
+
+    /// What the lexical rows of `path` are derived from, or nothing when this build holds no
+    /// file there.
+    #[must_use]
+    pub fn lexical_source(&self, path: &ProjectPath) -> Option<LexicalSource> {
+        let file_key = self.file_key(path)?.clone();
+        Some(LexicalSource::new(file_key, self.lexical_context(path)))
     }
 
     /// Publishes this complete source inventory in the Git repository's shared store.
@@ -5087,6 +5383,7 @@ impl WorkspaceIndex {
         let Some(view) = self.content_cache.repository_view(&self.owner, policy)? else {
             return Ok(false);
         };
+        let view = view.selecting(visibility);
         let view = match projections.1.capacity {
             Some(capacity) => view.with_capacity(Arc::clone(capacity)),
             None => view,
@@ -5112,6 +5409,10 @@ impl WorkspaceIndex {
         let default = if let Some(default) = default {
             match view.commit(&default.commit_id())? {
                 Some(cached) => Some(cached),
+                // The source policy moved since the commits were retained, and this
+                // checkout has a head to write over. A whole window is no part of an edit:
+                // the next sync, which also fills the history rows, retains it.
+                None if head.is_some() && view.retains_other_selections_alone()? => None,
                 None => {
                     self.seed_repository_generations(visibility, commits_max, &view, cancelled)?
                 }
@@ -5150,7 +5451,7 @@ impl WorkspaceIndex {
                 .collect()
         } else {
             old = parent
-                .map(|parent| view.inventory(parent, self.limits.files_max()))
+                .map(|parent| view.whole_inventory(parent))
                 .transpose()?
                 .unwrap_or_default();
             self.repository_delta(&mut old, refresh)
@@ -5209,7 +5510,7 @@ impl WorkspaceIndex {
                 None => return Ok(false),
             },
         };
-        let mut known = match view.inventory(parent, self.limits.files_max()) {
+        let mut known = match view.whole_inventory(parent) {
             Ok(known) => known,
             Err(error) if view.has_generation(parent)? => return Err(error),
             Err(_) => return Ok(false),
@@ -5243,11 +5544,7 @@ impl WorkspaceIndex {
         ),
         (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<crate::repository_generation::PublishResult, RiftError> {
-        use crate::repository_generation::{GenerationChange, PublishResult};
-
-        fn source_bytes(change: &GenerationChange<'_>) -> usize {
-            change.file.as_ref().map_or(0, |file| file.source.len())
-        }
+        use crate::repository_generation::PublishResult;
 
         let written = changes
             .iter()
@@ -5263,11 +5560,14 @@ impl WorkspaceIndex {
         let mut staged = None;
         for group in groups {
             let derived = self.derived_rows(&group, bounds, work, files)?;
+            // One path is one transaction, whatever it holds.
+            let alone = group.len() == 1;
             let batches = work.transaction.runs(derived.attached_to(group), |change| {
                 let units = change
                     .file
                     .as_ref()
                     .and_then(|file| file.lexical)
+                    .filter(|_| !alone)
                     .map_or(0, crate::repository_lexical::unit_count);
                 (units.max(1), source_bytes(change))
             });
@@ -5333,12 +5633,32 @@ impl WorkspaceIndex {
         {
             capacity.take()?;
         }
-        let projections = rift_tracing::traced!(
+        let (projections, records) = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_projections",
             paths = changes.len(),
             {
-                let derive = || self.repository_lexical_rows(paths(), bounds.unit_bytes_max);
+                let derive = || {
+                    let (large, small) = changes
+                        .iter()
+                        .filter(|change| change.file.is_some())
+                        .partition::<Vec<_>, _>(|change| {
+                            source_bytes(change) >= crate::repository_lexical::KEPT_SOURCE_BYTES_MIN
+                        });
+                    let encoded = self.repository_lexical_rows(
+                        small.into_iter().map(|change| change.path),
+                        bounds.unit_bytes_max,
+                    )?;
+                    let records = large
+                        .par_iter()
+                        .map(|change| {
+                            let records =
+                                self.large_file_records(change.path, bounds.unit_bytes_max)?;
+                            Ok((change.path.clone(), records))
+                        })
+                        .collect::<Result<BTreeMap<_, _>, RiftError>>()?;
+                    Ok::<_, RiftError>((encoded, records))
+                };
                 match work.pool {
                     Some(pool) => {
                         let parent = rift_tracing::Span::current();
@@ -5348,15 +5668,25 @@ impl WorkspaceIndex {
                 }
             }
         )?;
-        let artifacts = paths()
-            .filter_map(|path| {
-                let artifact = self.semantics.static_replay_artifact(path);
-                files.advance(crate::WriteStep::Artifacts, 1);
-                Some((path.clone(), artifact?))
-            })
-            .collect();
+        let artifacts = rift_tracing::traced!(
+            component = "index",
+            operation = "index.repository_replay_artifacts",
+            paths = changes.len(),
+            {
+                // The passes of an overlay's files are those of its tree's resolution.
+                let resolved = self.resolved_edges().unwrap_or(&self.semantics);
+                paths()
+                    .filter_map(|path| {
+                        let artifact = resolved.static_replay_artifact(path);
+                        files.advance(crate::WriteStep::Artifacts, 1);
+                        Some((path.clone(), artifact?))
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            }
+        );
         Ok(DerivedRows {
             projections,
+            records,
             artifacts,
         })
     }
@@ -5445,6 +5775,11 @@ impl WorkspaceIndex {
         ))
     }
 
+    /// How this index reads `path`: as source, as text, as a notebook, and under which
+    /// framework.
+    ///
+    /// A page is a template or not, however many components name it. The ranges are those of
+    /// the templates `path` itself holds, so the file's own text bounds the answer.
     fn lexical_context(&self, path: &ProjectPath) -> String {
         let framework = self
             .frameworks
@@ -5457,6 +5792,17 @@ impl WorkspaceIndex {
             framework,
         ))
         .expect("lexical classification and source ranges serialize")
+    }
+
+    /// The records of one large file, as the store writes them.
+    fn large_file_records(
+        &self,
+        path: &ProjectPath,
+        unit_bytes_max: usize,
+    ) -> Result<Vec<crate::lexical::LexicalDocumentRecord>, RiftError> {
+        let mut documents = self.index_documents_for([path]);
+        leave_out_wide_units(&mut documents, unit_bytes_max);
+        crate::lexical::lexical_records(&documents)
     }
 
     fn repository_lexical_rows<'a>(
@@ -5599,6 +5945,12 @@ fn bounded_lexical_projections(
     declarations: &HashMap<String, crate::lexical::RepositoryDeclaration>,
     unit_bytes_max: usize,
 ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
+    leave_out_wide_units(&mut documents, unit_bytes_max);
+    crate::lexical::repository_lexical_projections(&documents, declarations)
+}
+
+/// Leaves out each document wider than `unit_bytes_max`, each with a warning.
+fn leave_out_wide_units(documents: &mut Vec<IndexDocument>, unit_bytes_max: usize) {
     documents.retain(|document| {
         let observed = document.content().len();
         if observed <= unit_bytes_max {
@@ -5614,7 +5966,6 @@ fn bounded_lexical_projections(
         );
         false
     });
-    crate::lexical::repository_lexical_projections(&documents, declarations)
 }
 
 /// Adds the declaration facts of every symbol `file` declares in `source`, keyed by the
@@ -5788,7 +6139,7 @@ impl WorkspaceIndex {
     }
 
     /// The files this index leaves out of search as lockfiles `[search.text]
-    /// excluded_lockfiles` names, in project-path order. Each one's digests stay recorded,
+    /// excluded_lockfiles` names, in project-path order. Each one's file key stays recorded,
     /// but no search answers from it.
     pub fn excluded_lockfiles(&self) -> impl Iterator<Item = &ProjectPath> {
         self.left_out
@@ -5825,6 +6176,63 @@ impl WorkspaceIndex {
         self.text_files.holds_below(&prefix) || self.left_out.holds_below(&prefix)
     }
 
+    /// The files and folders this index left out because the process had no permission to
+    /// read them.
+    pub fn denied_paths(&self) -> impl Iterator<Item = &ProjectPath> {
+        self.warnings.iter().filter_map(|warning| match warning {
+            WorkspaceIndexWarning::UnreadableSource(path)
+            | WorkspaceIndexWarning::UnreadableFolder(path) => Some(path),
+            _ => None,
+        })
+    }
+
+    /// Whether this index left out `path` itself, or anything below it, because the process
+    /// had no permission to read it.
+    ///
+    /// The files of a folder that opens again report no event of their own, so an event on
+    /// the folder is all that tells they can be read now.
+    #[must_use]
+    pub fn denied_at_or_below(&self, path: &ProjectPath) -> bool {
+        self.any_denied_from(path, |_| true)
+    }
+
+    /// Whether this index left out `path` itself, or anything below it, for want of
+    /// permission, and the process has that permission now or the entry is gone.
+    ///
+    /// Work is one probe of the disk per entry left out there, up to the first that opened.
+    #[must_use]
+    pub fn opened_at_or_below(&self, path: &ProjectPath) -> bool {
+        self.any_denied_from(path, |denied| {
+            !closed_on_disk(&self.root.join(denied.as_str()))
+        })
+    }
+
+    /// Whether `accepts` holds for an entry at or below `path` left out for want of
+    /// permission.
+    fn any_denied_from(&self, path: &ProjectPath, accepts: impl Fn(&ProjectPath) -> bool) -> bool {
+        let denied = |warning: &WorkspaceIndexWarning| match warning {
+            WorkspaceIndexWarning::UnreadableSource(path)
+            | WorkspaceIndexWarning::UnreadableFolder(path) => accepts(path),
+            _ => false,
+        };
+        let at = self
+            .warnings
+            .partition_point(|warning| warning.path() < path);
+        let prefix = format!("{}/", path.as_str());
+        let below = self
+            .warnings
+            .partition_point(|warning| warning.path().as_str() < prefix.as_str());
+        self.warnings[at..]
+            .iter()
+            .take_while(|warning| warning.path() == path)
+            .chain(
+                self.warnings[below..]
+                    .iter()
+                    .take_while(|warning| warning.path().as_str().starts_with(&prefix)),
+            )
+            .any(denied)
+    }
+
     /// Derives index documents from this index: one document per indexed symbol, carrying
     /// its name, qualified name, derived identifier terms, signature, and attached
     /// documentation, and one or more documents per file text search reads, parsed or text
@@ -5849,9 +6257,7 @@ impl WorkspaceIndex {
                 let mut documents = Vec::with_capacity(self.files.len() + self.text_files.len());
                 let mut left_out = LeftOut::default();
                 for file in self.files() {
-                    for symbol in file.syntax().symbols() {
-                        documents.extend(symbol_document(file, symbol, &mut left_out));
-                    }
+                    push_symbol_documents(&mut documents, file, &mut left_out);
                 }
                 for file in self.searched_text_files() {
                     if is_notebook_path(file.path()) {
@@ -5927,9 +6333,7 @@ impl WorkspaceIndex {
         left_out: &mut LeftOut,
     ) {
         if let Some(file) = file {
-            for symbol in file.syntax().symbols() {
-                units.extend(symbol_document(file, symbol, left_out));
-            }
+            push_symbol_documents(units, file, left_out);
         }
         if let Some(file) = text
             && !is_notebook_path(file.path())
@@ -6013,44 +6417,81 @@ impl WorkspaceIndex {
     /// Original use evidence of every kind from the captured static pass, before graph
     /// projection.
     pub fn static_uses(&self) -> impl Iterator<Item = rift_analysis::StaticUse<'_>> {
+        self.static_uses_of(None)
+    }
+
+    /// The uses of [`Self::static_uses`] whose kind is one of `kinds`, in its order, and all
+    /// of them without `kinds`.
+    pub(crate) fn static_uses_of<'a>(
+        &'a self,
+        kinds: Option<&'a [rift_protocol::read::EdgeKind]>,
+    ) -> Box<dyn Iterator<Item = rift_analysis::StaticUse<'a>> + 'a> {
         let own = self.resolved_edges().unwrap_or(&self.semantics);
         let resolved = self.resolved_edges().is_some();
-        let own = own.static_uses().filter(move |row| {
+        let own = own.static_uses_of(kinds).filter(move |row| {
             !resolved
                 || self
                     .invalidated()
                     .is_some_and(|paths| paths.contains(row.source.unit().key().as_str()))
         });
         let base = self.base().into_iter().flat_map(move |base| {
-            base.index().static_uses().filter(move |row| {
+            base.index().static_uses_of(kinds).filter(move |row| {
                 !self
                     .invalidated()
                     .is_some_and(|paths| paths.contains(row.source.unit().key().as_str()))
             })
         });
-        Box::new(own.chain(base)) as Box<dyn Iterator<Item = rift_analysis::StaticUse<'_>> + '_>
+        Box::new(own.chain(base))
     }
 
     /// The uses of [`Self::static_uses`] that the file `unit` states, in its order.
     pub(crate) fn unit_static_uses<'a>(
         &'a self,
         unit: &'a rift_core::SourceUnitId,
-    ) -> Box<dyn Iterator<Item = rift_analysis::StaticUse<'a>> + 'a> {
+    ) -> impl Iterator<Item = rift_analysis::StaticUse<'a>> + 'a {
+        self.stating_uses(unit)
+            .into_iter()
+            .flat_map(move |semantics| semantics.file_static_uses(unit))
+    }
+
+    /// Every use the file `unit` states, the repeated rows [`Self::unit_static_uses`] drops
+    /// included.
+    pub(crate) fn unit_stated_uses<'a>(
+        &'a self,
+        unit: &'a rift_core::SourceUnitId,
+    ) -> impl Iterator<Item = rift_analysis::StaticUse<'a>> + 'a {
+        self.stating_uses(unit)
+            .into_iter()
+            .flat_map(move |semantics| semantics.file_stated_uses(unit))
+    }
+
+    /// The uses of [`Self::unit_static_uses`] whose expression has one of `ranges`, in its
+    /// order.
+    pub(crate) fn unit_static_uses_at<'a>(
+        &'a self,
+        unit: &'a rift_core::SourceUnitId,
+        ranges: BTreeSet<(u64, u64)>,
+    ) -> impl Iterator<Item = rift_analysis::StaticUse<'a>> + 'a {
+        self.stating_uses(unit)
+            .into_iter()
+            .flat_map(move |semantics| semantics.file_static_uses_at(unit, ranges.clone()))
+    }
+
+    /// The publications that state the uses of the file `unit`, this layer's before its
+    /// base's.
+    fn stating_uses(&self, unit: &rift_core::SourceUnitId) -> Vec<&Arc<WorkspaceSemantics>> {
         let hidden = self.hides_base_uses(unit);
         let own = match self.resolved_edges() {
             Some(edges) => hidden.then_some(edges),
             None => Some(&self.semantics),
         };
-        let own = own
-            .into_iter()
-            .flat_map(move |semantics| semantics.file_static_uses(unit));
         let base = self.base().filter(|_| !hidden);
-        Box::new(
-            own.chain(
+        own.into_iter()
+            .chain(
                 base.into_iter()
-                    .flat_map(move |base| base.index().unit_static_uses(unit)),
-            ),
-        )
+                    .flat_map(|base| base.index().stating_uses(unit)),
+            )
+            .collect()
     }
 
     /// The located contribution edges the file `unit` states, from the layer that answers
@@ -6083,10 +6524,9 @@ impl WorkspaceIndex {
         &self,
         select: &dyn Fn(&rift_analysis::UseUnits, &mut BTreeSet<rift_core::SourceUnitId>),
     ) -> BTreeSet<rift_core::SourceUnitId> {
-        let resolved = self.resolved_edges();
         let mut units = BTreeSet::new();
-        select(resolved.unwrap_or(&self.semantics).use_units(), &mut units);
-        if resolved.is_some() {
+        select(self.stated_uses().use_units(), &mut units);
+        if self.resolved_edges().is_some() {
             units.retain(|unit| self.hides_base_uses(unit));
         }
         if let Some(base) = self.base() {
@@ -6109,25 +6549,59 @@ impl WorkspaceIndex {
         self.external_target_owner_within(target, &|_| true)
     }
 
+    /// The owner of every target a use names outside the project, as
+    /// [`Self::external_target_owner`] gives it, read in one pass over the uses.
+    #[must_use]
+    pub fn external_target_owners(
+        &self,
+    ) -> std::collections::BTreeMap<
+        rift_protocol::identity::SymbolAddress,
+        &rift_protocol::identity::SymbolNamespace,
+    > {
+        use rift_protocol::identity::SymbolNamespace;
+        let mut owners = std::collections::BTreeMap::new();
+        for row in self.static_uses() {
+            if let (rift_provider::NormalizedTarget::Symbol(target), Some(owner)) =
+                (row.target, row.target_owner)
+                && matches!(
+                    owner,
+                    SymbolNamespace::Runtime { .. } | SymbolNamespace::Package { .. }
+                )
+            {
+                let held = owners.entry(target).or_insert(owner);
+                *held = std::cmp::max(*held, owner);
+            }
+        }
+        owners
+    }
+
     fn external_target_owner_within(
         &self,
         target: &rift_protocol::identity::SymbolAddress,
         within: &dyn Fn(&rift_core::SourceUnitId) -> bool,
     ) -> Option<&rift_protocol::identity::SymbolNamespace> {
-        // The base's rows follow the overlay's in `static_uses`, and the last one counts.
         let base = self.base().and_then(|base| {
             base.index().external_target_owner_within(target, &|unit| {
                 within(unit) && !self.hides_base_uses(unit)
             })
         });
-        base.or_else(|| {
-            let resolved = self.resolved_edges();
-            resolved
-                .unwrap_or(&self.semantics)
-                .external_target_owner(target, &|unit| {
-                    within(unit) && (resolved.is_none() || self.hides_base_uses(unit))
-                })
-        })
+        // No owner is greater than a runtime, so the overlay's uses can't change it.
+        if base.is_some_and(|owner| {
+            matches!(
+                owner,
+                rift_protocol::identity::SymbolNamespace::Runtime { .. }
+            )
+        }) {
+            return base;
+        }
+        let resolved = self.resolved_edges();
+        let own = resolved
+            .unwrap_or(&self.semantics)
+            .external_target_owner(target, &|unit| {
+                within(unit) && (resolved.is_none() || self.hides_base_uses(unit))
+            });
+        // The greatest owner counts, in whichever layer a use names it.
+        base.max(own)
     }
 
     /// How many uses [`Self::static_uses`] yields. An overlay reads its base's held count
@@ -6205,70 +6679,58 @@ impl WorkspaceIndex {
         })
     }
 
-    /// What [`Self::assembled_symbol`] answers for the declaration `provider` names, read from
-    /// the record objects the directory already assembled.
+    /// The identity [`Self::assembled_symbol`] answers with for the declaration `provider`
+    /// names, read from its record without assembling it.
     ///
-    /// Declarations merged into one record share its assembly. Assembling it again per
-    /// declaration cost the record's Contribution count once per declaration, quadratic in
-    /// a record's size: on Bun (511,604 declarations in 270,153 identified records) that pass
-    /// took 28 s, against 0.8 s for one assembly per record. A record with no identity is
-    /// decided from its Contributions alone. Any other case answers
-    /// [`HeldRecordObject::Unknown`], and the caller assembles it as before.
-    fn held_record_object<'a>(
+    /// Any case the records do not decide answers [`DeclaredRecord::Unknown`], and the caller
+    /// assembles the declaration.
+    fn declared_record(
         &self,
         objects: &BTreeMap<SymbolAddress, Option<usize>>,
-        assembled: &'a BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
+        records: &RecordObjects,
         provider: &str,
-    ) -> HeldRecordObject<'a> {
+    ) -> DeclaredRecord<'_> {
         let graph = self.semantics.graph();
-        let Some(position) = self.semantics.record_position(provider) else {
-            return HeldRecordObject::Unknown;
+        let Some(position) = self
+            .semantics
+            .record_position(provider)
+            .filter(|position| records.readable(*position))
+        else {
+            return DeclaredRecord::Unknown;
         };
-        let Some((_, identity)) = graph.record_state(position) else {
-            return HeldRecordObject::Unknown;
-        };
-        let Some(identity) = identity else {
-            return if graph.record_assembles_facts(position) {
-                HeldRecordObject::Unidentified
-            } else {
-                HeldRecordObject::Unknown
-            };
-        };
-        if objects.get(identity).copied().flatten() != Some(position) {
-            return HeldRecordObject::Unknown;
-        }
-        match assembled.get(identity) {
-            Some(Ok(object)) => HeldRecordObject::Assembled(object),
-            _ => HeldRecordObject::Unknown,
+        match graph.record_state(position) {
+            Some((_, None)) => DeclaredRecord::Unidentified,
+            Some((_, Some(identity)))
+                if objects.get(identity).copied().flatten() == Some(position) =>
+            {
+                DeclaredRecord::Identified(identity)
+            }
+            _ => DeclaredRecord::Unknown,
         }
     }
 
-    /// The readable symbol one declaration binds while the directory is built: the held
-    /// record object when [`Self::held_record_object`] answers, `None` for a record with no
-    /// identity, and the assembly of its record otherwise.
-    fn declaration_object<'a>(
+    /// The symbol one declaration binds while the directory is built: the one
+    /// [`Self::declared_record`] answers with, and the one its assembled record has otherwise.
+    fn declaration_identity(
         &self,
         provider: &str,
         objects: &BTreeMap<SymbolAddress, Option<usize>>,
-        assembled: &'a BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>>,
-    ) -> Result<Option<Cow<'a, ReadableSymbol>>, RiftError> {
-        Ok(
-            match self.held_record_object(objects, assembled, provider) {
-                HeldRecordObject::Assembled(object) => Some(Cow::Borrowed(object)),
-                HeldRecordObject::Unidentified => None,
-                HeldRecordObject::Unknown => Some(Cow::Owned(Self::layer_symbol(
-                    &self.semantics,
-                    provider.to_owned(),
-                )?)),
-            },
-        )
+        records: &RecordObjects,
+    ) -> Result<Option<SymbolAddress>, RiftError> {
+        Ok(match self.declared_record(objects, records, provider) {
+            DeclaredRecord::Identified(identity) => Some(identity.clone()),
+            DeclaredRecord::Unidentified => None,
+            DeclaredRecord::Unknown => Self::layer_symbol(&self.semantics, provider.to_owned())?
+                .identity()
+                .cloned(),
+        })
     }
 
     /// Files the build left out of the index, whole or in part, in project-path order.
     ///
     /// Build and rebuild continue after invalid UTF-8, NUL bytes, a file beyond
     /// the configured per-file byte bound, or a syntax tree the provider refuses
-    /// under one of its bounds. A file refused for its source size alone keeps its text
+    /// under one of its bounds. A file refused under one of those keeps its text
     /// ([`WorkspaceIndexWarning::holds_text`]).
     #[must_use]
     pub fn warnings(&self) -> &[WorkspaceIndexWarning] {
@@ -6358,21 +6820,23 @@ impl WorkspaceIndex {
         Some(SymbolMatch { file, symbol, rank })
     }
 
-    /// Module sources requested by placement of the selected captured declarations.
+    /// Module sources requested by placement of the selected captured declarations. `tree`
+    /// states which files the tree holds and names what lies in one of its folders.
     ///
     /// # Errors
-    /// Returns an error when the resolver input or requested paths exceed analysis bounds.
+    /// Returns an error when the resolver input or requested paths exceed analysis bounds, or
+    /// when a folder cannot be listed.
     pub fn selected_module_sources(
         &self,
         selected: &BTreeSet<ProjectPath>,
-        contains: &dyn Fn(&str) -> bool,
+        tree: (&dyn Fn(&str) -> bool, &rift_analysis::FolderNames<'_>),
     ) -> Result<BTreeSet<ProjectPath>, RiftError> {
         let contents = IndexContents {
             files: self.files.flattened().into_owned(),
             text_files: self.text_files.flattened().into_owned(),
             ..IndexContents::default()
         };
-        contents.module_source_paths(&self.owner, self.limits, contains, selected)
+        contents.module_source_paths(&self.owner, self.limits, tree, selected)
     }
 
     /// Physical sources reached through stored module-placement dependencies.
@@ -6383,6 +6847,12 @@ impl WorkspaceIndex {
         self.resolved_edges()
             .unwrap_or(&self.semantics)
             .binding_dependents(path)
+    }
+
+    /// Every source that holds an Angular component with each template file it names, whether
+    /// this index holds that file or not. The component decides how its template is read.
+    pub fn component_templates(&self) -> impl Iterator<Item = (&ProjectPath, ProjectPath)> {
+        self.frameworks.component_templates()
     }
 
     /// Resolves one established object from this immutable normalized graph.
@@ -6409,7 +6879,7 @@ impl WorkspaceIndex {
         }
         declarations
             .object(identity)
-            .map(|(_, object)| object.as_ref().cloned().map_err(Clone::clone))
+            .map(|(identity, object)| object.read(identity).clone())
             .transpose()
     }
 
@@ -6506,26 +6976,24 @@ impl WorkspaceIndex {
     /// Whether a left-out file leaves the captured object inventory short. Only a file a
     /// syntax provider claims holds declarations: a text file left out, binary or not, takes
     /// none with it.
+    ///
+    /// The warnings of an overlay name every file its own tree leaves out, the ones its base
+    /// leaves out as well, so a file the base alone could not read counts for nothing here.
+    ///
+    /// Every candidate read asks, and a query over all symbols makes one per symbol, so
+    /// the left-out files are matched against the language patterns once per index.
     fn inventory_partial(&self) -> bool {
-        self.inventory_partial_but(&|_| false)
-    }
-
-    /// Whether a left-out file outside the `hidden` paths leaves the inventory of this
-    /// index or of its base short.
-    fn inventory_partial_but(&self, hidden: &dyn Fn(&ProjectPath) -> bool) -> bool {
-        #[cfg(test)]
-        symbol_view::candidates::COVERAGE_READS.with(|reads| reads.set(reads.get() + 1));
-        self.warnings.iter().any(|warning| {
-            warning.leaves_inventory_partial()
-                && !hidden(warning.path())
-                && !matches!(
-                    self.language
-                        .classifies(&self.root.join(warning.path().as_str())),
-                    Ok(Some(ClassifiedPath::Text))
-                )
-        }) || self.under().is_some_and(|(base, shadowed)| {
-            base.index()
-                .inventory_partial_but(&|path| hidden(path) || shadowed.contains(path))
+        *self.inventory_partial.get_or_init(|| {
+            #[cfg(test)]
+            symbol_view::candidates::COVERAGE_READS.with(|reads| reads.set(reads.get() + 1));
+            self.warnings.iter().any(|warning| {
+                warning.leaves_inventory_partial()
+                    && !matches!(
+                        self.language
+                            .classifies(&self.root.join(warning.path().as_str())),
+                        Ok(Some(ClassifiedPath::Text))
+                    )
+            })
         })
     }
 
@@ -6554,35 +7022,6 @@ impl WorkspaceIndex {
             .as_ref()
             .map_err(Clone::clone)?;
         Ok(!self.inventory_partial() && declarations.exact_complete(identity))
-    }
-
-    /// The readable object of every identified record, each record assembled once. The
-    /// graph's references and edges are read once for all of them.
-    fn assembled_objects(
-        &self,
-        objects: &BTreeMap<SymbolAddress, Option<usize>>,
-    ) -> BTreeMap<SymbolAddress, Result<ReadableSymbol, RiftError>> {
-        let sources = self.semantics.assembly_sources();
-        objects
-            .iter()
-            .filter_map(|(identity, position)| {
-                let position = (*position)?;
-                let object = self
-                    .semantics
-                    .graph()
-                    .record_at(position)
-                    .and_then(|record| self.semantics.assembled_record_from(&sources, &record))
-                    .and_then(ReadableSymbol::new)
-                    .ok_or_else(|| {
-                        errors::index::workspace_provider()
-                            .source(ReadableSymbolMissing {
-                                identity: identity.as_str().to_owned(),
-                            })
-                            .error()
-                    });
-                Some((identity.clone(), object))
-            })
-            .collect()
     }
 
     /// Records every declaration without identity against its package or language.
@@ -6631,6 +7070,10 @@ impl WorkspaceIndex {
 
     /// Builds the directory over the files this index holds itself; an overlay then reads
     /// every other path from its base's directory.
+    ///
+    /// It assembles none of the objects: a file of 80,000 declarations has as many, and the
+    /// reads after an edit of it ask for a few.
+    #[rift_tracing::timed("index.symbol_declarations", component = "index")]
     fn build_symbol_declarations(&self) -> Result<SymbolDeclarations, RiftError> {
         let graph = self.semantics.graph();
         let mut declarations = self.symbol_coverage();
@@ -6640,33 +7083,22 @@ impl WorkspaceIndex {
                     .record_state(position)
                     .and_then(|(_, identity)| identity)
             }));
-        declarations.assembled = self.assembled_objects(&declarations.objects);
+        let records = RecordObjects::of(&self.semantics);
         for file in self.files.own().values() {
-            for index in 0..file.syntax().symbols().len() {
-                let Some(matched) = self.declaration_match(file.path(), index) else {
-                    continue;
-                };
-                let provider = matched.symbol.provider_address(
-                    &file.syntax().language().identity_segment(),
-                    file.path().as_str(),
-                );
+            let segment = file.syntax().language().identity_segment();
+            for (index, symbol) in file.syntax().symbols().iter().enumerate() {
+                let provider = symbol.provider_address(&segment, file.path().as_str());
                 declarations
                     .provider
                     .entry(provider.clone())
                     .or_default()
                     .push((file.path().clone(), index));
-                let Some(assembled) = self.declaration_object(
-                    &provider,
-                    &declarations.objects,
-                    &declarations.assembled,
-                )?
-                else {
-                    continue;
-                };
-                if let Some(identity) = assembled.identity() {
+                if let Some(identity) =
+                    self.declaration_identity(&provider, &declarations.objects, &records)?
+                {
                     declarations
                         .canonical
-                        .entry(identity.clone())
+                        .entry(identity)
                         .or_default()
                         .push((file.path().clone(), index));
                 }
@@ -6687,6 +7119,7 @@ impl WorkspaceIndex {
                     .insert(binding.clone(), identity.clone());
             }
         }
+        declarations.records = Some(records);
         self.lay_declarations_over_base(&mut declarations)?;
         Ok(declarations)
     }
@@ -7196,9 +7629,17 @@ fn committed<Output>(
     )
 }
 
+/// The source bytes a change writes.
+fn source_bytes(change: &crate::repository_generation::GenerationChange<'_>) -> usize {
+    change.file.as_ref().map_or(0, |file| file.source.len())
+}
+
 /// The derived rows of one group of changed files.
 struct DerivedRows {
+    /// The encoded rows of the files that are not large.
     projections: BTreeMap<ProjectPath, Vec<u8>>,
+    /// The records of the large files.
+    records: BTreeMap<ProjectPath, Vec<crate::lexical::LexicalDocumentRecord>>,
     artifacts: BTreeMap<ProjectPath, rift_analysis::StaticReplayArtifact>,
 }
 
@@ -7208,18 +7649,20 @@ impl DerivedRows {
         &'a self,
         changes: Vec<crate::repository_generation::GenerationChange<'a>>,
     ) -> Vec<crate::repository_generation::GenerationChange<'a>> {
-        use crate::repository_generation::{GenerationChange, GenerationFile};
+        use crate::repository_generation::{
+            DerivedRecords, GenerationChange, GenerationFile, LexicalRows,
+        };
 
+        let rows = |path: &ProjectPath| match self.records.get(path) {
+            Some(records) => LexicalRows::Derived(DerivedRecords(records)),
+            None => LexicalRows::Encoded(self.projections.get(path).map_or(b"[]", Vec::as_slice)),
+        };
         changes
             .into_iter()
             .map(|change| GenerationChange {
                 path: change.path,
                 file: change.file.map(|file| GenerationFile {
-                    lexical: Some(
-                        self.projections
-                            .get(change.path)
-                            .map_or(b"[]", Vec::as_slice),
-                    ),
+                    lexical: Some(rows(change.path)),
                     semantic: self
                         .artifacts
                         .get(change.path)
@@ -7332,6 +7775,11 @@ fn build_captured(
     if contents.partial {
         return prepared.build_deferring_static(graph);
     }
+    // The files that differ from a base. The resolution of the tree they are laid over
+    // answers for their uses.
+    if contents.shared.base.is_some() {
+        return prepared.build_declarations(graph);
+    }
     if previous.is_some_and(WorkspaceSemantics::holds_static_replay) {
         return prepared.build(graph);
     }
@@ -7424,10 +7872,17 @@ fn captured_project_semantics(
     )?
     .with_build_paths(&contents.build_paths)?
     .with_resolution_paths(resolution.paths)
+    .with_overlaid(resolution.overlaid)
     .with_module_preparation_of(resolution.preparation)
     .with_tree(tree);
-    let mut prepared = WorkspaceSemantics::prepare_captured_project_facts_after(
-        input, &documents, revision, previous,
+    let mut prepared = rift_tracing::traced!(
+        component = "index",
+        operation = "index.prepare_semantics",
+        {
+            WorkspaceSemantics::prepare_captured_project_facts_after(
+                input, &documents, revision, previous,
+            )
+        }
     )?;
     check_cancelled(cancelled)?;
     if !prepared.admitted_all() {
@@ -7547,6 +8002,8 @@ struct Resolution<'build> {
     /// The publication whose prepared modules the build takes before the base's, when
     /// every input they read is as it was.
     preparation: Option<&'build WorkspaceSemantics>,
+    /// The base the resolution lies over, and the overlay's last resolution.
+    overlaid: Option<rift_analysis::OverlaidResolution<'build>>,
 }
 
 fn built_contents_resolving(
@@ -7661,13 +8118,18 @@ fn leave_out_refused_contributions(
 #[derive(Debug, Default)]
 struct DiscoveredPaths {
     inputs: Option<Arc<SelectionInputs>>,
+    /// The `[source]` globs and the ignore files that selected the paths.
+    policy: Option<(Arc<PathMatcher>, Option<GitignoreChain>)>,
     /// Each source path with the provider that claimed it, so the caller
     /// never asks the language table the same question twice.
     source: Vec<(PathBuf, &'static dyn SyntaxProvider)>,
     text: Vec<PathBuf>,
     /// The lockfiles `[search.text].excluded_lockfiles` leaves out of search: read for
-    /// their digests alone, so the workspace still moves when one is edited.
+    /// their file keys alone, so the workspace still moves when one is edited.
     lockfiles: Vec<PathBuf>,
+    /// The folders this process has no permission to list. The files below them are in no
+    /// list here.
+    denied: BTreeSet<PathBuf>,
 }
 
 impl DiscoveredPaths {
@@ -7771,7 +8233,7 @@ fn discover_counted(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DiscoveredPaths, RiftError> {
     let matcher = Arc::new(PathMatcher::build_with_force_include(
-        root,
+        visibility.pattern_root(root),
         visibility.include(),
         visibility.exclude(),
         visibility.force_include(),
@@ -7781,27 +8243,27 @@ fn discover_counted(
         .respect_gitignore()
         .then(|| GitignoreChain::build_cancellable(root, limits, Arc::clone(&matcher), cancelled))
         .transpose()?;
-    let directory_inputs =
-        DiscoveryInputs::new(limits.files_max.saturating_add(limits.directory_depth_max));
+    let directory_inputs = Arc::new(DiscoveryInputs::new(
+        limits.files_max.saturating_add(limits.directory_depth_max),
+    ));
     let mut discovered = DiscoveredPaths::default();
     let builder = source_walk_builder(
         root,
         limits.directory_depth_max,
         gitignore,
         Some(Arc::clone(&matcher)),
+        ignore_chain
+            .is_none()
+            .then(|| Arc::clone(&directory_inputs)),
     );
-    let selected = selected_walk(root, builder, limits.files_max, 0, cancelled, |entry| {
+    let select = |entry: &DirEntry| {
         if ignore_chain.is_none() && entry.file_type().is_some_and(|kind| kind.is_dir()) {
             directory_inputs.directory(entry.path());
         }
         let Some(path) = walked_file(entry, limits.directory_depth_max)? else {
             return Ok(None);
         };
-        if !matcher.includes(path)
-            || ignore_chain
-                .as_ref()
-                .is_some_and(|chain| chain.excludes(path, false))
-        {
+        if !selection_includes(&matcher, ignore_chain.as_ref(), path) {
             return Ok(None);
         }
         let class = language.classifies(path);
@@ -7809,15 +8271,29 @@ fn discover_counted(
             found.found_file();
         }
         class
-    })?;
+    };
+    let selected = selected_walk(
+        root,
+        builder,
+        limits.files_max,
+        0,
+        &mut discovered.denied,
+        cancelled,
+        select,
+    )?;
     for (path, class) in selected {
         discovered.admit_classified(limits.files_max, &path, class, language)?;
     }
     discover_forced(root, limits, &matcher, language, &mut discovered, cancelled)?;
+    // A closed folder that can hold no selected file costs none.
+    discovered
+        .denied
+        .retain(|folder| matcher.may_include_descendant(folder));
     discovered.inputs = match &ignore_chain {
         Some(chain) => chain.observations.as_ref().map(Arc::clone),
         None => directory_inputs.finish(),
     };
+    discovered.policy = Some((matcher, ignore_chain));
     discovered
         .source
         .sort_by(|left, right| left.0.cmp(&right.0));
@@ -7857,6 +8333,7 @@ fn discover_forced(
         forced_walk(root, limits.directory_depth_max, reach, Arc::clone(matcher)),
         limits.files_max,
         held,
+        &mut discovered.denied,
         cancelled,
         |entry| {
             let Some(path) = walked_file(entry, limits.directory_depth_max)? else {
@@ -7923,7 +8400,8 @@ pub(crate) struct GitignoreChain {
 }
 
 impl GitignoreChain {
-    fn for_path(root: &Path, limits: WorkspaceIndexLimits, path: &Path) -> Result<Self, RiftError> {
+    /// The repository exclusions and the ignore file of `root`, without those below it.
+    fn for_root(root: &Path, limits: WorkspaceIndexLimits) -> Result<Self, RiftError> {
         let mut chain = Self {
             observations: None,
             layers: BTreeMap::new(),
@@ -7937,23 +8415,32 @@ impl GitignoreChain {
                 chain.insert_source_layer(&exclude, repository.worktree_root(), limits)?;
             }
         }
+        chain.source_layer(&root.join(VCS_IGNORE_FILE), root, limits)?;
+        Ok(chain)
+    }
+
+    /// Reads the ignore files between the root and `path` that this chain does not hold yet.
+    fn read_ancestors(
+        &mut self,
+        path: &Path,
+        limits: WorkspaceIndexLimits,
+    ) -> Result<(), RiftError> {
         let relative = path
-            .strip_prefix(root)
+            .strip_prefix(&self.root)
             .map_err(|error| capture_io_error(path, std::io::Error::other(error)))?;
-        let mut directory = root.to_path_buf();
-        chain.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
+        let mut directory = self.root.clone();
         for component in relative.parent().into_iter().flat_map(Path::components) {
             directory.push(component);
             match fs::symlink_metadata(&directory) {
                 Ok(metadata) if metadata.is_dir() => {
-                    chain.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
+                    self.source_layer(&directory.join(VCS_IGNORE_FILE), &directory, limits)?;
                 }
                 Ok(_) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => return Err(capture_io_error(&directory, error)),
             }
         }
-        Ok(chain)
+        Ok(())
     }
 
     fn source_layer(
@@ -7962,6 +8449,9 @@ impl GitignoreChain {
         directory: &Path,
         limits: WorkspaceIndexLimits,
     ) -> Result<(), RiftError> {
+        if self.inputs.contains_key(path) {
+            return Ok(());
+        }
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => self.insert_source_layer(path, directory, limits),
             Ok(_) => Ok(()),
@@ -7994,8 +8484,9 @@ impl GitignoreChain {
         matcher: Arc<PathMatcher>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        let observations =
-            DiscoveryInputs::new(limits.files_max.saturating_add(limits.directory_depth_max));
+        let observations = Arc::new(DiscoveryInputs::new(
+            limits.files_max.saturating_add(limits.directory_depth_max),
+        ));
         let mut layers: BTreeMap<PathBuf, Vec<Gitignore>> = BTreeMap::new();
         let mut inputs = BTreeMap::new();
         if let Ok(repository) = rift_history::Repository::open(root) {
@@ -8017,6 +8508,7 @@ impl GitignoreChain {
             limits.directory_depth_max,
             GitignorePolicy::Ignore,
             Some(matcher),
+            Some(Arc::clone(&observations)),
         );
         let ignore_files = projected_walk(
             root,
@@ -8034,13 +8526,20 @@ impl GitignoreChain {
             },
             |path, ()| {
                 observations.policy(path);
-                let compiled = compiled_gitignore(path, path.parent().unwrap_or(path), limits)?;
+                let compiled = compiled_gitignore(path, path.parent().unwrap_or(path), limits);
                 observations.policy(path);
-                Ok(compiled)
+                match compiled {
+                    // No file beside this one is read either, so its rules decide nothing.
+                    Err(_) if in_closed_folder(path) => Ok(None),
+                    compiled => compiled.map(Some),
+                }
             },
         )?;
-        for (path, (layer, file_key)) in ignore_files {
+        for (path, compiled) in ignore_files {
             check_cancelled(cancelled)?;
+            let Some((layer, file_key)) = compiled else {
+                continue;
+            };
             inputs.insert(path, file_key);
             layers
                 .entry(layer.path().to_path_buf())
@@ -8292,6 +8791,27 @@ impl WorkspaceIndex {
         })
     }
 
+    /// The warning naming the entry at `path`, which this process has no permission to read.
+    ///
+    /// Below a closed folder nothing tells a folder from a file, so an entry this index
+    /// holds as a folder stays one there.
+    fn denied_warning(&self, path: &ProjectPath) -> WorkspaceIndexWarning {
+        let absolute = self.root.join(path.as_str());
+        let held_as_folder = || {
+            matches!(
+                self.record(path),
+                Some(FileRecord::LeftOut(
+                    WorkspaceIndexWarning::UnreadableFolder(_)
+                ))
+            )
+        };
+        if closed_folder(&absolute) || (in_closed_folder(&absolute) && held_as_folder()) {
+            WorkspaceIndexWarning::UnreadableFolder(path.clone())
+        } else {
+            WorkspaceIndexWarning::UnreadableSource(path.clone())
+        }
+    }
+
     /// The record one observation of `path` compares against this publication, read
     /// under `policy`.
     ///
@@ -8299,7 +8819,9 @@ impl WorkspaceIndex {
     /// changes the key even when the file's bytes agree. A stat that proves no bytes, as of
     /// a file written within the clock resolution of its last read, has the file read and
     /// its bytes compared: other bytes answer the next key of that stat. A file past the
-    /// per-file bound reads as that warning. A hidden or removed path reads as nothing.
+    /// per-file bound reads as that warning, and so does a file this process has no
+    /// permission to look at or a folder it has none to list. A hidden or removed path reads
+    /// as nothing.
     ///
     /// # Errors
     ///
@@ -8310,9 +8832,13 @@ impl WorkspaceIndex {
         path: &ProjectPath,
     ) -> Result<Option<FileRecord>, RiftError> {
         let absolute = self.root.join(path.as_str());
+        let denied = || FileRecord::LeftOut(self.denied_warning(path));
+        // The rules read a folder otherwise than a file of its name: `src/**/*.rs` includes no
+        // file `src/gen`, and `gen/` hides none.
+        let denied_folder = || closed_folder(&absolute) && policy.may_include_descendant(&absolute);
         let stat = match policy.visible_stat(&absolute) {
             Ok(Some(stat)) => stat,
-            Ok(None) => return Ok(None),
+            Ok(None) => return Ok(denied_folder().then(denied)),
             Err(error) if error.slug() == errors::index::workspace_file_too_large::SLUG => {
                 return Ok(Some(FileRecord::LeftOut(
                     WorkspaceIndexWarning::FileTooLarge {
@@ -8320,6 +8846,9 @@ impl WorkspaceIndex {
                         error: Arc::new(error),
                     },
                 )));
+            }
+            Err(error) if read_denied(&error) || denied_folder() => {
+                return Ok(Some(denied()));
             }
             Err(error) => return Err(error),
         };
@@ -8337,6 +8866,7 @@ impl WorkspaceIndex {
         let bytes = match crate::capture::open_capture_file(&absolute) {
             Ok(file) => read_file_bytes(file, &absolute, self.limits)?,
             Err(_) if crate::capture::path_was_removed(&absolute) => return Ok(None),
+            Err(error) if read_denied(&error) => return Ok(Some(denied())),
             Err(error) => return Err(error),
         };
         Ok(Some(FileRecord::Identity(if bytes == held.bytes {
@@ -8364,7 +8894,7 @@ impl WorkspaceIndex {
         RiftError,
     > {
         let paths = policy.visible_paths_cancellable(cancelled)?;
-        let mut digests = Vec::with_capacity(paths.len());
+        let mut file_keys = Vec::with_capacity(paths.len());
         let mut refused = BTreeMap::new();
         for batch in paths.chunks(SOURCE_BATCH_FILES) {
             check_cancelled(cancelled)?;
@@ -8374,7 +8904,9 @@ impl WorkspaceIndex {
                 .collect::<Vec<_>>();
             for (path, record) in batch.iter().zip(records) {
                 match record? {
-                    Some(FileRecord::Identity(file_key)) => digests.push((path.clone(), file_key)),
+                    Some(FileRecord::Identity(file_key)) => {
+                        file_keys.push((path.clone(), file_key));
+                    }
                     Some(FileRecord::LeftOut(warning)) => {
                         refused.insert(path.clone(), warning);
                     }
@@ -8382,7 +8914,7 @@ impl WorkspaceIndex {
                 }
             }
         }
-        Ok((WorkspaceFileKeys::new(digests), refused))
+        Ok((WorkspaceFileKeys::new(file_keys), refused))
     }
 
     /// Whether a capture under `boundary` of the root `root_identity` names may trust the
@@ -8560,6 +9092,7 @@ fn recorded_capture_path_lists(
                 source: source.to_vec(),
                 other: other.to_vec(),
                 inputs: None,
+                rules: None,
                 boundary: None,
             })
         },
@@ -8902,7 +9435,8 @@ fn recorded_capture_visible_attempt(
                                 Ok(key) => Ok(key),
                                 Err(error)
                                     if error.slug()
-                                        == errors::index::workspace_file_too_large::SLUG =>
+                                        == errors::index::workspace_file_too_large::SLUG
+                                        || read_denied(&error) =>
                                 {
                                     Ok(None)
                                 }
@@ -8926,13 +9460,144 @@ fn recorded_capture_visible_attempt(
     Ok(RecordedCapture { answer, last: next })
 }
 
+/// What one discovery selected its paths by. It holds for a retained selection while no
+/// policy file moved.
+#[derive(Debug)]
+pub(crate) struct SelectionRules {
+    matcher: Arc<PathMatcher>,
+    ignore_chain: Option<GitignoreChain>,
+    language: Arc<WorkspaceLanguagePolicy>,
+}
+
+impl SelectionRules {
+    /// Whether a discovery now finds in `folder` what the retained one found: `known` of its
+    /// entries, each a path of `selected` or a folder `inputs` walked. An entry that no
+    /// discovery takes, such as the file an editor stages a save in, changes nothing.
+    fn lists_the_same(
+        &self,
+        folder: &Path,
+        inputs: &SelectionInputs,
+        (selected, known): (&HashSet<&Path>, usize),
+    ) -> bool {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return false;
+        };
+        let mut met = 0;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(kind) = entry.file_type() else {
+                return false;
+            };
+            let (name, path) = (entry.file_name(), entry.path());
+            let policy = name == VCS_IGNORE_FILE || name == ".git";
+            if policy && self.ignore_chain.is_some() && !inputs.observes(&path) {
+                return false;
+            }
+            let retained = if kind.is_dir() {
+                inputs.walked(&path)
+            } else {
+                kind.is_file() && selected.contains(path.as_path())
+            };
+            if retained {
+                met += 1;
+            } else if self.admits(&path, &name, kind, inputs) {
+                return false;
+            }
+        }
+        met == known
+    }
+
+    /// Whether a discovery takes the entry at `path`, or leaves it by a file that `inputs`
+    /// does not observe. A path two languages claim counts as taken: the discovery reports it.
+    fn admits(
+        &self,
+        path: &Path,
+        name: &OsStr,
+        kind: fs::FileType,
+        inputs: &SelectionInputs,
+    ) -> bool {
+        match EntryReach::of(path, name, Some(kind), Some(&self.matcher)) {
+            EntryReach::LeftOut => false,
+            EntryReach::LinkedWorktree => !inputs.observes(&path.join(".git")),
+            EntryReach::Taken if kind.is_dir() => true,
+            EntryReach::Taken => {
+                kind.is_file()
+                    && selection_includes(&self.matcher, self.ignore_chain.as_ref(), path)
+                    && !matches!(self.language.classifies(path), Ok(None))
+            }
+        }
+    }
+}
+
+/// Whether the `[source]` globs and the ignore files keep the file at `path`.
+fn selection_includes(
+    matcher: &PathMatcher,
+    ignore_chain: Option<&GitignoreChain>,
+    path: &Path,
+) -> bool {
+    match matcher.verdict(path) {
+        PathVerdict::Excluded | PathVerdict::NotIncluded => false,
+        PathVerdict::ForceIncluded => true,
+        PathVerdict::Included => ignore_chain.is_none_or(|chain| !chain.excludes(path, false)),
+    }
+}
+
+/// Most folders one capture lists again before it walks the workspace instead.
+const RELISTED_FOLDERS_MAX: usize = 256;
+
+/// The inputs of `selection` with the `moved` folders as they are now, when each still names
+/// the selected files and the folders the discovery found there. `boundary` precedes the
+/// observation of `moved`.
+fn relisted_inputs(
+    selection: &CaptureSelection,
+    moved: &[MovedFolder],
+    boundary: Option<CaptureBoundary>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Arc<SelectionInputs>> {
+    let (inputs, rules) = (selection.inputs.as_ref()?, selection.rules.as_ref()?);
+    if moved.len() > RELISTED_FOLDERS_MAX || !boundary?.is_not_before(selection.boundary?) {
+        return None;
+    }
+    let mut known: HashMap<&Path, usize> = moved.iter().map(|folder| (folder.path(), 0)).collect();
+    let mut selected = HashSet::new();
+    for path in selection.source.iter().chain(&selection.other) {
+        if let Some(folder) = path.parent()
+            && let Some(entries) = known.get_mut(folder)
+        {
+            *entries += 1;
+            selected.insert(path.as_path());
+        }
+    }
+    for path in inputs.folders() {
+        if let Some(folder) = path.parent()
+            && let Some(entries) = known.get_mut(folder)
+        {
+            *entries += 1;
+        }
+    }
+    known
+        .iter()
+        .all(|(folder, entries)| {
+            // No discovery enters a folder that became the checkout of another worktree.
+            let entered = *folder == selection.root.as_path()
+                || !rift_history::Repository::is_linked_worktree(folder);
+            !cancelled() && entered && rules.lists_the_same(folder, inputs, (&selected, *entries))
+        })
+        .then(|| Arc::new(inputs.with_folders(moved)))
+}
+
 impl LastCapture {
     /// Rechecks selected file metadata without walking while the caller retains its visibility policy.
     ///
     /// The caller must retain a healthy watch and the accepted source policy. Events for
-    /// unknown paths, policy files, directories, or rescans invalidate this selection.
-    /// Directory and ignore-file metadata also detect changes before watch delivery.
-    /// Changed inputs, missing paths, or changed entry kinds ask for discovery via `None`.
+    /// policy files, directories, or rescans invalidate this selection, and so do events for
+    /// files in folders the discovery did not enter. Directory and ignore-file metadata show
+    /// every other path that appeared or left, before and without its event: a folder whose
+    /// metadata moved, as a save by renaming moves it, is listed again. Changed ignore
+    /// files, another selected file or folder, missing paths, or changed entry kinds ask for
+    /// discovery via `None`.
     /// Work is linear in selected files and bounded discovery inputs, with metadata calls
     /// across the worker pool; unchanged inputs require neither a walk nor content reads.
     ///
@@ -8957,25 +9622,43 @@ impl LastCapture {
         if identity.is_none() || identity != self.root_identity() {
             return Ok(None);
         }
-        let same_inputs = selection
+        let boundary = self.boundary_at(&root);
+        let moved = selection
             .inputs
             .as_ref()
-            .is_some_and(|inputs| inputs.unchanged(selection.boundary, cancelled));
+            .and_then(|inputs| inputs.moved_folders(selection.boundary, cancelled));
         check_cancelled(cancelled)?;
-        if !same_inputs {
+        let Some(moved) = moved else {
             return Ok(None);
-        }
+        };
+        let relisted = if moved.is_empty() {
+            None
+        } else {
+            let Some(inputs) = relisted_inputs(selection, &moved, boundary, cancelled) else {
+                return Ok(None);
+            };
+            Some(inputs)
+        };
         let paths = CapturePathLists {
             source: &selection.source,
             other: &selection.other,
             published,
             last: self,
-            boundary: self.boundary_at(&root),
+            boundary,
             root_identity: identity,
             cancelled,
         };
         match capture_path_lists_with_boundary(&root, limits, &paths) {
-            Ok(captured) => Ok(Some(captured)),
+            Ok((tree, mut next)) => {
+                if let Some(inputs) = relisted
+                    && let Some(selection) = &mut next.selection
+                {
+                    let selection = Arc::make_mut(selection);
+                    selection.inputs = Some(inputs);
+                    selection.boundary = boundary;
+                }
+                Ok(Some((tree, next)))
+            }
             Err(error) if error.slug() == errors::index::workspace_changed_during_capture::SLUG => {
                 Ok(None)
             }
@@ -9062,7 +9745,7 @@ fn recorded_capture_attempt(
     })?;
     let source = classified.source.len();
     let text = classified.text.len() + classified.lockfiles.len();
-    let next;
+    let mut next;
     let answer = rift_tracing::traced!(
         component = "index",
         operation = "capture.read",
@@ -9081,6 +9764,15 @@ fn recorded_capture_attempt(
             recorded.answer
         }
     );
+    if let Some((matcher, ignore_chain)) = classified.policy
+        && let Some(selection) = &mut next.selection
+    {
+        Arc::make_mut(selection).rules = Some(Arc::new(SelectionRules {
+            matcher,
+            ignore_chain,
+            language: Arc::new(language),
+        }));
+    }
     Ok(RecordedCapture { answer, last: next })
 }
 
@@ -9149,7 +9841,12 @@ impl PathCapture<'_> {
             check_cancelled(cancelled)?;
             #[cfg(windows)]
             let capture = capture.map_err(|error| recheck_denied_capture(path, error));
-            let (capture, _, project) = capture?;
+            let (capture, _, project) = match capture {
+                // A file whose folder is closed is captured as the files of a folder that
+                // can't be listed are: not at all.
+                Err(error) if read_denied(&error) => continue,
+                capture => capture?,
+            };
             if let Some(length) = capture.indexed_length() {
                 count_workspace_bytes(self.workspace_bytes, length, path, limits)?;
             }
@@ -9215,14 +9912,16 @@ fn source_walk(
     gitignore: GitignorePolicy,
     matcher: Option<Arc<PathMatcher>>,
 ) -> Walk {
-    source_walk_builder(root, directory_depth_max, gitignore, matcher).build()
+    source_walk_builder(root, directory_depth_max, gitignore, matcher, None).build()
 }
 
+/// The builder of [`source_walk`]. `inputs` observes what keeps the walk out of a folder.
 fn source_walk_builder(
     root: &Path,
     directory_depth_max: usize,
     gitignore: GitignorePolicy,
     matcher: Option<Arc<PathMatcher>>,
+    inputs: Option<Arc<DiscoveryInputs>>,
 ) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
@@ -9231,18 +9930,31 @@ fn source_walk_builder(
         .follow_links(false)
         .max_depth(Some(directory_depth_max.saturating_add(1)))
         .sort_by_file_name(OsStr::cmp)
-        .filter_entry(move |entry| source_walk_includes(entry, matcher.as_deref()))
+        .filter_entry(move |entry| {
+            source_walk_includes(entry, matcher.as_deref(), inputs.as_deref())
+        })
         .git_ignore(gitignore == GitignorePolicy::Respect)
         .git_exclude(gitignore == GitignorePolicy::Respect);
     builder
 }
 
 /// Applies the hard floor and prunes only directories the source policy proves excluded.
-fn source_walk_includes(entry: &DirEntry, matcher: Option<&PathMatcher>) -> bool {
-    hard_floor_includes(entry)
-        && (entry.depth() == 0
-            || !entry.file_type().is_some_and(|kind| kind.is_dir())
-            || matcher.is_none_or(|matcher| !matcher.excludes_descendants(entry.path())))
+/// The `.git` file of a linked worktree it leaves out becomes one of `inputs`.
+fn source_walk_includes(
+    entry: &DirEntry,
+    matcher: Option<&PathMatcher>,
+    inputs: Option<&DiscoveryInputs>,
+) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    let reach = EntryReach::of(entry.path(), entry.file_name(), entry.file_type(), matcher);
+    if reach == EntryReach::LinkedWorktree
+        && let Some(inputs) = inputs
+    {
+        inputs.linked_worktree(entry.path());
+    }
+    reach == EntryReach::Taken
 }
 
 /// One walk over the subtrees `force_include` reaches, with `.gitignore` not consulted. The
@@ -9263,32 +9975,55 @@ fn forced_walk(
         .max_depth(Some(directory_depth_max.saturating_add(1)))
         .sort_by_file_name(OsStr::cmp)
         .filter_entry(move |entry| {
-            source_walk_includes(entry, Some(matcher.as_ref())) && reach.reaches(entry.path())
+            source_walk_includes(entry, Some(matcher.as_ref()), None) && reach.reaches(entry.path())
         })
         .git_ignore(false);
     builder
 }
 
-/// The hard floor every workspace applies before `.gitignore` or `[source]` are consulted:
-/// `.git`, `.rift`, and `target` are never descended into or indexed - whether the name
-/// resolves to a directory (the ordinary case, pruning the whole subtree) or, unusually, a
-/// file (a `.git` file in a worktree checkout, a stray `.rift` marker) - and a symlink is
-/// never followed or indexed. Excluding a file by this same name matters once an
-/// extensionless candidate can join the text lane on its own: `ProjectPath` refuses any path
-/// starting with `.rift`, so a `.rift` file left unfiltered here would abort the whole build
-/// instead of simply staying invisible.
-fn hard_floor_includes(entry: &DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return true;
+/// What a walk does with one entry below its root, before the ignore files decide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryReach {
+    /// The walk enters the folder, or looks at the file.
+    Taken,
+    /// The folder is the checkout of another worktree, as its `.git` file says.
+    LinkedWorktree,
+    /// Its name, its kind, or a `[source]` pattern keeps the walk out.
+    LeftOut,
+}
+
+impl EntryReach {
+    /// Applies the hard floor, which holds before `.gitignore` or `[source]` are consulted,
+    /// and prunes the folders `matcher` proves excluded.
+    ///
+    /// `.git`, `.rift`, and `target` are never descended into or indexed - whether the name
+    /// resolves to a directory (the ordinary case, pruning the whole subtree) or, unusually,
+    /// a file (a `.git` file in a worktree checkout, a stray `.rift` marker) - and a symlink
+    /// is never followed or indexed. Excluding a file by this same name matters once an
+    /// extensionless candidate can join the text lane on its own: `ProjectPath` refuses any
+    /// path starting with `.rift`, so a `.rift` file left unfiltered here would abort the
+    /// whole build instead of simply staying invisible.
+    fn of(
+        path: &Path,
+        name: &OsStr,
+        kind: Option<fs::FileType>,
+        matcher: Option<&PathMatcher>,
+    ) -> Self {
+        let linked = kind.is_some_and(|kind| kind.is_symlink());
+        if linked || rift_core::is_ignored_workspace_name(name) {
+            return Self::LeftOut;
+        }
+        if !kind.is_some_and(|kind| kind.is_dir()) {
+            return Self::Taken;
+        }
+        if matcher.is_some_and(|matcher| matcher.excludes_descendants(path)) {
+            return Self::LeftOut;
+        }
+        if rift_history::Repository::is_linked_worktree(path) {
+            return Self::LinkedWorktree;
+        }
+        Self::Taken
     }
-    if entry.path_is_symlink() {
-        return false;
-    }
-    let allowed_name = !is_hard_floor_name(entry.file_name());
-    let linked_worktree = allowed_name
-        && entry.file_type().is_some_and(|kind| kind.is_dir())
-        && rift_history::Repository::is_linked_worktree(entry.path());
-    allowed_name && !linked_worktree
 }
 
 /// Applies the hard floor to one absolute event path.
@@ -9296,25 +10031,15 @@ fn hard_floor_includes_path(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let allowed_names = !relative.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|name| WORKSPACE_IGNORED_DIRECTORIES.contains(&name))
-    });
+    let allowed_names = !relative
+        .components()
+        .any(|component| rift_core::is_ignored_workspace_name(component.as_os_str()));
     let linked_worktree = allowed_names
         && path
             .ancestors()
             .take_while(|ancestor| *ancestor != root)
             .any(rift_history::Repository::is_linked_worktree);
     allowed_names && !linked_worktree
-}
-
-/// Whether `name` is one of the hard floor's names (`.git`, `.rift`, `target`), whatever the
-/// entry it names turns out to be - a directory or, unusually, a file.
-fn is_hard_floor_name(name: &OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|name| WORKSPACE_IGNORED_DIRECTORIES.contains(&name))
 }
 
 /// The path one `ignore` walk failure names, when its cause names one.
@@ -9333,14 +10058,18 @@ fn walk_source_path(error: &ignore::Error) -> Option<PathBuf> {
 ///
 /// A directory its parent listed and that is gone before the walk opens it is absent from
 /// the tree, as a walk started after the removal finds it, so the walk goes on without it.
-/// A missing root, and every other walk failure, still refuses.
+/// A folder this process has no permission to list is passed over too: a walk that names
+/// such folders asks [`denied_below`] first. A missing or closed root, and every other walk
+/// failure, still refuses.
 fn walked_entry(
     root: &Path,
     entry: Result<DirEntry, ignore::Error>,
 ) -> Result<Option<DirEntry>, RiftError> {
     match entry {
         Ok(entry) => Ok(Some(entry)),
-        Err(error) if removed_below(root, &error) => Ok(None),
+        Err(error) if removed_below(root, &error) || denied_below(root, &error).is_some() => {
+            Ok(None)
+        }
         Err(error) => Err(walk_error(root, error)),
     }
 }
@@ -9350,6 +10079,17 @@ fn removed_below(root: &Path, error: &ignore::Error) -> bool {
     error.io_error().is_some()
         && walk_source_path(error)
             .is_some_and(|path| path != root && path.starts_with(root) && path_was_removed(&path))
+}
+
+/// The path strictly below `root` that is there and that `error` reports as closed to this
+/// process.
+fn denied_below(root: &Path, error: &ignore::Error) -> Option<PathBuf> {
+    let denied = error
+        .io_error()
+        .is_some_and(|source| source.kind() == std::io::ErrorKind::PermissionDenied);
+    walk_source_path(error).filter(|path| {
+        denied && path.as_path() != root && path.starts_with(root) && !path_was_removed(path)
+    })
 }
 
 fn walk_error(root: &Path, error: ignore::Error) -> RiftError {
@@ -9395,9 +10135,8 @@ fn read_file(
     )
 }
 
-/// Reads one cataloged file's syntax facts. A file the provider refuses for its source
-/// size alone is held as text it does not parse; one refused under any other bound is
-/// left out.
+/// Reads one cataloged file's syntax facts. A file the provider refuses under one of its
+/// bounds is held as text without them.
 fn syntax_read(
     file: &TextSourceFile,
     context_path: &Path,
@@ -9579,24 +10318,17 @@ fn read_text_file(
 
 /// Source or text paths one parallel batch of the index build reads.
 ///
-/// A batch is the unit the build reads ahead of its in-order fold, so it bounds how far
-/// the reads run past a `workspace_bytes_max` refusal.
+/// A batch is the unit the build reads ahead of its in-order fold. [`bytes_left`] bounds the
+/// bytes its workers read before that fold.
 const SOURCE_BATCH_FILES: usize = 512;
-
-/// The publication count that follows `prepared` of `total` selected files.
-#[must_use]
-pub fn checkpoint_after(prepared: usize, total: usize) -> Option<usize> {
-    if prepared == total {
-        None
-    } else if prepared == 0 {
-        Some(SOURCE_BATCH_FILES.min(total))
-    } else {
-        Some(total)
-    }
-}
 
 /// The manifest whose entry paths a workspace observes.
 const PACKAGE_MANIFEST: &str = "package.json";
+
+/// The bytes `workspace_bytes_max` leaves beside the `workspace_bytes` already counted.
+const fn bytes_left(workspace_bytes: usize, limits: WorkspaceIndexLimits) -> usize {
+    limits.workspace_bytes_max().saturating_sub(workspace_bytes)
+}
 
 /// Counts one kept file's bytes against `workspace_bytes_max`.
 fn count_workspace_bytes(
@@ -9624,6 +10356,15 @@ fn count_workspace_bytes(
     *workspace_bytes = total;
     Ok(())
 }
+
+/// How many source files a build of a commit parses at once: on a pool, half of its workers,
+/// so that another read finds a free one. Elsewhere, as in the background, one.
+pub(crate) fn source_parsers() -> usize {
+    rayon::current_thread_index().map_or(1, |_| (rayon::current_num_threads() / 2).max(1))
+}
+
+/// One cataloged source file the build has not parsed yet, with its path and its parser.
+pub(crate) type UnparsedSource = (TextSourceFile, PathBuf, &'static dyn SyntaxProvider);
 
 /// One source file read on a pool worker, with its parse outcome kept for the in-order
 /// fold: a parse failure is reported only after the file's bytes were counted.
@@ -9667,7 +10408,7 @@ impl ParsedSource {
         Ok(
             catalog_file_beside(root, path, (limits, read), previous, content_cache)?.map(|file| {
                 Self::parse(
-                    file,
+                    read.share_with_base(file),
                     path,
                     provider,
                     (limits.syntax(), limits.files_max()),
@@ -9853,7 +10594,14 @@ fn catalog_file(
     read: &BuildRead,
     previous: Option<&WorkspaceIndex>,
 ) -> Result<IndexRead<TextSourceFile>, RiftError> {
-    let mut handle = open_capture_file(path)?;
+    let mut handle = match open_capture_file(path) {
+        Err(error) if read_denied(&error) => {
+            return Ok(IndexRead::left_out(
+                WorkspaceIndexWarning::UnreadableSource(project_path_below(root, path)?),
+            ));
+        }
+        handle => handle?,
+    };
     let metadata = handle
         .metadata()
         .map_err(|error| capture_io_error(path, error))?;
@@ -9875,6 +10623,7 @@ fn catalog_file(
     if let Some(file) = read.take_from_base(&project_path, &handle, &metadata, held) {
         return Ok(IndexRead::Included(file));
     }
+    let taken = read.take_bytes(path, metadata.len())?;
     let bytes = read_file_bytes(&mut handle, path, limits)?;
     after_catalog_read(path);
     let after = handle
@@ -9934,6 +10683,7 @@ fn catalog_file(
     if let Some(key) = rewritten {
         file.file_key = key;
     }
+    taken.keep();
     Ok(IndexRead::Included(file))
 }
 
@@ -10058,6 +10808,43 @@ pub fn declaration_identity(matched: SymbolMatch<'_>) -> DocumentIdentity {
     })
 }
 
+/// Declarations one task derives documents for. Most files hold fewer and stay one task.
+const SYMBOLS_PER_TASK: usize = 1024;
+
+/// Appends the document of every declaration of `file`, in the order the file states them.
+/// A file with many declarations is derived in parts across the Rayon pool of the caller.
+fn push_symbol_documents(
+    documents: &mut Vec<IndexDocument>,
+    file: &IndexedFile,
+    left_out: &mut LeftOut,
+) {
+    let segment = file.syntax().language().identity_segment();
+    let symbols = file.syntax().symbols();
+    if symbols.len() <= SYMBOLS_PER_TASK {
+        documents.extend(
+            symbols
+                .iter()
+                .filter_map(|symbol| symbol_document(file, &segment, symbol, left_out)),
+        );
+        return;
+    }
+    let parts = symbols
+        .par_chunks(SYMBOLS_PER_TASK)
+        .map(|symbols| {
+            let mut left_out = LeftOut::default();
+            let documents = symbols
+                .iter()
+                .filter_map(|symbol| symbol_document(file, &segment, symbol, &mut left_out))
+                .collect::<Vec<_>>();
+            (documents, left_out)
+        })
+        .collect::<Vec<_>>();
+    for (part, refused) in parts {
+        documents.extend(part);
+        left_out.join(refused);
+    }
+}
+
 /// One index document for a physical declaration. The provider key resolves a lexical
 /// hit to the declaration before the read service looks up its symbol FQDN.
 ///
@@ -10067,13 +10854,11 @@ pub fn declaration_identity(matched: SymbolMatch<'_>) -> DocumentIdentity {
 /// a query word only its body holds reaches it through that file row.
 fn symbol_document(
     file: &IndexedFile,
+    language_segment: &str,
     symbol: &SyntaxSymbol,
     left_out: &mut LeftOut,
 ) -> Option<IndexDocument> {
-    let identity = symbol.provider_address(
-        &file.syntax().language().identity_segment(),
-        file.path().as_str(),
-    );
+    let identity = symbol.provider_address(language_segment, file.path().as_str());
     document(
         identity,
         file.path(),
@@ -10178,6 +10963,14 @@ impl LeftOut {
         self.count += 1;
         if self.first.is_none() {
             self.first = Some((path.as_str().to_owned(), error.to_string()));
+        }
+    }
+
+    /// Takes in the refusals of the part of the pass that follows this one.
+    fn join(&mut self, next: Self) {
+        self.count += next.count;
+        if self.first.is_none() {
+            self.first = next.first;
         }
     }
 
@@ -10340,6 +11133,8 @@ mod tests {
             | WorkspaceIndexWarning::SyntaxTooLarge { path, error }
             | WorkspaceIndexWarning::Contribution { path, error } => (path, error),
             WorkspaceIndexWarning::BinarySource(_)
+            | WorkspaceIndexWarning::UnreadableSource(_)
+            | WorkspaceIndexWarning::UnreadableFolder(_)
             | WorkspaceIndexWarning::FrameworkContextUnresolved { .. } => return false,
         };
         warning_path == path
@@ -10895,13 +11690,9 @@ mod tests {
             .expect("discovery completed");
         assert_eq!(selected.len(), total);
         assert_eq!(selected.iter().collect::<BTreeSet<_>>().len(), total);
-        assert_eq!(preparation.next_checkpoint(), Some(SOURCE_BATCH_FILES));
     }
 
-    fn assert_partial_preparation(
-        preparation: &mut WorkspaceIndexPreparation,
-        total: usize,
-    ) -> WorkspaceIndex {
+    fn assert_partial_preparation(preparation: &mut WorkspaceIndexPreparation) -> WorkspaceIndex {
         let partial = preparation
             .advance_to(SOURCE_BATCH_FILES, &|| false)
             .expect("first publication");
@@ -10912,7 +11703,6 @@ mod tests {
             preparation.prepared_paths().expect("prepared paths").len(),
             SOURCE_BATCH_FILES
         );
-        assert_eq!(preparation.next_checkpoint(), Some(total));
         partial
     }
 
@@ -10939,7 +11729,6 @@ mod tests {
         .expect("fresh index");
         assert_eq!(complete.text_file_count(), SOURCE_BATCH_FILES + 1);
         assert_eq!(preparation.prepared(), total);
-        assert_eq!(preparation.next_checkpoint(), None);
         assert_eq!(complete.held_bytes(), fresh.held_bytes());
         assert_eq!(complete.index_documents(), fresh.index_documents());
         let source = ProjectPath::new("src/lib.rs").expect("source path");
@@ -11049,7 +11838,7 @@ mod tests {
         };
         let lazy = build();
         assert!(!lazy.reads_prepared());
-        let lazy_view = lazy.symbol_view().expect("symbol view");
+        lazy.symbol_view().expect("symbol view");
         assert!(!lazy.reads_prepared(), "one read builds what it asks for");
 
         let prepared = build();
@@ -11060,10 +11849,6 @@ mod tests {
             &view,
             &prepared.symbol_view().expect("the same view")
         ));
-        assert_eq!(
-            view.retained_material_bytes(),
-            lazy_view.retained_material_bytes()
-        );
         assert!(prepared.documentation_layer().is_ok());
         let leaf = "rift://symbol/typescript/a#leaf";
         assert_eq!(
@@ -11081,26 +11866,6 @@ mod tests {
             &view,
             &prepared.symbol_view().expect("the same view")
         ));
-    }
-
-    #[test]
-    fn preparation_publishes_the_first_batch_and_then_the_complete_index() {
-        let checkpoints = |total: usize| {
-            let mut counts = Vec::new();
-            let mut prepared = 0;
-            while let Some(next) = checkpoint_after(prepared, total) {
-                assert!(prepared < next && next <= total, "total={total}");
-                counts.push(next);
-                prepared = next;
-            }
-            counts
-        };
-        assert_eq!(checkpoints(0), Vec::<usize>::new());
-        assert_eq!(checkpoints(300), [300]);
-        assert_eq!(checkpoints(SOURCE_BATCH_FILES), [SOURCE_BATCH_FILES]);
-        assert_eq!(checkpoints(514), [SOURCE_BATCH_FILES, 514]);
-        assert_eq!(checkpoints(19_466), [SOURCE_BATCH_FILES, 19_466]);
-        assert_eq!(checkpoints(1_000_000), [SOURCE_BATCH_FILES, 1_000_000]);
     }
 
     #[test]
@@ -11466,11 +12231,92 @@ mod tests {
         assert_eq!(workspace_bytes, 3, "failed file does not advance count");
     }
 
+    /// Forty files of 100 bytes in a workspace of at most 250: the refusal names the third
+    /// file in path order, and the reads end near the bound instead of taking every file.
+    #[test]
+    fn a_batch_reads_no_further_than_the_workspace_byte_bound() {
+        const FILES: usize = 40;
+        let limits = WorkspaceIndexLimits::new(FILES, 100, 250, 4).expect("limits");
+        let build = |root: &Path| {
+            WorkspaceIndex::build(
+                root,
+                limits,
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+            )
+        };
+        for (extension, changed) in [("rs", false), ("txt", false), ("txt", true)] {
+            let directory = tempfile::tempdir().expect("workspace");
+            let root = directory.path();
+            let empty = build(root).expect("an empty workspace builds");
+            let names = (0..FILES)
+                .map(|file| format!("file-{file:02}.{extension}"))
+                .collect::<Vec<_>>();
+            for name in &names {
+                fs::write(root.join(name), format!("{:<99}\n", "// text")).expect("fixture file");
+            }
+            let paths = names.iter().map(String::as_str).collect::<Vec<_>>();
+            let changes = changed.then(|| resolved(&empty, root, &paths));
+            let reads = Arc::new(AtomicUsize::new(0));
+            for name in &names {
+                let path = root.join(name);
+                let reads = Arc::clone(&reads);
+                crate::capture::on_catalog_read(
+                    &path,
+                    Box::new(move || {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }),
+                );
+            }
+            let refused = match &changes {
+                Some(changes) => empty.rebuilt(changes),
+                None => build(root),
+            }
+            .expect_err("the third file crosses the bound");
+            assert_eq!(
+                refused.slug(),
+                errors::index::workspace_workspace_too_large::SLUG
+            );
+            assert!(
+                refused
+                    .context()
+                    .any(|(key, value)| key == "path" && value.ends_with(&names[2])),
+                "{refused:?}"
+            );
+            // The workers have room for two files, and the fold reads at most the first three.
+            let reads = reads.load(Ordering::Relaxed);
+            assert!((3..=5).contains(&reads), "{extension}, {changed}: {reads}");
+        }
+    }
+
+    /// Files the index leaves out can fill what a batch may read ahead: the files it keeps are
+    /// still held, up to the last byte of the bound.
+    #[test]
+    fn files_left_out_of_a_batch_spend_none_of_the_workspace_bytes() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        for file in 0..20 {
+            fs::write(root.join(format!("binary-{file:02}.bin")), [0_u8; 100]).expect("binary");
+        }
+        for name in ["first.txt", "second.txt"] {
+            fs::write(root.join(name), format!("{name:<99}\n")).expect("text");
+        }
+        let limits = WorkspaceIndexLimits::new(40, 100, 200, 4).expect("limits");
+        let index = WorkspaceIndex::build(
+            root,
+            limits,
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+        )
+        .expect("the kept files fit the bound exactly");
+        assert_eq!(index.text_file_count(), 2);
+    }
+
     #[test]
     fn preparation_publishes_empty_partial_and_complete_indexes() {
         let (directory, mut preparation, total) = prepared_fixture();
         assert_empty_and_selected(&preparation, total);
-        let partial = assert_partial_preparation(&mut preparation, total);
+        let partial = assert_partial_preparation(&mut preparation);
         let (partial_capture, last) = preparation
             .capture_prepared_paths(&partial, &LastCapture::default(), &|| false)
             .expect("capture prepared paths");
@@ -11508,25 +12354,24 @@ mod tests {
             .discover(&SourceVisibility::default(), &cancelled)
             .expect("selected paths");
         assert_eq!(total, 5);
+        let progress = preparation.progress();
+        assert_eq!(progress.pages(), None, "no page is read yet");
         preparation.read_pages(&cancelled).expect("pages");
         assert_eq!(preparation.prepared(), 2, "both text pages are read ahead");
+        assert_eq!(progress.pages(), Some(2));
 
         let partial = preparation.advance_to(3, &cancelled).expect("one source");
         let (captured, last) = preparation
             .capture_prepared_paths(&partial, &LastCapture::default(), &cancelled)
             .expect("partial capture");
         assert!(captured.is_current(), "{captured:?}");
-        let (sources, others) = preparation
-            .prepared_path_classes()
-            .expect("prepared path classes");
-        let names = |paths: &[ProjectPath]| {
-            paths
-                .iter()
-                .map(|path| path.as_str().to_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(names(&sources), ["a.rs"]);
-        assert_eq!(names(&others), ["first.txt", "second.txt"]);
+        let prepared: Vec<_> = preparation
+            .prepared_paths()
+            .expect("prepared paths")
+            .iter()
+            .map(|path| path.as_str().to_owned())
+            .collect();
+        assert_eq!(prepared, ["a.rs", "first.txt", "second.txt"]);
 
         let complete = preparation.advance_to(total, &cancelled).expect("complete");
         let (captured, _) = preparation
@@ -11721,7 +12566,7 @@ mod tests {
     }
 
     #[test]
-    fn test_capture_and_index_fingerprint_one_tree_the_same_way() {
+    fn test_capture_and_index_key_one_tree_the_same_way() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
         fs::create_dir_all(root.join("docs")).expect("fixture directory");
@@ -12100,6 +12945,9 @@ mod tests {
         let directory = fixture();
         let root = directory.path();
         fs::write(root.join("src/other.rs"), "pub fn other() {}\n").expect("second source");
+        // Newer than both reads of it, the kept file is proven by neither.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        set_modified(&root.join("src/lib.rs"), later);
         let index = indexed(root, &TextFileInclusion::default());
         fs::write(root.join(".gitignore"), "src/other.rs\n").expect("ignore file");
 
@@ -12343,6 +13191,37 @@ mod tests {
             repaired.warnings().is_empty(),
             "the warning clears once the file is fixed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rebuilt_leaves_out_a_file_it_cannot_read_and_takes_it_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = fixture();
+        let root = directory.path();
+        let source = root.join("src/lib.rs");
+        let lib = project("src/lib.rs");
+        let index = indexed(root, &TextFileInclusion::default());
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).expect("close file");
+        let changes = resolved(&index, root, &["src/lib.rs"]);
+        let closed = index.rebuilt(&changes);
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).expect("open file");
+
+        let closed = closed.expect("one closed file must not fail the rebuild");
+        assert!(closed.file(&lib).is_none());
+        assert_eq!(
+            closed.warnings(),
+            [WorkspaceIndexWarning::UnreadableSource(lib.clone())]
+        );
+        assert!(closed.text_file(&project("README.txt")).is_some());
+
+        let changes = resolved(&closed, root, &["src/lib.rs"]);
+        let open = closed
+            .rebuilt(&changes)
+            .expect("the open file must rebuild");
+        assert!(open.file(&lib).is_some());
+        assert!(open.warnings().is_empty());
     }
 
     #[test]
@@ -13696,6 +14575,38 @@ mod tests {
         assert_eq!(index.file_count(), 0);
     }
 
+    /// A file system that ignores case keeps the case a folder was created with, so the walk
+    /// can meet Git's and Rift's own folders under another spelling.
+    #[test]
+    fn test_hard_floor_hides_git_and_rift_folders_stored_in_another_case() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        for (folder, symbol) in [(".Git", "git"), (".RIFT", "state"), ("Target", "ordinary")] {
+            fs::create_dir(directory.path().join(folder)).expect("folder");
+            fs::write(
+                directory.path().join(folder).join("floor.rs"),
+                format!("pub fn {symbol}() {{}}\n"),
+            )
+            .expect("source");
+        }
+        let index = build_index(&directory, &SourceVisibility::default()).expect("index");
+        assert!(!has_symbol(&index, "git"));
+        assert!(!has_symbol(&index, "state"));
+        assert!(has_symbol(&index, "ordinary"));
+
+        let policy = WorkspaceSourcePolicy::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("source policy");
+        for path in [".Git/floor.rs", ".RIFT/floor.rs"] {
+            assert!(!policy.visible(&directory.path().join(path)), "{path}");
+            assert!(policy.source_bytes(path).is_err(), "{path}");
+        }
+        assert!(policy.source_bytes("Target/floor.rs").is_ok());
+    }
+
     #[test]
     fn test_dotfiles_stay_visible() {
         let directory = tempfile::tempdir().expect("temporary workspace");
@@ -14096,43 +15007,46 @@ mod tests {
         assert!(std::error::Error::source(&path_error).is_some());
     }
 
+    /// A folder that can't be listed is left out and named itself. One that can be listed
+    /// and not entered names each of its files, and its ignore file decides nothing. Every
+    /// other file is indexed.
     #[cfg(unix)]
     #[test]
-    fn test_discover_classifies_unreadable_and_unsearchable_directories() {
-        use std::os::unix::fs::PermissionsExt;
+    fn test_build_leaves_out_only_the_folders_the_process_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
 
-        let directory = fixture();
-        let root = fs::canonicalize(directory.path()).expect("canonical root");
-        let locked = root.join("locked");
-        fs::create_dir(&locked).expect("locked directory");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("remove read");
-        let unreadable = WorkspaceIndex::build(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &rift_core::TextFileInclusion::default(),
-        )
-        .expect_err("unreadable directory");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore read");
-        assert_eq!(unreadable.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&unreadable), Some(locked.clone()));
+        let folder = WorkspaceIndexWarning::UnreadableFolder(project("locked"));
+        let file = WorkspaceIndexWarning::UnreadableSource(project("locked/entry.rs"));
+        for (mode, named) in [(0o000, folder), (0o444, file)] {
+            let directory = fixture();
+            let locked = directory.path().join("locked");
+            fs::create_dir(&locked).expect("locked directory");
+            fs::write(locked.join("entry.rs"), "pub fn entry() {}\n").expect("entry source");
+            fs::write(locked.join(".gitignore"), "ignored.rs\n").expect("ignore file");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("close folder");
+            let built = WorkspaceIndex::build(
+                directory.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &TextFileInclusion::default(),
+            );
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("open folder");
 
-        let unsearchable = root.join("unsearchable");
-        fs::create_dir(&unsearchable).expect("unsearchable directory");
-        fs::write(unsearchable.join("entry.rs"), "fn entry() {}").expect("entry source");
-        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o444))
-            .expect("remove search");
-        let stat_error = WorkspaceIndex::build(
-            directory.path(),
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &rift_core::TextFileInclusion::default(),
-        )
-        .expect_err("unsearchable directory");
-        fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o755))
-            .expect("restore search");
-        assert_eq!(stat_error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&stat_error), Some(unsearchable.join("entry.rs")));
+            let index = built.expect("a closed folder costs its own files alone");
+            assert!(index.file(&project("src/lib.rs")).is_some(), "{mode:o}");
+            assert!(
+                index.file(&project("locked/entry.rs")).is_none(),
+                "{mode:o}"
+            );
+            assert!(
+                index.warnings().contains(&named),
+                "{mode:o}: {:?}",
+                index.warnings()
+            );
+            assert!(index.denied_at_or_below(&project("locked")), "{mode:o}");
+            assert!(!index.denied_at_or_below(&project("lock")), "{mode:o}");
+            assert!(!index.denied_at_or_below(&project("src")), "{mode:o}");
+        }
     }
 
     #[test]
@@ -14193,9 +15107,11 @@ mod tests {
         .expect("the shipped Rust provider");
         DiscoveredPaths {
             inputs: None,
+            policy: None,
             source: source.into_iter().map(|path| (path, provider)).collect(),
             text: Vec::new(),
             lockfiles: Vec::new(),
+            denied: BTreeSet::new(),
         }
     }
 
@@ -14266,11 +15182,11 @@ mod tests {
         if crate::capture::supports_stat_reuse(&root) {
             advance_capture_clock(&root, &[first.clone(), oversized.clone()]);
         }
-        let (digests, last) =
+        let (captured, last) =
             capture_paths(&root, &both, limits, &LastCapture::default()).expect("first fits");
         let alone =
             captured_paths(&root, &source_only(vec![first.clone()]), limits).expect("first alone");
-        assert_eq!(digests, alone);
+        assert_eq!(captured, alone);
         let (_, next) = capture_paths(&root, &both, limits, &last).expect("nothing moved");
         assert_eq!(
             next.read_paths(),
@@ -14405,9 +15321,9 @@ mod tests {
 
         let oversized = root.join("oversized.rs");
         fs::write(&oversized, b"123456789").expect("oversized source");
-        let digests = captured_paths(&root, &source_only(vec![oversized]), limits)
+        let captured = captured_paths(&root, &source_only(vec![oversized]), limits)
             .expect("oversized source is omitted");
-        assert!(digests.is_current());
+        assert!(captured.is_current());
 
         let first = root.join("first.rs");
         let second = root.join("second.rs");
@@ -14435,9 +15351,9 @@ mod tests {
         // index over the same tree.
         let invalid = root.join("invalid.rs");
         fs::write(&invalid, [0xff]).expect("invalid source");
-        let digests = captured_paths(&root, &source_only(vec![invalid]), limits)
+        let captured = captured_paths(&root, &source_only(vec![invalid]), limits)
             .expect("invalid UTF-8 is omitted rather than failing the capture");
-        assert!(digests.is_current(), "the invalid file reads as left out");
+        assert!(captured.is_current(), "the invalid file reads as left out");
     }
 
     #[test]
@@ -14450,26 +15366,30 @@ mod tests {
         fs::write(&big_text, b"much larger than four bytes").expect("big text file");
         let paths = DiscoveredPaths {
             inputs: None,
+            policy: None,
             source: Vec::new(),
             text: vec![big_text],
             lockfiles: Vec::new(),
+            denied: BTreeSet::new(),
         };
-        let digests = captured_paths(&root, &paths, limits)
+        let captured = captured_paths(&root, &paths, limits)
             .expect("a text file over file_bytes_max is omitted");
-        assert!(digests.is_current());
+        assert!(captured.is_current());
 
         let tight = WorkspaceIndexLimits::new(5, 4, 10, 4).expect("limits");
         let over_workspace = root.join("over.md");
         fs::write(&over_workspace, b"still more than ten bytes total").expect("oversized text");
         let paths = DiscoveredPaths {
             inputs: None,
+            policy: None,
             source: Vec::new(),
             text: vec![over_workspace],
             lockfiles: Vec::new(),
+            denied: BTreeSet::new(),
         };
-        let digests =
+        let captured =
             captured_paths(&root, &paths, tight).expect("the per-file bound applies first");
-        assert!(digests.is_current());
+        assert!(captured.is_current());
     }
 
     #[test]
@@ -14481,14 +15401,16 @@ mod tests {
         fs::write(&invalid, [0xff, 0xfe]).expect("invalid text bytes");
         let paths = DiscoveredPaths {
             inputs: None,
+            policy: None,
             source: Vec::new(),
             text: vec![invalid],
             lockfiles: Vec::new(),
+            denied: BTreeSet::new(),
         };
-        let digests = captured_paths(&root, &paths, limits)
+        let captured = captured_paths(&root, &paths, limits)
             .expect("invalid UTF-8 text is omitted rather than failing the capture");
         assert!(
-            digests.is_current(),
+            captured.is_current(),
             "the invalid text file reads as left out"
         );
     }
@@ -15024,22 +15946,22 @@ mod tests {
             root,
             &TextFileInclusion::new(vec!["**/*.txt".to_owned()], 1_024),
         );
-        let digests = index.file_keys();
-        let paths: Vec<&str> = digests.iter().map(|(path, _)| path.as_str()).collect();
+        let file_keys = index.file_keys();
+        let paths: Vec<&str> = file_keys.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(
             paths,
             ["notes.txt", "src/deep.rs", "src/lib.rs"],
-            "the text file, the left-out file, and the parsed file each carry a key"
+            "the text file, the file held as text, and the parsed file each carry a key"
         );
-        for (path, file_key) in digests.iter() {
+        for (path, file_key) in file_keys.iter() {
             assert_eq!(index.file_key(path), Some(&file_key));
         }
-        let keys: BTreeSet<FileKey> = digests.iter().map(|(_, file_key)| file_key).collect();
+        let keys: BTreeSet<FileKey> = file_keys.iter().map(|(_, file_key)| file_key).collect();
         assert_eq!(keys.len(), 3, "each file carries its own key");
     }
 
     #[test]
-    fn test_build_leaves_a_file_past_a_syntax_bound_out_and_keeps_the_rest() {
+    fn test_build_holds_a_file_past_a_syntax_bound_as_text_and_keeps_the_rest() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
         fs::create_dir_all(root.join("src")).expect("fixture directory");
@@ -15047,10 +15969,11 @@ mod tests {
         fs::write(root.join("src/deep.rs"), deep_source()).expect("deep source");
         let index = indexed(root, &TextFileInclusion::default());
         let deep = ProjectPath::new("src/deep.rs").expect("path");
-        assert!(index.file(&deep).is_none(), "the deep file is not indexed");
-        assert!(
-            index.text_file(&deep).is_none(),
-            "the deep file is absent from the text catalog too"
+        assert!(index.file(&deep).is_none(), "the deep file is not parsed");
+        assert_eq!(
+            index.text_file(&deep).map(TextSourceFile::content),
+            Some(deep_source().as_str()),
+            "the deep file is held as text"
         );
         assert!(has_symbol(&index, "kept"), "the normal file still serves");
         assert_eq!(index.file_count(), 1);
@@ -15071,14 +15994,14 @@ mod tests {
                 .get(&deep)
                 .map(|(bytes, _)| bytes.as_str()),
             Some(deep_source().as_str()),
-            "the left-out file's bytes still resolve an observation"
+            "the unparsed file's bytes still resolve an observation"
         );
         assert!(matches!(index.warnings(), [warning]
             if warning_matches(warning, &deep, errors::syntax::too_deep::SLUG)));
     }
 
     #[test]
-    fn test_rebuild_leaves_a_file_turned_deep_out_and_holds_it_again_once_repaired() {
+    fn test_rebuild_holds_a_file_turned_deep_as_text_and_parses_it_again_once_repaired() {
         let directory = fixture();
         let root = directory.path();
         let index = indexed(root, &TextFileInclusion::default());
@@ -15091,7 +16014,10 @@ mod tests {
             .rebuilt(&changes)
             .expect("one deep file must not fail rebuild");
         assert!(deep.file(&lib_path).is_none());
-        assert!(deep.text_file(&lib_path).is_none());
+        assert_eq!(
+            deep.text_file(&lib_path).map(TextSourceFile::content),
+            Some(deep_source().as_str())
+        );
         assert_eq!(deep.left_out_file_count(), 1);
         assert_eq!(
             deep.held_bytes()
@@ -15109,7 +16035,7 @@ mod tests {
             .expect("the repaired file must rebuild");
         assert!(
             repaired.file(&lib_path).is_some(),
-            "the repaired file is held again"
+            "the repaired file is parsed again"
         );
         assert_eq!(repaired.left_out_file_count(), 0);
         assert!(
@@ -15411,7 +16337,62 @@ mod tests {
             ),
             "syntax bound cause becomes a warning"
         );
+    }
 
+    #[test]
+    fn test_a_file_past_a_syntax_limit_keeps_its_text_and_names_the_setting() {
+        let path = ProjectPath::new("src/deep.rs").expect("path");
+        let context = Path::new("src/deep.rs");
+        let inline_ranges = errors::syntax::too_many_markdown_inline_ranges()
+            .path(context)
+            .observed(2_u64)
+            .inline_ranges_max(1_u64)
+            .error();
+        let elements = errors::syntax::too_many_syntax_elements()
+            .path(context)
+            .syntax_elements_max(1_u64)
+            .error();
+        let depth = errors::syntax::too_deep()
+            .path(context)
+            .syntax_depth_max(1_u64)
+            .error();
+        for (bound, key) in [
+            (elements, Some("max_syntax_elements")),
+            (depth, Some("max_depth")),
+            (inline_ranges, None),
+            (
+                errors::syntax::facts_count_exceeded().error(),
+                Some("max_syntax_elements"),
+            ),
+            (
+                errors::syntax::facts_depth_exceeded().error(),
+                Some("max_depth"),
+            ),
+            (
+                errors::syntax::facts_source_too_large().error(),
+                Some("max_file"),
+            ),
+            (
+                errors::syntax::facts_text_exceeded().error(),
+                Some("max_file"),
+            ),
+        ] {
+            let refused = errors::index::workspace_syntax()
+                .path(context)
+                .cause(bound)
+                .error();
+            let warning = left_out_file(refused, path.clone())
+                .expect("a syntax bound is a file omission")
+                .expect("a syntax bound names a warning");
+            assert!(warning.holds_text(), "{warning:?}");
+            assert_eq!(warning.syntax_limit_key(), key, "{warning:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_refused_byte_count_leaves_the_file_out_with_its_error() {
+        let path = ProjectPath::new("src/deep.rs").expect("path");
+        let context = Path::new("src/deep.rs");
         let strict = SyntaxLimits::new(1, 1, 1).expect("positive bounds");
         let text = TextSourceFile::from_content(path.clone(), "pub fn deep() {}\n".to_owned());
         let refused =
@@ -15598,6 +16579,212 @@ mod tests {
             rebuilt.file(&source).is_some(),
             "the rebuild keeps every claimed path it shares with the previous index"
         );
+    }
+
+    #[test]
+    fn a_file_with_many_declarations_keeps_every_row_in_source_order() {
+        // No row is left out: the one of the text is the widest.
+        const UNIT_BYTES_MAX: usize = 1 << 20;
+        for count in [
+            super::SYMBOLS_PER_TASK,
+            super::SYMBOLS_PER_TASK + 1,
+            2 * super::SYMBOLS_PER_TASK + 7,
+        ] {
+            let directory = tempfile::tempdir().expect("temporary workspace");
+            let root = directory.path();
+            let path = ProjectPath::new("many.ts").expect("project path");
+            let source = (0..count)
+                .map(|number| format!("export function marker_{number}() {{}}\n"))
+                .collect::<Vec<_>>()
+                .concat();
+            fs::write(root.join(path.as_str()), source).expect("source");
+            let index = indexed(root, &TextFileInclusion::default());
+            let file = index.file(&path).expect("indexed file");
+            let stated = file
+                .syntax()
+                .symbols()
+                .iter()
+                .map(|symbol| {
+                    symbol.provider_address(
+                        &file.syntax().language().identity_segment(),
+                        path.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(stated.len() >= count);
+            let documents = index.index_documents_for([&path]);
+            let derived = documents
+                .iter()
+                .filter(|document| document.kind() == DocumentKind::Symbol)
+                .map(|document| document.identity().as_str().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(derived, stated);
+
+            let encoded = index
+                .project_repository_paths([&path].into_iter(), UNIT_BYTES_MAX)
+                .expect("encoded rows");
+            let rows = serde_json::from_slice::<Vec<serde_json::Value>>(&encoded[&path])
+                .expect("decoded rows");
+            let identities = rows
+                .iter()
+                .map(|row| row["identity"].as_str().expect("row identity"))
+                .collect::<Vec<_>>();
+            let expected = documents
+                .iter()
+                .map(|document| document.identity().as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(identities, expected);
+
+            // A large file hands over the same rows without encoding them.
+            let records = index
+                .large_file_records(&path, UNIT_BYTES_MAX)
+                .expect("derived records");
+            let records = serde_json::to_value(&records).expect("record values");
+            assert_eq!(records, serde_json::Value::Array(rows));
+        }
+    }
+
+    #[test]
+    fn an_edited_file_keeps_the_documentation_identities_of_its_names() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let root = directory.path();
+        let path = project("many.py");
+        let mut names = (0..40)
+            .map(|number| format!("name_{number}"))
+            .collect::<Vec<_>>();
+        let write = |names: &[String]| {
+            let source = names
+                .iter()
+                .map(|name| format!("def {name}():\n    pass\n"))
+                .collect::<Vec<_>>()
+                .concat();
+            fs::write(root.join(path.as_str()), source).expect("source");
+        };
+        write(&names);
+        let mut index = indexed(root, &TextFileInclusion::default());
+        for (edit, made) in [
+            ("a renamed function", 1),
+            ("a new first function", 1),
+            ("a removed function", 0),
+            ("two functions in each other's place", 2),
+        ] {
+            match edit {
+                "a renamed function" => names[20] = "renamed_function".to_owned(),
+                "a new first function" => names.insert(0, "first".to_owned()),
+                "a removed function" => {
+                    names.remove(10);
+                }
+                _ => names.swap(5, 30),
+            }
+            write(&names);
+            let next = index
+                .rebuilt(&resolved(&index, root, &["many.py"]))
+                .expect("the rebuild must land");
+            let fresh = indexed(root, &TextFileInclusion::default());
+            let (stated, kept) = next
+                .documentation_declarations
+                .kept_from(&index.documentation_declarations, &path);
+            let (expected, shared) = fresh
+                .documentation_declarations
+                .kept_from(&index.documentation_declarations, &path);
+            assert_eq!(stated, expected, "{edit}");
+            assert_eq!(shared, 0, "{edit}: a fresh index makes its own");
+            let readable = stated.iter().flatten().count();
+            assert!(readable >= names.len(), "{edit}: {readable}");
+            assert_eq!(kept, readable - made, "{edit}");
+            index = next;
+        }
+    }
+
+    /// A large file reaches the store without its rows being encoded. The store then holds
+    /// what it holds for the encoded rows, for a new file and for an edit of it.
+    #[test]
+    fn a_large_file_publishes_the_rows_of_its_encoded_form()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::repository_generation::{
+            GenerationChange, LexicalRows, PublishResult, RepositoryLexicalBounds, RepositoryView,
+        };
+        use crate::repository_lexical::{KEPT_SOURCE_BYTES_MIN, mark_ready};
+
+        fn stored(view: &RepositoryView) -> Result<Vec<String>, RiftError> {
+            view.read("stored rows", |db| {
+                let mut rows = Vec::new();
+                for query in [
+                    "SELECT json_array(id,projection,identity,kind,byte_offset,byte_length,
+                                       tokens,fields)
+                     FROM repo_lexical_documents ORDER BY id",
+                    "SELECT json_array(projection,first,last,origin,shift)
+                     FROM repo_lexical_runs ORDER BY projection,first",
+                    "SELECT json_array(projection,document,byte_offset,byte_length,piece,
+                                       first_token,tokens)
+                     FROM repo_lexical_pieces ORDER BY projection,document,byte_offset",
+                    "SELECT json_array(term,doc,col,offset)
+                     FROM repo_lexical_words ORDER BY term,doc,col,offset",
+                ] {
+                    let mut statement = db.prepare(query)?;
+                    let read = statement.query_map([], |row| row.get::<_, String>(0))?;
+                    rows.extend(read.collect::<rusqlite::Result<Vec<_>>>()?);
+                }
+                Ok(rows)
+            })
+        }
+
+        let (direct, encoded) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        rift_history::fixture::init(direct.path());
+        rift_history::fixture::init(encoded.path());
+        let encoded = WorkspaceContentCache::default()
+            .for_workspace(encoded.path())?
+            .repository_view(&SymbolNamespace::Local, "rows")?
+            .ok_or("Git view")?;
+        let path = ProjectPath::new("large.py")?;
+        let bounds = RepositoryLexicalBounds {
+            unit_bytes_max: 16 << 20,
+        };
+        let visibility = SourceVisibility::default();
+        let mut head = None;
+        for marker in ["first", "second edit"] {
+            let source = (0..3_000)
+                .map(|number| {
+                    let word = if number == 1_500 { marker } else { "alpha" };
+                    let padding = "padding ".repeat(12);
+                    format!("def f{number}():\n    \"\"\"{word} {padding}\"\"\"\n")
+                })
+                .collect::<Vec<_>>()
+                .concat();
+            assert!(source.len() >= KEPT_SOURCE_BYTES_MIN);
+            fs::write(direct.path().join(path.as_str()), source)?;
+            let index = indexed(direct.path(), &TextFileInclusion::default());
+            assert!(index.publish_repository_generation(
+                "rows",
+                bounds,
+                false,
+                None,
+                (&visibility, 1),
+                &|| false,
+            )?);
+            let direct = index
+                .content_cache
+                .repository_view(&index.owner, "rows")?
+                .ok_or("Git view")?;
+
+            let rows =
+                index.project_repository_paths([&path].into_iter(), bounds.unit_bytes_max)?;
+            let (mut file, _) = index.repository_file(&path).ok_or("captured file")?;
+            file.lexical = Some(LexicalRows::Encoded(&rows[&path]));
+            let changes = [GenerationChange {
+                path: &path,
+                file: Some(file),
+            }];
+            head = match encoded.publish_with(head, head, marker, None, &changes, mark_ready)? {
+                PublishResult::Published(published) => Some(published.id),
+                PublishResult::Conflict => return Err("the encoded rows conflicted".into()),
+            };
+            assert!(
+                stored(&direct)? == stored(&encoded)?,
+                "{marker}: both forms store the same rows"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -15887,7 +17074,7 @@ mod tests {
     }
 
     #[test]
-    fn test_capture_and_index_fingerprint_agree_when_a_file_is_invalid_utf8() {
+    fn test_capture_and_index_agree_when_a_file_is_invalid_utf8() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
         fs::create_dir_all(root.join("src")).expect("fixture directory");
@@ -15975,7 +17162,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fingerprint_changes_when_a_text_files_bytes_change_or_it_appears_or_disappears() {
+    fn test_a_capture_names_a_text_file_that_changes_appears_or_disappears() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let limits = WorkspaceIndexLimits::default();
         let visibility = SourceVisibility::default();
@@ -16255,9 +17442,9 @@ mod tests {
         let outcome = policy.visible_keys();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644))
             .expect("fixture permissions restore");
-        let digests = outcome.expect("a visible key reads metadata alone");
+        let file_keys = outcome.expect("a visible key reads metadata alone");
         assert!(
-            digests
+            file_keys
                 .get(&ProjectPath::new("sealed.txt").expect("sealed path"))
                 .is_some(),
             "the unreadable file is keyed by its stat"
@@ -16277,14 +17464,14 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("source policy");
-        let digests = policy
+        let file_keys = policy
             .visible_keys()
             .expect("a file past the per-file bound is absent, never a refusal");
-        let paths: Vec<&str> = digests.iter().map(|(path, _)| path.as_str()).collect();
+        let paths: Vec<&str> = file_keys.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, ["small.txt"]);
         let large = policy
             .visible_key(&directory.path().join("large.txt"))
-            .expect_err("a single-file file_key read still refuses the oversized file");
+            .expect_err("a read of one file key still refuses the oversized file");
         assert_eq!(large.slug(), errors::index::workspace_file_too_large::SLUG);
     }
 
@@ -17647,6 +18834,46 @@ mod tests {
         ));
     }
 
+    /// Reads that run as jobs of a worker pool wait for the documentation layer, so its build
+    /// must not wait for the pool in turn. Here every worker is busy while it is built.
+    #[test]
+    fn the_documentation_layer_is_built_without_the_worker_pool() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        fs::create_dir(root.join("docs")).expect("documentation directory");
+        for page in 0..30 {
+            let mut text = String::new();
+            for section in 0..100 {
+                writeln!(text, "## Section {page}.{section}\n\nText {section}.\n")
+                    .expect("page text");
+            }
+            fs::write(root.join(format!("docs/page-{page}.md")), text).expect("page");
+        }
+        let index = indexed(root, &TextFileInclusion::default());
+        // A parallel sort hands nothing to the pool up to 2,000 entries.
+        assert!(index.documentation().index().blocks.len() > 2_000);
+        assert!(index.documentation_layer.get().is_none());
+
+        let gate = Arc::new(std::sync::Barrier::new(rayon::current_num_threads() + 1));
+        let held = Arc::clone(&gate);
+        rayon::spawn_broadcast(move |_| {
+            held.wait();
+            held.wait();
+        });
+        gate.wait();
+        let built = std::thread::scope(|scope| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let index = &index;
+            scope.spawn(move || sender.send(index.documentation_layer().is_ok()));
+            let built = receiver.recv_timeout(std::time::Duration::from_secs(20));
+            // The workers go on, so a build that waits for them ends too, and the test fails
+            // instead of hanging.
+            gate.wait();
+            built
+        });
+        assert_eq!(built, Ok(true), "the build waits for no worker");
+    }
+
     #[test]
     fn canonical_examples_sample_captured_identities_without_directory_initialization() {
         let root = tempfile::tempdir().expect("workspace");
@@ -17760,7 +18987,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_reads_each_declaration_from_its_record_assembly() {
+    fn directory_reads_each_declaration_from_its_record() {
         let root = tempfile::tempdir().expect("workspace");
         fs::write(
             root.path().join("package.json"),
@@ -17785,6 +19012,7 @@ mod tests {
         )
         .expect("captured index");
         let declarations = index.build_symbol_declarations().expect("directory");
+        let records = RecordObjects::of(&index.semantics);
         let mut held = 0;
         for file in index.files() {
             for position in 0..file.syntax().symbols().len() {
@@ -17796,19 +19024,18 @@ mod tests {
                     file.path().as_str(),
                 );
                 let assembled = index.assembled_symbol(matched).expect("readable symbol");
-                match index.held_record_object(
-                    &declarations.objects,
-                    &declarations.assembled,
-                    &provider,
-                ) {
-                    HeldRecordObject::Assembled(object) => {
+                match index.declared_record(&declarations.objects, &records, &provider) {
+                    DeclaredRecord::Identified(identity) => {
+                        let (identity, object) =
+                            declarations.object(identity).expect("the held object");
+                        let object = object.read(identity).as_ref().expect("readable object");
                         assert_eq!(object, &assembled, "{provider}");
                         held += 1;
                     }
-                    HeldRecordObject::Unidentified => {
+                    DeclaredRecord::Unidentified => {
                         assert!(assembled.identity().is_none(), "{provider}");
                     }
-                    HeldRecordObject::Unknown => panic!("{provider} has no held record"),
+                    DeclaredRecord::Unknown => panic!("{provider} has no held record"),
                 }
             }
         }
@@ -18329,6 +19556,96 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_folder_that_names_the_same_files_keeps_the_selection() {
+        let (directory, _) = two_file_workspace();
+        let root = directory.path().canonicalize().expect("workspace");
+        let source = root.join("src/lib.rs");
+        let ignore = root.join(".gitignore");
+        rift_history::fixture::init(&root);
+        fs::write(&ignore, "*.staged\n").expect("ignore policy");
+        fs::create_dir(root.join("src/inner")).expect("inner folder");
+        fs::write(root.join("src/inner/mod.rs"), "pub fn inner() {}\n").expect("inner source");
+        let folders = [root.clone(), root.join("src"), root.join("src/inner")];
+        advance_capture_clock(&root, &folders);
+        advance_capture_clock(&root, &[ignore, source.clone()]);
+        let (_, last) = captured_after(&root, &LastCapture::default());
+        if selection_needs_discovery(&root, &last) {
+            return;
+        }
+        let limits = WorkspaceIndexLimits::default();
+        let recaptured = |last: &LastCapture| {
+            last.recapture_selected_cancellable(&root, limits, empty_publication(), &|| false)
+                .expect("metadata capture")
+        };
+        let cold = || captured_after(&root, &LastCapture::default()).0;
+
+        for saved in [&source, &root.join("notes.txt")] {
+            let staged = saved.with_extension("staged");
+            fs::write(&staged, "pub fn renamed() {}\n").expect("staged save");
+            fs::rename(&staged, saved).expect("renamed save");
+            let (renamed, _) = recaptured(&last).expect("each folder names the same files");
+            assert_eq!(renamed, cold(), "{}", saved.display());
+        }
+        // A file no discovery takes changes the folder and not the selection.
+        fs::write(root.join("src/left.staged"), "").expect("ignored file");
+        let (ignored, next) = recaptured(&last).expect("an ignored file is not selected");
+        assert_eq!(ignored, cold());
+
+        let added = root.join("src/added.rs");
+        fs::write(&added, "pub fn added() {}\n").expect("added source");
+        assert!(recaptured(&next).is_none(), "a new file");
+        fs::remove_file(&added).expect("remove the new file");
+        assert!(recaptured(&next).is_some(), "the same files again");
+        fs::rename(&source, &added).expect("another name");
+        assert!(recaptured(&next).is_none(), "another name");
+        fs::rename(&added, &source).expect("the old name");
+        fs::create_dir(root.join("src/new")).expect("new folder");
+        assert!(recaptured(&next).is_none(), "a new folder");
+        fs::remove_dir(root.join("src/new")).expect("remove the new folder");
+        fs::write(root.join("src/.gitignore"), "lib.rs\n").expect("new ignore file");
+        assert!(recaptured(&next).is_none(), "a new ignore file");
+    }
+
+    /// The `.git` file of a linked worktree keeps the discovery out of its folder, so the
+    /// selection holds only while that file stays as it was observed.
+    #[test]
+    fn a_linked_worktree_keeps_the_selection_while_its_git_file_stays() {
+        let (directory, _) = two_file_workspace();
+        let root = directory.path().canonicalize().expect("workspace");
+        rift_history::fixture::init(&root);
+        rift_history::fixture::commit_all(&root, "introduce sources");
+        let folders = [root.clone(), root.join("src")];
+        advance_capture_clock(&root, &folders);
+        let (_, before) = captured_after(&root, &LastCapture::default());
+        if selection_needs_discovery(&root, &before) {
+            return;
+        }
+        let limits = WorkspaceIndexLimits::default();
+        let recaptured = |last: &LastCapture| {
+            last.recapture_selected_cancellable(&root, limits, empty_publication(), &|| false)
+                .expect("metadata capture")
+        };
+
+        let linked = root.join("linked");
+        let folder = linked.to_str().expect("the fixture path is UTF-8");
+        let arguments = ["worktree", "add", "-q", "--detach", folder, "HEAD"];
+        rift_history::fixture::git(&root, &arguments);
+        assert!(recaptured(&before).is_none(), "a `.git` file nobody saw");
+        let marker = linked.join(".git");
+        let source = linked.join("src/lib.rs");
+        advance_capture_clock(&root, &[root.clone(), marker.clone(), source]);
+        let found = ProjectPath::new("linked/src/lib.rs").expect("project path");
+        let (skipped, last) = captured_after(&root, &before);
+        assert!(skipped.get(&found).is_none(), "{skipped:?}");
+        assert!(recaptured(&last).is_some(), "the same `.git` file");
+
+        fs::remove_file(&marker).expect("remove the `.git` file");
+        assert!(recaptured(&last).is_none(), "the `.git` file is gone");
+        let (entered, _) = captured_after(&root, &last);
+        assert!(entered.get(&found).is_some(), "{entered:?}");
+    }
+
     fn completed_capture_seed(root: &Path) -> (WorkspaceIndex, LastCapture) {
         let limits = WorkspaceIndexLimits::default();
         let visibility = SourceVisibility::default();
@@ -18630,7 +19947,7 @@ mod tests {
     }
 
     /// Waits until a filesystem marker has newer modification and status-change times than
-    /// every path, so the next capture can prove unchanged digests safe to reuse.
+    /// every path, so the next capture can prove unchanged file keys safe to reuse.
     fn advance_capture_clock(root: &Path, paths: &[PathBuf]) {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
@@ -18943,7 +20260,7 @@ mod tests {
     }
 
     #[test]
-    fn test_capture_of_an_unchanged_tree_preserves_fingerprint() {
+    fn test_capture_of_an_unchanged_tree_equals_the_one_before() {
         let (directory, _) = two_file_workspace();
         let root = directory.path();
         let (first, last) = captured_after(root, &LastCapture::default());
@@ -19137,7 +20454,7 @@ mod tests {
     }
 
     /// A capture record prints how many paths it holds and how many it read, never the
-    /// paths or their digests.
+    /// paths or their file keys.
     #[test]
     fn test_a_capture_record_prints_its_counts() {
         let (directory, _) = two_file_workspace();
@@ -19185,56 +20502,72 @@ mod tests {
         );
     }
 
-    /// A request-time capture refuses a directory the process cannot read, naming it, as
-    /// the build does.
+    /// A file and a folder closed when the index was built are no change to a capture that
+    /// meets them closed, and both are named once they open.
     #[cfg(unix)]
     #[test]
-    fn test_capture_refuses_a_directory_the_process_cannot_read() {
+    fn test_capture_agrees_with_an_index_over_entries_the_process_cannot_read() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let (directory, _) = two_file_workspace();
-        let root = fs::canonicalize(directory.path()).expect("canonical root");
-        let locked = root.join("locked");
-        fs::create_dir(&locked).expect("locked directory");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("remove read");
-        let outcome = captured_files_with_languages(
-            &root,
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-            &LastCapture::default(),
-        );
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore read");
-        let error = outcome.expect_err("an unreadable directory fails the walk");
-        assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&error), Some(locked.clone()));
+        for mode in [0o000, 0o444] {
+            let (directory, _) = two_file_workspace();
+            let root = fs::canonicalize(directory.path()).expect("canonical root");
+            let (locked, sealed) = (root.join("locked"), root.join("sealed.rs"));
+            fs::create_dir(&locked).expect("locked directory");
+            fs::write(locked.join("inner.rs"), "pub fn inner() {}\n").expect("inner source");
+            fs::write(&sealed, "pub fn sealed() {}\n").expect("sealed source");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("close folder");
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("close file");
+            let index = indexed(&root, &TextFileInclusion::default());
+            let (closed, last) = captured_against(&root, &index, &LastCapture::default());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("open folder");
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644)).expect("open file");
+            let (open, _) = captured_against(&root, &index, &last);
+
+            assert!(closed.is_current(), "{mode:o}: {closed:?}");
+            for path in ["locked/inner.rs", "sealed.rs"] {
+                assert_eq!(
+                    open.get(&project(path)),
+                    Some(PathChange::Added),
+                    "{mode:o}: {path}"
+                );
+            }
+        }
     }
 
-    /// A request-time capture refuses a file the process cannot read, naming it, as the
-    /// build does.
+    /// Files the index holds that the process can read no more are changes, and no other
+    /// file is.
     #[cfg(unix)]
     #[test]
-    fn test_capture_refuses_a_file_the_process_cannot_read() {
+    fn test_capture_names_held_files_the_process_can_no_longer_read() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let (directory, _) = two_file_workspace();
-        let root = fs::canonicalize(directory.path()).expect("canonical root");
-        let sealed = root.join("sealed.txt");
-        fs::write(&sealed, "sealed\n").expect("sealed file");
-        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("remove read");
-        let outcome = captured_files_with_languages(
-            &root,
-            WorkspaceIndexLimits::default(),
-            &SourceVisibility::default(),
-            &TextFileInclusion::default(),
-            &LanguageFileSelections::default(),
-            &LastCapture::default(),
-        );
-        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644)).expect("restore read");
-        let error = outcome.expect_err("a read this process cannot make fails the capture");
-        assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&error), Some(sealed.clone()));
+        for mode in [0o000, 0o444] {
+            let (directory, _) = two_file_workspace();
+            let root = fs::canonicalize(directory.path()).expect("canonical root");
+            let (locked, sealed) = (root.join("locked"), root.join("sealed.rs"));
+            fs::create_dir(&locked).expect("locked directory");
+            fs::write(locked.join("inner.rs"), "pub fn inner() {}\n").expect("inner source");
+            fs::write(&sealed, "pub fn sealed() {}\n").expect("sealed source");
+            let index = indexed(&root, &TextFileInclusion::default());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).expect("close folder");
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("close file");
+            let (capture, _) = captured_against(&root, &index, &LastCapture::default());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("open folder");
+            fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644)).expect("open file");
+
+            assert_eq!(
+                capture.get(&project("locked/inner.rs")),
+                Some(PathChange::Removed),
+                "{mode:o}"
+            );
+            assert_eq!(
+                capture.get(&project("sealed.rs")),
+                Some(PathChange::Modified),
+                "{mode:o}"
+            );
+            assert_eq!(capture.changes().len(), 2, "{mode:o}: {capture:?}");
+        }
     }
 
     /// An indexed capture never opens a file no language or text rule selects. A visible
@@ -19422,26 +20755,31 @@ mod tests {
         }
     }
 
+    /// A walk passes over an entry it has no permission to read, and refuses when that is
+    /// the root itself.
     #[test]
-    fn test_walk_refuses_a_permission_error_for_an_existing_entry() {
+    fn test_walk_passes_over_a_permission_error_below_the_root_only() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
         let path = root.join("kept.rs");
         fs::write(&path, "pub fn kept() {}\n").expect("source");
-        let error = ignore::Error::WithPath {
-            path: path.clone(),
+        let denied = |path: &Path| ignore::Error::WithPath {
+            path: path.to_path_buf(),
             err: Box::new(ignore::Error::Io(std::io::Error::from(
                 std::io::ErrorKind::PermissionDenied,
             ))),
         };
-        let error = super::walked_entry(root, Err(error)).expect_err("existing entry refuses");
+        assert_eq!(
+            super::denied_below(root, &denied(&path)),
+            Some(path.clone())
+        );
+        let entry = super::walked_entry(root, Err(denied(&path))).expect("the walk goes on");
+        assert!(entry.is_none());
+
+        assert_eq!(super::denied_below(root, &denied(root)), None);
+        let error = super::walked_entry(root, Err(denied(root))).expect_err("a closed root");
         assert_eq!(error.slug(), errors::index::workspace_filesystem::SLUG);
-        assert_eq!(error_path(&error), Some(path));
-        let source = std::error::Error::source(&error)
-            .and_then(|source| source.downcast_ref::<ignore::Error>())
-            .and_then(ignore::Error::io_error)
-            .expect("original walk error");
-        assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error_path(&error).as_deref(), Some(root));
     }
 
     #[test]
@@ -19983,9 +21321,9 @@ mod tests {
     }
 
     /// A lockfile the default list names is parsed by no provider and holds no text row,
-    /// yet its digests stay recorded, so a capture of the tree agrees with the index.
+    /// yet its file key stays recorded, so a capture of the tree agrees with the index.
     #[test]
-    fn test_lockfiles_leave_search_and_keep_their_digests() {
+    fn test_lockfiles_leave_search_and_keep_their_file_keys() {
         let directory = lockfile_workspace();
         let root = directory.path();
         let index = indexed(root, &TextFileInclusion::default());
@@ -20398,11 +21736,6 @@ mod tests {
             .discover(&SourceVisibility::default(), &|| false)
             .expect("selected paths");
         assert_eq!(total, 9);
-        assert_eq!(
-            preparation.next_checkpoint(),
-            Some(total),
-            "an overlay preparation publishes once"
-        );
         let seeded = preparation
             .advance_to(total, &|| false)
             .expect("seeded publication");
@@ -20484,6 +21817,61 @@ mod tests {
         };
         let cold = indexed(&second, &TextFileInclusion::default());
         assert_eq!(rows(&next), rows(&cold));
+    }
+
+    /// An edit of a linked worktree's overlay takes over the recorded passes of the build
+    /// before it for the other files the overlay holds, and states the uses a cold build
+    /// states. Over another base it resolves them once more.
+    #[cfg(unix)]
+    #[test]
+    fn test_an_edit_of_an_overlay_keeps_the_resolved_files_of_the_build_before_it() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let base = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        // One more file differs. With a third one the tree would be built whole.
+        fs::write(linked.join("c.rs"), "pub fn c() {\n    crate::a::a();\n}\n")
+            .expect("changed source");
+        let first = seeded_publication(&linked, &base);
+        fs::write(
+            linked.join("b.rs"),
+            "pub fn b() {\n    crate::a::a();\n}\npub fn added() {}\n",
+        )
+        .expect("edited source");
+        let changes = resolved(&first, &linked, &["b.rs"]);
+        let next = first.rebuilt(&changes).expect("the rebuild must land");
+        let rows = |index: &WorkspaceIndex| {
+            let mut rows = index
+                .static_uses()
+                .map(|used| format!("{used:?}"))
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        let edges = |index: &WorkspaceIndex| {
+            Arc::clone(
+                index
+                    .resolved_edges()
+                    .expect("an overlay resolves its edges"),
+            )
+        };
+        let shares = |next: &WorkspaceIndex, first: &WorkspaceIndex, name: &str| {
+            let path = ProjectPath::new(name).expect("source path");
+            edges(next).shares_static_pass_with(&edges(first), &path)
+        };
+        assert!(
+            shares(&next, &first, "c.rs"),
+            "a file the edit does not concern is not resolved again"
+        );
+        assert!(!shares(&next, &first, "b.rs"), "the edited file is");
+        let cold = indexed(&linked, &TextFileInclusion::default());
+        assert_eq!(rows(&next), rows(&cold));
+
+        let other_base = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let beside = seeded_publication(&linked, &other_base);
+        assert!(
+            !shares(&beside, &next, "c.rs"),
+            "another base proves nothing"
+        );
+        assert_eq!(rows(&beside), rows(&cold));
     }
 
     /// The complete preparation of a linked worktree's overlay still owns the selection it
@@ -20895,72 +22283,138 @@ mod tests {
         );
     }
 
-    /// Racy checkout files are parsed under their captured stat identities, while a cold
-    /// build of the same checkout publishes the same facts.
+    /// The files [`main_and_linked_checkouts`] commits and its worktree leaves as they were.
+    const EQUAL_FILES: [&str; 8] = [
+        "Cargo.lock",
+        "README.md",
+        "a.rs",
+        "c.rs",
+        "d.rs",
+        "e.rs",
+        "lib.rs",
+        "notes.rst",
+    ];
+
+    /// Moves the modification time of the file at `path` to `time`.
+    fn set_modified(path: &Path, time: std::time::SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("fixture handle")
+            .set_modified(time)
+            .expect("modification time");
+    }
+
+    /// `overlay`, of the worktree at `linked`, lies over `base` and holds `b.rs` alone. It
+    /// shares every other file by its text, under a read that Git proves no blob for. The
+    /// lockfile keeps the key of this checkout's own read.
+    fn assert_shares_equal_texts(
+        overlay: &WorkspaceIndex,
+        base: &WorkspaceIndex,
+        linked: &Path,
+        case: &str,
+    ) {
+        assert_facts_as_cold(overlay, linked, case);
+        assert!(overlay.base().is_some(), "{case}");
+        let own = overlay.files.own().keys().map(ProjectPath::as_str);
+        assert_eq!(own.collect::<Vec<_>>(), ["b.rs"], "{case}");
+        assert_eq!(parsed_apart_from(overlay, base), ["b.rs"], "{case}");
+        for name in EQUAL_FILES {
+            let path = ProjectPath::new(name).expect("fixture path");
+            let read = overlay
+                .held_record(&path)
+                .and_then(|record| record.read.copied())
+                .expect("the read of this checkout");
+            let metadata = fs::metadata(linked.join(name)).expect("metadata");
+            assert_eq!(
+                read.identity,
+                FileIdentity::Stat(FileStat::of(&metadata)),
+                "Git proves no blob for {name}: {case}"
+            );
+            assert_eq!(
+                overlay.file_key(&path) == base.file_key(&path),
+                name != "Cargo.lock",
+                "{name}: {case}"
+            );
+        }
+    }
+
+    /// A file newer than the index Git wrote has no stat that proves its blob.
     #[test]
-    fn test_an_overlay_preparation_parses_files_without_a_proven_blob_identity() {
-        use rift_history::fixture::{commit_all, git, init};
-
-        let first = tempfile::tempdir().expect("first checkout");
-        let parent = tempfile::tempdir().expect("linked checkout parent");
-        let second = parent.path().join("linked");
-        init(first.path());
-        let files = [
-            ("lib.rs", "pub mod kept;\npub fn entry() {}\n"),
-            ("kept.rs", "pub fn kept() {}\n"),
-            ("README.md", "# Kept\n"),
-        ];
-        for (path, text) in files {
-            fs::write(first.path().join(path), text).expect("fixture file");
+    fn test_an_overlay_preparation_shares_equal_texts_without_a_proven_blob_identity() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        for name in EQUAL_FILES {
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            set_modified(&linked.join(name), later);
         }
-        commit_all(first.path(), "add sources");
-        git(
-            first.path(),
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                second.to_str().expect("temporary path is UTF-8"),
-                "HEAD",
-            ],
-        );
-        fs::write(
-            second.join("lib.rs"),
-            "pub mod kept;\npub fn entry() {\n    kept::kept();\n}\n",
-        )
-        .expect("edited source");
-        // Newer than the index Git wrote, no file's stat proves its blob.
-        for (path, _) in files {
-            fs::File::options()
-                .write(true)
-                .open(second.join(path))
-                .expect("fixture handle")
-                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
-                .expect("a modification time after the index file's");
-        }
-        let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
-        let seeded = seeded_publication(&second, &peer);
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
 
-        assert_publishes_as_cold(&seeded, &second, "laid over a base by captured stat");
-        let kept = project("kept.rs");
-        assert_ne!(
-            seeded.file_key(&kept),
-            peer.file_key(&kept),
-            "a racy working-tree capture has its own stat identity"
-        );
-        assert!(matches!(
-            seeded
-                .text_file(&kept)
-                .and_then(TextSourceFile::read_record),
-            Some(ReadRecord {
-                identity: FileIdentity::Stat(_),
-                proven: false,
-                ..
-            })
-        ));
-        let parsed = parsed_apart_from(&seeded, &peer);
-        assert_eq!(parsed, ["README.md", "kept.rs", "lib.rs"]);
+        assert_shares_equal_texts(&seeded, &peer, &linked, "files newer than the index");
+    }
+
+    /// Git writes the files and the index of a new worktree within a second. Where only
+    /// whole seconds count, as on Windows or for a worktree on another device than the
+    /// repository, no stat then proves a blob.
+    #[test]
+    fn test_an_overlay_preparation_of_a_new_worktree_shares_its_files_in_whole_seconds() {
+        use rift_history::fixture::git;
+
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        git(main.path(), &["config", "core.checkStat", "minimal"]);
+        let second = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for name in EQUAL_FILES {
+            set_modified(&linked.join(name), second);
+            git(&linked, &["add", name]);
+        }
+        let index = main.path().join(".git/worktrees/linked/index");
+        set_modified(&index, second + std::time::Duration::from_millis(400));
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+
+        assert_shares_equal_texts(&seeded, &peer, &linked, "a new worktree in whole seconds");
+    }
+
+    /// A copy, as `cp -R` makes one, has another stat than the file Git wrote.
+    #[test]
+    fn test_an_overlay_preparation_shares_copied_files() {
+        let (main, parent, linked) = main_and_linked_checkouts();
+        for name in EQUAL_FILES {
+            let copy = parent.path().join("copy");
+            fs::copy(linked.join(name), &copy).expect("copied file");
+            fs::rename(&copy, linked.join(name)).expect("copy in place of the file");
+            let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            set_modified(&linked.join(name), earlier);
+        }
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+
+        assert_shares_equal_texts(&seeded, &peer, &linked, "copied files");
+    }
+
+    /// A whole index of the worktree shares the same files once it is laid over the base.
+    #[test]
+    fn test_a_whole_index_rebased_onto_the_main_checkout_shares_files_written_again() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        for name in EQUAL_FILES {
+            let text = fs::read(linked.join(name)).expect("text");
+            fs::write(linked.join(name), text).expect("the same text");
+            let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            set_modified(&linked.join(name), earlier);
+        }
+        let whole = indexed(&linked, &TextFileInclusion::default());
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+
+        let rebased = whole
+            .rebased_cancellable(
+                &WorkspaceBase::new(None, Arc::clone(&peer)),
+                &SourceVisibility::default(),
+                &|| false,
+            )
+            .expect("the rebase must land")
+            .expect("the base was derived under the same inputs");
+
+        assert_shares_equal_texts(&rebased, &peer, &linked, "files written again");
     }
 
     /// A main checkout of six committed Rust sources, a page, a text file no provider
@@ -21250,11 +22704,60 @@ mod tests {
         assert_eq!(seeded.warnings(), [refused]);
     }
 
-    /// A source a syntax bound leaves out, unchanged, keeps its file key, record and
+    /// A worktree whose edit takes a file over a syntax bound, or back under it, holds the
+    /// file as a cold build does, and so does the edit that undoes it.
+    #[cfg(unix)]
+    #[test]
+    fn test_an_overlay_holds_a_file_past_a_syntax_bound_as_text_and_parses_it_below_it() {
+        /// Files the edit does not reach: a tree with more than half of its files to
+        /// resolve again is built whole.
+        const OTHERS: [&str; 8] = [
+            "a.py", "b.py", "c.py", "d.py", "e.py", "f.py", "g.py", "h.py",
+        ];
+        let shallow = "pub fn deep() -> i32 { 1 }\n".to_owned();
+        let deep = deep_source();
+        let path = project("deep.rs");
+        for (before, after) in [(&shallow, &deep), (&deep, &shallow)] {
+            let mut files = vec![
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"held\"\nversion = \"0.1.0\"\n[lib]\npath = \"lib.rs\"\n",
+                ),
+                (
+                    "lib.rs",
+                    "pub mod deep;\npub fn entry() -> i32 {\n    deep::deep()\n}\n",
+                ),
+                ("deep.rs", before.as_str()),
+            ];
+            files.extend(OTHERS.map(|name| (name, "def kept():\n    pass\n")));
+            let (first, _parent, second) = settled_linked_checkout(&files);
+            fs::write(second.join("deep.rs"), after).expect("edited source");
+            let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
+            let seeded = seeded_publication(&second, &peer);
+            let assert_held = |index: &WorkspaceIndex, text: &String, case: &str| {
+                assert_eq!(index.file(&path).is_some(), text == &shallow, "{case}");
+                assert_eq!(
+                    index.text_file(&path).map(TextSourceFile::content),
+                    Some(text.as_str()),
+                    "{case}"
+                );
+                assert_facts_as_cold(index, &second, case);
+            };
+            assert!(seeded.shadows(&path), "the worktree holds its own file");
+            assert_held(&seeded, after, "the worktree's edit");
+
+            fs::write(second.join("deep.rs"), before).expect("undone edit");
+            let changes = resolved(&seeded, &second, &["deep.rs"]);
+            let undone = seeded.rebuilt(&changes).expect("the edit must rebuild");
+            assert_held(&undone, before, "the undone edit");
+        }
+    }
+
+    /// A source past a syntax bound, unchanged, keeps its text, file key, record and
     /// warning, as it does in a cold build, though the worktree changed another file.
     #[cfg(unix)]
     #[test]
-    fn test_an_overlay_keeps_the_records_of_an_unchanged_file_a_syntax_bound_left_out() {
+    fn test_an_overlay_keeps_the_records_of_an_unchanged_file_past_a_syntax_bound() {
         let large = "pub fn large() {}\n".repeat(80);
         let (first, _parent, second) = settled_linked_checkout(&[
             ("lib.rs", "pub mod large;\npub fn entry() {}\n"),
@@ -21279,8 +22782,8 @@ mod tests {
         let peer = Arc::new(build(first.path()));
         let omitted = project("large.rs");
         assert!(
-            peer.left_out.contains_key(&omitted),
-            "the bound leaves it out"
+            peer.file(&omitted).is_none() && peer.text_file(&omitted).is_some(),
+            "the bound leaves it its text alone"
         );
         let mut preparation = WorkspaceIndexPreparation::new(
             &second,
@@ -21304,9 +22807,162 @@ mod tests {
         assert!(seeded.file_key(&omitted).is_some());
         assert_eq!(seeded.record(&omitted), cold.record(&omitted));
         assert_eq!(
-            seeded.left_out.keys().collect::<Vec<_>>(),
-            cold.left_out.keys().collect::<Vec<_>>()
+            seeded.text_file(&omitted).map(TextSourceFile::content),
+            Some(large.as_str())
         );
+    }
+
+    /// Moves the files the worktree at `linked` left as they were past the index Git wrote and
+    /// past every boundary of a read, so that no stat proves one. Answers the time they have.
+    fn leave_unproven(linked: &Path) -> std::time::SystemTime {
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        for name in EQUAL_FILES {
+            set_modified(&linked.join(name), later);
+        }
+        later
+    }
+
+    /// The first build shares files no stat proves by their text, and so does every whole scan
+    /// after it.
+    #[test]
+    fn test_a_whole_scan_of_an_overlay_shares_equal_texts_without_a_proven_blob_identity() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        leave_unproven(&linked);
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let mut overlay = seeded_publication(&linked, &peer);
+
+        for case in ["the first whole scan", "the second whole scan"] {
+            overlay = overlay
+                .rescanned(&SourceVisibility::default())
+                .expect("whole scan");
+            assert_shares_equal_texts(&overlay, &peer, &linked, case);
+            let held = overlay.base().expect("the scan is an overlay");
+            assert!(Arc::ptr_eq(held.index(), &peer), "{case}");
+        }
+    }
+
+    /// An edited main checkout lies over its own earlier index. A switch to a branch and back
+    /// writes its files again, and a whole scan then keeps the parse of those with equal text.
+    #[test]
+    fn test_a_whole_scan_of_an_edited_main_checkout_shares_files_written_again() {
+        let (main, _parent, _linked) = main_and_linked_checkouts();
+        let root = main.path();
+        let whole = Arc::new(indexed(root, &TextFileInclusion::default()));
+        fs::write(root.join("b.rs"), "pub fn b() {}\npub fn added() {}\n").expect("edited source");
+        let changes = resolved(&whole, root, &["b.rs"]);
+        let edited = whole
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit must land");
+        for name in EQUAL_FILES {
+            let text = fs::read(root.join(name)).expect("text");
+            fs::write(root.join(name), text).expect("the same text");
+            let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            set_modified(&root.join(name), earlier);
+        }
+
+        let scanned = edited
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        assert_shares_equal_texts(&scanned, &whole, root, "an edited main checkout");
+        let held = scanned.base().expect("the scan is an overlay");
+        assert!(Arc::ptr_eq(held.index(), &whole), "of its earlier index");
+    }
+
+    /// A whole scan takes nothing from the base that the worktree changed: neither a file
+    /// written again in the same length under the same modification time, nor one it removed.
+    #[test]
+    fn test_a_whole_scan_of_an_overlay_takes_no_changed_file_from_its_base() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let later = leave_unproven(&linked);
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+        let (rewritten, removed, added) = (project("d.rs"), project("e.rs"), project("f.rs"));
+        assert_eq!(seeded.file_key(&rewritten), peer.file_key(&rewritten));
+        fs::write(linked.join("d.rs"), "pub fn x() {}\n").expect("rewritten source");
+        set_modified(&linked.join("d.rs"), later);
+        fs::remove_file(linked.join("e.rs")).expect("removed source");
+        fs::write(linked.join("f.rs"), "pub fn f() {}\n").expect("added source");
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        let text = |path| scanned.text_file(path).map(TextSourceFile::content);
+        assert_eq!(text(&rewritten), Some("pub fn x() {}\n"));
+        assert_ne!(scanned.file_key(&rewritten), peer.file_key(&rewritten));
+        assert_eq!(text(&removed), None);
+        assert_eq!(text(&added), Some("pub fn f() {}\n"));
+        assert_facts_as_cold(&scanned, &linked, "a whole scan of a changed worktree");
+    }
+
+    /// A file written after a whole scan took its bytes counts as the base's for that scan
+    /// alone: the read proves nothing, so the next look at the file finds the write.
+    #[test]
+    fn test_a_file_written_while_a_whole_scan_reads_it_is_found_changed_after_it() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let later = leave_unproven(&linked);
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+        let path = project("a.rs");
+        let written = linked.join("a.rs");
+        crate::capture::on_catalog_read(
+            &linked.join("a.rs"),
+            Box::new(move || {
+                fs::write(&written, "pub fn z() {}\n").expect("write under the read");
+                set_modified(&written, later);
+            }),
+        );
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        assert_eq!(
+            scanned.text_file(&path).map(TextSourceFile::content),
+            Some("pub fn a() {}\n"),
+            "the scan read the file before the write"
+        );
+        assert!(!resolved(&scanned, &linked, &["a.rs"]).is_empty());
+        let next = scanned
+            .rescanned(&SourceVisibility::default())
+            .expect("the scan after the write");
+        assert_eq!(
+            next.text_file(&path).map(TextSourceFile::content),
+            Some("pub fn z() {}\n")
+        );
+        assert_facts_as_cold(&next, &linked, "a whole scan after a write under a read");
+    }
+
+    /// A file written again with the same text while a whole scan runs keeps the key of the
+    /// base under a read that proves nothing. A comparison with the publication before the
+    /// scan found it changed, which says nothing of the scan's own read.
+    #[test]
+    fn test_a_file_touched_during_a_whole_scan_is_unchanged_for_the_next_comparison() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+        let notes = linked.join("notes.rst");
+        let touched = notes.clone();
+        // A scan reads its sources before its other text files.
+        crate::capture::on_catalog_read(
+            &linked.join("a.rs"),
+            Box::new(move || fs::write(&touched, "Kept notes.\n").expect("the same text")),
+        );
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        advance_capture_clock(&linked, std::slice::from_ref(&notes));
+        let (before, last) = captured_against(&linked, &seeded, &LastCapture::default());
+        assert_eq!(
+            before.get(&project("notes.rst")),
+            Some(PathChange::Modified),
+            "the publication before the scan read another stat"
+        );
+        let (after, _) = captured_against(&linked, &scanned, &last);
+        assert!(after.is_current(), "{after:?}");
     }
 
     /// A whole scan of an overlay that gained a file stays an overlay of its base: it
@@ -21344,6 +23000,10 @@ mod tests {
     #[test]
     fn test_a_whole_scan_of_an_overlay_keeps_the_files_taken_from_its_base() {
         let (main, _parent, linked) = main_and_linked_checkouts();
+        // The edited file is newer than both reads of it, so neither proves it by its stat,
+        // however long the build between them takes.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        set_modified(&linked.join("b.rs"), later);
         let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
         let seeded = seeded_publication(&linked, &peer);
 
@@ -21471,6 +23131,49 @@ mod tests {
         );
         assert_publishes_as_cold(&next, root, case);
         next
+    }
+
+    /// Trees are made ahead for the large Rust sources alone. The first edit of one with such a
+    /// tree is parsed through it, and publishes what a cold index holds.
+    #[test]
+    fn the_first_edit_of_a_large_source_is_parsed_through_the_tree_made_ahead() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let root = directory.path();
+        let line = "// A long line of light, seen from the shore.\n";
+        let text = |bytes: usize| line.repeat(bytes / line.len() + 1) + "pub fn beacon() {}\n";
+        for (name, bytes) in [
+            ("large.rs", HELD_FILE_BYTES_MIN),
+            ("larger.rs", 2 * HELD_FILE_BYTES_MIN),
+            ("small.rs", 1),
+            ("huge.rs", HELD_AHEAD_FILE_BYTES_MAX),
+        ] {
+            fs::write(root.join(name), text(bytes)).expect("source");
+        }
+        let python = line
+            .replace("//", "#")
+            .repeat(2 * HELD_FILE_BYTES_MIN / line.len());
+        fs::write(root.join("large.py"), python).expect("source");
+        let published = indexed(root, &TextFileInclusion::default());
+        let large = published.large_sources();
+        assert_eq!(large, [project("larger.rs"), project("large.rs")]);
+
+        assert!(published.hold_ahead(&large[0]));
+        assert!(!published.hold_ahead(&large[0]), "one tree per file");
+        assert!(!published.hold_ahead(&project("absent.rs")));
+        for (path, bytes) in large
+            .iter()
+            .zip([2 * HELD_FILE_BYTES_MIN, HELD_FILE_BYTES_MIN])
+        {
+            let edited = text(bytes) + "pub fn lantern() {}\n";
+            fs::write(root.join(path.as_str()), edited).expect("edited source");
+        }
+        published_after(&published, root, "the first edits of large sources");
+        let through_a_tree = &published.content_cache.edits_through_a_tree;
+        assert_eq!(
+            through_a_tree.load(Ordering::Relaxed),
+            1,
+            "one of the two edited files had a tree"
+        );
     }
 
     /// A publication that read other bytes under a file's current stat, as a same-length
@@ -21937,9 +23640,9 @@ mod source_policy_depth_tests {
     #[test]
     fn excluded_directories_do_not_reach_capture_depth() {
         let directory = excluded_tree();
-        let digests = captured_files(directory.path(), shallow_limits(), &excluding_build(false))
+        let captured = captured_files(directory.path(), shallow_limits(), &excluding_build(false))
             .expect("excluded directories stay outside capture");
-        assert_eq!(digests.changes().len(), 1);
+        assert_eq!(captured.changes().len(), 1);
     }
 
     #[test]

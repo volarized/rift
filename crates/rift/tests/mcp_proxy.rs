@@ -32,6 +32,8 @@
 #[cfg(unix)]
 #[path = "mcp_proxy/dependency_query.rs"]
 mod dependency_query;
+#[path = "mcp_proxy/project_folders.rs"]
+mod project_folders;
 #[path = "mcp_proxy/project_profiles.rs"]
 mod project_profiles;
 use crate::global_api;
@@ -67,8 +69,8 @@ use harness::{
     resource_json, run_rift, rust_engine_workspace, tool_failure, within, workspace,
 };
 use rift_mcp::{
-    BuildCheckout, ElectionGuard, PRESENCE_POLL_INTERVAL, START_WAIT_MAX, ServerPresence, claim,
-    probe,
+    BuildCheckout, ElectionGuard, PRESENCE_POLL_INTERVAL, START_POLL_ATTEMPT_COUNT, START_WAIT_MAX,
+    ServerPresence, claim, probe,
 };
 use rift_protocol::configuration::WorkspaceConfiguration;
 use rift_protocol::error as wire;
@@ -626,7 +628,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         "all proxies adopt one repository process"
     );
     let changed = fs::read_to_string(main.path().join("rift.toml"))?
-        .replace("[server]\n", "[server]\nnum_workers = 2\n");
+        .replace("[server]\n", "[server]\nworkspaces = 5\n");
     fs::write(main.path().join("rift.toml"), &changed)?;
     let pinned = harness::in_worktree(
         &roots[3],
@@ -651,7 +653,7 @@ async fn repository_foreground_routes_four_linked_workspaces_and_restarts_change
         fs::write(root.join("rift.toml"), &changed)?;
     }
     let (mut reopened, serving) = repository_foreground(&roots[1], &state_directory).await?;
-    assert_eq!(serving.server.num_workers, 2);
+    assert_eq!(serving.server.workspaces, 5);
     stop_repository_foreground(&roots[1], &mut reopened).await?;
     failure_window.passed();
     Ok(())
@@ -1269,6 +1271,68 @@ async fn assert_proxy_texts(
     Ok(())
 }
 
+/// `page` applies to every symbol of an `edges` list: a symbol with fewer pages answers empty
+/// lists with its totals, and the others answer their page.
+#[tokio::test]
+async fn an_edges_list_answers_a_page_that_one_symbol_does_not_have() -> TestResult {
+    let directory = laid_out_workspace(
+        &[
+            (
+                "flow.mjs",
+                "export function entry() { finish(); }\nexport function again() { finish(); }\nfunction finish() {}\n",
+            ),
+            ("other.mjs", "export function other() {}\n"),
+        ],
+        "",
+    )?;
+    let root = directory.path();
+    let _cleanup = StopOnDrop::new(root);
+    let failure_window = FailureWindow::begin(root);
+    let client = proxy_client(root).await?;
+    await_workspace_ready(&client).await?;
+    workspace_client::captured_seed(&client, "entry", "flow.mjs").await?;
+    workspace_client::captured_seed(&client, "other", "other.mjs").await?;
+    let request = |page: u64| {
+        json!({
+            "symbol": [
+                "rift://symbol/javascript/flow#finish",
+                "rift://symbol/javascript/other#other",
+            ],
+            "direction": "in", "max_results": 1, "page": page,
+        })
+    };
+    let first = proxied_call(&client, "edges", &request(1)).await?;
+    let pages = |answer: &serde_json::Value, index: usize| {
+        answer["symbols"][index]["pages"]
+            .as_u64()
+            .ok_or_else(|| format!("the answer counts its pages: {answer}"))
+    };
+    let (long, short) = (pages(&first, 0)?, pages(&first, 1)?);
+    assert!(long > short, "{first}");
+    for page in [short + 1, long + 1] {
+        let answer = proxied_call(&client, "edges", &request(page)).await?;
+        for (index, last) in [long, short].into_iter().enumerate() {
+            let entry = &answer["symbols"][index];
+            assert_eq!(entry["page"], page, "{answer}");
+            assert_eq!(entry["pages"], last, "{answer}");
+            let incoming = &entry["edges"]["in"];
+            assert_eq!(
+                incoming["total"], first["symbols"][index]["edges"]["in"]["total"],
+                "{answer}"
+            );
+            assert_eq!(
+                incoming["items"].as_array().map(Vec::len),
+                Some(usize::from(page <= last)),
+                "{answer}"
+            );
+            assert_eq!(incoming.get("first").is_some(), page <= last, "{answer}");
+        }
+    }
+    client.cancel().await?;
+    failure_window.passed();
+    Ok(())
+}
+
 /// A failing tool call completes as an error result through both proxies: `is_error`, one
 /// text block, the same text in both, and no structured content, which the `text` proxy
 /// has none to strip. Invalid arguments, a missing endpoint, a source outside its symbol,
@@ -1380,6 +1444,58 @@ async fn proxy_session_reconnects_after_a_server_restart() -> TestResult {
         second.pid, first.pid,
         "the same session must be served by a freshly elected process"
     );
+    client.cancel().await?;
+    failure_window.passed();
+    Ok(())
+}
+
+/// Edits of a startup setting in `rift.toml` replace the server, once while the session is
+/// silent and once more while its calls run: each call is answered.
+#[tokio::test]
+async fn proxy_session_answers_while_settings_edits_replace_the_server() -> TestResult {
+    let directory = workspace()?;
+    let root = fs::canonicalize(directory.path())?;
+    fixture_git(&root, &["init", "-q"])?;
+    fixture_git(&root, &["add", "lib.rs", "rift.toml"])?;
+    fixture_git(
+        &root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "add sources"],
+    )?;
+    let _cleanup = StopOnDrop::new(&root);
+    let failure_window = FailureWindow::begin(&root);
+    let file = root.join("rift.toml");
+    let original = fs::read_to_string(&file)?;
+    let edit = |workers: u32| {
+        let table = format!("[server]\nnum_workers = {workers}\n");
+        fs::write(&file, original.replacen("[server]\n", &table, 1))
+    };
+    let replacement = |pid: u32| move |lock: ServerLock| (lock.pid != pid).then_some(lock.pid);
+
+    let client = proxy_client(&root).await?;
+    assert_beacon(&beacon_lookup(&client).await?);
+    let first = serving_document(&root).ok_or("the first server must serve")?;
+    edit(5)?;
+    let second = wait_for(
+        START_POLL_ATTEMPT_COUNT,
+        "the edit to replace the server",
+        || serving_document(&root).and_then(replacement(first.pid)),
+    )
+    .await?;
+
+    edit(6)?;
+    let calls = async {
+        loop {
+            assert_beacon(&beacon_lookup(&client).await?);
+            if serving_document(&root)
+                .and_then(replacement(second))
+                .is_some()
+            {
+                return TestResult::Ok(());
+            }
+        }
+    };
+    within("calls through the second replacement", calls).await??;
+
     client.cancel().await?;
     failure_window.passed();
     Ok(())

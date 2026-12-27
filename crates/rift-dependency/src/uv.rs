@@ -10,6 +10,8 @@ pub use environment::{
 
 use serde::Deserialize;
 
+pub(crate) use context::{Manifest, parse_manifest};
+
 use crate::context::ContextAnswer;
 use crate::manifest::StaticFileFailure;
 use crate::resolver::{ContextRequest, DependencyResolver, ResolverName, StaticInputs};
@@ -17,9 +19,9 @@ use crate::resolver::{ContextRequest, DependencyResolver, ResolverName, StaticIn
 /// The package namespace every uv dependency entry belongs to.
 const PYPI_MANAGER: &str = "pypi";
 /// The manifest file name this resolver claims.
-const UV_MANIFEST_FILE_NAME: &str = "pyproject.toml";
+pub(crate) const UV_MANIFEST_FILE_NAME: &str = "pyproject.toml";
 /// The lockfile uv keeps beside a workspace root manifest.
-const UV_LOCK_FILE_NAME: &str = "uv.lock";
+pub(crate) const UV_LOCK_FILE_NAME: &str = "uv.lock";
 /// The characters PEP 503 folds into one `-` when normalizing a distribution name.
 const NAME_SEPARATORS: [char; 3] = ['-', '_', '.'];
 /// The separator a normalized distribution name keeps.
@@ -60,7 +62,7 @@ impl DependencyResolver for UvResolver {
 }
 
 /// Parses `uv.lock` bytes, naming the parser's message when they are not its document.
-fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
+pub(crate) fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
     toml::from_slice(bytes).map_err(|error| {
         StaticFileFailure::unparsable(UV_LOCK_FILE_NAME, error.message().to_owned())
     })
@@ -69,15 +71,15 @@ fn parse_lockfile(bytes: &[u8]) -> Result<Lockfile, StaticFileFailure> {
 /// The `uv.lock` document, the fields this resolver reads.
 ///
 /// The top-level `[manifest]` table and every package field past these are ignored.
-#[derive(Deserialize)]
-struct Lockfile {
+#[derive(Debug, Deserialize, PartialEq)]
+pub(crate) struct Lockfile {
     #[serde(default)]
     package: Vec<LockedPackage>,
 }
 
 /// One `[[package]]` table of the lockfile. A project with a dynamic version carries no
 /// `version`.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 struct LockedPackage {
     name: String,
     version: Option<String>,
@@ -87,7 +89,7 @@ struct LockedPackage {
 /// Where a locked package came from: a workspace project, a directory, the index a
 /// distribution was fetched from, a git repository, or the URL of a direct one. A source
 /// naming none of these, such as `path` to an archive, names a path.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 struct LockedSource {
     editable: Option<String>,
     #[serde(rename = "virtual")]

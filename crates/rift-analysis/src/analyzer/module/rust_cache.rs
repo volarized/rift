@@ -1,9 +1,11 @@
 //! Carries Rust namespace preparation from one publication of a workspace to the next.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rift_syntax::{ShippedLanguage, SyntaxFacts};
 
+use crate::source::body_edit;
 use crate::{ArchiveMemberKind, IndexedFile, ModulePlacementInput};
 
 use super::{
@@ -72,6 +74,11 @@ impl RustModuleCache {
         let held = &self.prepared;
         held.rust_macro_items.get(path) == prepared.rust_macro_items.get(path)
             && held.shared_rust_modules.get(path) == prepared.shared_rust_modules.get(path)
+    }
+
+    /// The other module paths of each file that several crates or paths reach.
+    pub(crate) fn shared_modules(&self) -> &BTreeMap<String, Vec<rust::SharedRustModule>> {
+        &self.prepared.shared_rust_modules
     }
 
     #[cfg(test)]
@@ -167,6 +174,9 @@ pub(crate) struct HeldModules<'a> {
     /// The preparations of several captures, the nearest one first.
     pub(crate) rust: &'a [&'a Arc<RustModuleCache>],
     pub(crate) typescript: Option<&'a TypeScriptModuleCache>,
+    /// The publication that places every ECMAScript file of the tree as this build would. Its
+    /// preparation of them is kept, and no name of these files is prepared.
+    pub(crate) ecmascript_kept: Option<&'a crate::WorkspaceSemantics>,
     pub(crate) python: Option<&'a PythonModuleCache>,
     pub(crate) documents: &'a super::HeldDocumentAnchors<'a>,
 }
@@ -178,8 +188,17 @@ pub(crate) fn prepare_captured_context(
     held: &HeldModules<'_>,
 ) -> CapturedModules {
     let (held_rust, held_typescript) = (held.rust, held.typescript);
+    let kept = held.ecmascript_kept;
     let ((prepared, typescript), (rust, rust_cache, outcome)) = prepare_partitions(
-        || super::typescript::cache::prepare_captured(input, selected, documents, held_typescript),
+        || {
+            kept.map_or_else(
+                || {
+                    let held = held_typescript;
+                    super::typescript::cache::prepare_captured(input, selected, documents, held)
+                },
+                |kept| kept.kept_ecmascript(documents),
+            )
+        },
         || prepare_rust(input, selected, documents, held_rust),
     );
     rift_tracing::info!(
@@ -203,6 +222,7 @@ pub(crate) fn prepare_captured_context(
     }
 }
 
+#[rift_tracing::timed("analysis.rust_namespace", component = "analysis")]
 fn prepare_rust(
     input: &ModulePlacementInput<'_>,
     selected: &[SelectedFile<'_>],
@@ -319,10 +339,11 @@ fn reuse_preparation(
         {
             continue;
         }
-        let Some(shift) = source
-            .upgrade()
-            .and_then(|old| prior_facts.body_edit(&old, file.syntax(), file.source()))
-        else {
+        let edit = source.upgrade().and_then(|old| {
+            let before = (&prior_facts, old.as_str());
+            body_edit(before, (file.syntax(), file.source()))
+        });
+        let Some(shift) = edit else {
             rift_tracing::info!(
                 component = "analysis",
                 operation = "analysis.rust_module_cache",

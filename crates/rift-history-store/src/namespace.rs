@@ -90,6 +90,7 @@ impl Namespace {
                 "contribution_changes",
                 "changed_paths",
                 "commits",
+                "unanalyzed_commits",
                 "renamed_paths",
                 "moved_declarations",
                 "changed_declarations",
@@ -117,7 +118,7 @@ impl Namespace {
             && scope == expected
         {
             tx.execute_batch(&scope.sql(
-                "DROP TABLE @commit_text; DROP TABLE @contribution_changes; DROP TABLE @changed_paths; DROP TABLE @commits;",
+                "DROP TABLE @commit_text; DROP TABLE @contribution_changes; DROP TABLE @changed_paths; DROP TABLE @commits; DROP TABLE IF EXISTS @unanalyzed_commits;",
             ))?;
             tx.execute("DELETE FROM history_scopes WHERE revision=?1", [revision])?;
         }

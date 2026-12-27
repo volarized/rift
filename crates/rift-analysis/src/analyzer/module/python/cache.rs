@@ -34,8 +34,12 @@ impl FileModule {
         file: &SelectedFile<'_>,
         source: PackageSource<'_>,
         module: Vec<String>,
+        earlier: Option<&Self>,
     ) -> Self {
-        let anchors = python_anchors(input, file.syntax, source, &module);
+        let known = earlier
+            .filter(|earlier| earlier.module == module)
+            .map(|earlier| earlier.anchors.as_ref());
+        let anchors = python_anchors(input, file.syntax, source, &module, known);
         let established = established_module(file, source, &anchors);
         let mut unresolved = false;
         let reexports = established.as_deref().map_or_else(Vec::new, |module| {
@@ -145,6 +149,26 @@ impl PythonModuleCache {
             .zip(other.files.get(path))
             .is_some_and(|(mine, theirs)| Arc::ptr_eq(&mine.module, &theirs.module))
     }
+
+    /// The addresses of the file at `path`, and how many of them `earlier` made.
+    #[cfg(test)]
+    pub(crate) fn addresses(
+        &self,
+        earlier: &Self,
+        path: &ProjectPath,
+    ) -> (&BTreeMap<String, SymbolAddress>, usize) {
+        let own = self.files[path].module.anchors.as_ref();
+        let taken = earlier.files.get(path).map_or(0, |held| {
+            own.iter()
+                .filter(|(name, address)| {
+                    held.module.anchors.get(*name).is_some_and(|held| {
+                        std::ptr::eq(held.as_str().as_ptr(), address.as_str().as_ptr())
+                    })
+                })
+                .count()
+        });
+        (own, taken)
+    }
 }
 
 /// One pass over the Python files of a package or a captured workspace.
@@ -193,19 +217,18 @@ impl<'a> Preparation<'a> {
                     && std::ptr::eq(document.syntax(), file.syntax)
             });
         let Some(document) = document else {
-            return Arc::new(FileModule::capture(input, file, source, module));
+            return Arc::new(FileModule::capture(input, file, source, module, None));
         };
-        let held = self
-            .prior
-            .and_then(|prior| prior.files.get(file.path))
-            .filter(|held| {
-                std::ptr::eq(held.facts.as_ptr(), file.syntax) && held.module.module == module
-            });
+        let earlier = self.prior.and_then(|prior| prior.files.get(file.path));
+        let held = earlier.filter(|held| {
+            std::ptr::eq(held.facts.as_ptr(), file.syntax) && held.module.module == module
+        });
         let prepared = if let Some(held) = held {
             self.reused += 1;
             Arc::clone(&held.module)
         } else {
-            Arc::new(FileModule::capture(input, file, source, module))
+            let earlier = earlier.map(|earlier| earlier.module.as_ref());
+            Arc::new(FileModule::capture(input, file, source, module, earlier))
         };
         self.next.files.insert(
             file.path.clone(),

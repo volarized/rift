@@ -3,6 +3,7 @@
 use super::{resolution, source_of, target};
 use crate::static_resolution::StaticResolution;
 use rift_core::ReferenceRole;
+use std::fmt::Write as _;
 
 const MANIFEST: (&str, &str) = (
     "Cargo.toml",
@@ -318,6 +319,36 @@ fn rust_trait_path_calls_select_the_one_implementation_of_the_argument_type() {
     );
 }
 
+/// The argument of a trait path call can be the result of the call before it. The chain is
+/// followed to its end, however long the file makes it.
+#[test]
+fn rust_trait_path_calls_follow_a_chain_of_arguments() {
+    let chain = |links: usize| {
+        let mut source = "pub struct Page;\n\
+                          impl external::Render for Page { fn render(&self) -> Page { Page } }\n\
+                          pub fn run(a0: Page) {\n"
+            .to_owned();
+        for link in 0..links {
+            let next = link + 1;
+            writeln!(
+                source,
+                "    let a{next} = external::Render::render(&a{link});"
+            )
+            .expect("source");
+        }
+        source.push_str("}\n");
+        source
+    };
+    let render = [format!("{ROOT}#Page/render")];
+    let links = 600;
+    let source = chain(links);
+    let result = rust(&source);
+    for link in 0..links {
+        let site = format!("external::Render::render(&a{link})");
+        assert_eq!(call(&result, &source, &site), render, "{site}");
+    }
+}
+
 #[test]
 fn rust_self_paths_in_trait_default_methods_name_the_trait_member() {
     let source = "pub trait Shape {\n    \
@@ -581,6 +612,165 @@ fn rust_type_arguments_select_methods_by_a_prelude_name_and_its_standard_path() 
     assert_eq!(
         called_declarations(&result, source, "Other::<String>::make()"),
         ["pub fn make() -> u8 { 2 }"]
+    );
+}
+
+/// Two implementations take the `Item` of two packages. The import paths choose between them.
+#[test]
+fn rust_type_arguments_tell_equal_names_of_two_packages_apart() {
+    const SITE: &str = "crate::Holder::<Item>::make()";
+    const ONE: &str = "pub fn make() -> u8 { 1 }";
+    const TWO: &str = "pub fn make() -> u8 { 2 }";
+    const RENAMED: &str =
+        "use two::Item as Other; impl crate::Holder<Other> { pub fn make() -> u8 { 2 } }";
+    const ALIKE: &str = "use two::Item; impl crate::Holder<Item> { pub fn make() -> u8 { 2 } }";
+    let cases: [(&str, &str, &[&str]); 13] = [
+        (RENAMED, "use one::Item;", &[ONE]),
+        (RENAMED, "use two::Item;", &[TWO]),
+        (RENAMED, "use one::*;", &[ONE]),
+        (RENAMED, "use two::*;", &[TWO]),
+        (RENAMED, "use crate::named::Item;", &[TWO]),
+        // `facade` can export the type of `one`, and no other header writes the name.
+        (RENAMED, "use facade::Item;", &[ONE]),
+        (RENAMED, "use one::*; use two::*;", &[ONE]),
+        (ALIKE, "use one::Item;", &[ONE]),
+        (ALIKE, "use two::Item;", &[TWO]),
+        (ALIKE, "use two::*;", &[TWO]),
+        (ALIKE, "use crate::named::Item;", &[TWO]),
+        // Both headers write the name, and no path tells which one is meant.
+        (ALIKE, "use facade::Item;", &[]),
+        (ALIKE, "use one::*; use two::*;", &[]),
+    ];
+    for (second, uses, expected) in cases {
+        let source = format!(
+            "pub struct Holder<T>(pub T);\n\
+             mod named {{ pub use two::Item; }}\n\
+             mod a {{ use one::Item; impl crate::Holder<Item> {{ {ONE} }} }}\n\
+             mod b {{ {second} }}\n\
+             mod c {{ {uses} pub fn run() -> u8 {{ {SITE} }} }}\n"
+        );
+        let result = rust(&source);
+        let called = called_declarations(&result, &source, SITE);
+        assert_eq!(called, expected, "{second} {uses}");
+    }
+}
+
+/// One implementation alone writes the name, so an unknown or another path loses no call.
+#[test]
+fn rust_type_arguments_written_alike_keep_the_one_implementation() {
+    const SITE: &str = "crate::Holder::<Item>::make()";
+    for (header, site) in [
+        ("use one::*;", "use super::*;"),
+        ("use one::Item;", "use super::*;"),
+        ("use one::*;", "use one::Item;"),
+        ("use one::Item;", "use facade::Item;"),
+        ("use facade::prelude::*;", "use one::Item;"),
+    ] {
+        let source = format!(
+            "pub struct Holder<T>(pub T);\n\
+             impl Holder<u8> {{ pub fn make() -> u8 {{ 8 }} }}\n\
+             mod a {{\n\
+             {header}\n\
+             impl crate::Holder<Item> {{ pub fn make() -> u8 {{ 1 }} }}\n\
+             mod tests {{ {site} pub fn run() -> u8 {{ {SITE} }} }}\n\
+             }}\n"
+        );
+        let result = rust(&source);
+        assert_eq!(
+            called_declarations(&result, &source, SITE),
+            ["pub fn make() -> u8 { 1 }"],
+            "{header} {site}"
+        );
+    }
+}
+
+#[test]
+fn rust_trait_cast_arguments_tell_equal_names_of_two_packages_apart() {
+    const SITE: &str = "<crate::Holder as crate::Tr<Item>>::m(x)";
+    for (uses, expected) in [
+        ("use one::Item;", "fn m(&self) -> u8 { 1 }"),
+        ("use two::Item;", "fn m(&self) -> u8 { 2 }"),
+    ] {
+        let source = format!(
+            "pub trait Tr<T> {{ fn m(&self) -> u8; }}\n\
+             pub struct Holder;\n\
+             mod a {{ use one::Item; impl crate::Tr<Item> for crate::Holder {{ fn m(&self) -> u8 {{ 1 }} }} }}\n\
+             mod b {{ use two::Item; impl crate::Tr<Item> for crate::Holder {{ fn m(&self) -> u8 {{ 2 }} }} }}\n\
+             mod c {{ {uses} pub fn run(x: &crate::Holder) -> u8 {{ {SITE} }} }}\n"
+        );
+        let result = rust(&source);
+        assert_eq!(
+            called_declarations(&result, &source, SITE),
+            [expected],
+            "{uses}"
+        );
+    }
+}
+
+/// The implementation for `Holder<u8>` writes the trait by the path of the call, and the one
+/// for the type of the call writes it alike.
+#[test]
+fn rust_trait_cast_paths_choose_only_among_implementations_for_the_self_type() {
+    for (site, call) in [
+        (
+            "<crate::Holder<u16> as crate::Tr<Item>>::m(x)",
+            "pub fn run(x: &crate::Holder<u16>) -> u8 { SITE }",
+        ),
+        (
+            "<Self as crate::Tr<Item>>::m(self)",
+            "impl crate::Holder<u16> { pub fn run(&self) -> u8 { SITE } }",
+        ),
+    ] {
+        let source = format!(
+            "pub trait Tr<T> {{ fn m(&self) -> u8; }}\n\
+             pub struct Holder<T>(pub T);\n\
+             mod a {{ impl crate::Tr<one::Item> for crate::Holder<u8> {{ fn m(&self) -> u8 {{ 1 }} }} }}\n\
+             mod b {{ use facade::Item; impl crate::Tr<Item> for crate::Holder<u16> {{ fn m(&self) -> u8 {{ 2 }} }} }}\n\
+             mod c {{ use one::Item; {} }}\n",
+            call.replace("SITE", site)
+        );
+        let result = rust(&source);
+        assert_eq!(
+            called_declarations(&result, &source, site),
+            ["fn m(&self) -> u8 { 2 }"],
+            "{site}"
+        );
+    }
+}
+
+/// A header can name the other type through an alias, which writes no arguments.
+#[test]
+fn rust_trait_cast_paths_see_the_arguments_behind_an_alias() {
+    const SITE: &str = "<crate::Holder<u16> as crate::Tr<Item>>::m(x)";
+    let source = format!(
+        "pub trait Tr<T> {{ fn m(&self) -> u8; }}\n\
+         pub struct Holder<T>(pub T);\n\
+         pub type Small = Holder<u8>;\n\
+         mod a {{ impl crate::Tr<one::Item> for crate::Small {{ fn m(&self) -> u8 {{ 1 }} }} }}\n\
+         mod b {{ use facade::Item; impl crate::Tr<Item> for crate::Holder<u16> {{ fn m(&self) -> u8 {{ 2 }} }} }}\n\
+         mod c {{ use one::Item; pub fn run(x: &crate::Holder<u16>) -> u8 {{ {SITE} }} }}\n"
+    );
+    let result = rust(&source);
+    assert_eq!(
+        called_declarations(&result, &source, SITE),
+        ["fn m(&self) -> u8 { 2 }"]
+    );
+}
+
+/// A glob import gives neither a keyword nor a primitive type nor an associated type.
+#[test]
+fn rust_type_arguments_match_words_a_glob_import_does_not_give() {
+    const SITE: &str = "crate::Holder::<dyn Iterator<Item = u8>>::make()";
+    let source = format!(
+        "pub struct Holder<T: ?Sized>(pub T);\n\
+         impl Holder<dyn Iterator<Item = u8>> {{ pub fn make() -> u8 {{ 1 }} }}\n\
+         impl Holder<u16> {{ pub fn make() -> u8 {{ 2 }} }}\n\
+         mod user {{ use one::*; pub fn run() -> u8 {{ {SITE} }} }}\n"
+    );
+    let result = rust(&source);
+    assert_eq!(
+        called_declarations(&result, &source, SITE),
+        ["pub fn make() -> u8 { 1 }"]
     );
 }
 
@@ -1254,4 +1444,36 @@ fn rust_module_file_of_library_and_binary_resolves_in_each_crate() {
     let mut calls = calls_with_declarations(&result, "src/config.rs", CONFIG);
     calls.sort();
     assert_eq!(calls, [call("src/lib.rs"), call("src/main.rs")]);
+}
+
+/// A file of two crates holds a chain of values. Each crate has a type of its own for them,
+/// so every link leads to the declarations of both.
+#[test]
+fn rust_chain_of_library_and_binary_keeps_the_types_of_each_crate() {
+    const LINKS: usize = 40;
+    const VALUE: &str = "pub struct Value;\nimpl Value { pub fn next(&self) -> Value { Value } }\n\
+                         pub fn make() -> Value { Value }\n";
+    let mut chain = "pub fn run() {\n    let v0 = crate::make();\n".to_owned();
+    for link in 0..LINKS {
+        writeln!(chain, "    let v{} = v{link}.next();", link + 1).expect("source");
+    }
+    chain.push_str("}\n");
+    let library = format!("pub mod chain;\n{VALUE}");
+    let binary = format!("mod chain;\n{VALUE}fn main() {{ chain::run(); }}\n");
+    let files = [
+        ("src/lib.rs", library.as_str()),
+        ("src/chain.rs", chain.as_str()),
+        ("src/main.rs", binary.as_str()),
+    ];
+    let result = resolution("rust", &files, &[EXAMPLE_MANIFEST]);
+    let calls = calls_with_declarations(&result, "src/chain.rs", &chain);
+    for link in 0..LINKS {
+        let site = format!("v{link}.next()");
+        let declared = calls.iter().filter(|(call, _, _)| *call == site);
+        let mut files = declared
+            .map(|(_, _, file)| file.as_str())
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        assert_eq!(files, ["src/lib.rs", "src/main.rs"], "{site}");
+    }
 }

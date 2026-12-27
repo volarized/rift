@@ -8,7 +8,7 @@ use rift_protocol::read::ProjectPath as WireProjectPath;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::overlay_fixture::{LinkedWorktree, TREES};
+use crate::overlay_fixture::{Edit, LinkedWorktree, TREES};
 use rift_protocol::read::{ReadWarning, ResultOrder, SourceAddress};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -84,7 +84,8 @@ impl Fixture {
         let inclusion = TextFileInclusion::default();
         let history = HistoryConfiguration::default();
         let current = ReadService::build(root, self.limits, visibility, &inclusion, history)?;
-        search_change(root, &params, &change, &current, self.limits)
+        let params = (&params, SearchRows::Page);
+        search_change(root, params, &change, &current, self.limits)
     }
 
     /// The comparison of `baseline` against `HEAD`, with no other criteria.
@@ -173,6 +174,42 @@ fn change_names_the_line_where_each_side_of_a_moved_declaration_begins() -> Test
         .ok_or("the moved declaration is a hit")?;
     assert_eq!(moved["change"]["before"]["line"], 3, "{moved}");
     assert_eq!(moved["change"]["after"]["line"], 5, "{moved}");
+    Ok(())
+}
+
+#[test]
+fn a_comparison_scans_each_file_once_for_the_lines_of_all_its_declarations() -> TestResult {
+    let source = |body: &str| {
+        (0..200)
+            .map(|row| format!("pub fn row_{row}() {{\n    {body}\n}}\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let (base, head) = (source("1;"), source("2;"));
+    let fixture = Fixture::revisions(&[("src/lib.rs", &base)], &[("src/lib.rs", &head)], &[])?;
+    let scanned = || crate::file_lines::SCANNED_TEXTS.get();
+
+    let before = scanned();
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+        "max_results": 100
+    }))?;
+    assert_eq!(
+        scanned() - before,
+        3,
+        "each side once for its rows, and the head once for the hits"
+    );
+    assert_eq!(answer.results.len(), 100);
+    for hit in &answer.results {
+        let change = hit
+            .change
+            .as_ref()
+            .ok_or("a comparison hit has its change")?;
+        let after = change.after.as_ref().ok_or("the head side")?;
+        let start = after.source.range().ok_or("a declaration range")?.start;
+        let line = rift_core::line::line_number_at(&head, start);
+        assert_eq!((hit.line, after.line), (Some(line), Some(line)));
+    }
     Ok(())
 }
 
@@ -315,6 +352,14 @@ fn row(name: &str, kind: &str, base: Option<&str>, head: Option<&str>) -> Change
         base.map(str::to_owned),
         head.map(str::to_owned),
     )
+}
+
+/// The changes of the functions of `PYTHON_SOURCE` and of an added `fresh`. An edited Python file
+/// lists its module as well, whose text is the whole file.
+fn function_changes(answer: &SearchResult) -> Vec<ChangeRow> {
+    let mut rows = sorted_changes(answer);
+    rows.retain(|(name, ..)| ["fresh", "one", "two"].contains(&name.as_str()));
+    rows
 }
 
 /// Compares committed declarations in their working form with captured saved bytes.
@@ -568,6 +613,120 @@ fn change_against_the_working_tree_names_a_changed_file_the_current_index_left_o
     Ok(())
 }
 
+/// A folder the process cannot read tells nothing of its files, so none is reported removed
+/// and a warning names the folder.
+#[cfg(unix)]
+#[test]
+fn change_against_the_working_tree_removes_no_file_of_a_closed_folder() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = [
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("src/gone.rs", "pub fn gone() {}\n"),
+        ("src/pkg/inner.rs", "pub fn inner() {}\n"),
+    ];
+    let fixture = Fixture::baseline(&base)?;
+    let root = fixture.directory.path();
+    let folder = root.join("src/pkg");
+    fs::remove_file(root.join("src/gone.rs"))?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000))?;
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {}}
+    }));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+
+    let answer = answer?;
+    assert_eq!(
+        sorted_changes(&answer),
+        [row("gone", "removed", Some("src/gone.rs"), None)]
+    );
+    let [
+        ReadWarning::SourceUnavailable {
+            unit: Some(unit),
+            detail,
+        },
+    ] = answer.warnings.as_slice()
+    else {
+        return Err(format!("one warning names the folder: {answer:?}").into());
+    };
+    assert_eq!(unit.as_str(), "rift://source?namespace=local&path=src/pkg");
+    assert_eq!(
+        detail,
+        "src/pkg cannot be read: permission denied, so its files are absent from the index; \
+         give the server permission to read the folder, and they are read without a restart"
+    );
+    Ok(())
+}
+
+/// A closed folder of another worktree that Cargo looks for targets in leaves the comparison an
+/// answer: its files are not reported removed, and a warning names each such folder.
+#[cfg(unix)]
+#[test]
+fn another_worktree_with_closed_target_folders_is_compared_without_them() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const CLOSED: [&str; 2] = ["src/bin", "tests"];
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub fn kept() {}\n"),
+        ("src/bin/tool.rs", "fn main() {}\n"),
+        ("tests/it.rs", "mod common;\n"),
+        ("tests/common/mod.rs", "pub fn shared() {}\n"),
+    ])?;
+    let folder = tempfile::tempdir()?;
+    let checkout = folder.path().canonicalize()?.join("checkout");
+    let checkout_name = checkout.to_str().ok_or("checkout")?;
+    git(
+        fixture.directory.path(),
+        &["worktree", "add", "-b", "other", checkout_name],
+    );
+    fs::write(
+        checkout.join("src/lib.rs"),
+        "pub fn kept() {}\npub fn fresh() {}\n",
+    )?;
+    for closed in CLOSED {
+        fs::set_permissions(checkout.join(closed), fs::Permissions::from_mode(0o000))?;
+    }
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {"worktree": checkout_name}}
+    }));
+    for closed in CLOSED {
+        fs::set_permissions(checkout.join(closed), fs::Permissions::from_mode(0o755))?;
+    }
+
+    let answer = answer?;
+    assert_eq!(
+        sorted_changes(&answer),
+        [row("fresh", "added", None, Some("src/lib.rs"))]
+    );
+    let warnings = answer
+        .warnings
+        .iter()
+        .map(|warning| match warning {
+            ReadWarning::SourceUnavailable {
+                unit: Some(unit),
+                detail,
+            } => Ok((unit.as_str().to_owned(), detail.clone())),
+            other => Err(format!("a warning names no folder: {other:?}")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected = CLOSED.map(|closed| {
+        (
+            format!("rift://source?namespace=local&path={closed}"),
+            format!(
+                "{closed} cannot be read: permission denied, so its files are absent from the \
+                 index; give the server permission to read the folder, and they are read without \
+                 a restart"
+            ),
+        )
+    });
+    assert_eq!(warnings, expected);
+    Ok(())
+}
+
 /// Bounds warnings for oversized saved sources and counts the remaining files.
 #[test]
 fn change_against_the_working_tree_names_at_most_the_source_warning_bound() -> TestResult {
@@ -730,10 +889,9 @@ fn change_orders_identical_ranges_in_different_paths_by_path() -> TestResult {
 }
 
 /// Two removals sharing one addition's name, kind, and bytes pair with
-/// nothing: the evidence cannot say which removal the addition answers.
+/// nothing: each declaration is removed or added at its own path.
 #[test]
-fn ambiguous_moves_emit_an_operator_warning() -> TestResult {
-    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+fn a_move_from_several_places_lists_each_declaration_apart() -> TestResult {
     let base = [
         ("src/first.rs", "pub fn travelled() {}\n"),
         ("src/second.rs", "pub fn travelled() {}\n"),
@@ -744,8 +902,156 @@ fn ambiguous_moves_emit_an_operator_warning() -> TestResult {
 
     let answer = fixture.baseline_to_head()?;
 
-    assert_eq!(changes(&answer), []);
-    assert_operator_warning(&mut drain, "change.compare");
+    assert_eq!(
+        changes(&answer),
+        [
+            row("travelled", "removed", Some("src/first.rs"), None),
+            row("travelled", "removed", Some("src/second.rs"), None),
+            row("travelled", "added", None, Some("src/third.rs")),
+        ]
+    );
+    Ok(())
+}
+
+/// The saved files, two commits and the history name a function that two modules lose and a
+/// third one gains the same way: by the address it has in each of them.
+#[test]
+fn a_move_from_several_places_names_each_address_in_every_comparison() -> TestResult {
+    const TRAVELLED: &str = "pub fn travelled() {}\n";
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod first;\npub mod second;\n"),
+        ("src/first.rs", TRAVELLED),
+        ("src/second.rs", TRAVELLED),
+    ])?;
+    let root = fixture.directory.path();
+    for path in ["src/first.rs", "src/second.rs"] {
+        fs::remove_file(root.join(path))?;
+    }
+    write_all(
+        root,
+        &[
+            ("src/lib.rs", "pub mod third;\n"),
+            ("src/third.rs", TRAVELLED),
+        ],
+    )?;
+    let address = |module: &str| Some(format!("rift://symbol/rust/beacon/{module}#travelled"));
+    let listed = |to: Value| -> TestResult<Vec<NamedChange>> {
+        let mut rows = Vec::new();
+        for path in ["src/first.rs", "src/second.rs", "src/third.rs"] {
+            let selection = json!({"from": {"revision": "baseline"}, "to": to});
+            let named = named_changes(root, selection, path)?;
+            rows.extend(named.into_iter().filter(|(_, before, after)| {
+                [before, after]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| name.ends_with("#travelled"))
+            }));
+        }
+        Ok(rows)
+    };
+    let expected = [
+        (ChangeKind::Removed, address("first"), None),
+        (ChangeKind::Removed, address("second"), None),
+        (ChangeKind::Added, None, address("third")),
+    ];
+    assert_eq!(listed(json!({}))?, expected, "the saved files");
+    commit_all(root, "head");
+    assert_eq!(
+        listed(json!({"revision": "HEAD"}))?,
+        expected,
+        "two commits"
+    );
+    let recorded = recorded_names(&fixture)?;
+    for (_, before, after) in expected {
+        let named = (before, after);
+        assert!(recorded.contains(&named), "{named:?}: {recorded:?}");
+    }
+    Ok(())
+}
+
+/// A file moves, and the type in it and its implementation change in the same step: each part
+/// is paired with the one it was, for the saved files, two commits and the history.
+#[test]
+fn a_moved_file_keeps_the_parts_of_a_type_that_changed() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod task;\n"),
+        ("src/task.rs", "pub struct Task;\n\nimpl Task {}\n"),
+    ])?;
+    let root = fixture.directory.path();
+    fs::remove_file(root.join("src/task.rs"))?;
+    write_all(
+        root,
+        &[(
+            "src/task/mod.rs",
+            "pub struct Task {}\n\nimpl Task { }\n\nimpl Clone for Task {}\n",
+        )],
+    )?;
+    let name = Some("rift://symbol/rust/beacon/task#Task".to_owned());
+    let expected = [
+        (ChangeKind::Modified, None, name.clone()),
+        (ChangeKind::Modified, None, name.clone()),
+        (ChangeKind::Added, None, name.clone()),
+    ];
+    let saved = json!({"from": {"revision": "baseline"}, "to": {}});
+    assert_eq!(named_changes(root, saved, "src/task/mod.rs")?, expected);
+    commit_all(root, "head");
+    let commits = json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}});
+    assert_eq!(named_changes(root, commits, "src/task/mod.rs")?, expected);
+    assert_eq!(
+        recorded_names(&fixture)?,
+        [
+            (name.clone(), name.clone()),
+            (name.clone(), name.clone()),
+            (None, name)
+        ]
+    );
+    Ok(())
+}
+
+/// One part of a type leaves a file, and two changed ones join the type in the file that held
+/// it before: nothing tells which of the two it was, so each is listed on its own.
+#[test]
+fn parts_that_join_a_type_in_its_own_file_are_listed_apart() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod board;\npub mod jobs;\n"),
+        ("src/board.rs", "pub struct Task;\n"),
+        ("src/jobs.rs", "impl crate::board::Task {}\n"),
+    ])?;
+    let root = fixture.directory.path();
+    write_all(
+        root,
+        &[
+            (
+                "src/board.rs",
+                "pub struct Task;\n\nimpl Task {}\n\nimpl Clone for Task {}\n",
+            ),
+            ("src/jobs.rs", ""),
+        ],
+    )?;
+    let name = Some("rift://symbol/rust/beacon/board#Task".to_owned());
+    assert_eq!(
+        uncommitted(root, "src/jobs.rs")?,
+        [(ChangeKind::Removed, name.clone(), None)]
+    );
+    assert_eq!(
+        uncommitted(root, "src/board.rs")?,
+        [
+            (ChangeKind::Added, None, name.clone()),
+            (ChangeKind::Added, None, name),
+        ]
+    );
     Ok(())
 }
 
@@ -832,18 +1138,25 @@ fn change_compares_only_the_paths_the_selector_keeps() -> TestResult {
     Ok(())
 }
 
-/// A comparison reaches declarations alone, so a `file` target answers none.
+/// A comparison answers declarations, and a file search answers text.
 #[test]
-fn change_with_a_file_target_answers_no_hit() -> TestResult {
+fn change_with_a_file_target_refuses_as_an_invalid_request() -> TestResult {
     let fixture = Fixture::baseline(&[("src/lib.rs", "pub fn kept() {}\n")])?
         .head(&[("src/added.rs", "pub fn added() {}\n")], &[])?;
 
-    let answer = fixture.search(&json!({
-        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
-        "target": "file"
-    }))?;
+    let error = fixture
+        .search(&json!({
+            "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+            "target": "file"
+        }))
+        .expect_err("a file search beside change must refuse");
 
-    assert!(answer.results.is_empty(), "{answer:?}");
+    assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+    assert!(
+        error
+            .context()
+            .any(|(key, value)| key == "field" && value == "target")
+    );
     Ok(())
 }
 
@@ -943,9 +1256,9 @@ fn change_pages_the_full_result_set() -> TestResult {
     Ok(())
 }
 
-/// A changed path the syntax provider refuses joins neither side's index, so
-/// it contributes no declaration, the answer names it, and every other
-/// changed path still answers.
+/// A changed path the syntax provider refuses under a bound is held as text alone, so it
+/// contributes no declaration, the answer names it with the limit it is past, and every
+/// other changed path still answers.
 #[test]
 fn change_names_a_changed_path_the_provider_refused() -> TestResult {
     let refused = format!(
@@ -974,8 +1287,9 @@ fn change_names_a_changed_path_the_provider_refused() -> TestResult {
     assert!(
         matches!(
             answer.warnings.as_slice(),
-            [ReadWarning::SourceUnavailable { unit: Some(unit), .. }]
-                if unit.as_str().contains("deep.rs")
+            [ReadWarning::LargeFileUnparsed { files, detail }]
+                if matches!(files.as_slice(), [file] if file.as_str().contains("deep.rs"))
+                    && detail.contains("1 past [providers.syntax] max_depth")
         ),
         "{answer:?}"
     );
@@ -1152,9 +1466,11 @@ fn change_beside_a_scope_past_local_refuses_as_an_invalid_request() -> TestResul
                 .context()
                 .any(|(key, value)| key == "field" && value == "scope")
         );
-        assert!(error.context().any(|(key, value)| {
-            key == "violation" && value == "package facts are served for the current tree alone"
-        }));
+        assert!(
+            error
+                .context()
+                .any(|(key, value)| key == "violation" && value == crate::read::LOCAL_SCOPE_NEEDED)
+        );
     }
     Ok(())
 }
@@ -1515,7 +1831,7 @@ fn uncovered_removal_emits_an_operator_warning() -> TestResult {
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
     let root = contribution_fixture()?;
     fs::write(root.path().join(".gitignore"), "lib.rs\n")?;
-    fs::write(root.path().join("lib.rs"), "pub fn beacon(flag: bool) {}\n")?;
+    fs::remove_file(root.path().join("lib.rs"))?;
     let current = published(root.path())?;
     let answer = local_change(
         root.path(),
@@ -1617,7 +1933,7 @@ fn local_tool_and_sparql_producer_expose_the_same_comparison() -> TestResult {
     assert_eq!(tool.changes.len(), 4, "{tool:?}");
     let retrieval = search_change(
         root.path(),
-        &params,
+        (&params, SearchRows::Page),
         selection,
         &current,
         current.workspace_limits(),
@@ -1847,6 +2163,72 @@ fn submodule_sides_keep_distinct_repository_and_source_identities() -> TestResul
                 .source
                 .selector("submodule"),
             Some("second")
+        );
+    }
+    Ok(())
+}
+
+/// `[source]` patterns name paths of the workspace inside a submodule too: one they exclude is
+/// refused, and in another only the files they exclude there are left out.
+#[test]
+fn source_patterns_name_workspace_paths_inside_a_selected_submodule() -> TestResult {
+    const EXCLUDING: &str = "[source]\nexclude = ['vendor/**', 'src/**', 'libs/*/src/hidden.rs']\n";
+    let sources = [
+        ("src/hidden.rs", "pub fn hidden() {}\n"),
+        ("src/kept.rs", "pub fn kept() {}\n"),
+    ];
+    let fixture = Fixture::baseline(&[("rift.toml", EXCLUDING), ("src/own.rs", "")])?;
+    let root = fixture.directory.path();
+    let child = Fixture::baseline(&sources)?;
+    let origin = child.directory.path().to_str().ok_or("child path")?;
+    let submodules = ["vendor/lib", "libs/[open]"];
+    for name in submodules {
+        let adding = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+        git(root, &[&adding[..], &[origin, name]].concat());
+    }
+    commit_all(root, "add children");
+    git(root, &["tag", "added"]);
+    for name in submodules {
+        for (path, source) in sources {
+            let grown = format!("{source}pub fn fresh() {{}}\n");
+            fs::write(root.join(name).join(path), grown)?;
+        }
+        commit_all(&root.join(name), "grow");
+    }
+    commit_all(root, "move children");
+
+    let current = published(root)?;
+    let compared = |submodule: &str, to: Value| -> TestResult<Result<ChangeResult, RiftError>> {
+        let mut to = to;
+        to["submodule"] = json!(submodule);
+        let from = json!({"revision": "added", "submodule": submodule});
+        let selection = serde_json::from_value(json!({"from": from, "to": to}))?;
+        let limits = current.workspace_limits();
+        Ok(local_change(root, &selection, &current, limits))
+    };
+    for to in [
+        json!({}),
+        json!({"cached": true}),
+        json!({"revision": "HEAD"}),
+    ] {
+        let refused = compared("vendor/lib", to.clone())?.expect_err("an excluded submodule");
+        assert_eq!(
+            refused.slug(),
+            errors::server::read_source_unavailable::SLUG,
+            "{to}"
+        );
+        let answer = compared("libs/[open]", to.clone())??;
+        let mut paths = std::collections::BTreeSet::new();
+        for change in &answer.changes {
+            assert_ne!(change.kind, ChangeKind::Removed, "{to}: {change:?}");
+            for side in [&change.before, &change.after].into_iter().flatten() {
+                paths.extend(changed_path(&serde_json::to_value(side)?));
+            }
+        }
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            ["src/kept.rs"],
+            "{to}"
         );
     }
     Ok(())
@@ -2303,6 +2685,648 @@ fn changed_package_metadata_rebinds_unchanged_committed_typescript() -> TestResu
     Ok(())
 }
 
+/// The kind of one change, and the public names of its declaration before and after.
+type NamedChange = (ChangeKind, Option<String>, Option<String>);
+/// The path and the text of each file of a tree.
+type TreeFiles<'text> = &'text [(&'text str, &'text str)];
+
+/// The changes from the last commit to the saved files of `root` that name the source at
+/// `path`.
+fn uncommitted(root: &Path, path: &str) -> TestResult<Vec<NamedChange>> {
+    named_changes(root, json!({"from": {"revision": "HEAD"}, "to": {}}), path)
+}
+
+/// The changes between the two states of `selection` that name the source at `path`.
+fn named_changes(root: &Path, selection: Value, path: &str) -> TestResult<Vec<NamedChange>> {
+    let current = published(root)?;
+    let selection = serde_json::from_value(selection)?;
+    let answer = local_change(root, &selection, &current, current.workspace_limits())?;
+    let names = |side: Option<&ChangeIdentity>| {
+        let side = side?;
+        let source = serde_json::to_value(side).ok()?;
+        let name = side.fqdn.as_ref().map(ToString::to_string);
+        (changed_path(&source).as_deref() == Some(path)).then_some(name)
+    };
+    let mut rows = Vec::new();
+    for change in &answer.changes {
+        let (before, after) = (names(change.before.as_ref()), names(change.after.as_ref()));
+        if before.is_some() || after.is_some() {
+            rows.push((change.kind, before.flatten(), after.flatten()));
+        }
+    }
+    Ok(rows)
+}
+
+const PYTHON_PROJECT: &str = "[project]\nname = 'beacon'\nversion = '0.1.0'\n";
+/// Installs `lib/a.py` and `lib/b.py` as the modules `a` and `b`, while no `setup.py` stands
+/// beside the manifest.
+const PYTHON_MODULES: &str = "[build-system]\nrequires = ['setuptools==80.9.0']\n\
+    build-backend = 'setuptools.build_meta'\n\
+    [tool.setuptools]\npy-modules = ['a', 'b']\npackage-dir = { '' = 'lib' }\n";
+const PYTHON_SOURCE: &str = "def one():\n    return 1\n\n\ndef two():\n    return 2\n";
+
+/// The files above a Python source that name its module are read at the commit as well, so an
+/// edit taken back leaves nothing.
+#[test]
+fn a_python_edit_taken_back_leaves_no_change_wherever_the_project_lies() -> TestResult {
+    const FRESH: &str = "\n\ndef fresh():\n    return 3\n";
+    let trees: [(TreeFiles<'_>, &str); 5] = [
+        (
+            &[
+                ("part/pyproject.toml", PYTHON_PROJECT),
+                ("part/a.py", PYTHON_SOURCE),
+            ],
+            "part/a.py",
+        ),
+        (
+            &[("pyproject.toml", PYTHON_PROJECT), ("a.py", PYTHON_SOURCE)],
+            "a.py",
+        ),
+        (
+            &[
+                ("pyproject.toml", PYTHON_PROJECT),
+                ("src/a.py", PYTHON_SOURCE),
+            ],
+            "src/a.py",
+        ),
+        (
+            &[
+                ("part/pyproject.toml", PYTHON_MODULES),
+                ("part/lib/a.py", PYTHON_SOURCE),
+                ("part/lib/b.py", PYTHON_SOURCE),
+            ],
+            "part/lib/a.py",
+        ),
+        (
+            &[
+                (
+                    "pyproject.toml",
+                    "[build-system]\nrequires = ['pdm-backend']\n\
+                     build-backend = 'pdm.backend'\n[tool.pdm.build]\npackage-dir = 'lib'\n",
+                ),
+                ("lib/beacon/__init__.py", ""),
+                ("lib/beacon/a.py", PYTHON_SOURCE),
+            ],
+            "lib/beacon/a.py",
+        ),
+    ];
+    for (tree, path) in trees {
+        let fixture = Fixture::baseline(tree)?;
+        let root = fixture.directory.path();
+        let written = fs::read_to_string(root.join(path))?;
+        fs::write(root.join(path), format!("{written}{FRESH}"))?;
+        let edited = uncommitted(root, path)?;
+        let added = edited
+            .iter()
+            .filter(|(kind, ..)| *kind == ChangeKind::Added)
+            .map(|(.., after)| {
+                after
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with("#fresh"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(added, [true], "{path}: {edited:?}");
+        assert!(
+            edited
+                .iter()
+                .all(|(_, before, after)| before.is_none() || before == after),
+            "{path}: {edited:?}"
+        );
+        fs::write(root.join(path), &written)?;
+        let left = uncommitted(root, path)?;
+        assert!(left.is_empty(), "{path}: {left:?}");
+    }
+    Ok(())
+}
+
+/// A package with one Angular component and the template it names.
+const COMPONENT_TREE: TreeFiles<'static> = &[
+    (
+        "package.json",
+        "{\"name\": \"beacon\", \"version\": \"1.0.0\"}\n",
+    ),
+    (
+        "src/page.ts",
+        "import { Component } from '@angular/core';\n\
+         @Component({ selector: 'app-page', templateUrl: './page.html' })\n\
+         export class Page {\n  title = 'page';\n}\n",
+    ),
+    ("src/page.html", "<h1 (click)=\"size()\">{{ title }}</h1>\n"),
+];
+
+/// Both sides read a template under the component that names it, which the edit left alone. An
+/// Angular template declares nothing, so neither its edit nor its removal changes a
+/// declaration.
+#[test]
+fn an_edited_template_is_compared_under_its_unchanged_component() -> TestResult {
+    let fixture = Fixture::baseline(COMPONENT_TREE)?;
+    let root = fixture.directory.path();
+    let template = root.join("src/page.html");
+    let changes = |from: &str, to: Value| -> TestResult<_> {
+        let current = published(root)?;
+        let selection = serde_json::from_value(json!({"from": {"revision": from}, "to": to}))?;
+        Ok(local_change(root, &selection, &current, current.workspace_limits())?.changes)
+    };
+    fs::write(&template, "<h2>{{ title }}</h2>\n")?;
+    let edited = changes("HEAD", json!({}))?;
+    assert!(edited.is_empty(), "saved: {edited:?}");
+    commit_all(root, "head");
+    let committed = changes("baseline", json!({"revision": "HEAD"}))?;
+    assert!(committed.is_empty(), "committed: {committed:?}");
+    fs::remove_file(&template)?;
+    let removed = changes("HEAD", json!({}))?;
+    assert!(removed.is_empty(), "removed: {removed:?}");
+    Ok(())
+}
+
+/// The component no edit touched is read for its template alone. The entry file that names it
+/// for the package is not read with it, and still no declaration of it is listed.
+#[test]
+fn an_unchanged_component_is_not_compared_with_its_edited_template() -> TestResult {
+    let [_, component, template] = COMPONENT_TREE else {
+        return Err("a package file, a component and its template".into());
+    };
+    let fixture = Fixture::baseline(&[
+        (
+            "package.json",
+            "{\"name\": \"beacon\", \"version\": \"1.0.0\", \"exports\": \"./src/index.ts\"}\n",
+        ),
+        ("src/index.ts", "export { Page } from './page';\n"),
+        *component,
+        *template,
+    ])?;
+    let root = fixture.directory.path();
+    fs::write(root.join("src/page.html"), "<h2>{{ title }}</h2>\n")?;
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let answer = local_change(root, &selection, &current, current.workspace_limits())?;
+    assert!(answer.changes.is_empty(), "{answer:?}");
+    Ok(())
+}
+
+/// The committed side holds the template an edited component names, so what the edit adds to
+/// the component is known to be new.
+#[test]
+fn an_edited_component_names_the_declarations_it_gained() -> TestResult {
+    let fixture = Fixture::baseline(COMPONENT_TREE)?;
+    let root = fixture.directory.path();
+    let component = root.join("src/page.ts");
+    let written = fs::read_to_string(&component)?;
+    fs::write(
+        &component,
+        format!("{written}export function fresh(): number {{\n  return 3;\n}}\n"),
+    )?;
+    let edited = uncommitted(root, "src/page.ts")?;
+    let [(ChangeKind::Added, None, Some(name))] = edited.as_slice() else {
+        return Err(format!("one added function: {edited:?}").into());
+    };
+    assert!(name.ends_with("#fresh"), "{name}");
+    Ok(())
+}
+
+/// A component can name a file that `[source]` excludes. Nothing of that file is compared,
+/// though the component is.
+#[test]
+fn a_template_the_source_policy_excludes_is_not_compared_with_its_component() -> TestResult {
+    let component = |title: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';\n\
+             @Component({{ selector: 'app-page', templateUrl: '../markup/page.html' }})\n\
+             export class Page {{\n  title = '{title}';\n}}\n"
+        )
+    };
+    let (before, after) = (component("page"), component("sheet"));
+    let fixture = Fixture::revisions(
+        &[
+            ("rift.toml", "[source]\nexclude = ['markup/**']\n"),
+            ("pages/package.json", "{\"name\": \"pages\"}\n"),
+            ("pages/page.ts", before.as_str()),
+            ("markup/package.json", "{\"name\": \"markup\"}\n"),
+            ("markup/page.html", "<h1 id=\"top\">one</h1>\n"),
+        ],
+        &[
+            ("pages/page.ts", after.as_str()),
+            ("markup/page.html", "<h1 id=\"top\">two</h1>\n"),
+        ],
+        &[],
+    )?;
+    let root = fixture.directory.path();
+    let current = published(root)?;
+    let selection = serde_json::from_value(
+        json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}}),
+    )?;
+    let answer = local_change(root, &selection, &current, current.workspace_limits())?;
+    let wire = serde_json::to_value(&answer)?.to_string();
+    assert!(wire.contains("pages/page.ts"), "{wire}");
+    assert!(!wire.contains("markup/"), "{wire}");
+    Ok(())
+}
+
+/// A template only known at run time leaves no declaration of its component out, so the
+/// comparison still tells which ones are new and which are gone.
+#[test]
+fn a_component_with_an_unknown_template_names_its_changed_declarations() -> TestResult {
+    const COMPONENT: &str = "import { Component } from '@angular/core';\n\
+         @Component({ selector: 'app-page', template: selected })\n\
+         export class Page {\n  title = 'page';\n}\n";
+    let old = format!("{COMPONENT}export function old(): number {{\n  return 1;\n}}\n");
+    let fixture = Fixture::baseline(&[("package.json", "{}\n"), ("src/page.ts", old.as_str())])?;
+    let root = fixture.directory.path();
+    fs::write(
+        root.join("src/page.ts"),
+        format!("{COMPONENT}export function fresh(): string {{\n  return 'new';\n}}\n"),
+    )?;
+    let mut kinds = uncommitted(root, "src/page.ts")?
+        .into_iter()
+        .map(|(kind, ..)| kind)
+        .collect::<Vec<_>>();
+    kinds.sort_by_key(|kind| *kind != ChangeKind::Removed);
+    assert_eq!(kinds, [ChangeKind::Removed, ChangeKind::Added]);
+    Ok(())
+}
+
+/// A template no component names is ordinary markup, whose elements and attributes are
+/// declarations: they come with the edit of the component that named it.
+#[test]
+fn a_template_its_component_lets_go_declares_its_markup() -> TestResult {
+    let fixture = Fixture::baseline(COMPONENT_TREE)?;
+    let root = fixture.directory.path();
+    fs::write(root.join("src/page.ts"), "export class Page {}\n")?;
+    let kinds = uncommitted(root, "src/page.html")?
+        .into_iter()
+        .map(|(kind, ..)| kind)
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, [ChangeKind::Added, ChangeKind::Added]);
+    Ok(())
+}
+
+/// The committed side names an implementation by its type, whose file no edit touched, as the
+/// index of the saved files does.
+#[test]
+fn an_edited_implementation_is_named_by_its_type_in_an_unchanged_file() -> TestResult {
+    const HELD: &str = "rift://symbol/rust/beacon/shape#Held";
+    const METHOD: &str = "    pub fn held(&self) -> u32 {\n        self.side\n    }\n";
+    const FRESH: &str = "    pub fn fresh(&self) -> u32 {\n        3\n    }\n";
+    for (library, written) in [
+        ("pub mod held;\npub mod shape;\n", "impl crate::shape::Held"),
+        (
+            "pub mod held;\npub mod shape;\n",
+            "use crate::shape::Held;\nimpl Held",
+        ),
+        (
+            "pub mod held;\npub mod shape;\npub use shape::Held;\n",
+            "impl crate::Held",
+        ),
+    ] {
+        let source = format!("{written} {{\n{METHOD}}}\n");
+        let fixture = Fixture::baseline(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", library),
+            ("src/shape.rs", "pub struct Held {\n    pub side: u32,\n}\n"),
+            ("src/held.rs", source.as_str()),
+        ])?;
+        let root = fixture.directory.path();
+        let named = |member: &str| Some(format!("{HELD}{member}"));
+        fs::write(
+            root.join("src/held.rs"),
+            format!("{written} {{\n{METHOD}{FRESH}}}\n"),
+        )?;
+        let mut edited = uncommitted(root, "src/held.rs")?;
+        edited.sort_by(|left, right| left.2.cmp(&right.2));
+        assert_eq!(
+            edited,
+            [
+                (ChangeKind::Modified, named(""), named("")),
+                (ChangeKind::Added, None, named("/fresh")),
+            ],
+            "{written}"
+        );
+        fs::write(root.join("src/held.rs"), "")?;
+        let mut removed = uncommitted(root, "src/held.rs")?;
+        removed.sort_by(|left, right| left.1.cmp(&right.1));
+        assert_eq!(
+            removed,
+            [
+                (ChangeKind::Removed, named(""), None),
+                (ChangeKind::Removed, named("/held"), None),
+            ],
+            "{written}"
+        );
+    }
+    Ok(())
+}
+
+/// The module files below an edited one are compared with it. The committed side names their
+/// implementations by a type that no edit touched either, so none of them is a change.
+#[test]
+fn an_implementation_below_an_edited_module_is_no_change() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", "pub mod outer;\npub mod shape;\n"),
+        ("src/shape.rs", "pub struct Held {\n    pub side: u32,\n}\n"),
+        ("src/outer.rs", "pub mod held;\n"),
+        (
+            "src/outer/held.rs",
+            "impl crate::shape::Held {\n    pub fn held(&self) -> u32 {\n        self.side\n    }\n}\n",
+        ),
+    ])?;
+    let root = fixture.directory.path();
+    fs::write(
+        root.join("src/outer.rs"),
+        "pub mod held;\npub fn fresh() {}\n",
+    )?;
+    let below = uncommitted(root, "src/outer/held.rs")?;
+    assert!(below.is_empty(), "{below:?}");
+    let edited = uncommitted(root, "src/outer.rs")?;
+    let [(ChangeKind::Added, None, Some(name))] = edited.as_slice() else {
+        return Err(format!("one added function: {edited:?}").into());
+    };
+    assert_eq!(name, "rift://symbol/rust/beacon/outer#fresh");
+    Ok(())
+}
+
+/// The layouts of a package whose edited module lies below a crate root that is no library:
+/// the manifest beside the package, the files no edit touches, the edited module, and the
+/// module path an index of the whole tree gives it.
+const TARGET_MODULES: [(&str, TreeFiles<'static>, &str, Option<&str>); 8] = [
+    (
+        "",
+        &[("src/main.rs", "mod step;\nfn main() {}\n")],
+        "src/step.rs",
+        Some("beacon/step"),
+    ),
+    (
+        "",
+        &[
+            ("src/lib.rs", "pub fn library() {}\n"),
+            ("src/main.rs", "mod step;\nfn main() {}\n"),
+        ],
+        "src/step.rs",
+        Some("beacon/step"),
+    ),
+    (
+        "",
+        &[("src/bin/other.rs", "mod step;\nfn main() {}\n")],
+        "src/bin/step/mod.rs",
+        Some("other/step"),
+    ),
+    (
+        "",
+        &[("src/bin/other/main.rs", "mod step;\nfn main() {}\n")],
+        "src/bin/other/step.rs",
+        Some("other/step"),
+    ),
+    (
+        "[[bin]]\nname = \"tool\"\npath = \"tools/run.rs\"\n",
+        &[("tools/run.rs", "mod step;\nfn main() {}\n")],
+        "tools/step.rs",
+        Some("tool/step"),
+    ),
+    (
+        "",
+        &[("tests/it.rs", "mod common;\n")],
+        "tests/common/mod.rs",
+        Some("it/common"),
+    ),
+    // Each of the two tests has an address of its own for the module, so a change names none.
+    (
+        "",
+        &[
+            ("tests/it.rs", "mod common;\n"),
+            ("tests/other.rs", "mod common;\n"),
+        ],
+        "tests/common/mod.rs",
+        None,
+    ),
+    // Cargo builds the module as a test of its own as well.
+    (
+        "",
+        &[("tests/it.rs", "mod helper;\n")],
+        "tests/helper.rs",
+        None,
+    ),
+];
+
+/// Both sides of a comparison, and the history, name a module by the crate roots that hold
+/// it, as an index of the whole tree does, though no edit touched those roots.
+#[test]
+fn an_edited_module_is_named_by_the_unchanged_roots_of_its_targets() -> TestResult {
+    const PACKAGE: &str = "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n";
+    const BEFORE: &str = "pub fn one() -> u8 {\n    1\n}\n\npub fn two() -> u8 {\n    2\n}\n\n\
+        pub struct Held;\n\nimpl Held {\n    pub fn size(&self) -> u8 {\n        4\n    }\n}\n";
+    let after = BEFORE.replace("    2\n", "    22\n");
+    for (targets, roots, path, module) in TARGET_MODULES {
+        let manifest = format!("{PACKAGE}{targets}");
+        let mut files = vec![("Cargo.toml", manifest.as_str()), (path, BEFORE)];
+        files.extend(roots);
+        let fixture = Fixture::baseline(&files)?;
+        let root = fixture.directory.path();
+        let name = module.map(|module| format!("rift://symbol/rust/{module}#two"));
+        let expected = [(ChangeKind::Modified, name.clone(), name.clone())];
+        fs::write(root.join(path), &after)?;
+        assert_eq!(uncommitted(root, path)?, expected, "{roots:?}: saved");
+        commit_all(root, "head");
+        let revisions = json!({"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}});
+        let committed = named_changes(root, revisions, path)?;
+        assert_eq!(committed, expected, "{roots:?}: committed");
+        let recorded = recorded_names(&fixture)?;
+        assert_eq!(recorded, [(name.clone(), name)], "{roots:?}: recorded");
+    }
+    Ok(())
+}
+
+/// The addresses before and after each change the history records from `baseline` to `HEAD`.
+fn recorded_names(fixture: &Fixture) -> TestResult<Vec<(Option<String>, Option<String>)>> {
+    let root = fixture.directory.path();
+    let repository = Repository::open(root)?;
+    let before = repository.resolve("baseline")?;
+    let after = repository.resolve("HEAD")?;
+    // As the history task lists them: the commit can hold the state folder of an earlier read.
+    let visible = rift_index::RevisionPaths::build(root, &SourceVisibility::default())?;
+    let blobs = repository.changed_blobs(Some(&before), &after, &|path| visible.includes(path))?;
+    let (records, ..) = committed_changes(
+        root,
+        (Some(&before), &after, blobs.blobs()),
+        fixture.limits,
+        (
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            &LanguageFileSelections::default(),
+        ),
+        &rift_index::WorkspaceContentCache::default(),
+        &|| false,
+    )?;
+    let name = |side: &Option<SymbolAddress>| side.as_ref().map(ToString::to_string);
+    Ok(records
+        .iter()
+        .map(|record| (name(&record.before), name(&record.after)))
+        .collect())
+}
+
+/// Each side names a module by the project files it holds itself: an edited manifest, and a
+/// `setup.py` that only the saved files have.
+#[test]
+fn each_side_of_a_change_names_a_module_by_its_own_project_files() -> TestResult {
+    let tree = [
+        ("pyproject.toml", PYTHON_MODULES),
+        ("lib/a.py", PYTHON_SOURCE),
+        ("lib/b.py", PYTHON_SOURCE),
+    ];
+    let edits: [(&str, &str, bool); 3] = [
+        ("pyproject.toml", PYTHON_PROJECT, true),
+        (
+            "setup.py",
+            "from setuptools import setup\n\nsetup()\n",
+            true,
+        ),
+        (
+            "pyproject.toml",
+            &format!("# A comment.\n{PYTHON_MODULES}"),
+            false,
+        ),
+    ];
+    for (edited, text, is_renamed) in edits {
+        let fixture = Fixture::baseline(&tree)?;
+        let root = fixture.directory.path();
+        fs::write(root.join(edited), text)?;
+        // The same text at another time, so the comparison reads the file.
+        fs::write(root.join("lib/a.py"), PYTHON_SOURCE)?;
+        let changes = uncommitted(root, "lib/a.py")?;
+        assert_eq!(!changes.is_empty(), is_renamed, "{edited}: {changes:?}");
+        let is_module = |side: Option<&str>, module: &str, name: &str| {
+            side.is_some_and(|side| side.ends_with(&format!("/{module}#{name}")))
+        };
+        for name in ["one", "two"] {
+            let renamed = changes.iter().any(|(kind, before, after)| {
+                *kind == ChangeKind::Modified
+                    && is_module(before.as_deref(), "a", name)
+                    && !is_module(before.as_deref(), "lib/a", name)
+                    && is_module(after.as_deref(), "lib/a", name)
+            });
+            assert_eq!(renamed, is_renamed, "{edited}: {changes:?}");
+        }
+        fs::write(root.join(edited), PYTHON_MODULES)?;
+        if edited != "pyproject.toml" {
+            fs::remove_file(root.join(edited))?;
+        }
+        let left = uncommitted(root, "lib/a.py")?;
+        assert!(left.is_empty(), "{edited}: {left:?}");
+    }
+    Ok(())
+}
+
+/// A package file and a listed module that `[source]` excludes are named by no change, and the
+/// visible modules keep one name on both sides.
+#[test]
+fn a_change_names_no_python_context_the_source_policy_excludes() -> TestResult {
+    const LISTED: &str = "[build-system]\nrequires = ['setuptools==80.9.0']\n\
+        build-backend = 'setuptools.build_meta'\n\
+        [tool.setuptools]\npy-modules = ['a', 'hidden']\npackage-dir = { '' = 'lib' }\n";
+    const EXCLUDING: &str =
+        "[source]\nexclude = ['kit/lib/hidden.py', 'kit/lib/pkg/__init__.py']\n";
+    let fixture = Fixture::baseline(&[
+        ("rift.toml", EXCLUDING),
+        ("kit/pyproject.toml", LISTED),
+        ("kit/lib/a.py", PYTHON_SOURCE),
+        ("kit/lib/hidden.py", PYTHON_SOURCE),
+        ("kit/lib/pkg/__init__.py", PYTHON_SOURCE),
+        ("kit/lib/pkg/inner.py", PYTHON_SOURCE),
+    ])?;
+    let root = fixture.directory.path();
+    let grown = format!("{PYTHON_SOURCE}\n\ndef fresh():\n    return 3\n");
+    for path in [
+        "kit/lib/a.py",
+        "kit/lib/hidden.py",
+        "kit/lib/pkg/__init__.py",
+        "kit/lib/pkg/inner.py",
+    ] {
+        fs::write(root.join(path), &grown)?;
+    }
+    let excluded = ["kit/lib/hidden.py", "kit/lib/pkg/__init__.py"];
+    let visibility = SourceVisibility::new(
+        Vec::new(),
+        excluded.iter().map(ToString::to_string).collect(),
+        true,
+    );
+    let params = json!({"change": {"from": {"revision": "HEAD"}, "to": {}}});
+    let answer = fixture.search_with_visibility(&params, &visibility)?;
+    assert_eq!(
+        function_changes(&answer),
+        [
+            row("fresh", "added", None, Some("kit/lib/a.py")),
+            row("fresh", "added", None, Some("kit/lib/pkg/inner.py")),
+        ]
+    );
+    let written = serde_json::to_string(&answer)?;
+    for path in excluded {
+        assert!(!written.contains(path), "{written}");
+    }
+    Ok(())
+}
+
+/// A glob character in a path of another worktree stands for itself, so the file is compared.
+#[test]
+fn another_worktree_compares_a_file_whose_folder_is_named_like_a_pattern() -> TestResult {
+    let fixture = Fixture::baseline(&[("app/[id]/a.py", PYTHON_SOURCE)])?;
+    let folder = tempfile::tempdir()?;
+    let checkout = folder.path().canonicalize()?.join("checkout");
+    let checkout_name = checkout.to_str().ok_or("checkout")?;
+    git(
+        fixture.directory.path(),
+        &["worktree", "add", "-b", "other", checkout_name],
+    );
+    fs::write(
+        checkout.join("app/[id]/a.py"),
+        format!("{PYTHON_SOURCE}\n\ndef fresh():\n    return 3\n"),
+    )?;
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {"worktree": checkout_name}}
+    }))?;
+    assert_eq!(
+        function_changes(&answer),
+        [row("fresh", "added", None, Some("app/[id]/a.py"))]
+    );
+    Ok(())
+}
+
+/// A manifest outside `[source].include` names no module of another worktree, as it names none
+/// at the commit.
+#[test]
+fn another_worktree_reads_no_manifest_the_source_policy_leaves_out() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        ("rift.toml", "[source]\ninclude = ['**/*.py']\n"),
+        ("part/pyproject.toml", PYTHON_PROJECT),
+        ("part/a.py", PYTHON_SOURCE),
+    ])?;
+    let folder = tempfile::tempdir()?;
+    let checkout = folder.path().canonicalize()?.join("checkout");
+    let checkout_name = checkout.to_str().ok_or("checkout")?;
+    git(
+        fixture.directory.path(),
+        &["worktree", "add", "-b", "other", checkout_name],
+    );
+    fs::write(
+        checkout.join("part/a.py"),
+        format!("{PYTHON_SOURCE}\n\ndef fresh():\n    return 3\n"),
+    )?;
+    let visibility = SourceVisibility::new(vec!["**/*.py".to_owned()], Vec::new(), true);
+    let params = json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {"worktree": checkout_name}}
+    });
+    let answer = fixture.search_with_visibility(&params, &visibility)?;
+    assert_eq!(
+        function_changes(&answer),
+        [row("fresh", "added", None, Some("part/a.py"))]
+    );
+    Ok(())
+}
+
 #[test]
 fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResult {
     let fixture = Fixture::revisions(
@@ -2334,6 +3358,7 @@ fn history_compares_binding_dependents_of_a_changed_cargo_manifest() -> TestResu
             &LanguageFileSelections::default(),
         ),
         &rift_index::WorkspaceContentCache::default(),
+        &|| false,
     )?;
     assert!(covered);
     assert!(changes.iter().any(|change| matches!((&change.before, &change.after), (Some(before), Some(after)) if before != after && before.to_string().contains("beacon") && after.to_string().contains("beacon"))));
@@ -2437,7 +3462,8 @@ fn a_layered_worktree_compares_as_a_whole_build_does() -> TestResult {
         .ok_or("the parameters name a change")?;
     let answers = |service: &ReadService| -> TestResult<(ChangeResult, Value)> {
         let (root, limits) = (service.index().root(), service.workspace_limits());
-        let hits = search_change(root, &params, &selection, service, limits)?;
+        let params = (&params, SearchRows::Page);
+        let hits = search_change(root, params, &selection, service, limits)?;
         Ok((
             local_change(root, &selection, service, limits)?,
             serde_json::to_value(hits)?,
@@ -2462,4 +3488,566 @@ fn a_layered_worktree_compares_as_a_whole_build_does() -> TestResult {
         assert_eq!(layered_hits, whole_hits, "{tree}");
     }
     Ok(())
+}
+
+/// A crate and scripts, in a commit that a second one changes. A worktree is served over the
+/// index of its main checkout only while an edit reaches at most half of the files: most of
+/// these scripts are files that no edit reaches.
+const COMMITTED: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        "[package]\nname = \"beacon\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+    ),
+    (
+        "src/lib.rs",
+        "pub mod area;\npub mod shape;\npub fn lit() -> u32 {\n    area::scale()\n}\npub fn dark() {}\n",
+    ),
+    (
+        "src/area.rs",
+        "use crate::shape::Shape;\nimpl Shape {\n    pub fn area(&self) -> u32 {\n        self.side * scale()\n    }\n}\npub fn scale() -> u32 {\n    2\n}\n",
+    ),
+    (
+        "src/shape.rs",
+        "pub struct Shape {\n    pub side: u32,\n}\n",
+    ),
+    ("pkg/lamp.py", "def lamp():\n    return 1\n"),
+    ("pkg/one.py", "def one():\n    return 1\n"),
+    ("pkg/two.py", "def two():\n    return 2\n"),
+    ("pkg/three.py", "def three():\n    return 3\n"),
+    ("pkg/four.py", "def four():\n    return 4\n"),
+    ("pkg/five.py", "def five():\n    return 5\n"),
+    ("pkg/six.py", "def six():\n    return 6\n"),
+];
+
+const COMMITTED_NEXT: &[(&str, &str)] = &[("pkg/lamp.py", "def lamp():\n    return 2\n")];
+
+const CRATE_ROOT_EDIT: &[Edit] = &[(
+    "src/lib.rs",
+    Some(
+        "pub mod area;\npub mod shape;\npub fn lit() -> u32 {\n    area::scale() + 1\n}\npub fn dim() {}\n",
+    ),
+)];
+
+const EDITS_OF_A_COMMIT: &[(&str, &[Edit])] = &[
+    ("a crate root", CRATE_ROOT_EDIT),
+    (
+        "a manifest",
+        &[
+            (
+                "Cargo.toml",
+                Some("[package]\nname = \"beacon\"\nversion = \"2.0.0\"\nedition = \"2021\"\n"),
+            ),
+            (
+                "src/shape.rs",
+                Some("pub struct Shape {\n    pub side: u32,\n    pub depth: u32,\n}\n"),
+            ),
+        ],
+    ),
+    (
+        "a removed and an added file",
+        &[
+            ("pkg/lamp.py", None),
+            ("pkg/torch.py", Some("def torch():\n    return 1\n")),
+        ],
+    ),
+];
+
+/// Compares `service` with the commits around it twice: with the commit it stands on built
+/// from the repository, which bounds other than those of its index call for, and with that
+/// commit read from the index in memory.
+fn assert_memory_compares_as_built(state: &str, service: &ReadService) -> TestResult {
+    let root = service.index().root();
+    let limits = service.workspace_limits();
+    let others = limits.with_read_bounds(8)?;
+    assert_ne!(limits, others);
+    for selection in [
+        json!({"from": {"revision": "HEAD"}, "to": {}}),
+        json!({"from": {}, "to": {"revision": "HEAD"}}),
+    ] {
+        let case = format!("{state}: {selection}");
+        let selection = serde_json::from_value(selection)?;
+        let built = local_change(root, &selection, service, others)?;
+        assert_eq!(service.commits_in_memory(), 0, "{case}");
+        let held = local_change(root, &selection, service, limits)?;
+        assert_eq!(service.commits_in_memory(), 1, "{case}");
+        assert!(!built.changes.is_empty(), "{case}");
+        assert_eq!(
+            serde_json::to_value(&held)?,
+            serde_json::to_value(&built)?,
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// The checkouts of `commits` with `edits` on top, each served from another kind of index: a
+/// worktree over the index of its main checkout, that main checkout after the edits, and a
+/// whole index of the edited main checkout itself.
+fn edited_checkouts(
+    commits: &[(&str, TreeFiles<'_>)],
+    edits: &[Edit],
+) -> TestResult<(LinkedWorktree, [(&'static str, ReadService); 3])> {
+    let checkouts = LinkedWorktree::of(commits)?;
+    checkouts.edit(edits)?;
+    let worktree = checkouts.overlay_on(checkouts.main_index()?)?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(edits)?;
+    let edited = checkouts.edited_main(&main)?;
+    let whole = checkouts.whole_main()?;
+    let services = [
+        ("a worktree", worktree),
+        ("main", edited),
+        ("a whole index", whole),
+    ];
+    Ok((checkouts, services))
+}
+
+#[test]
+fn a_commit_in_memory_compares_as_a_built_one_does() -> TestResult {
+    let commits = [("first", COMMITTED), ("second", COMMITTED_NEXT)];
+    for (edit, edits) in EDITS_OF_A_COMMIT {
+        let (_checkouts, services) = edited_checkouts(&commits, edits)?;
+        for (state, service) in &services {
+            assert_memory_compares_as_built(&format!("{state} with {edit}"), service)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files whose declarations a comparison of `HEAD` with the saved files of `service`
+/// reads under `limits`.
+fn compared_files(service: &ReadService, limits: WorkspaceIndexLimits) -> TestResult<Vec<String>> {
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let compared = Comparison::open(service.index().root(), &selection, service, limits)?;
+    let (before, after, _, _) = compared.changes()?;
+    let mut files = before
+        .iter()
+        .chain(&after)
+        .map(|row| row.matched.file.path().as_str().to_owned())
+        .collect::<Vec<_>>();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// An edit of a crate root brings the files of its modules into the comparison. Both sides
+/// read them from one index in memory, so the edited file alone is compared.
+#[test]
+fn files_both_sides_read_from_one_index_are_not_compared() -> TestResult {
+    let commits = [("first", COMMITTED), ("second", COMMITTED_NEXT)];
+    let (_checkouts, services) = edited_checkouts(&commits, CRATE_ROOT_EDIT)?;
+    for (state, service) in &services {
+        let limits = service.workspace_limits();
+        let built = compared_files(service, limits.with_read_bounds(8)?)?;
+        assert_eq!(service.commits_in_memory(), 0, "{state}");
+        assert_eq!(
+            built,
+            ["src/area.rs", "src/lib.rs", "src/shape.rs"],
+            "{state}"
+        );
+        let held = compared_files(service, limits)?;
+        assert_eq!(service.commits_in_memory(), 1, "{state}");
+        assert_eq!(held, ["src/lib.rs"], "{state}");
+    }
+    Ok(())
+}
+
+/// The crate root and the module `area` of [`COMMITTED`].
+const DARK_IN_ROOT: &[(&str, &str)] = &[COMMITTED[1], COMMITTED[2]];
+
+/// [`DARK_IN_ROOT`] with the function `dark` in the module instead of the root.
+const DARK_IN_AREA: &[(&str, &str)] = &[
+    (
+        "src/lib.rs",
+        "pub mod area;\npub mod shape;\npub fn lit() -> u32 {\n    area::scale()\n}\n",
+    ),
+    (
+        "src/area.rs",
+        "use crate::shape::Shape;\nimpl Shape {\n    pub fn area(&self) -> u32 {\n        self.side * scale()\n    }\n}\npub fn scale() -> u32 {\n    2\n}\npub fn dark() {}\n",
+    ),
+];
+
+/// A declaration moves between an edited crate root and the file of one of its modules, which
+/// the comparison leaves out while no edit touches it.
+#[test]
+fn a_declaration_moved_to_or_from_a_module_file_is_one_change() -> TestResult {
+    const ROOT: &str = "rift://symbol/rust/beacon#dark";
+    const AREA: &str = "rift://symbol/rust/beacon/area#dark";
+    for (committed, saved, from, to) in [
+        (DARK_IN_ROOT, DARK_IN_AREA, ROOT, AREA),
+        (DARK_IN_AREA, DARK_IN_ROOT, AREA, ROOT),
+    ] {
+        let second = [COMMITTED_NEXT, committed].concat();
+        let commits = [("first", COMMITTED), ("second", second.as_slice())];
+        let edits = saved.iter().map(|(path, text)| (*path, Some(*text)));
+        let (_checkouts, services) = edited_checkouts(&commits, &edits.collect::<Vec<_>>())?;
+        for (state, service) in &services {
+            let case = format!("{state}: {from} to {to}");
+            assert_memory_compares_as_built(&case, service)?;
+            let answer = uncommitted_changes(service)?;
+            let [change] = answer.changes.as_slice() else {
+                return Err(format!("{case}: one change: {answer:?}").into());
+            };
+            assert_eq!(change.kind, ChangeKind::Modified, "{case}");
+            assert_eq!(address(change.before.as_ref()), Some(from), "{case}");
+            assert_eq!(address(change.after.as_ref()), Some(to), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The changes from `HEAD` to the saved files of `service`.
+fn uncommitted_changes(service: &ReadService) -> TestResult<ChangeResult> {
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let (root, limits) = (service.index().root(), service.workspace_limits());
+    Ok(local_change(root, &selection, service, limits)?)
+}
+
+/// A commit holds files that the rules of the checkout ignore. They are not compared, so the
+/// commit is not read until another file changes, and only an edited one is logged.
+#[test]
+fn an_ignored_file_is_not_compared_and_logged_once_edited() -> TestResult {
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let mut files = COMMITTED.to_vec();
+    files.push(("made/kept.rs", "pub fn kept() {}\n"));
+    files.push(("made/out.rs", "pub fn made() -> u32 {\n    1\n}\n"));
+    let ignored: &[(&str, &str)] = &[(".gitignore", "made/\n")];
+    let checkouts = LinkedWorktree::of(&[("first", files.as_slice()), ("ignored", ignored)])?;
+    let clean = checkouts.whole_main()?;
+    assert!(uncommitted_changes(&clean)?.changes.is_empty());
+    assert_eq!(clean.commits_in_memory(), 0);
+    assert_eq!(compare_warnings(&mut drain), Vec::<String>::new());
+
+    checkouts.edit_main(&[
+        ("made/out.rs", Some("pub fn remade() -> u32 {\n    2\n}\n")),
+        ("pkg/lamp.py", None),
+    ])?;
+    let edited = checkouts.edited_main(&clean)?;
+    let changes = uncommitted_changes(&edited)?.changes;
+    assert!(!changes.is_empty());
+    for change in &changes {
+        assert_eq!(change.kind, ChangeKind::Removed);
+        let source = &change.before.as_ref().ok_or("a removed source")?.source;
+        assert!(source.to_string().contains("pkg/lamp.py"), "{source}");
+    }
+    let warnings = compare_warnings(&mut drain);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let fields: Value = serde_json::from_str(&warnings[0])?;
+    assert_eq!(fields["files"], "1");
+    assert_eq!(fields["example"], "made/out.rs");
+    Ok(())
+}
+
+/// A file that moved out of an ignored folder is gone from there, so it is still compared and
+/// shows as one moved declaration.
+#[test]
+fn a_file_moved_out_of_an_ignored_folder_is_still_paired() -> TestResult {
+    let glow = "def glow():\n    return 7\n";
+    let mut files = COMMITTED.to_vec();
+    files.push(("made/glow.py", glow));
+    let ignored: &[(&str, &str)] = &[(".gitignore", "made/\n")];
+    let checkouts = LinkedWorktree::of(&[("first", files.as_slice()), ("ignored", ignored)])?;
+    let clean = checkouts.whole_main()?;
+    checkouts.edit_main(&[("made/glow.py", None), ("pkg/glow.py", Some(glow))])?;
+    let edited = checkouts.edited_main(&clean)?;
+    let changes = uncommitted_changes(&edited)?.changes;
+    let source = |side: Option<&ChangeIdentity>| side.map(|side| side.source.to_string());
+    let moved = changes
+        .iter()
+        .find(|change| {
+            source(change.after.as_ref()).is_some_and(|after| after.contains("pkg/glow.py"))
+        })
+        .ok_or("the moved declaration")?;
+    let before = source(moved.before.as_ref()).ok_or("its place in the commit")?;
+    assert!(before.contains("made/glow.py"), "{before}");
+    Ok(())
+}
+
+/// No search answers from a lockfile, and it is compared once it was edited alone.
+#[test]
+fn an_unedited_lockfile_is_not_compared() -> TestResult {
+    let mut files = COMMITTED.to_vec();
+    files.push(("Cargo.lock", "version = 4\n"));
+    let checkouts = LinkedWorktree::of(&[("first", files.as_slice())])?;
+    let clean = checkouts.whole_main()?;
+    assert!(uncommitted_changes(&clean)?.changes.is_empty());
+    assert_eq!(clean.commits_in_memory(), 0);
+
+    checkouts.edit_main(&[("Cargo.lock", Some("version = 4\n# edited\n"))])?;
+    let edited = checkouts.edited_main(&clean)?;
+    uncommitted_changes(&edited)?;
+    assert_eq!(edited.commits_in_memory(), 1);
+    Ok(())
+}
+
+/// The fields of each warning a comparison logged since the last call.
+fn compare_warnings(drain: &mut rift_tracing::LogDrain) -> Vec<String> {
+    drain
+        .queued_records()
+        .iter()
+        .filter(|record| record.operation() == "change.compare" && record.level() == "warn")
+        .map(|record| record.fields().to_owned())
+        .collect()
+}
+
+fn address(side: Option<&ChangeIdentity>) -> Option<&str> {
+    side?.fqdn.as_ref().map(SymbolAddress::as_str)
+}
+
+/// A renamed package and a renamed module give declarations of files that no edit touched
+/// other addresses. The two sides hold such a file apart, so it stays compared.
+#[test]
+fn a_file_that_an_edit_of_another_one_places_elsewhere_is_compared() -> TestResult {
+    let commits = [("first", COMMITTED), ("second", COMMITTED_NEXT)];
+    let cases: [(&str, &[Edit], &[&str]); 2] = [
+        (
+            "a renamed package",
+            &[(
+                "Cargo.toml",
+                Some("[package]\nname = \"lantern\"\nversion = \"1.0.0\"\nedition = \"2021\"\n"),
+            )],
+            &["src/area.rs", "src/lib.rs", "src/shape.rs"],
+        ),
+        (
+            "a renamed module",
+            &[(
+                "src/lib.rs",
+                Some(
+                    "#[path = \"area.rs\"]\npub mod zone;\npub mod shape;\npub fn lit() -> u32 {\n    zone::scale()\n}\npub fn dark() {}\n",
+                ),
+            )],
+            &["src/area.rs", "src/lib.rs"],
+        ),
+    ];
+    for (edit, edits, expected) in cases {
+        let (_checkouts, services) = edited_checkouts(&commits, edits)?;
+        for (state, service) in &services {
+            let case = format!("{state} with {edit}");
+            assert_memory_compares_as_built(&case, service)?;
+            let mut files = Vec::new();
+            for change in uncommitted_changes(service)?.changes {
+                files.extend(changed_path(&serde_json::to_value(&change.after)?));
+            }
+            // The keys of an edited manifest are declarations as well.
+            files.retain(|path| path != "Cargo.toml");
+            files.sort();
+            files.dedup();
+            assert_eq!(files, expected, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// A build output that Git ignores decides the module of its source. A commit built from the
+/// repository cannot tell of it, so two commits are compared under one reading: the
+/// declarations a commit left alone are no change.
+#[test]
+fn commits_of_which_one_is_in_memory_are_read_alike() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[
+        (
+            "first",
+            &[
+                (".gitignore", "dist/\n"),
+                (
+                    "package.json",
+                    "{\"name\": \"beacon\", \"version\": \"1.0.0\", \"main\": \"dist/main.js\"}\n",
+                ),
+                (
+                    "src/main.ts",
+                    "export function lit() {\n  return 1;\n}\nexport function dark() {}\n",
+                ),
+            ],
+        ),
+        (
+            "second",
+            &[(
+                "src/main.ts",
+                "export function lit() {\n  return 2;\n}\nexport function dark() {}\n",
+            )],
+        ),
+    ])?;
+    checkouts.edit_main(&[("dist/main.js", Some("exports.lit = () => 2;\n"))])?;
+    let service = checkouts.whole_main()?;
+    let selection = serde_json::from_value(
+        json!({"from": {"revision": "HEAD~1"}, "to": {"revision": "HEAD"}}),
+    )?;
+    let root = service.index().root();
+    let answer = local_change(root, &selection, &service, service.workspace_limits())?;
+    assert_eq!(answer.changes.len(), 1, "{answer:?}");
+    assert_eq!(answer.changes[0].kind, ChangeKind::Modified);
+    assert_eq!(service.commits_in_memory(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_new_commit_is_compared_from_memory() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    let edited = checkouts.edited_main(&main)?;
+    assert_memory_compares_as_built("an edit", &edited)?;
+
+    checkouts.commit_main("third");
+    checkouts.edit_main(&[(
+        "src/shape.rs",
+        Some("pub struct Shape {\n    pub side: u64,\n}\n"),
+    )])?;
+    let next = checkouts.edited_main(&edited)?;
+    assert_memory_compares_as_built("an edit after a commit", &next)
+}
+
+/// The id of the commit the checkout of `service` stands on.
+fn checked_out(service: &ReadService) -> TestResult<String> {
+    let repository = rift_history::Repository::open(service.index().root())?;
+    Ok(repository.resolve("HEAD")?.commit_id())
+}
+
+/// The commit a checkout stands on is prepared once a comparison read one: after the checkout
+/// took a new base, and after a commit. Nobody pays for it before.
+#[test]
+fn a_commit_is_prepared_after_the_first_comparison() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    let edited = checkouts.edited_main(&main)?;
+    let second = checked_out(&edited)?;
+    assert!(!edited.owes_commit(&second));
+    edited.prepare_commit(&|| false)?;
+    assert_eq!(edited.commits_in_memory(), 0, "nobody compared yet");
+    let read = uncommitted_changes(&edited)?;
+    assert!(!read.changes.is_empty());
+
+    let folded = std::sync::Arc::new(edited.index().folded(&|| false)?);
+    let rebased = checkouts.rebased_main(&edited, &folded)?;
+    assert!(rebased.owes_commit(&second));
+    rebased.prepare_commit(&|| false)?;
+    assert_eq!(rebased.commits_in_memory(), 1);
+    assert!(!rebased.owes_commit(&second));
+    let prepared = uncommitted_changes(&rebased)?;
+    assert_eq!(
+        serde_json::to_value(&prepared)?,
+        serde_json::to_value(&read)?
+    );
+
+    checkouts.commit_main("third");
+    let third = checked_out(&rebased)?;
+    assert!(rebased.owes_commit(&third));
+    rebased.prepare_commit(&|| false)?;
+    assert!(!rebased.owes_commit(&third));
+    assert_eq!(rebased.commits_in_memory(), 1, "the former commit left");
+    assert!(uncommitted_changes(&rebased)?.changes.is_empty());
+    Ok(())
+}
+
+/// A comparison that arrives while the commit is prepared waits for it and finds it held. One
+/// under way builds what it needs, so the preparation waits for its end.
+#[test]
+fn a_comparison_waits_for_the_commit_under_preparation() -> TestResult {
+    const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    let edited = checkouts.edited_main(&main)?;
+    uncommitted_changes(&edited)?;
+    let folded = std::sync::Arc::new(edited.index().folded(&|| false)?);
+    let rebased = checkouts.rebased_main(&edited, &folded)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+
+    let comparing = runtime.block_on(rebased.comparing());
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let third = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2;
+    assert!(rebased.prepare_commit(&third).is_err());
+    assert_eq!(asked.into_inner(), 3, "it waits for the comparison");
+    assert_eq!(rebased.commits_in_memory(), 0);
+    drop(comparing);
+
+    assert!(rebased.prepare_commit(&|| true).is_err());
+    assert_eq!(rebased.commits_in_memory(), 0, "the build was cancelled");
+
+    // The build goes on once the comparison waits for it, and is cancelled when none comes.
+    let (begun, begins) = std::sync::mpsc::channel();
+    let until = std::time::Instant::now() + WAIT_MAX;
+    let is_alone = || {
+        let _ = begun.send(());
+        while !rebased.is_comparison_waiting() {
+            if std::time::Instant::now() > until {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    };
+    std::thread::scope(|scope| -> TestResult {
+        let preparing = scope.spawn(|| rebased.prepare_commit(&is_alone));
+        begins.recv_timeout(WAIT_MAX)?;
+        let _comparing = runtime.block_on(rebased.comparing());
+        assert_eq!(rebased.commits_in_memory(), 1);
+        preparing.join().map_err(|_| "the preparation panicked")??;
+        Ok(())
+    })
+}
+
+/// The comparison a preparation waited for can have read the commit under other rules than the
+/// one before it. The preparation reads it under those, as the next comparison will.
+#[test]
+fn a_commit_is_prepared_under_the_rules_of_the_last_comparison() -> TestResult {
+    let checkouts = LinkedWorktree::of(&[("first", COMMITTED), ("second", COMMITTED_NEXT)])?;
+    let main = checkouts.whole_main()?;
+    checkouts.edit_main(CRATE_ROOT_EDIT)?;
+    let edited = checkouts.edited_main(&main)?;
+    uncommitted_changes(&edited)?;
+    let folded = std::sync::Arc::new(edited.index().folded(&|| false)?);
+    let rebased = checkouts.rebased_main(&edited, &folded)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+
+    let comparing = std::sync::Mutex::new(Some(runtime.block_on(rebased.comparing())));
+    let ends_under_other_rules = || {
+        let ended = comparing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if ended.is_some() {
+            rebased.expect_comparisons(CommitRules {
+                limits: rebased.workspace_limits(),
+                visibility: SourceVisibility::default()
+                    .with_force_include(vec!["src/excluded.rs".to_owned()]),
+                inclusion: TextFileInclusion::default(),
+                languages: LanguageFileSelections::default(),
+            });
+        }
+        drop(ended);
+        false
+    };
+    rebased.prepare_commit(&ends_under_other_rules)?;
+    assert!(!rebased.owes_commit(&checked_out(&rebased)?));
+    Ok(())
+}
+
+/// Git holds the files of this checkout with other line endings than the checkout, so the
+/// bytes in memory are not the committed ones.
+#[test]
+fn a_checkout_with_converted_line_endings_is_compared_from_memory() -> TestResult {
+    let root = tempfile::tempdir()?;
+    init(root.path());
+    git(root.path(), &["config", "core.autocrlf", "true"]);
+    let write = |files: &[(&str, &str)]| -> TestResult {
+        for (path, text) in files {
+            write_all(root.path(), &[(*path, text.replace('\n', "\r\n").as_str())])?;
+        }
+        Ok(())
+    };
+    for (message, files) in [("first", COMMITTED), ("second", COMMITTED_NEXT)] {
+        write(files)?;
+        commit_settled(root.path(), message, files.iter().map(|(path, _)| path));
+    }
+    let clean = published(root.path())?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let answer = local_change(root.path(), &selection, &clean, clean.workspace_limits())?;
+    assert!(answer.changes.is_empty(), "{answer:?}");
+    assert_eq!(clean.commits_in_memory(), 0, "no file is compared");
+
+    for (path, text) in CRATE_ROOT_EDIT {
+        write(&[(*path, text.ok_or("the edit writes the file")?)])?;
+    }
+    assert_memory_compares_as_built("converted line endings", &published(root.path())?)
 }

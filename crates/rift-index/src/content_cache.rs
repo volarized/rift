@@ -10,10 +10,10 @@ use rift_core::{FileKey, ProjectPath};
 use rift_error::{RiftError, errors};
 use rift_protocol::file_identity::FileIdentity;
 use rift_syntax::{
-    SyntaxDocument, SyntaxFacts, SyntaxLimits, SyntaxProvider, SyntaxSource, registry,
+    HeldTree, SyntaxDocument, SyntaxFacts, SyntaxLimits, SyntaxProvider, SyntaxSource, registry,
 };
 
-use crate::held_trees::{HELD_FILE_BYTES_MIN, HeldTrees};
+use crate::held_trees::{HELD_FILE_BYTES_MIN, HeldSizeReading, HeldTrees};
 use crate::repository_content::RepositoryContent;
 
 /// `cache.entry.count`: entries held by each bounded content cache.
@@ -76,6 +76,10 @@ pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     held_trees: Arc<Mutex<HeldTrees>>,
+    held_size: HeldSizeReading,
+    /// Edited files that were parsed with a tree at hand.
+    #[cfg(test)]
+    pub(crate) edits_through_a_tree: Arc<AtomicU64>,
     build_path_requests: Arc<Mutex<BuildPathRequests>>,
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
@@ -104,6 +108,9 @@ impl Default for WorkspaceContentCache {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
             object_bytes: Arc::default(),
             held_trees: Arc::default(),
+            held_size: HeldSizeReading::default(),
+            #[cfg(test)]
+            edits_through_a_tree: Arc::default(),
             build_path_requests: Arc::default(),
             entry_count,
             _entry_count_reading: entry_count_reading,
@@ -426,10 +433,46 @@ impl WorkspaceContentCache {
             return provider.analyze(source, limits);
         }
         let mut held = self.held_trees().take(source.path, provider);
-        let document = provider.analyze_held(source, limits, &mut held)?;
-        self.held_trees()
-            .hold(source.path, provider, source.text.len(), held);
-        Ok(document)
+        #[cfg(test)]
+        if !held.is_empty() {
+            self.edits_through_a_tree.fetch_add(1, Ordering::Relaxed);
+        }
+        // A file refused under a bound of its facts has a tree too, and the next edit of it
+        // parses only what it changes.
+        let document = rift_tracing::traced!(
+            component = "index",
+            operation = "index.analyze_edited",
+            bytes = source.text.len(),
+            { provider.analyze_held(source, limits, &mut held) }
+        );
+        let mut trees = self.held_trees();
+        trees.hold(source.path, provider, source.text.len(), held);
+        self.held_size.record(&trees);
+        drop(trees);
+        document
+    }
+
+    /// Parses a large file nobody edited yet and leaves its tree for the first edit, when no
+    /// tree of it is held and there is room without dropping another. Answers whether it is held.
+    pub(crate) fn hold_ahead(
+        &self,
+        source: SyntaxSource<'_>,
+        provider: &dyn SyntaxProvider,
+        limits: SyntaxLimits,
+    ) -> bool {
+        let bytes = source.text.len();
+        if !is_registered_provider(provider)
+            || !self.held_trees().has_room(source.path, provider, bytes)
+        {
+            return false;
+        }
+        let mut held = HeldTree::default();
+        // The index holds the facts of this text already, and named a refusal.
+        let _ = provider.analyze_held(source, limits, &mut held);
+        let mut trees = self.held_trees();
+        let is_held = trees.hold_ahead(source.path, provider, bytes, held);
+        self.held_size.record(&trees);
+        is_held
     }
 
     fn held_trees(&self) -> MutexGuard<'_, HeldTrees> {
@@ -700,6 +743,43 @@ mod tests {
     }
 
     #[test]
+    fn worktrees_share_the_held_files_and_report_their_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let directory = tempfile::tempdir()?;
+        let provider = registry::provider_for_extension("py").expect("the Python provider");
+        let path = ProjectPath::new("large.py")?;
+        let statement = "limit = 1\n";
+        let text = statement.repeat(HELD_FILE_BYTES_MIN / statement.len() + 1);
+        let cache = WorkspaceContentCache::default();
+        let source = SyntaxSource {
+            path: &path,
+            text: &text,
+            identity: None,
+        };
+        for name in ["main", "linked"] {
+            let root = directory.path().join(name);
+            std::fs::create_dir(&root)?;
+            let worktree = cache.for_workspace(&root)?;
+            worktree.analyze_edited(source, provider, SyntaxLimits::new(1 << 22, 1 << 20, 512)?)?;
+        }
+        let metrics = recorder.metrics();
+        let size = |name| {
+            let labels = [("cache.name", name)];
+            let series = metrics.find("cache.held.size", &labels).expect("a reading");
+            series.value().clone()
+        };
+        let bytes = u32::try_from(text.len())?;
+        assert_eq!(
+            size("HeldSources"),
+            rift_tracing::SeriesValue::Sum(f64::from(bytes)),
+            "both worktrees hold the file once",
+        );
+        assert_ne!(size("HeldRows"), rift_tracing::SeriesValue::Sum(0.0));
+        Ok(())
+    }
+
+    #[test]
     fn linked_worktree_restores_facts_after_the_first_cache_is_dropped()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -722,7 +802,7 @@ mod tests {
         let provider = registry::provider_for_extension("rs").ok_or("Rust provider")?;
         let path = ProjectPath::new("lib.rs")?;
         let limits = SyntaxLimits::default();
-        let digest = identity(7, source.len());
+        let file_key = identity(7, source.len());
         let facts = provider
             .analyze(
                 SyntaxSource {
@@ -738,14 +818,14 @@ mod tests {
             )?
             .into_facts();
         let cache = WorkspaceContentCache::default().for_workspace(&main)?;
-        cache.remember(&digest, (limits, 0), provider, &facts, 2, false);
+        cache.remember(&file_key, (limits, 0), provider, &facts, 2, false);
         cache.flush_repository()?;
         drop(cache);
 
         let cache = WorkspaceContentCache::default().for_workspace(&linked)?;
         let restored = cache
             .restore(
-                &digest,
+                &file_key,
                 (
                     source,
                     FileKey::released("fixture-record".into(), "7".into(), "source".into()),
@@ -757,15 +837,15 @@ mod tests {
         assert_eq!(restored.as_ref(), facts.as_ref());
         assert!(!Arc::ptr_eq(&restored, &facts));
         assert!(
-            cache.holds_syntax(&digest, (limits, 0), provider),
+            cache.holds_syntax(&file_key, (limits, 0), provider),
             "a linked worktree finds the saved facts without reading them"
         );
-        assert!(!cache.holds_syntax(&digest, (limits, 1), provider));
+        assert!(!cache.holds_syntax(&file_key, (limits, 1), provider));
         assert!(!cache.holds_syntax(&identity(9, source.len()), (limits, 0), provider));
         assert!(
             cache
                 .restore(
-                    &digest,
+                    &file_key,
                     (
                         source,
                         FileKey::released("fixture-record".into(), "7".into(), "source".into())
@@ -821,10 +901,10 @@ mod tests {
             )
             .expect("source parses")
             .into_facts();
-        let digest = identity(7, source.len());
+        let file_key = identity(7, source.len());
         let cache = WorkspaceContentCache::default();
         cache.insert(
-            &digest,
+            &file_key,
             (SyntaxLimits::default(), 0),
             registered,
             &source,
@@ -833,11 +913,11 @@ mod tests {
         );
 
         let (custom_source, custom_syntax) =
-            cache.get(&digest, (SyntaxLimits::default(), 0), &custom);
+            cache.get(&file_key, (SyntaxLimits::default(), 0), &custom);
         assert!(custom_source.is_none());
         assert!(custom_syntax.is_none());
         let (registered_source, registered_syntax) =
-            cache.get(&digest, (SyntaxLimits::default(), 0), registered);
+            cache.get(&file_key, (SyntaxLimits::default(), 0), registered);
         assert!(registered_source.is_some());
         assert!(registered_syntax.is_some());
         assert_eq!(cache.entry_count(), 1);
@@ -868,22 +948,22 @@ mod tests {
                 )
                 .expect("source parses")
                 .into_facts();
-            let digest = identity(u8::try_from(index).expect("fixture id"), source.len());
-            cache.insert(&digest, (limits, 0), provider, &source, &syntax, 128);
-            live.push((digest, source, syntax));
+            let file_key = identity(u8::try_from(index).expect("fixture id"), source.len());
+            cache.insert(&file_key, (limits, 0), provider, &source, &syntax, 128);
+            live.push((file_key, source, syntax));
         }
         assert_eq!(cache.entry_count(), 128);
 
-        let (digest, source, syntax) = live.last().expect("last live source");
+        let (file_key, source, syntax) = live.last().expect("last live source");
         let (shared_source, shared_syntax) =
-            cache.insert(digest, (limits, 0), provider, source, syntax, 8);
+            cache.insert(file_key, (limits, 0), provider, source, syntax, 8);
 
         assert_eq!(cache.entry_count(), 8);
         assert!(Arc::ptr_eq(source, &shared_source));
         assert!(Arc::ptr_eq(syntax, &shared_syntax));
         assert_eq!(shared_source.as_str(), "pub fn beacon_127() {}\n");
         assert_eq!(shared_syntax.symbols()[0].name, "beacon_127");
-        let (reused_source, reused_syntax) = cache.get(digest, (limits, 0), provider);
+        let (reused_source, reused_syntax) = cache.get(file_key, (limits, 0), provider);
         assert!(Arc::ptr_eq(
             &reused_source.expect("cached source remains live"),
             source

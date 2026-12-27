@@ -224,6 +224,15 @@ error_namespace! {
         },
     }
 
+    server_start_refused {
+        message = "the rift server (process {pid}) exited before it was listening: {reported}",
+        action = "correct what the server reported, then run `rift server start`; `rift server logs --level error` shows its own records",
+        fields = {
+            pid: required(pid),
+            reported: required(string),
+        },
+    }
+
     server_start_timed_out {
         message = "the started rift server did not report serving within {waited}",
         action = "run `rift server start --foreground` to see the server's diagnostics on stderr",

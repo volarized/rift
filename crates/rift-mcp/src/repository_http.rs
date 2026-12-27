@@ -30,16 +30,17 @@ use crate::http::{
     HttpServer, INDEX_COMPACT_PATH, INDEX_COMPACT_STATUS_PATH, INDEX_SYNC_PATH,
     INDEX_SYNC_STATUS_PATH, IdleTracker, MCP_PATH, RequestGate, STATUS_PATH, STOP_PATH, TokenCheck,
     WORKSPACE_ROOT_HEADER, authorize_request, bind_loopback_listener, guard_loopback_boundary,
-    mint_token, server_result_metadata, watch_idle,
+    mint_token, server_result_metadata, watch_idle_under,
 };
 use crate::identity::BuildCheckout;
 use crate::repository::{
     ConfigurationHold, RepositoryServing, discover_common_directory, held_configuration,
 };
 use crate::server::EngineHold;
+use crate::server_settings::ServerSettings;
 use crate::storage::{RepositoryDatabases, WorkspaceStorage};
 use crate::validation::IndexSupervisor;
-use crate::validation::{ConfigurationFingerprint, ConfigurationState, configuration_fingerprint};
+use crate::validation::{ConfigurationFileState, ConfigurationState, configuration_file_state};
 
 /// Maximum workspace root bytes accepted from one request.
 const WORKSPACE_ROOT_BYTES_MAX: usize = 4_096;
@@ -69,26 +70,42 @@ const _: () = assert!(
 // Every workspace a repository process retains gets a log consumer of its own.
 const _: () = assert!(RunningLogDrain::WORKSPACE_CONSUMERS_MAX as u64 >= SERVER_WORKSPACES_MAX);
 
-/// Interval between reads of the main worktree's `rift.toml` file state.
+/// Longest wait before the watch reads the file state of the server's `rift.toml` again. The
+/// file watcher of the worktree reports an edit at once; this read finds the edit where no
+/// watcher runs yet or an event was lost.
 const CONFIGURATION_WATCH_TICK: Duration = if cfg!(test) {
     Duration::from_millis(50)
 } else {
     Duration::from_secs(1)
 };
 
-/// How long a changed server-start property waits before the server restarts on it. A
-/// `rift config set` that restarts the server itself sends its stop well inside this wait,
-/// and a stop ends the wait without a restart.
-const CONFIGURATION_RESTART_SETTLE: Duration = if cfg!(test) {
-    Duration::from_millis(200)
+/// How long the file state of an edited `rift.toml` stays the same before the server reads
+/// the file.
+const CONFIGURATION_SETTLE: Duration = Duration::from_millis(100);
+
+/// How long an empty or missing `rift.toml` stays so before the server reads it. Such a file
+/// is a valid configuration of defaults, and it is also what a save leaves while it runs: a
+/// shell empties the file when the command that writes it starts, and an editor that renames
+/// the old file away creates the new one after that. An edit that means it goes through within
+/// a second. Text that comes later is an edit of its own, which ends at the values of the text.
+const CONFIGURATION_EMPTY_SETTLE: Duration = Duration::from_millis(800);
+
+/// How long a `rift config set` that restarts the server itself may take to ask for the stop.
+/// A command that ended before that leaves the restart to the server's own watch.
+const CONFIGURATION_COMMAND_RESTART: Duration = if cfg!(test) {
+    Duration::from_millis(800)
 } else {
-    Duration::from_secs(2)
+    Duration::from_secs(10)
 };
+
+/// The most waits of [`CONFIGURATION_SETTLE`] one edit takes: a file written without a pause
+/// is read as it stands then, and again after its next write.
+const CONFIGURATION_SETTLE_WAITS_MAX: usize = 10;
 
 /// The lock a workspace build's turn at the repository's build gate is recorded under.
 const REPOSITORY_BUILD_GATE_LOCK: &str = "repository.build_gate";
 
-/// Serves one repository's workspaces through the process's two worker lanes.
+/// Serves one repository's workspaces through the process's worker lanes.
 ///
 /// Each admitted workspace retains its own server and mutable stores.
 pub(crate) async fn serve_repository_http(
@@ -117,6 +134,16 @@ pub(crate) enum BackgroundIndexing {
     Off,
 }
 
+/// The canonical path of `folder`; `operation` names it in the refusal.
+async fn canonical_folder(operation: &'static str, folder: PathBuf) -> Result<PathBuf, RiftError> {
+    tokio::fs::canonicalize(folder).await.map_err(|error| {
+        errors::mcp::http_serve_failed()
+            .operation(operation)
+            .source(error)
+            .error()
+    })
+}
+
 async fn serve_repository(
     serving: RepositoryServing,
     shutdown: CancellationToken,
@@ -129,22 +156,9 @@ async fn serve_repository(
         common_directory,
         server: server_configuration,
     } = serving;
-    let authority_root = tokio::fs::canonicalize(authority_root)
-        .await
-        .map_err(|error| {
-            errors::mcp::http_serve_failed()
-                .operation("repository authority root")
-                .source(error)
-                .error()
-        })?;
-    let common_directory = tokio::fs::canonicalize(common_directory)
-        .await
-        .map_err(|error| {
-            errors::mcp::http_serve_failed()
-                .operation("repository common directory")
-                .source(error)
-                .error()
-        })?;
+    let authority_root = canonical_folder("repository authority root", authority_root).await?;
+    let common_directory =
+        canonical_folder("repository common directory", common_directory).await?;
     let lanes = WorkerLanes::for_configuration(&server_configuration, Some(&authority_root))?;
     let identity = crate::identity::product_identity(checkout)
         .await
@@ -155,6 +169,7 @@ async fn serve_repository(
                 .error()
         })?;
     let started_settings = started_settings(&authority_root);
+    let settings = ServerSettings::new(server_configuration.clone());
     let token = mint_token()?;
     let (port, listener) = bind_loopback_listener(server_configuration.serving_ports())?;
     let stop = shutdown.child_token();
@@ -163,14 +178,13 @@ async fn serve_repository(
         peers: crate::peers::PeerIndexes::new(&authority_root),
         authority_root,
         common_directory,
-        server_configuration: server_configuration.clone(),
+        settings: settings.clone(),
+        configuration_moved: Arc::default(),
         limits,
         checkout,
         lanes,
         stop: stop.clone(),
         worktree_changes: Arc::default(),
-        idle_timeout: Duration::from_millis(server_configuration.idle_timeout.milliseconds()),
-        workspaces_max: usize::try_from(server_configuration.workspaces).unwrap_or(1),
         build_gate: AsyncMutex::new(()),
         release_gate: AsyncMutex::new(()),
         workspaces: AsyncMutex::new(std::collections::BTreeMap::new()),
@@ -188,19 +202,27 @@ async fn serve_repository(
             .with_graceful_shutdown(stop.clone().cancelled_owned())
             .into_future(),
     );
-    let idle_watch = tokio::spawn(watch_idle(
+    let idle_watch = tokio::spawn(watch_idle_under(
         Arc::clone(&idle),
-        Duration::from_millis(server_configuration.idle_timeout.milliseconds()),
+        settings.clone(),
         stop.clone(),
     ));
     let repository_idle_watch =
         tokio::spawn(watch_repository_idle(Arc::clone(&registry), stop.clone()));
     // The watch ends with the stop it waits on; nothing joins it.
-    drop(tokio::spawn(watch_main_configuration(
-        Arc::clone(&registry),
-        started_settings,
-        stop.clone(),
-    )));
+    let watched = WatchedConfiguration {
+        root: registry.authority_root.clone(),
+        settings: settings.clone(),
+        lanes: registry.lanes.clone(),
+        moved: Arc::clone(&registry.configuration_moved),
+        repository: Some(WatchedRepository {
+            common_directory: registry.common_directory.clone(),
+            held: HeldSettings::new(started_settings),
+            restart: registry.restart(),
+            worktrees: Arc::clone(&registry.worktree_changes),
+        }),
+    };
+    drop(tokio::spawn(watch_configuration(watched, stop.clone())));
     rift_tracing::info!(
         component = "mcp",
         transport = "http",
@@ -212,7 +234,7 @@ async fn serve_repository(
         port,
         token,
         identity,
-        server_configuration,
+        settings,
         stop,
         serving,
         idle_watch,
@@ -296,15 +318,16 @@ impl Drop for RepositoryRequestActivity {
 pub(crate) struct RepositoryWorkspaceRegistry {
     authority_root: std::path::PathBuf,
     common_directory: std::path::PathBuf,
-    server_configuration: ServerConfiguration,
+    settings: ServerSettings,
+    /// Fires when the main worktree's file watcher reports its `rift.toml`.
+    configuration_moved: Arc<tokio::sync::Notify>,
     limits: WorkspaceIndexLimits,
     checkout: BuildCheckout,
     lanes: WorkerLanes,
     stop: CancellationToken,
-    /// Wakes its waiters when a new worktree or a `HEAD` move stored new activity.
+    /// Wakes its waiters when a new worktree or a `HEAD` move stored new activity, and when
+    /// `[server] workspaces` was raised.
     worktree_changes: Arc<tokio::sync::Notify>,
-    idle_timeout: Duration,
-    workspaces_max: usize,
     /// The index states the served worktrees publish, which a worktree admitted later
     /// prepares beside.
     peers: crate::peers::PeerIndexes,
@@ -412,7 +435,7 @@ impl RepositoryWorkspaceRegistry {
             crate::http::WorkspaceRefusal::Outside.response()
         } else if refusal == WORKSPACE_LIMIT {
             crate::http::WorkspaceRefusal::Limit {
-                limit: self.workspaces_max,
+                limit: self.settings.workspaces(),
                 held: self.workspaces.lock().await.len(),
             }
             .response()
@@ -531,11 +554,14 @@ impl RepositoryWorkspaceRegistry {
         if self.workspaces.lock().await.contains_key(&path) {
             return Ok(path);
         }
+        let authority_root = self.authority_root.clone();
         self.lanes
             .read
             .run_with_cancellation("workspace.root", self.stop.clone(), move |_| {
-                let root = std::fs::canonicalize(path)
-                    .map_err(|_| (StatusCode::BAD_REQUEST, "workspace root is unavailable"));
+                let root = rift_history::Repository::may_resolve(&authority_root, &path)
+                    .then(|| std::fs::canonicalize(path).ok())
+                    .flatten()
+                    .ok_or((StatusCode::BAD_REQUEST, "workspace root is unavailable"));
                 Ok(root.and_then(|root| {
                     if root.is_dir() {
                         Ok(root)
@@ -589,8 +615,7 @@ impl RepositoryWorkspaceRegistry {
         let cell;
         let workspace;
         let elapsed = rift_tracing::measure_elapsed!("repository.workspace", {
-            let deadline = Instant::now()
-                + Duration::from_millis(self.server_configuration.readiness_timeout.milliseconds());
+            let deadline = Instant::now() + self.settings.readiness_timeout();
             cell = self
                 .admitted_cell(&root, Admission::Read { deadline })
                 .await?;
@@ -723,7 +748,7 @@ impl RepositoryWorkspaceRegistry {
                 if let Some(cell) = workspaces.get(root) {
                     return Ok(Arc::clone(cell));
                 }
-                if workspaces.len() < self.workspaces_max {
+                if workspaces.len() < self.settings.workspaces() {
                     let cell = Arc::new(OnceCell::new());
                     workspaces.insert(root.to_path_buf(), Arc::clone(&cell));
                     return Ok(cell);
@@ -912,11 +937,11 @@ impl RepositoryWorkspaceRegistry {
     }
 
     /// Warns when a linked worktree's `[server]` table differs from the one this process
-    /// serves: the main worktree's own change restarts the process through its watch, and a
+    /// serves: the process follows the main worktree's own changes through its watch, and a
     /// linked worktree's table is never read.
     async fn warn_ignored_server_selection(&self, root: &std::path::Path, server: &RiftMcp) {
         if root != self.authority_root
-            && server.server_configuration().await != self.server_configuration
+            && server.server_configuration().await != self.settings.current()
         {
             rift_tracing::warn!(
                 component = "mcp",
@@ -948,11 +973,7 @@ impl RepositoryWorkspaceRegistry {
         &self,
         root: PathBuf,
     ) -> Result<RepositoryWorkspace, (StatusCode, &'static str)> {
-        let timeout = Duration::from_millis(
-            self.server_configuration
-                .worker_queue_timeout
-                .milliseconds(),
-        );
+        let timeout = self.settings.worker_queue_timeout();
         // The election claim runs under a read permit taken before the gate: the gate
         // orders the claim and the storage open of the workspaces built at once, never a
         // permit wait, and the server build after it starts no collection.
@@ -1017,6 +1038,10 @@ impl RepositoryWorkspaceRegistry {
             return Err(refusal);
         };
         self.warn_ignored_server_selection(&root, &server).await;
+        server.follow_server_settings(self.settings.clone());
+        if root == self.authority_root {
+            server.report_configuration_edits(Arc::clone(&self.configuration_moved));
+        }
         let supervisor = server.index_supervisor();
         let engines = server.engine_hold();
         let service_stop = self.stop.child_token();
@@ -1182,15 +1207,23 @@ impl RepositoryWorkspaceRegistry {
     /// background priority, the newest activity first. A worktree whose stored state
     /// matches its `HEAD` and working tree is not built. A worktree is tried again only
     /// when its activity moves: a new worktree or a `HEAD` move, which `worktree_changes`
-    /// signals, goes before the ones waiting. Ends with the server's stop.
+    /// signals, goes before the ones waiting. A raised `[server] workspaces` signals it too,
+    /// and every worktree is tried again under another limit. Ends with the server's stop.
     #[cfg(not(windows))]
     async fn index_newest_worktrees(self: Arc<Self>) {
         let mut tried = std::collections::BTreeMap::new();
+        let mut limit = self.settings.workspaces();
         loop {
-            // Enabled before the plan reads the worktrees: a change during it wakes the wait.
+            // Enabled before the plan reads the limit and the worktrees: a change during it
+            // wakes the wait.
             let changed = self.worktree_changes.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            // Another limit has other places: a worktree refused one may take one now.
+            let current = self.settings.workspaces();
+            if std::mem::replace(&mut limit, current) != current {
+                tried.clear();
+            }
             let next = self.next_unindexed(&mut tried).await;
             let wanted = match next {
                 Ok(Some(wanted)) => wanted,
@@ -1243,7 +1276,7 @@ impl RepositoryWorkspaceRegistry {
     ) -> Result<Option<crate::worktree_indexing::Wanted>, RiftError> {
         use crate::index_management::WorktreeState;
         let root = self.authority_root.clone();
-        let limit = self.workspaces_max;
+        let limit = self.settings.workspaces();
         let known = tried.clone();
         let (next, current) = tokio::task::spawn_blocking(move || {
             let mut waiting = Vec::new();
@@ -1430,7 +1463,7 @@ impl RepositoryWorkspaceRegistry {
             let idle = root != self.authority_root
                 && workspace
                     .activity
-                    .unread_deadline(self.idle_timeout)
+                    .unread_deadline(self.settings.idle_timeout())
                     .is_some_and(|deadline| deadline <= Instant::now());
             if !idle && !removed {
                 continue;
@@ -1610,85 +1643,44 @@ async fn watch_repository_idle(
     }
 }
 
-/// The file state of the main worktree's `rift.toml` at `authority_root` and the
-/// server-start settings this process runs with: an invalid file starts it with the default
-/// tables.
-fn started_settings(
-    authority_root: &Path,
-) -> (ConfigurationFingerprint, Option<Vec<serde_json::Value>>) {
+/// The server-start settings this process runs with, from the main worktree's `rift.toml` at
+/// `authority_root`: an invalid file starts it with the default tables.
+fn started_settings(authority_root: &Path) -> Option<Vec<serde_json::Value>> {
     let started = ConfigurationState::accept(authority_root);
-    let settings = started.server_start_settings().or_else(|| {
+    started.server_start_settings().or_else(|| {
         ConfigurationState {
             accepted: Ok(rift_protocol::configuration::WorkspaceConfiguration::default()),
-            fingerprint: started.fingerprint.clone(),
+            file_state: started.file_state.clone(),
         }
         .server_start_settings()
-    });
-    (started.fingerprint, settings)
+    })
 }
 
-/// Restarts the server when the main worktree's `rift.toml` changes a property the server
-/// reads when it starts, committed or not.
-///
-/// `started` holds the file state and the server-start settings the process started with.
-/// The watch reads the file state every [`CONFIGURATION_WATCH_TICK`] and parses the file
-/// only when that state changed. A changed setting that still holds after
-/// [`CONFIGURATION_RESTART_SETTLE`] marks the restart and stops the process; a stop that
-/// arrives first ends the watch without one. An invalid file restarts nothing: the process
-/// keeps its settings until the file is valid again. Server-start values a
-/// `rift config set --no-restart` held for this process keep the settings too, as
-/// [`HeldSettings`] decides. A `rift.toml` in a linked worktree is never read here.
-async fn watch_main_configuration(
-    registry: Arc<RepositoryWorkspaceRegistry>,
-    started: (ConfigurationFingerprint, Option<Vec<serde_json::Value>>),
-    stop: CancellationToken,
-) {
-    let (mut seen, kept) = started;
-    let root = registry.authority_root.clone();
-    let common_directory = registry.common_directory.clone();
-    let mut held_settings = HeldSettings::new(kept);
-    let read = |root: PathBuf, common_directory: PathBuf| async move {
-        tokio::task::spawn_blocking(move || {
-            let fingerprint = configuration_fingerprint(&root);
-            let settings = ConfigurationState::accept(&root).server_start_settings();
-            (fingerprint, settings, held_configuration(&common_directory))
-        })
-        .await
-        .ok()
-    };
-    let mut tick = tokio::time::interval(CONFIGURATION_WATCH_TICK);
-    loop {
-        tokio::select! {
-            () = stop.cancelled() => return,
-            _ = tick.tick() => {}
-        }
-        if configuration_fingerprint(&root) == seen {
-            continue;
-        }
-        let Some((fingerprint, settings, hold)) =
-            read(root.clone(), common_directory.clone()).await
-        else {
-            continue;
-        };
-        seen = fingerprint;
-        if !held_settings.restarts(settings, hold) {
-            continue;
-        }
-        tokio::select! {
-            () = stop.cancelled() => return,
-            () = tokio::time::sleep(CONFIGURATION_RESTART_SETTLE) => {}
-        }
-        // A `rift config set --no-restart` that wrote the file holds its values once the
-        // settle ends.
-        let Some((fingerprint, settings, hold)) =
-            read(root.clone(), common_directory.clone()).await
-        else {
-            continue;
-        };
-        seen = fingerprint;
-        if !held_settings.restarts(settings, hold) || stop.is_cancelled() {
-            continue;
-        }
+/// The `rift.toml` one server follows, and what an edit of it reaches.
+pub(crate) struct WatchedConfiguration {
+    /// The folder whose `rift.toml` the server reads.
+    root: PathBuf,
+    settings: ServerSettings,
+    lanes: WorkerLanes,
+    /// Fires when the folder's file watcher reports the file.
+    moved: Arc<tokio::sync::Notify>,
+    /// What a repository server does beyond taking values over; none for the server of a
+    /// folder outside Git, which `rift config set` or `rift server restart` restarts.
+    repository: Option<WatchedRepository>,
+}
+
+/// What an edit of the main worktree's `rift.toml` reaches in a repository server.
+struct WatchedRepository {
+    common_directory: PathBuf,
+    held: HeldSettings,
+    restart: ServerRestart,
+    /// Fires when the background indexing may find another worktree to index.
+    worktrees: Arc<tokio::sync::Notify>,
+}
+
+impl WatchedRepository {
+    /// Stops the server through `stop` and marks the stop as a restart.
+    fn restart_server(&self, root: &Path, stop: &CancellationToken) {
         rift_tracing::info!(
             component = "mcp",
             operation = "server.restart",
@@ -1696,25 +1688,199 @@ async fn watch_main_configuration(
             "the main worktree's rift.toml changed a setting the server reads when it \
              starts; the server restarts"
         );
-        registry.restart.request();
+        self.restart.request();
         stop.cancel();
+    }
+}
+
+impl WatchedConfiguration {
+    /// The `rift.toml` of a folder outside Git, served by `server` under `settings`.
+    pub(crate) fn of_folder(root: &Path, server: &RiftMcp, settings: &ServerSettings) -> Self {
+        let moved = Arc::default();
+        server.report_configuration_edits(Arc::clone(&moved));
+        server.follow_server_settings(settings.clone());
+        Self {
+            root: root.to_path_buf(),
+            settings: settings.clone(),
+            lanes: server.worker_lanes(),
+            moved,
+            repository: None,
+        }
+    }
+
+    /// Applies the values of `server` that need no restart to the running server.
+    fn take_over(&self, server: &ServerConfiguration) {
+        let workspaces = self.settings.workspaces();
+        if !self.settings.take_over(server) {
+            return;
+        }
+        self.lanes
+            .set_queue_timeout(self.settings.worker_queue_timeout());
+        if let Some(repository) = &self.repository
+            && self.settings.workspaces() > workspaces
+        {
+            repository.worktrees.notify_waiters();
+        }
+        rift_tracing::info!(
+            component = "mcp",
+            operation = "server.settings",
+            root = %self.root.display(),
+            "the running server took over the edited [server] values"
+        );
+    }
+}
+
+/// Follows the server's `rift.toml`, committed or not: the running server takes over the
+/// `[server]` values that need no restart, and a repository server restarts when another
+/// server-start property changed.
+///
+/// The watch wakes when the folder's file watcher reports the file, and every
+/// [`CONFIGURATION_WATCH_TICK`]. It parses the file only when the file state moved, once that
+/// state stood still for [`CONFIGURATION_SETTLE`], and compares the parsed values, so a
+/// comment, the order of the keys, or a default written out changes nothing. An invalid file
+/// changes nothing either: its cause is recorded once for each state of the file, and the
+/// process keeps its settings until the file is valid again. Server-start values a
+/// `rift config set` held for this process keep the settings too, as [`HeldSettings`]
+/// decides. A `rift.toml` in a linked worktree is never read here.
+pub(crate) async fn watch_configuration(
+    mut watched: WatchedConfiguration,
+    stop: CancellationToken,
+) {
+    // The first turn reads the file whatever its state is: an edit made while the server
+    // started applies.
+    let mut seen = None;
+    let mut tick = tokio::time::interval(CONFIGURATION_WATCH_TICK);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = watched.moved.notified() => {}
+            _ = tick.tick() => {}
+        }
+        let state = configuration_file_state(&watched.root);
+        if seen.as_ref() == Some(&state) {
+            if let Some(repository) = &watched.repository
+                && repository.held.command_restart_is_due(Instant::now())
+            {
+                repository.restart_server(&watched.root, &stop);
+                return;
+            }
+            continue;
+        }
+        let Some(settled) = configuration_settled(&watched.root, state, &stop).await else {
+            return;
+        };
+        let root = watched.root.clone();
+        let common_directory = watched
+            .repository
+            .as_ref()
+            .map(|repository| repository.common_directory.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            let state = ConfigurationState::accept(&root);
+            // The state is captured before the bytes are read: only an unmoved file was read
+            // as it settled, and not while a save had emptied it.
+            let unmoved = state.file_state == settled && configuration_file_state(&root) == settled;
+            unmoved.then(|| {
+                (
+                    state,
+                    common_directory.as_deref().and_then(held_configuration),
+                )
+            })
+        })
+        .await;
+        let Ok(read) = read else {
+            continue;
+        };
+        let Some((state, hold)) = read else {
+            // Read again at once, not at the next tick.
+            watched.moved.notify_one();
+            continue;
+        };
+        let settings = state.server_start_settings();
+        seen = Some(state.file_state);
+        match &state.accepted {
+            Ok(configuration) => watched.take_over(&configuration.server),
+            Err(error) => {
+                let causes = rift_error::causes(&**error).join(": ");
+                rift_tracing::warn!(
+                    component = "mcp",
+                    operation = "server.settings",
+                    root = %watched.root.display(),
+                    %error,
+                    causes,
+                    "rift.toml is not valid; the server keeps its settings"
+                );
+                continue;
+            }
+        }
+        let Some(repository) = &mut watched.repository else {
+            continue;
+        };
+        if !repository.held.restarts(settings, hold) || stop.is_cancelled() {
+            continue;
+        }
+        repository.restart_server(&watched.root, &stop);
         return;
     }
 }
 
+/// Waits until the file state of the `rift.toml` in `root`, last read as `state`, stood still,
+/// and answers that state; `None` when `stop` ended the wait.
+///
+/// A file that holds text stands still for [`CONFIGURATION_SETTLE`], and is read after
+/// [`CONFIGURATION_SETTLE_WAITS_MAX`] such waits whether it moves on or not. An empty or
+/// missing file stands still for [`CONFIGURATION_EMPTY_SETTLE`].
+async fn configuration_settled(
+    root: &Path,
+    mut state: ConfigurationFileState,
+    stop: &CancellationToken,
+) -> Option<ConfigurationFileState> {
+    let mut still = Duration::ZERO;
+    // Counted while the file holds text: a save that fills an empty file late has its own
+    // time to finish.
+    let mut waits = 0;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return None,
+            () = tokio::time::sleep(CONFIGURATION_SETTLE) => {}
+        }
+        let current = configuration_file_state(root);
+        waits = if current.holds_text() { waits + 1 } else { 0 };
+        if current == state {
+            still += CONFIGURATION_SETTLE;
+        } else {
+            state = current;
+            still = Duration::ZERO;
+        }
+        let settled = if state.holds_text() {
+            still >= CONFIGURATION_SETTLE || waits >= CONFIGURATION_SETTLE_WAITS_MAX
+        } else {
+            still >= CONFIGURATION_EMPTY_SETTLE
+        };
+        if settled {
+            return Some(state);
+        }
+    }
+}
+
 /// The server-start settings one repository process keeps, and the hold of a
-/// `rift config set --no-restart` that keeps them while the file moves.
+/// `rift config set` that keeps them while the file moves: with `--no-restart` until the next
+/// restart, without it until the command's own restart.
 ///
 /// The command publishes its hold before it writes `rift.toml`, so a read can meet the hold
 /// with the file it replaces: the hold stays pending until a read finds the file at its
 /// values. From then on it keeps the settings while the file holds those values, whatever
 /// live table a later edit changes; the first read that finds a server-start value away
 /// from them ends it for good.
+///
+/// A command that restarts the server itself can end before it does: an interrupt, or a stop
+/// that failed. Its hold then lasts for [`CONFIGURATION_COMMAND_RESTART`] only.
 struct HeldSettings {
     /// The settings the process started with.
     kept: Option<Vec<serde_json::Value>>,
     /// The hold a read found the file at, until a read finds the file away from it.
     active: Option<ConfigurationHold>,
+    /// When a read found the file at the active hold.
+    active_since: Instant,
     /// The last hold that ended: a file back at its values restarts.
     ended: Option<ConfigurationHold>,
 }
@@ -1724,6 +1890,7 @@ impl HeldSettings {
         Self {
             kept,
             active: None,
+            active_since: Instant::now(),
             ended: None,
         }
     }
@@ -1742,10 +1909,11 @@ impl HeldSettings {
         if let Some(hold) = hold
             && hold.settings == settings
         {
-            if self.active.as_ref() != Some(&hold)
-                && let Some(replaced) = self.active.replace(hold)
-            {
-                self.ended = Some(replaced);
+            if self.active.as_ref() != Some(&hold) {
+                self.active_since = Instant::now();
+                if let Some(replaced) = self.active.replace(hold) {
+                    self.ended = Some(replaced);
+                }
             }
             return false;
         }
@@ -1757,6 +1925,16 @@ impl HeldSettings {
             self.ended = Some(active);
         }
         Some(&settings) != self.kept.as_ref()
+    }
+
+    /// Whether the command that wrote the active hold had its time to restart this server by
+    /// `now`, and the server still runs without the held values.
+    fn command_restart_is_due(&self, now: Instant) -> bool {
+        self.active.as_ref().is_some_and(|hold| {
+            hold.command_restarts
+                && Some(&hold.settings) != self.kept.as_ref()
+                && now >= self.active_since + CONFIGURATION_COMMAND_RESTART
+        })
     }
 }
 
@@ -1936,7 +2114,9 @@ mod tests {
             .map(|(root, cell)| match cell.get() {
                 None => format!("{}: no workspace in the cell", root.display()),
                 Some(workspace) => {
-                    let deadline = workspace.activity.idle_deadline(registry.idle_timeout);
+                    let deadline = workspace
+                        .activity
+                        .idle_deadline(registry.settings.idle_timeout());
                     format!(
                         "{}: request active {}, stop cancelled {}, idle deadline passed by {:?}, \
                          idle deadline ahead by {:?}",
@@ -1969,10 +2149,11 @@ mod tests {
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
         let kept_root = std::fs::canonicalize(kept)?;
-        let kept_outlived =
-            tokio::time::Instant::now() + registry.idle_timeout + super::IDLE_EVICTION_TICK;
+        let kept_outlived = tokio::time::Instant::now()
+            + registry.settings.idle_timeout()
+            + super::IDLE_EVICTION_TICK;
         let released_by = others_answered
-            + registry.idle_timeout
+            + registry.settings.idle_timeout()
             + super::IDLE_EVICTION_TICK
             + super::WORKSPACE_STOP_BOUND * expired_roots;
         rift_tracing::info!("keep-alive requests started");
@@ -2017,12 +2198,37 @@ mod tests {
     struct RepositorySymbol {
         entry: serde_json::Value,
         revision: serde_json::Value,
+        /// What the server answered to `symbols` when it refused the call.
+        refusal: Option<String>,
     }
+
+    /// One request of a read and the time it took.
+    type Step = (&'static str, Duration);
 
     async fn repository_symbol(
         server: &HttpServer,
         root: &Path,
         name: &str,
+    ) -> Result<RepositorySymbol, Box<dyn std::error::Error>> {
+        let context = worktree_context(root)?;
+        Box::pin(repository_symbol_in_steps(
+            server,
+            root,
+            name,
+            &context,
+            &mut Vec::new(),
+        ))
+        .await
+    }
+
+    /// Reads the symbol `name` as [`repository_symbol`] does, and adds every request it makes
+    /// to `steps`, a failed one too. The connect opens a worktree that is not served yet.
+    async fn repository_symbol_in_steps(
+        server: &HttpServer,
+        root: &Path,
+        name: &str,
+        context: &str,
+        steps: &mut Vec<Step>,
     ) -> Result<RepositorySymbol, Box<dyn std::error::Error>> {
         let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
             "http://127.0.0.1:{}/api/mcp",
@@ -2033,12 +2239,15 @@ mod tests {
             HeaderName::from_static(WORKSPACE_ROOT_HEADER),
             HeaderValue::from_str(&std::fs::canonicalize(root)?.to_string_lossy())?,
         );
-        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
-        let context = worktree_context(root)?;
+        let started = tokio::time::Instant::now();
+        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await;
+        steps.push(("connect", started.elapsed()));
+        let service = service?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let lexical = oxrdf::Literal::from(name);
         let statement = format!("SELECT ?id {{ ?id a :Symbol; :name {lexical} }}");
         let (selected, revision) = loop {
+            let started = tokio::time::Instant::now();
             let response = service
                 .call_tool(
                     CallToolRequestParams::new("search").with_arguments(
@@ -2048,7 +2257,9 @@ mod tests {
                             .ok_or("tool arguments must be an object")?,
                     ),
                 )
-                .await?;
+                .await;
+            steps.push(("search", started.elapsed()));
+            let response = response?;
             let ids = response
                 .structured_content
                 .as_ref()
@@ -2072,6 +2283,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
+        let started = tokio::time::Instant::now();
         let response = service
             .call_tool(
                 CallToolRequestParams::new("symbols").with_arguments(
@@ -2081,14 +2293,18 @@ mod tests {
                         .ok_or("tool arguments must be an object")?,
                 ),
             )
-            .await?;
+            .await;
+        steps.push(("symbols", started.elapsed()));
+        let response = response?;
+        let refusal = (response.is_error == Some(true)).then(|| format!("{response:?}"));
         service.cancel().await?;
         let answer = response
             .structured_content
-            .ok_or("structured content must be served")?;
+            .ok_or_else(|| format!("structured content must be served: {refusal:?}"))?;
         Ok(RepositorySymbol {
             entry: answer["symbols"][0].clone(),
             revision,
+            refusal,
         })
     }
 
@@ -2454,7 +2670,7 @@ mod tests {
             token: server.token().to_owned(),
             pid: std::process::id(),
             identity: server.product_identity().clone(),
-            server: server.server_configuration().clone(),
+            server: server.server_configuration(),
             root: None,
             namespace: None,
         }
@@ -3354,16 +3570,16 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
-        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
 
-        std::fs::write(linked.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        std::fs::write(linked.join("rift.toml"), "[server]\nnum_workers = 3\n")?;
         assert!(
             !stops_within(&server, quiet).await,
             "a linked worktree's rift.toml restarts nothing"
         );
         assert!(!server.restart().requested());
 
-        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        std::fs::write(main.join("rift.toml"), "[server]\nnum_workers = 3\n")?;
         assert!(
             stops_within(&server, Duration::from_secs(10)).await,
             "the main worktree's uncommitted edit stops the server"
@@ -3381,7 +3597,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
-        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
         let revisions = rift_protocol::configuration::HISTORY_REVISIONS_DEFAULT;
 
         std::fs::write(
@@ -3412,7 +3628,7 @@ mod tests {
     }
 
     /// The main worktree's `rift.toml` the holds of these tests hold.
-    const HELD: &str = "[server]\nworkspaces = 3\n";
+    const HELD: &str = "[server]\nnum_workers = 3\n";
 
     /// A main worktree edit that leaves every server-start property as it was, that leaves
     /// the file invalid, or that `rift config set --no-restart` held, restarts nothing; a
@@ -3422,7 +3638,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
-        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
 
         std::fs::write(main.join("rift.toml"), "[source]\nexclude = [\"vendor\"]\n")?;
         assert!(
@@ -3440,13 +3656,414 @@ mod tests {
         // A live edit that follows before the watch reads the file keeps the hold.
         std::fs::write(
             main.join("rift.toml"),
-            "[server]\nworkspaces = 3\n\n[source]\nexclude = [\"vendor\"]\n",
+            "[server]\nnum_workers = 3\n\n[source]\nexclude = [\"vendor\"]\n",
         )?;
         assert!(
             !stops_within(&server, quiet).await,
             "a held edit, and a live edit after it, restart nothing"
         );
         assert!(!server.restart().requested());
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// The parsed values decide: a comment, another order of the keys, and a default written
+    /// out restart nothing, and neither does a value the running server takes over.
+    #[tokio::test]
+    async fn an_edit_that_leaves_the_startup_values_equal_restarts_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let file = main.join("rift.toml");
+        std::fs::write(&file, "[server]\nnum_workers = 3\nidle_timeout = \"20m\"\n")?;
+        let server = repository_server(&main).await?;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
+
+        for (case, text) in [
+            (
+                "a comment and another order of the keys",
+                "# fewer workers\n[server]\nidle_timeout = \"20m\"\nnum_workers = 3\n",
+            ),
+            (
+                "an equal duration in another unit",
+                "[server]\nidle_timeout = \"1200s\"\nnum_workers = 3\n",
+            ),
+            (
+                "a value the running server takes over",
+                "[server]\nidle_timeout = \"25m\"\nnum_workers = 3\n",
+            ),
+        ] {
+            std::fs::write(&file, text)?;
+            assert!(!stops_within(&server, quiet).await, "{case}");
+            assert!(!server.restart().requested(), "{case}");
+        }
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// Waits until the settings of `server` satisfy `reached`.
+    async fn settings_reach(
+        server: &HttpServer,
+        reached: impl Fn(&rift_protocol::configuration::ServerConfiguration) -> bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut changes = server.settings.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), changes.wait_for(&reached))
+            .await
+            .map_err(|_| "the server did not take the edited values over")??;
+        Ok(())
+    }
+
+    /// The running server takes over its limits and timeouts, and keeps every value in force
+    /// while the file is invalid.
+    #[tokio::test]
+    async fn the_running_server_takes_over_limits_and_timeouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let file = main.join("rift.toml");
+        let server = repository_server(&main).await?;
+        let registry = Arc::clone(
+            server
+                .repository_workspaces
+                .as_ref()
+                .ok_or("a repository server holds its registry")?,
+        );
+        let edited = "[server]\nworkspaces = 3\nidle_timeout = \"20m\"\n\
+                      readiness_timeout = \"7s\"\nworker_queue_timeout = \"1250ms\"\n";
+        let in_force = || {
+            assert_eq!(registry.settings.workspaces(), 3);
+            assert_eq!(registry.settings.idle_timeout(), Duration::from_mins(20));
+            assert_eq!(
+                registry.settings.readiness_timeout(),
+                Duration::from_secs(7)
+            );
+        };
+
+        std::fs::write(&file, edited)?;
+        settings_reach(&server, |now| now.workspaces == 3).await?;
+        in_force();
+        let bound = Duration::from_millis(1_250);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Duration::from_millis(registry.lanes.collection.queue_timeout_ms()) != bound {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
+        std::fs::write(&file, "[server\nworkspaces = 4\n")?;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "an invalid file keeps the server"
+        );
+        in_force();
+
+        std::fs::write(&file, edited.replace("workspaces = 3", "workspaces = 5"))?;
+        settings_reach(&server, |now| now.workspaces == 5).await?;
+        assert!(!server.restart().requested());
+        assert!(!server.stop.is_cancelled(), "the same server runs on");
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// The server of a folder outside Git takes the same values over.
+    #[tokio::test]
+    async fn the_server_of_a_folder_takes_over_its_timeouts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(directory.path())?;
+        crate::server::hermetic_workspace(&root, "")?;
+        std::fs::write(root.join("lib.rs"), "pub fn amber() {}\n")?;
+        let server =
+            crate::http::serve_http(&root, CancellationToken::new(), TokenCheck::Required).await?;
+
+        std::fs::write(
+            root.join("rift.toml"),
+            "[server]\nidle_timeout = \"20m\"\nnum_workers = 3\n",
+        )?;
+        settings_reach(&server, |now| now.idle_timeout.milliseconds() == 1_200_000).await?;
+        assert_ne!(
+            server.server_configuration().num_workers,
+            3,
+            "the worker pools keep their size"
+        );
+        assert!(!server.stop.is_cancelled());
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A lowered idle timeout ends a server that was idle under the longer one.
+    #[tokio::test]
+    async fn a_lowered_idle_timeout_applies_to_the_running_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+
+        std::fs::write(main.join("rift.toml"), "[server]\nidle_timeout = \"1s\"\n")?;
+        assert!(
+            stops_within(&server, Duration::from_secs(20)).await,
+            "the new idle timeout ends the server"
+        );
+        assert!(!server.restart().requested(), "an idle stop is no restart");
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// The watch reads a file only once its state stood still: a file written again during
+    /// the first wait takes a second one. The clock is paused, so the waits are exact.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_written_twice_is_read_after_it_stood_still()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let file = root.join("rift.toml");
+        let stop = CancellationToken::new();
+        std::fs::write(&file, "")?;
+        let emptied = crate::validation::configuration_file_state(root);
+        std::fs::write(&file, "[server]\nnum_workers = 3\n")?;
+        let written = crate::validation::configuration_file_state(root);
+
+        let started = tokio::time::Instant::now();
+        let settled = super::configuration_settled(root, emptied, &stop).await;
+        assert_eq!(settled.as_ref(), Some(&written));
+        assert!(started.elapsed() >= super::CONFIGURATION_SETTLE * 2);
+
+        let started = tokio::time::Instant::now();
+        let settled = super::configuration_settled(root, written.clone(), &stop).await;
+        assert_eq!(settled.as_ref(), Some(&written));
+        assert!(started.elapsed() < super::CONFIGURATION_SETTLE * 2);
+
+        stop.cancel();
+        let ended = super::configuration_settled(root, written, &stop).await;
+        assert_eq!(ended, None);
+        Ok(())
+    }
+
+    /// An empty file and a missing one stand still longer than a written one, and a file
+    /// written meanwhile is read as soon as it stood still itself.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_or_missing_file_waits_for_the_save_that_fills_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let file = root.join("rift.toml");
+        let stop = CancellationToken::new();
+        let missing = crate::validation::configuration_file_state(root);
+        std::fs::write(&file, "")?;
+        let emptied = crate::validation::configuration_file_state(root);
+
+        let started = tokio::time::Instant::now();
+        let settled = super::configuration_settled(root, emptied.clone(), &stop).await;
+        assert_eq!(settled.as_ref(), Some(&emptied));
+        assert!(started.elapsed() >= super::CONFIGURATION_EMPTY_SETTLE);
+
+        std::fs::remove_file(&file)?;
+        let started = tokio::time::Instant::now();
+        let settled = super::configuration_settled(root, missing.clone(), &stop).await;
+        assert_eq!(settled.as_ref(), Some(&missing));
+        assert!(started.elapsed() >= super::CONFIGURATION_EMPTY_SETTLE);
+
+        let started = tokio::time::Instant::now();
+        let save = async {
+            tokio::time::sleep(super::CONFIGURATION_SETTLE * 5).await;
+            std::fs::write(&file, "[server]\nnum_workers = 3\n")
+        };
+        let (settled, saved) =
+            tokio::join!(super::configuration_settled(root, missing, &stop), save);
+        saved?;
+        assert!(settled.is_some_and(|settled| settled.holds_text()));
+        assert!(started.elapsed() < super::CONFIGURATION_EMPTY_SETTLE);
+
+        // Text that comes after more waits than a file that never stands still gets has its own
+        // time to finish: the file was missing first and empty then.
+        std::fs::remove_file(&file)?;
+        let missing = crate::validation::configuration_file_state(root);
+        let (emptied, filled) = (
+            super::CONFIGURATION_SETTLE * 13 / 2,
+            super::CONFIGURATION_SETTLE * 6,
+        );
+        let started = tokio::time::Instant::now();
+        let save = async {
+            tokio::time::sleep(emptied).await;
+            std::fs::write(&file, "")?;
+            tokio::time::sleep(filled).await;
+            std::fs::write(&file, "[server]\nnum_workers = 4\n")
+        };
+        let (settled, saved) =
+            tokio::join!(super::configuration_settled(root, missing, &stop), save);
+        saved?;
+        assert!(settled.is_some_and(|settled| settled.holds_text()));
+        assert!(started.elapsed() >= emptied + filled + super::CONFIGURATION_SETTLE);
+        Ok(())
+    }
+
+    /// A save that empties the file and writes it later neither restarts the server nor takes
+    /// a value from it.
+    #[tokio::test]
+    async fn a_file_left_empty_during_its_save_keeps_the_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let file = main.join("rift.toml");
+        std::fs::write(&file, "[server]\nnum_workers = 3\nworkspaces = 3\n")?;
+        let server = repository_server(&main).await?;
+        let mut changes = server.settings.subscribe();
+
+        std::fs::write(&file, "")?;
+        assert!(
+            !stops_within(&server, super::CONFIGURATION_SETTLE * 2).await,
+            "the emptied file waits for its text"
+        );
+        std::fs::write(&file, "[server]\nnum_workers = 3\nworkspaces = 5\n")?;
+        tokio::time::timeout(Duration::from_secs(10), changes.changed()).await??;
+        assert_eq!(
+            changes.borrow().workspaces,
+            5,
+            "the first values taken over are those of the finished save"
+        );
+        assert!(!server.restart().requested());
+        assert!(!server.stop.is_cancelled());
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// Text that comes after the server took the empty file for defaults is read like any
+    /// edit: a value that applies at once ends at the text, without a restart.
+    #[tokio::test]
+    async fn text_that_comes_after_the_wait_replaces_the_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let file = main.join("rift.toml");
+        std::fs::write(&file, "[server]\nworkspaces = 3\n")?;
+        let server = repository_server(&main).await?;
+        settings_reach(&server, |now| now.workspaces == 3).await?;
+
+        std::fs::write(&file, "")?;
+        let defaults = rift_protocol::configuration::ServerConfiguration::default().workspaces;
+        settings_reach(&server, |now| now.workspaces == defaults).await?;
+        std::fs::write(&file, "[server]\nworkspaces = 5\n")?;
+        settings_reach(&server, |now| now.workspaces == 5).await?;
+        assert!(!server.restart().requested());
+        assert!(!server.stop.is_cancelled());
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// The same for a value the server reads when it starts: one restart for the empty file,
+    /// one for its text, and the server after them keeps the values of the text.
+    #[tokio::test]
+    async fn text_that_comes_after_the_wait_costs_two_restarts_at_most()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let file = main.join("rift.toml");
+        std::fs::write(&file, HELD)?;
+
+        for text in ["", HELD] {
+            let server = repository_server(&main).await?;
+            std::fs::write(&file, text)?;
+            assert!(
+                stops_within(&server, Duration::from_secs(10)).await,
+                "the server restarts for {text:?}"
+            );
+            assert!(server.restart().requested(), "the stop is a restart");
+            let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+            stopped?;
+        }
+
+        let server = repository_server(&main).await?;
+        assert_eq!(server.server_configuration().num_workers, 3);
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
+        assert!(
+            !stops_within(&server, quiet).await,
+            "the finished file restarts nothing"
+        );
+        assert!(!server.restart().requested());
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// A `rift config set` that ended before its own restart leaves the restart to the
+    /// server's watch.
+    #[tokio::test]
+    async fn a_command_that_ends_before_its_restart_leaves_it_to_the_server()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+
+        crate::repository::hold_configuration_until_restart(&main, std::process::id(), HELD)?;
+        std::fs::write(main.join("rift.toml"), HELD)?;
+        assert!(
+            !stops_within(&server, super::CONFIGURATION_COMMAND_RESTART / 2).await,
+            "the command has its time to restart the server"
+        );
+        assert!(
+            stops_within(&server, Duration::from_secs(10)).await,
+            "the server restarts itself after that time"
+        );
+        assert!(server.restart().requested(), "the stop is a restart");
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
+    /// An edit of the main worktree's `rift.toml` reaches the readiness timeout of a linked
+    /// worktree's requests; the linked worktree's own `[server]` table does not.
+    #[tokio::test]
+    async fn a_linked_worktree_follows_the_main_worktree_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_main_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        std::fs::write(
+            linked.join("rift.toml"),
+            "[server]\nreadiness_timeout = \"3s\"\n",
+        )?;
+        let server = repository_server(&main).await?;
+        repository_symbol(&server, &linked, "cedar").await?;
+        let registry = Arc::clone(
+            server
+                .repository_workspaces
+                .as_ref()
+                .ok_or("a repository server holds its registry")?,
+        );
+        let cell = registry
+            .workspaces
+            .lock()
+            .await
+            .get(&linked)
+            .cloned()
+            .ok_or("the linked worktree is held")?;
+        let worktree = cell.get().ok_or("the linked worktree is built")?;
+        assert_eq!(
+            worktree.server.readiness_timeout().await,
+            registry.settings.readiness_timeout()
+        );
+
+        std::fs::write(
+            main.join("rift.toml"),
+            "[server]\nreadiness_timeout = \"7s\"\n",
+        )?;
+        settings_reach(&server, |now| now.readiness_timeout.milliseconds() == 7_000).await?;
+        assert_eq!(
+            worktree.server.readiness_timeout().await,
+            Duration::from_secs(7)
+        );
 
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
@@ -3461,7 +4078,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
         let server = repository_server(&main).await?;
-        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
 
         std::fs::write(main.join("rift.toml"), "[source]\nexclude = [\"vendor\"]\n")?;
         crate::repository::hold_configuration(&main, std::process::id(), HELD)?;
@@ -3492,6 +4109,7 @@ mod tests {
                 server: std::process::id(),
                 written: std::time::UNIX_EPOCH + Duration::from_secs(seconds),
                 settings: settings.clone(),
+                command_restarts: false,
             };
         let mut watch = super::HeldSettings::new(Some(started.clone()));
 
@@ -3517,7 +4135,7 @@ mod tests {
     #[tokio::test]
     async fn a_hold_ends_with_its_process_and_with_an_edit_away_from_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_RESTART_SETTLE * 2;
+        let quiet = super::CONFIGURATION_WATCH_TICK * 4 + super::CONFIGURATION_SETTLE * 2;
 
         // A replaced server: the hold names the process before it.
         let (_main_directory, _linked_parent, main, _linked) = main_and_linked_worktree()?;
@@ -3542,12 +4160,12 @@ mod tests {
             !stops_within(&server, quiet).await,
             "a held edit restarts nothing"
         );
-        std::fs::write(main.join("rift.toml"), "")?;
+        std::fs::write(main.join("rift.toml"), "# defaults\n")?;
         assert!(
             !stops_within(&server, quiet).await,
             "an edit back to the started values restarts nothing"
         );
-        std::fs::write(main.join("rift.toml"), "[server]\nworkspaces = 3\n")?;
+        std::fs::write(main.join("rift.toml"), "[server]\nnum_workers = 3\n")?;
         assert!(
             stops_within(&server, Duration::from_secs(10)).await,
             "an edit back to values held earlier restarts"
@@ -4452,6 +5070,58 @@ mod tests {
         Ok((directory, parents, main, linked))
     }
 
+    /// With four worktrees and a limit of three, a raised limit indexes the worktree that had
+    /// no place, with no restart and no request for it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_raised_limit_indexes_another_worktree_without_a_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_management::{WorktreeState, worktree_states};
+        let _log = diagnostic_log()?;
+        let (_directory, _parents, main, linked) = four_worktrees()?;
+        let serving = crate::repository::repository_serving(&main)
+            .ok_or("the fixture is a Git repository")?;
+        let server = super::serve_repository_http(
+            serving,
+            CancellationToken::new(),
+            WorkspaceIndexLimits::default(),
+            TokenCheck::Required,
+            BuildCheckout::Unversioned,
+        )
+        .await?;
+        let indexed = |root: &Path| {
+            worktree_states(&main).map(|entries| {
+                entries.iter().any(|entry| {
+                    entry.root == root && matches!(entry.state, WorktreeState::Indexed { .. })
+                })
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+        while !(indexed(&linked[2])? && indexed(&linked[1])?) {
+            assert!(tokio::time::Instant::now() < deadline, "the newest two");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!indexed(&linked[0])?, "the oldest has no place");
+
+        let file = main.join("rift.toml");
+        let text = std::fs::read_to_string(&file)?;
+        assert!(text.contains("workspaces = 3"), "{text}");
+        std::fs::write(&file, text.replace("workspaces = 3", "workspaces = 4"))?;
+        while !indexed(&linked[0])? {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the raised limit gives the oldest a place"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!server.stop.is_cancelled(), "the same server runs on");
+
+        server.stop.cancel();
+        let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;
+        stopped?;
+        Ok(())
+    }
+
     /// With four worktrees and a limit of three, the main worktree and the two newest
     /// linked ones are indexed after the start with no request for them, the oldest is
     /// not, and reads of the main worktree answer within the readiness timeout meanwhile.
@@ -4754,6 +5424,96 @@ mod tests {
         stop_server(server).await
     }
 
+    /// The answer of one `sources` call for `lib.rs` in the worktree at `root`.
+    async fn repository_sources(
+        server: &HttpServer,
+        root: &Path,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let mut config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://127.0.0.1:{}/api/mcp",
+            server.port()
+        ));
+        config.auth_header = Some(server.token().to_owned());
+        config.custom_headers.insert(
+            HeaderName::from_static(WORKSPACE_ROOT_HEADER),
+            HeaderValue::from_str(&std::fs::canonicalize(root)?.to_string_lossy())?,
+        );
+        let service = ().serve(StreamableHttpClientTransport::from_config(config)).await?;
+        let address = "rift://source?namespace=local&path=lib.rs";
+        let response = service
+            .call_tool(
+                CallToolRequestParams::new("sources").with_arguments(
+                    serde_json::json!({"source": address, "context": worktree_context(root)?})
+                        .as_object()
+                        .cloned()
+                        .ok_or("tool arguments must be an object")?,
+                ),
+            )
+            .await?;
+        service.cancel().await?;
+        Ok(response
+            .structured_content
+            .ok_or("structured content must be served")?)
+    }
+
+    /// `sources` answers from the file while the background build of its worktree waits, and
+    /// raises that build to asked priority as any read does.
+    #[tokio::test]
+    async fn sources_raise_the_build_of_their_worktree_without_waiting_for_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let registry = server
+            .repository_workspaces
+            .as_ref()
+            .ok_or("repository server must retain its workspace registry")?;
+        let (held, gate) = start_held_background_build(registry, &linked).await?;
+        let answer = repository_sources(&server, &linked).await?;
+        assert_eq!(
+            answer["sources"][0]["text"], "pub fn cedar() {}",
+            "{answer}"
+        );
+        assert_eq!(
+            gate.priorities(&linked),
+            [crate::collection_gate::CollectionPriority::Asked],
+            "the build still waits, now before those nobody asked for"
+        );
+        drop(held);
+        stop_server(server).await
+    }
+
+    /// `sources` in a worktree that is not indexed has it indexed, with background indexing
+    /// off and no other read.
+    #[tokio::test]
+    async fn sources_have_their_worktree_indexed() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::index_management::{WorktreeState, worktree_states};
+        let _log = diagnostic_log()?;
+        let (_directory, _linked_parent, main, linked) = main_and_linked_worktree()?;
+        let server = repository_server(&main).await?;
+        let answer = repository_sources(&server, &linked).await?;
+        assert_eq!(
+            answer["sources"][0]["text"], "pub fn cedar() {}",
+            "{answer}"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let stored = worktree_states(&main)?
+                .into_iter()
+                .find(|entry| entry.root == linked)
+                .map(|entry| entry.state);
+            if matches!(stored, Some(WorktreeState::Indexed { .. })) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the worktree `sources` read is not indexed: {stored:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop_server(server).await
+    }
+
     /// A Git control file that moves while a linked worktree prepares its index asks for a
     /// whole capture. The capture stands on the index the preparation published: no file
     /// the main worktree holds is read or parsed a second time.
@@ -5020,14 +5780,67 @@ mod tests {
         Ok(())
     }
 
+    /// A read of one worktree with the requests it made.
+    #[derive(Debug)]
+    struct MeasuredRead {
+        root: std::path::PathBuf,
+        steps: Vec<Step>,
+        found: Result<(), String>,
+    }
+
+    async fn measured_read(
+        server: &HttpServer,
+        root: &Path,
+        name: &str,
+        context: &str,
+    ) -> MeasuredRead {
+        let mut steps = Vec::new();
+        let found = Box::pin(repository_symbol_in_steps(
+            server, root, name, context, &mut steps,
+        ))
+        .await;
+        let found = match found {
+            Ok(read) => read.refusal.map_or(Ok(()), Err),
+            Err(error) => Err(error.to_string()),
+        };
+        MeasuredRead {
+            root: root.to_path_buf(),
+            steps,
+            found,
+        }
+    }
+
+    /// Every read is answered, and each of its requests by itself within `readiness`. The
+    /// failure names the requests of all reads: they run at once and slow each other.
+    fn assert_each_request_within(readiness: Duration, reads: &[MeasuredRead]) {
+        let missed = reads
+            .iter()
+            .filter(|read| {
+                read.found.is_err() || read.steps.iter().any(|(_, took)| *took >= readiness)
+            })
+            .map(|read| read.root.display().to_string())
+            .collect::<Vec<_>>();
+        let measured = reads
+            .iter()
+            .map(|read| format!("{read:?}"))
+            .collect::<Vec<_>>();
+        assert!(
+            missed.is_empty(),
+            "failed, or a request took as long as readiness_timeout, {readiness:?}: {missed:?}\n{}",
+            measured.join("\n")
+        );
+    }
+
     /// Nineteen worktrees of one repository, main and eighteen linked ones, served under the
     /// default limit of sixteen held workspaces. Reads of fifteen linked worktrees start at
     /// once and are admitted beside main; a worktree with a read in progress never leaves,
     /// so while the fifteen are held as reading, the reads of the other three are refused.
-    /// A worktree is observed building in the background, and a read of it and a read of
-    /// main each answer within `[server] readiness_timeout`. Every held linked worktree then lays its index
-    /// over main's one base generation, the held workspaces share one index pool, and the
-    /// held worktrees own together no more than twice what main owns.
+    /// A worktree is observed building in the background, and it and main are read meanwhile.
+    /// Each request of these seventeen reads is measured by itself against
+    /// `[server] readiness_timeout`: the connect, which opens the worktree, every `search`,
+    /// and `symbols`. Every held linked worktree then lays its index over main's one base
+    /// generation, the held workspaces share one index pool, and the held worktrees own
+    /// together no more than twice what main owns.
     #[tokio::test]
     async fn nineteen_worktrees_share_one_base() -> Result<(), Box<dyn std::error::Error>> {
         const HELD_LINKED: usize = 15;
@@ -5053,65 +5866,42 @@ mod tests {
             .repository_workspaces
             .as_ref()
             .ok_or("repository server must retain its workspace registry")?;
-        let timed = |root: std::path::PathBuf, name: String| {
-            let server = &server;
-            async move {
-                let started = tokio::time::Instant::now();
-                let found = repository_symbol(server, &root, &name).await;
-                (
-                    root,
-                    started.elapsed(),
-                    found.map(|_| ()).map_err(|error| error.to_string()),
-                )
-            }
-        };
+        // Git blocks the thread all reads share, so it is asked before the first one starts.
+        let main_context = worktree_context(&main)?;
+        let targets = linked
+            .iter()
+            .enumerate()
+            .map(|(number, root)| Ok((root, format!("worktree{number}"), worktree_context(root)?)))
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let starts = futures_util::future::join_all(
-            linked
+            targets
                 .iter()
                 .take(HELD_LINKED)
-                .enumerate()
-                .map(|(number, root)| timed(root.clone(), format!("worktree{number}"))),
+                .map(|(root, name, context)| measured_read(&server, root, name, context)),
         );
         // A worktree whose index builds in the background, found while the starts run.
         let during_builds = async {
             let building = building_linked_worktree(registry, &main).await?;
-            let number = linked
+            let (root, name, context) = targets
                 .iter()
-                .position(|root| *root == building)
+                .find(|(root, _, _)| **root == building)
                 .ok_or("the building worktree is a linked one")?;
             let reads = Box::pin(futures_util::future::join(
-                timed(building, format!("worktree{number}")),
-                timed(main.clone(), "amber".to_owned()),
+                measured_read(&server, root, name, context),
+                measured_read(&server, &main, "amber", &main_context),
             ))
             .await;
             Ok::<_, String>(reads)
         };
         let (starts, during_builds) = tokio::join!(starts, during_builds);
         let (building_read, main_read) = during_builds?;
-        for (root, elapsed, found) in [building_read, main_read] {
-            found.map_err(|error| format!("{}: {error}", root.display()))?;
-            assert!(
-                elapsed < readiness,
-                "{} answered in {elapsed:?} during the builds, readiness_timeout is {readiness:?}",
-                root.display()
-            );
-        }
         let held = starts
             .iter()
-            .map(|(root, elapsed, found)| {
-                assert!(
-                    found.is_ok(),
-                    "{} is admitted beside main: {found:?}",
-                    root.display()
-                );
-                assert!(
-                    *elapsed < readiness,
-                    "{} answered in {elapsed:?}, readiness_timeout is {readiness:?}",
-                    root.display()
-                );
-                root.clone()
-            })
+            .map(|read| read.root.clone())
             .collect::<Vec<_>>();
+        let mut reads = vec![building_read, main_read];
+        reads.extend(starts);
+        assert_each_request_within(readiness, &reads);
         assert_eq!(held.len(), HELD_LINKED, "fifteen linked worktrees are held");
         refuse_overflow_while_reading(&server, registry, &held, &linked[HELD_LINKED..]).await?;
         assert_eq!(
@@ -5432,7 +6222,7 @@ mod tests {
                 .as_ref()
                 .ok_or("repository server must retain its workspace registry")?,
         );
-        assert_eq!(registry.idle_timeout, Duration::from_secs(3));
+        assert_eq!(registry.settings.idle_timeout(), Duration::from_secs(3));
         let (main_read, linked_read) = tokio::join!(
             repository_symbol(&server, &main, "amber"),
             repository_symbol(&server, &linked, "cedar")
@@ -5445,7 +6235,7 @@ mod tests {
             &unread,
         ))
         .await?;
-        let bound = registry.idle_timeout + super::IDLE_EVICTION_TICK * 3;
+        let bound = registry.settings.idle_timeout() + super::IDLE_EVICTION_TICK * 3;
         loop {
             // Together, so neither waits idle behind the other under load.
             let (main_read, linked_read) = tokio::join!(
@@ -5468,7 +6258,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         assert!(
-            started.elapsed() >= registry.idle_timeout,
+            started.elapsed() >= registry.settings.idle_timeout(),
             "the release waits out the idle timeout"
         );
         let held = retained_workspaces(&registry).await.0.len();
@@ -5515,9 +6305,21 @@ mod tests {
     fn unserved_registry(
         root: &Path,
     ) -> Result<super::RepositoryWorkspaceRegistry, Box<dyn std::error::Error>> {
-        let server_configuration =
-            crate::validation::ConfigurationState::accept(root).server_configuration();
+        unserved_registry_of(root, 1)
+    }
+
+    /// [`unserved_registry`] holding at most `workspaces` worktrees.
+    fn unserved_registry_of(
+        root: &Path,
+        workspaces: u64,
+    ) -> Result<super::RepositoryWorkspaceRegistry, Box<dyn std::error::Error>> {
+        let server_configuration = rift_protocol::configuration::ServerConfiguration {
+            workspaces,
+            ..crate::validation::ConfigurationState::accept(root).server_configuration()
+        };
         Ok(super::RepositoryWorkspaceRegistry {
+            settings: crate::server_settings::ServerSettings::new(server_configuration.clone()),
+            configuration_moved: Arc::default(),
             peers: crate::peers::PeerIndexes::new(root),
             authority_root: root.to_path_buf(),
             common_directory: root.to_path_buf(),
@@ -5525,9 +6327,6 @@ mod tests {
                 &server_configuration,
                 Some(root),
             )?,
-            idle_timeout: Duration::from_millis(server_configuration.idle_timeout.milliseconds()),
-            workspaces_max: 1,
-            server_configuration,
             limits: WorkspaceIndexLimits::default(),
             checkout: BuildCheckout::Unversioned,
             stop: CancellationToken::new(),
@@ -5787,7 +6586,7 @@ mod tests {
         tokio::time::timeout(STEP_MAX, supervisor_task).await??;
         let idle_deadline = workspace
             .activity
-            .idle_deadline(registry.idle_timeout)
+            .idle_deadline(registry.settings.idle_timeout())
             .ok_or("no request is active")?;
         let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
 
@@ -5838,8 +6637,7 @@ mod tests {
         std::fs::create_dir_all(&ready_root)?;
         let held_root = committed_workspace(&held_root)?;
         let ready_root = committed_workspace(&ready_root)?;
-        let mut registry = unserved_registry(&held_root)?;
-        registry.workspaces_max = 2;
+        let registry = unserved_registry_of(&held_root, 2)?;
         let mut cells = Vec::new();
         for root in [&held_root, &ready_root] {
             let cell = registry
@@ -5916,8 +6714,7 @@ mod tests {
             .capture("rift_mcp=info")
             .install()?;
         let routing = rift_tracing::RunningLogDrain::spawn_routed(drain, 1_000);
-        let mut registry = unserved_registry(&main_root)?;
-        registry.workspaces_max = 2;
+        let registry = unserved_registry_of(&main_root, 2)?;
         registry.route_server_records();
         let mut cells = Vec::new();
         for root in [&main_root, &other_root] {
@@ -6023,7 +6820,7 @@ mod tests {
             && stored
                 .record()
                 .fields()
-                .contains("rift_mcp::validation::supervise")
+                .contains("rift_mcp::validation::rebuild_observed")
     }
 
     /// A first request that waits for a read lane permit past `[server]
@@ -6208,8 +7005,7 @@ mod tests {
             std::fs::create_dir_all(&root)?;
             roots.push(committed_workspace(&root)?);
         }
-        let mut registry = unserved_registry(&roots[0])?;
-        registry.workspaces_max = 3;
+        let registry = unserved_registry_of(&roots[0], 3)?;
         let cells = built_cells(&registry, &[&roots[0], &roots[1], &roots[2]]).await?;
 
         // The read of the older worktree ended before the read of the newer one.
@@ -6292,8 +7088,7 @@ mod tests {
             crate::server::hermetic_workspace(&path, "")?;
             linked.push(path);
         }
-        let mut registry = unserved_registry(&main)?;
-        registry.workspaces_max = 3;
+        let registry = unserved_registry_of(&main, 3)?;
         Ok((directory, parent, main, linked, registry))
     }
 

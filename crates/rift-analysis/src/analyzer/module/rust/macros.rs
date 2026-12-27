@@ -55,7 +55,9 @@ impl Default for Scope {
 impl Scope {
     /// The scope at a crate root that neither its manifest nor its own items give
     /// another crate the name `std`, and whether the root keeps the standard prelude
-    /// macros: no `no_std`, `no_implicit_prelude`, or `macro_use` anywhere in it.
+    /// macros: no `no_std`, `no_implicit_prelude`, or `macro_use` outside its function
+    /// bodies. No attribute in a body reaches the crate, and an edit of a body keeps what
+    /// was prepared (`SyntaxFacts::body_edit`).
     pub(super) fn crate_root(
         file: &SelectedFile<'_>,
         configuration: &super::configuration::Configuration<'_>,
@@ -79,23 +81,17 @@ impl Scope {
                 })
             });
         let mut no_std = true;
-        let prelude = u64::try_from(file.source.len())
-            .ok()
-            .zip(file.syntax.syntax_limits())
-            .is_some_and(|(end, limits)| {
-                let whole = ByteRange { start: 0, end };
-                chain::token_texts(file.source, whole, limits).is_some_and(|tokens| {
-                    no_std = tokens.contains(&RustAttribute::NO_STD);
-                    !tokens.iter().any(|token| {
-                        [
-                            RustAttribute::NO_STD,
-                            RustAttribute::NO_IMPLICIT_PRELUDE,
-                            RustAttribute::MACRO_USE,
-                        ]
-                        .contains(token)
-                    })
-                })
-            });
+        let prelude = texts_outside_bodies(file).is_some_and(|tokens| {
+            no_std = tokens.contains(&RustAttribute::NO_STD);
+            !tokens.iter().any(|token| {
+                [
+                    RustAttribute::NO_STD,
+                    RustAttribute::NO_IMPLICIT_PRELUDE,
+                    RustAttribute::MACRO_USE,
+                ]
+                .contains(token)
+            })
+        });
         // `extern crate std;` at the crate root brings the standard crate back under `no_std`.
         let whole = u64::try_from(file.source.len()).unwrap_or_default();
         let explicit_std = file.syntax.static_facts().is_some_and(|facts| {
@@ -194,6 +190,44 @@ pub(super) type Conditioned<'a> = (String, Vec<&'a str>);
 
 pub(super) fn text_range(source: &str, range: ByteRange) -> Option<&str> {
     source.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+}
+
+/// The function bodies of `file` that lie in no other one, sorted.
+fn function_bodies(file: &SelectedFile<'_>) -> Vec<ByteRange> {
+    let functions = file.syntax.symbols().iter();
+    let functions = functions.filter(|symbol| RustSymbolKind::Function.matches(symbol.kind));
+    let mut bodies = functions
+        .filter_map(|symbol| symbol.body_range)
+        .collect::<Vec<_>>();
+    bodies.sort_unstable_by_key(|body| (body.start, std::cmp::Reverse(body.end)));
+    bodies.dedup_by(|body, outer| outer.encloses(*body));
+    bodies
+}
+
+/// The token texts of `file` outside its function bodies.
+fn texts_outside_bodies<'source>(file: &SelectedFile<'source>) -> Option<Vec<&'source str>> {
+    let source = file.source;
+    let whole = ByteRange {
+        start: 0,
+        end: u64::try_from(source.len()).ok()?,
+    };
+    let mut bodies = function_bodies(file).into_iter().peekable();
+    let mut body_end = 0;
+    let mut texts = Vec::new();
+    rift_syntax::tokens(source, whole, file.syntax.syntax_limits()?, |token| {
+        while let Some(body) = bodies.next_if(|body| body.start <= token.start) {
+            body_end = body_end.max(body.end);
+        }
+        if token.end <= body_end {
+            return true;
+        }
+        let Some(text) = text_range(source, token) else {
+            return false;
+        };
+        texts.push(text);
+        true
+    })
+    .then_some(texts)
 }
 
 // Every token borrows the admitted source. Unsupported literal forms refuse proof.
@@ -927,6 +961,17 @@ fn events<'a>(file: &'a SelectedFile<'a>) -> Vec<Event<'a>> {
     events
 }
 
+/// The scopes before and after each module file whose macros a file imports, by its path.
+type ImportedModules = BTreeMap<String, (Scope, Scope)>;
+
+/// One of the two passes over the items of a file. An item gives both the same scope, or
+/// refuses the file, so the second takes over what the first found in the modules below.
+/// Reading them again in it would double the work with each level.
+enum Pass<'modules> {
+    Proof(&'modules mut ImportedModules),
+    Result(ImportedModules),
+}
+
 struct Context<'a, 'configuration> {
     inventory: &'a Inventory<'a>,
     originals: &'a super::Originals<'a>,
@@ -983,9 +1028,12 @@ impl Context<'_, '_> {
             let configuration = self.configurations.file(path);
             let mut tokens = scope::Tokens::new(file, Some(&configuration))?;
             let mut proof = scope.clone();
-            self.file_exports(path, directory, &mut proof, visiting, &tokens, false)?;
+            let mut modules = ImportedModules::new();
+            let pass = Pass::Proof(&mut modules);
+            self.file_exports((path, directory), &mut proof, visiting, &tokens, pass)?;
             tokens.complete &= proof.complete;
-            self.file_exports(path, directory, &mut scope, visiting, &tokens, true)
+            let pass = Pass::Result(modules);
+            self.file_exports((path, directory), &mut scope, visiting, &tokens, pass)
         })();
         visiting.remove(path);
         result.map(|()| scope)
@@ -1005,12 +1053,11 @@ impl Context<'_, '_> {
             visiting.insert(file.path.as_str().to_owned());
             let complete = self
                 .file_exports(
-                    file.path.as_str(),
-                    directory,
+                    (file.path.as_str(), directory),
                     &mut proof,
                     &mut visiting,
                     tokens,
-                    false,
+                    Pass::Proof(&mut ImportedModules::new()),
                 )
                 .is_some()
                 && proof.complete;
@@ -1162,14 +1209,14 @@ impl Context<'_, '_> {
 
     fn file_exports(
         &self,
-        path: &str,
-        directory: &str,
+        (path, directory): (&str, &str),
         scope: &mut Scope,
         visiting: &mut BTreeSet<String>,
         tokens: &scope::Tokens<'_>,
-        validate: bool,
+        mut pass: Pass<'_>,
     ) -> Option<()> {
         let file = self.read(path)?;
+        let validate = matches!(pass, Pass::Result(_));
         for event in events(file) {
             match event {
                 Event::Symbol(symbol) if symbol.kind == RustSymbolKind::MACRO => {
@@ -1188,8 +1235,25 @@ impl Context<'_, '_> {
                         return None;
                     }
                     let path = self.child_path(&symbol.name, directory)?;
-                    *scope =
-                        self.exports(&path, child_directory(&path), scope.clone(), visiting)?;
+                    *scope = match &mut pass {
+                        Pass::Proof(modules) => {
+                            // Two such items of one name are no valid Rust, and a file read
+                            // under two scopes on each level would take exponential time.
+                            if modules.contains_key(&path) {
+                                return None;
+                            }
+                            let before = scope.clone();
+                            let directory = child_directory(&path);
+                            let after = self.exports(&path, directory, before.clone(), visiting)?;
+                            modules.insert(path, (before, after.clone()));
+                            after
+                        }
+                        Pass::Result(modules) => {
+                            let (before, after) = modules.remove(&path)?;
+                            debug_assert_eq!(before, *scope, "both passes reach one scope");
+                            after
+                        }
+                    };
                 }
                 Event::Invocation((range, _, children)) => {
                     children.as_ref()?;
@@ -1200,11 +1264,7 @@ impl Context<'_, '_> {
                     }
                 }
                 Event::Item(range) => {
-                    if validate {
-                        tokens.item(range, scope, self.library)?;
-                    } else {
-                        tokens.effects(range, scope, self.library)?;
-                    }
+                    tokens.written_item(range, scope, self.library, validate)?;
                 }
                 Event::Symbol(_) => {}
             }
@@ -1963,7 +2023,7 @@ impl Context<'_, '_> {
             return;
         }
         if tokens
-            .and_then(|tokens| tokens.item(range, scope, self.library))
+            .and_then(|tokens| tokens.written_item(range, scope, self.library, true))
             .is_none()
         {
             scope.clear();

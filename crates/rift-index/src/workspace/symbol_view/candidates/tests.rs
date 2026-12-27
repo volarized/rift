@@ -1,15 +1,16 @@
 use super::*;
 use crate::workspace::ProjectPath;
 use rift_core::{
-    ContributionOrigin, IndexRevision, Language, PortableSymbolFacts, ProviderId, ProviderRevision,
-    ProviderSymbolId, SourceApplicability, SourceKind, SourceRevision, TreeRevision,
+    ContributionKey, ContributionOrigin, IndexRevision, Language, PortableSymbolFacts, ProviderId,
+    ProviderRevision, ProviderSymbolId, SourceApplicability, SourceKind, SourceRevision,
+    TreeRevision,
 };
 use rift_protocol::{
     identity::SymbolAddress,
     read::{Documentation, DocumentationFormat, ExactKind},
     symbol_read::{SymbolCandidatesParams, SymbolCandidatesResult},
 };
-use rift_provider::{Normalizer, ProviderPublication, PublicationSet};
+use rift_provider::{NormalizedGraph, Normalizer, ProviderPublication, PublicationSet};
 use std::sync::Arc;
 
 fn contributions(
@@ -18,9 +19,25 @@ fn contributions(
     positions: &[usize],
     files: &LayeredMap<Arc<IndexedFile>>,
 ) -> Result<(Vec<CandidateContribution>, bool), RiftError> {
-    let mut groups = Vec::new();
-    let complete = record_groups(graph, request, positions, files, &|_| false, &mut groups)?;
-    Ok((candidate_rows(request, &groups)?, complete))
+    let (mut rows, mut complete) = (Vec::new(), true);
+    for &position in positions {
+        let Some((_, Some(owner))) = graph.record_state(position) else {
+            continue;
+        };
+        let held = graph.record_contributions(position).collect::<Vec<_>>();
+        let members = graph
+            .definition_ranks(&held)
+            .into_iter()
+            .zip(held)
+            .map(|(rank, contribution)| RankedMember {
+                rank,
+                graph,
+                contribution,
+            })
+            .collect::<Vec<_>>();
+        complete &= append_candidates((request, owner), &members, files, &mut rows)?;
+    }
+    Ok((rows, complete))
 }
 
 fn graph(rows: Vec<Contribution>) -> NormalizedGraph {
@@ -476,7 +493,10 @@ fn successive_edits_project_only_the_records_each_edit_added() {
     let found = |answer: SymbolCandidatesResult| matches!(answer, SymbolCandidatesResult { candidates, .. } if candidates.len() == 1);
     let projected = || super::directory::PROJECTED.with(std::cell::Cell::get);
     let mut index = build();
+    index.prepare_edits();
+    let before = projected();
     assert!(found(read(&index, "rift://symbol/typescript/b#close")));
+    assert_eq!(projected(), before, "the prepared index projects nothing");
     let root_segment = Arc::clone(&index.own_graph().record_segments()[0]);
     for (step, file) in ["b", "c", "d"].into_iter().enumerate() {
         let content = "export function shut() {}\n";
@@ -966,8 +986,8 @@ fn file_module_addresses_retain_each_captured_extension_candidate() {
     assert!(files.contains(&SourceTarget::Path("entry.d.ts".into())));
 }
 
-#[test]
-fn occurrence_candidates_match_no_left_out_file_per_symbol() {
+/// An index of twelve functions beside a source file it leaves out.
+fn twelve_beside_a_left_out_file() -> (tempfile::TempDir, WorkspaceIndex) {
     let root = tempfile::tempdir().expect("workspace");
     let held = (0..12)
         .map(|i| format!("export function held{i}() {{}}"))
@@ -990,10 +1010,34 @@ fn occurrence_candidates_match_no_left_out_file_per_symbol() {
         "{:?}",
         index.warnings()
     );
+    (root, index)
+}
+
+#[test]
+fn occurrence_candidates_match_no_left_out_file_per_symbol() {
+    let (_root, index) = twelve_beside_a_left_out_file();
     let before = COVERAGE_READS.with(std::cell::Cell::get);
     let catalog = index
         .occurrence_candidates(ShippedLanguage::TypeScript)
         .expect("candidates");
     assert!(catalog.contributions().count() >= 12);
     assert_eq!(COVERAGE_READS.with(std::cell::Cell::get), before);
+}
+
+#[test]
+fn reading_every_symbol_matches_the_left_out_files_once() {
+    let (_root, index) = twelve_beside_a_left_out_file();
+    let before = COVERAGE_READS.with(std::cell::Cell::get);
+    let view = index.symbol_view().expect("view");
+    let mut symbols = 0;
+    for (address, _) in view.objects() {
+        let catalog = index
+            .symbol_candidates(&unselected(address))
+            .expect("catalog");
+        assert!(catalog.contributions().next().is_some());
+        assert!(!catalog.is_complete());
+        symbols += 1;
+    }
+    assert!(symbols >= 12, "symbols={symbols}");
+    assert_eq!(COVERAGE_READS.with(std::cell::Cell::get) - before, 1);
 }

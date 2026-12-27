@@ -43,3 +43,29 @@ pub struct CommitRecord {
     /// Captured contribution comparisons against the selected base.
     pub contributions: Vec<ContributionRecord>,
 }
+
+/// Why the store holds no comparison for a selected commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalysisFailure {
+    /// What ended the analysis, in the words of its error.
+    pub reason: String,
+    /// Whether the analysis ends the same way each time, as under a limit the commit
+    /// exceeds. The history task analyzes the commit of any other failure again.
+    pub lasting: bool,
+}
+
+/// One selected commit whose analysis failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnanalyzedCommit {
+    /// The commit id, full lowercase hex.
+    pub id: String,
+    /// The commit it was to be compared with.
+    pub base: Option<String>,
+    /// Whether history past it is out of the store's reach.
+    pub boundary: bool,
+    /// Why there is no comparison.
+    pub failure: AnalysisFailure,
+    /// The commit's own facts and changed paths, where Git still answers both. The record
+    /// is not `complete` and holds no contribution.
+    pub facts: Option<CommitRecord>,
+}

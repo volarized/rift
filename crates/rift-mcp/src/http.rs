@@ -29,9 +29,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RiftMcp;
 use crate::identity::BuildCheckout;
-use crate::repository_http::RepositoryWorkspaceRegistry;
 pub(crate) use crate::repository_http::serve_repository_http;
+use crate::repository_http::{
+    RepositoryWorkspaceRegistry, WatchedConfiguration, watch_configuration,
+};
 use crate::server::EngineHold;
+use crate::server_settings::ServerSettings;
 use crate::storage::WorkspaceStorage;
 use crate::validation::IndexSupervisor;
 
@@ -60,6 +63,10 @@ pub(crate) const INDEX_COMPACT_STATUS_PATH: &str = api_path!("/index/compact/{id
 const STATUS_RESPONSE_BYTES_MAX: usize = 512;
 /// Header selecting one workspace behind a repository server.
 pub(crate) const WORKSPACE_ROOT_HEADER: &str = "x-rift-workspace-root";
+/// Header naming the representation a proxy forwards of the answer it asks for.
+pub(crate) const OUTPUT_HEADER: &str = "x-rift-output";
+/// Value of [`OUTPUT_HEADER`] that asks for the text of an answer alone.
+pub(crate) const OUTPUT_TEXT: &str = "text";
 /// Header naming why a repository server refused the workspace a request names. A client
 /// reads it before the body, which a refusal does not shape as the route's answer.
 pub(crate) const WORKSPACE_REFUSAL_HEADER: &str = "x-rift-workspace-refusal";
@@ -296,13 +303,14 @@ pub(crate) async fn serve_http_with_storage_for_owner(
     let identity = server.product_identity().clone();
     let search_index = server.search_index_handle();
     let server_table = server.server_configuration().await;
-    let idle_timeout = Duration::from_millis(server_table.idle_timeout.milliseconds());
     let supervisor = server.index_supervisor();
     let engines = server.engine_hold();
     let token = mint_token()?;
     let (port, listener) = bind_loopback_listener(server_table.serving_ports())?;
     let stop = shutdown.child_token();
     let idle = server.request_activity();
+    let settings = ServerSettings::new(server_table);
+    let watched = WatchedConfiguration::of_folder(root, &server, &settings);
     if matches!(check, TokenCheck::Skipped) {
         rift_tracing::warn!(
             component = "mcp",
@@ -316,7 +324,9 @@ pub(crate) async fn serve_http_with_storage_for_owner(
             .with_graceful_shutdown(stop.clone().cancelled_owned())
             .into_future(),
     );
-    let idle_watch = tokio::spawn(watch_idle(idle, idle_timeout, stop.clone()));
+    let idle_watch = tokio::spawn(watch_idle_under(idle, settings.clone(), stop.clone()));
+    // The watch ends with the stop it waits on; nothing joins it.
+    drop(tokio::spawn(watch_configuration(watched, stop.clone())));
     rift_tracing::info!(
         component = "mcp",
         transport = "http",
@@ -328,7 +338,7 @@ pub(crate) async fn serve_http_with_storage_for_owner(
         port,
         token,
         identity,
-        server_configuration: server_table,
+        settings,
         stop,
         serving,
         idle_watch,
@@ -347,7 +357,7 @@ pub struct HttpServer {
     pub(crate) port: u16,
     pub(crate) token: String,
     pub(crate) identity: ProductIdentity,
-    pub(crate) server_configuration: ServerConfiguration,
+    pub(crate) settings: ServerSettings,
     pub(crate) stop: CancellationToken,
     pub(crate) serving: JoinHandle<Result<(), std::io::Error>>,
     pub(crate) idle_watch: JoinHandle<()>,
@@ -618,10 +628,10 @@ impl HttpServer {
             .unwrap_or_default()
     }
 
-    /// Accepted server settings this process keeps until restart.
+    /// The `[server]` table the server runs with now.
     #[must_use]
-    pub(crate) fn server_configuration(&self) -> &ServerConfiguration {
-        &self.server_configuration
+    pub(crate) fn server_configuration(&self) -> ServerConfiguration {
+        self.settings.current()
     }
 
     /// Waits until the server stopped and its index supervisor shut down,
@@ -894,16 +904,21 @@ pub(crate) fn token_entropy(operation: &str) -> Result<[u8; TOKEN_ENTROPY_BYTES]
 ///
 /// A port `bind` refuses for any reason is skipped. The walk is bounded by
 /// the range itself; the typed failure names the exhausted range when every
-/// port refused.
+/// port refused, and the port when the range is one port another process uses.
 fn bind_first_free<Listener>(
     ports: RangeInclusive<u16>,
     mut bind: impl FnMut(u16) -> std::io::Result<Listener>,
 ) -> Result<(u16, Listener), RiftError> {
     let (port_min, port_max) = (*ports.start(), *ports.end());
+    let mut in_use = false;
     for port in ports {
-        if let Ok(listener) = bind(port) {
-            return Ok((port, listener));
+        match bind(port) {
+            Ok(listener) => return Ok((port, listener)),
+            Err(error) => in_use = error.kind() == std::io::ErrorKind::AddrInUse,
         }
+    }
+    if port_min == port_max && in_use {
+        return errors::mcp::http_port_in_use().port(port_min).fail();
     }
     errors::mcp::http_ports_exhausted()
         .port_min(port_min)
@@ -1579,6 +1594,27 @@ pub(crate) async fn watch_idle(
     }
 }
 
+/// Runs [`watch_idle`] under the idle timeout in force, again from the last request when the
+/// server takes over another one.
+///
+/// # Cancel safety
+///
+/// Dropping this future ends the watch without cancelling `stop`.
+pub(crate) async fn watch_idle_under(
+    idle: Arc<IdleTracker>,
+    settings: ServerSettings,
+    stop: CancellationToken,
+) {
+    let mut changes = settings.subscribe();
+    loop {
+        let timeout = crate::server_settings::idle_timeout(&changes.borrow_and_update());
+        tokio::select! {
+            () = watch_idle(Arc::clone(&idle), timeout, stop.clone()) => return,
+            Ok(()) = changes.changed() => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1589,7 +1625,6 @@ mod tests {
     use axum::http::{StatusCode, header};
     use rift_error::errors;
     use rift_index::WorkspaceIndexLimits;
-    use rift_protocol::configuration::ServerConfiguration;
     use rift_protocol::lock::{ProductIdentity, SERVER_PORT_MIN, SERVER_TOKEN_LENGTH, ServerLock};
     use tokio_util::sync::CancellationToken;
 
@@ -1706,6 +1741,22 @@ mod tests {
         let (port, _) = bind_first_free(6..=6, Ok::<u16, std::io::Error>)
             .expect("a single-port range must bind its boundary");
         assert_eq!(port, 6);
+    }
+
+    #[test]
+    fn a_single_port_in_use_is_named() {
+        let refused = |kind: std::io::ErrorKind| {
+            bind_first_free(6..=6, |_| Err::<u16, _>(std::io::Error::from(kind)))
+                .expect_err("a refused port must refuse the range")
+        };
+        let error = refused(std::io::ErrorKind::AddrInUse);
+        assert_eq!(error.slug(), errors::mcp::http_port_in_use::SLUG);
+        assert!(error.to_string().contains("port 6 on 127.0.0.1 is in use"));
+        assert_eq!(
+            refused(std::io::ErrorKind::PermissionDenied).slug(),
+            errors::mcp::http_ports_exhausted::SLUG,
+            "a port refused for another reason is not reported as in use"
+        );
     }
 
     #[test]
@@ -1971,7 +2022,7 @@ mod tests {
                 identity: ProductIdentity {
                     version: "0.0.9".to_owned(),
                 },
-                server_configuration: ServerConfiguration::default(),
+                settings: crate::server_settings::ServerSettings::default(),
                 stop: CancellationToken::new(),
                 serving: tokio::spawn(std::future::ready(Ok::<(), std::io::Error>(()))),
                 idle_watch: tokio::spawn(std::future::ready(())),
@@ -2040,7 +2091,7 @@ mod tests {
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
             },
-            server_configuration: ServerConfiguration::default(),
+            settings: crate::server_settings::ServerSettings::default(),
             stop: CancellationToken::new(),
             serving: tokio::spawn(async {
                 tokio::time::sleep(SERVE_SPAN).await;
@@ -2097,7 +2148,7 @@ mod tests {
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
             },
-            server_configuration: ServerConfiguration::default(),
+            settings: crate::server_settings::ServerSettings::default(),
             stop: stop.clone(),
             serving: tokio::spawn(std::future::ready(Ok::<(), std::io::Error>(()))),
             idle_watch: tokio::spawn(std::future::ready(())),
@@ -2190,7 +2241,7 @@ mod tests {
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
             },
-            server_configuration: ServerConfiguration::default(),
+            settings: crate::server_settings::ServerSettings::default(),
             stop: stop.clone(),
             // A serve loop a connected client never lets finish.
             serving: tokio::spawn(async move {
@@ -2717,7 +2768,7 @@ mod tests {
             identity: ProductIdentity {
                 version: "0.0.9".to_owned(),
             },
-            server_configuration: ServerConfiguration::default(),
+            settings: crate::server_settings::ServerSettings::default(),
             stop: CancellationToken::new(),
             serving: tokio::spawn(std::future::ready(Ok::<(), std::io::Error>(()))),
             idle_watch,

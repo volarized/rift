@@ -15,6 +15,20 @@ use super::{
 
 use crate::analyzer::module::CargoManifests;
 
+/// Names of the files and folders directly in one folder of the tree a request reads: none
+/// when the tree holds no such folder.
+pub type FolderNames<'read> = dyn Fn(&str) -> Result<Vec<String>, RiftError> + 'read;
+
+/// The files a request for the module sources of selected files names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedSources {
+    /// The files that place the modules of the selected ones.
+    Modules,
+    /// These, and the files that declare or import the types which Rust implementations in
+    /// the selected files write.
+    ModulesAndTypes,
+}
+
 /// The tree the documents of one build are a part of. Their modules are placed in the
 /// whole of it: a file's module can come from a file the build takes unchanged.
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +37,17 @@ pub struct ModuleTree<'input> {
     pub documents: &'input [&'input crate::IndexedFile],
     /// The publication the build takes the unchanged files from.
     pub base: &'input crate::WorkspaceSemantics,
+}
+
+/// The publications the static resolution of an overlay's whole tree follows.
+#[derive(Debug, Clone, Copy)]
+pub struct OverlaidResolution<'input> {
+    /// The publication of the base, which the build is built after. It answers for every
+    /// file the overlay does not.
+    pub base: &'input crate::WorkspaceSemantics,
+    /// The resolution of an earlier build of the overlay. The build takes over its recorded
+    /// passes in place of the base's when it lies over the same base.
+    pub earlier: Option<&'input crate::WorkspaceSemantics>,
 }
 
 /// Captured namespace, selected sources, and metadata used to place logical declarations.
@@ -45,9 +70,13 @@ pub struct ModulePlacementInput<'input> {
     build_paths:
         Option<&'input BTreeMap<rift_protocol::read::ProjectPath, Option<ArchiveMemberKind>>>,
     resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
+    overlaid: Option<OverlaidResolution<'input>>,
     module_preparation: Option<&'input crate::WorkspaceSemantics>,
     cargo_manifests: Option<&'input Arc<CargoManifests>>,
     tree: Option<ModuleTree<'input>>,
+    /// The bytes the recorded passes may take, where a test leaves them less room.
+    #[cfg(test)]
+    retained_bytes_max: Option<usize>,
 }
 
 impl<'input> ModulePlacementInput<'input> {
@@ -74,9 +103,12 @@ impl<'input> ModulePlacementInput<'input> {
             dependencies: input.dependencies,
             build_paths: input.build_paths,
             resolution_paths: None,
+            overlaid: None,
             module_preparation: None,
             cargo_manifests: None,
             tree: None,
+            #[cfg(test)]
+            retained_bytes_max: None,
         }
     }
 
@@ -171,19 +203,22 @@ impl<'input> ModulePlacementInput<'input> {
             dependencies: &[],
             build_paths: None,
             resolution_paths: None,
+            overlaid: None,
             module_preparation: None,
             cargo_manifests: None,
             tree: None,
+            #[cfg(test)]
+            retained_bytes_max: None,
         })
     }
 
-    /// Resolves the static uses of `paths` and leaves the other Rust and Python files to the
-    /// publication this input is built after, retaining every source as lookup context.
+    /// Resolves the static uses of `paths` and leaves the other files to the publication this
+    /// input is built after, retaining every source as lookup context.
     ///
-    /// A file outside `paths` is left out only when its recorded passes replay in full. When
-    /// that publication recorded none for it, it is resolved here too, and so is every Rust
-    /// file when a declaration, import, macro or manifest of the tree changed, which no Rust
-    /// pass records.
+    /// A file outside `paths` is left out only when the rows of every pass over it are known
+    /// to be those of that publication: it holds the same record of the pass, or the record
+    /// had no room and nothing the pass asked has changed. When neither is known, or a pass
+    /// ran again since, the file is resolved here too.
     #[must_use]
     pub const fn with_resolution_paths(
         mut self,
@@ -191,6 +226,31 @@ impl<'input> ModulePlacementInput<'input> {
     ) -> Self {
         self.resolution_paths = paths;
         self
+    }
+
+    /// Resolves the input as the whole tree of an overlay. The files whose recorded passes
+    /// are the base's own can be left to the base ([`Self::with_resolution_paths`]), and the
+    /// publication can be the earlier one of the overlay's next build.
+    #[must_use]
+    pub const fn with_overlaid(mut self, overlaid: Option<OverlaidResolution<'input>>) -> Self {
+        self.overlaid = overlaid;
+        self
+    }
+
+    pub(crate) const fn overlaid(&self) -> Option<OverlaidResolution<'input>> {
+        self.overlaid
+    }
+
+    /// Leaves the recorded passes of the build `maximum` bytes in place of the usual ones.
+    #[cfg(test)]
+    pub(crate) const fn with_retained_bytes_max(mut self, maximum: Option<usize>) -> Self {
+        self.retained_bytes_max = maximum;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn retained_bytes_max(&self) -> Option<usize> {
+        self.retained_bytes_max
     }
 
     /// Takes the prepared modules of `publication` as the first ones this input prepares
@@ -519,23 +579,26 @@ impl<'input> ModulePlacementInput<'input> {
 
     /// Returns module sources and package entries needed by selected declarations.
     ///
-    /// The supplied inventory contains paths from the same committed tree. Returned paths
+    /// The supplied inventory contains paths from the same committed tree, and `names` lists
+    /// its folders, where Cargo discovers the crate roots of a project. Returned paths
     /// request source witnesses; they do not establish object identities.
     ///
     /// # Errors
-    /// Returns the existing input refusal when requested source paths exceed the input bound.
+    /// Returns the existing input refusal when requested source paths exceed the input bound,
+    /// and the error of a folder that cannot be listed.
     pub fn module_source_paths(
         self,
         documents: &[&crate::IndexedFile],
-        contains: &dyn Fn(&str) -> bool,
+        (contains, names): (&dyn Fn(&str) -> bool, &FolderNames<'_>),
         selected: &std::collections::BTreeSet<rift_core::ProjectPath>,
+        requested: RequestedSources,
     ) -> Result<std::collections::BTreeSet<rift_core::ProjectPath>, RiftError> {
         self.validate_count(documents.len())?;
         crate::analyzer::module::module_source_paths(
             &self,
             documents,
-            contains,
-            selected,
+            (contains, names),
+            (selected, requested),
             self.files_max,
         )
     }

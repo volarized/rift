@@ -8,6 +8,10 @@ use rift_protocol::read::SymbolKind;
 use super::*;
 
 fn analyze(text: &str) -> SyntaxDocument {
+    analyze_within(text, SyntaxLimits::default())
+}
+
+fn analyze_within(text: &str, limits: SyntaxLimits) -> SyntaxDocument {
     let fixture_file_key_1 = rift_core::FileKey::released(
         concat!(module_path!(), "::analyze").to_owned(),
         "1".to_owned(),
@@ -22,7 +26,7 @@ fn analyze(text: &str) -> SyntaxDocument {
                 text,
                 identity: Some(&fixture_file_key_1),
             },
-            SyntaxLimits::default(),
+            limits,
         )
         .expect("Python fixture must parse");
     assert!(!document.has_errors());
@@ -695,6 +699,29 @@ fn test_python_rebindings_keep_the_declared_variable_scope() {
     }
 }
 
+/// Finding the function a `nonlocal` name belongs to costs the same however many functions
+/// share that function's name: 300 of them fit into a bound of 100 steps each.
+#[test]
+fn test_python_rebindings_find_their_scope_among_many_of_one_name() {
+    const FUNCTIONS: usize = 300;
+    let text =
+        "def root():\n    value = 0\n    def inner():\n        nonlocal value\n        value = 1\n"
+            .repeat(FUNCTIONS);
+    let limits = SyntaxLimits::new(1 << 20, FUNCTIONS * 100, 64).expect("positive limits");
+    let document = analyze_within(&text, limits);
+    let values = document
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.name == "value")
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), FUNCTIONS * 2);
+    assert!(
+        values
+            .iter()
+            .all(|symbol| symbol.qualified_name == "root.value")
+    );
+}
+
 #[test]
 fn test_python_rebindings_keep_class_members_and_skip_class_scopes() {
     let source = "shared = 0\nclass Holder:\n    global shared\n    shared = 1\n    def run(self):\n        self.shared = 2\ndef root():\n    value = 0\n    class Inner:\n        value = 1\n        def run(self):\n            nonlocal value\n            value = 2\n";
@@ -720,4 +747,86 @@ fn test_python_rebindings_keep_class_members_and_skip_class_scopes() {
     );
     assert!(!shared[1].kinds.contains(&SymbolKind::Member));
     assert!(shared[2].kinds.contains(&SymbolKind::Member));
+}
+
+/// Blocks indented deeper than the grammar's scanner can note down, with a string at the
+/// bottom, are refused as too deep; the process goes on.
+#[test]
+fn test_python_indentation_past_the_scanner_state_is_too_deep() {
+    let fixture_file_key_1 = rift_core::FileKey::released(
+        concat!(
+            module_path!(),
+            "::test_python_indentation_past_the_scanner_state_is_too_deep"
+        )
+        .to_owned(),
+        "1".to_owned(),
+        "source".to_owned(),
+    );
+    let path = ProjectPath::new("pkg/deep.py").expect("valid fixture path");
+    for levels in [510, 511, 600] {
+        let mut text = (0..levels).fold(String::new(), |mut text, level| {
+            text.push_str(&" ".repeat(level));
+            text.push_str("if a:\n");
+            text
+        });
+        text.push_str(&" ".repeat(levels));
+        text.push_str("x = 'a'\n");
+        let error = PythonSyntaxProvider::default()
+            .analyze(
+                SyntaxSource {
+                    path: &path,
+                    text: &text,
+                    identity: Some(&fixture_file_key_1),
+                },
+                SyntaxLimits::default(),
+            )
+            .expect_err("the depth bound refuses the file");
+        assert_eq!(
+            error.slug(),
+            rift_error::errors::syntax::too_deep::SLUG,
+            "{levels} levels"
+        );
+    }
+}
+
+/// The suites the walk for attribute documentation meets are all suites of the tree, and it
+/// enters no expression on its way.
+#[test]
+fn every_suite_is_met_without_entering_expressions() {
+    fn suites(node: Node<'_>, kind: u16, found: &mut Vec<usize>) {
+        if node.kind_id() == kind {
+            found.push(node.id());
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            suites(child, kind, found);
+        }
+    }
+    let kinds = python_kinds();
+    let healthy = "@wrap(lambda one: one)\nclass Shape(Base):\n    size = 1\n    \"\"\"The size.\"\"\"\n    @property\n    def area(self, by=lambda one: one):\n        if self.a and self.b or call(1):\n            return [one for one in self.sizes if one]\n        elif self.size > 1:\n            pass\n        else:\n            self.size = 2\ntry:\n    with open(name) as file:\n        for line in file:\n            while line: line = None\nexcept* OSError as error:\n    raise\nfinally:\n    pass\nmatch shape:\n    case [one, *rest] if one:\n        async def late(): await one\n";
+    let broken = format!("{healthy}call(\nif late:\n    size = 1\n    \"\"\"The size.\"\"\"\n");
+    for source in [healthy, broken.as_str()] {
+        let mut parser = python_parser().expect("the Python grammar");
+        let tree = parser.parse(source, None).expect("a parse");
+        assert_eq!(tree.root_node().has_error(), source != healthy);
+        let mut every = Vec::new();
+        suites(tree.root_node(), kinds.block, &mut every);
+        assert!(!every.is_empty());
+        let mut met = Vec::new();
+        let mut cursor = tree.root_node().walk();
+        loop {
+            let node = cursor.node();
+            if node.kind_id() == kinds.block {
+                met.push(node.id());
+            }
+            let inside = node.parent().is_some_and(|parent| {
+                parent.kind_id() == kinds.expression_statement && !parent.has_error()
+            });
+            assert!(!inside, "{:?} in {source}", node.kind());
+            if !next_around_suites(kinds, &mut cursor) {
+                break;
+            }
+        }
+        assert_eq!(met, every, "{source}");
+    }
 }

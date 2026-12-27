@@ -23,6 +23,7 @@ mod initializers;
 mod inline_import_types;
 mod internal_modules;
 mod jsdoc_types;
+mod large_files;
 mod mixed_shorthand;
 mod module_imports;
 mod namespace_var_scope;
@@ -80,7 +81,7 @@ fn publication_with_configuration(
         .collect::<Vec<_>>();
     let keys = files
         .iter()
-        .map(|(_, text)| crate::test_capture::digest(text))
+        .map(|(_, text)| crate::test_capture::captured_key(text))
         .collect::<Vec<_>>();
     let sources = paths
         .iter()

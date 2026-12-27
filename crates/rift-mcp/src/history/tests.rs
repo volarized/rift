@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rift_error::errors;
-use rift_history::fixture::{commit_all, commit_missing_subtree, git, init};
+use rift_history::fixture::{
+    commit_all, commit_missing_subtree, git, hash_object, init, loose_object,
+};
 use rift_history_store::{CommitRecord, HistoryStore, STORE_FOLDER_NAME, StoreLocation};
 use rift_protocol::configuration::HistoryConfiguration;
 use rift_protocol::read::CommitAuthor;
@@ -14,6 +16,7 @@ use rift_server::FillProgress;
 use tokio_util::sync::CancellationToken;
 
 use super::{AnalysisGate, FillBounds, HistoryLane, HistoryTask, OpenedStore, store_revision};
+use crate::collection_gate::{CollectionGate, READS_WAIT_MAX, ReadsWait};
 use crate::http::IdleTracker;
 use crate::validation::ConfigurationState;
 use crate::validation::tests::{ANALYZER_A, ANALYZER_B};
@@ -101,8 +104,10 @@ fn history_task(root: &Path, gate: Option<AnalysisGate>) -> TestResult<HistoryTa
         progress: Arc::new(FillProgress::default()),
         bounds: FillBounds::from_configuration(&history),
         activity: Arc::new(IdleTracker::new()),
+        builds: CollectionGate::new(None),
         warned_tags: HashSet::new(),
         warned_past_bound: 0,
+        retry: super::RetryPause::default(),
         gate,
     })
 }
@@ -212,14 +217,17 @@ fn two_analyzers_and_two_strategies_key_distinct_history_scopes() -> TestResult 
     let selective = committed_workspace(
         "[providers.history]\nstrategy = \"selective\"\nreleases = [\"v*\"]\n",
     )?;
+    let narrowed = committed_workspace("[source]\nexclude = [\"other.rs\"]\n")?;
     let everything = ConfigurationState::accept(everything.path());
     let selective = ConfigurationState::accept(selective.path());
+    let narrowed = ConfigurationState::accept(narrowed.path());
 
     let analyzer_a = store_revision(ANALYZER_A, &everything);
 
     assert_eq!(analyzer_a, store_revision(ANALYZER_A, &everything));
     assert_ne!(analyzer_a, store_revision(ANALYZER_B, &everything));
     assert_ne!(analyzer_a, store_revision(ANALYZER_A, &selective));
+    assert_ne!(analyzer_a, store_revision(ANALYZER_A, &narrowed));
     Ok(())
 }
 
@@ -756,6 +764,305 @@ async fn a_settled_wait_ends_at_its_bound_or_when_the_last_request_completes() {
     assert!(waiting.await, "the last completion settles the wait");
 }
 
+/// How long a test watches a fill that must not go on.
+const PAUSE_WATCH: Duration = Duration::from_millis(300);
+
+/// A CPU share under which the rest after a commit outlasts every test.
+const ENDLESS_REST_SHARE: f64 = 1e-9;
+
+/// A gate that counts the commits whose analysis starts.
+fn counting_gate() -> (Arc<std::sync::atomic::AtomicUsize>, AnalysisGate) {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&started);
+    let gate: AnalysisGate = Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    (started, gate)
+}
+
+/// A gate that registers a rebuild with `builds` as the analysis of commit `nth` starts,
+/// and where that rebuild is held until the test takes it.
+fn rebuilding_gate(
+    builds: &CollectionGate,
+    nth: usize,
+) -> (
+    Arc<std::sync::Mutex<Option<crate::collection_gate::UrgentWork>>>,
+    AnalysisGate,
+) {
+    let rebuild = Arc::new(std::sync::Mutex::new(None));
+    let (held, builds) = (Arc::clone(&rebuild), builds.clone());
+    let started = std::sync::atomic::AtomicUsize::new(0);
+    let gate: AnalysisGate = Arc::new(move || {
+        if started.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == nth {
+            *held.lock().expect("rebuild") = Some(builds.rebuilding());
+        }
+    });
+    (rebuild, gate)
+}
+
+#[tokio::test]
+async fn a_rebuild_that_runs_or_waits_starts_no_batch() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (started, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    task.bounds.build_pause = 2 * FILL_WAIT_MAX;
+    let rebuild = task.builds.rebuilding();
+    let cancellation = CancellationToken::new();
+    {
+        let mut fill = std::pin::pin!(task.fill(None, &cancellation));
+        tokio::select! {
+            _ = &mut fill => return Err("the fill must wait for the rebuild".into()),
+            () = tokio::time::sleep(PAUSE_WATCH) => {}
+        }
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(rebuild);
+        tokio::time::timeout(FILL_WAIT_MAX, fill).await?;
+    }
+    assert_eq!(held(&task)?, 2, "the fill went on once the rebuild ended");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_read_starts_no_batch() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (started, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    task.bounds.reads_wait = 2 * FILL_WAIT_MAX;
+    let read = task.builds.reading();
+    let cancellation = CancellationToken::new();
+    {
+        let mut fill = std::pin::pin!(task.fill(None, &cancellation));
+        tokio::select! {
+            _ = &mut fill => return Err("the fill must wait for the read".into()),
+            () = tokio::time::sleep(PAUSE_WATCH) => {}
+        }
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(read);
+        tokio::time::timeout(FILL_WAIT_MAX, fill).await?;
+    }
+    assert_eq!(held(&task)?, 2, "the fill went on once the read ended");
+    Ok(())
+}
+
+/// One read that never ends stands for reads that follow each other without a gap.
+#[tokio::test]
+async fn the_fill_finishes_during_an_endless_series_of_reads() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    assert_eq!(task.bounds.reads_wait, Duration::from_secs(30));
+    task.bounds.reads_wait = Duration::from_millis(100);
+    let _read = task.builds.reading();
+
+    let cancellation = CancellationToken::new();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(FILL_WAIT_MAX, task.fill(None, &cancellation)).await?;
+
+    assert_eq!(held(&task)?, 2);
+    assert!(
+        started.elapsed() >= task.bounds.reads_wait,
+        "the fill gives way first"
+    );
+    Ok(())
+}
+
+/// An edit holds the fill under reads too, and until the reads that follow it ended.
+#[tokio::test(start_paused = true)]
+async fn an_edit_holds_the_fill_until_the_reads_after_it_ended() -> TestResult {
+    let builds = CollectionGate::new(None);
+    let pause = super::BuildPause {
+        builds: builds.clone(),
+        reads: ReadsWait::new(READS_WAIT_MAX),
+        writer: Arc::new(super::StoreWriter::unserved().0),
+        cancellation: CancellationToken::new(),
+    };
+    let comparison = builds.comparing();
+    let rebuild = builds.rebuilding();
+    let mut wait = std::pin::pin!(pause.give_way(2 * FILL_WAIT_MAX));
+    let held = tokio::time::timeout(PAUSE_WATCH, &mut wait).await;
+    assert!(held.is_err(), "the fill must wait for the rebuild");
+    drop(rebuild);
+    let held = tokio::time::timeout(PAUSE_WATCH, &mut wait).await;
+    assert!(held.is_err(), "the fill must wait for the read after it");
+    drop(comparison);
+    tokio::time::timeout(FILL_WAIT_MAX, wait).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_batch_gives_way_to_a_rebuild_before_its_next_file() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    task.bounds.build_pause = 2 * FILL_WAIT_MAX;
+    let (rebuild, gate) = rebuilding_gate(&task.builds, 1);
+    task.gate = Some(gate);
+    let cancellation = CancellationToken::new();
+    {
+        let mut fill = std::pin::pin!(task.fill(None, &cancellation));
+        tokio::select! {
+            _ = &mut fill => return Err("the batch must pause for the rebuild".into()),
+            () = async {
+                while rebuild.lock().expect("rebuild").is_none() {
+                    tokio::time::sleep(FILL_POLL).await;
+                }
+                tokio::time::sleep(PAUSE_WATCH).await;
+            } => {}
+        }
+        drop(rebuild.lock().expect("rebuild").take());
+        tokio::time::timeout(FILL_WAIT_MAX, fill).await?;
+    }
+    assert_eq!(held(&task)?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_that_waits_for_the_history_ends_the_pause() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    task.bounds.build_pause = 2 * FILL_WAIT_MAX;
+    let _rebuild = task.builds.rebuilding();
+    let writer = Arc::clone(&task.writer);
+    let cancellation = CancellationToken::new();
+    {
+        let mut fill = std::pin::pin!(task.fill(None, &cancellation));
+        tokio::select! {
+            _ = &mut fill => return Err("the fill must wait for the rebuild".into()),
+            () = tokio::time::sleep(PAUSE_WATCH) => {}
+        }
+        let _awaited = writer.await_history();
+        tokio::time::timeout(FILL_WAIT_MAX, fill).await?;
+    }
+    assert_eq!(held(&task)?, 2, "the rebuild still runs");
+    Ok(())
+}
+
+/// The read is a request itself, so the server is not idle while it waits.
+#[tokio::test]
+async fn a_read_that_waits_for_the_history_takes_no_idle_wait_and_no_rest() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    task.bounds.idle_wait = 2 * FILL_WAIT_MAX;
+    task.bounds.cpu_share = ENDLESS_REST_SHARE;
+    let activity = Arc::clone(&task.activity);
+    let _request = activity.begin();
+    let _read = task.writer.await_read();
+
+    tokio::time::timeout(FILL_WAIT_MAX, task.fill(None, &CancellationToken::new())).await?;
+
+    assert_eq!(held(&task)?, 2);
+    Ok(())
+}
+
+/// Without a read that waits for the history the fill waits for an idle server, also while a
+/// sync waits.
+#[tokio::test]
+async fn a_read_that_arrives_ends_the_idle_wait() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (started, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    task.bounds.idle_wait = 2 * FILL_WAIT_MAX;
+    let (activity, writer) = (Arc::clone(&task.activity), Arc::clone(&task.writer));
+    let _request = activity.begin();
+    let _sync = writer.await_history();
+    let cancellation = CancellationToken::new();
+    {
+        let mut fill = std::pin::pin!(task.fill(None, &cancellation));
+        tokio::select! {
+            _ = &mut fill => return Err("the fill must wait for an idle server".into()),
+            () = tokio::time::sleep(PAUSE_WATCH) => {}
+        }
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _read = writer.await_read();
+        tokio::time::timeout(FILL_WAIT_MAX, fill).await?;
+    }
+    assert_eq!(held(&task)?, 2);
+    Ok(())
+}
+
+/// Without a read that waits for the history the fill rests after a commit.
+#[tokio::test]
+async fn a_read_that_arrives_ends_the_rest_after_a_commit() -> TestResult {
+    let directory = committed_workspace("")?;
+    let (started, gate) = counting_gate();
+    let mut task = history_task(directory.path(), Some(gate))?;
+    task.bounds.cpu_share = ENDLESS_REST_SHARE;
+    let writer = Arc::clone(&task.writer);
+    let cancellation = CancellationToken::new();
+    {
+        let mut fill = std::pin::pin!(task.fill(None, &cancellation));
+        tokio::select! {
+            _ = &mut fill => return Err("the fill must rest after the first commit".into()),
+            () = async {
+                while started.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(FILL_POLL).await;
+                }
+                tokio::time::sleep(PAUSE_WATCH).await;
+            } => {}
+        }
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _read = writer.await_read();
+        tokio::time::timeout(FILL_WAIT_MAX, fill).await?;
+    }
+    assert_eq!(held(&task)?, 2);
+    Ok(())
+}
+
+/// One rebuild that never ends stands for edits that follow each other without a gap.
+#[tokio::test]
+async fn the_fill_finishes_during_an_endless_series_of_edits() -> TestResult {
+    let directory = committed_workspace("")?;
+    let mut task = history_task(directory.path(), None)?;
+    assert_eq!(task.bounds.build_pause, Duration::from_secs(10));
+    task.bounds.build_pause = Duration::from_millis(100);
+    let _rebuild = task.builds.rebuilding();
+
+    let cancellation = CancellationToken::new();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(FILL_WAIT_MAX, task.fill(None, &cancellation)).await?;
+
+    assert_eq!(held(&task)?, 2);
+    assert!(
+        started.elapsed() >= 2 * task.bounds.build_pause,
+        "each commit gives way first"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_during_a_pause_keeps_the_commits_analyzed_before_it() -> TestResult {
+    let directory = committed_workspace("")?;
+    let root = directory.path();
+    fs::write(
+        root.join("lib.rs"),
+        "pub fn beacon() { let _third = 3; }
+",
+    )?;
+    commit_all(root, "third beacon");
+    let mut task = history_task(root, None)?;
+    task.bounds.build_pause = 2 * FILL_WAIT_MAX;
+    let (rebuild, gate) = rebuilding_gate(&task.builds, 2);
+    task.gate = Some(gate);
+    let stopped = CancellationToken::new();
+    let filler = {
+        let mut fill = std::pin::pin!(task.fill(None, &stopped));
+        tokio::select! {
+            _ = &mut fill => return Err("the batch must pause for the rebuild".into()),
+            () = async {
+                while rebuild.lock().expect("rebuild").is_none() {
+                    tokio::time::sleep(FILL_POLL).await;
+                }
+            } => {}
+        }
+        stopped.cancel();
+        tokio::time::timeout(FILL_WAIT_MAX, fill).await?
+    };
+    assert_eq!(held(&task)?, 1, "the commit analyzed before the pause");
+
+    drop(rebuild.lock().expect("rebuild").take());
+    task.fill(filler, &CancellationToken::new()).await;
+    assert_eq!(held(&task)?, 3, "the next fill analyzes the rest");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_disabled_history_provider_opens_no_store() -> TestResult {
     let directory = committed_workspace("[providers.history]\nenabled = false\n")?;
@@ -1171,8 +1478,161 @@ async fn a_trim_the_store_refuses_is_logged_and_keeps_the_commit() -> TestResult
     Ok(())
 }
 
+/// The fields of each record `drain` holds at the end of a fill.
+fn fill_ends(drain: &mut LogDrain) -> TestResult<Vec<serde_json::Value>> {
+    drain
+        .queued_records()
+        .into_iter()
+        .filter(|record| record.message().starts_with("history fill finished"))
+        .map(|record| Ok(serde_json::from_str(record.fields())?))
+        .collect()
+}
+
+/// [`committed_workspace`] with two commits more: `side.rs` added and `beacon` grown again,
+/// in the order `side_last` says. Answers the commit that adds `side.rs` and the file Git
+/// keeps the bytes of `side.rs` in.
+fn side_workspace(
+    rift_toml: &str,
+    side_last: bool,
+) -> TestResult<(tempfile::TempDir, String, std::path::PathBuf)> {
+    let directory = committed_workspace(rift_toml)?;
+    let root = directory.path();
+    let mut side = String::new();
+    for adds_side in [!side_last, side_last] {
+        if adds_side {
+            fs::write(root.join("side.rs"), "pub fn side() {}\n")?;
+            commit_all(root, "add side");
+            side = head_of(root)?;
+        } else {
+            fs::write(root.join("lib.rs"), "pub fn beacon() { let _third = 3; }\n")?;
+            commit_all(root, "third beacon");
+        }
+    }
+    let object = loose_object(root, &hash_object(root, "side.rs"));
+    Ok((directory, side, object))
+}
+
+/// A commit whose object Git lacks holds up no other commit, at either end of a batch: it is
+/// logged once, found by its message, not tried again while the packs stay as they are, and
+/// analyzed once a pack arrives with the object.
 #[tokio::test]
-async fn a_commit_whose_analysis_fails_ends_the_fill_and_is_logged() -> TestResult {
+async fn a_commit_with_a_missing_object_is_tried_again_and_holds_up_no_other() -> TestResult {
+    for (side_last, batch_commits) in [(true, 25), (false, 25), (true, 1), (false, 1)] {
+        let toml = format!("[providers.history]\nbatch_commits = {batch_commits}\n");
+        let (directory, side, object) = side_workspace(&toml, side_last)?;
+        let away = directory.path().join(".git/side-object");
+        fs::rename(&object, &away)?;
+        let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let (analyses, gate) = counting_gate();
+        let analyses = || analyses.load(std::sync::atomic::Ordering::SeqCst);
+        let mut task = history_task(directory.path(), Some(gate))?;
+
+        let filler = task.fill(None, &CancellationToken::new()).await;
+
+        let reads = task.store.reader().connect()?;
+        let stored = reads.held()?;
+        assert_eq!(stored.len(), 4);
+        for (id, commit) in &stored {
+            assert_eq!(commit.failure.is_some(), *id == side, "{commit:?}");
+        }
+        let failure = stored[&side].failure.clone().ok_or("side.rs is missing")?;
+        assert!(!failure.lasting, "{failure:?}");
+        let counts = task.progress.counts().ok_or("the fill planned")?;
+        assert_eq!((counts.analyzed(), counts.total()), (4, 4));
+        let row = reads.commit(&side)?.ok_or("Git answers the commit")?;
+        assert!(!row.complete);
+        assert_eq!(reads.changed_paths(&row)?, ["side.rs"]);
+
+        let filler = task.fill(filler, &CancellationToken::new()).await;
+        assert_eq!(analyses(), 5, "the next fill tries the failed commit again");
+        let filler = task.fill(filler, &CancellationToken::new()).await;
+        assert_eq!(analyses(), 5, "and then waits for the pause or a pack");
+
+        let queued = drain.queued_records();
+        let failures: Vec<_> = queued
+            .iter()
+            .filter(|record| record.operation() == "history.analyze" && record.level() == "warn")
+            .collect();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].fields().contains(&side), "{failures:?}");
+        let ends: Vec<_> = queued
+            .iter()
+            .filter(|record| record.message().starts_with("history fill finished"))
+            .collect();
+        assert_eq!(ends.len(), 1, "a fill that only tried again ends silently");
+        let end: serde_json::Value = serde_json::from_str(ends[0].fields())?;
+        assert_eq!(end["written"], "3", "{end}");
+        assert_eq!(end["unanalyzed"], "1", "{end}");
+        assert_eq!(end["outcome"], "partial", "{end}");
+
+        fs::rename(&away, &object)?;
+        // Stands for the pack a fetch writes.
+        fs::write(directory.path().join(".git/objects/pack/fetched"), "")?;
+        task.fill(filler, &CancellationToken::new()).await;
+
+        assert_eq!(analyses(), 6);
+        assert_eq!(reads.unanalyzed(&side)?, None);
+        assert!(reads.commit(&side)?.ok_or("side is held")?.complete);
+        let healed = fill_ends(&mut drain)?;
+        assert_eq!(healed.len(), 1);
+        assert_eq!(healed[0]["written"], "1", "{healed:?}");
+        assert_eq!(healed[0]["outcome"], "ok", "{healed:?}");
+    }
+    Ok(())
+}
+
+/// The rounds over failed commits come ever further apart, up to an hour, and a changed pack
+/// folder starts them again.
+#[test]
+fn failed_commits_are_tried_again_after_a_growing_pause_or_a_changed_pack() {
+    let start = std::time::Instant::now();
+    let minutes = |count: u64| start + Duration::from_mins(count);
+    let packs = Some(std::time::SystemTime::UNIX_EPOCH);
+    let mut retry = super::RetryPause::default();
+
+    let rounds: Vec<u64> = (0..300)
+        .filter(|minute| retry.due(minutes(*minute), packs))
+        .collect();
+    assert_eq!(rounds, [0, 1, 3, 7, 15, 31, 63, 123, 183, 243]);
+
+    let fetched = packs.map(|packs| packs + Duration::from_secs(1));
+    assert!(retry.due(minutes(300), fetched), "a pack arrived");
+    assert!(!retry.due(minutes(300), fetched));
+    assert!(retry.due(minutes(301), fetched), "the pause starts again");
+}
+
+/// A commit past a configured limit is recorded with the reason and never analyzed again.
+#[tokio::test]
+async fn a_commit_past_a_limit_is_recorded_and_not_tried_again() -> TestResult {
+    let directory = committed_workspace("[source]\ndirectory_depth = 1\n")?;
+    let root = directory.path();
+    fs::create_dir_all(root.join("one/two"))?;
+    fs::write(root.join("one/two/deep.rs"), "pub fn deep() {}\n")?;
+    commit_all(root, "add a deep file");
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let (analyses, gate) = counting_gate();
+    let mut task = history_task(root, Some(gate))?;
+
+    let filler = task.fill(None, &CancellationToken::new()).await;
+    task.fill(filler, &CancellationToken::new()).await;
+
+    assert_eq!(analyses.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let stored = task.store.reader().connect()?.held()?;
+    assert_eq!(stored.len(), 3);
+    let failure = stored[&head_of(root)?]
+        .failure
+        .clone()
+        .ok_or("the folder is too deep")?;
+    assert!(failure.lasting, "{failure:?}");
+    assert!(failure.reason.contains("directory depth"), "{failure:?}");
+    assert_eq!(records_at(&mut drain, "history.analyze").len(), 1);
+    Ok(())
+}
+
+/// A commit whose tree Git cannot read is recorded without facts: no path is known, so no
+/// row says that it changed nothing.
+#[tokio::test]
+async fn a_commit_git_cannot_read_is_recorded_without_its_paths() -> TestResult {
     let directory = committed_workspace("")?;
     let root = directory.path();
     // `main` moves to a commit whose tree names a folder the object store lacks.
@@ -1183,18 +1643,59 @@ async fn a_commit_whose_analysis_fails_ends_the_fill_and_is_logged() -> TestResu
     let filler = task.fill(None, &CancellationToken::new()).await;
 
     assert!(filler.is_some());
+    let reads = task.store.reader().connect()?;
+    let head = head_of(root)?;
+    let failure = reads
+        .unanalyzed(&head)?
+        .and_then(|held| held.failure)
+        .ok_or("the tree cannot be read")?;
+    assert!(!failure.lasting, "{failure:?}");
+    assert!(
+        failure.reason.contains("compare commit trees"),
+        "{failure:?}"
+    );
+    assert!(reads.commit(&head)?.is_none());
+    assert_eq!(records_at(&mut drain, "history.analyze").len(), 1);
+    Ok(())
+}
+
+/// A repository that cannot be opened says nothing about a commit: the fill records none and
+/// ends, and the next one analyzes them all.
+#[tokio::test]
+async fn a_repository_that_cannot_be_opened_records_no_commit() -> TestResult {
+    let directory = committed_workspace("")?;
+    let git_folder = directory.path().join(".git");
+    let (head, away) = (git_folder.join("HEAD"), git_folder.join("HEAD.away"));
+    let (from, to) = (head.clone(), away.clone());
+    let gate: AnalysisGate = Arc::new(move || {
+        fs::rename(&from, &to).expect("the first analysis ends the fill");
+    });
+    let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
+    let mut task = history_task(directory.path(), Some(gate))?;
+
+    let filler = task.fill(None, &CancellationToken::new()).await;
+
+    assert!(filler.is_some());
     assert_eq!(held(&task)?, 0);
-    let records = records_at(&mut drain, "history.fill");
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert!(records[0].1.contains("compare commit trees"), "{records:?}");
+    assert_eq!(records_at(&mut drain, "history.fill").len(), 1);
+    fs::rename(&away, &head)?;
+    task.gate = None;
+    task.fill(filler, &CancellationToken::new()).await;
+    let stored = task.store.reader().connect()?.held()?;
+    assert_eq!(stored.len(), 2);
+    assert!(stored.values().all(|commit| commit.failure.is_none()));
     Ok(())
 }
 
 #[tokio::test]
-async fn a_panicking_analysis_ends_the_fill_and_is_logged() -> TestResult {
+async fn a_panicking_analysis_fails_its_own_commit_and_is_logged() -> TestResult {
     let directory = committed_workspace("")?;
     let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder().install()?;
-    let gate: AnalysisGate = Arc::new(|| panic!("the analysis thread panics"));
+    let panicked = std::sync::atomic::AtomicBool::new(false);
+    let gate: AnalysisGate = Arc::new(move || {
+        let first = !panicked.swap(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!first, "the first analysis panics");
+    });
     let mut task = history_task(directory.path(), Some(gate))?;
 
     let filler = task.fill(None, &CancellationToken::new()).await;
@@ -1203,10 +1704,48 @@ async fn a_panicking_analysis_ends_the_fill_and_is_logged() -> TestResult {
         filler.is_some(),
         "the panic took no step that held the fill lock"
     );
-    assert_eq!(held(&task)?, 0);
-    let records = records_at(&mut drain, "history.fill");
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert!(records[0].1.contains("panicked"), "{records:?}");
+    let stored = task.store.reader().connect()?.held()?;
+    assert_eq!(stored.len(), 2);
+    let failure = stored[&head_of(directory.path())?]
+        .failure
+        .clone()
+        .ok_or("the newest commit is analyzed first")?;
+    assert!(!failure.lasting);
+    assert!(failure.reason.contains("panicked"), "{failure:?}");
+    assert_eq!(
+        stored
+            .values()
+            .filter(|held| held.failure.is_none())
+            .count(),
+        1
+    );
+    assert_eq!(records_at(&mut drain, "history.analyze").len(), 1);
+    Ok(())
+}
+
+/// A served sync goes on past the commit too, and counts the analyzed ones.
+#[test]
+fn a_served_pass_goes_on_past_a_commit_it_cannot_analyze() -> TestResult {
+    let (directory, side, object) = side_workspace("", true)?;
+    let root = directory.path();
+    fs::remove_file(object)?;
+    let task = history_task(root, None)?;
+    let configuration = ConfigurationState::accept(root);
+    let opened = OpenedStore::open_with_owner(
+        (root, &rift_protocol::identity::SymbolNamespace::Local),
+        &configuration,
+        &configuration.history_configuration(),
+        ANALYZER_A,
+    )()
+    .ok_or("a committed workspace opens its history store")?;
+    let mut filler = task.store.filler()?.ok_or("no other filler runs")?;
+
+    let selected = super::write_pass(&mut filler, &*opened.open, (None, false), &|| false)?;
+
+    assert_eq!(selected, 3);
+    let stored = filler.held()?;
+    assert_eq!(stored.len(), 4);
+    assert!(stored[&side].failure.is_some());
     Ok(())
 }
 

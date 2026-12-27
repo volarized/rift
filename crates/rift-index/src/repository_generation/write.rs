@@ -11,6 +11,7 @@ use super::{
     UnfilledVersion,
 };
 use crate::repository_content::{WRITE_WAIT, open_connection, storage_error};
+use crate::repository_lexical::{FormerProjection, KEPT_SOURCE_BYTES_MIN, LargeFile};
 
 /// Whether another connection held the lock `error` names.
 fn busy(error: &rusqlite::Error) -> bool {
@@ -103,7 +104,7 @@ impl<'a> Delta<'a> {
             "SELECT id FROM repo_semantic_contexts WHERE scope=?1 AND language=?2 AND bytes=?3",
         )?;
         let mut replaced = tx.prepare_cached(&format!(
-            "{} SELECT coalesce(v.documents,0) FROM ancestors a
+            "{} SELECT coalesce(v.documents,0),v.id,p.source FROM ancestors a
              JOIN repo_paths p ON p.generation=a.id AND p.path=?2
              LEFT JOIN repo_lexical_projections v ON v.id=p.lexical ORDER BY a.depth LIMIT 1",
             super::read::ANCESTORS
@@ -111,20 +112,27 @@ impl<'a> Delta<'a> {
         let mut projections = None;
         let mut documents = 0i64;
         for (path, file) in &self.paths {
-            if let Some(base) = base {
-                documents -= replaced
-                    .query_row(params![base, path], |row| row.get::<_, i64>(0))
+            let mut former = None;
+            if let Some(base) = base
+                && let Some((count, held)) = replaced
+                    .query_row(params![base, path], |row| {
+                        let held = row.get::<_, Option<i64>>(1)?.zip(row.get(2)?);
+                        Ok((row.get::<_, i64>(0)?, held))
+                    })
                     .optional()?
-                    .unwrap_or(0);
+            {
+                documents -= count;
+                former = held;
             }
             let lexical = match file.payload.as_ref().and_then(|value| value.lexical) {
-                Some(bytes) => {
+                Some(rows) => {
                     let writer = match &mut projections {
                         Some(writer) => writer,
                         None => projections
                             .insert(crate::repository_lexical::ProjectionWriter::new(tx)?),
                     };
-                    let (projection, count) = writer.stage(path, bytes)?;
+                    let large = large_file(tx, file, former)?;
+                    let (projection, count) = writer.stage(path, rows, large.as_ref())?;
                     documents += count;
                     Some(projection)
                 }
@@ -186,18 +194,46 @@ impl<'a> Delta<'a> {
         )?;
         let mut sources = BTreeMap::new();
         for file in self.paths.values() {
-            if let Some((digest, value)) = file.source.as_ref().zip(file.payload.as_ref()) {
-                sources.entry(digest).or_insert(value.source.as_bytes());
+            if let Some((file_key, value)) = file.source.as_ref().zip(file.payload.as_ref()) {
+                sources.entry(file_key).or_insert(value.source.as_bytes());
             }
         }
         // File identity order follows the primary key, keeping nearby writes on the same pages.
-        for (digest, bytes) in sources {
-            if bytes.len() < LARGE_PAYLOAD_BYTES || !present.exists([super::stored_key(digest)?])? {
-                put.execute(params![super::stored_key(digest)?, bytes])?;
+        for (file_key, bytes) in sources {
+            if bytes.len() < LARGE_PAYLOAD_BYTES
+                || !present.exists([super::stored_key(file_key)?])?
+            {
+                put.execute(params![super::stored_key(file_key)?, bytes])?;
             }
         }
         Ok(())
     }
+}
+
+/// The text of `file` when its rows are compared with those of `former`, the projection and
+/// the source its path held before.
+fn large_file<'a>(
+    tx: &Transaction<'_>,
+    file: &File<'a>,
+    former: Option<(i64, String)>,
+) -> rusqlite::Result<Option<LargeFile<'a>>> {
+    let Some(source) = file
+        .payload
+        .as_ref()
+        .map(|payload| payload.source)
+        .filter(|source| source.len() >= KEPT_SOURCE_BYTES_MIN)
+    else {
+        return Ok(None);
+    };
+    let former = match former {
+        Some((id, key)) => tx
+            .prepare_cached("SELECT bytes FROM repo_payloads WHERE source_key=?1")?
+            .query_row([key], |row| row.get(0))
+            .optional()?
+            .map(|source| FormerProjection { id, source }),
+        None => None,
+    };
+    Ok(Some(LargeFile { source, former }))
 }
 
 impl RepositoryView {
@@ -369,8 +405,9 @@ impl RepositoryView {
             }
             let new = self.add(tx, parent, oid, Some(oid), &delta)?;
             tx.execute(
-                "INSERT INTO repo_commits(scope,oid,generation,position) VALUES(?1,?2,?3,?4)",
-                params![self.scope.as_ref(), oid, new.id, position],
+                "INSERT INTO repo_commits(scope,selection,oid,generation,position)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![self.scope.as_ref(), self.selection, oid, new.id, position],
             )?;
             Ok(new)
         });
@@ -404,8 +441,9 @@ impl RepositoryView {
         })
     }
 
-    /// Versions the retained commits of this scope publish with no history rows, oldest
-    /// commit first: generation, path, source key and byte length, with no source read.
+    /// Versions the retained commits of this scope and source selection publish with no
+    /// history rows, oldest commit first: generation, path, source key and byte length,
+    /// with no source read.
     /// A pass reads them all again, so a version that leaves the served tree after an
     /// earlier pass skipped it is found by the next one.
     ///
@@ -417,12 +455,13 @@ impl RepositoryView {
                 "SELECT c.generation,p.path,p.source,length(s.bytes) FROM repo_commits c
                  JOIN repo_paths p ON p.generation=c.generation
                  JOIN repo_payloads s ON s.source_key=p.source
-                 WHERE c.scope=?1 AND NOT EXISTS(SELECT 1 FROM repo_history_versions v
+                 WHERE c.scope=?1 AND c.selection=?2
+                 AND NOT EXISTS(SELECT 1 FROM repo_history_versions v
                      WHERE v.generation=p.generation AND v.path=p.path)
                  ORDER BY c.position,p.path",
             )?;
             query
-                .query_map([&self.scope], |row| {
+                .query_map(params![self.scope, self.selection], |row| {
                     Ok(UnfilledVersion {
                         generation: row.get(0)?,
                         path: row.get(1)?,
@@ -450,7 +489,7 @@ impl RepositoryView {
             )?;
             let mut gaps = Vec::with_capacity(paths.len());
             for path in paths {
-                let Some((source, digest, executable)) = query
+                let Some((source, file_key, executable)) = query
                     .query_row(params![generation, path], |row| {
                         Ok((row.get(0)?, super::read_key(row, 1)?, row.get(2)?))
                     })
@@ -467,7 +506,7 @@ impl RepositoryView {
                         )
                     })?,
                     source,
-                    source_key: digest,
+                    source_key: file_key,
                     executable,
                 });
             }
@@ -505,17 +544,20 @@ impl RepositoryView {
         })
     }
 
-    /// Releases commits outside the retained set for this project and policy. Checkouts
-    /// can continue to inherit their rows, including after compaction.
+    /// Releases commits outside the retained set for this project, policy and source
+    /// selection. Checkouts can continue to inherit their rows, including after compaction.
     ///
     /// # Errors
     /// Returns a database error if retention cannot be updated atomically.
     pub fn retain_commits(&self, keep: &BTreeSet<String>) -> Result<usize, RiftError> {
         self.transaction("retain commit generations", |tx| {
             let removed = {
-                let mut stmt = tx.prepare("SELECT oid FROM repo_commits WHERE scope=?1")?;
+                let mut stmt =
+                    tx.prepare("SELECT oid FROM repo_commits WHERE scope=?1 AND selection=?2")?;
                 let mut removed = Vec::new();
-                for oid in stmt.query_map([&self.scope], |r| r.get::<_, String>(0))? {
+                for oid in stmt.query_map(params![self.scope, self.selection], |r| {
+                    r.get::<_, String>(0)
+                })? {
                     let oid = oid?;
                     if !keep.contains(&oid) {
                         removed.push(oid);
@@ -523,9 +565,10 @@ impl RepositoryView {
                 }
                 removed
             };
-            let mut delete = tx.prepare("DELETE FROM repo_commits WHERE scope=?1 AND oid=?2")?;
+            let mut delete =
+                tx.prepare("DELETE FROM repo_commits WHERE scope=?1 AND selection=?2 AND oid=?3")?;
             for oid in &removed {
-                delete.execute(params![self.scope.as_ref(), oid])?;
+                delete.execute(params![self.scope.as_ref(), self.selection, oid])?;
             }
             Ok(removed.len())
         })

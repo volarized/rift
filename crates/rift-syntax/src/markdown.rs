@@ -324,7 +324,9 @@ impl SyntaxProvider for MarkdownSyntaxProvider {
         .with_source_witness(source)
         .with_syntax_limits(limits);
         let markdown_facts = facts::extract_markdown_facts(source, &trees, &syntax, limits)?;
-        Ok(syntax.with_markdown_facts(markdown_facts))
+        Ok(syntax
+            .with_markdown_facts(markdown_facts)
+            .with_invalid_declarations(trees.block.root_node(), source, limits))
     }
 
     /// Portable structural kinds for one block grammar syntax element kind. Most

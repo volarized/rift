@@ -401,12 +401,20 @@ async fn the_sources_tool_reads_files_and_ranges_as_pages_of_lines() -> TestResu
     assert_eq!(listed.is_error, Some(false), "{listed:?}");
     let listed = listed.structured_content.ok_or("structured answer")?;
     let sources = listed["sources"].as_array().ok_or("sources")?;
-    assert_eq!(sources.len(), 4, "the range ends on page 1: {listed}");
+    assert_eq!(sources.len(), 5, "{listed}");
     assert_eq!(sources[0]["text"], "c");
+    assert_eq!(
+        sources[1],
+        serde_json::json!({
+            "source": "rift://source?namespace=local&path=lib.rs#0-1",
+            "path": "lib.rs", "text": "", "page": 2, "pages": 1,
+        }),
+        "the range ends on page 1"
+    );
     for (source, path, code) in [
-        (&sources[1], "missing", "resource_not_found"),
-        (&sources[2], "lib.rs#0-900", "invalid_request"),
-        (&sources[3], "bytes.txt", "content_unavailable"),
+        (&sources[2], "missing", "resource_not_found"),
+        (&sources[3], "lib.rs#0-900", "invalid_request"),
+        (&sources[4], "bytes.txt", "content_unavailable"),
     ] {
         assert_eq!(
             source["source"],
@@ -416,11 +424,6 @@ async fn the_sources_tool_reads_files_and_ranges_as_pages_of_lines() -> TestResu
     }
 
     for arguments in [
-        serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs", "page": 3, "max_results": 2}),
-        serde_json::json!({"source": [
-            "rift://source?namespace=local&path=lib.rs",
-            "rift://source?namespace=local&path=lib.rs#0-1",
-        ], "page": 3, "max_results": 2}),
         serde_json::json!({"source": "rift://source?namespace=local&path=missing"}),
         serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs", "page": 0}),
     ] {
@@ -505,35 +508,190 @@ async fn the_sources_tool_reads_a_live_address_in_the_worktree_of_the_context() 
             "HEAD",
         ],
     );
-    std::fs::write(agent.join("lib.rs"), "agent bytes\n")?;
+    std::fs::write(agent.join("lib.rs"), "branch bytes\n")?;
+    commit_all(&agent, "change library");
+    git(&agent, &["tag", "agent-change"]);
+    std::fs::write(agent.join("lib.rs"), "agent bytes\nagent end\n")?;
     let server =
         super::RiftMcp::build_settled(&main, super::WorkspaceIndexLimits::default()).await?;
     let (a, b) = tokio::io::duplex(64 * 1024);
     let (client, server) = tokio::join!(().serve(a), server.serve(b));
     let client = client?;
     let server = server?;
-    let read = |context: Option<&str>| {
-        let mut arguments =
-            serde_json::json!({"source": "rift://source?namespace=local&path=lib.rs"});
-        if let Some(context) = context {
-            arguments["context"] = context.into();
-        }
+    let call = |arguments: serde_json::Value| {
         let mut request = CallToolRequestParams::new("sources");
         request.arguments = arguments.as_object().cloned();
         client.call_tool(request)
     };
-    let answer = read(Some("worktree=agent-a")).await?;
+    let read = |context: &str| {
+        let source = "rift://source?namespace=local&path=lib.rs";
+        call(serde_json::json!({"context": context, "source": source}))
+    };
+    let answer = read("worktree=agent-a").await?;
     assert_eq!(answer.is_error, Some(false), "{answer:?}");
     let value = answer.structured_content.ok_or("structured answer")?;
-    assert_eq!(value["sources"][0]["text"], "agent bytes");
+    assert_eq!(value["sources"][0]["text"], "agent bytes\nagent end");
     assert_eq!(
         value["sources"][0]["source"],
         "rift://source?namespace=local&worktree=agent-a&path=lib.rs"
     );
-    let answer = read(Some("worktree=.")).await?;
+    let answer = read("worktree=.").await?;
     let value = answer.structured_content.ok_or("structured answer")?;
     assert_eq!(value["sources"][0]["text"], "main bytes");
+    // Several addresses of one call, in their order, the refused one among the others.
+    for (context, addresses, expected) in [
+        (
+            "worktree=agent-a",
+            [
+                "path=lib.rs#12-21",
+                "path=missing",
+                "path=lib.rs",
+                "path=lib.rs#0-5",
+            ],
+            ["agent end", "", "agent bytes\nagent end", "agent"],
+        ),
+        (
+            "revision=main",
+            [
+                "path=lib.rs",
+                "worktree=agent-a&path=missing",
+                "worktree=agent-a&revision=agent-change&path=lib.rs",
+                "worktree=agent-a&path=lib.rs",
+            ],
+            ["main bytes", "", "branch bytes", "main bytes"],
+        ),
+    ] {
+        let start = "rift://source?namespace=local&";
+        let addresses = addresses.map(|address| format!("{start}{address}"));
+        let answer = call(serde_json::json!({"context": context, "source": addresses})).await?;
+        assert_eq!(answer.is_error, Some(false), "{answer:?}");
+        let value = answer.structured_content.ok_or("structured answer")?;
+        let sources = value["sources"].as_array().ok_or("sources")?;
+        assert_eq!(sources.len(), expected.len(), "{value}");
+        assert_eq!(sources[1]["code"], "resource_not_found", "{value}");
+        for (source, expected) in sources.iter().zip(expected) {
+            let text = source["text"].as_str().unwrap_or_default();
+            assert_eq!(text, expected, "{context}: {value}");
+        }
+    }
     client.cancel().await?;
     server.cancel().await?;
+    Ok(())
+}
+
+/// The answers of `server` to one `sources` call per `context` and list of paths, and the wire
+/// error of each refused one.
+async fn sources_answers(
+    server: &super::RiftMcp,
+    calls: &[(String, Vec<&str>)],
+) -> TestResult<Vec<serde_json::Value>> {
+    use crate::failure::WireFailure as _;
+
+    let mut answers = Vec::with_capacity(calls.len());
+    for (context, addresses) in calls {
+        let addresses: Vec<_> = addresses
+            .iter()
+            .map(|address| format!("rift://source?namespace=local&{address}"))
+            .collect();
+        let request = serde_json::json!({"context": context, "source": addresses});
+        let request = crate::parameters::Parameters(serde_json::from_value(request)?);
+        answers.push(match server.sources(request).await {
+            Ok(answer) => serde_json::to_value(answer.0)?,
+            Err(crate::output::ToolFailure::Registered(failure, phase)) => {
+                serde_json::to_value(failure.wire_error(phase))?
+            }
+            Err(failure) => return Err(format!("{failure:?}").into()),
+        });
+    }
+    Ok(answers)
+}
+
+/// `sources` answers and refuses local addresses before the first index as it does after it: of
+/// a worktree, staged files, a commit, a profile, a registered project and a path the rules leave
+/// out.
+#[tokio::test]
+async fn the_sources_tool_answers_before_the_first_index_as_after_it() -> TestResult {
+    use rift_history::fixture::{commit_all, git, init};
+
+    let directory = tempfile::tempdir()?;
+    let main = directory.path().canonicalize()?.join("main");
+    let sample = directory.path().join("sample");
+    std::fs::create_dir_all(main.join("docs"))?;
+    std::fs::create_dir(&sample)?;
+    std::fs::write(sample.join("lib.rs"), "project bytes\n")?;
+    std::fs::write(main.join("docs/guide.md"), "profile bytes\n")?;
+    std::fs::write(main.join("lib.rs"), "committed bytes\n")?;
+    std::fs::write(main.join("secret.txt"), "excluded bytes\n")?;
+    std::fs::write(main.join("ignored.txt"), "excluded bytes\n")?;
+    std::fs::write(main.join(".gitignore"), "ignored.txt\n")?;
+    let settings = "[server]\nreadiness_timeout = \"1s\"\n[source]\nexclude = ['secret.txt']\n\
+                    [profiles.docs]\nroot = 'docs'\n[projects]\nsample = '../sample'\n";
+    crate::server::hermetic_workspace(&main, settings)?;
+    init(&main);
+    commit_all(&main, "add files");
+    let agent = directory.path().canonicalize()?.join("agent-a");
+    let folder = agent.to_str().ok_or("worktree path")?;
+    git(&main, &["worktree", "add", "-q", "-b", "agent-a", folder]);
+    std::fs::write(agent.join("lib.rs"), "agent bytes\n")?;
+    std::fs::write(main.join("lib.rs"), "staged bytes\n")?;
+    git(&main, &["add", "lib.rs"]);
+    std::fs::write(main.join("lib.rs"), "main bytes\n")?;
+
+    let assembled = super::RiftMcp::assemble(
+        crate::server::absolute_root(&main)?,
+        super::WorkspaceIndexLimits::default(),
+        None,
+        crate::identity::BuildCheckout::Unversioned,
+        super::unwatched,
+        super::LexicalLane::spawn,
+        None,
+    )
+    .await?;
+    let other = format!("worktree={folder}");
+    let one = |context: &str, address| (context.to_owned(), vec![address]);
+    let calls = [
+        one("worktree=.", "path=lib.rs"),
+        one(&other, "path=lib.rs"),
+        one("worktree=.&staged=true", "path=lib.rs"),
+        one("worktree=.&revision=HEAD", "path=lib.rs"),
+        one("worktree=.", "profile=docs&path=guide.md"),
+        one("worktree=.", "project=sample&path=lib.rs"),
+        one("worktree=.", "path=secret.txt"),
+        one("worktree=.", "path=ignored.txt"),
+        one("worktree=.", "path=.git/config"),
+        one("worktree=.", "path=missing.rs"),
+        one("worktree=.", "project=unknown&path=lib.rs"),
+        one("worktree=.&project=sample", "path=lib.rs"),
+        (
+            "worktree=.".to_owned(),
+            vec!["path=lib.rs", "path=ignored.txt", "path=missing.rs"],
+        ),
+    ];
+    let before = sources_answers(&assembled.server, &calls).await?;
+    for (answer, expected) in before.iter().zip([
+        "main bytes",
+        "agent bytes",
+        "staged bytes",
+        "committed bytes",
+        "profile bytes",
+        "project bytes",
+    ]) {
+        assert_eq!(answer["sources"][0]["text"], expected, "{answer}");
+    }
+    for (answer, (context, addresses)) in before.iter().zip(&calls).skip(6).take(6) {
+        assert!(
+            answer["code"].is_string(),
+            "{context} {addresses:?}: {answer}"
+        );
+        let text = answer.to_string();
+        assert!(!text.contains("excluded bytes"), "{text}");
+        assert!(!text.contains("the index is still"), "{text}");
+    }
+
+    let initial = crate::validation::discover_initial_workspace(&assembled.context)
+        .await?
+        .ok_or("initial discovery was cancelled")?;
+    super::finish_preparation(&assembled, initial).await?;
+    assert_eq!(sources_answers(&assembled.server, &calls).await?, before);
     Ok(())
 }

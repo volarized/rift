@@ -4,7 +4,7 @@ use rift_protocol::language::ShippedLanguage;
 use rift_syntax::EcmaScriptSymbolKind;
 use rift_syntax::EcmaScriptWellKnownName;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rift_core::ReferenceRole;
 use rift_protocol::read::EdgeKind;
@@ -16,7 +16,9 @@ use rift_syntax::{EcmaScriptExtension, EcmaScriptKeyword, EcmaScriptNodeKind};
 
 use super::javascript_scopes::Scopes;
 use super::javascript_workspaces::WorkspacePackages;
+use super::manifest_files::ManifestFiles;
 use super::replay::packages::{PackageQuestion, record_package};
+use super::replay::{record_file, record_module_form};
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
@@ -68,9 +70,13 @@ impl ImportKind {
 /// files. Each lookup records what the running step asked.
 pub(super) struct PackageModes<'source> {
     context: Arc<ModuleContext>,
+    /// The work of reading the manifests.
+    pub(super) manifest_work: usize,
     module_syntax: std::collections::BTreeSet<&'source str>,
     pub(super) owner: rift_protocol::identity::SymbolNamespace,
-    pub(super) scopes: BTreeMap<&'source str, Arc<Scopes>>,
+    /// The function scopes of each ECMAScript file. Those of a file that is as the previous
+    /// publication captured it are built when a lookup reads them.
+    pub(super) scopes: BTreeMap<&'source str, OnceLock<Arc<Scopes>>>,
     pub(super) reused_scopes: usize,
 }
 
@@ -91,8 +97,14 @@ pub(super) struct Folder {
     pub(super) types: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the manifests and the compiler configurations of a selection were read.
+    pub(crate) static MANIFEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Captured manifest decisions used by the static resolver.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ModuleContext {
     /// The module format each manifest states for its folder.
     modes: BTreeMap<String, ModuleMode>,
@@ -105,6 +117,91 @@ pub(super) struct ModuleContext {
 }
 
 impl ModuleContext {
+    /// Reads every manifest and compiler configuration, and returns the work it took beside
+    /// one unit for each file. What the paths of other files decide is left to
+    /// [`Self::observe_entries`].
+    fn read(namespace: &ModulePlacementInput<'_>) -> (Self, usize) {
+        #[cfg(test)]
+        MANIFEST_READS.set(MANIFEST_READS.get() + 1);
+        let mut work = Work::new();
+        let mut modes = BTreeMap::new();
+        let mut folders = BTreeMap::new();
+        let workspace_matcher = WorkspacePackages::matcher(namespace);
+        let mut workspace = WorkspacePackages::default();
+        let sources = || namespace.files().iter().chain(namespace.context_sources());
+        for source in sources() {
+            let Some(directory) = manifest_directory(source.path().as_str()) else {
+                continue;
+            };
+            let manifest = (source.text().len() <= namespace.syntax().source_bytes_max())
+                .then(|| serde_json::from_str(source.text()).ok())
+                .flatten();
+            if let Some(manifest) = &manifest
+                && let Some(matcher) = &workspace_matcher
+                && (directory.is_empty() || matcher.matched(directory, true).is_whitelist())
+            {
+                workspace.record(directory, source.text(), manifest, &mut work);
+            }
+            modes
+                .entry(directory.to_owned())
+                .or_insert_with(|| package_mode(manifest.as_ref()));
+            folders
+                .entry(directory.to_owned())
+                .or_insert_with(|| folder(manifest.as_ref()));
+        }
+        let context = Self {
+            modes,
+            typescript: ResolutionModes::captured(sources().copied()),
+            folders,
+            imports: PackageImports::captured(namespace),
+            workspace,
+            owner: namespace.namespace().local_scope().unwrap_or_default(),
+        };
+        (context, work.used)
+    }
+
+    /// Whether a folder below the root names an entry, which [`Self::observe_entries`] looks
+    /// for.
+    fn has_nested_entries(&self) -> bool {
+        let mut folders = self.folders.iter();
+        folders.any(|(directory, folder)| !directory.is_empty() && folder.main.is_some())
+    }
+
+    /// States for each folder which of its candidate entries the captured and observed
+    /// paths of `namespace` establish.
+    fn observe_entries(&mut self, namespace: &ModulePlacementInput<'_>) {
+        let mut observed_files = None;
+        for (directory, folder) in &mut self.folders {
+            folder.observed_entry = None;
+            folder.observes_explicit_main = false;
+            folder.earlier_file = None;
+            if namespace.build_paths().is_some()
+                && !directory.is_empty()
+                && let Some(main) = folder.main.as_deref()
+                && let Some(candidates) = nested_runtime_candidates(main, directory)
+            {
+                let files = observed_files.get_or_insert_with(|| {
+                    PackageFiles::configured(namespace, self.typescript.clone())
+                });
+                folder.observes_explicit_main = candidates.explicit_script;
+                folder.observed_entry =
+                    files
+                        .observed_folder_entry(candidates.paths)
+                        .filter(|path| {
+                            folder.observes_explicit_main
+                                || path.as_str()
+                                    == format!(
+                                        "{directory}/index{}",
+                                        EcmaScriptExtension::Js.as_str()
+                                    )
+                        });
+                if folder.observed_entry.is_some() {
+                    folder.earlier_file = files.file_before_folder(directory);
+                }
+            }
+        }
+    }
+
     pub(super) fn has_owner_of(&self, other: &Self) -> bool {
         self.owner == other.owner
     }
@@ -252,56 +349,21 @@ impl<'source> PackageModes<'source> {
         files: &BTreeMap<&'source str, File<'source>>,
         work: &mut Work,
         previous: Option<&StaticReplay>,
+        manifests: Option<&Arc<ManifestFiles>>,
     ) -> Self {
-        let mut modes = BTreeMap::new();
-        let mut folders = BTreeMap::new();
-        let mut observed_files = None;
-        let workspace_matcher = WorkspacePackages::matcher(namespace);
-        let mut workspace = WorkspacePackages::default();
-        for source in namespace.files().iter().chain(namespace.context_sources()) {
-            work.charge();
-            let Some(directory) = manifest_directory(source.path().as_str()) else {
-                continue;
-            };
-            let manifest = (source.text().len() <= namespace.syntax().source_bytes_max())
-                .then(|| serde_json::from_str(source.text()).ok())
-                .flatten();
-            if let Some(manifest) = &manifest
-                && let Some(matcher) = &workspace_matcher
-                && (directory.is_empty() || matcher.matched(directory, true).is_whitelist())
-            {
-                workspace.record(directory, source.text(), manifest, work);
-            }
-            modes
-                .entry(directory.to_owned())
-                .or_insert_with(|| package_mode(manifest.as_ref()));
-            folders.entry(directory.to_owned()).or_insert_with(|| {
-                let mut folder = folder(manifest.as_ref());
-                if namespace.build_paths().is_some()
-                    && !directory.is_empty()
-                    && let Some(main) = folder.main.as_deref()
-                    && let Some(candidates) = nested_runtime_candidates(main, directory)
-                {
-                    let files =
-                        observed_files.get_or_insert_with(|| PackageFiles::captured(namespace));
-                    folder.observes_explicit_main = candidates.explicit_script;
-                    folder.observed_entry =
-                        files
-                            .observed_folder_entry(candidates.paths)
-                            .filter(|path| {
-                                folder.observes_explicit_main
-                                    || path.as_str()
-                                        == format!(
-                                            "{directory}/index{}",
-                                            EcmaScriptExtension::Js.as_str()
-                                        )
-                            });
-                    if folder.observed_entry.is_some() {
-                        folder.earlier_file = files.file_before_folder(directory);
-                    }
-                }
-                folder
-            });
+        let sources = namespace.files().len() + namespace.context_sources().len();
+        work.used = work.used.saturating_add(sources);
+        let held = previous.zip(manifests);
+        let held = held.and_then(|(previous, files)| previous.module_context(files));
+        let (mut context, manifest_work) = if let Some((context, used)) = held {
+            (Arc::clone(context), used)
+        } else {
+            let (context, used) = ModuleContext::read(namespace);
+            (Arc::new(context), used)
+        };
+        work.used = work.used.saturating_add(manifest_work);
+        if context.has_nested_entries() {
+            Arc::make_mut(&mut context).observe_entries(namespace);
         }
         let mut scopes = BTreeMap::new();
         let mut reused_scopes = 0;
@@ -315,33 +377,30 @@ impl<'source> PackageModes<'source> {
             }
             let prior = previous.and_then(|previous| previous.scopes_for(file, work));
             reused_scopes += usize::from(prior.is_some());
-            let scope = match prior {
-                Some(scope) => Arc::clone(scope),
-                None => Arc::new(Scopes::new(file, work)),
+            let scope = match (prior, &file.carried) {
+                (Some(scope), _) => OnceLock::from(Arc::clone(scope)),
+                (None, Some(carried)) => {
+                    work.used = work.used.saturating_add(carried.source.scopes);
+                    OnceLock::new()
+                }
+                (None, None) => OnceLock::from(Arc::new(Scopes::new(file, work))),
             };
             scopes.insert(file.document.path.as_str(), scope);
         }
-        let owner = namespace.namespace().clone();
         Self {
-            context: Arc::new(ModuleContext {
-                typescript: ResolutionModes::captured(
-                    namespace
-                        .files()
-                        .iter()
-                        .chain(namespace.context_sources())
-                        .copied(),
-                ),
-                modes,
-                folders,
-                imports: PackageImports::captured(namespace),
-                workspace,
-                owner: owner.local_scope().unwrap_or_default(),
-            }),
+            context,
+            manifest_work,
             module_syntax,
-            owner,
+            owner: namespace.namespace().clone(),
             scopes,
             reused_scopes,
         }
+    }
+
+    /// The function scopes of an ECMAScript file.
+    pub(super) fn scopes_of(&self, file: &File<'_>) -> Option<&Arc<Scopes>> {
+        let scopes = self.scopes.get(file.document.path.as_str())?;
+        Some(scopes.get_or_init(|| Arc::new(Scopes::new(file, &mut Work::new()))))
     }
 
     pub(super) fn context(&self) -> Arc<ModuleContext> {
@@ -442,7 +501,7 @@ impl<'source> PackageModes<'source> {
         record_package(|| PackageQuestion::Format(directory.into()));
         match self.context.format(directory, work) {
             Some(ModuleMode::NodeDefault) => {
-                super::replay::record_file(path);
+                record_module_form(path);
                 if self.module_syntax.contains(path) {
                     ModuleMode::Esm
                 } else {
@@ -580,6 +639,18 @@ impl<'source> Index<'source> {
         role: rift_core::ReferenceRole,
         work: &mut Work,
     ) -> Option<Target<'source>> {
+        self.javascript_nested(file, (range, Some(role)), work, |work| {
+            self.read_javascript_target(file, range, role, work)
+        })
+    }
+
+    fn read_javascript_target(
+        &self,
+        file: &File<'source>,
+        range: rift_syntax::ByteRange,
+        role: rift_core::ReferenceRole,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
         if let Some(member) = file.members.get(&range) {
             let member = (*member)?;
             let name = file.text(member.member?)?;
@@ -666,6 +737,17 @@ impl<'source> Index<'source> {
     }
 
     pub(super) fn javascript_call(
+        &self,
+        file: &File<'source>,
+        call: &StaticCall,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        self.javascript_nested(file, (call.range, None), work, |work| {
+            self.read_javascript_call(file, call, work)
+        })
+    }
+
+    fn read_javascript_call(
         &self,
         file: &File<'source>,
         call: &StaticCall,
@@ -956,7 +1038,7 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+        let scopes = self.javascript.scopes_of(file)?;
         if scopes.deferred.resolve(site.target.start, site.target.end)
             != scopes.deferred.resolve(receiver.start, receiver.end)
         {
@@ -992,10 +1074,7 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let (file, name) = self
-            .files
-            .get(target.file.path.as_str())
-            .zip(target.symbol.name_range)?;
+        let (file, name) = self.files.of(target).zip(target.symbol.name_range)?;
         work.javascript_lookup(|work| {
             let binding = js_binding(
                 file,
@@ -1069,7 +1148,7 @@ impl<'source> Index<'source> {
         constructs: bool,
         work: &mut Work,
     ) -> bool {
-        let Some(file) = self.files.get(target.file.path.as_str()) else {
+        let Some(file) = self.files.of(target) else {
             return false;
         };
         // A declaration written with a function type, `run: () => number`, is callable.
@@ -1117,11 +1196,7 @@ impl<'source> Index<'source> {
                         .text(annotation)
                         .is_some_and(|text| EcmaScriptWellKnownName::FunctionType.matches(text));
             };
-            let Some((owner, name)) = self
-                .files
-                .get(named.file.path.as_str())
-                .zip(named.symbol.name_range)
-            else {
+            let Some((owner, name)) = self.files.of(named).zip(named.symbol.name_range) else {
                 return false;
             };
             if owner.type_signatures.contains(&(name, constructs)) {
@@ -1170,7 +1245,7 @@ impl<'source> Index<'source> {
     /// Whether the selected physical variable still holds its written class.
     pub(super) fn javascript_stable_class_value(&self, target: Target<'source>) -> bool {
         self.files
-            .get(target.file.path.as_str())
+            .of(target)
             .and_then(|file| file.javascript_class_value_body(target.symbol))
             .is_some()
     }
@@ -1193,7 +1268,7 @@ impl<'source> Index<'source> {
                     .filter(|target| target.is_scoped_javascript_lexical_binding())
             }
             StaticBindingKind::Local => file.target_at(binding.name).or_else(|| {
-                let scopes = self.javascript.scopes.get(file.document.path.as_str())?;
+                let scopes = self.javascript.scopes_of(file)?;
                 let symbol = scopes.value_owner(file, binding.scope)?;
                 Some(Target {
                     file: file.document,
@@ -1467,6 +1542,7 @@ impl<'source> Index<'source> {
         {
             return None;
         }
+        record_file(supplied.document.path.as_str());
         let literal = supplied.facts.commonjs_export()?.literal?;
         let owner = supplied.qualified_target("default")?;
         if !EcmaScriptSymbolKind::Object.matches(owner.symbol.kind)
@@ -1576,7 +1652,7 @@ impl<'source> Index<'source> {
         };
         match resolver.resolve(file, file.text(module)?, name, ModuleMode::Esm, role, work)? {
             super::javascript_exports::ResolvedExport::Module(imported) => {
-                let imported = self.files.get(imported.path.as_str())?;
+                let imported = self.files.place(imported.path.as_str())?;
                 self.javascript_export_value(
                     resolver.resolve_file(imported, member, ModuleMode::Esm, role, work)?,
                     role,
@@ -1952,8 +2028,7 @@ fn js_binding_for_use<'source>(
     }
     let binding = best?;
     let deferred = modes
-        .scopes
-        .get(file.document.path.as_str())
+        .scopes_of(file)
         .and_then(|scopes| scopes.deferred.resolve(position, position.checked_add(1)?))
         .is_some_and(|function| !function.encloses(binding.name));
     let available =
@@ -2049,36 +2124,33 @@ fn shared_variable_binding(
     local(previous.kind)
         && local(binding.kind)
         && previous.scope == binding.scope
-        && modes
-            .scopes
-            .get(file.document.path.as_str())
-            .is_some_and(|scopes| {
-                usize::try_from(binding.scope.start)
-                    .ok()
-                    .zip(usize::try_from(binding.scope.end).ok())
-                    .is_some_and(|(start, end)| {
-                        file.document
+        && modes.scopes_of(file).is_some_and(|scopes| {
+            usize::try_from(binding.scope.start)
+                .ok()
+                .zip(usize::try_from(binding.scope.end).ok())
+                .is_some_and(|(start, end)| {
+                    file.document
+                        .source
+                        .get(..start)
+                        .is_some_and(|text| text.trim().is_empty())
+                        && file
+                            .document
                             .source
-                            .get(..start)
+                            .get(end..)
                             .is_some_and(|text| text.trim().is_empty())
-                            && file
-                                .document
-                                .source
-                                .get(end..)
-                                .is_some_and(|text| text.trim().is_empty())
-                    })
-                    || scopes
-                        .functions
-                        .resolve(binding.scope.start, binding.scope.end)
-                        == Some(&binding.scope)
-                    || scopes
-                        .function_values
-                        .resolve(binding.scope.start, binding.scope.end)
-                        == Some(&binding.scope)
-                    || scopes
-                        .callable(file, binding.scope.start, binding.scope.end)
-                        .is_some_and(|symbol| symbol.item_range == binding.scope)
-            })
+                })
+                || scopes
+                    .functions
+                    .resolve(binding.scope.start, binding.scope.end)
+                    == Some(&binding.scope)
+                || scopes
+                    .function_values
+                    .resolve(binding.scope.start, binding.scope.end)
+                    == Some(&binding.scope)
+                || scopes
+                    .callable(file, binding.scope.start, binding.scope.end)
+                    .is_some_and(|symbol| symbol.item_range == binding.scope)
+        })
         && symbol_at(previous)
             .zip(symbol_at(binding))
             .is_some_and(|(left, right)| {

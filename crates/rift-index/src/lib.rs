@@ -34,12 +34,14 @@ pub use content_cache::WorkspaceContentCache;
 pub use database::{
     DatabaseName, DatabasePool, DatabaseReadings, HeldConnection, WorkspaceDatabase,
 };
-pub use edge::{AddressChoices, OccurrenceFlowEvidence, ProviderClaims, PublicationEnd};
+pub use edge::{
+    AddressChoices, OccurrenceFlowEvidence, ProviderClaims, PublicationEnd, produces_calls,
+};
 pub use file_progress::{FileProgress, WriteStep};
 pub use language::{EffectiveLanguage, WorkspaceLanguagePolicy};
 pub use lexical::{
     LexicalChange, LexicalIndexLimits, LexicalMatch, LexicalRanking, LexicalSearchIndex,
-    LexicalStamp, PublishedIndex, RevisionScoped, is_connection_unavailable,
+    LexicalSource, LexicalStamp, PublishedIndex, RevisionScoped, is_connection_unavailable,
 };
 pub use located_syntax_element::{LocatedSyntax, SyntaxAddress, whole_range};
 pub use producer::{
@@ -56,15 +58,17 @@ pub use rift_analysis::{
 };
 pub use rift_error::RiftError;
 pub use trigram_store::{PatternCandidate, PatternCandidates, TrigramBatch, UnindexedRows};
+#[cfg(any(test, feature = "fixtures"))]
+pub use workspace::objects_assembled;
 pub use workspace::{
-    DocumentationPhase, GraphLayer, IndexedFile, PreparationProgress, ReadableSymbol, SymbolMatch,
-    TextSourceFile, TreeCapture, WorkspaceBase, WorkspaceIndex, WorkspaceIndexLimits,
-    WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision, WorkspaceSourcePolicy,
-    capture_changes, capture_changes_with_languages, capture_changes_with_languages_cancellable,
-    capture_selected_paths_cancellable,
+    EarlierTree, GraphLayer, IndexedFile, PreparationProgress, ReadableSymbol,
+    SnapshotDocumentation, SymbolMatch, TextSourceFile, TreeCapture, WorkspaceBase, WorkspaceIndex,
+    WorkspaceIndexLimits, WorkspaceIndexPreparation, WorkspaceIndexWarning, WorkspaceRevision,
+    WorkspaceSourcePolicy, capture_changes, capture_changes_with_languages,
+    capture_changes_with_languages_cancellable, capture_selected_paths_cancellable,
     capture_visible_file_states_retaining_with_languages_cancellable,
-    capture_visible_keys_with_languages_cancellable, checkpoint_after, declaration_identity,
-    relative_path, source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
+    capture_visible_keys_with_languages_cancellable, declaration_identity, relative_path,
+    source_line_matches, symbol_matches, text_line_matches, validate_project_owner,
 };
 
 /// Compile-time marker for index-layer ownership.

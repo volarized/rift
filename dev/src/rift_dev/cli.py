@@ -377,8 +377,20 @@ def group_tests(
         typer.Option(help="Run under coverage and write the LCOV report here."),
     ] = None,
 ) -> None:
-    """Run one CI test group's unit tests."""
-    suites.group_unit(group, lcov)
+    """Run one test group's unit tests."""
+    suites.groups_unit([group], lcov)
+
+
+@test_app.command("job")
+def job_tests(
+    job: Annotated[suites.TestJob, typer.Argument()],
+    lcov: Annotated[
+        Path | None,
+        typer.Option(help="Run under coverage and write the LCOV report here."),
+    ] = None,
+) -> None:
+    """Run the unit tests of every group of one CI test job, also after one failed."""
+    suites.job_unit(job, lcov)
 
 
 @test_app.command("group-live")
@@ -389,7 +401,7 @@ def group_live_tests(
         typer.Option(help="Reuse the instrumented build `group --lcov` made."),
     ] = False,
 ) -> None:
-    """Run one CI test group's live suites from its unit tests' build."""
+    """Run one test group's live suites from its unit tests' build."""
     suites.group_live(group, coverage=coverage)
 
 

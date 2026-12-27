@@ -24,7 +24,7 @@ use super::javascript::directories;
 use super::python_edges::Read;
 use super::replay::lookups::{Answering, Cell, Key, Row, Table, TableName, record_answer};
 use super::replay::packages::{PackageQuestion, record_package};
-use super::{Binding, File, Index, StaticResolution, Work};
+use super::{Binding, File, Index, OccurrenceRows, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::CargoManifest;
 use crate::analyzer::module::typescript::{PACKAGE_MANIFEST, PackageFileField};
@@ -126,6 +126,16 @@ pub(crate) struct ExternalOccurrence {
     pub(crate) edge_kind: Option<EdgeKind>,
     /// Whether an admitted dependency publication declares the target.
     pub(crate) declared: bool,
+}
+
+/// What a type written in a JavaScript or TypeScript file names outside the selected sources.
+pub(super) enum ExternalTypeUse {
+    /// A type a documentation comment of the file declares, which has no edge.
+    Declared,
+    /// The declaration of a dependency or a standard library.
+    Found(Box<ExternalOccurrence>),
+    /// A dependency that states no such type.
+    Missing,
 }
 
 /// What the npm manifests of one selection state about packages. The ECMAScript passes read
@@ -263,12 +273,83 @@ impl PythonOwners {
     }
 }
 
+/// What the npm and Python manifests captured with one selection state of its dependencies.
+#[derive(Debug, Default)]
+pub(super) struct PackageOwners {
+    npm: Arc<NpmPackages>,
+    /// Normalized distribution names.
+    pypi: BTreeSet<String>,
+    /// Normalized distribution names a manifest selects from another source.
+    pypi_foreign: BTreeSet<String>,
+    /// The work of reading the manifests, beside one unit for each captured file.
+    used: usize,
+}
+
+impl PackageOwners {
+    fn read(namespace: &ModulePlacementInput<'_>) -> Option<Self> {
+        let mut owners = Self::default();
+        let mut npm = NpmPackages::default();
+        let mut work = Work::new();
+        for source in namespace.files().iter().chain(namespace.context_sources()) {
+            let path = source.path().as_str();
+            let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+            match name {
+                PACKAGE_MANIFEST => {
+                    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(source.text())
+                    else {
+                        continue;
+                    };
+                    npm.describe(directory, &manifest, &mut work)?;
+                    npm.dependencies.insert(
+                        directory.to_owned(),
+                        npm_dependencies(&manifest, &mut work)?,
+                    );
+                }
+                "pyproject.toml" => {
+                    let Ok(manifest) = toml::from_str::<toml::Table>(source.text()) else {
+                        continue;
+                    };
+                    pypi_dependencies(&manifest, &mut owners, &mut work);
+                }
+                "METADATA" | "PKG-INFO" => {
+                    for line in source.text().lines() {
+                        work.charge();
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some(requirement) = line.strip_prefix("Requires-Dist:")
+                            && let Some(name) = requirement_name(requirement)
+                        {
+                            owners.pypi.insert(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        owners.npm = Arc::new(npm);
+        owners.used = work.used;
+        Some(owners)
+    }
+
+    /// The npm part is counted with the ECMAScript context, which shares it.
+    pub(super) fn bytes(&self) -> usize {
+        let names = self.pypi.iter().chain(&self.pypi_foreign);
+        names.fold(std::mem::size_of::<Self>(), |bytes, name| {
+            bytes
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(name.len())
+        })
+    }
+}
+
 /// Dependency owners named by the manifests captured with one selection.
 pub(super) struct Owners<'source> {
     owner: SymbolNamespace,
     dependencies: &'source [crate::PackageDependency<'source>],
     cargo: CargoPackages,
-    npm: Arc<NpmPackages>,
+    /// What the npm and Python manifests state.
+    pub(super) packages: Arc<PackageOwners>,
     /// Normalized distribution names.
     pypi: Table<String, ()>,
     /// Normalized distribution names a manifest selects from another source.
@@ -278,7 +359,7 @@ pub(super) struct Owners<'source> {
 impl<'source> Owners<'source> {
     /// Every owner input an ECMAScript external target reads.
     pub(super) fn npm_packages(&self) -> Arc<NpmPackages> {
-        Arc::clone(&self.npm)
+        Arc::clone(&self.packages.npm)
     }
 
     pub(super) fn python_owners(&self) -> PythonOwners {
@@ -290,16 +371,31 @@ impl<'source> Owners<'source> {
         }
     }
 
-    pub(super) fn new(namespace: &ModulePlacementInput<'source>, work: &mut Work) -> Option<Self> {
+    /// Takes over what `held`, of the same manifest files, states.
+    pub(super) fn new(
+        namespace: &ModulePlacementInput<'source>,
+        work: &mut Work,
+        held: Option<&Arc<PackageOwners>>,
+    ) -> Option<Self> {
+        let packages = match held {
+            Some(held) => Arc::clone(held),
+            None => Arc::new(PackageOwners::read(namespace)?),
+        };
+        work.used = work.used.saturating_add(packages.used);
         let mut owners = Self {
             owner: namespace.namespace().clone(),
             dependencies: namespace.dependencies(),
             cargo: CargoPackages::default(),
-            npm: Arc::default(),
+            packages,
             pypi: Table::new(TableName::PythonDistributions),
             pypi_foreign: Table::new(TableName::PythonForeignDistributions),
         };
-        let mut npm = NpmPackages::default();
+        for name in &owners.packages.pypi {
+            owners.pypi.insert(name.clone(), ());
+        }
+        for name in &owners.packages.pypi_foreign {
+            owners.pypi_foreign.insert(name.clone(), ());
+        }
         let mut workspace = Vec::new();
         let mut inherited = Vec::new();
         let manifests = namespace.cargo_manifests();
@@ -307,49 +403,16 @@ impl<'source> Owners<'source> {
             work.charge();
             let path = source.path().as_str();
             let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
-            match name {
-                "Cargo.toml" => {
-                    let Some(manifest) = manifests.at(directory).and_then(CargoManifest::table)
-                    else {
-                        continue;
-                    };
-                    let (direct, pending) =
-                        cargo_dependencies(manifest, &mut workspace, directory, work);
-                    inherited.push((directory.to_owned(), pending));
-                    owners.cargo.0.insert(directory.to_owned(), direct);
-                }
-                PACKAGE_MANIFEST => {
-                    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(source.text())
-                    else {
-                        continue;
-                    };
-                    npm.describe(directory, &manifest, work)?;
-                    npm.dependencies
-                        .insert(directory.to_owned(), npm_dependencies(&manifest, work)?);
-                }
-                "pyproject.toml" => {
-                    let Ok(manifest) = toml::from_str::<toml::Table>(source.text()) else {
-                        continue;
-                    };
-                    pypi_dependencies(&manifest, &mut owners, work);
-                }
-                "METADATA" | "PKG-INFO" => {
-                    for line in source.text().lines() {
-                        work.charge();
-                        if line.is_empty() {
-                            break;
-                        }
-                        if let Some(requirement) = line.strip_prefix("Requires-Dist:")
-                            && let Some(name) = requirement_name(requirement)
-                        {
-                            owners.pypi.insert(name, ());
-                        }
-                    }
-                }
-                _ => {}
+            if name != "Cargo.toml" {
+                continue;
             }
+            let Some(manifest) = manifests.at(directory).and_then(CargoManifest::table) else {
+                continue;
+            };
+            let (direct, pending) = cargo_dependencies(manifest, &mut workspace, directory, work);
+            inherited.push((directory.to_owned(), pending));
+            owners.cargo.0.insert(directory.to_owned(), direct);
         }
-        owners.npm = Arc::new(npm);
         for (directory, pending) in inherited {
             for name in pending {
                 work.charge();
@@ -372,7 +435,7 @@ impl<'source> Owners<'source> {
     fn npm_language(&self, file: &str, package: &str) -> Option<&'static str> {
         let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
         record_package(|| PackageQuestion::EntryLanguage(directory.into(), package.into()));
-        self.npm.entry_language(directory, package)
+        self.packages.npm.entry_language(directory, package)
     }
 
     /// The registry packages the Cargo manifests name, as the passes ask for them.
@@ -449,7 +512,7 @@ impl<'source> Owners<'source> {
         }
         let directory = file.rsplit_once('/').map_or("", |(directory, _)| directory);
         record_package(|| PackageQuestion::Dependency(directory.into(), name.into()));
-        let package = self.npm.dependency(directory, name)?;
+        let package = self.packages.npm.dependency(directory, name)?;
         let module = format!("{package}{}", specifier.get(name.len()..)?);
         Some((registry_package("npm", package)?, module))
     }
@@ -711,7 +774,7 @@ fn npm_entry_language(manifest: &serde_json::Value, work: &mut Work) -> &'static
     ShippedLanguage::JavaScript.name()
 }
 
-fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Work) {
+fn pypi_dependencies(manifest: &toml::Table, owners: &mut PackageOwners, work: &mut Work) {
     let project = manifest.get("project").and_then(toml::Value::as_table);
     let direct = project
         .and_then(|project| project.get("dependencies"))
@@ -730,7 +793,7 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         for requirement in requirements {
             work.charge();
             if let Some(name) = requirement.as_str().and_then(requirement_name) {
-                owners.pypi.insert(name, ());
+                owners.pypi.insert(name);
             }
         }
     }
@@ -741,9 +804,7 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
         .and_then(toml::Value::as_table);
     for name in sources.into_iter().flat_map(toml::Table::keys) {
         work.charge();
-        owners
-            .pypi_foreign
-            .insert(normalized_distribution(name), ());
+        owners.pypi_foreign.insert(normalized_distribution(name));
     }
     let poetry = tools
         .and_then(|tool| tool.get("poetry"))
@@ -764,13 +825,11 @@ fn pypi_dependencies(manifest: &toml::Table, owners: &mut Owners, work: &mut Wor
                     .any(|key| table.contains_key(*key))
             });
         if foreign {
-            owners
-                .pypi_foreign
-                .insert(normalized_distribution(name), ());
+            owners.pypi_foreign.insert(normalized_distribution(name));
         } else if rift_protocol::language::ShippedLanguage::from_identity_segment(name)
             != Some(rift_protocol::language::ShippedLanguage::Python)
         {
-            owners.pypi.insert(normalized_distribution(name), ());
+            owners.pypi.insert(normalized_distribution(name));
         }
     }
 }
@@ -1133,13 +1192,12 @@ impl<'source> Index<'source> {
     /// Resolves a written type through its nearest import binding.
     ///
     /// A dependency specifier with no established type keeps its unresolved coverage.
-    pub(super) fn record_external_javascript_type_use(
+    pub(super) fn external_javascript_type_use(
         &self,
         file: &File<'source>,
         range: ByteRange,
         work: &mut Work,
-        result: &mut StaticResolution,
-    ) -> Option<()> {
+    ) -> Option<ExternalTypeUse> {
         let parts = identifier_path(file.text(range)?, ".", work)?;
         let (head, tail) = parts.split_first()?;
         let binding = super::javascript::js_binding(
@@ -1154,7 +1212,9 @@ impl<'source> Index<'source> {
             return None;
         }
         let import @ (specifier, _) = match binding.kind {
-            StaticBindingKind::JavaScriptTypeDeclaration if tail.is_empty() => return Some(()),
+            StaticBindingKind::JavaScriptTypeDeclaration if tail.is_empty() => {
+                return Some(ExternalTypeUse::Declared);
+            }
             StaticBindingKind::JavaScriptTypeImport { module, export } => {
                 (file.text(module)?, Some(file.text(export)?))
             }
@@ -1176,12 +1236,10 @@ impl<'source> Index<'source> {
             .and_then(|target| {
                 self.external_occurrence(file, range, range, ReferenceRole::Type, target, work)
             });
-        if let Some(occurrence) = occurrence {
-            result.external.push(occurrence);
-        } else {
-            result.record_kind(None, EdgeKind::HasType);
-        }
-        Some(())
+        Some(match occurrence {
+            Some(occurrence) => ExternalTypeUse::Found(Box::new(occurrence)),
+            None => ExternalTypeUse::Missing,
+        })
     }
 
     /// The module one specifier names in a dependency or the standard library.
@@ -1307,7 +1365,7 @@ fn python_imports_module(
             && let StaticBindingKind::PythonModule { module: imported } = candidate.kind
             && let Some(imported) = file.text(imported)
             && imported.split('.').eq(module.iter().copied())
-            && file.python_guard_available(candidate, position)
+            && file.python_guard_available(candidate, position, work)
         {
             return true;
         }
@@ -1394,15 +1452,15 @@ fn python_repeated_import(
 /// publications declare.
 pub(super) fn admit_declared(
     namespace: &ModulePlacementInput<'_>,
-    occurrences: &mut [ExternalOccurrence],
+    occurrences: &mut OccurrenceRows<ExternalOccurrence>,
 ) {
     if namespace.dependencies().is_empty() {
         return;
     }
     let mut work = 0usize;
-    for occurrence in occurrences {
+    occurrences.change(|occurrence| {
         let Ok(identity) = SymbolAddress::parse(occurrence.target.as_str()) else {
-            continue;
+            return;
         };
         for dependency in namespace.dependencies() {
             if occurrence.target_owner != dependency.publication().namespace {
@@ -1438,5 +1496,5 @@ pub(super) fn admit_declared(
             occurrence.target = defining;
             occurrence.declared = true;
         }
-    }
+    });
 }

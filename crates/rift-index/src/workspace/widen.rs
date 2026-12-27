@@ -1,48 +1,33 @@
 //! The files an overlay places again because its delta changes the tree's structure.
 //!
-//! A delta that adds, deletes or renames a source file, adds, removes or renames a module
-//! declaration, or changes what a package depends on, targets or builds moves files the
-//! delta does not touch. Those files are found by reference: a module's subtree and the
-//! files its base states a use of, a dependency's importers, and the files whose
-//! references the base left without a target. Only a change of a package's targets,
-//! features or build script widens the whole package.
+//! A delta that adds, deletes or renames a source file, or adds, removes or renames a module
+//! declaration, moves files the delta does not touch. Those files are found by reference: a
+//! module's subtree and the files its base states a use of, and the files whose references
+//! the base left without a target. An edit to a crate root or a module file that leaves the
+//! structure alone widens nothing.
 //!
-//! An edit to a crate root, a module file or a manifest that leaves the structure alone
-//! widens nothing: a manifest is compared as parsed data, so a version or a metadata
-//! edit never triggers.
+//! A `build.rs` and an `__init__.py` widen nothing, whether they are edited, added or removed.
+//! No module path names a build script, and a file beside an `__init__.py` is the module it is
+//! without it. What either decides of another file is compared as a manifest's word is, below.
+//!
+//! A `Cargo.toml`, `package.json`, `tsconfig.json` or `pyproject.toml` widens nothing here,
+//! whatever its edit changes. What such a manifest says reaches a file in one of two ways,
+//! and each is compared as the value its reader takes. It places the file: a build over the
+//! tree compares every placement with the one the base holds. Or it answers a question a
+//! static pass asked: the pass runs again when the answer is another one.
+//!
+//! A Gradle script or a pom widens nothing either. No placement and no pass reads one: a Java
+//! or Kotlin file is placed by its own path and resolved from sources. The language versions
+//! they state belong to the dependency context, which compares them itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rift_core::ProjectPath;
-use rift_syntax::{PythonExtension, RustSymbolKind};
-use serde_json::Value;
+use rift_syntax::RustSymbolKind;
 
+use super::overlay::paths_below;
 use super::{IndexContents, IndexedFile, WorkspaceIndex};
-
-/// A manifest a package's structure is read from, by language.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ManifestKind {
-    Cargo,
-    PackageJson,
-    TsConfig,
-    Pyproject,
-    Gradle,
-    Pom,
-}
-
-impl ManifestKind {
-    fn of(name: &str) -> Option<Self> {
-        match name {
-            "Cargo.toml" => Some(Self::Cargo),
-            "package.json" => Some(Self::PackageJson),
-            "tsconfig.json" => Some(Self::TsConfig),
-            "pyproject.toml" => Some(Self::Pyproject),
-            "build.gradle" | "build.gradle.kts" => Some(Self::Gradle),
-            "pom.xml" => Some(Self::Pom),
-            _ => None,
-        }
-    }
-}
 
 /// A source file that roots or builds a module tree, by language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +36,7 @@ enum RootKind {
     RustCrateRoot,
     /// `mod.rs`: its modules sit beside it.
     RustModuleFile,
-    /// `build.rs`: it builds the whole package.
+    /// `build.rs`: a crate of its own.
     RustBuildScript,
     /// `__init__.py`: its folder is a package.
     PythonInit,
@@ -69,550 +54,12 @@ impl RootKind {
     }
 }
 
-/// What a manifest edit changes in its package.
-#[derive(Debug, PartialEq, Eq)]
-enum ManifestChange {
-    /// Nothing the structure reads: a version or a metadata edit.
-    Unchanged,
-    /// The dependencies named changed, by the name they are imported under and the
-    /// package they stand for. `added` holds the names a file of the tree may now import
-    /// that the base could not resolve.
-    Dependencies {
-        names: BTreeSet<String>,
-        added: BTreeSet<String>,
-    },
-    /// Targets, features, build or anything else the package is read by.
-    Package,
-}
-
-/// The keys of a manifest no resolution reads.
-struct Layout {
-    /// Dependency tables of a package, each an import name to its specification.
-    named: &'static [&'static [&'static str]],
-    /// Dependency tables no package imports from until it names an entry.
-    shared: &'static [&'static [&'static str]],
-    /// Dependency arrays of requirement strings.
-    requirements: &'static [&'static [&'static str]],
-    /// Tables of dependency arrays.
-    groups: &'static [&'static [&'static str]],
-    /// Keys that describe the package and never place a file.
-    metadata: &'static [&'static [&'static str]],
-}
-
-const CARGO: Layout = Layout {
-    named: &[
-        &["dependencies"],
-        &["dev-dependencies"],
-        &["build-dependencies"],
-    ],
-    shared: &[&["workspace", "dependencies"]],
-    requirements: &[],
-    groups: &[],
-    metadata: &[
-        &["package", "version"],
-        &["package", "description"],
-        &["package", "authors"],
-        &["package", "license"],
-        &["package", "license-file"],
-        &["package", "repository"],
-        &["package", "homepage"],
-        &["package", "documentation"],
-        &["package", "readme"],
-        &["package", "keywords"],
-        &["package", "categories"],
-        &["package", "publish"],
-        &["package", "exclude"],
-        &["package", "include"],
-        &["package", "metadata"],
-        &["package", "rust-version"],
-        &["workspace", "package", "version"],
-        &["workspace", "package", "description"],
-        &["workspace", "package", "authors"],
-        &["workspace", "package", "license"],
-        &["workspace", "package", "repository"],
-        &["workspace", "package", "homepage"],
-        &["workspace", "package", "documentation"],
-        &["workspace", "package", "readme"],
-        &["workspace", "package", "keywords"],
-        &["workspace", "package", "categories"],
-        &["workspace", "package", "publish"],
-        &["workspace", "package", "exclude"],
-        &["workspace", "package", "include"],
-        &["workspace", "package", "rust-version"],
-        &["workspace", "metadata"],
-        &["workspace", "lints"],
-        &["profile"],
-        &["lints"],
-        &["badges"],
-    ],
-};
-
-const PACKAGE_JSON: Layout = Layout {
-    named: &[
-        &["dependencies"],
-        &["devDependencies"],
-        &["peerDependencies"],
-        &["optionalDependencies"],
-    ],
-    shared: &[],
-    requirements: &[],
-    groups: &[],
-    metadata: &[
-        &["version"],
-        &["description"],
-        &["author"],
-        &["contributors"],
-        &["license"],
-        &["repository"],
-        &["homepage"],
-        &["bugs"],
-        &["keywords"],
-        &["scripts"],
-        &["files"],
-        &["publishConfig"],
-    ],
-};
-
-const PYPROJECT: Layout = Layout {
-    named: &[
-        &["tool", "poetry", "dependencies"],
-        &["tool", "poetry", "dev-dependencies"],
-    ],
-    shared: &[],
-    requirements: &[&["project", "dependencies"]],
-    groups: &[
-        &["project", "optional-dependencies"],
-        &["dependency-groups"],
-    ],
-    metadata: &[
-        &["project", "version"],
-        &["project", "description"],
-        &["project", "authors"],
-        &["project", "maintainers"],
-        &["project", "license"],
-        &["project", "readme"],
-        &["project", "keywords"],
-        &["project", "classifiers"],
-        &["project", "urls"],
-        &["tool", "poetry", "version"],
-        &["tool", "poetry", "description"],
-        &["tool", "poetry", "authors"],
-        &["tool", "poetry", "maintainers"],
-        &["tool", "poetry", "license"],
-        &["tool", "poetry", "readme"],
-        &["tool", "poetry", "keywords"],
-        &["tool", "poetry", "classifiers"],
-        &["tool", "poetry", "urls"],
-    ],
-};
-
-impl ManifestKind {
-    /// What changed between the manifest's text before and after the delta.
-    fn change(self, before: Option<&str>, after: Option<&str>) -> ManifestChange {
-        let (Some(before), Some(after)) = (before, after) else {
-            return ManifestChange::Package;
-        };
-        match self {
-            Self::Cargo => Self::parsed(toml_value(before), toml_value(after), Some(&CARGO)),
-            Self::Pyproject => {
-                Self::parsed(toml_value(before), toml_value(after), Some(&PYPROJECT))
-            }
-            Self::PackageJson => Self::parsed(
-                serde_json::from_str(before).ok(),
-                serde_json::from_str(after).ok(),
-                Some(&PACKAGE_JSON),
-            ),
-            Self::TsConfig => Self::parsed(lenient_value(before), lenient_value(after), None),
-            Self::Gradle => build_script_change(&gradle_split(before), &gradle_split(after)),
-            Self::Pom => build_script_change(&pom_split(before), &pom_split(after)),
-        }
-    }
-
-    fn parsed(
-        before: Option<Value>,
-        after: Option<Value>,
-        layout: Option<&Layout>,
-    ) -> ManifestChange {
-        let (Some(mut before), Some(mut after)) = (before, after) else {
-            return ManifestChange::Package;
-        };
-        let Some(layout) = layout else {
-            return if before == after {
-                ManifestChange::Unchanged
-            } else {
-                ManifestChange::Package
-            };
-        };
-        let before_dependencies = split(&mut before, layout);
-        let after_dependencies = split(&mut after, layout);
-        if before != after {
-            return ManifestChange::Package;
-        }
-        let (mut names, added) =
-            compared(&before_dependencies.declared, &after_dependencies.declared);
-        names.extend(compared(&before_dependencies.shared, &after_dependencies.shared).0);
-        if names.is_empty() {
-            return ManifestChange::Unchanged;
-        }
-        ManifestChange::Dependencies { names, added }
-    }
-}
-
-/// The dependencies of a manifest, each by the name a file imports it under.
-type Declared = BTreeMap<String, Value>;
-
-/// The dependencies a manifest declares.
-#[derive(Default)]
-struct Dependencies {
-    /// The package's own tables.
-    declared: Declared,
-    /// The tables a package inherits an entry from.
-    shared: Declared,
-}
-
-/// The names of the dependencies that differ between two declarations, and of those among
-/// them the tree declares: an alias renamed, or a package replaced, changes both names.
-fn compared(before: &Declared, after: &Declared) -> (BTreeSet<String>, BTreeSet<String>) {
-    let (mut names, mut added) = (BTreeSet::new(), BTreeSet::new());
-    for alias in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-        let (was, is) = (before.get(alias), after.get(alias));
-        if was == is {
-            continue;
-        }
-        names.insert(alias.clone());
-        for specification in [was, is].into_iter().flatten() {
-            names.insert(package_of(alias, specification));
-        }
-        if let Some(specification) = is {
-            added.insert(alias.clone());
-            added.insert(package_of(alias, specification));
-        }
-    }
-    (names, added)
-}
-
-/// The package a dependency is declared for: its `package` key when it renames one.
-fn package_of(alias: &str, specification: &Value) -> String {
-    specification
-        .get("package")
-        .and_then(Value::as_str)
-        .unwrap_or(alias)
-        .to_owned()
-}
-
-/// A build script or a pom read as the text that sets the package apart from its
-/// dependencies, and the dependencies.
-struct Scripted {
-    rest: String,
-    dependencies: Declared,
-}
-
-fn build_script_change(before: &Scripted, after: &Scripted) -> ManifestChange {
-    if before.rest != after.rest {
-        return ManifestChange::Package;
-    }
-    let (names, added) = compared(&before.dependencies, &after.dependencies);
-    if names.is_empty() {
-        return ManifestChange::Unchanged;
-    }
-    let parts = |names: BTreeSet<String>| {
-        names
-            .into_iter()
-            .flat_map(|name| {
-                let mut parts = name.split(':').map(str::to_owned).collect::<Vec<_>>();
-                parts.push(name);
-                parts
-            })
-            .collect::<BTreeSet<_>>()
-    };
-    ManifestChange::Dependencies {
-        names: parts(names),
-        added: parts(added),
-    }
-}
-
-/// A Gradle script without its comments, its `version`, `group` and `description`
-/// lines, and its dependency lines, which are the dependencies by `group:artifact`.
-fn gradle_split(text: &str) -> Scripted {
-    let mut rest = Vec::new();
-    let mut dependencies = Declared::new();
-    for line in uncommented(text).lines() {
-        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        let token = line
-            .split(|character: char| character.is_whitespace() || character == '(')
-            .next()
-            .unwrap_or_default();
-        if line.is_empty() {
-            continue;
-        }
-        if matches!(token, "version" | "group" | "description") {
-            continue;
-        }
-        let configuration = token.to_ascii_lowercase();
-        if [
-            "implementation",
-            "api",
-            "compileonly",
-            "runtimeonly",
-            "compile",
-            "runtime",
-            "annotationprocessor",
-            "kapt",
-            "ksp",
-        ]
-        .iter()
-        .any(|suffix| configuration.ends_with(suffix))
-        {
-            let argument = line[token.len()..].trim_start_matches(['(', ' ']);
-            let (key, tail) = match argument.chars().next() {
-                Some(quote @ ('\'' | '"')) => {
-                    let inner = &argument[1..];
-                    let end = inner.find(quote).unwrap_or(inner.len());
-                    let coordinate = inner[..end]
-                        .split(':')
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .join(":");
-                    (
-                        coordinate,
-                        inner
-                            .get(end + 1..)
-                            .unwrap_or_default()
-                            .trim_start_matches(')')
-                            .trim(),
-                    )
-                }
-                _ => (argument.to_owned(), ""),
-            };
-            dependencies.insert(key, Value::String(format!("{token} {tail}")));
-            continue;
-        }
-        rest.push(line);
-    }
-    Scripted {
-        rest: rest.join("\n"),
-        dependencies,
-    }
-}
-
-/// `text` without `//` and `/* */` comments, outside of quotes.
-fn uncommented(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut characters = text.chars().peekable();
-    let mut quote = None;
-    while let Some(character) = characters.next() {
-        match (quote, character) {
-            (Some(open), _) if character == open => {
-                quote = None;
-                out.push(character);
-            }
-            (None, '\'' | '"') => {
-                quote = Some(character);
-                out.push(character);
-            }
-            (None, '/') if characters.peek() == Some(&'/') => {
-                for next in characters.by_ref() {
-                    if next == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            (None, '/') if characters.peek() == Some(&'*') => {
-                characters.next();
-                let mut previous = ' ';
-                for next in characters.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    previous = next;
-                }
-            }
-            _ => out.push(character),
-        }
-    }
-    out
-}
-
-/// A pom without its comments, its `version` elements and its descriptive elements, and
-/// its `dependency` elements, which are the dependencies by `groupId:artifactId`.
-fn pom_split(text: &str) -> Scripted {
-    let mut text = text.to_owned();
-    while let (Some(start), Some(end)) = (text.find("<!--"), text.find("-->")) {
-        if end < start {
-            break;
-        }
-        text.replace_range(start..end + 3, "");
-    }
-    for tag in [
-        "version",
-        "name",
-        "description",
-        "inceptionYear",
-        "organization",
-        "licenses",
-        "developers",
-        "contributors",
-        "scm",
-        "issueManagement",
-        "ciManagement",
-        "mailingLists",
-    ] {
-        text = without_element(&text, tag);
-    }
-    let mut dependencies = Declared::new();
-    let mut rest = String::new();
-    let mut remaining = text.as_str();
-    while let Some(start) = remaining.find("<dependency>") {
-        rest.push_str(&remaining[..start]);
-        let block = &remaining[start..];
-        let Some(end) = block.find("</dependency>") else {
-            break;
-        };
-        let (element, tail) = block.split_at(end + "</dependency>".len());
-        let key = format!(
-            "{}:{}",
-            element_text(element, "groupId"),
-            element_text(element, "artifactId")
-        );
-        dependencies.insert(
-            key,
-            Value::String(element.split_whitespace().collect::<Vec<_>>().join(" ")),
-        );
-        remaining = tail;
-    }
-    rest.push_str(remaining);
-    Scripted {
-        rest: rest.split_whitespace().collect::<Vec<_>>().join(" "),
-        dependencies,
-    }
-}
-
-/// `text` without the elements named `tag`.
-fn without_element(text: &str, tag: &str) -> String {
-    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
-    let mut out = String::with_capacity(text.len());
-    let mut remaining = text;
-    while let Some(start) = remaining.find(&open) {
-        out.push_str(&remaining[..start]);
-        let element = &remaining[start..];
-        let Some(end) = element.find(&close) else {
-            return out;
-        };
-        remaining = &element[end + close.len()..];
-    }
-    out.push_str(remaining);
-    out
-}
-
-fn element_text<'a>(element: &'a str, tag: &str) -> &'a str {
-    let open = format!("<{tag}>");
-    element
-        .split_once(open.as_str())
-        .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
-        .map_or("", |(text, _)| text.trim())
-}
-
-fn toml_value(text: &str) -> Option<Value> {
-    serde_json::to_value(toml::from_str::<toml::Value>(text).ok()?).ok()
-}
-
-fn lenient_value(text: &str) -> Option<Value> {
-    serde_json::to_value(serde_json_lenient::from_str::<serde_json_lenient::Value>(text).ok()?).ok()
-}
-
-/// Removes `layout`'s metadata and dependency tables from `manifest` and returns the
-/// dependencies, each by the name it is imported under with the specification a version
-/// edit leaves alone. What stays in `manifest` is what the package is read by.
-fn split(manifest: &mut Value, layout: &Layout) -> Dependencies {
-    let mut dependencies = Dependencies::default();
-    for location in layout.metadata {
-        take(manifest, location);
-    }
-    for location in layout.named {
-        named(take(manifest, location), &mut dependencies.declared);
-    }
-    for location in layout.shared {
-        named(take(manifest, location), &mut dependencies.shared);
-    }
-    for location in layout.requirements {
-        requirements(take(manifest, location), &mut dependencies.declared);
-    }
-    for location in layout.groups {
-        if let Some(Value::Object(groups)) = take(manifest, location) {
-            for group in groups.into_values() {
-                requirements(Some(group), &mut dependencies.declared);
-            }
-        }
-    }
-    if let Some(Value::Object(targets)) = manifest.get_mut("target") {
-        for target in targets.values_mut() {
-            for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                named(take(target, &[table]), &mut dependencies.declared);
-            }
-        }
-    }
-    prune(manifest);
-    dependencies
-}
-
-fn take(manifest: &mut Value, location: &[&str]) -> Option<Value> {
-    let (last, parents) = location.split_last()?;
-    let mut node = manifest;
-    for key in parents {
-        node = node.get_mut(*key)?;
-    }
-    node.as_object_mut()?.remove(*last)
-}
-
-/// Drops the objects a removal left empty, so a table that is absent on one side and
-/// emptied on the other reads the same.
-fn prune(node: &mut Value) {
-    if let Value::Object(entries) = node {
-        for entry in entries.values_mut() {
-            prune(entry);
-        }
-        entries.retain(|_, entry| !matches!(entry, Value::Object(inner) if inner.is_empty()));
-    }
-}
-
-fn named(table: Option<Value>, dependencies: &mut BTreeMap<String, Value>) {
-    let Some(Value::Object(table)) = table else {
-        return;
-    };
-    for (alias, specification) in table {
-        dependencies.insert(alias, without_version(specification));
-    }
-}
-
-fn requirements(list: Option<Value>, dependencies: &mut BTreeMap<String, Value>) {
-    let Some(Value::Array(list)) = list else {
-        return;
-    };
-    for requirement in list.iter().filter_map(Value::as_str) {
-        let end = requirement
-            .find(|character: char| {
-                !(character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
-            })
-            .unwrap_or(requirement.len());
-        dependencies.insert(requirement[..end].to_owned(), Value::Null);
-    }
-}
-
-/// A dependency's specification without its version: the version names a release, and
-/// the source the tree is resolved against is the same.
-fn without_version(mut specification: Value) -> Value {
-    match &mut specification {
-        Value::Object(fields) => {
-            fields.remove("version");
-            if fields.is_empty() {
-                Value::Null
-            } else {
-                specification
-            }
-        }
-        _ => Value::Null,
-    }
+/// Whether a file of this name is a manifest whose words are compared where they are read.
+fn is_manifest(name: &str) -> bool {
+    matches!(
+        name,
+        "Cargo.toml" | "package.json" | "tsconfig.json" | "pyproject.toml"
+    )
 }
 
 /// The directory of a path, empty for a path at the root.
@@ -645,7 +92,7 @@ fn module_directory(path: &str) -> String {
 /// The name a file's module is referred to by: its stem, or its folder for `mod.rs`.
 fn module_name(path: &str) -> String {
     let name = match RootKind::of(file_name(path)) {
-        Some(RootKind::RustModuleFile | RootKind::PythonInit) => file_name(directory(path)),
+        Some(RootKind::RustModuleFile) => file_name(directory(path)),
         _ => file_name(path)
             .rsplit_once('.')
             .map_or(file_name(path), |(stem, _)| stem),
@@ -671,11 +118,11 @@ fn resolved(directory: &str, relative: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
-fn within(path: &str, directory: &str) -> bool {
-    directory.is_empty()
-        || path
-            .strip_prefix(directory)
-            .is_some_and(|rest| rest.starts_with('/'))
+/// Every directory above a path, the nearest one first and the empty root last.
+fn directories(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(directory(path)), |below| {
+        (!below.is_empty()).then(|| directory(below))
+    })
 }
 
 fn joined(directory: &str, name: &str) -> String {
@@ -728,14 +175,30 @@ pub(super) struct Widened {
     /// Changed crate roots, module files and manifests: files read by every file they
     /// place, which name only the files that use their declarations.
     pub(super) roots: BTreeSet<ProjectPath>,
+    /// The modules that came or went, by the directory of the package each belongs to. A
+    /// file below it that states a reference with no target can name one of them.
+    named: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Widened {
+    /// Records that `module` came or went in the package at `package`. A dash in the name
+    /// is an underscore where Rust and Python spell it.
+    fn name(&mut self, package: String, module: &str) {
+        let names = self.named.entry(package).or_default();
+        names.insert(module.replace('-', "_"));
+        names.insert(module.to_owned());
+    }
 }
 
 /// The files of a tree, read for its structure.
 pub(super) trait TreeFiles {
     /// The parsed source file at `path`.
     fn source(&self, path: &ProjectPath) -> Option<&IndexedFile>;
-    /// Every parsed source file's path.
-    fn sources(&self) -> Box<dyn Iterator<Item = &ProjectPath> + '_>;
+    /// The path of every parsed source file that starts with `prefix`.
+    fn sources_below<'tree>(
+        &'tree self,
+        prefix: &'tree str,
+    ) -> Box<dyn Iterator<Item = &'tree ProjectPath> + 'tree>;
     /// The text of the file at `path`, parsed or not.
     fn text(&self, path: &ProjectPath) -> Option<&str>;
     /// Whether the tree answers for `path` at all.
@@ -747,8 +210,11 @@ impl TreeFiles for WorkspaceIndex {
         self.files.get(path).map(AsRef::as_ref)
     }
 
-    fn sources(&self) -> Box<dyn Iterator<Item = &ProjectPath> + '_> {
-        Box::new(self.files.keys())
+    fn sources_below<'tree>(
+        &'tree self,
+        prefix: &'tree str,
+    ) -> Box<dyn Iterator<Item = &'tree ProjectPath> + 'tree> {
+        self.files.keys_below(prefix)
     }
 
     fn text(&self, path: &ProjectPath) -> Option<&str> {
@@ -767,8 +233,11 @@ impl TreeFiles for IndexContents {
         self.files.get(path).map(AsRef::as_ref)
     }
 
-    fn sources(&self) -> Box<dyn Iterator<Item = &ProjectPath> + '_> {
-        Box::new(self.files.keys())
+    fn sources_below<'tree>(
+        &'tree self,
+        prefix: &'tree str,
+    ) -> Box<dyn Iterator<Item = &'tree ProjectPath> + 'tree> {
+        Box::new(paths_below(&self.files, prefix))
     }
 
     fn text(&self, path: &ProjectPath) -> Option<&str> {
@@ -785,38 +254,6 @@ impl TreeFiles for IndexContents {
     }
 }
 
-/// The Python files of `tree` whose import root a build path moves that both trees ask for:
-/// `package-dir` names the root only while no `setup.py`, `setup.cfg` or `pdm_build.py` can
-/// say otherwise and every module the manifest lists is on disk. `setup.cfg` is no source or
-/// text file of the tree, so the captured build paths tell it and the changed files do not.
-pub(super) fn rerooted(tree: &IndexContents, base: &WorkspaceIndex) -> BTreeSet<ProjectPath> {
-    let mut moved = BTreeSet::new();
-    for (path, kind) in &tree.build_paths {
-        let same = base.build_paths.get(path).is_none_or(|held| held == kind);
-        let path = path.0.as_str();
-        if same || !(file_name(path) == "setup.cfg" || PythonExtension::split(path).is_some()) {
-            continue;
-        }
-        let mut project = directory(path);
-        while !project.is_empty()
-            && !ProjectPath::new(joined(project, "pyproject.toml"))
-                .is_ok_and(|manifest| tree.holds(&manifest))
-        {
-            project = directory(project);
-        }
-        moved.extend(
-            tree.files
-                .keys()
-                .filter(|file| {
-                    within(file.as_str(), project)
-                        && PythonExtension::split(file.as_str()).is_some()
-                })
-                .cloned(),
-        );
-    }
-    moved
-}
-
 /// The tree a delta lays over a base, read for the structure it changes.
 pub(super) struct Structure<'tree> {
     tree: &'tree dyn TreeFiles,
@@ -831,10 +268,23 @@ impl<'tree> Structure<'tree> {
     /// The files whose module placement or references the delta may change besides the
     /// changed ones: see the module documentation.
     pub(super) fn placed(&self, changed: &BTreeSet<ProjectPath>) -> Widened {
+        let mut placed = self.widened(changed);
+        self.widen_unresolved(&mut placed);
+        placed
+    }
+
+    /// The files whose module placement the delta may change, as [`Self::placed`] finds
+    /// them. The files that name a module without a target are not looked for.
+    pub(super) fn moved(&self, changed: &BTreeSet<ProjectPath>) -> BTreeSet<ProjectPath> {
+        self.widened(changed).moved
+    }
+
+    /// What each file of `changed` widens to, and the modules it adds or takes away.
+    fn widened(&self, changed: &BTreeSet<ProjectPath>) -> Widened {
         let mut placed = Widened::default();
         for path in changed {
             let name = file_name(path.as_str());
-            if ManifestKind::of(name).is_some()
+            if is_manifest(name)
                 || matches!(
                     RootKind::of(name),
                     Some(RootKind::RustCrateRoot | RootKind::RustModuleFile | RootKind::PythonInit)
@@ -849,13 +299,12 @@ impl<'tree> Structure<'tree> {
 
     fn widen_for(&self, path: &ProjectPath, placed: &mut Widened) {
         let name = file_name(path.as_str());
-        if let Some(kind) = ManifestKind::of(name) {
-            self.widen_manifest(kind, path, placed);
-            return;
-        }
-        let root = RootKind::of(name);
-        if root == Some(RootKind::RustBuildScript) {
-            self.widen_package(&self.package_directory(path), placed);
+        if is_manifest(name)
+            || matches!(
+                RootKind::of(name),
+                Some(RootKind::RustBuildScript | RootKind::PythonInit)
+            )
+        {
             return;
         }
         let before = self.base.source(path);
@@ -863,7 +312,7 @@ impl<'tree> Structure<'tree> {
         match (before, after) {
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => {
-                self.widen_module(path, before.is_some(), root, placed);
+                self.widen_module(path, before.is_some(), placed);
             }
             (Some(before), Some(after)) => {
                 if is_rust(path.as_str()) {
@@ -876,48 +325,16 @@ impl<'tree> Structure<'tree> {
         }
     }
 
-    /// A manifest edit: its package, or the importers of the dependencies it changes.
-    fn widen_manifest(&self, kind: ManifestKind, path: &ProjectPath, placed: &mut Widened) {
-        let directory = directory(path.as_str());
-        let change = kind.change(self.base.text(path), self.tree.text(path));
-        match change {
-            ManifestChange::Unchanged => {}
-            ManifestChange::Package => self.widen_package(directory, placed),
-            ManifestChange::Dependencies { names, added } => {
-                let semantics = &self.base.semantics;
-                for name in &names {
-                    for importer in semantics.importers_of(name) {
-                        if within(&importer, directory) {
-                            placed.referring.extend(ProjectPath::new(importer).ok());
-                        }
-                    }
-                }
-                self.widen_unresolved(directory, &added, placed);
-            }
-        }
-    }
-
     /// An added, deleted or renamed source file: the files below the module it is, the
     /// files that declare it, and the files whose references named nothing.
-    fn widen_module(
-        &self,
-        path: &ProjectPath,
-        in_base: bool,
-        root: Option<RootKind>,
-        placed: &mut Widened,
-    ) {
-        let package = self.package_directory(path);
-        if root == Some(RootKind::PythonInit) {
-            self.widen_package(directory(path.as_str()), placed);
-            return;
-        }
+    fn widen_module(&self, path: &ProjectPath, in_base: bool, placed: &mut Widened) {
         let semantics = &self.base.semantics;
         if in_base {
             for module in semantics.module_subtree(path.as_str()) {
                 placed.moved.extend(ProjectPath::new(module).ok());
             }
             for declaring in semantics.declared_by(path.as_str()) {
-                if ManifestKind::of(file_name(declaring)).is_none() {
+                if !is_manifest(file_name(declaring)) {
                     placed.referring.extend(ProjectPath::new(declaring).ok());
                 }
             }
@@ -928,11 +345,7 @@ impl<'tree> Structure<'tree> {
                 placed.referring.insert(parent);
             }
         }
-        self.widen_unresolved(
-            &package,
-            &BTreeSet::from([module_name(path.as_str())]),
-            placed,
-        );
+        placed.name(self.package_directory(path), &module_name(path.as_str()));
     }
 
     /// The module a `mod` line adds, removes or renames in `path`, as its container, its name
@@ -971,11 +384,7 @@ impl<'tree> Structure<'tree> {
             }
         }
         self.widen_below(&joined(&nested, module), placed);
-        self.widen_unresolved(
-            &self.package_directory(path),
-            &BTreeSet::from([module.to_owned()]),
-            placed,
-        );
+        placed.name(self.package_directory(path), module);
     }
 
     /// The path as a file of the tree or of the base.
@@ -1003,42 +412,39 @@ impl<'tree> Structure<'tree> {
 
     /// Every file of the tree below `directory`.
     fn widen_below(&self, directory: &str, placed: &mut Widened) {
-        placed.moved.extend(
-            self.tree
-                .sources()
-                .filter(|path| within(path.as_str(), directory))
-                .cloned(),
-        );
+        let prefix = joined(directory, "");
+        let below = self.tree.sources_below(&prefix);
+        placed.moved.extend(below.cloned());
     }
 
-    fn widen_package(&self, directory: &str, placed: &mut Widened) {
-        self.widen_below(directory, placed);
-    }
-
-    /// The files of the base below `directory` that state a reference with no target and
-    /// name one of `names` in their text.
-    fn widen_unresolved(&self, directory: &str, names: &BTreeSet<String>, placed: &mut Widened) {
-        if names.is_empty() {
+    /// The files of the base that state a reference with no target and name in their text a
+    /// module that came or went in a package above them. Each file is read once, whatever
+    /// number of files changed: by the threads of the pool this runs on, or by this one.
+    fn widen_unresolved(&self, placed: &mut Widened) {
+        let modules = std::mem::take(&mut placed.named);
+        if modules.is_empty() {
             return;
         }
-        let names = names
-            .iter()
-            .flat_map(|name| [name.clone(), name.replace('-', "_")])
-            .collect::<BTreeSet<_>>();
-        for path in self.base.semantics.files_with_unresolved_uses() {
-            if !within(path, directory) {
-                continue;
-            }
-            let Ok(path) = ProjectPath::new(path) else {
-                continue;
-            };
-            let mentioned = self
-                .base
-                .text(&path)
-                .is_some_and(|text| names.iter().any(|name| text.contains(name.as_str())));
-            if mentioned {
-                placed.referring.insert(path);
-            }
+        let base = self.base;
+        let mentioning = |path: &str| {
+            let mut names = directories(path)
+                .filter_map(|directory| modules.get(directory))
+                .flatten()
+                .peekable();
+            names.peek()?;
+            let path = ProjectPath::new(path).ok()?;
+            let text = base.text(&path)?;
+            names
+                .any(|name| text.contains(name.as_str()))
+                .then_some(path)
+        };
+        let unresolved = base.semantics.files_with_unresolved_uses();
+        if rayon::current_thread_index().is_some() {
+            let unresolved = unresolved.collect::<Vec<_>>();
+            let found = unresolved.par_iter().filter_map(|path| mentioning(path));
+            placed.referring.extend(found.collect::<Vec<_>>());
+        } else {
+            placed.referring.extend(unresolved.filter_map(mentioning));
         }
     }
 
@@ -1076,188 +482,6 @@ impl<'tree> Structure<'tree> {
 mod tests {
     use super::*;
 
-    const CARGO_BEFORE: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1\"\nlocal = { path = \"../local\", version = \"=0.1.0\" }\n";
-
-    fn set(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    }
-
-    fn cargo(after: &str) -> ManifestChange {
-        ManifestKind::Cargo.change(Some(CARGO_BEFORE), Some(after))
-    }
-
-    #[test]
-    fn a_version_edit_changes_no_structure() {
-        let after = CARGO_BEFORE
-            .replace("0.1.0\"\n[dep", "0.2.0\"\ndescription = \"x\"\n[dep")
-            .replace("serde = \"1\"", "serde = \"2\"")
-            .replace("=0.1.0", "=0.2.0");
-        assert_eq!(cargo(&after), ManifestChange::Unchanged);
-    }
-
-    #[test]
-    fn an_added_dependency_names_only_itself() {
-        let after = format!("{CARGO_BEFORE}tokio = \"1\"\n");
-        assert_eq!(
-            cargo(&after),
-            ManifestChange::Dependencies {
-                names: set(&["tokio"]),
-                added: set(&["tokio"]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_removed_dependency_names_only_itself() {
-        let after = CARGO_BEFORE.replace("serde = \"1\"\n", "");
-        assert_eq!(
-            cargo(&after),
-            ManifestChange::Dependencies {
-                names: set(&["serde"]),
-                added: set(&[]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_feature_or_target_edit_changes_the_package() {
-        assert_eq!(
-            cargo(&format!("{CARGO_BEFORE}[features]\nextra = []\n")),
-            ManifestChange::Package
-        );
-        assert_eq!(
-            cargo(&format!("{CARGO_BEFORE}[[bin]]\nname = \"tool\"\n")),
-            ManifestChange::Package
-        );
-    }
-
-    #[test]
-    fn a_package_json_dependency_edit_names_the_dependency() {
-        let before = "{\"name\":\"a\",\"version\":\"1.0.0\",\"dependencies\":{\"left\":\"1\"}}";
-        let after = "{\"name\":\"a\",\"version\":\"2.0.0\",\"dependencies\":{\"left\":\"1\",\"right\":\"1\"}}";
-        assert_eq!(
-            ManifestKind::PackageJson.change(Some(before), Some(after)),
-            ManifestChange::Dependencies {
-                names: set(&["right"]),
-                added: set(&["right"]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_pyproject_version_edit_changes_no_structure() {
-        let before = "[project]\nname = \"a\"\nversion = \"1\"\ndependencies = [\"requests>=2\"]\n";
-        let after = "[project]\nname = \"a\"\nversion = \"2\"\ndependencies = [\"requests>=3\"]\n";
-        assert_eq!(
-            ManifestKind::Pyproject.change(Some(before), Some(after)),
-            ManifestChange::Unchanged
-        );
-    }
-
-    #[test]
-    fn a_tsconfig_edit_changes_the_package() {
-        let before = "{ // comment\n \"compilerOptions\": {\"strict\": true} }";
-        let after = "{ \"compilerOptions\": {\"strict\": false} }";
-        assert_eq!(
-            ManifestKind::TsConfig.change(Some(before), Some(after)),
-            ManifestChange::Package
-        );
-        assert_eq!(
-            ManifestKind::TsConfig.change(
-                Some(before),
-                Some("{\"compilerOptions\":{\"strict\":true}}")
-            ),
-            ManifestChange::Unchanged
-        );
-    }
-
-    #[test]
-    fn a_renamed_dependency_alias_names_the_alias_and_the_package() {
-        let before = "[package]\nname = \"sample\"\n[dependencies]\nold = { package = \"dependency\", path = \"../dependency\" }\n";
-        let after = before.replace("old =", "new =");
-        assert_eq!(
-            ManifestKind::Cargo.change(Some(before), Some(&after)),
-            ManifestChange::Dependencies {
-                names: set(&["dependency", "new", "old"]),
-                added: set(&["dependency", "new"]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_workspace_dependency_added_names_no_unresolved_file() {
-        let before = "[workspace]\nmembers = []\n";
-        let after = format!("{before}[workspace.dependencies]\nserde = \"1\"\n");
-        assert_eq!(
-            ManifestKind::Cargo.change(Some(before), Some(&after)),
-            ManifestChange::Dependencies {
-                names: set(&["serde"]),
-                added: set(&[]),
-            }
-        );
-    }
-
-    #[test]
-    fn a_gradle_version_or_comment_edit_changes_no_structure() {
-        let before = "version = '1.0'\ndescription 'a'\ndependencies {\n  implementation 'com.example:lib:1.0'\n}\n";
-        let after = "version = '2.0' // bumped\ndescription 'b'\ndependencies {\n  implementation(\"com.example:lib:2.0\")\n}\n";
-        assert_eq!(
-            ManifestKind::Gradle.change(Some(before), Some(after)),
-            ManifestChange::Unchanged
-        );
-    }
-
-    #[test]
-    fn a_gradle_dependency_edit_names_the_dependency_and_a_plugin_edit_the_package() {
-        let before =
-            "plugins { id 'java' }\ndependencies {\n  implementation 'com.example:lib:1.0'\n}\n";
-        let added = before.replace("1.0'\n}", "1.0'\n  api 'org.other:tool:3'\n}");
-        assert_eq!(
-            ManifestKind::Gradle.change(Some(before), Some(&added)),
-            ManifestChange::Dependencies {
-                names: set(&["org.other", "org.other:tool", "tool"]),
-                added: set(&["org.other", "org.other:tool", "tool"]),
-            }
-        );
-        assert_eq!(
-            ManifestKind::Gradle.change(Some(before), Some(&before.replace("'java'", "'war'"))),
-            ManifestChange::Package
-        );
-    }
-
-    #[test]
-    fn a_pom_version_edit_changes_no_structure_and_a_dependency_edit_names_it() {
-        let dependency = |version: &str| {
-            format!(
-                "<dependency><groupId>g</groupId><artifactId>a</artifactId><version>{version}</version></dependency>"
-            )
-        };
-        let pom = |version: &str, dependencies: &str| {
-            format!(
-                "<project><version>{version}</version><dependencies>{dependencies}</dependencies></project>"
-            )
-        };
-        assert_eq!(
-            ManifestKind::Pom.change(
-                Some(&pom("1", &dependency("1"))),
-                Some(&pom("2", &dependency("2")))
-            ),
-            ManifestChange::Unchanged
-        );
-        let both = format!(
-            "{}{}",
-            dependency("1"),
-            dependency("1").replace("<artifactId>a", "<artifactId>b")
-        );
-        assert_eq!(
-            ManifestKind::Pom.change(Some(&pom("1", &dependency("1"))), Some(&pom("1", &both))),
-            ManifestChange::Dependencies {
-                names: set(&["b", "g", "g:b"]),
-                added: set(&["b", "g", "g:b"]),
-            }
-        );
-    }
-
     #[test]
     fn a_path_resolves_from_the_declaring_directory() {
         assert_eq!(
@@ -1266,5 +490,185 @@ mod tests {
         );
         assert_eq!(resolved("src/a", "../x.rs").as_deref(), Some("src/x.rs"));
         assert_eq!(resolved("", "../x.rs"), None);
+    }
+
+    /// Three packages, one of them inside another. A file calls what no file declares yet.
+    const BASE: &[(&str, &str)] = &[
+        (
+            "alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "alpha/src/lib.rs",
+            "pub mod dashed;\npub mod gone;\npub mod plain;\npub mod user;\n",
+        ),
+        ("alpha/src/gone.rs", "pub fn value() {}\n"),
+        (
+            "alpha/src/user.rs",
+            "pub fn user() {\n    crate::late::value();\n}\n",
+        ),
+        (
+            "alpha/src/plain.rs",
+            "pub fn plain() {\n    gone_by();\n    crate::early::value();\n}\n",
+        ),
+        (
+            "alpha/src/dashed.rs",
+            "pub fn dashed() {\n    crate::two_words::value();\n}\n",
+        ),
+        ("alpha/src/deep/inner.rs", "pub fn held() {}\n"),
+        ("alpha/src/deeper.rs", "pub fn beside() {}\n"),
+        (
+            "alpha/nested/Cargo.toml",
+            "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "alpha/nested/src/lib.rs",
+            "pub fn nested() {\n    crate::late::value();\n    crate::early::value();\n}\n",
+        ),
+        (
+            "beta/Cargo.toml",
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "beta/src/lib.rs",
+            "pub fn beta() {\n    crate::late::value();\n    crate::early::value();\n}\n",
+        ),
+    ];
+
+    /// What the tree holds beside the files of [`BASE`], or in place of one.
+    const DELTA: &[(&str, &str)] = &[
+        (
+            "alpha/src/lib.rs",
+            "pub mod dashed;\npub mod deep;\npub mod late;\npub mod plain;\npub mod user;\n",
+        ),
+        ("alpha/src/deep.rs", "pub mod inner;\n"),
+        ("alpha/src/late.rs", "pub fn value() {}\n"),
+        (
+            "alpha/web/two-words.ts",
+            "export function value(): void {}\n",
+        ),
+        ("alpha/nested/src/early.rs", "pub fn value() {}\n"),
+    ];
+
+    const REMOVED: &str = "alpha/src/gone.rs";
+
+    /// The files of `files` indexed as one whole tree.
+    fn indexed<'a>(files: impl Iterator<Item = &'a (&'a str, &'a str)>) -> WorkspaceIndex {
+        let root = tempfile::tempdir().expect("root");
+        for (name, source) in files {
+            let file = root.path().join(name);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("directory");
+            std::fs::write(file, source).expect("file");
+        }
+        WorkspaceIndex::build(
+            root.path(),
+            crate::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &rift_core::TextFileInclusion::default(),
+        )
+        .expect("the tree must index")
+    }
+
+    fn paths(names: &[&str]) -> BTreeSet<ProjectPath> {
+        names
+            .iter()
+            .map(|name| ProjectPath::new(*name).expect("project path"))
+            .collect()
+    }
+
+    /// A delta widens to what its files widen to one by one, on a pool and off it.
+    #[test]
+    fn a_delta_widens_to_what_each_of_its_files_does() {
+        let base = indexed(BASE.iter());
+        let kept = BASE
+            .iter()
+            .filter(|(name, _)| *name != REMOVED && !DELTA.iter().any(|(added, _)| added == name));
+        let tree = indexed(kept.chain(DELTA));
+        let calling = base.semantics.files_with_unresolved_uses();
+        let calling = calling.collect::<BTreeSet<_>>();
+        for path in [
+            "alpha/nested/src/lib.rs",
+            "alpha/src/dashed.rs",
+            "alpha/src/plain.rs",
+            "alpha/src/user.rs",
+            "beta/src/lib.rs",
+        ] {
+            assert!(calling.contains(path), "{path} calls what no file declares");
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build();
+        let pool = pool.expect("pool");
+
+        let (lib, nested) = ("alpha/src/lib.rs", "alpha/nested/src/lib.rs");
+        let (inner, late) = ("alpha/src/deep/inner.rs", "alpha/src/late.rs");
+        let (user, plain, dashed) = (
+            "alpha/src/user.rs",
+            "alpha/src/plain.rs",
+            "alpha/src/dashed.rs",
+        );
+        let (deep, early) = ("alpha/src/deep.rs", "alpha/nested/src/early.rs");
+        let words = "alpha/web/two-words.ts";
+        // The changed files, the ones they move and the ones that refer to them.
+        let cases: &[(&[&str], &[&str], &[&str])] = &[
+            (&[], &[], &[]),
+            (&[REMOVED], &[REMOVED], &[lib, plain]),
+            (&[deep], &[inner], &[lib]),
+            (&[late], &[], &[lib, nested, user]),
+            (&[early], &[], &[nested]),
+            (&[words], &[], &[dashed]),
+            (
+                &[REMOVED, deep, late, early, words],
+                &[REMOVED, inner],
+                &[dashed, lib, nested, plain, user],
+            ),
+            (
+                &[lib, REMOVED, deep, late],
+                &[REMOVED, deep, inner, late],
+                &[lib, nested, plain, user],
+            ),
+        ];
+        for (changed, moved, referring) in cases {
+            let changed = paths(changed);
+            let mut apart = Widened::default();
+            for path in &changed {
+                let alone = BTreeSet::from([path.clone()]);
+                let alone = Structure::new(&tree, &base).placed(&alone);
+                apart.moved.extend(alone.moved);
+                apart.referring.extend(alone.referring);
+                apart.roots.extend(alone.roots);
+            }
+            let together = || Structure::new(&tree, &base).placed(&changed);
+            for placed in [together(), pool.install(together)] {
+                assert_eq!(placed.moved, paths(moved), "{changed:?}");
+                assert_eq!(placed.referring, paths(referring), "{changed:?}");
+                assert_eq!(placed.moved, apart.moved, "{changed:?}");
+                assert_eq!(placed.referring, apart.referring, "{changed:?}");
+                assert_eq!(placed.roots, apart.roots, "{changed:?}");
+            }
+            let alone = Structure::new(&tree, &base).moved(&changed);
+            assert_eq!(alone, apart.moved, "{changed:?}");
+        }
+    }
+
+    /// The files below a folder are those of both layers of an overlay, less the ones it
+    /// shadows, and none of a folder whose name only starts the same.
+    #[test]
+    fn the_files_below_a_folder_are_those_the_overlay_answers_for() {
+        let base = indexed(BASE.iter());
+        let delta = indexed([("alpha/src/deep/new.rs", "pub fn new() {}\n")].iter());
+        let base = crate::WorkspaceBase::new(None, std::sync::Arc::new(base));
+        let overlay = delta.over(base, paths(&[REMOVED]));
+        for (prefix, expected) in [
+            ("", overlay.files.keys().cloned().collect()),
+            (
+                "alpha/src/deep/",
+                paths(&["alpha/src/deep/inner.rs", "alpha/src/deep/new.rs"]),
+            ),
+            ("alpha/src/gone.rs", BTreeSet::new()),
+            ("gamma/", BTreeSet::new()),
+        ] {
+            let below = overlay.sources_below(prefix).cloned();
+            let below = below.collect::<BTreeSet<_>>();
+            assert_eq!(below, expected, "{prefix}");
+        }
     }
 }

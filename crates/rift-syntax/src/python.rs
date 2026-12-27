@@ -57,6 +57,8 @@ pub use text::{
 };
 mod variable_scopes;
 
+pub(crate) use overload::OverloadNames;
+
 pub(crate) use assignment_expressions::{
     KIND as ASSIGNMENT_EXPRESSION_BINDING_KIND, direct_owner as direct_assignment_expression_owner,
 };
@@ -108,6 +110,17 @@ const READING_KINDS: [PythonNodeKind; 6] = [
     PythonNodeKind::IfStatement,
     PythonNodeKind::ListSplat,
     PythonNodeKind::NotOperator,
+    PythonNodeKind::ReturnStatement,
+];
+/// Syntax elements the grammar writes without a suite below them. A lambda's body is one
+/// expression, so no expression holds a suite.
+const SUITELESS_KINDS: [PythonNodeKind; 7] = [
+    PythonNodeKind::BooleanOperator,
+    PythonNodeKind::Call,
+    PythonNodeKind::ComparisonOperator,
+    PythonNodeKind::Decorator,
+    PythonNodeKind::ExpressionStatement,
+    PythonNodeKind::Parameters,
     PythonNodeKind::ReturnStatement,
 ];
 /// Grammar field holding a call's callee.
@@ -254,6 +267,7 @@ struct PythonKinds {
     sequence_kinds: Vec<u16>,
     loop_kinds: Vec<u16>,
     reading_kinds: Vec<u16>,
+    suiteless_kinds: Vec<u16>,
     argument_list: u16,
     function_field: NonZeroU16,
     operator: NonZeroU16,
@@ -354,6 +368,9 @@ impl PythonKinds {
                 .map(|kind| kind_id(language, kind.as_str()))
                 .to_vec(),
             reading_kinds: READING_KINDS
+                .map(|kind| kind_id(language, kind.as_str()))
+                .to_vec(),
+            suiteless_kinds: SUITELESS_KINDS
                 .map(|kind| kind_id(language, kind.as_str()))
                 .to_vec(),
             argument_list: kind_id(language, PythonNodeKind::ArgumentList.as_str()),
@@ -1179,29 +1196,37 @@ impl PythonRules {
         Ok(())
     }
 
-    /// Reads every accepted syntax element and statement list once.
+    /// Reads every statement list once.
     fn attribute_docs(&self, root: Node<'_>, text: &str) -> Result<AttributeDocs, RiftError> {
         let mut documented = BTreeMap::new();
         let mut cursor = root.walk();
-        'walk: loop {
+        loop {
             let syntax_element = cursor.node();
             if [self.kinds.module, self.kinds.block].contains(&syntax_element.kind_id()) {
                 self.attribute_block_docs(syntax_element, text, &mut documented)?;
             }
-            if cursor.goto_first_child() {
-                continue;
-            }
-            loop {
-                if cursor.goto_next_sibling() {
-                    continue 'walk;
-                }
-                if !cursor.goto_parent() {
-                    break 'walk;
-                }
+            if !next_around_suites(self.kinds, &mut cursor) {
+                return Ok(documented);
             }
         }
-        Ok(documented)
     }
+}
+
+/// Moves `cursor` to the next syntax element in source order and answers whether there is one.
+/// The parts of an element that holds no suite are passed over. With a syntax error in it, an
+/// element can hold anything and is entered.
+fn next_around_suites(kinds: &PythonKinds, cursor: &mut tree_sitter::TreeCursor<'_>) -> bool {
+    let syntax_element = cursor.node();
+    let suiteless = kinds.suiteless_kinds.contains(&syntax_element.kind_id());
+    if (!suiteless || syntax_element.has_error()) && cursor.goto_first_child() {
+        return true;
+    }
+    while !cursor.goto_next_sibling() {
+        if !cursor.goto_parent() {
+            return false;
+        }
+    }
+    true
 }
 
 impl GrammarRules for PythonRules {
@@ -1400,6 +1425,26 @@ impl GrammarRules for PythonRules {
     fn qualification_separator(&self) -> &'static str {
         SCOPE_QUALIFICATION_SEPARATOR
     }
+
+    fn walk_context(&self) -> Option<extract::WalkContext> {
+        Some(extract::WalkContext::Python(self.overloads.names()))
+    }
+
+    /// Documentation and overload families, which join statements, are read after the walk.
+    fn closes_block(&self, _statement: Node<'_>) -> bool {
+        true
+    }
+
+    fn member_context(
+        &self,
+        owner: Node<'_>,
+        body: Node<'_>,
+        _text: &str,
+    ) -> Option<extract::MemberContext> {
+        let class = owner.kind_id() == self.kinds.class
+            && owner.child_by_field_id(self.kinds.body.get()) == Some(body);
+        class.then(extract::MemberContext::default)
+    }
 }
 
 /// Bounded Tree-sitter Python fact provider.
@@ -1445,11 +1490,11 @@ impl PythonSyntaxProvider {
         &self,
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
-        held: Option<&mut crate::HeldTree>,
+        mut held: Option<&mut crate::HeldTree>,
     ) -> Result<SyntaxDocument, RiftError> {
         limits.admit_source(source)?;
         let mut parser = python_parser()?;
-        let tree = crate::held_tree::parse(&mut parser, source.text, held)
+        let tree = crate::held_tree::parse(&mut parser, source.text, held.as_deref_mut())
             .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
         let mut rules = PythonRules {
             kinds: python_kinds(),
@@ -1466,15 +1511,16 @@ impl PythonSyntaxProvider {
             assigned_docs: BTreeMap::new(),
         };
         rules.assigned_docs = assigned_docs(&rules, tree.root_node(), source.text)?;
-        let mut capture = crate::static_analysis::Capture::for_edge_python(source.text);
-        let (syntax_elements, mut symbols, mut export_bindings) = extract::extract_with_capture(
-            tree.root_node(),
+        let walk = extract::Walk {
+            root: tree.root_node(),
             source,
             limits,
-            &self.language,
-            &rules,
-            Some(&mut capture),
-        )?;
+            language: &self.language,
+            rules: &rules,
+        };
+        let capture = || crate::static_analysis::Capture::for_edge_python(source.text);
+        let ((syntax_elements, mut symbols, mut export_bindings), capture, _) =
+            extract::extract_held(walk, capture, held)?;
         if let Some(module) = symbols
             .first_mut()
             .filter(|symbol| symbol.kind == MODULE_KIND)
@@ -1522,7 +1568,8 @@ impl PythonSyntaxProvider {
         .with_export_bindings(export_bindings)
         .with_source_witness(source)
         .with_static_facts(Some(static_facts))
-        .with_syntax_limits(limits))
+        .with_syntax_limits(limits)
+        .with_invalid_declarations(tree.root_node(), source, limits))
     }
 }
 

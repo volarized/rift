@@ -15,6 +15,17 @@ use rift_core::{ContributionKey, IndexRevision, ProviderRevision, SymbolRecord};
 /// Added layers a carried layout reads before a fold copies their survivors into one.
 const LAYERS_MAX: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    /// How many records this thread read from any layout.
+    pub(super) static RECORDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_read(records: usize) {
+    RECORDS_READ.set(RECORDS_READ.get() + records);
+}
+
 #[derive(Debug)]
 pub(super) enum Records {
     Dense(Arc<Vec<SymbolRecord>>),
@@ -150,6 +161,8 @@ impl Records {
 
     /// Local keys on this internal record can name a previous provider revision.
     pub(super) fn template(&self, position: usize) -> Option<&SymbolRecord> {
+        #[cfg(test)]
+        count_read(1);
         match self {
             Self::Dense(rows) => rows.get(position),
             Self::Carried(set) => set.template(position),
@@ -157,6 +170,8 @@ impl Records {
     }
 
     pub(super) fn at(&self, position: usize) -> Option<Cow<'_, SymbolRecord>> {
+        #[cfg(test)]
+        count_read(1);
         match self {
             Self::Dense(rows) => rows.get(position).map(Cow::Borrowed),
             Self::Carried(set) => {
@@ -199,6 +214,8 @@ impl Records {
     }
 
     pub(super) fn as_slice(&self) -> &[SymbolRecord] {
+        #[cfg(test)]
+        count_read(self.len());
         match self {
             Self::Dense(rows) => rows,
             Self::Carried(set) => set.materialized.get_or_init(|| set.current()),

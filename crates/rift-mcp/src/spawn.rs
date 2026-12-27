@@ -114,6 +114,18 @@ pub fn spawn_detached_server(root: &Path) -> Result<SpawnedServer, io::Error> {
     spawn_with_stderr_file(detached_command(root)?, root)
 }
 
+/// [`spawn_detached_server`] for a server that replaces this process on its own decision: the
+/// new server ends again when a stop was asked meanwhile.
+///
+/// # Errors
+///
+/// The failures of [`spawn_detached_server`].
+pub fn spawn_replacement_server(root: &Path) -> Result<SpawnedServer, io::Error> {
+    let mut command = detached_command(root)?;
+    command.arg("--replacement");
+    spawn_with_stderr_file(command, root)
+}
+
 /// Launches a one-shot index sync through the same platform process adapter as the server.
 pub(crate) fn spawn_detached_index(
     root: &Path,
@@ -442,13 +454,32 @@ impl StartedServer for StartupCapture {
     }
 }
 
+/// A detached server that exited before it served.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitedServer {
+    /// Its process identifier.
+    pub pid: u32,
+    /// The failure it printed on its stderr before it exited; `None` when its stderr was
+    /// discarded or names none.
+    pub reported: Option<String>,
+}
+
+/// The failure an exited server printed on `stderr`: the text of its last `[error]` line,
+/// the form every failed command writes where stderr is no terminal.
+fn reported_failure(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("[error] "))
+        .map(str::to_owned)
+}
+
 impl StartedServer for SpawnedServer {
-    /// The exited child's pid.
-    type Failure = u32;
+    type Failure = ExitedServer;
 
     /// The child's exit status is the exit, and the tail of the stderr file
     /// this start truncated for it names the cause.
-    fn observed_exit(&mut self) -> Option<StartExit<u32>> {
+    fn observed_exit(&mut self) -> Option<StartExit<ExitedServer>> {
         let exit_code = match self.child.try_wait() {
             Ok(None) => return None,
             Ok(Some(status)) => status.code(),
@@ -456,7 +487,11 @@ impl StartedServer for SpawnedServer {
         };
         record_exit(Some(self.pid()), exit_code);
         let stderr = self.stderr.as_deref().map(stderr_tail).unwrap_or_default();
-        Some(StartExit::classified(stderr, self.pid()))
+        let exited = ExitedServer {
+            pid: self.pid(),
+            reported: reported_failure(&stderr),
+        };
+        Some(StartExit::classified(stderr, exited))
     }
 }
 
@@ -506,6 +541,9 @@ enum SpawnWatch<Spawned: StartedServer> {
     /// No spawned server is outstanding: none was spawned, the spawn could
     /// not launch, or the spawn count is spent.
     Idle,
+    /// Another start's server held the election when this start began, so nothing was
+    /// spawned yet.
+    Holder,
     /// The spawned server has not exited yet, as far as the poll saw.
     Running(Spawned),
     /// The spawned server exited; a later poll weighs how.
@@ -529,6 +567,16 @@ pub enum SpawnPollOutcome<Adopted, Failure> {
 }
 
 impl<Spawned: StartedServer> StartSpawns<Spawned> {
+    /// A start that waits for the server another start elected. The poll names an unheld
+    /// election when that server leaves before it serves.
+    #[must_use]
+    pub fn behind_holder() -> Self {
+        Self {
+            latest: SpawnWatch::Holder,
+            spawn_count: 0,
+        }
+    }
+
     /// Spawns one more server through `launch`, unless
     /// [`START_SPAWN_COUNT_MAX`] spawns already ran; a spent count spawns
     /// nothing, and the caller's poll waits out its window.
@@ -566,13 +614,13 @@ impl<Spawned: StartedServer> StartSpawns<Spawned> {
         self.spawn_count >= START_SPAWN_COUNT_MAX
     }
 
-    /// Whether this start can replace a child that lost the election.
+    /// Whether this start can replace a child that lost the election, or a holder that left.
     #[must_use]
     pub fn can_replace_lost_child(&self) -> bool {
         !self.is_spent()
             && matches!(
                 self.latest,
-                SpawnWatch::Exited(StartExit::LostElection { .. })
+                SpawnWatch::Holder | SpawnWatch::Exited(StartExit::LostElection { .. })
             )
     }
 
@@ -580,7 +628,7 @@ impl<Spawned: StartedServer> StartSpawns<Spawned> {
     pub fn running(&mut self) -> Option<&mut Spawned> {
         match &mut self.latest {
             SpawnWatch::Running(spawned) => Some(spawned),
-            SpawnWatch::Idle | SpawnWatch::Exited(_) => None,
+            SpawnWatch::Idle | SpawnWatch::Holder | SpawnWatch::Exited(_) => None,
         }
     }
 
@@ -608,6 +656,11 @@ impl<Spawned: StartedServer> StartSpawns<Spawned> {
                 };
                 SpawnPollOutcome::Waiting
             }
+            SpawnWatch::Holder if election_blocked => {
+                self.latest = SpawnWatch::Holder;
+                SpawnPollOutcome::Waiting
+            }
+            SpawnWatch::Holder => SpawnPollOutcome::ElectionUnheld,
             SpawnWatch::Exited(exit) if election_blocked => {
                 self.latest = SpawnWatch::Exited(exit);
                 SpawnPollOutcome::Waiting
@@ -1079,6 +1132,22 @@ mod tests {
         );
     }
 
+    /// A start that found another start's server waits for it, and spawns its own once that
+    /// server left without serving.
+    #[test]
+    fn spawn_poll_names_an_unheld_election_once_the_awaited_holder_left() {
+        let mut spawns = StartSpawns::<StartupCapture>::behind_holder();
+        assert!(spawns.can_replace_lost_child());
+        assert!(matches!(
+            spawns.poll::<u32>(None, true),
+            SpawnPollOutcome::Waiting
+        ));
+        assert!(matches!(
+            spawns.poll::<u32>(None, false),
+            SpawnPollOutcome::ElectionUnheld
+        ));
+    }
+
     /// Below the bound a spawn counts even when it cannot launch; at the bound
     /// nothing launches, and the poll waits out the window.
     #[test]
@@ -1174,10 +1243,17 @@ mod tests {
 
         let mut failed = run_detached_script(directory.path(), "echo bind failed >&2; exit 1")?;
         let pid = failed.pid();
-        assert!(
-            matches!(failed.observed_exit(), Some(StartExit::Failed(exited)) if exited == pid),
-            "any other exit fails with the child's pid"
-        );
+        let Some(StartExit::Failed(exited)) = failed.observed_exit() else {
+            panic!("any other exit fails");
+        };
+        assert_eq!((exited.pid, exited.reported), (pid, None));
+
+        let script = "printf '[error] port 6 is in use\\n\\n    code: failed\\n' >&2; exit 1";
+        let mut refused = run_detached_script(directory.path(), script)?;
+        let Some(StartExit::Failed(exited)) = refused.observed_exit() else {
+            panic!("a reported failure is no lost election");
+        };
+        assert_eq!(exited.reported.as_deref(), Some("port 6 is in use"));
         Ok(())
     }
 

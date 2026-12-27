@@ -192,7 +192,9 @@ pub fn selected_source_address(
         match revision.point() {
             RevisionPoint::Tree(_) => builder,
             RevisionPoint::Commit(commit) => builder.selector("revision", commit),
-            RevisionPoint::Release(..) | RevisionPoint::Reference(_) => return Err(invalid()),
+            RevisionPoint::Release(..) | RevisionPoint::Reference(_) | RevisionPoint::Staged => {
+                return Err(invalid());
+            }
         }
     } else {
         let SourceTarget::Path(path) = span.unit.target() else {

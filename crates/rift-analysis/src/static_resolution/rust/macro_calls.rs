@@ -210,14 +210,15 @@ impl<'source> Namespaces<'source> {
         let source = self.module(file, written.start, work)?;
         let mut path = source.get(..1)?.to_vec();
         path.extend(parts.into_iter().skip(1));
-        let reexport = self.imports.named.get(&path)?.as_ref()?;
+        let reexport = self.imports.at(&path)?.one()?;
         if !namespace_visible(source, &reexport.module, reexport.visibility.as_deref())
             || !self.module_path_visible(source, &reexport.module)
         {
             return None;
         }
         let exporting_file = self.source_files.get(reexport.file.as_str())?;
-        let original = exporting_file.use_parts(reexport.written, work)?;
+        let written = exporting_file.facts.rust_uses().get(reexport.place)?.range;
+        let original = exporting_file.use_parts(written, work)?;
         let [original] = original.as_slice() else {
             return None;
         };
@@ -225,7 +226,7 @@ impl<'source> Namespaces<'source> {
         if namespace != reexport.module.as_slice() || name != original {
             return None;
         }
-        self.textual_macro_import(exporting_file, reexport.written, original, work)
+        self.textual_macro_import(exporting_file, written, original, work)
     }
 
     fn textual_macro_import(
@@ -266,7 +267,7 @@ impl<'source> Namespaces<'source> {
         let target = self
             .stated(TableName::ExportedMacros, path.as_slice())
             .target()?;
-        let definition = self.source_files.get(target.file.path.as_str())?;
+        let definition = self.source_files.of(target)?;
         let defining_crate = self
             .module(definition, target.symbol.item_range.start, work)?
             .first()?;

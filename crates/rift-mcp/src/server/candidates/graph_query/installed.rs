@@ -1,8 +1,9 @@
 //! Engine targets named by admitted installed dependency sources.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rift_analysis::{PackageImportRoot, PackageImportRootOrigin};
 use rift_error::RiftError;
@@ -56,6 +57,61 @@ enum SourcePackage {
     Runtime(rift_protocol::read::RuntimeIdentity),
 }
 
+impl fmt::Display for SourcePackage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Installed(package) => write!(
+                formatter,
+                "{}/{}@{}",
+                package.manager, package.name, package.version
+            ),
+            Self::Runtime(runtime) => write!(formatter, "{}@{}", runtime.runtime, runtime.version),
+        }
+    }
+}
+
+/// The packages whose installed sources one publication could not analyze.
+///
+/// Every request of a publication captures installed sources again and meets the same
+/// refusal, so the first one of a package is logged and the later ones are not. The set
+/// holds at most one entry per installed package or runtime release.
+#[derive(Debug, Default)]
+pub(super) struct InstalledRefusals {
+    logged: Mutex<BTreeSet<SourcePackage>>,
+}
+
+impl InstalledRefusals {
+    /// Logs why no target in `file` is named, for the first refusal of `package`.
+    fn log(&self, package: &SourcePackage, file: &rift_core::ProjectPath, error: &RiftError) {
+        let first = self
+            .logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(package.clone());
+        if first {
+            rift_tracing::warn!(
+                component = "edges",
+                package = %package,
+                file = %file,
+                error.slug = error.slug().as_str(),
+                error = %error,
+                "installed package sources were refused, so engine targets in them stay unnamed"
+            );
+        }
+    }
+
+    /// The packages logged so far, as the log spells them.
+    #[cfg(test)]
+    pub(super) fn packages(&self) -> Vec<String> {
+        self.logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+}
+
 impl SourceSet {
     /// `None` for a target outside every exact release, which no capture places.
     fn of(callee: &PackageCallee) -> Option<Self> {
@@ -100,27 +156,31 @@ impl CapturedAnalysis {
 impl InstalledAnalyses {
     /// Places `callee` in its source set's analysis, capturing and analyzing that set only
     /// the first time a target of this walk lands in it. A set whose capture or analysis
-    /// failed names none of its targets.
+    /// failed names none of its targets, and `refusals` logs why once per package.
     pub(super) fn target(
         &mut self,
         callee: PackageCallee,
         roots: &CalleeRoots,
         tree: &Path,
         accepted: &rift_protocol::configuration::WorkspaceConfiguration,
+        refusals: &InstalledRefusals,
     ) -> Result<InstalledTarget, RiftError> {
         let Some(set) = SourceSet::of(&callee) else {
             return InstalledTarget::capture(callee, roots, tree, accepted);
         };
-        let captured = self
-            .analyses
-            .entry(set)
-            .or_insert_with(|| {
-                CapturedAnalysis::capture(&callee, roots, tree, accepted)
+        let captured = match self.analyses.entry(set) {
+            Entry::Occupied(held) => held.get().clone(),
+            Entry::Vacant(vacant) => {
+                let captured = CapturedAnalysis::capture(&callee, roots, tree, accepted)
+                    .inspect_err(|error| {
+                        refusals.log(&vacant.key().package, callee.path(), error);
+                    })
                     .ok()
-                    .map(Arc::new)
-            })
-            .clone()
-            .ok_or_else(coverage_failure)?;
+                    .map(Arc::new);
+                vacant.insert(captured).clone()
+            }
+        }
+        .ok_or_else(coverage_failure)?;
         InstalledTarget::select(callee, &captured)
     }
 }
@@ -199,6 +259,27 @@ impl InstalledTarget {
             && self.sources.same_capture(&other.sources)
     }
 
+    /// Whether a file this capture and the `later` one of the same installed package both hold
+    /// changed between them.
+    pub(super) fn changed_before(&self, later: &Self) -> bool {
+        self.same_origin(later) && self.sources.differs_in_a_file(&later.sources)
+    }
+
+    /// Logs that the installed files of this target, the first of `targets`, changed while a
+    /// query read them, for `reason`.
+    pub(super) fn log_changed(&self, targets: usize, reason: &dyn fmt::Display) {
+        let package = SourceSet::of(&self.callee).map(|set| set.package.to_string());
+        rift_tracing::warn!(
+            component = "edges",
+            package = package.as_deref().unwrap_or_default(),
+            file = %self.callee.path(),
+            targets,
+            reason = %reason,
+            "installed dependency files changed while a query read them, so it answers from \
+             what it read first"
+        );
+    }
+
     pub(super) fn verify(&self, roots: &CalleeRoots, tree: &Path) -> Result<(), RiftError> {
         self.sources.verify(&self.callee, roots, tree)
     }
@@ -222,7 +303,6 @@ impl InstalledTarget {
                 let range = &declaration.range;
                 let start = usize::try_from(range.start).map_err(|_| coverage_failure())?;
                 let end = usize::try_from(range.end).map_err(|_| coverage_failure())?;
-                let kind = declaration.kind.as_deref().ok_or_else(coverage_failure)?;
                 let source = if include_source {
                     Some(self.source.get(start..end).ok_or_else(coverage_failure)?)
                 } else {
@@ -231,6 +311,10 @@ impl InstalledTarget {
                 let location = SyntaxLocation {
                     unit: &self.unit,
                     range,
+                };
+                let Some(kind) = declaration.kind.as_deref() else {
+                    dataset.insert_contribution_excerpt(id, &revision, location, source)?;
+                    continue;
                 };
                 dataset.insert(GraphFact::SyntaxElement(SyntaxFact {
                     address: SyntaxAddress::Contribution {

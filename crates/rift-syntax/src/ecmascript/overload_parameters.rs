@@ -14,6 +14,9 @@ pub(super) fn capture(
     facts: &StaticFacts,
     root: Node<'_>,
 ) -> Vec<SyntaxSymbol> {
+    if parameters.is_empty() || facts.parameters().is_empty() {
+        return Vec::new();
+    }
     let mut declarations = BTreeMap::<&str, Vec<&SyntaxSymbol>>::new();
     for symbol in symbols {
         declarations

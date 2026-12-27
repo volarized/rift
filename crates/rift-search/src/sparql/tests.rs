@@ -59,6 +59,36 @@ fn search_service_context_defaults_and_overrides() -> Result<(), RiftError> {
     Ok(())
 }
 
+/// A service reads the project and the profile of the search argument unless its own context
+/// names others.
+#[test]
+fn search_service_context_reads_the_project_of_the_call() -> Result<(), RiftError> {
+    let call = "worktree=agent-b&project=api&profile=docs";
+    let call = rift_protocol::context::ReadContext::parse(call)?;
+    for (own, selected) in [
+        (
+            "worktree=agent-a",
+            "worktree=agent-a&project=api&profile=docs",
+        ),
+        (
+            "staged=true&profile=web",
+            "worktree=.&staged=true&project=api&profile=web",
+        ),
+        ("project=site", "worktree=.&project=site"),
+    ] {
+        let query = GraphQuery::parse(
+            &format!(
+                "SELECT ?symbol {{ SERVICE :search {{ ?hit :query 'load_config'; :context '{own}'; :symbol ?symbol }} }}"
+            ),
+            &GraphLimits::default(),
+        )?
+        .with_default_context(Some(&call));
+        let context = query.retrieval_requests()[0].context.as_ref();
+        assert_eq!(context.expect("service context").value(), selected, "{own}");
+    }
+    Ok(())
+}
+
 #[test]
 fn search_service_context_refuses_unknown_keys_like_tools() {
     let tool = rift_protocol::context::ReadContext::parse("unknown=main").expect_err("unknown key");
@@ -1085,14 +1115,14 @@ fn normalized_query_text_preserves_literals_and_normalizes_syntax() -> Result<()
         let first = GraphQuery::parse(text, &limits)?;
         let repeated = GraphQuery::parse(&format!("  {text}\n# page"), &limits)?;
         assert_eq!(
-            first.normalized_text(),
-            repeated.normalized_text(),
+            first.normalized_text()?,
+            repeated.normalized_text()?,
             "{text}"
         );
     }
     let first = GraphQuery::parse("SELECT ?v { VALUES ?v { 'a  b' } }", &limits)?;
     let changed = GraphQuery::parse("SELECT ?v { VALUES ?v { 'a b' } }", &limits)?;
-    assert_ne!(first.normalized_text(), changed.normalized_text());
+    assert_ne!(first.normalized_text()?, changed.normalized_text()?);
     Ok(())
 }
 
@@ -1117,6 +1147,168 @@ fn semantic_inventory_requests_engine_types_and_heritage() {
             };
             assert!(enabled, "{query}: {required:?}");
         }
+    }
+}
+
+/// A query reads the call uses alone while calls are its only edges and no pattern reaches a
+/// symbol by its class, which the ends of every edge have. The algebra around the patterns
+/// changes nothing about that.
+#[test]
+fn a_query_for_calls_alone_reads_no_other_kind_of_use() {
+    let limits = GraphLimits::default();
+    let calls: Option<&[EdgeKind]> = Some(&[EdgeKind::Calls]);
+    let alone = [
+        "SELECT ?a ?b { ?a :calls ?b } LIMIT 1000",
+        "SELECT ?a ?b { ?a :calls+ ?b }",
+        "SELECT ?a ?b { ?a ^:calls ?b }",
+        "SELECT ?n ?m { ?a :calls ?b ; :name ?n . ?b :name ?m }",
+        "SELECT ?a ?c { ?a :calls ?b OPTIONAL { ?b :calls ?c } }",
+        "SELECT ?a ?b { { ?a :calls ?b } UNION { ?b :calls ?a } }",
+        "SELECT ?a ?b { ?a :calls ?b { SELECT ?b { ?b :calls ?c } } }",
+        "SELECT ?a { ?a :calls ?b FILTER NOT EXISTS { ?b :calls ?c } }",
+        "SELECT ?b (COUNT(?a) AS ?n) { ?a :calls ?b } GROUP BY ?b",
+    ];
+    let every = [
+        "SELECT ?a ?b { ?a :references ?b }",
+        "SELECT ?a ?b { ?a :calls ?b . ?a :reads ?c }",
+        "SELECT ?a ?b { ?a :calls ?b . ?c :contains ?a }",
+        "SELECT ?a ?b { ?a :calls|:references ?b }",
+        "SELECT ?a ?b { ?a :contains/:calls ?b }",
+        "SELECT ?a ?c { ?a :calls ?b OPTIONAL { ?b :reads ?c } }",
+        "SELECT ?a ?b { { ?a :calls ?b } UNION { ?a :contains ?b } }",
+        "SELECT ?a ?b { ?a :calls ?b { SELECT ?a { ?a :writes ?c } } }",
+        "SELECT ?a ?b { ?a :calls ?b MINUS { ?a :imports ?b } }",
+        "SELECT ?a ?b { ?a :calls ?b FILTER NOT EXISTS { ?a :contains ?b } }",
+        "SELECT ?a ?b { ?a a :Symbol; :calls ?b }",
+        "SELECT ?a ?k { ?a a :Symbol; :kind ?k; :calls ?b }",
+        "SELECT ?a ?b { ?a :calls ?b OPTIONAL { ?b a :Symbol; :kind 'class' } }",
+        "SELECT ?a ?u { ?a :calls ?b . ?b :usages ?u }",
+        "SELECT ?a ?b { ?e a :Edge; :from ?a . ?a :calls ?b }",
+        "SELECT ?b ?d { ?use rdf:reifies <<( ?a :calls ?b )>>; :derivation ?d }",
+    ];
+    for (texts, expected) in [(&alone[..], calls), (&every[..], None)] {
+        for text in texts {
+            let query = GraphQuery::parse(text, &limits).expect("query parses");
+            let required = query.semantic_inventory().expect("inventory");
+            assert_eq!(required.edge_kinds(), expected, "{text}");
+        }
+    }
+    // A pattern whose facts can't be told selects no inventory to read a part of.
+    for text in [
+        "SELECT ?a ?p ?b { ?a :calls ?b . ?a ?p ?c }",
+        "SELECT ?a ?t { ?a :calls ?b . ?a a ?t }",
+        "SELECT ?a ?b { ?a :calls* ?b }",
+        "SELECT ?a ?b { ?a :calls? ?b }",
+        "SELECT ?a ?b { ?a :calls ?c . ?c !:references ?b }",
+        "SELECT ?a ?k { ?a :calls ?b; :kind ?k }",
+        "SELECT ?a ?b { GRAPH ?g { ?a :calls ?b } }",
+    ] {
+        let query = GraphQuery::parse(text, &limits).expect("query parses");
+        assert_eq!(query.semantic_inventory(), None, "{text}");
+    }
+}
+
+/// Under a package, the facts of one symbol and its outgoing edges come from the release. A
+/// list, an incoming edge, the local graph and the package names also read the project.
+#[test]
+fn a_query_under_a_package_reads_the_release_alone_from_one_symbol_outwards() {
+    let limits = GraphLimits::default();
+    for text in [
+        "SELECT ?s { SERVICE :search { ?h :query 'a'; :target 'symbol'; :symbol ?s } }".to_owned(),
+        format!("DESCRIBE <{PARSE}>"),
+        format!("SELECT ?name {{ <{PARSE}> :name ?name }}"),
+        format!("SELECT ?kind {{ ?part a :SyntaxElement; :of <{PARSE}>; :kind ?kind }}"),
+        format!("SELECT ?to {{ <{PARSE}> :calls ?to }}"),
+        format!("SELECT ?to {{ <{PARSE}> :calls+ ?to }}"),
+        format!("SELECT ?to {{ <{PARSE}> :contains/:calls ?to }}"),
+        format!("SELECT ?name {{ <{PARSE}> :calls ?to . ?to :name ?name }}"),
+    ] {
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        assert!(query.reads_release_alone(), "{text}");
+    }
+    for text in [
+        "SELECT ?symbol { ?symbol a :Symbol }".to_owned(),
+        "SELECT ?symbol { ?symbol :name 'parse' }".to_owned(),
+        "SELECT ?from ?to { ?from :calls ?to }".to_owned(),
+        "SELECT ?from ?to { ?from :calls+ ?to }".to_owned(),
+        "SELECT ?package { ?package a :Namespace }".to_owned(),
+        format!("SELECT ?from {{ ?from :calls <{PARSE}> }}"),
+        format!("SELECT ?from {{ <{PARSE}> ^:calls ?from }}"),
+        format!("SELECT ?to {{ <{PARSE}> :contains/^:calls ?to }}"),
+        format!("SELECT ?usage {{ <{PARSE}> :usages ?usage }}"),
+        format!("SELECT ?to {{ GRAPH <urn:rift:graph:local> {{ <{PARSE}> :calls ?to }} }}"),
+        format!("SELECT ?to {{ <{PARSE}> :calls ?to FILTER NOT EXISTS {{ ?to :calls ?next }} }}"),
+    ] {
+        let query = GraphQuery::parse(&text, &limits).expect("query parses");
+        assert!(!query.reads_release_alone(), "{text}");
+    }
+}
+
+#[test]
+fn constant_names_select_a_query_that_reads_no_other_symbol() {
+    let limits = GraphLimits::default();
+    for (text, expected) in [
+        (
+            "SELECT ?a { ?a :calls ?b . ?b :name 'load' }",
+            Some(vec!["load"]),
+        ),
+        (
+            "SELECT ?a { ?a a :Symbol; :name 'main'; :kind ?kind; :language ?language; :calls ?b OPTIONAL { ?b :references ?c . ?c :name 'load' } }",
+            Some(vec!["load", "main"]),
+        ),
+        (
+            "SELECT ?a { { ?a :calls ?b . ?b :name 'load' } UNION { ?a :extends ?b . ?a :name 'main' } MINUS { ?a :imports ?c; :name 'main' } FILTER (?a != ?b) } ORDER BY ?a LIMIT 2",
+            Some(vec!["load", "main"]),
+        ),
+        // The name belongs to another pattern than the edge.
+        (
+            "SELECT ?a { ?a :calls ?b OPTIONAL { ?b :references ?c; :name 'load' } }",
+            None,
+        ),
+        // The other end of an edge of a named symbol shows its facts, in both directions.
+        (
+            "SELECT ?n { ?a a :Symbol; :calls ?b; :name ?n; :kind ?k; :language ?l; :revision ?r . ?b :name 'load' }",
+            Some(vec!["load"]),
+        ),
+        (
+            "SELECT ?n { ?a :name 'main'; :calls ?b . ?b :name ?n }",
+            Some(vec!["main"]),
+        ),
+        // That end is reached in another pattern than the one that reads its name.
+        (
+            "SELECT ?n { ?a :calls ?b . ?b :name 'load' OPTIONAL { ?a :name ?n } }",
+            None,
+        ),
+        // One edge further.
+        (
+            "SELECT ?n { ?a :calls ?b . ?b :calls ?c; :name ?n . ?c :name 'load' }",
+            None,
+        ),
+        (
+            "SELECT ?a { ?a :calls ?b . ?b :name ?n FILTER (?n = 'load') }",
+            None,
+        ),
+        (
+            "SELECT ?c { ?a :name 'main'; :calls ?b . ?b :calls ?c }",
+            None,
+        ),
+        ("SELECT ?b { ?a :name 'main'; :calls+ ?b }", None),
+        ("SELECT ?u { ?a :name 'main'; :usages ?u }", None),
+        (
+            "SELECT ?a { ?a :calls ?b . ?b :name 'load' FILTER NOT EXISTS { ?a :references ?c . ?c :name 'main' } }",
+            None,
+        ),
+        (
+            "SELECT ?a FROM <urn:rift:graph:local> { ?a :calls ?b . ?b :name 'load' }",
+            None,
+        ),
+    ] {
+        let query = GraphQuery::parse(text, &limits).expect("query parses");
+        assert!(query.semantic_inventory().is_some(), "{text}");
+        let names = query
+            .constant_names()
+            .map(|names| names.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(names, expected, "{text}");
     }
 }
 

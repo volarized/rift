@@ -7,7 +7,7 @@ use spargebra::Query;
 use spargebra::algebra::{AggregateExpression, Expression, OrderExpression, QueryExpression};
 use spargebra::term::{TermPattern, TriplePattern};
 
-use super::{GraphQuery, SymbolSelection};
+use super::{GraphQuery, SymbolSelection, query_thread};
 
 impl GraphQuery {
     /// Serializes an exact syntax query for the selected project's local identity.
@@ -16,6 +16,10 @@ impl GraphQuery {
     ///
     /// Refuses unbound selections, explicit local datasets and expressions inspecting identity.
     pub fn dispatched_syntax(&self, local: &SymbolAddress) -> Result<String, RiftError> {
+        query_thread::run(None, || self.syntax_for(local))?
+    }
+
+    fn syntax_for(&self, local: &SymbolAddress) -> Result<String, RiftError> {
         let Some(SymbolSelection::Identified(seed)) = self
             .syntax_element_selection()
             .map(|selection| selection.symbols)
@@ -45,6 +49,10 @@ impl GraphQuery {
     ///
     /// Returns a query feature error when the expression has no provable adjacency seed.
     pub fn dispatched_adjacency(&self, local: &SymbolAddress) -> Result<String, RiftError> {
+        query_thread::run(None, || self.adjacency_for(local))?
+    }
+
+    fn adjacency_for(&self, local: &SymbolAddress) -> Result<String, RiftError> {
         let selected = self.adjacency_selection().ok_or_else(dispatch_failure)?;
         let replacement = NamedNode::new(local.as_str().to_owned()).map_err(|error| {
             errors::search::query_syntax_invalid()

@@ -174,11 +174,14 @@ impl RiftMcp {
     /// Acquires the calls, references and usages a whole-inventory query reads.
     ///
     /// Published occurrence records supply static facts. Configured engines read every
-    /// established declaration in file groups under the shared request deadline.
+    /// established declaration in file groups under the shared request deadline. Without an
+    /// engine, a query that selects all its facts by constant `names` reads the captured facts
+    /// of the symbols that carry them and of the other ends of their edges, and no others.
     pub(in crate::server::candidates::graph_query) async fn acquire_semantic_inventory(
         &self,
         resolved: &ResolvedWorkspace,
         required: rift_search::sparql::SemanticInventory,
+        names: Option<&BTreeSet<String>>,
         deadline: RequestDeadline,
     ) -> Result<AcquiredAdjacency, RiftError> {
         let reads = &resolved.published.reads;
@@ -196,6 +199,10 @@ impl RiftMcp {
             || required.adjacency.heritage.implements
             || required.occurrences.is_some();
         if (!reads.uses_edge_engines(&engines) && !full_adjacency) || !resolved_adjacency {
+            if let Some(names) = names {
+                self.acquire_named_facts(reads, names, &mut acquired)
+                    .await?;
+            }
             return Ok(acquired);
         }
         let references = required.adjacency.references || required.occurrences.is_some();
@@ -249,12 +256,24 @@ impl RiftMcp {
             || required.adjacency.references)
             .then_some(required);
         if acquired.captured_inventory.is_some() {
-            let records = super::captured_records(reads)?;
+            let capture = Arc::clone(reads);
+            let (records, owners) = self
+                .lanes
+                .run_graph_query("captured occurrence inventory", move |cancellation| {
+                    let records = super::captured_records(&capture, required, &|| {
+                        cancellation.is_cancelled()
+                    })?;
+                    let owners = capture.external_target_owners_of(&records);
+                    Ok((records, owners))
+                })
+                .await?;
+            let records = Arc::new(records);
+            acquired.captured_records = Some(Arc::clone(&records));
             acquired.standard_targets = self
                 .name_standard_targets(
                     resolved,
-                    &records,
-                    &reads.external_target_owners(),
+                    records.iter(),
+                    &owners,
                     &mut acquired.publication,
                     deadline.graph_walk_end(resolved.capture_elapsed),
                 )
@@ -262,6 +281,30 @@ impl RiftMcp {
             acquired.warn_of_standard_deadline();
         }
         Ok(acquired)
+    }
+
+    /// Reads the captured facts at the symbols that carry one of `names`, when they decide
+    /// alone what the query answers. `acquired` otherwise projects the whole inventory.
+    async fn acquire_named_facts(
+        &self,
+        reads: &Arc<rift_server::ReadService>,
+        names: &BTreeSet<String>,
+        acquired: &mut AcquiredAdjacency,
+    ) -> Result<(), RiftError> {
+        let capture = Arc::clone(reads);
+        let names = names.clone();
+        let facts = self
+            .lanes
+            .read
+            .run("named graph facts", move || capture.named_facts(&names))
+            .await?;
+        if let Some(facts) = facts {
+            let mut symbols = facts.symbols;
+            symbols.extend(facts.ends);
+            acquired.named_symbols = Some(symbols);
+            acquired.captured_records = Some(Arc::new(facts.records));
+        }
+        Ok(())
     }
 
     /// Acquires and validates inventory before the request's readiness deadline.
@@ -306,13 +349,7 @@ impl RiftMcp {
         let read = self
             .read_engine_inventory(resolved, engines, inventory, end)
             .await?;
-        if !self
-            .engine_tree_matches(&resolved.published)
-            .await
-            .map_err(|_| coverage_failure())?
-        {
-            return Err(coverage_failure());
-        }
+        self.accept_unmoved_tree(resolved).await?;
         let read = Arc::new(read);
         cache.remember(inventory.facts, Arc::clone(&read), end);
         Ok(read)
@@ -329,10 +366,15 @@ impl RiftMcp {
         let seeds = inventory.seeds.to_vec();
         let capture = Arc::clone(&reads);
         let selection = inventory.facts;
+        // Each engine answer below is compared with the captured edges of its seeds.
+        let compared = seeds.len() > 1 && reads.uses_edge_engines(engines);
         let (files, mut read, sources) = self
             .lanes
             .read
             .run("engine inventory files", move || {
+                if compared {
+                    capture.edges()?;
+                }
                 let sources = if selection.references {
                     rift_server::DocumentSources::of(&capture)
                 } else {
