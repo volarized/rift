@@ -239,8 +239,9 @@ fn point_after(from: Point, text: &str) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SyntaxLimits, SyntaxProvider, SyntaxSource, registry};
+    use crate::{SyntaxDocument, SyntaxLimits, SyntaxProvider, SyntaxSource, registry};
     use rift_core::ProjectPath;
+    use std::ops::Range;
 
     /// Rounds of random edits per language. Each changes one declaration and then breaks the
     /// result in a few places.
@@ -272,6 +273,40 @@ mod tests {
         }
     }
 
+    /// What a text gives without a held tree. A test that comes back to a text keeps it.
+    struct Fresh {
+        text: String,
+        structure: String,
+        facts: SyntaxDocument,
+    }
+
+    impl Fresh {
+        fn of(provider: &dyn SyntaxProvider, path: &ProjectPath, text: &str) -> Self {
+            let whole = parser_of(provider).parse(text, None).expect("a parse");
+            let source = SyntaxSource {
+                path,
+                text,
+                identity: None,
+            };
+            Self {
+                text: text.to_owned(),
+                structure: whole.root_node().to_sexp(),
+                facts: provider
+                    .analyze(source, SyntaxLimits::DEFAULT)
+                    .expect("facts"),
+            }
+        }
+    }
+
+    fn parser_of(provider: &dyn SyntaxProvider) -> Parser {
+        let grammar = crate::SyntaxNames::new(provider.language())
+            .expect("a shipped language")
+            .grammar();
+        let mut parser = Parser::new();
+        parser.set_language(grammar).expect("a shipped grammar");
+        parser
+    }
+
     /// Analyzes `text` through `held` and checks the answer against a parse without it.
     /// Returns whether the held tree answered.
     fn analyzed_as_fresh(
@@ -280,36 +315,53 @@ mod tests {
         text: &str,
         held: &mut HeldTree,
     ) -> bool {
-        let source = SyntaxSource {
-            path,
-            text,
-            identity: None,
-        };
-        let grammar = crate::SyntaxNames::new(provider.language())
-            .expect("a shipped language")
-            .grammar();
-        let mut parser = Parser::new();
-        parser.set_language(grammar).expect("a shipped grammar");
+        analyzed_as(provider, path, &Fresh::of(provider, path, text), held)
+    }
+
+    /// The same for a text whose parse without a held tree is known.
+    fn analyzed_as(
+        provider: &dyn SyntaxProvider,
+        path: &ProjectPath,
+        fresh: &Fresh,
+        held: &mut HeldTree,
+    ) -> bool {
+        let text = fresh.text.as_str();
+        let mut parser = parser_of(provider);
         let edited = held
             .parsed
             .as_ref()
             .and_then(|parsed| parsed.reparse(&mut parser, text))
             .map(|(tree, _)| tree);
-        let whole = parser.parse(text, None).expect("a parse");
         if let Some(edited) = &edited {
             assert_eq!(
                 edited.root_node().to_sexp(),
-                whole.root_node().to_sexp(),
+                fresh.structure,
                 "{path:?}:\n{text}"
             );
         }
-        let limits = SyntaxLimits::DEFAULT;
         assert_eq!(
-            provider.analyze_held(source, limits, held).expect("facts"),
-            provider.analyze(source, limits).expect("facts"),
+            analyzed_held(provider, path, text, held),
+            fresh.facts,
             "{path:?}:\n{text}"
         );
         edited.is_some()
+    }
+
+    /// The facts of `text` through `held`.
+    fn analyzed_held(
+        provider: &dyn SyntaxProvider,
+        path: &ProjectPath,
+        text: &str,
+        held: &mut HeldTree,
+    ) -> SyntaxDocument {
+        let source = SyntaxSource {
+            path,
+            text,
+            identity: None,
+        };
+        provider
+            .analyze_held(source, SyntaxLimits::DEFAULT, held)
+            .expect("facts")
     }
 
     /// Returns how many of the [`ROUNDS`] valid sources followed the walk before them, and how
@@ -352,63 +404,166 @@ mod tests {
         (follows, broken_follows)
     }
 
+    /// Statements of a file with more of them than a walk has blocks.
+    const STATEMENTS: usize = 700;
+    /// The statements that are edited one after the other, each in the file as it was.
+    const PLACES: [usize; 9] = [0, 1, 2, 299, 300, 301, 302, 303, STATEMENTS - 1];
+    /// New statements the edits of one place write.
+    const NEW_STATEMENTS: usize = 6;
+
+    /// One of the tests the edits of a file with many statements are divided into, by positions
+    /// in [`PLACES`]. The blocks of a held walk follow the edits before, so a part repeats the
+    /// edits of the places right before its own, whose answers another part compares.
+    struct Part {
+        repeated: Range<usize>,
+        compared: Range<usize>,
+        /// Whether the edits of a broken text come after the places.
+        errors: bool,
+    }
+
+    const START: Part = Part {
+        repeated: 0..0,
+        compared: 0..3,
+        errors: false,
+    };
+    const MIDDLE: Part = Part {
+        repeated: 0..0,
+        compared: 3..6,
+        errors: false,
+    };
+    const BEHIND_THE_MIDDLE: Part = Part {
+        repeated: 3..6,
+        compared: 6..8,
+        errors: false,
+    };
+    const END: Part = Part {
+        repeated: 0..0,
+        compared: 8..9,
+        errors: true,
+    };
+
+    /// The last place and the broken text behind the edits of every other place, as one chain. A
+    /// block an earlier edit divided stays so while the edits far from it move its rows.
+    const ONE_CHAIN: Part = Part {
+        repeated: 0..8,
+        compared: 8..9,
+        errors: true,
+    };
+
+    /// Divides the edits of each file among tests: a module of its name with one for each part.
+    macro_rules! in_parts {
+        ($($name:ident: $edits:expr;)+) => {
+            $(mod $name {
+                #[test]
+                fn start() {
+                    $edits(&super::START);
+                }
+
+                #[test]
+                fn middle() {
+                    $edits(&super::MIDDLE);
+                }
+
+                #[test]
+                fn behind_the_middle() {
+                    $edits(&super::BEHIND_THE_MIDDLE);
+                }
+
+                #[test]
+                fn end() {
+                    $edits(&super::END);
+                }
+            })+
+        };
+    }
+
+    in_parts! {
+        edits_of_many_rust_items_follow: super::edits_of_rust_items_follow;
+        edits_of_many_javascript_statements_follow: super::edits_of_javascript_statements_follow;
+        edits_of_many_typescript_statements_follow: super::edits_of_typescript_statements_follow;
+        edits_of_many_tsx_statements_follow: super::edits_of_tsx_statements_follow;
+        edits_of_many_python_statements_follow: super::edits_of_python_statements_follow;
+    }
+
+    #[test]
+    fn edits_of_many_rust_items_follow_in_one_chain() {
+        edits_of_rust_items_follow(&ONE_CHAIN);
+    }
+
+    #[test]
+    fn the_parts_compare_every_place_once() {
+        let parts = [START, MIDDLE, BEHIND_THE_MIDDLE, END];
+        assert_eq!(parts.iter().filter(|part| part.errors).count(), 1);
+        let compared = parts.into_iter().flat_map(|part| part.compared);
+        assert!(compared.eq(0..PLACES.len()));
+    }
+
     /// Each edit of a file with more statements than blocks moves the rows it leaves unchanged:
     /// at the start, in the middle and at the end of the file, inside a statement and across
     /// its borders. So does the first text without an error after edits of a `broken` one.
     fn edits_of_many_statements_follow(
+        part: &Part,
         path: &str,
         comment: &str,
         broken: &str,
         statement: fn(usize) -> String,
     ) {
-        const STATEMENTS: usize = 700;
         let path = ProjectPath::new(path).expect("a project path");
         let extension = path.as_ref().extension().and_then(|name| name.to_str());
         let provider = registry::provider_for_extension(extension.expect("an extension"))
             .expect("a shipped provider");
         let mut held = HeldTree::default();
         let mut file: Vec<String> = (0..STATEMENTS).map(statement).collect();
-        let mut next = STATEMENTS;
-        analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
-        for place in [0, 1, 2, 299, 300, 301, 302, 303, STATEMENTS - 1] {
-            let original = file.clone();
+        let mut whole = Fresh::of(provider, &path, &file.concat());
+        analyzed_as(provider, &path, &whole, &mut held);
+        for index in part.repeated.clone().chain(part.compared.clone()) {
+            let place = PLACES[index];
+            let mut next = STATEMENTS + NEW_STATEMENTS * index;
+            let mut edited = file.clone();
             for edit in 0..5 {
                 next += 1;
                 match edit {
-                    0 => file[place] = statement(next),
-                    1 => file.insert(place, statement(next)),
-                    2 => drop(file.remove(place)),
-                    3 => file[place].push_str(comment),
+                    0 => edited[place] = statement(next),
+                    1 => edited.insert(place, statement(next)),
+                    2 => drop(edited.remove(place)),
+                    3 => edited[place].push_str(comment),
                     _ => {
-                        let last = (place + 4).min(file.len());
-                        drop(file.splice(place..last, [statement(next), statement(next + 1)]));
-                        next += 1;
+                        let last = (place + 4).min(edited.len());
+                        drop(edited.splice(place..last, [statement(next), statement(next + 1)]));
                     }
                 }
-                analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
+                let text = edited.concat();
+                if part.compared.contains(&index) {
+                    analyzed_as_fresh(provider, &path, &text, &mut held);
+                } else {
+                    drop(analyzed_held(provider, &path, &text, &mut held));
+                }
                 assert!(held.followed, "edit {edit} of statement {place}");
             }
-            file = original;
-            analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
+            analyzed_as(provider, &path, &whole, &mut held);
             assert!(held.followed, "all edits of statement {place} undone");
         }
+        if !part.errors {
+            return;
+        }
         // The rows of the statements before, between and after two places stay.
+        let mut next = STATEMENTS + NEW_STATEMENTS * PLACES.len();
         for [first, second] in [[10, 400], [400, 10], [STATEMENTS - 1, 0]] {
             file.insert(first, broken.to_owned());
-            analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
-            file.remove(first);
-            analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
+            let with_error = Fresh::of(provider, &path, &file.concat());
+            analyzed_as(provider, &path, &with_error, &mut held);
+            analyzed_as(provider, &path, &whole, &mut held);
             assert!(
                 held.followed,
                 "the text before the error at {first} is back"
             );
-            file.insert(first, broken.to_owned());
-            analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
+            analyzed_as(provider, &path, &with_error, &mut held);
             next += 1;
             file.insert(second, statement(next));
             analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
             file.retain(|statement| statement != broken);
-            analyzed_as_fresh(provider, &path, &file.concat(), &mut held);
+            whole = Fresh::of(provider, &path, &file.concat());
+            analyzed_as(provider, &path, &whole, &mut held);
             assert!(held.followed, "the error at {first} is gone");
         }
     }
@@ -467,9 +622,8 @@ mod tests {
         assert!(broken > 0, "sources with an error moved rows too");
     }
 
-    #[test]
-    fn edits_of_many_rust_items_follow() {
-        edits_of_many_statements_follow("src/many.rs", "// é\n", "fn open() {\n", |number| {
+    fn edits_of_rust_items_follow(part: &Part) {
+        edits_of_many_statements_follow(part, "src/many.rs", "// é\n", "fn open() {\n", |number| {
             match number % 4 {
                 0 => format!("use module{number}::{{Name{number}, vec}};\n"),
                 1 => format!(
@@ -666,10 +820,13 @@ mod tests {
         assert!(broken > 0, "sources with an error moved rows too");
     }
 
-    #[test]
-    fn edits_of_many_javascript_statements_follow() {
-        edits_of_many_statements_follow("src/many.js", "// é\n", "limit = (1 +;\n", |number| {
-            match number % 5 {
+    fn edits_of_javascript_statements_follow(part: &Part) {
+        edits_of_many_statements_follow(
+            part,
+            "src/many.js",
+            "// é\n",
+            "limit = (1 +;\n",
+            |number| match number % 5 {
                 0 => format!("const module{number} = require(\"./module{number}\");\n"),
                 1 => format!(
                     "/** @param {{Item}} value */\nfunction Item{number}(value) {{\n  this.value = value;\n}}\n\n"
@@ -682,31 +839,36 @@ mod tests {
                 _ => format!(
                     "class Class{number} extends Base {{\n  field = 1;\n  read() {{ this.kept = new Base(); return this.field; }}\n}}\n\n"
                 ),
-            }
-        });
+            },
+        );
     }
 
-    #[test]
-    fn edits_of_many_typescript_statements_follow() {
-        for path in ["src/many.ts", "src/many.tsx"] {
-            edits_of_many_statements_follow(path, "// é\n", "const open = (1 +;\n", |number| {
-                match number % 5 {
-                    0 => format!("import {{ type Name{number} }} from \"./module{number}\";\n"),
-                    1 => format!(
-                        "/** Text é. */\nexport function read{number}<T>(value: T): T;\nexport function read{number}(value: unknown) {{\n  return value;\n}}\n\n"
-                    ),
-                    2 => format!(
-                        "export class Class{number}<T> extends Base {{\n  constructor(private size: T) {{ super(); this.extra = 1; }}\n  area = (step: number) => step;\n}}\n\n"
-                    ),
-                    3 => {
-                        format!("interface Shape {{\n  side{number}(value: string): number;\n}}\n")
-                    }
-                    _ => format!(
-                        "namespace Inner{number} {{\n  function hidden() {{}}\n  export {{ hidden }};\n}}\n"
-                    ),
+    fn edits_of_typescript_statements_follow(part: &Part) {
+        edits_of_typed_statements_follow(part, "src/many.ts");
+    }
+
+    fn edits_of_tsx_statements_follow(part: &Part) {
+        edits_of_typed_statements_follow(part, "src/many.tsx");
+    }
+
+    fn edits_of_typed_statements_follow(part: &Part, path: &str) {
+        edits_of_many_statements_follow(part, path, "// é\n", "const open = (1 +;\n", |number| {
+            match number % 5 {
+                0 => format!("import {{ type Name{number} }} from \"./module{number}\";\n"),
+                1 => format!(
+                    "/** Text é. */\nexport function read{number}<T>(value: T): T;\nexport function read{number}(value: unknown) {{\n  return value;\n}}\n\n"
+                ),
+                2 => format!(
+                    "export class Class{number}<T> extends Base {{\n  constructor(private size: T) {{ super(); this.extra = 1; }}\n  area = (step: number) => step;\n}}\n\n"
+                ),
+                3 => {
+                    format!("interface Shape {{\n  side{number}(value: string): number;\n}}\n")
                 }
-            });
-        }
+                _ => format!(
+                    "namespace Inner{number} {{\n  function hidden() {{}}\n  export {{ hidden }};\n}}\n"
+                ),
+            }
+        });
     }
 
     /// Pieces that continue the statement before them, describe the one after them, or change
@@ -918,9 +1080,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn edits_of_many_python_statements_follow() {
-        edits_of_many_statements_follow("pkg/many.py", "# é\n", "limit = (1 +\n", |number| {
+    fn edits_of_python_statements_follow(part: &Part) {
+        edits_of_many_statements_follow(part, "pkg/many.py", "# é\n", "limit = (1 +\n", |number| {
             match number % 4 {
                 0 => format!("import module{number} as name{number}\n"),
                 1 => format!("LIMIT{number} = name{}\n\"\"\"Text é.\"\"\"\n", number - 1),

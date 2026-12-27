@@ -59,55 +59,65 @@ fn staged(
     }
 }
 
-fn native(
-    records: &[&LexicalDocumentRecord],
-    query: &ParsedQuery,
-    phase: QueryPhase,
-    path: Option<&ProjectPath>,
-    limit: u32,
-) -> rusqlite::Result<Vec<(String, f64, FieldSet)>> {
-    let db = Connection::open_in_memory()?;
-    db.execute_batch("CREATE VIRTUAL TABLE f USING fts5(name,qualified_name,identifier_terms,signature,documentation,file_content,tokenize='unicode61 remove_diacritics 0'); CREATE TABLE m(id INTEGER PRIMARY KEY, identity TEXT, path TEXT);")?;
-    for rec in records {
-        db.execute(
-            "INSERT INTO f VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
-                rec.name,
-                rec.qualified_name,
-                rec.identifier_terms,
-                rec.signature,
-                rec.documentation,
-                rec.file_content
-            ],
-        )?;
-        db.execute(
-            "INSERT INTO m VALUES(?1,?2,?3)",
-            params![db.last_insert_rowid(), rec.identity, rec.path],
-        )?;
+/// One table that holds each record whole. It is filled once and asked every query.
+struct Native(Connection);
+
+impl Native {
+    fn of(records: &[&LexicalDocumentRecord]) -> rusqlite::Result<Self> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE VIRTUAL TABLE f USING fts5(name,qualified_name,identifier_terms,signature,documentation,file_content,tokenize='unicode61 remove_diacritics 0'); CREATE TABLE m(id INTEGER PRIMARY KEY, identity TEXT, path TEXT);")?;
+        for rec in records {
+            db.execute(
+                "INSERT INTO f VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    rec.name,
+                    rec.qualified_name,
+                    rec.identifier_terms,
+                    rec.signature,
+                    rec.documentation,
+                    rec.file_content
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO m VALUES(?1,?2,?3)",
+                params![db.last_insert_rowid(), rec.identity, rec.path],
+            )?;
+        }
+        Ok(Self(db))
     }
-    let mut sql = String::from("SELECT m.identity,bm25(f,10,6,4,2,1.5,1) rank");
-    for index in 0..6 {
-        let weights = (0..6)
-            .map(|col| if col == index { "1" } else { "0" })
-            .collect::<Vec<_>>()
-            .join(",");
-        let _ = write!(sql, ",bm25(f,{weights})");
-    }
-    sql.push_str(" FROM f JOIN m ON m.id=f.rowid WHERE f MATCH ?1 AND (?2 IS NULL OR path=?2) ORDER BY rank,identity LIMIT ?3");
-    let mut stmt = db.prepare(&sql)?;
-    stmt.query_map(
-        params![query.render(phase), path.map(ProjectPath::as_str), limit],
-        |r| {
-            let mut fields = FieldSet::EMPTY;
-            for (i, f) in SearchableField::ALL.into_iter().enumerate() {
-                if r.get::<_, f64>(2 + i)? != 0.0 {
-                    fields = fields.with(f);
+
+    /// Up to `limit` records that match `query`, each with its rank and matched columns.
+    fn ranked(
+        &self,
+        query: &ParsedQuery,
+        phase: QueryPhase,
+        path: Option<&ProjectPath>,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<(String, f64, FieldSet)>> {
+        let mut sql = String::from("SELECT m.identity,bm25(f,10,6,4,2,1.5,1) rank");
+        for index in 0..6 {
+            let weights = (0..6)
+                .map(|col| if col == index { "1" } else { "0" })
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = write!(sql, ",bm25(f,{weights})");
+        }
+        sql.push_str(" FROM f JOIN m ON m.id=f.rowid WHERE f MATCH ?1 AND (?2 IS NULL OR path=?2) ORDER BY rank,identity LIMIT ?3");
+        let mut stmt = self.0.prepare(&sql)?;
+        stmt.query_map(
+            params![query.render(phase), path.map(ProjectPath::as_str), limit],
+            |r| {
+                let mut fields = FieldSet::EMPTY;
+                for (i, f) in SearchableField::ALL.into_iter().enumerate() {
+                    if r.get::<_, f64>(2 + i)? != 0.0 {
+                        fields = fields.with(f);
+                    }
                 }
-            }
-            Ok((r.get(0)?, r.get(1)?, fields))
-        },
-    )?
-    .collect()
+                Ok((r.get(0)?, r.get(1)?, fields))
+            },
+        )?
+        .collect()
+    }
 }
 
 fn assert_matches_native(
@@ -116,6 +126,7 @@ fn assert_matches_native(
     items: &[&LexicalDocumentRecord],
     paths: &[ProjectPath],
 ) -> TestResult {
+    let native = Native::of(items)?;
     for text in [
         "alpha",
         "gamma",
@@ -131,7 +142,7 @@ fn assert_matches_native(
         let query = ParsedQuery::parse(text)?;
         for phase in [QueryPhase::Precise, QueryPhase::Broad] {
             for path in [None, Some(&paths[0]), Some(&paths[1])] {
-                let expected = native(items, &query, phase, path, u32::MAX)?;
+                let expected = native.ranked(&query, phase, path, u32::MAX)?;
                 let ranking = view.search_lexical(generation, &query, phase, path)?;
                 let actual = ranking
                     .matches()
@@ -1475,8 +1486,8 @@ fn records(path: &ProjectPath, rows: &[Row]) -> Vec<LexicalDocumentRecord> {
         .collect()
 }
 
-/// The bytes of a large source, whose unchanged rows a write can keep.
-const LARGE: usize = 300 * 1024;
+/// The bytes of a large source, whose unchanged rows a write can keep: the fewest.
+const LARGE: usize = KEPT_SOURCE_BYTES_MIN;
 
 /// One file of a state: its rows, their encoding, and a source that holds the text of each
 /// row at its place.
@@ -1510,13 +1521,36 @@ impl MovedFile {
     }
 }
 
+/// The queries a stored tree is compared by.
+const MOVED_QUERIES: [&str; 5] = ["alpha", "beta", "gamma", "alpha gamma", "\"a a\" beta"];
+
 /// One tree of two files that [`MOVED_ROWS`] or [`many_rows`] describes.
 struct Moved {
     name: &'static str,
     files: [MovedFile; 2],
+    /// What a table filled with the rows at once answers to each of [`MOVED_QUERIES`], first
+    /// precise and then broad.
+    ranked: Vec<[Vec<(String, f64, FieldSet)>; 2]>,
 }
 
 impl Moved {
+    fn new(name: &'static str, files: [MovedFile; 2]) -> Result<Self, Box<dyn std::error::Error>> {
+        let native = Native::of(&files.iter().flat_map(|file| &file.rows).collect::<Vec<_>>())?;
+        let mut ranked = Vec::with_capacity(MOVED_QUERIES.len());
+        for text in MOVED_QUERIES {
+            let query = ParsedQuery::parse(text)?;
+            ranked.push([
+                native.ranked(&query, QueryPhase::Precise, None, u32::MAX)?,
+                native.ranked(&query, QueryPhase::Broad, None, u32::MAX)?,
+            ]);
+        }
+        Ok(Self {
+            name,
+            files,
+            ranked,
+        })
+    }
+
     /// Every state of [`MOVED_ROWS`], each source filled up to `bytes`.
     fn every(
         paths: &[ProjectPath; 2],
@@ -1524,13 +1558,11 @@ impl Moved {
     ) -> Result<Vec<Self>, Box<dyn std::error::Error>> {
         let mut states = Vec::new();
         for &(name, first, second) in MOVED_ROWS {
-            states.push(Self {
-                name,
-                files: [
-                    MovedFile::new(records(&paths[0], first), bytes)?,
-                    MovedFile::new(records(&paths[1], second), bytes)?,
-                ],
-            });
+            let files = [
+                MovedFile::new(records(&paths[0], first), bytes)?,
+                MovedFile::new(records(&paths[1], second), bytes)?,
+            ];
+            states.push(Self::new(name, files)?);
         }
         Ok(states)
     }
@@ -1550,10 +1582,10 @@ impl Moved {
     /// columns, word counts, and the place and kind of each row.
     fn assert_stored(&self, view: &RepositoryView, generation: i64) -> TestResult {
         let items = || self.rows();
-        for text in ["alpha", "beta", "gamma", "alpha gamma", "\"a a\" beta"] {
+        for (text, expected) in MOVED_QUERIES.into_iter().zip(&self.ranked) {
             let query = ParsedQuery::parse(text)?;
-            for phase in [QueryPhase::Precise, QueryPhase::Broad] {
-                let expected = native(&items().collect::<Vec<_>>(), &query, phase, None, u32::MAX)?;
+            let phases = [QueryPhase::Precise, QueryPhase::Broad];
+            for (phase, expected) in phases.into_iter().zip(expected) {
                 let ranked = view.search_lexical(generation, &query, phase, None)?;
                 let ranked = ranked
                     .matches()
@@ -1563,7 +1595,7 @@ impl Moved {
                         (identity, found.rank(), found.fields())
                     })
                     .collect::<Vec<_>>();
-                assert_eq!(ranked, expected, "{}: {phase:?} {text}", self.name);
+                assert_eq!(&ranked, expected, "{}: {phase:?} {text}", self.name);
             }
         }
         let mut placed = std::collections::BTreeSet::new();
@@ -1653,24 +1685,43 @@ fn stored_counts(view: &RepositoryView) -> Result<[u32; 3], rift_error::RiftErro
     })
 }
 
-/// Edits that move, copy, retype and rename rows are each stored as a table filled at once
-/// holds them, before and after a compaction, which leaves the rows of the last tree alone.
-/// The earlier generations answer as before.
-#[test]
-fn rows_that_read_like_stored_ones_are_stored_as_they_are_now() -> TestResult {
-    let paths = [ProjectPath::new("a.ts")?, ProjectPath::new("b.ts")?];
-    for bytes in [0, LARGE] {
-        assert_each_is_stored(&paths, &Moved::every(&paths, bytes)?)?;
-    }
-    Ok(())
+/// Divides the edits of some trees among tests: a module of its name with one for each store.
+macro_rules! in_stores {
+    ($($(#[$doc:meta])+ $name:ident: $states:expr;)+) => {
+        $($(#[$doc])+
+        mod $name {
+            use super::{Store, TestResult, assert_each_is_stored};
+
+            #[test]
+            fn in_a_growing_store() -> TestResult {
+                assert_each_is_stored($states, Store::Growing)
+            }
+
+            #[test]
+            fn in_a_store_compacted_for_the_first_time() -> TestResult {
+                assert_each_is_stored($states, Store::FirstCompacted)
+            }
+
+            #[test]
+            fn in_a_compacted_store() -> TestResult {
+                assert_each_is_stored($states, Store::Compacted)
+            }
+        })+
+    };
 }
 
-/// A large file of many rows: scattered edits, lines above the text, a block moved to the
-/// end, nearly every row gone, and every row back.
-#[test]
-fn a_large_file_with_many_edits_is_stored_as_it_is_now() -> TestResult {
-    let paths = [ProjectPath::new("a.ts")?, ProjectPath::new("b.ts")?];
-    assert_each_is_stored(&paths, &many_rows(&paths)?)
+in_stores! {
+    /// Edits that move, copy, retype and rename rows are each stored as a table filled at once
+    /// holds them, before and after a compaction, which leaves the rows of the last tree alone.
+    /// The earlier generations answer as before.
+    rows_that_read_like_stored_ones_are_stored_as_they_are_now:
+        |paths| super::Moved::every(paths, 0);
+    /// The same edits of large files, whose writes keep the rows an edit left as they were.
+    rows_of_large_files_that_read_like_stored_ones_are_stored_as_they_are_now:
+        |paths| super::Moved::every(paths, super::LARGE);
+    /// A large file of many rows: scattered edits, lines above the text, a block moved to the
+    /// end, nearly every row gone, and every row back.
+    a_large_file_with_many_edits_is_stored_as_it_is_now: super::many_rows;
 }
 
 /// Trees whose first file holds many declarations and as many rows of text.
@@ -1724,48 +1775,73 @@ fn many_rows(paths: &[ProjectPath; 2]) -> Result<Vec<Moved>, Box<dyn std::error:
     states
         .into_iter()
         .map(|(name, rows)| -> Result<_, Box<dyn std::error::Error>> {
-            Ok(Moved {
-                name,
-                files: [
-                    MovedFile::new(rows, LARGE)?,
-                    MovedFile::new(records(&paths[1], &[UNLIKE]), 0)?,
-                ],
-            })
+            let files = [
+                MovedFile::new(rows, LARGE)?,
+                MovedFile::new(records(&paths[1], &[UNLIKE]), 0)?,
+            ];
+            Moved::new(name, files)
         })
         .collect()
 }
 
-/// Publishes `states` one after the other, twice, first without a compaction between them
-/// and then with one after each, and asserts what each generation answers.
-fn assert_each_is_stored(paths: &[ProjectPath; 2], states: &[Moved]) -> TestResult {
+/// The store of one test. The trees are published one after the other, twice without a
+/// compaction and then twice with one after each. Each store takes and compares a part of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Store {
+    /// The first two rounds, without a compaction. Every generation answers to the end.
+    Growing,
+    /// The first round with compactions, over the store [`Self::Growing`] leaves.
+    FirstCompacted,
+    /// The second round with compactions, over the compacted last tree.
+    Compacted,
+}
+
+/// Publishes the trees of `states` as `store` says, and asserts what each generation answers.
+fn assert_each_is_stored(
+    states: impl Fn(&[ProjectPath; 2]) -> Result<Vec<Moved>, Box<dyn std::error::Error>>,
+    store: Store,
+) -> TestResult {
+    let paths = [ProjectPath::new("a.ts")?, ProjectPath::new("b.ts")?];
+    let states = states(&paths)?;
+    let twice = states.iter().chain(&states);
+    let (before, compared): (Vec<_>, Vec<_>) = match store {
+        Store::Growing => (Vec::new(), twice.collect()),
+        Store::FirstCompacted => (twice.collect(), states.iter().collect()),
+        Store::Compacted => (states.last().into_iter().collect(), states.iter().collect()),
+    };
     let tmp = tempfile::tempdir()?;
     init(tmp.path());
     let view = WorkspaceContentCache::default()
         .for_workspace(tmp.path())?
         .repository_view(&SymbolNamespace::Local, "moved rows")?
         .ok_or("missing repository")?;
-    for is_compacted in [false, true] {
-        let mut head = view.head()?.map(|head| head.id);
-        let mut earlier = Vec::new();
-        for (round, state) in states.iter().chain(states).enumerate() {
-            let revision = format!("{is_compacted} {round}");
-            let published = staged(&view, head, &revision, &state.changes(paths))?.id;
+    let mut head = None;
+    for (round, state) in before.into_iter().enumerate() {
+        let revision = format!("before {round}");
+        head = Some(staged(&view, head, &revision, &state.changes(&paths))?.id);
+    }
+    if store == Store::Compacted {
+        WorkspaceContentCache::compact_repository(tmp.path())?;
+    }
+    let mut earlier = Vec::new();
+    for (round, state) in compared.into_iter().enumerate() {
+        let revision = format!("compared {round}");
+        let published = staged(&view, head, &revision, &state.changes(&paths))?.id;
+        state.assert_stored(&view, published)?;
+        head = Some(published);
+        if store == Store::Growing {
+            earlier.push((published, state));
+        } else {
+            WorkspaceContentCache::compact_repository(tmp.path())?;
             state.assert_stored(&view, published)?;
-            head = Some(published);
-            if is_compacted {
-                WorkspaceContentCache::compact_repository(tmp.path())?;
-                state.assert_stored(&view, published)?;
-                let texts = state.rows().filter(|row| row.file_content.is_some());
-                let rows = u32::try_from(state.rows().count())?;
-                let texts = u32::try_from(texts.count())?;
-                assert_eq!(stored_counts(&view)?, [rows, rows, texts], "{revision}");
-            } else {
-                earlier.push((published, state));
-            }
+            let texts = state.rows().filter(|row| row.file_content.is_some());
+            let rows = u32::try_from(state.rows().count())?;
+            let texts = u32::try_from(texts.count())?;
+            assert_eq!(stored_counts(&view)?, [rows, rows, texts], "{revision}");
         }
-        for (generation, state) in earlier {
-            state.assert_stored(&view, generation)?;
-        }
+    }
+    for (generation, state) in earlier {
+        state.assert_stored(&view, generation)?;
     }
     Ok(())
 }
