@@ -179,7 +179,8 @@ impl GetSize for SyntaxFacts {
                 .saturating_add(static_facts)
                 .saturating_add(markdown)
                 .saturating_add(self.invalid_declarations.retained_bytes())
-                .saturating_add(self.macro_invocation_ranges.retained_bytes()),
+                .saturating_add(self.macro_invocation_ranges.retained_bytes())
+                .saturating_add(self.inner_attribute_ranges.retained_bytes()),
             tracker,
         )
     }

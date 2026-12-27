@@ -71,6 +71,8 @@ pub struct WorkspaceSemantics {
     use_units: std::sync::OnceLock<UseUnits>,
     outside_modules: std::collections::BTreeSet<rift_core::SourceUnitId>,
     rust_crates: std::collections::BTreeMap<rift_core::SourceUnitId, String>,
+    /// The files whose rows differ from those of the base this publication lies over.
+    apart: captured::RowsApart,
     binding_dependents: Arc<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     captured_sources: captured::AdmittedSources,
     /// The Cargo manifests of the captured workspace, held for the next publication.
@@ -428,6 +430,7 @@ impl PreparedSemantics {
             use_units: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
+            apart: captured::RowsApart::default(),
             binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
             cargo_manifests: Arc::default(),
@@ -987,6 +990,23 @@ impl WorkspaceSemantics {
     #[must_use]
     pub const fn graph(&self) -> &NormalizedGraph {
         &self.graph
+    }
+
+    /// The files of the tree this publication's documents are a part of whose declarations
+    /// its base does not hold as this tree has them: another module, another address of an
+    /// implementation, or other declarations a macro makes. The changed files are among
+    /// them, and so is a file no edit touched that implements or expands what a changed one
+    /// declares. Empty for a publication of a whole tree.
+    #[must_use]
+    pub const fn placed_apart(&self) -> &std::collections::BTreeSet<rift_core::ProjectPath> {
+        &self.apart.placed
+    }
+
+    /// The files of that tree that declare what the base holds and publish other names of
+    /// other files: a file no edit touched that exports the names of a changed one.
+    #[must_use]
+    pub const fn published_apart(&self) -> &std::collections::BTreeSet<rift_core::ProjectPath> {
+        &self.apart.published
     }
 
     /// Whether no namespace reaches `unit` by construction, so its declarations carry no
@@ -1653,6 +1673,7 @@ impl WorkspaceSemantics {
             use_units: std::sync::OnceLock::new(),
             outside_modules: std::collections::BTreeSet::new(),
             rust_crates: std::collections::BTreeMap::new(),
+            apart: captured::RowsApart::default(),
             binding_dependents: Arc::default(),
             captured_sources: captured::AdmittedSources::default(),
             cargo_manifests: Arc::default(),
@@ -1853,6 +1874,11 @@ impl get_size2::GetSize for WorkspaceSemantics {
             get_size2::GetSize::get_heap_size_with_tracker(&self.rust_crates, tracker);
         bytes = bytes.saturating_add(field);
         tracker = next;
+        for paths in [&self.apart.placed, &self.apart.published] {
+            let (field, next) = get_size2::GetSize::get_heap_size_with_tracker(paths, tracker);
+            bytes = bytes.saturating_add(field);
+            tracker = next;
+        }
         let (field, tracker) =
             get_size2::GetSize::get_heap_size_with_tracker(&self.binding_dependents, tracker);
         bytes = bytes.saturating_add(field);

@@ -8,6 +8,7 @@ use rift_protocol::read::ProjectPath as WireProjectPath;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::overlay_fixture::{LinkedWorktree, TREES};
 use rift_protocol::read::{ReadWarning, ResultOrder, SourceAddress};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -2421,5 +2422,44 @@ fn change_retains_every_matching_declaration() -> TestResult {
             .iter()
             .all(|change| change.kind == ChangeKind::Added)
     );
+    Ok(())
+}
+
+/// A worktree served over its main checkout's index compares as a whole build of the same
+/// tree does, for the files it shares with main and for its own.
+#[test]
+fn a_layered_worktree_compares_as_a_whole_build_does() -> TestResult {
+    let params: SearchParams =
+        serde_json::from_value(json!({"change": {"from": {"revision": "HEAD~1"}, "to": {}}}))?;
+    let selection = params
+        .change
+        .clone()
+        .ok_or("the parameters name a change")?;
+    let answers = |service: &ReadService| -> TestResult<(ChangeResult, Value)> {
+        let (root, limits) = (service.index().root(), service.workspace_limits());
+        let hits = search_change(root, &params, &selection, service, limits)?;
+        Ok((
+            local_change(root, &selection, service, limits)?,
+            serde_json::to_value(hits)?,
+        ))
+    };
+    for (tree, edits) in TREES {
+        let worktree = LinkedWorktree::new(edits)?;
+        let (layered, layered_hits) = answers(&worktree.overlay()?)?;
+        let (whole, whole_hits) = answers(&worktree.whole()?)?;
+        assert!(
+            whole
+                .changes
+                .iter()
+                .any(|change| change.kind == ChangeKind::Modified),
+            "{tree}: the last commit changed files the worktree shares with main"
+        );
+        assert_eq!(
+            serde_json::to_value(&layered)?,
+            serde_json::to_value(&whole)?,
+            "{tree}"
+        );
+        assert_eq!(layered_hits, whole_hits, "{tree}");
+    }
     Ok(())
 }

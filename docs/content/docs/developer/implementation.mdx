@@ -355,9 +355,10 @@ its result, so reads never combine state from two index revisions.
 Watcher events advance one workspace change counter and enter the same
 serialized rebuild lane. Each observation carries the paths it saw, and the rebuild reads only
 those files, sharing every other file with the previous index. A loss event, a written
-`.gitignore`, or a directory appearing or disappearing reads the whole workspace instead: the
-rebuild walks the tree and reads every visible file under the ignore files as they stand now,
-and parses only the files whose bytes the previous index did not already parse. A
+`.gitignore`, or a directory appearing or disappearing compares the whole workspace instead: the
+rebuild walks the tree under the ignore files as they stand now, compares the stat of every
+visible file with the previous index, and reads the files that moved and those the ignore files
+hide or show. It reads every visible file when at least half of them moved. A
 written `rift.toml` reads and parses the whole workspace when `[source]`, a language file
 selection, `[search.text]` inclusion or chunk bound, `[documentation]`, `[dependencies]`, or
 `[providers.syntax]` changed. Every other accepted configuration change reuses the published tree.
@@ -447,11 +448,21 @@ bytes. An empty incremental recovery reuses the read service and clears the fail
 deriving source again.
 
 The watcher also observes the worktree's Git directory, including a linked worktree's directory
-outside its source root. `HEAD` and `index.lock` events request validation before the source
-floor. Other `.git` paths retain that floor.
+outside its source root. An event of `HEAD`, of the branch file it names, or of `index.lock` is
+noted, counted under the `watch.event.route` `git`, and moves no epoch: a running rebuild and the
+paths already named stay. The supervisor's next turn reads the commit `HEAD` names. When it is the
+one compared last, as after `git status` or `git add`, the turn ends. Otherwise the supervisor
+compares the two commits' trees by object id, and names for the next rebuild each file that differs
+between them and whose stat does not match the index. A commit of files the index already holds
+starts no rebuild. A changed ignore file, or commits that cannot be compared, asks for a
+comparison of the whole workspace. Other `.git` paths retain the source floor.
 
-Before a queued rebuild, the supervisor waits for `index.lock` to disappear within
-`[server] version_control_timeout`. The first observed lock fixes the deadline, so repeated events
+Before it compares commits, checks the workspace in the background, or rebuilds after an
+observation of the whole workspace, the supervisor waits for `index.lock` to disappear within
+`[server] version_control_timeout`. A rebuild of named files does not wait: it reads them as they
+are on the disk, takes every file named so far, and leaves the comparison owed until the lock is
+gone. An observation of the whole workspace, such as a new directory, stays owed the same way
+while the files named beside it are published. The first observed lock fixes the deadline, so repeated events
 cannot renew the wait. An expired lock is named in the log and passed until its absence is observed.
 Shutdown cancels the wait.
 
@@ -1378,6 +1389,13 @@ identity.
 Syntax providers wrap [tree-sitter](https://tree-sitter.github.io/tree-sitter/) grammars behind
 a Rift-owned adapter: grammar syntax element kinds resolve to numeric ids once, and raw query and cursor
 APIs never leave the syntax crate.
+
+A rebuild parses an edited source of 256 KiB or more through the tree of the file's last edit
+(`HeldTree`), for Rust, JavaScript, TypeScript, Python, Java, and Kotlin. The edit is the region
+between the common prefix and suffix of the two texts. Trees are held in memory for the files
+edited last, up to 4 MiB of source together, and are not stored, so the first edit after a start
+parses the file whole. A text with a syntax error is parsed whole too, because the parser's
+repairs depend on the tree it started from. The passes after the parse still read the whole file.
 
 The JavaScript, TypeScript, Python, Rust, Kotlin, and Angular grammars, and the embedded ty
 engine, carry small Rift changes. Each comes from a fork in the `volarized` organization. The

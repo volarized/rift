@@ -25,6 +25,42 @@ const OPEN_WAIT: Duration = Duration::from_secs(1);
 
 type Key = Vec<u8>;
 
+/// How the key of a row begins whose file is named by its path and stat record.
+const SAVED_FILE: &[u8] = br#"[{"Captured":{"path":["#;
+
+/// The bounds between which the keys of every save of one file lie: those that begin as `key`
+/// does up to the stat record. `None` for a key that names its file by a Git blob, which
+/// other paths, checkouts and commits share.
+fn saves_of(key: &[u8]) -> Option<(Key, Key)> {
+    const STAT: &[u8] = br#"],"identity":{"Stat":"#;
+    let path = key.strip_prefix(SAVED_FILE)?;
+    let end = path.iter().position(|byte| *byte == b']')?;
+    path[end..]
+        .starts_with(STAT)
+        .then(|| starting_with(&key[..SAVED_FILE.len() + end + STAT.len()]))
+}
+
+/// The bounds between which every key lies that begins with `prefix`. A key is JSON, so none
+/// holds the byte that ends the upper one.
+fn starting_with(prefix: &[u8]) -> (Key, Key) {
+    (prefix.to_vec(), [prefix, &[u8::MAX]].concat())
+}
+
+/// The file `key` names, with its stat record or blob.
+fn named_file(key: &[u8]) -> Option<FileKey> {
+    type Rest = serde::de::IgnoredAny;
+    serde_json::from_slice::<(FileKey, Rest, Rest, Rest, Rest)>(key)
+        .ok()
+        .map(|(file, ..)| file)
+}
+
+/// The keys stored between `bounds`, read from the table's own order.
+fn stored_keys(db: &Connection, (first, last): &(Key, Key)) -> rusqlite::Result<Vec<Key>> {
+    db.prepare_cached("SELECT inputs FROM source_syntax WHERE inputs>=?1 AND inputs<?2")?
+        .query_map(params![first, last], |row| row.get(0))?
+        .collect()
+}
+
 /// Build identity of one analyzer. Syntax facts and generation scopes carry the revision
 /// that wrote them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +212,24 @@ impl RepositoryContent {
             .then(|| Arc::new(facts))
     }
 
+    /// Whether the store keeps bytes other than `bytes` under `key`. Reads one row.
+    pub(crate) fn stores_other_bytes(&self, key: &FileKey, bytes: &[u8]) -> bool {
+        let Ok(key) = serde_json::to_string(key) else {
+            return false;
+        };
+        self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prepare_cached("SELECT bytes FROM repo_payloads WHERE source_key = ?1")
+            .and_then(|mut read| {
+                read.query_row([key], |row| Ok(row.get_ref(0)?.as_blob()? != bytes))
+                    .optional()
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
     /// Whether the table holds the facts [`Self::restore`] would answer for `identity`,
     /// without reading or decoding them.
     pub(crate) fn holds(
@@ -302,6 +356,17 @@ impl RepositoryContent {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        // The facts of an earlier save that still wait are not written any more.
+        if let Some((first, last)) = saves_of(&key) {
+            let replaced = pending
+                .range(first..last)
+                .filter(|(held, _)| named_file(held).as_ref() != Some(identity))
+                .map(|(held, _)| held.clone())
+                .collect::<Vec<_>>();
+            for held in replaced {
+                pending.remove(&held);
+            }
+        }
         if pending.len() < entries_max || pending.contains_key(&key) {
             pending.insert(key, Arc::downgrade(facts));
         }
@@ -337,6 +402,7 @@ impl RepositoryContent {
                         facts.upgrade()?.encode().ok().map(|bytes| (key, bytes))
                     })
                     .collect::<Vec<_>>();
+                let stored = encoded.iter().map(|(key, _)| *key).collect::<Vec<_>>();
                 if !encoded.is_empty() {
                     // Only the database write competes with generation publication.
                     let _turn = self.writer.blocking_lock();
@@ -359,18 +425,60 @@ impl RepositoryContent {
                     self.committed();
                 }
                 let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                for (key, facts) in batch {
+                for (key, facts) in &batch {
                     if pending
-                        .get(&key)
-                        .is_some_and(|queued| Weak::ptr_eq(queued, &facts))
+                        .get(key)
+                        .is_some_and(|queued| Weak::ptr_eq(queued, facts))
                     {
-                        pending.remove(&key);
+                        pending.remove(key);
                     }
+                }
+                drop(pending);
+                // The new facts are committed. Rows that stay cost space alone, and the next
+                // save of the file deletes them, so no caller fails for them.
+                if let Err(error) = self.release_earlier_saves(&mut connection, &stored) {
+                    rift_tracing::warn!(
+                        component = "storage",
+                        operation = "index.repository.release",
+                        %error,
+                        "the repository index kept the syntax facts of earlier saves"
+                    );
                 }
             }
             Ok(())
         };
         write().map_err(|source| storage_error(&self.path, "write syntax facts", source))
+    }
+
+    /// Deletes the facts of the earlier saves of the files `stored` names, whose newer facts
+    /// are committed. A file that has an earlier stat record again is parsed again. A key
+    /// that names a Git blob releases nothing.
+    ///
+    /// The rows are found without the write turn. One transaction deletes at most
+    /// [`BATCH_FILES`] of them, so a publication waits behind that many rows.
+    fn release_earlier_saves(&self, db: &mut Connection, stored: &[&Key]) -> rusqlite::Result<()> {
+        let mut earlier = Vec::new();
+        for key in stored {
+            let Some(saves) = saves_of(key) else {
+                continue;
+            };
+            let file = named_file(key);
+            let saves = stored_keys(db, &saves)?;
+            earlier.extend(saves.into_iter().filter(|held| named_file(held) != file));
+        }
+        for group in earlier.chunks(BATCH_FILES) {
+            let _turn = self.writer.blocking_lock();
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut release =
+                    transaction.prepare_cached("DELETE FROM source_syntax WHERE inputs=?1")?;
+                for key in group {
+                    release.execute([key])?;
+                }
+            }
+            transaction.commit()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn compact(
@@ -401,6 +509,8 @@ impl RepositoryContent {
             progress,
         )
         .map_err(|source| storage_error(path, "compact generations", source))?;
+        release_unheld_saves(&mut connection)
+            .map_err(|source| storage_error(path, "compact syntax facts", source))?;
         reclaim_free_pages(&connection)
             .map_err(|source| storage_error(path, "reclaim free pages", source))?;
         let (busy, frames, checkpointed): (bool, i64, i64) = connection
@@ -482,6 +592,24 @@ fn retire(tx: &Transaction<'_>, analyzer: &AnalyzerRevision) -> rusqlite::Result
         [analyzer.as_str()],
     )?;
     crate::repository_generation::retire(tx, analyzer.as_str())
+}
+
+/// Deletes the syntax facts of saved files no stored generation holds: earlier saves, and
+/// files that were deleted or renamed, or whose checkout is gone. A file whose facts are
+/// missing is parsed again. Rows named by a Git blob stay, as other commits use them.
+fn release_unheld_saves(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut held = tx.prepare("SELECT 1 FROM repo_payloads WHERE source_key=?1")?;
+        let mut release = tx.prepare("DELETE FROM source_syntax WHERE inputs=?1")?;
+        for key in stored_keys(&tx, &starting_with(SAVED_FILE))? {
+            let file = named_file(&key).and_then(|file| serde_json::to_string(&file).ok());
+            if !held.exists([file])? {
+                release.execute([key])?;
+            }
+        }
+    }
+    tx.commit()
 }
 
 /// `PRAGMA auto_vacuum` value of a file that records the page back-pointers incremental
@@ -738,6 +866,121 @@ mod tests {
         let bytes: Vec<u8> =
             db.query_row("SELECT facts FROM source_syntax", [], |row| row.get(0))?;
         assert_eq!(bytes, rebuilt.encode()?);
+        Ok(())
+    }
+
+    /// The key of the file at `path` as a save of `length` bytes left it.
+    fn saved(path: &str, length: u64) -> Result<FileKey, Box<dyn std::error::Error>> {
+        let mut stat = rift_core::FileStat::of(&std::fs::metadata("Cargo.toml")?);
+        stat.length = length;
+        let identity = rift_core::FileIdentity::Stat(stat);
+        Ok(FileKey::captured(Path::new(path), identity))
+    }
+
+    /// How many rows of syntax facts the file holds.
+    fn rows(store: &RepositoryContent) -> rusqlite::Result<i64> {
+        Connection::open(&store.path)?
+            .query_row("SELECT count(*) FROM source_syntax", [], |row| row.get(0))
+    }
+
+    /// Saving two files many times keeps the facts of their last saves alone, beside those
+    /// of the same file in another checkout, of a file whose path begins alike, and of a
+    /// blob.
+    #[test]
+    fn saving_a_file_again_keeps_one_row_of_its_facts() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
+        let source = "pub fn beacon() {}\n";
+        let (blob, facts) = analyzed(source, 7)?;
+        let others = [
+            blob,
+            saved("/linked/lib.rs", 1)?,
+            saved("/main/lib.rsx", 1)?,
+        ];
+        for file in &others {
+            remember(&store, file, &facts);
+        }
+        for length in 1..=40 {
+            remember(&store, &saved("/main/lib.rs", length)?, &facts);
+            remember(&store, &saved("/main/main.rs", length)?, &facts);
+            store.flush()?;
+        }
+
+        assert_eq!(rows(&store)?, 5);
+        assert!(restored(&store, &saved("/main/lib.rs", 40)?, source));
+        assert!(restored(&store, &saved("/main/main.rs", 40)?, source));
+        for file in &others {
+            assert!(restored(&store, file, source));
+        }
+        Ok(())
+    }
+
+    /// Of two saves accepted before one flush the newer is written, whichever key sorts
+    /// first.
+    #[test]
+    fn two_saves_before_one_flush_leave_the_facts_of_the_newer() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
+        let source = "pub fn beacon() {}\n";
+        let (_, facts) = analyzed(source, 7)?;
+        let (earlier, newer) = (saved("/main/lib.rs", 2)?, saved("/main/lib.rs", 1)?);
+        remember(&store, &earlier, &facts);
+        remember(&store, &newer, &facts);
+        store.flush()?;
+        assert!(restored(&store, &newer, source));
+        assert!(!restored(&store, &earlier, source));
+        Ok(())
+    }
+
+    /// Rows of earlier saves that cannot be deleted do not fail the flush that stored the
+    /// newer facts, and the next save of the file deletes them.
+    #[test]
+    fn a_refused_deletion_of_earlier_saves_does_not_fail_the_flush() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
+        let source = "pub fn beacon() {}\n";
+        let (_, facts) = analyzed(source, 7)?;
+        remember(&store, &saved("/main/lib.rs", 1)?, &facts);
+        store.flush()?;
+        let db = Connection::open(&store.path)?;
+        db.execute_batch(
+            "CREATE TRIGGER refuse_release BEFORE DELETE ON source_syntax
+             BEGIN SELECT RAISE(ABORT, 'refused deletion'); END",
+        )?;
+
+        remember(&store, &saved("/main/lib.rs", 2)?, &facts);
+        store.flush()?;
+        assert!(restored(&store, &saved("/main/lib.rs", 2)?, source));
+        assert_eq!(rows(&store)?, 2);
+
+        db.execute_batch("DROP TRIGGER refuse_release")?;
+        remember(&store, &saved("/main/lib.rs", 3)?, &facts);
+        store.flush()?;
+        assert!(restored(&store, &saved("/main/lib.rs", 3)?, source));
+        assert_eq!(rows(&store)?, 1);
+        Ok(())
+    }
+
+    /// Facts dropped before their flush are not stored, so they replace no earlier row.
+    #[test]
+    fn facts_dropped_before_their_flush_replace_no_earlier_save() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
+        let source = "pub fn beacon() {}\n";
+        let (_, facts) = analyzed(source, 7)?;
+        let (earlier, newer) = (saved("/main/lib.rs", 1)?, saved("/main/lib.rs", 2)?);
+        remember(&store, &earlier, &facts);
+        store.flush()?;
+
+        let (_, dropped) = analyzed(source, 7)?;
+        remember(&store, &newer, &dropped);
+        let released = Arc::downgrade(&dropped);
+        drop(dropped);
+        assert!(released.upgrade().is_none());
+        store.flush()?;
+        assert!(store.pending.lock().expect("pending").is_empty());
+        assert!(!restored(&store, &newer, source));
+        assert!(restored(&store, &earlier, source));
         Ok(())
     }
 

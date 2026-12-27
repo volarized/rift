@@ -163,6 +163,25 @@ impl TypeScriptSyntaxProvider {
     }
 }
 
+impl TypeScriptSyntaxProvider {
+    /// Analyzes `source`, parsed whole or through the tree `held` keeps.
+    fn analyze_with(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+        held: Option<&mut crate::HeldTree>,
+    ) -> Result<SyntaxDocument, RiftError> {
+        ecmascript::analyze(
+            &self.language,
+            &self.dialect.grammar(),
+            self.dialect.kinds(),
+            limits,
+            source,
+            held,
+        )
+    }
+}
+
 impl SyntaxProvider for TypeScriptSyntaxProvider {
     fn language(&self) -> &Language {
         &self.language
@@ -173,13 +192,16 @@ impl SyntaxProvider for TypeScriptSyntaxProvider {
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
     ) -> Result<SyntaxDocument, RiftError> {
-        ecmascript::analyze(
-            &self.language,
-            &self.dialect.grammar(),
-            self.dialect.kinds(),
-            limits,
-            source,
-        )
+        self.analyze_with(source, limits, None)
+    }
+
+    fn analyze_held(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+        held: &mut crate::HeldTree,
+    ) -> Result<SyntaxDocument, RiftError> {
+        self.analyze_with(source, limits, Some(held))
     }
 
     fn syntax_element_kinds(&self, kind: &str) -> Vec<SyntaxKind> {

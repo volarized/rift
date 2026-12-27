@@ -108,6 +108,16 @@ impl BackgroundValidation {
         }
     }
 
+    /// The trigger of a turn that starts without waiting for an event: a due validation is
+    /// one.
+    pub(super) fn trigger_now(&self) -> Trigger {
+        if Instant::now() >= self.deadline {
+            Trigger::Validation
+        } else {
+            Trigger::Filesystem
+        }
+    }
+
     /// Whether the rebuild a superseded turn left owed runs before this due validation.
     ///
     /// The reads waiting on that rebuild already waited for a capture that published
@@ -297,6 +307,18 @@ enum HoldDecision {
     Expired,
 }
 
+/// How a wait for the Git index lock ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LockWait {
+    /// The lock is absent, or was held past its timeout: the whole turn runs.
+    Passed,
+    /// The lock is held and named files moved: their rebuild runs, and what reads the
+    /// state a Git command leaves stays owed.
+    Named,
+    /// The supervisor stops.
+    Cancelled,
+}
+
 /// One lock's first observed appearance determines its entire wait budget.
 /// An expired lock stays expired until its absence is observed.
 pub(super) struct VersionControlHold {
@@ -340,8 +362,22 @@ impl VersionControlHold {
         &mut self,
         context: &IndexSupervisorContext,
     ) -> Result<bool, RiftError> {
+        let end = self.wait_or_named(context, || false).await?;
+        Ok(end != LockWait::Cancelled)
+    }
+
+    /// Waits as [`Self::wait`] does, and ends the wait at once while `named` answers `true`.
+    ///
+    /// A file is on the disk as its event names it, whatever Git still holds, so its rebuild
+    /// needs no wait. The lock keeps the deadline of its first sighting over every such
+    /// turn, so edits that follow one another delay the comparison no further than it.
+    pub(super) async fn wait_or_named(
+        &mut self,
+        context: &IndexSupervisorContext,
+        named: impl Fn() -> bool + Send,
+    ) -> Result<LockWait, RiftError> {
         let Some(lock) = self.lock.clone() else {
-            return Ok(true);
+            return Ok(LockWait::Passed);
         };
         // A deadline left by an earlier wait is that lock's sighting, still unresolved.
         let mut sighted = self.deadline.map(|_| Instant::now());
@@ -363,7 +399,7 @@ impl VersionControlHold {
                 biased;
                 () = context.validation.cancellation.cancelled() => {
                     report_wait(&lock, sighted, "cancelled");
-                    return Ok(false);
+                    return Ok(LockWait::Cancelled);
                 },
                 () = async {
                     if let Some(deadline) = wait_deadline {
@@ -374,7 +410,7 @@ impl VersionControlHold {
                 } => {
                     self.report_expiration(&lock);
                     report_wait(&lock, sighted, "timeout");
-                    return Ok(true);
+                    return Ok(LockWait::Passed);
                 },
                 result = present => result?,
             };
@@ -384,19 +420,20 @@ impl VersionControlHold {
             match self.decision(present, Instant::now()) {
                 HoldDecision::Proceed => {
                     report_wait(&lock, sighted, "ok");
-                    return Ok(true);
+                    return Ok(LockWait::Passed);
                 }
                 HoldDecision::Expired => {
                     self.report_expiration(&lock);
                     report_wait(&lock, sighted, "timeout");
-                    return Ok(true);
+                    return Ok(LockWait::Passed);
                 }
+                HoldDecision::WaitUntil(_) if named() => return Ok(LockWait::Named),
                 HoldDecision::WaitUntil(deadline) => {
                     tokio::select! {
                         biased;
                         () = context.validation.cancellation.cancelled() => {
                             report_wait(&lock, sighted, "cancelled");
-                            return Ok(false);
+                            return Ok(LockWait::Cancelled);
                         },
                         () = tokio::time::sleep_until(deadline.min(Instant::now() + INDEX_DEBOUNCE)) => {},
                     }
@@ -1606,7 +1643,8 @@ mod tests {
         recovered
     }
 
-    /// The branch file `HEAD` names is a Git control; another branch's file is not.
+    /// The branch file `HEAD` names is a Git control; another branch's file is not. A Git
+    /// control wakes the supervisor, which compares the commits, and moves no epoch.
     #[test]
     fn a_move_of_the_checked_out_branch_is_observed() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -1615,9 +1653,10 @@ mod tests {
         std::fs::write(git_directory.join("HEAD"), "ref: refs/heads/topic/main\n")?;
         let mut roots = super::super::WatchRoots::at(directory.path());
         roots.git_directory = Some(git_directory.clone());
+        roots.git_common = Some(git_directory.clone());
         let heads = git_directory.join("refs").join("heads").join("topic");
-        for (branch, epoch) in [("other", 0), ("main", 1)] {
-            let (validation, _receiver) = super::super::IndexValidation::new(100);
+        for (branch, woken) in [("other", false), ("main", true)] {
+            let (validation, mut receiver) = super::super::IndexValidation::new(100);
             super::super::report_watch_outcome(
                 &roots,
                 &validation,
@@ -1626,18 +1665,20 @@ mod tests {
                         .add_path(heads.join(branch)),
                 ),
             );
-            assert_eq!(validation.observed_epoch(), epoch, "{branch}");
+            assert_eq!(receiver.try_recv().is_ok(), woken, "{branch}");
+            assert_eq!(validation.observed_epoch(), 0, "{branch}");
         }
         Ok(())
     }
 
+    /// A Git control wakes the supervisor and moves no epoch, wherever its directory is.
     #[test]
     fn git_controls_outside_a_worktree_are_observed_and_repository_store_writes_are_ignored() {
         let root = std::path::Path::new("/worktree");
         let git_directory = PathBuf::from("/repository/.git/worktrees/linked");
         let mut roots = super::super::WatchRoots::at(root);
         roots.git_directory = Some(git_directory.clone());
-        let (validation, _receiver) = super::super::IndexValidation::new(100);
+        let (validation, mut receiver) = super::super::IndexValidation::new(100);
         for control in ["HEAD", "index.lock"] {
             super::super::report_watch_outcome(
                 &roots,
@@ -1647,8 +1688,11 @@ mod tests {
                         .add_path(git_directory.join(control)),
                 ),
             );
+            assert!(
+                receiver.try_recv().is_ok(),
+                "{control} wakes the supervisor"
+            );
         }
-        assert_eq!(validation.observed_epoch(), 2);
         super::super::report_watch_outcome(
             &roots,
             &validation,
@@ -1657,11 +1701,10 @@ mod tests {
                     .add_path(git_directory.join(".rift/server.json")),
             ),
         );
-        assert_eq!(
-            validation.observed_epoch(),
-            2,
+        assert!(
+            receiver.try_recv().is_err(),
             "repository store writes remain excluded"
         );
-        assert!(validation.take_pending().work.covers_whole_workspace());
+        assert_eq!(validation.observed_epoch(), 0);
     }
 }

@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
-use rift_syntax::RustSymbolKind;
+use rift_syntax::{PythonExtension, RustSymbolKind};
 use serde_json::Value;
 
 use super::{IndexContents, IndexedFile, WorkspaceIndex};
@@ -783,6 +783,38 @@ impl TreeFiles for IndexContents {
             || self.framework_sources.contains_key(path)
             || self.left_out.contains_key(path)
     }
+}
+
+/// The Python files of `tree` whose import root a build path moves that both trees ask for:
+/// `package-dir` names the root only while no `setup.py`, `setup.cfg` or `pdm_build.py` can
+/// say otherwise and every module the manifest lists is on disk. `setup.cfg` is no source or
+/// text file of the tree, so the captured build paths tell it and the changed files do not.
+pub(super) fn rerooted(tree: &IndexContents, base: &WorkspaceIndex) -> BTreeSet<ProjectPath> {
+    let mut moved = BTreeSet::new();
+    for (path, kind) in &tree.build_paths {
+        let same = base.build_paths.get(path).is_none_or(|held| held == kind);
+        let path = path.0.as_str();
+        if same || !(file_name(path) == "setup.cfg" || PythonExtension::split(path).is_some()) {
+            continue;
+        }
+        let mut project = directory(path);
+        while !project.is_empty()
+            && !ProjectPath::new(joined(project, "pyproject.toml"))
+                .is_ok_and(|manifest| tree.holds(&manifest))
+        {
+            project = directory(project);
+        }
+        moved.extend(
+            tree.files
+                .keys()
+                .filter(|file| {
+                    within(file.as_str(), project)
+                        && PythonExtension::split(file.as_str()).is_some()
+                })
+                .cloned(),
+        );
+    }
+    moved
 }
 
 /// The tree a delta lays over a base, read for the structure it changes.

@@ -1,6 +1,7 @@
 //! Framework context follows package ownership and original source bytes.
 #![cfg(feature = "collector")]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rift_analysis::{
@@ -159,6 +160,154 @@ fn explicit_angular_context_detects_conflicting_selections() {
     assert!(conflicted.for_path(&paths[0]).is_none());
     assert!(has_warning(conflicted.warnings(), SyntaxFramework::Angular));
     assert!(FrameworkContext::resolve(&sources, &[], SyntaxLimits::default(), &|| true).is_err());
+}
+
+type Tree = BTreeMap<ProjectPath, (&'static str, FileKey)>;
+type Change = (&'static str, Option<&'static str>);
+
+fn changed_tree(mut tree: Tree, changes: &[Change]) -> Tree {
+    for (path, text) in changes {
+        let path = ProjectPath::new(*path).expect("fixture path");
+        match text {
+            Some(text) => tree.insert(path, (*text, super::test_capture::static_digest(text))),
+            None => tree.remove(&path),
+        };
+    }
+    tree
+}
+
+fn tree_source<'tree>(tree: &'tree Tree, path: &ProjectPath) -> Option<PackageSource<'tree>> {
+    let (path, (text, key)) = tree.get_key_value(path)?;
+    Some(PackageSource::new(path, text).with_identity(key))
+}
+
+const COMPONENT_TREE: &[Change] = &[
+    ("app/package.json", Some("{}")),
+    (
+        "app/view.ts",
+        Some(
+            "import {Component} from '@angular/core'; @Component({templateUrl:'./view.html'}) class View {} @Component({templateUrl:'./late.html'}) class Late {} @Component({templateUrl:'./parts/part.html', template:`<p>{{a}}</p>`}) class Part {}",
+        ),
+    ),
+    ("app/view.html", Some("<p>{{ a }}</p>")),
+    ("app/parts/part.html", Some("<p>{{ b }}</p>")),
+    ("app/style.css", Some("p {color:red;}")),
+    ("app/helper.ts", Some("export const helper = 1;")),
+    ("picked/one.html", Some("<p>{{ c }}</p>")),
+];
+
+/// Edits of that tree, each with whether it bears on the framework context.
+const COMPONENT_EDITS: &[(&str, &[Change], bool)] = &[
+    (
+        "a plain script",
+        &[("app/helper.ts", Some("export const helper = 2;"))],
+        false,
+    ),
+    (
+        "stylesheets",
+        &[("app/other.css", Some("p {}")), ("app/style.css", None)],
+        false,
+    ),
+    ("a page", &[("README.md", Some("# Read"))], false),
+    (
+        "an edited template",
+        &[("app/view.html", Some("<b>{{ a }}</b>"))],
+        true,
+    ),
+    (
+        "a missing template added",
+        &[("app/late.html", Some("<p>{{ l }}</p>"))],
+        true,
+    ),
+    ("a template removed", &[("app/view.html", None)], true),
+    (
+        "a package below the component",
+        &[("app/parts/package.json", Some("{}"))],
+        true,
+    ),
+    ("a component removed", &[("app/view.ts", None)], true),
+    (
+        "a component that states another template",
+        &[(
+            "app/view.ts",
+            Some(
+                "import {Component} from '@angular/core'; @Component({template:`<i>{{z}}</i>`}) class View {}",
+            ),
+        )],
+        true,
+    ),
+    (
+        "a script that becomes a component",
+        &[(
+            "app/helper.ts",
+            Some(
+                "import {Component} from '@angular/core'; @Component({template: chosen}) class Helper {}",
+            ),
+        )],
+        true,
+    ),
+    (
+        "a selected file",
+        &[("picked/three.html", Some("<p>{{ t }}</p>"))],
+        true,
+    ),
+    (
+        "a contested file",
+        &[("picked/two.html", Some("<p>{{ t }}</p>"))],
+        true,
+    ),
+];
+
+#[test]
+fn an_updated_context_is_the_context_of_the_changed_tree() {
+    let base = changed_tree(Tree::new(), COMPONENT_TREE);
+    let explicit =
+        ["picked/*.html", "picked/two.html"].map(|pattern| SyntaxFrameworkConfiguration {
+            include: vec![PathPattern(pattern.to_owned())],
+            angular: true,
+        });
+    let limits = SyntaxLimits::default();
+    let resolve = |tree: &Tree| {
+        let sources = tree
+            .keys()
+            .filter_map(|path| tree_source(tree, path))
+            .collect::<Vec<_>>();
+        FrameworkContext::resolve(&sources, &explicit, limits, &|| false).expect("context")
+    };
+    let context = resolve(&base);
+    assert!(context.resolved_under(&explicit, limits));
+    assert!(!context.resolved_under(&[], limits));
+    for (name, changes, bears) in COMPONENT_EDITS {
+        let tree = changed_tree(base.clone(), changes);
+        let paths = changes
+            .iter()
+            .map(|(path, _)| ProjectPath::new(*path).expect("changed path"))
+            .collect::<BTreeSet<_>>();
+        let updated = context
+            .updated(&paths, &|path| tree_source(&tree, path), &|| false)
+            .expect("updated context");
+        assert_eq!(updated.is_some(), *bears, "{name}");
+        let updated = updated.as_ref().unwrap_or(&context);
+        let whole = resolve(&tree);
+        assert_eq!(updated.warnings(), whole.warnings(), "{name}");
+        assert_eq!(
+            updated.paths().collect::<Vec<_>>(),
+            whole.paths().collect::<Vec<_>>(),
+            "{name}"
+        );
+        for path in tree.keys() {
+            let identity = tree_source(&tree, path).and_then(PackageSource::identity);
+            assert_eq!(updated.for_path(path), whole.for_path(path), "{name}");
+            assert_eq!(
+                updated.for_source(path, identity),
+                whole.for_source(path, identity),
+                "{name}"
+            );
+        }
+    }
+    let edited = BTreeSet::from([ProjectPath::new("app/helper.ts").expect("changed path")]);
+    let cancelled = context.updated(&edited, &|path| tree_source(&base, path), &|| true);
+    assert!(cancelled.is_err());
 }
 
 fn analyze_package(

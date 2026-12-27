@@ -1,8 +1,10 @@
 //! Path-specific lexical projections, keyed by row id within the repository index.
 
+mod live;
 mod pattern;
 mod search;
 
+pub(crate) use live::{follow, repair};
 pub use search::{HistoryDeclaration, HistoryMatch};
 
 use crate::lexical::{LexicalDocumentRecord, RepositoryLexicalRecord};

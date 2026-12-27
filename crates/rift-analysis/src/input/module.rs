@@ -15,6 +15,16 @@ use super::{
 
 use crate::analyzer::module::CargoManifests;
 
+/// The tree the documents of one build are a part of. Their modules are placed in the
+/// whole of it: a file's module can come from a file the build takes unchanged.
+#[derive(Debug, Clone, Copy)]
+pub struct ModuleTree<'input> {
+    /// Every parsed file of the tree in path order: the files of the input.
+    pub documents: &'input [&'input crate::IndexedFile],
+    /// The publication the build takes the unchanged files from.
+    pub base: &'input crate::WorkspaceSemantics,
+}
+
 /// Captured namespace, selected sources, and metadata used to place logical declarations.
 #[derive(Debug, Clone, Copy)]
 pub struct ModulePlacementInput<'input> {
@@ -37,6 +47,7 @@ pub struct ModulePlacementInput<'input> {
     resolution_paths: Option<&'input BTreeSet<ProjectPath>>,
     module_preparation: Option<&'input crate::WorkspaceSemantics>,
     cargo_manifests: Option<&'input Arc<CargoManifests>>,
+    tree: Option<ModuleTree<'input>>,
 }
 
 impl<'input> ModulePlacementInput<'input> {
@@ -65,6 +76,7 @@ impl<'input> ModulePlacementInput<'input> {
             resolution_paths: None,
             module_preparation: None,
             cargo_manifests: None,
+            tree: None,
         }
     }
 
@@ -161,6 +173,7 @@ impl<'input> ModulePlacementInput<'input> {
             resolution_paths: None,
             module_preparation: None,
             cargo_manifests: None,
+            tree: None,
         })
     }
 
@@ -180,10 +193,10 @@ impl<'input> ModulePlacementInput<'input> {
         self
     }
 
-    /// Takes the prepared Rust modules of `publication` as the ones this input prepares
-    /// from, in place of the publication it is built after. A preparation is kept only when
-    /// every input it read is as it was, so an earlier publication of another tree answers
-    /// no worse than the one the build follows.
+    /// Takes the prepared modules of `publication` as the first ones this input prepares
+    /// from, before those of the publication it is built after. A preparation is kept only
+    /// when every input it read is as it was, so an earlier publication of another tree
+    /// answers no worse than the one the build follows.
     #[must_use]
     pub const fn with_module_preparation_of(
         mut self,
@@ -195,6 +208,18 @@ impl<'input> ModulePlacementInput<'input> {
 
     pub(crate) const fn module_preparation(&self) -> Option<&'input crate::WorkspaceSemantics> {
         self.module_preparation
+    }
+
+    /// Places the documents of the build in `tree`, the files of this input. Without one
+    /// the documents are the whole tree.
+    #[must_use]
+    pub const fn with_tree(mut self, tree: Option<ModuleTree<'input>>) -> Self {
+        self.tree = tree;
+        self
+    }
+
+    pub(crate) const fn tree(&self) -> Option<ModuleTree<'input>> {
+        self.tree
     }
 
     /// Takes the Cargo manifests of this input's sources from `manifests`.
@@ -424,6 +449,7 @@ impl<'input> ModulePlacementInput<'input> {
             context_sources: &context,
             library: None,
             cargo_manifests: None,
+            tree: None,
             ..self
         };
         if crate::analyzer::module::library(&selected)

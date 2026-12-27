@@ -1,16 +1,19 @@
 //! Shared content and syntax facts for workspace files.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
-use rift_core::FileKey;
+use rift_analysis::{BuildPathRequest, PackageSource};
+use rift_core::{FileKey, ProjectPath};
 use rift_error::{RiftError, errors};
-#[cfg(test)]
 use rift_protocol::file_identity::FileIdentity;
-use rift_syntax::{SyntaxFacts, SyntaxLimits, SyntaxProvider, registry};
+use rift_syntax::{
+    SyntaxDocument, SyntaxFacts, SyntaxLimits, SyntaxProvider, SyntaxSource, registry,
+};
 
+use crate::held_trees::{HELD_FILE_BYTES_MIN, HeldTrees};
 use crate::repository_content::RepositoryContent;
 
 /// `cache.entry.count`: entries held by each bounded content cache.
@@ -47,6 +50,22 @@ struct ContentCacheState {
 
 const CACHE_PRUNE_INTERVAL: usize = 1_024;
 
+/// What the build manifest at one path requests, for the text it was read from.
+#[derive(Debug)]
+struct HeldRequest {
+    source: Weak<String>,
+    source_bytes_max: usize,
+    request: Option<Arc<BuildPathRequest>>,
+}
+
+/// The requests of the build manifests by path. A manifest whose text no index holds any
+/// more leaves with the next pruning.
+#[derive(Debug, Default)]
+struct BuildPathRequests {
+    held: BTreeMap<ProjectPath, HeldRequest>,
+    insertions_since_prune: usize,
+}
+
 /// Source content and syntax facts shared by workspace builds and byte reads.
 ///
 /// Syntax entries hold weak references and release files with their workspace snapshots.
@@ -56,6 +75,8 @@ const CACHE_PRUNE_INTERVAL: usize = 1_024;
 pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
+    held_trees: Arc<Mutex<HeldTrees>>,
+    build_path_requests: Arc<Mutex<BuildPathRequests>>,
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
     repositories: Arc<Mutex<HashMap<PathBuf, Weak<RepositoryContent>>>>,
@@ -82,6 +103,8 @@ impl Default for WorkspaceContentCache {
         Self {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
             object_bytes: Arc::default(),
+            held_trees: Arc::default(),
+            build_path_requests: Arc::default(),
             entry_count,
             _entry_count_reading: entry_count_reading,
             repositories: Arc::default(),
@@ -99,6 +122,45 @@ struct AttachedRepository {
 }
 
 impl WorkspaceContentCache {
+    /// What the build manifest at `path` requests of the file system, parsed again only
+    /// when `source` is another text than the one it was read from.
+    pub(crate) fn build_path_request(
+        &self,
+        path: &ProjectPath,
+        source: &Arc<String>,
+        limits: SyntaxLimits,
+    ) -> Option<Arc<BuildPathRequest>> {
+        let source_bytes_max = limits.source_bytes_max();
+        let mut requests = self
+            .build_path_requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = requests.held.get(path)
+            && std::ptr::eq(held.source.as_ptr(), Arc::as_ptr(source))
+            && held.source_bytes_max == source_bytes_max
+        {
+            return held.request.clone();
+        }
+        let request = BuildPathRequest::read(PackageSource::new(path, source), limits);
+        let request = request.map(Arc::new);
+        requests.held.insert(
+            path.clone(),
+            HeldRequest {
+                source: Arc::downgrade(source),
+                source_bytes_max,
+                request: request.clone(),
+            },
+        );
+        requests.insertions_since_prune += 1;
+        if requests.insertions_since_prune >= CACHE_PRUNE_INTERVAL {
+            requests.insertions_since_prune = 0;
+            requests
+                .held
+                .retain(|_, held| held.source.strong_count() > 0);
+        }
+        request
+    }
+
     pub(crate) fn has_repository(&self) -> bool {
         self.repository.get().is_some()
     }
@@ -282,6 +344,22 @@ impl WorkspaceContentCache {
             .restore(identity, source, context, provider)
     }
 
+    /// The first key from `key` on, over the contents found under its stat record, that names
+    /// no other bytes than `bytes` in the repository's store. A key that holds no stat record
+    /// names one content and answers itself.
+    pub(crate) fn unshared_key(&self, mut key: FileKey, bytes: &[u8]) -> FileKey {
+        let Some(repository) = self.content() else {
+            return key;
+        };
+        if !matches!(key.capture_identity(), Some(FileIdentity::Stat(_))) {
+            return key;
+        }
+        while repository.stores_other_bytes(&key, bytes) {
+            key = key.rewritten();
+        }
+        key
+    }
+
     /// Whether the repository content table holds the syntax facts `restore` would answer
     /// for `identity`. Reads no payload.
     pub(crate) fn holds_syntax(
@@ -331,6 +409,33 @@ impl WorkspaceContentCache {
         {
             repository.remember(identity, context, provider, facts, entries_max, reused);
         }
+    }
+
+    /// Analyzes an edited file. A large one is parsed through the tree its last edit left,
+    /// and leaves its own for the next.
+    ///
+    /// # Errors
+    /// Returns the provider's refusal of `source` under `limits`.
+    pub(crate) fn analyze_edited(
+        &self,
+        source: SyntaxSource<'_>,
+        provider: &dyn SyntaxProvider,
+        limits: SyntaxLimits,
+    ) -> Result<SyntaxDocument, RiftError> {
+        if source.text.len() < HELD_FILE_BYTES_MIN || !is_registered_provider(provider) {
+            return provider.analyze(source, limits);
+        }
+        let mut held = self.held_trees().take(source.path, provider);
+        let document = provider.analyze_held(source, limits, &mut held)?;
+        self.held_trees()
+            .hold(source.path, provider, source.text.len(), held);
+        Ok(document)
+    }
+
+    fn held_trees(&self) -> MutexGuard<'_, HeldTrees> {
+        self.held_trees
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn get(
@@ -459,7 +564,6 @@ fn is_registered_provider(provider: &dyn SyntaxProvider) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rift_core::ProjectPath;
     use rift_protocol::file_identity::GitBlobId;
 
     fn identity(id: u8, length: usize) -> FileKey {
@@ -471,7 +575,7 @@ mod tests {
             },
         )
     }
-    use rift_syntax::{RustSyntaxProvider, SyntaxSource};
+    use rift_syntax::RustSyntaxProvider;
 
     #[test]
     fn stat_cache_keys_distinguish_paths_and_replacement_files()
@@ -534,6 +638,65 @@ mod tests {
             assert!(Arc::ptr_eq(&retained.expect("captured source"), &source));
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_build_manifest_is_parsed_once_for_each_text() {
+        let cache = WorkspaceContentCache::default();
+        let path = ProjectPath::new("one/Cargo.toml").expect("path");
+        let manifest =
+            |name: &str| Arc::new(format!("[package]\nname = '{name}'\nversion = '0.1.0'\n"));
+        let limits = SyntaxLimits::DEFAULT;
+        let first = manifest("one");
+        let read = cache
+            .build_path_request(&path, &first, limits)
+            .expect("the library root is requested");
+        let again = cache
+            .clone()
+            .build_path_request(&path, &first, limits)
+            .expect("the held request");
+        assert!(Arc::ptr_eq(&read, &again));
+
+        let edited = manifest("two");
+        let current = cache
+            .build_path_request(&path, &edited, limits)
+            .expect("the edited manifest requests its root");
+        assert!(!Arc::ptr_eq(&read, &current));
+
+        // A text that requests nothing is held as such, and a bound is part of the answer.
+        let library = Arc::new("[package]\nname = 'one'\n[lib]\npath = 'lib.rs'\n".to_owned());
+        assert!(cache.build_path_request(&path, &library, limits).is_none());
+        let small = SyntaxLimits::new(8, 64, 512).expect("syntax bounds");
+        assert!(cache.build_path_request(&path, &edited, small).is_none());
+        assert!(cache.build_path_request(&path, &edited, limits).is_some());
+    }
+
+    #[test]
+    fn a_large_edited_file_answers_as_a_whole_parse_does() {
+        let provider = registry::provider_for_extension("rs").expect("the Rust provider");
+        let path = ProjectPath::new("large.rs").expect("path");
+        let limits = SyntaxLimits::DEFAULT;
+        let function = "pub fn beacon() -> &'static str {\n    \"A long line of light.\"\n}\n";
+        let mut text = function.repeat(HELD_FILE_BYTES_MIN / function.len() + 1);
+        let cache = WorkspaceContentCache::default();
+        for name in ["first", "second"] {
+            let middle = function.len() * 100;
+            text.insert_str(middle, &format!("pub struct {name};\n"));
+            let source = SyntaxSource {
+                path: &path,
+                text: &text,
+                identity: None,
+            };
+            assert_eq!(
+                cache
+                    .analyze_edited(source, provider, limits)
+                    .expect("facts"),
+                provider.analyze(source, limits).expect("facts"),
+            );
+            let held = cache.held_trees().take(&path, provider);
+            assert!(!held.is_empty(), "the edit left its tree");
+            cache.held_trees().hold(&path, provider, text.len(), held);
+        }
     }
 
     #[test]

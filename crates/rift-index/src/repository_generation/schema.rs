@@ -15,11 +15,22 @@ const LAYOUT: &[&str] = &[
         documents INTEGER NOT NULL DEFAULT 0
     )",
     "CREATE INDEX repo_generation_parent ON repo_generations(parent)",
+    // A checkout's head, with what the projections it serves hold together.
     "CREATE TABLE repo_views(
+        id INTEGER PRIMARY KEY,
         scope BLOB NOT NULL, registration BLOB NOT NULL,
         generation INTEGER NOT NULL REFERENCES repo_generations,
-        PRIMARY KEY(scope,registration)
+        documents INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0,
+        file_rows INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(scope,registration)
+    )",
+    // The projection a checkout's head serves at each path, moved with the head.
+    "CREATE TABLE repo_live(
+        view INTEGER NOT NULL REFERENCES repo_views ON DELETE CASCADE,
+        path TEXT NOT NULL, lexical INTEGER NOT NULL,
+        PRIMARY KEY(view,path)
     ) WITHOUT ROWID",
+    "CREATE UNIQUE INDEX repo_live_lexical ON repo_live(view,lexical)",
     "CREATE TABLE repo_commits(
         scope BLOB NOT NULL, oid TEXT NOT NULL, generation INTEGER NOT NULL REFERENCES repo_generations,
         position INTEGER NOT NULL,
@@ -183,6 +194,7 @@ pub(crate) fn compact(
         folded.insert(parent, child);
     }
     tx.execute("DELETE FROM repo_paths WHERE source IS NULL AND generation IN (SELECT id FROM repo_generations WHERE parent IS NULL)", [])?;
+    crate::repository_lexical::repair(&tx)?;
     release_unreferenced(&tx)?;
     crate::repository_lexical::optimize(&tx, progress)?;
     tx.commit()

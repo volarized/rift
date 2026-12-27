@@ -7299,3 +7299,79 @@ fn module_scope_tracks_nested_use_groups_and_relative_heads() {
         );
     }
 }
+
+/// The re-exports of one library file: each address with the one it stands for, in the
+/// order they were resolved.
+fn library_exports(source: &str) -> Vec<(String, String)> {
+    let prepared = prepared_project(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        &[("src/lib.rs", source)],
+    );
+    let address = |address: &SymbolAddress| {
+        let address = address.as_str();
+        address
+            .strip_prefix("rift://symbol/rust/")
+            .unwrap_or(address)
+            .to_owned()
+    };
+    prepared
+        .exports
+        .iter()
+        .map(|export| (address(&export.identity), address(&export.target)))
+        .collect()
+}
+
+#[test]
+fn a_long_chain_of_re_exports_reads_each_link_once() {
+    const LINKS: usize = 2_000;
+    let chain = |name: &str| {
+        let links = (0..LINKS)
+            .map(|link| {
+                format!(
+                    "pub mod m{link} {{ pub use super::m{}::{name}; }}\n",
+                    link + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        format!("{links}pub mod m{LINKS} {{ pub struct Item; }}\n")
+    };
+    let mut sorted = Vec::new();
+    // One name moves up one module with each pass over the globs, and in source order each
+    // named import waits for the one below it.
+    for name in ["*", "Item"] {
+        let mut exports = library_exports(&chain(name));
+        let (globs, requests) = super::EXPORT_WORK.get();
+        assert_eq!(exports.len(), LINKS, "{name}");
+        assert!(globs <= 10 * LINKS, "{name}: {globs}");
+        assert!(requests <= 2 * LINKS, "{name}: {requests}");
+        let target = format!("app/m{LINKS}#Item");
+        assert!(exports.iter().all(|(_, to)| *to == target), "{name}");
+        exports.sort();
+        sorted.push(exports);
+    }
+    assert_eq!(sorted[0], sorted[1]);
+}
+
+#[test]
+fn a_cycle_of_glob_re_exports_gives_each_module_the_names_of_the_others() {
+    let exports = library_exports(
+        "pub mod a { pub use super::b::*; pub struct A; }\n\
+         pub mod b { pub use super::c::*; pub struct B; }\n\
+         pub mod c { pub use super::a::*; pub struct C; }\n",
+    );
+    let expected = [
+        ("app/a#B", "app/b#B"),
+        ("app/b#C", "app/c#C"),
+        ("app/c#A", "app/a#A"),
+        ("app/a#C", "app/c#C"),
+        ("app/b#A", "app/a#A"),
+        ("app/c#B", "app/b#B"),
+    ];
+    assert_eq!(
+        exports,
+        expected.map(|(from, to)| (from.to_owned(), to.to_owned()))
+    );
+    let (globs, _) = super::EXPORT_WORK.get();
+    assert!(globs <= 60, "{globs}");
+}

@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use rift_core::ProjectPath;
 use rift_core::constants::RIFT_STATE_DIRECTORY;
+use rift_core::{FileIdentity, FileKey, ProjectPath};
 use tempfile::NamedTempFile;
 
 use crate::workspace::{ReadRecord, WorkspaceIndexLimits, read_file_bytes};
@@ -403,6 +403,16 @@ impl HeldRecord<'_> {
     pub(crate) fn holds(&self, stat: FileStat) -> bool {
         self.read.is_some_and(|read| read.stat == stat)
             && self.state.executable() == stat.executable()
+    }
+
+    /// The key of other bytes the file at `path` holds under `stat`, the stat of this
+    /// record. A record keyed by a Git blob leaves that key to the bytes of the blob.
+    pub(crate) fn rewritten_key(&self, path: &Path, stat: FileStat) -> FileKey {
+        let held = self.state.key();
+        match held.capture_identity() {
+            Some(FileIdentity::Stat(_)) => held.rewritten(),
+            _ => FileKey::captured(path, FileIdentity::Stat(stat)),
+        }
     }
 }
 

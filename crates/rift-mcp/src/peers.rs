@@ -7,15 +7,44 @@
 //! checkout published derives its whole index, and no worktree is the base of another.
 //!
 //! A linked worktree holds its base as the publication of one moment. When the main
-//! checkout publishes a whole capture that started after its `HEAD` moved, each linked
-//! worktree that lies over a base rebases onto that publication, and drops the old base once
-//! its own index replaced it. A worktree whose index was derived under other inputs, such as
-//! another language selection in its own `rift.toml`, keeps the base it holds. The main
-//! checkout's uncommitted edits publish its own index and rebase no worktree.
+//! checkout publishes every file of the commit its `HEAD` moved to, each linked worktree is
+//! compared with that publication, and one that shares half of its tree with it rebases onto
+//! it, in memory, and drops the old base once its own index replaced it. A worktree whose
+//! index was derived under other inputs, such as another language selection in its own
+//! `rift.toml`, keeps the base it holds, and so does one whose branch is far from the new
+//! commit. The main checkout's uncommitted edits publish its own index and rebase no
+//! worktree.
 //!
-//! A worktree whose index holds every file, because it was prepared before the main checkout
-//! or shared less than half of its tree with it, is not asked to rebase. Its next whole
-//! capture is laid over the publication last offered to it.
+//! An edit of the main checkout publishes an overlay of the last index it built whole, so
+//! that index stays the base the worktrees share. A commit folds the main checkout's
+//! publication into a new whole index in the background.
+//!
+//! Each edit resolves again every file whose rows the checkout's base does not hold as the
+//! checkout has them. Once these are more than [`RESOLVED_FILES_MAX`] in the main checkout,
+//! its uncommitted edits are folded into a new whole index, in the background. Its next
+//! publication is that index, or is laid over it, without a read of the unchanged files, and
+//! the count starts again.
+//!
+//! A linked worktree holds its difference to the main checkout, however many files a branch
+//! changes, and a whole index of its own only once more than half of its files are resolved
+//! again. Before one is folded, in the background as well, the worktree is compared with the
+//! main checkout's present base, and lies over that one when half of its files or less are
+//! left to resolve, as after a merge or a switch back. A worktree that holds a whole index
+//! of its own is compared when the main checkout commits, and when its own `HEAD` moves, as
+//! after a switch to a branch nearer to the main checkout. It goes back to an overlay once
+//! three eighths of its files or less are left to resolve, so one that stays near a half
+//! keeps the index it has.
+//!
+//! A fold holds no turn of the collection gate, so no edit waits for it. It starts, and
+//! goes from one of its phases to the next, while no build and no read waits, and it runs
+//! on one thread. It ends early when the publication took another base meanwhile. One fold
+//! or comparison runs at a time, so they hold one whole index at most beside those the
+//! checkouts publish; the files themselves are shared. How many checkouts are served, and
+//! how long an idle one is, bounds the indexes they hold.
+//!
+//! A worktree prepared before the main checkout holds every file. Once the main checkout is
+//! ready each of them is compared with its index in the background, one after the other, and
+//! lets go of its own when it lies near.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +53,38 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::{OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::validation::{IndexState, IndexValidation};
+use crate::collection_gate::CollectionGate;
+use crate::validation::{
+    IndexState, IndexValidation, takes_files_of_another_checkout, whole_index_beneath,
+};
+
+/// The files each edit of the main checkout may resolve again before its uncommitted edits
+/// are folded. They are folded for one index, the one its next edits and the worktrees share.
+///
+/// Resolving the 1,140 recorded files of a Python project of 3,138 files took 0.75 s, so
+/// 256 files take about 170 ms of the second an edit has.
+const RESOLVED_FILES_MAX: usize = 256;
+
+/// The files each edit of a checkout of `file_count` files may resolve again before the
+/// checkout gets another whole index. A linked worktree has none of its own while its base
+/// answers for half of its files: every whole index costs as much as the main checkout's.
+const fn resolved_files_max(is_main: bool, file_count: usize) -> usize {
+    if is_main {
+        RESOLVED_FILES_MAX
+    } else {
+        file_count / 2
+    }
+}
+
+/// The files a linked worktree of `file_count` files that has a whole index of its own may
+/// resolve over the main checkout's base to give that index up. They are fewer than the ones
+/// that made it whole, so the edits around one limit do not build it again and again.
+pub(crate) const fn returning_files_max(file_count: usize) -> usize {
+    file_count.saturating_mul(3) / 8
+}
+
+/// How long a fold that gives way sleeps before it looks at the gate again.
+const FOLD_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// The served checkouts of one repository, each with the index state it publishes.
 ///
@@ -38,6 +98,9 @@ pub(crate) struct PeerIndexes {
     /// Held by the one preparation that derives its whole index. A checkout admitted
     /// beside it waits here and then takes that index, instead of deriving a second one.
     whole: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a checkout's difference is folded into a whole index, or compared with
+    /// the main checkout's.
+    folding: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The commits the main checkout's `HEAD` named as two of its captures started.
@@ -47,7 +110,7 @@ pub(crate) struct PeerIndexes {
 /// whatever `HEAD` names by the time it publishes.
 #[derive(Debug, Default)]
 struct MainHeads {
-    /// The last whole capture the main checkout published.
+    /// The last capture of every file of a commit the main checkout published.
     published: Option<String>,
     /// The capture behind the publication the worktrees last took as their base.
     based: Option<String>,
@@ -77,6 +140,7 @@ impl PeerIndexes {
             published: Arc::default(),
             heads: Arc::default(),
             whole: Arc::default(),
+            folding: Arc::default(),
         }
     }
 
@@ -155,18 +219,28 @@ impl PeerIndexes {
         Some((base, self.authority_root.to_path_buf()))
     }
 
-    /// The complete index the main checkout publishes now, pinned at its stored generation,
-    /// when it publishes one that holds every file.
-    async fn main_base(&self) -> Option<rift_index::WorkspaceBase> {
-        let state = self.main_checkout()?;
+    /// The publication of the main checkout, once it answers for every file.
+    async fn main_publication(&self) -> Option<Arc<crate::validation::PublishedWorkspace>> {
+        self.publication(&self.authority_root).await
+    }
+
+    /// The publication of the checkout at `root`, once it answers for every file.
+    async fn publication(&self, root: &Path) -> Option<Arc<crate::validation::PublishedWorkspace>> {
+        let state = self.checkout(root)?.state.upgrade()?;
         let current = Arc::clone(&state.read().await.current);
-        if current.preparation.is_some() {
-            return None;
-        }
-        let index = current.reads.workspace_index_handle();
-        if index.base().is_some() {
-            return None;
-        }
+        current.preparation.is_none().then_some(current)
+    }
+
+    /// The complete index of the main checkout that holds every file, pinned at its stored
+    /// generation: the fold it was asked to take and did not publish yet, the one it
+    /// publishes now, or the base its edits lie over.
+    async fn main_base(&self) -> Option<rift_index::WorkspaceBase> {
+        let current = self.main_publication().await?;
+        let index = self
+            .checkout(&self.authority_root)
+            .and_then(|served| served.validation.upgrade())
+            .and_then(|validation| validation.next_base(&current))
+            .unwrap_or_else(|| whole_index_beneath(&current));
         prepare_pinned_reads(&index).await;
         let generation = stored_generation(&index, &current).await;
         Some(rift_index::WorkspaceBase::new(generation, index))
@@ -212,68 +286,331 @@ impl PeerIndexes {
             .is_some_and(|based| based != head)
     }
 
-    /// Called after the checkout at `root` published a whole capture that started at the
-    /// commit `head`. When it is the main checkout and the worktrees hold a base captured at
-    /// another commit, every linked worktree that lies over a base takes this publication as
-    /// its base: it rebases when its supervisor runs, and lets go of the base it held.
+    /// Called after the checkout at `root` published every file of the commit `head`: by a
+    /// whole capture that started there, by a capture of the files the commit moved, or
+    /// before the commit, which then moved none. When it is the main checkout and the
+    /// worktrees hold a base captured at another commit, every linked worktree that lies
+    /// over a base takes this publication as its base, folded when it is an overlay: it
+    /// rebases when its supervisor runs, and lets go of the base it held.
     ///
     /// A publication captured at the same commit, such as one that holds the main
     /// checkout's uncommitted edits, rebases no worktree.
-    pub(crate) async fn main_published(&self, root: &Path, head: String) {
+    pub(crate) async fn main_published(&self, root: &Path, head: String, gate: &CollectionGate) {
         if root != &*self.authority_root {
             return;
         }
-        self.locked_heads().published = Some(head.clone());
-        if !self.bases_differ_from(&head) {
-            return;
-        }
-        let Some(base) = self.main_base().await else {
+        let Some(current) = self.main_publication().await else {
             return;
         };
-        self.locked_heads().based = Some(head);
+        let whole = current.reads.workspace_index().base().is_none();
+        if whole {
+            // An overlay gives a worktree the base it lies over, which is of an earlier
+            // commit: a worktree that takes it is then offered the fold of this one.
+            self.locked_heads().published = Some(head.clone());
+        }
+        if !self.bases_differ_from(&head) {
+            self.fold_outgrown(root, gate).await;
+            return;
+        }
+        self.locked_heads().based = Some(head.clone());
+        if !whole {
+            let fold = self
+                .clone()
+                .fold(root.to_path_buf(), Some(head), gate.clone(), None);
+            drop(tokio::spawn(fold));
+        } else if let Some(base) = self.main_base().await {
+            self.offer(&base, gate);
+        }
+    }
+
+    /// Folds the difference of the checkout at `root` in the background once each edit
+    /// resolves more files for it than [`resolved_files_max`]. Does nothing while a fold
+    /// runs, or while the checkout has yet to take one: the next publication asks again.
+    pub(crate) async fn fold_outgrown(&self, root: &Path, gate: &CollectionGate) {
+        let Some(current) = self.publication(root).await else {
+            return;
+        };
+        let index = current.reads.workspace_index();
+        let is_main = root == &*self.authority_root;
+        if index.resolved_file_count() <= resolved_files_max(is_main, index.file_count()) {
+            return;
+        }
+        let owes_base = self
+            .serving(root)
+            .and_then(|(validation, _)| validation.upgrade())
+            .is_some_and(|validation| validation.owes_base(&current));
+        if owes_base {
+            return;
+        }
+        if let Ok(folding) = Arc::clone(&self.folding).try_lock_owned() {
+            let fold = self
+                .clone()
+                .fold(root.to_path_buf(), None, gate.clone(), Some(folding));
+            drop(tokio::spawn(fold));
+        }
+    }
+
+    /// Builds the publication of the checkout at `root` as an index that holds every file,
+    /// and hands it to that checkout. An edit published meanwhile stays: it is laid over the
+    /// fold. A linked worktree near the main checkout's base takes that one instead, and
+    /// nothing is folded.
+    ///
+    /// `head` is the commit the publication holds, when the fold follows a commit of the
+    /// main checkout: the fold is then offered to each linked worktree. The fold of a commit
+    /// that another one followed while it waited builds nothing, because the fold of the
+    /// later commit waits behind it. A stopped checkout ends its fold at the next phase, and
+    /// so does a publication over another base; the fold of a commit then starts again.
+    async fn fold(
+        self,
+        root: PathBuf,
+        head: Option<String>,
+        gate: CollectionGate,
+        folding: Option<OwnedMutexGuard<()>>,
+    ) {
+        let folding = match folding {
+            Some(folding) => Some(folding),
+            None => self.folding_turn(&root).await,
+        };
+        let Some(_folding) = folding else {
+            return;
+        };
+        while let Some((validation, cancellation)) = self.serving(&root) {
+            if !gate.idle(&cancellation).await
+                || head
+                    .as_deref()
+                    .is_some_and(|head| self.bases_differ_from(head))
+            {
+                return;
+            }
+            let Some(current) = self.publication(&root).await else {
+                return;
+            };
+            let found = whole_index_beneath(&current);
+            let index = current.reads.workspace_index_handle();
+            drop(current);
+            if Arc::ptr_eq(&found, &index) {
+                // A whole capture replaced the edits while an earlier fold ran.
+                if head.is_some() {
+                    self.offer(&rift_index::WorkspaceBase::new(None, index), &gate);
+                }
+                return;
+            }
+            let main = self.main_base_beside(&root, &found).await;
+            let turn = Yielding {
+                gate: gate.clone(),
+                cancellation: cancellation.clone(),
+                validation: std::sync::Weak::clone(&validation),
+                found: Arc::clone(&found),
+            };
+            let folded = turn.run(move |gives_way| {
+                if let Some(main) = main
+                    && let Some(laid) = laid_near(&index, &main, gives_way)?
+                {
+                    return Ok(laid);
+                }
+                rift_tracing::traced!(component = "index", operation = "index.fold", {
+                    index.folded(gives_way).map(|folded| {
+                        if !gives_way() {
+                            folded.prepare_reads();
+                        }
+                        Arc::new(folded)
+                    })
+                })
+            });
+            let folded = match folded.await {
+                Ok(folded) => folded,
+                Err(_) if cancellation.is_cancelled() => return,
+                Err(_) if !lies_over(&validation, &found) => {
+                    if head.is_some() {
+                        continue;
+                    }
+                    return;
+                }
+                Err(error) => {
+                    rift_tracing::warn!(
+                        component = "index",
+                        operation = "index.fold",
+                        root = %root.display(),
+                        error = %error,
+                        "a checkout's edits could not be folded into a new base"
+                    );
+                    return;
+                }
+            };
+            ask_to_take(&root, &validation, found, Arc::clone(&folded));
+            if head.is_some() {
+                self.offer(&rift_index::WorkspaceBase::new(None, folded), &gate);
+            }
+            return;
+        }
+    }
+
+    /// The turn of the checkout at `root` among the folds and comparisons, which run one at a
+    /// time; none once that checkout stops. The one before it can wait for as long as another
+    /// checkout is busy.
+    async fn folding_turn(&self, root: &Path) -> Option<OwnedMutexGuard<()>> {
+        let (_, cancellation) = self.serving(root)?;
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => None,
+            folding = Arc::clone(&self.folding).lock_owned() => Some(folding),
+        }
+    }
+
+    /// The main checkout's base, when the linked worktree at `root` lies over another whole
+    /// index, `found`. The main checkout has none beside its own.
+    async fn main_base_beside(
+        &self,
+        root: &Path,
+        found: &Arc<rift_index::WorkspaceIndex>,
+    ) -> Option<rift_index::WorkspaceBase> {
+        if root == &*self.authority_root {
+            return None;
+        }
+        self.main_base()
+            .await
+            .filter(|base| !Arc::ptr_eq(base.index(), found))
+    }
+
+    /// Offers `base` to each linked worktree: one that is near it rebases onto it.
+    fn offer(&self, base: &rift_index::WorkspaceBase, gate: &CollectionGate) {
         for (root, served) in self.served() {
             if root == *self.authority_root {
                 continue;
             }
-            let Some(validation) = served.validation.upgrade() else {
-                continue;
-            };
-            validation.set_rebase_target(base.clone());
-            if let Err(error) = validation.rebase_if_behind() {
-                rift_tracing::warn!(
-                    component = "index",
-                    operation = "index.build",
-                    root = %root.display(),
-                    error = %error,
-                    "a worktree could not be asked to rebase onto the main checkout"
-                );
+            if let Some(validation) = served.validation.upgrade() {
+                validation.set_rebase_target(base.clone());
+                self.compare_with_offered(&root, gate);
             }
         }
     }
 
+    /// Compares the linked worktree at `root` with the base last offered to it, in the
+    /// background. A worktree still in preparation is compared once it is prepared.
+    pub(crate) fn compare_with_offered(&self, root: &Path, gate: &CollectionGate) {
+        let compared = self.clone().compared(root.to_path_buf(), gate.clone());
+        drop(tokio::spawn(compared));
+    }
+
+    /// Asks the worktree at `root` to lie over the base last offered to it when it is near
+    /// that base, and drops the offer otherwise.
+    async fn compared(self, root: PathBuf, gate: CollectionGate) {
+        let Some(_folding) = self.folding_turn(&root).await else {
+            return;
+        };
+        while let Some((validation, cancellation)) = self.serving(&root) {
+            if !gate.idle(&cancellation).await {
+                return;
+            }
+            let offered = validation
+                .upgrade()
+                .and_then(|validation| validation.rebase_target());
+            let (Some(base), Some(current)) = (offered, self.publication(&root).await) else {
+                return;
+            };
+            let found = whole_index_beneath(&current);
+            if Arc::ptr_eq(&found, base.index()) {
+                if let Some(validation) = validation.upgrade() {
+                    validation.drop_target(base.index());
+                }
+                return;
+            }
+            let index = current.reads.workspace_index_handle();
+            drop(current);
+            let turn = Yielding {
+                gate: gate.clone(),
+                cancellation: cancellation.clone(),
+                validation: std::sync::Weak::clone(&validation),
+                found: Arc::clone(&found),
+            };
+            let target = base.clone();
+            let near = turn
+                .run(move |gives_way| laid_near(&index, &target, gives_way))
+                .await;
+            match near {
+                Ok(Some(laid)) => ask_to_take(&root, &validation, found, laid),
+                Ok(None) => {
+                    if let Some(validation) = validation.upgrade() {
+                        validation.drop_target(base.index());
+                    }
+                }
+                Err(_) if cancellation.is_cancelled() => {}
+                Err(_) if !lies_over(&validation, &found) => continue,
+                Err(error) => rift_tracing::warn!(
+                    component = "index",
+                    operation = "index.build",
+                    root = %root.display(),
+                    error = %error,
+                    "a worktree could not be compared with the main checkout's new base"
+                ),
+            }
+            return;
+        }
+    }
+
+    /// The validation of the checkout at `root` and the token that stops it, while it is
+    /// served.
+    fn serving(&self, root: &Path) -> Option<(Weak<IndexValidation>, CancellationToken)> {
+        let validation = self.checkout(root)?.validation;
+        let cancellation = validation.upgrade()?.cancellation.clone();
+        Some((validation, cancellation))
+    }
+
     /// Called after the initial preparation of the checkout at `root` published its complete
     /// index. When it is the main checkout, each linked worktree prepared before it holds
-    /// every file itself: the next whole capture of that worktree is laid over this index.
-    pub(crate) async fn main_prepared(&self, root: &Path) {
+    /// every file itself: this index is offered to it as its base.
+    pub(crate) async fn main_prepared(&self, root: &Path, gate: &CollectionGate) {
         if root != &*self.authority_root {
             return;
         }
-        let linked = self
+        // The first edit lies over this index: what its reads build lazily is built before.
+        if let Some(current) = self.main_publication().await {
+            let index = current.reads.workspace_index_handle();
+            drop(tokio::spawn(async move {
+                prepare_pinned_reads(&index).await;
+            }));
+        }
+        if self
             .served()
-            .into_iter()
-            .filter(|(root, _)| *root != *self.authority_root)
-            .filter_map(|(_, served)| served.validation.upgrade())
-            .collect::<Vec<_>>();
-        if linked.is_empty() {
+            .iter()
+            .all(|(root, _)| *root == *self.authority_root)
+        {
             return;
         }
         self.record_base_taken();
-        let Some(base) = self.main_base().await else {
-            return;
-        };
-        for validation in linked {
-            validation.set_rebase_target(base.clone());
+        if let Some(base) = self.main_base().await {
+            self.offer(&base, gate);
         }
+    }
+
+    /// Called after the checkout at `root` published the files of the commit its own `HEAD`
+    /// moved to. A linked worktree that lies over another whole index than the main
+    /// checkout's, its own or a former base, is compared with that one in the background: a
+    /// switch or a merge may have brought it near.
+    pub(crate) fn head_moved(&self, root: &Path, gate: &CollectionGate) {
+        if root == &*self.authority_root {
+            return;
+        }
+        let (peers, root, gate) = (self.clone(), root.to_path_buf(), gate.clone());
+        drop(tokio::spawn(async move {
+            {
+                // A fold of the main checkout under way offers a newer base first.
+                let Some(_folding) = peers.folding_turn(&root).await else {
+                    return;
+                };
+                peers.record_base_taken();
+                let Some(base) = peers.main_base().await else {
+                    return;
+                };
+                let Some((validation, _)) = peers.serving(&root) else {
+                    return;
+                };
+                if let Some(validation) = validation.upgrade() {
+                    validation.set_rebase_target_if_none(base);
+                }
+            }
+            peers.compared(root, gate).await;
+        }));
     }
 
     /// Every served checkout.
@@ -289,13 +626,120 @@ impl PeerIndexes {
             .collect()
     }
 
-    /// The index state the main checkout publishes, while it is served.
-    fn main_checkout(&self) -> Option<Arc<RwLock<IndexState>>> {
+    /// The checkout at `root`, when it was served.
+    fn checkout(&self, root: &Path) -> Option<ServedCheckout> {
         let checkouts = self
             .published
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        checkouts.get(&*self.authority_root)?.state.upgrade()
+        checkouts.get(root).cloned()
+    }
+}
+
+/// Whether the publication of `validation` still lies over the whole index `found`.
+fn lies_over(validation: &Weak<IndexValidation>, found: &Arc<rift_index::WorkspaceIndex>) -> bool {
+    validation
+        .upgrade()
+        .is_some_and(|validation| validation.lies_over(found))
+}
+
+/// Asks the checkout at `root` to lie over the base of `laid` in place of `found`.
+fn ask_to_take(
+    root: &Path,
+    validation: &Weak<IndexValidation>,
+    found: Arc<rift_index::WorkspaceIndex>,
+    laid: Arc<rift_index::WorkspaceIndex>,
+) {
+    let Some(validation) = validation.upgrade() else {
+        return;
+    };
+    // A checkout that built over another index meanwhile holds a newer one.
+    if validation.lies_over(&found)
+        && let Err(error) = validation.take_base(found, laid)
+    {
+        rift_tracing::warn!(
+            component = "index",
+            operation = "index.fold",
+            root = %root.display(),
+            error = %error,
+            "a checkout could not be asked to take a new base"
+        );
+    }
+}
+
+/// The tree of `index`, a linked worktree's, laid over `base`, or `None` when it needs a
+/// whole index of its own beside that base, or is not near enough to give up the one it has.
+/// The files that differ are counted first, so a tree far from `base` is not resolved over
+/// it.
+fn laid_near(
+    index: &rift_index::WorkspaceIndex,
+    base: &rift_index::WorkspaceBase,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Arc<rift_index::WorkspaceIndex>>, rift_error::RiftError> {
+    let files_max = if takes_files_of_another_checkout(index) {
+        resolved_files_max(false, index.file_count())
+    } else {
+        returning_files_max(index.file_count())
+    };
+    if index
+        .files_beside(base.index())
+        .is_none_or(|files| files > files_max)
+    {
+        return Ok(None);
+    }
+    let laid = index.relaid_over(base, cancelled)?;
+    Ok(laid
+        .filter(|laid| laid.resolved_file_count() <= files_max)
+        .map(Arc::new))
+}
+
+/// Work on the index of one checkout that gives way to its builds and reads.
+struct Yielding {
+    gate: CollectionGate,
+    cancellation: CancellationToken,
+    validation: Weak<IndexValidation>,
+    /// The whole index the publication lies over: the work is of no use once it left it.
+    found: Arc<rift_index::WorkspaceIndex>,
+}
+
+impl Yielding {
+    /// Runs `work` on one thread of its own. Between two of its phases it waits while a
+    /// build or a read waits, and it stops once the checkout does or its publication lies
+    /// over another index. The thread belongs to no runtime, so a stopping server does not
+    /// wait for the phase it is in.
+    async fn run<Answer: Send + 'static>(
+        self,
+        work: impl FnOnce(&(dyn Fn() -> bool + Sync)) -> Result<Answer, rift_error::RiftError>
+        + Send
+        + 'static,
+    ) -> Result<Answer, rift_error::RiftError> {
+        let failed = |detail: String| {
+            rift_error::errors::server::read_task()
+                .operation("index fold")
+                .detail(detail)
+                .error()
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .thread_name(|_| "rift-fold".to_owned())
+            // Without a handler a panic in the pool ends the process. The dropped sender
+            // answers for it here.
+            .panic_handler(|_| {})
+            .build()
+            .map_err(|error| failed(error.to_string()))?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        pool.spawn(move || {
+            let gives_way = || {
+                while !self.cancellation.is_cancelled() && self.gate.busy() {
+                    std::thread::sleep(FOLD_PAUSE);
+                }
+                self.cancellation.is_cancelled() || !lies_over(&self.validation, &self.found)
+            };
+            let _ = sender.send(work(&gives_way));
+        });
+        receiver
+            .await
+            .map_err(|_| failed("the fold ended without an answer".to_owned()))?
     }
 }
 
@@ -385,17 +829,18 @@ async fn main_head(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use rift_core::ProjectPath;
     use rift_history::fixture::{commit_all, commit_settled, git, init};
     use rift_index::{ChangeSet, WorkspaceIndex};
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::blocking::WorkerLanes;
-    use crate::validation::tests::preparation_context;
+    use crate::validation::tests::initial_preparation_context;
     use crate::validation::{
         CaptureWorkspace, IndexSupervisorContext, RebuildOutcome, RebuildRequest,
-        WorkspaceCandidate, build_workspace_candidate, prepare_initial_workspace,
+        WorkspaceCandidate, build_workspace_candidate, compare_commits, prepare_initial_workspace,
         rebuild_workspace,
     };
 
@@ -448,9 +893,8 @@ mod tests {
             std::fs::write(linked.join("lib.rs"), "pub fn cedar() {}\n")?;
 
             let peers = PeerIndexes::new(&main);
-            let lanes = WorkerLanes::isolated(2, 60_000);
-            let (main, main_invalidations) = served_context(&peers, &main, &lanes)?;
-            let (linked, linked_invalidations) = served_context(&peers, &linked, &lanes)?;
+            let (main, main_invalidations) = served_context(&peers, &main)?;
+            let (linked, linked_invalidations) = served_context(&peers, &linked)?;
             Ok(Self {
                 _folders: [folder, parent],
                 _invalidations: [main_invalidations, linked_invalidations],
@@ -460,14 +904,11 @@ mod tests {
         }
     }
 
-    /// The context of the checkout at `root` in the server that runs on `lanes`.
     fn served_context(
         peers: &PeerIndexes,
         root: &Path,
-        lanes: &WorkerLanes,
     ) -> TestResult<(IndexSupervisorContext, mpsc::Receiver<()>)> {
-        let (mut context, invalidations) =
-            preparation_context(root, IndexValidation::new, lanes.clone())?;
+        let (mut context, invalidations) = initial_preparation_context(root)?;
         peers.serve(root, &context.published, &context.validation);
         context.peers = Some(peers.clone());
         Ok((context, invalidations))
@@ -522,14 +963,7 @@ mod tests {
             rebuilt(&main, build_workspace_candidate).await?,
             RebuildOutcome::Published
         );
-        assert!(
-            linked.validation.observed_epoch() > asked,
-            "the new HEAD asks the worktree to rebase"
-        );
-        assert_ne!(
-            rebuilt(&linked, build_workspace_candidate).await?,
-            RebuildOutcome::Superseded
-        );
+        drops_the_offered_base(&linked, asked).await?;
         let before = held(&linked).await;
         assert!(
             lies_over(&before, &first),
@@ -612,8 +1046,8 @@ mod tests {
     }
 
     /// The events of a commit arrive one by one, so a capture that starts at the new `HEAD`
-    /// can name a part of its files. Its publication is no base for the worktree; the whole
-    /// capture it asks for is.
+    /// can name a part of its files. Its publication is no base for the worktree; the one
+    /// that holds every file the commit moved is.
     #[tokio::test]
     async fn a_publication_of_named_paths_at_a_new_head_is_replaced_by_the_complete_one()
     -> TestResult {
@@ -645,29 +1079,833 @@ mod tests {
         assert_rebases_onto_the_complete_publication(&main, &linked).await
     }
 
-    /// Runs the whole capture the main checkout owes at its new `HEAD`, then the rebuild the
-    /// linked worktree owes after it: the worktree lies over the publication that holds
+    /// Runs the rebuild the main checkout owes at its new `HEAD`, once its commits were
+    /// compared as a supervisor's turn compares them, then the rebuild the linked worktree
+    /// owes after it: the worktree lies over the publication that holds
     /// `fresh.rs`.
     async fn assert_rebases_onto_the_complete_publication(
         main: &IndexSupervisorContext,
         linked: &IndexSupervisorContext,
     ) -> TestResult {
         let asked = linked.validation.observed_epoch();
+        compare_commits(main).await?;
         assert_eq!(
             rebuilt(main, build_workspace_candidate).await?,
             RebuildOutcome::Published
         );
-        let complete = held(main).await;
+        assert!(!held(main).await.symbols("fresh")?.is_empty());
+        let complete = offered_base(main, linked, asked).await?;
         assert!(!complete.symbols("fresh")?.is_empty());
-        assert!(
-            linked.validation.observed_epoch() > asked,
-            "the whole capture at the new HEAD asks the worktree to rebase"
-        );
         assert_eq!(
             rebuilt(linked, build_workspace_candidate).await?,
-            RebuildOutcome::Published
+            RebuildOutcome::Unchanged
         );
         assert!(lies_over(held(linked).await.as_ref(), &complete));
+        Ok(())
+    }
+
+    /// The index the main checkout offers after a whole capture at a new `HEAD`, once the
+    /// worktree was asked to rebase past the epoch `asked`: its publication when that holds
+    /// every file, else the one its edits were folded into, which it publishes in its place.
+    async fn offered_base(
+        main: &IndexSupervisorContext,
+        linked: &IndexSupervisorContext,
+        asked: u64,
+    ) -> TestResult<Arc<WorkspaceIndex>> {
+        let published = held(main).await;
+        let main_epoch = main.published.read().await.current.epoch;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while linked.validation.observed_epoch() <= asked
+                || (published.base().is_some() && main.validation.observed_epoch() <= main_epoch)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the new HEAD asks the worktree to rebase")?;
+        if published.base().is_none() {
+            return Ok(published);
+        }
+        assert_eq!(
+            rebuilt(main, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        let folded = held(main).await;
+        assert!(folded.base().is_none(), "main publishes its folded index");
+        Ok(folded)
+    }
+
+    /// An edit of the main checkout holds the edited file alone and shares its last whole
+    /// index with the worktree, which is not asked to rebase.
+    #[tokio::test]
+    async fn an_edit_of_main_lies_over_the_index_the_worktrees_share() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        let asked = linked.validation.observed_epoch();
+        for name in ["maple", "birch"] {
+            std::fs::write(main.root.join("wide.rs"), format!("pub fn {name}() {{}}\n"))?;
+            main.validation
+                .observe_paths([ProjectPath::new("wide.rs")?])?;
+            assert_eq!(
+                rebuilt(&main, build_workspace_candidate).await?,
+                RebuildOutcome::Published
+            );
+            let edited = held(&main).await;
+            assert!(lies_over(&edited, &first));
+            assert_eq!(edited.own_file_count(), 1);
+            assert!(!edited.symbols(name)?.is_empty());
+            assert!(edited.symbols("wide")?.is_empty());
+        }
+        assert_eq!(linked.validation.observed_epoch(), asked);
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+        Ok(())
+    }
+
+    /// The main checkout's uncommitted edits are folded for itself alone, and the fold of a
+    /// commit that another one followed builds nothing.
+    #[tokio::test]
+    async fn a_fold_of_edits_asks_main_alone_and_one_of_an_older_commit_nobody() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        std::fs::write(main.root.join("wide.rs"), "pub fn maple() {}\n")?;
+        main.validation
+            .observe_paths([ProjectPath::new("wide.rs")?])?;
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        let peers = main
+            .peers
+            .clone()
+            .ok_or("main serves beside its worktree")?;
+        let epochs = || [&main, &linked].map(|context| context.validation.observed_epoch());
+
+        let before = epochs();
+        peers
+            .clone()
+            .fold(
+                main.root.clone(),
+                Some("an older commit".to_owned()),
+                main.lanes.gate.clone(),
+                None,
+            )
+            .await;
+        assert_eq!(epochs(), before);
+
+        let edited = held(&main).await;
+        fold(&main).await?;
+        assert!(epochs()[0] > before[0], "main is asked to take the fold");
+        assert_eq!(epochs()[1], before[1], "the worktree is not");
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        let folded = held(&main).await;
+        assert!(folded.base().is_none());
+        assert_eq!(folded.tree_revision(), edited.tree_revision());
+        assert!(!folded.symbols("maple")?.is_empty());
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+
+        edit(&main, "wide.rs", "pub fn birch() {}\n").await?;
+        let next = held(&main).await;
+        assert!(lies_over(&next, &folded));
+        assert_eq!(next.own_file_count(), 1);
+        Ok(())
+    }
+
+    /// Folds the edits `context` publishes, as the background does.
+    async fn fold(context: &IndexSupervisorContext) -> TestResult {
+        let peers = context.peers.clone().ok_or("served beside a peer")?;
+        let gate = context.lanes.gate.clone();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            peers.fold(context.root.clone(), None, gate, None),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Writes `path` in the checkout and publishes that edit.
+    async fn edit(context: &IndexSupervisorContext, path: &str, text: &str) -> TestResult {
+        std::fs::write(context.root.join(path), text)?;
+        context
+            .validation
+            .observe_paths([ProjectPath::new(path)?])?;
+        assert_eq!(
+            rebuilt(context, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        Ok(())
+    }
+
+    /// The main checkout publishes a source edit and a manifest while its earlier edit is
+    /// folded. Neither is lost: the next edit lies over the fold and holds all three files.
+    #[tokio::test]
+    async fn edits_published_during_a_fold_lie_over_it_with_the_next_one() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let first = held(&main).await;
+        edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
+        let folded = Arc::new(held(&main).await.folded(&|| false)?);
+
+        edit(&main, "extra0.rs", "pub fn birch() {}\n").await?;
+        let manifest = "[package]\nname = \"example\"\nversion = \"0.1.0\"\n";
+        edit(&main, "Cargo.toml", manifest).await?;
+        main.validation.take_base(first, Arc::clone(&folded))?;
+
+        edit(&main, "extra1.rs", "pub fn cedar() {}\n").await?;
+        let next = held(&main).await;
+        assert!(lies_over(&next, &folded));
+        for name in ["maple", "birch", "cedar"] {
+            assert!(!next.symbols(name)?.is_empty(), "{name}");
+        }
+        // The name `extra1` begins the names of ten other files too.
+        for name in ["wide", "extra0", "extra1"] {
+            let file = format!("{name}.rs");
+            let former = next.symbols(name)?;
+            assert!(
+                former
+                    .iter()
+                    .all(|found| found.file.path().as_str() != file),
+                "{name}"
+            );
+        }
+        assert!(
+            next.file_count() > folded.file_count(),
+            "the manifest is held"
+        );
+        Ok(())
+    }
+
+    /// A read asks for the rebuild of an edit while the edits before it are folded, and the
+    /// fold ends while that rebuild runs. The rebuild publishes, answers for all that was
+    /// observed, and the fold is still owed: the next build takes it and reads no file.
+    #[tokio::test]
+    async fn a_fold_that_ends_during_a_build_is_taken_by_the_next_one() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let first = held(&main).await;
+        edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
+        let folded = Arc::new(held(&main).await.folded(&|| false)?);
+
+        std::fs::write(main.root.join("extra0.rs"), "pub fn birch() {}\n")?;
+        main.validation
+            .observe_read_paths([ProjectPath::new("extra0.rs")?])?;
+        let validation = Arc::clone(&main.validation);
+        let (found, laid) = (Arc::clone(&first), Arc::clone(&folded));
+        let outcome = rebuilt(
+            &main,
+            move |root: &Path, limits, request: &RebuildRequest| {
+                let candidate = build_workspace_candidate(root, limits, request)?;
+                validation.take_base(Arc::clone(&found), Arc::clone(&laid))?;
+                Ok(candidate)
+            },
+        )
+        .await?;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        let current = Arc::clone(&main.published.read().await.current);
+        assert_eq!(current.epoch, main.validation.observed_epoch());
+        assert!(lies_over(current.reads.workspace_index(), &first));
+        assert!(main.validation.owes_base(&current));
+
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        let current = Arc::clone(&main.published.read().await.current);
+        let next = current.reads.workspace_index();
+        assert!(lies_over(next, &folded));
+        assert!(!main.validation.owes_base(&current));
+        for name in ["maple", "birch"] {
+            assert!(!next.symbols(name)?.is_empty(), "{name}");
+        }
+        Ok(())
+    }
+
+    /// The fold of a tree that lost a package matches the disk, so the checkout takes it and
+    /// answers for the observation that announced it.
+    #[tokio::test]
+    async fn a_checkout_that_lost_a_package_takes_its_fold() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        let package = main.root.join("beta");
+        std::fs::create_dir_all(package.join("src"))?;
+        std::fs::write(
+            package.join("Cargo.toml"),
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?;
+        std::fs::write(package.join("src/lib.rs"), "pub fn deep() {}\n")?;
+        prepare_initial_workspace(&main).await?;
+        let first = held(&main).await;
+
+        std::fs::remove_dir_all(&package)?;
+        main.validation.observe_paths([
+            ProjectPath::new("beta/Cargo.toml")?,
+            ProjectPath::new("beta/src/lib.rs")?,
+        ])?;
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        let current = held(&main).await;
+        assert!(lies_over(&current, &first));
+        let folded = Arc::new(current.folded(&|| false)?);
+        main.validation.take_base(first, Arc::clone(&folded))?;
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        assert!(Arc::ptr_eq(&held(&main).await, &folded));
+        Ok(())
+    }
+
+    /// A whole capture lies over the base the publication before it did and takes no fold, so
+    /// a fold that ended before it is still owed: the next build takes it and reads no file.
+    #[tokio::test]
+    async fn a_whole_capture_leaves_a_finished_fold_to_the_next_build() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        std::fs::write(
+            main.root.join("pyproject.toml"),
+            "[build-system]\nrequires=['pdm-backend']\nbuild-backend='pdm.backend'\n",
+        )?;
+        std::fs::create_dir(main.root.join("beacon"))?;
+        std::fs::write(
+            main.root.join("beacon/__init__.py"),
+            "def serve():\n    return 1\n",
+        )?;
+        prepare_initial_workspace(&main).await?;
+        let first = held(&main).await;
+        edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
+        let folded = Arc::new(held(&main).await.folded(&|| false)?);
+        main.validation
+            .take_base(Arc::clone(&first), Arc::clone(&folded))?;
+
+        // An import root that appears moves no file and asks for the whole workspace.
+        std::fs::create_dir(main.root.join("src"))?;
+        main.validation.observe_whole_workspace()?;
+        let whole = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::clone(&whole);
+        let capture = move |root: &Path, limits, request: &RebuildRequest| {
+            let candidate = build_workspace_candidate(root, limits, request)?;
+            if let WorkspaceCandidate::Stable { change_set, .. } = &candidate {
+                recorded.store(matches!(change_set, ChangeSet::Full), Ordering::SeqCst);
+            }
+            Ok(candidate)
+        };
+        assert_eq!(rebuilt(&main, capture).await?, RebuildOutcome::Published);
+        assert!(whole.load(Ordering::SeqCst));
+        let current = Arc::clone(&main.published.read().await.current);
+        assert!(lies_over(current.reads.workspace_index(), &first));
+        assert!(main.validation.owes_base(&current));
+
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        let current = Arc::clone(&main.published.read().await.current);
+        let next = current.reads.workspace_index();
+        assert!(lies_over(next, &folded));
+        assert!(!main.validation.owes_base(&current));
+        assert!(!next.symbols("maple")?.is_empty());
+        Ok(())
+    }
+
+    /// The edits of a worktree that lie over its own whole index are folded for it as the
+    /// main checkout's are.
+    #[tokio::test]
+    async fn a_worktree_over_its_own_whole_index_takes_the_fold_of_its_edits() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main: _main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&linked).await;
+        edit(&linked, "wide.rs", "pub fn maple() {}\n").await?;
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+
+        fold(&linked).await?;
+        assert_eq!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        let folded = held(&linked).await;
+        assert!(folded.base().is_none());
+        assert!(!folded.symbols("maple")?.is_empty());
+        Ok(())
+    }
+
+    /// Waits until `context` observed something past the epoch `asked`, then runs the
+    /// rebuild it owes, which names no file.
+    async fn takes_the_base_it_is_asked_for(
+        context: &IndexSupervisorContext,
+        asked: u64,
+    ) -> TestResult<Arc<WorkspaceIndex>> {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while context.validation.observed_epoch() <= asked {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the checkout is asked to take a base")?;
+        assert_eq!(
+            rebuilt(context, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        Ok(held(context).await)
+    }
+
+    /// Publishes what `context` observed under the epoch `asked`, then the base the
+    /// background asks it to take.
+    async fn publishes_and_takes_a_base(
+        context: &IndexSupervisorContext,
+        asked: u64,
+    ) -> TestResult<Arc<WorkspaceIndex>> {
+        assert_eq!(
+            rebuilt(context, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while context.validation.observed_epoch() <= asked {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the checkout is asked to take a base")?;
+        assert_eq!(
+            rebuilt(context, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        Ok(held(context).await)
+    }
+
+    /// A branch of 300 changed files stays an overlay in a worktree of 2,000 files, while the
+    /// main checkout folds as many uncommitted edits.
+    #[test]
+    fn a_worktree_holds_its_difference_up_to_half_of_its_files() {
+        assert!(300 <= resolved_files_max(false, 2_000));
+        assert!(1_001 > resolved_files_max(false, 2_000));
+        assert!(300 > resolved_files_max(true, 2_000));
+    }
+
+    /// A worktree gets a whole index of its own above half of its files, and keeps it while
+    /// its difference moves around that limit. It gives it up at three eighths, and is not
+    /// folded again before it passes a half.
+    #[tokio::test]
+    async fn a_worktree_around_the_limit_is_folded_once() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        assert_eq!(first.file_count(), 27, "26 Rust files and `rift.toml`");
+        let moved = |number: usize| format!("pub fn moved{number}() {{}}\n");
+        let shared = |number: usize| format!("pub fn extra{number}() {{}}\n");
+
+        // With `lib.rs` 13 of the 27 files differ: the overlay stays.
+        for number in 0..12 {
+            edit(&linked, &format!("extra{number}.rs"), &moved(number)).await?;
+        }
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+
+        std::fs::write(linked.root.join("extra12.rs"), moved(12))?;
+        let asked = linked
+            .validation
+            .observe_paths([ProjectPath::new("extra12.rs")?])?;
+        let whole = publishes_and_takes_a_base(&linked, asked).await?;
+        assert!(whole.base().is_none(), "14 files are more than half");
+
+        // At 13, 12 and 11 files the worktree keeps the index it has.
+        let peers = linked.peers.clone().ok_or("served beside a peer")?;
+        let gate = linked.lanes.gate.clone();
+        for number in (10..=12).rev() {
+            edit(&linked, &format!("extra{number}.rs"), &shared(number)).await?;
+            let asked = linked.validation.observed_epoch();
+            linked
+                .validation
+                .set_rebase_target(rift_index::WorkspaceBase::new(None, Arc::clone(&first)));
+            peers
+                .clone()
+                .compared(linked.root.clone(), gate.clone())
+                .await;
+            drops_the_offered_base(&linked, asked).await?;
+            assert!(lies_over(held(&linked).await.as_ref(), &whole));
+        }
+
+        // A whole capture that comes before the comparison goes by the same limit.
+        linked
+            .validation
+            .set_rebase_target(rift_index::WorkspaceBase::new(None, Arc::clone(&first)));
+        linked.validation.observe_whole_workspace()?;
+        assert_ne!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Superseded
+        );
+        assert!(!lies_over(held(&linked).await.as_ref(), &first));
+        assert!(linked.validation.rebase_target().is_none());
+
+        edit(&linked, "extra9.rs", &shared(9)).await?;
+        let asked = linked.validation.observed_epoch();
+        linked
+            .validation
+            .set_rebase_target(rift_index::WorkspaceBase::new(None, Arc::clone(&first)));
+        peers.compared(linked.root.clone(), gate).await;
+        let near = takes_the_base_it_is_asked_for(&linked, asked).await?;
+        assert!(lies_over(&near, &first), "10 files are three eighths");
+
+        for number in 9..12 {
+            edit(&linked, &format!("extra{number}.rs"), &moved(number)).await?;
+        }
+        let index = held(&linked).await;
+        assert!(lies_over(&index, &first));
+        assert_eq!(index.own_file_count(), 13);
+        Ok(())
+    }
+
+    /// A worktree that switched to a branch far from the main checkout gets a whole index of
+    /// its own, over which an edit holds one file. Once it switched back it lies over the
+    /// main checkout's index again.
+    #[tokio::test]
+    async fn a_worktree_far_from_the_main_checkout_is_folded_until_it_is_near_again() -> TestResult
+    {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+
+        // More files than the checkout has beside them.
+        let branch = (0..=held(&linked).await.file_count())
+            .map(|number| ProjectPath::new(format!("branch{number}.rs")))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (number, path) in branch.iter().enumerate() {
+            std::fs::write(
+                linked.root.join(path.as_str()),
+                format!("pub fn branch{number}() {{}}\n"),
+            )?;
+        }
+        let asked = linked.validation.observe_paths(branch.clone())?;
+        let folded = publishes_and_takes_a_base(&linked, asked).await?;
+        assert!(folded.base().is_none());
+        assert!(!folded.symbols("branch0")?.is_empty());
+
+        edit(&linked, "wide.rs", "pub fn maple() {}\n").await?;
+        let edited = held(&linked).await;
+        assert!(lies_over(&edited, &folded));
+        assert_eq!(edited.own_file_count(), 1);
+
+        for path in &branch {
+            std::fs::remove_file(linked.root.join(path.as_str()))?;
+        }
+        let asked = linked.validation.observe_paths(branch)?;
+        let near = publishes_and_takes_a_base(&linked, asked).await?;
+        assert!(lies_over(&near, &first));
+        assert_eq!(near.own_file_count(), 2, "lib.rs and wide.rs differ");
+        assert!(!near.symbols("maple")?.is_empty());
+        assert!(near.symbols("branch0")?.is_empty());
+        Ok(())
+    }
+
+    /// Waits until the worktree `linked` was compared with the base offered to it and dropped
+    /// it, without a rebuild after the epoch `asked`.
+    async fn drops_the_offered_base(linked: &IndexSupervisorContext, asked: u64) -> TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while linked.validation.rebase_target().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the comparison drops the base")?;
+        assert_eq!(linked.validation.observed_epoch(), asked);
+        Ok(())
+    }
+
+    /// A worktree that holds every file goes back to an overlay when the main checkout
+    /// commits the files that kept them apart.
+    #[tokio::test]
+    async fn a_whole_worktree_near_the_main_checkouts_commit_becomes_an_overlay() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        let write_branch = |root: &Path| -> TestResult {
+            for number in 0..40 {
+                std::fs::write(
+                    root.join(format!("branch{number}.rs")),
+                    format!("pub fn branch{number}() {{}}\n"),
+                )?;
+            }
+            Ok(())
+        };
+        write_branch(&linked.root)?;
+        prepare_initial_workspace(&linked).await?;
+        let asked = linked.validation.observed_epoch();
+        prepare_initial_workspace(&main).await?;
+        drops_the_offered_base(&linked, asked).await?;
+        assert!(held(&linked).await.base().is_none());
+
+        write_branch(&main.root)?;
+        commit_all(&main.root, "main takes the branch");
+        main.validation.observe_whole_workspace()?;
+        assert_eq!(
+            rebuilt(&main, build_workspace_candidate).await?,
+            RebuildOutcome::Published
+        );
+        let complete = offered_base(&main, &linked, asked).await?;
+        assert_eq!(
+            rebuilt(&linked, build_workspace_candidate).await?,
+            RebuildOutcome::Unchanged
+        );
+        let near = held(&linked).await;
+        assert!(lies_over(&near, &complete));
+        assert_eq!(near.own_file_count(), 1, "lib.rs differs");
+        assert!(!near.symbols("cedar")?.is_empty());
+        Ok(())
+    }
+
+    /// A worktree with a whole index of its own switches to a branch nearer to the main
+    /// checkout. The switch moves too few files to fold them, and `HEAD` moved: the worktree
+    /// lies over the main checkout's index again, without a commit there.
+    #[tokio::test]
+    async fn a_worktree_whose_head_moved_near_the_main_checkout_becomes_an_overlay() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        // Of the 27 files 15 differ with `lib.rs`, then 9.
+        for number in 0..14 {
+            std::fs::write(
+                linked.root.join(format!("extra{number}.rs")),
+                format!("pub fn moved{number}() {{}}\n"),
+            )?;
+        }
+        commit_all(&linked.root, "a far branch");
+        prepare_initial_workspace(&linked).await?;
+        let asked = linked.validation.observed_epoch();
+        prepare_initial_workspace(&main).await?;
+        drops_the_offered_base(&linked, asked).await?;
+        assert!(held(&linked).await.base().is_none());
+
+        for number in 8..14 {
+            std::fs::write(
+                linked.root.join(format!("extra{number}.rs")),
+                format!("pub fn extra{number}() {{}}\n"),
+            )?;
+        }
+        commit_all(&linked.root, "a nearer branch");
+        linked.validation.observe_git_control()?;
+        compare_commits(&linked).await?;
+        let asked = linked.validation.observed_epoch();
+        let near = publishes_and_takes_a_base(&linked, asked).await?;
+        assert!(lies_over(&near, &held(&main).await));
+        assert_eq!(near.own_file_count(), 9);
+        assert!(!near.symbols("moved0")?.is_empty());
+        assert!(near.symbols("moved9")?.is_empty());
+        Ok(())
+    }
+
+    /// Work on an index ends once its checkout publishes over another one.
+    #[tokio::test]
+    async fn work_on_an_index_ends_when_the_publication_leaves_it() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let found = held(&main).await;
+        edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
+        let work = Yielding {
+            gate: main.lanes.gate.clone(),
+            cancellation: main.validation.cancellation.clone(),
+            validation: Arc::downgrade(&main.validation),
+            found,
+        };
+        let work = tokio::spawn(work.run(|gives_way| {
+            while !gives_way() {
+                std::thread::sleep(FOLD_PAUSE);
+            }
+            Ok(())
+        }));
+        assert!(!work.is_finished());
+        fold(&main).await?;
+        rebuilt(&main, build_workspace_candidate).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), work).await???;
+        Ok(())
+    }
+
+    /// A panic in the work is answered as an error, and the server goes on.
+    #[tokio::test]
+    async fn work_that_panics_answers_an_error() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let work = Yielding {
+            gate: main.lanes.gate.clone(),
+            cancellation: main.validation.cancellation.clone(),
+            validation: Arc::downgrade(&main.validation),
+            found: held(&main).await,
+        };
+        let answered = work
+            .run(|_| -> Result<(), rift_error::RiftError> { panic!("the build of a fold fails") })
+            .await;
+        assert!(answered.is_err());
+        Ok(())
+    }
+
+    /// The fold the main checkout was asked to take is its base before it publishes it, so a
+    /// worktree that took it already is not sent back to the one before.
+    #[tokio::test]
+    async fn the_fold_main_is_asked_to_take_is_the_base_of_the_worktrees() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
+        let folded = Arc::new(held(&main).await.folded(&|| false)?);
+        main.validation
+            .take_base(Arc::clone(&first), Arc::clone(&folded))?;
+
+        let peers = main.peers.clone().ok_or("served beside a worktree")?;
+        let base = peers.main_base().await.ok_or("main is prepared")?;
+        assert!(Arc::ptr_eq(base.index(), &folded));
+        assert!(lies_over(held(&main).await.as_ref(), &first));
+
+        // A base offered while the worktree was compared with another one stays offered.
+        let taken = Arc::new(held(&linked).await.folded(&|| false)?);
+        linked.validation.set_rebase_target(base);
+        linked.validation.take_base(first, taken)?;
+        let offered = linked.validation.rebase_target().ok_or("still offered")?;
+        assert!(Arc::ptr_eq(offered.index(), &folded));
+        Ok(())
+    }
+
+    /// A fold does not start while a build holds the gate, and a stopped checkout ends it.
+    #[tokio::test]
+    async fn a_fold_waits_for_the_running_build_and_ends_with_its_checkout() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked: _linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        edit(&main, "wide.rs", "pub fn maple() {}\n").await?;
+        let asked = main.validation.observed_epoch();
+        let turn = main.collection_turn().await.ok_or("the gate is free")?;
+        let folding = fold(&main);
+        tokio::pin!(folding);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut folding)
+                .await
+                .is_err(),
+            "the fold waits"
+        );
+        main.validation.cancellation.cancel();
+        folding.await?;
+        assert_eq!(
+            main.validation.observed_epoch(),
+            asked,
+            "nothing was folded"
+        );
+        drop(turn);
+        Ok(())
+    }
+
+    /// A fold that waits behind the comparison of another checkout, which waits for the gate,
+    /// ends with its own checkout: the other one goes on.
+    #[tokio::test]
+    async fn a_fold_behind_another_checkout_ends_with_its_own() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&main).await?;
+        let peers = main.peers.clone().ok_or("served beside a peer")?;
+        let turn = main.collection_turn().await.ok_or("the gate is free")?;
+        peers.compare_with_offered(&linked.root, &main.lanes.gate);
+        // The comparison takes its turn before the fold asks for one, and keeps it: the gate is
+        // held.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while peers.folding.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let folding = fold(&main);
+        tokio::pin!(folding);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut folding)
+                .await
+                .is_err(),
+            "the fold waits"
+        );
+        main.validation.cancellation.cancel();
+        folding.await?;
+        assert!(
+            peers.folding.try_lock().is_err(),
+            "the comparison still waits"
+        );
+        drop(turn);
         Ok(())
     }
 
@@ -694,22 +1932,19 @@ mod tests {
             rebuilt(&main, build_workspace_candidate).await?,
             RebuildOutcome::Published
         );
-        assert!(
-            linked.validation.observed_epoch() > asked,
-            "the publication of the new HEAD asks the worktree to rebase"
-        );
+        let complete = offered_base(&main, &linked, asked).await?;
         assert_eq!(
             rebuilt(&linked, build_workspace_candidate).await?,
-            RebuildOutcome::Published
+            RebuildOutcome::Unchanged
         );
-        assert!(lies_over(held(&linked).await.as_ref(), &held(&main).await));
+        assert!(lies_over(held(&linked).await.as_ref(), &complete));
         Ok(())
     }
 
-    /// A worktree prepared before the main checkout holds every file. Its next whole capture
-    /// lies over the main checkout's index, and an edit after it reads one file.
+    /// A worktree prepared before the main checkout holds every file until that one is ready.
+    /// It is then asked to lie over its index, and an edit after it reads one file.
     #[tokio::test]
-    async fn a_worktree_prepared_before_the_main_checkout_takes_its_base_at_a_whole_capture()
+    async fn a_worktree_prepared_before_the_main_checkout_takes_its_base_once_that_is_ready()
     -> TestResult {
         let Checkouts {
             _folders,
@@ -721,19 +1956,14 @@ mod tests {
         assert!(held(&linked).await.base().is_none());
         let asked = linked.validation.observed_epoch();
         prepare_initial_workspace(&main).await?;
-        assert_eq!(
-            linked.validation.observed_epoch(),
-            asked,
-            "a worktree that holds every file is not asked to capture"
-        );
-
-        linked.validation.observe_whole_workspace()?;
+        let complete = offered_base(&main, &linked, asked).await?;
         assert_eq!(
             rebuilt(&linked, build_workspace_candidate).await?,
-            RebuildOutcome::Published
+            RebuildOutcome::Unchanged
         );
         let before = held(&linked).await;
-        assert!(lies_over(&before, &held(&main).await));
+        assert!(lies_over(&before, &complete));
+        assert_eq!(before.own_file_count(), 1, "lib.rs differs");
         assert!(!before.symbols("cedar")?.is_empty());
 
         let edited = ProjectPath::new("wide.rs")?;
@@ -756,8 +1986,41 @@ mod tests {
         Ok(())
     }
 
+    /// The edits of a worktree prepared before the main checkout lie over its own whole
+    /// index. An edit that comes once the main checkout is ready, before the worktree took
+    /// its index as the base, is laid over that index with the earlier ones.
+    #[tokio::test]
+    async fn an_edited_worktree_that_held_every_file_takes_the_base_with_its_next_edit()
+    -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&linked).await;
+        edit(&linked, "wide.rs", "pub fn maple() {}\n").await?;
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+
+        let asked = linked.validation.observed_epoch();
+        prepare_initial_workspace(&main).await?;
+        let complete = offered_base(&main, &linked, asked).await?;
+        edit(&linked, "extra0.rs", "pub fn birch() {}\n").await?;
+        let index = held(&linked).await;
+        assert!(lies_over(&index, &complete));
+        assert_eq!(
+            index.own_file_count(),
+            3,
+            "lib.rs and the edited files differ"
+        );
+        assert!(!index.symbols("maple")?.is_empty());
+        assert!(!index.symbols("birch")?.is_empty());
+        Ok(())
+    }
+
     /// A worktree that shares less than half of its tree with the main checkout stays whole.
-    /// The capture that found so drops the base, so no later capture builds over it again.
+    /// The comparison that found so drops the base, so no later capture builds over it.
     #[tokio::test]
     async fn a_worktree_that_shares_little_with_the_main_checkout_drops_the_offered_base()
     -> TestResult {
@@ -774,9 +2037,9 @@ mod tests {
             )?;
         }
         prepare_initial_workspace(&linked).await?;
+        let asked = linked.validation.observed_epoch();
         prepare_initial_workspace(&main).await?;
-        let current = Arc::clone(&linked.published.read().await.current);
-        assert!(linked.validation.whole_index_target(&current).is_some());
+        drops_the_offered_base(&linked, asked).await?;
 
         linked.validation.observe_whole_workspace()?;
         assert_ne!(

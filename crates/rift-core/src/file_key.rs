@@ -17,12 +17,24 @@ enum FileRecord {
     Captured {
         path: Option<Vec<u8>>,
         identity: FileIdentity,
+        /// How many earlier contents the same stat record named: a rewrite within the clock
+        /// resolution of the file system can leave every field of the record as it was.
+        #[serde(default, skip_serializing_if = "is_first")]
+        rewrite: u32,
     },
     Released {
         release: String,
         version: String,
         path: String,
     },
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the field by reference"
+)]
+const fn is_first(rewrite: &u32) -> bool {
+    *rewrite == 0
 }
 
 impl Serialize for FileKey {
@@ -66,7 +78,26 @@ impl FileKey {
             path: matches!(identity, FileIdentity::Stat(_))
                 .then(|| path.as_os_str().as_encoded_bytes().to_vec()),
             identity,
+            rewrite: 0,
         }))
+    }
+
+    /// The key of the next content found under the stat record this key holds. A blob and a
+    /// released file name one content, so their key stays.
+    #[must_use]
+    pub fn rewritten(&self) -> Self {
+        match self.0.as_ref() {
+            FileRecord::Captured {
+                path,
+                identity: identity @ FileIdentity::Stat(_),
+                rewrite,
+            } => Self(Arc::new(FileRecord::Captured {
+                path: path.clone(),
+                identity: *identity,
+                rewrite: rewrite.saturating_add(1),
+            })),
+            FileRecord::Captured { .. } | FileRecord::Released { .. } => self.clone(),
+        }
     }
 
     /// Names one immutable path in a published package release.
@@ -160,8 +191,14 @@ mod tests {
             key,
             FileKey::captured(Path::new("one"), FileIdentity::Stat(stat))
         );
-        let stored = serde_json::to_vec(&key).expect("encode key");
-        assert_eq!(key, serde_json::from_slice(&stored).expect("decode key"));
+        let rewritten = key.rewritten();
+        assert_ne!(rewritten, key);
+        assert_ne!(rewritten.rewritten(), rewritten);
+        assert_eq!(rewritten.capture_identity(), key.capture_identity());
+        for key in [key, rewritten] {
+            let stored = serde_json::to_vec(&key).expect("encode key");
+            assert_eq!(key, serde_json::from_slice(&stored).expect("decode key"));
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use rift_protocol::identity::{SymbolAddress, SymbolNamespace};
 
 use rift_analysis::WorkspaceSemantics;
 
-use super::widen::Structure;
+use super::widen::{Structure, rerooted};
 use super::{
     IndexContents, IndexedFile, ReadRecord, ReadableSymbol, Resolution, SharedFiles,
     SymbolDeclarations, TextSourceFile, WorkspaceIndex, WorkspaceIndexWarning,
@@ -330,7 +330,20 @@ impl WorkspaceIndex {
     /// warnings stay this index's own. An index that already is an overlay moves to the
     /// new base and keeps the paths it shadowed.
     #[must_use]
-    pub fn over(mut self, base: WorkspaceBase, removed: BTreeSet<ProjectPath>) -> Self {
+    pub fn over(self, base: WorkspaceBase, removed: BTreeSet<ProjectPath>) -> Self {
+        self.laid_over(base, removed, &BTreeSet::new())
+    }
+
+    /// Lays this index over `base` as [`Self::over`] does, where the files of `republished`
+    /// declare what the base's do and publish other names of other files. The overlay
+    /// answers for their rows, and no reader of such a file is read again for its sake: a
+    /// use of a published name is one of the declaration, which a changed file holds.
+    fn laid_over(
+        mut self,
+        base: WorkspaceBase,
+        removed: BTreeSet<ProjectPath>,
+        republished: &BTreeSet<ProjectPath>,
+    ) -> Self {
         let files = std::mem::take(&mut self.files).into_own();
         let text_files = std::mem::take(&mut self.text_files).into_own();
         let framework_sources = std::mem::take(&mut self.framework_sources).into_own();
@@ -362,6 +375,7 @@ impl WorkspaceIndex {
         let changed = shadowed
             .iter()
             .chain(files.keys())
+            .filter(|path| !republished.contains(*path))
             .cloned()
             .collect::<BTreeSet<_>>();
         let shadowed = Arc::new(shadowed);
@@ -374,7 +388,8 @@ impl WorkspaceIndex {
         self.raw_syntax = LayeredMap::over(raw_syntax, index, &shadowed, |base| &base.raw_syntax);
         self.left_out = LayeredMap::over(left_out, index, &shadowed, |base| &base.left_out);
         self.notebooks = LayeredMap::over(notebooks, index, &shadowed, |base| &base.notebooks);
-        let placed = Structure::new(&self, &base.index).placed(&changed);
+        let mut placed = Structure::new(&self, &base.index).placed(&changed);
+        placed.referring.extend(republished.iter().cloned());
         let invalidated = Arc::new(base.index.semantics.invalidated_by(
             &changed,
             &placed.roots,
@@ -399,51 +414,142 @@ impl WorkspaceIndex {
     /// Builds the tree `contents` holds as an overlay of `base`: the files that differ
     /// from the base are derived and held, their edges are resolved against the base's,
     /// and every other fact is read from it. A file whose module placement the delta changes
-    /// is held too: its declarations have other addresses than the base's.
+    /// is held too: its declarations have other addresses than the base's. So is a file whose
+    /// own rows follow a changed one, over any number of files between them: it publishes
+    /// its names, implements its type or expands its macro.
+    ///
+    /// Which files those are is known once the modules of the tree are placed. The build
+    /// starts with the ones `prior` held, and when this tree has others it derives the delta
+    /// again with them, out of what the first pass derived. The modules are placed over the
+    /// whole tree in both passes, so the second one finds the files the first did.
     ///
     /// `contents` holds every file of the tree. A file the base holds under the same
-    /// bytes is one the build took from it, and the overlay holds none of those.
+    /// bytes is one the build took from it, and the overlay holds none of those. `edit`
+    /// names what an edit of `prior` can have changed; without it every file is compared.
+    ///
+    /// A tree whose invalidated files are more than half of it is built whole, but not by an
+    /// edit, which waits for the files it changed alone: the whole build is left to the next
+    /// scan of the tree or to the fold behind the publication.
     ///
     /// # Errors
     ///
-    /// Returns the build error of the changed files, or of the resolution of their edges.
+    /// Returns the build error of the changed files, or of the resolution of their edges, and
+    /// refuses once `cancelled` answers that the build is of no use.
     pub(super) fn built_over(
         base: &WorkspaceBase,
         (root, owner): (PathBuf, SymbolNamespace),
         contents: &IndexContents,
         (composition, limits, language, text_inclusion, (cache, lineage, proof)): IndexParts,
-        prior: Option<&Self>,
+        (prior, edit): (Option<&Self>, Option<&EditedPaths<'_>>),
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
-        let (contents, frameworks, promoted, carried) =
-            contents.reframed_over(base.index(), &language, limits.syntax())?;
-        let (mut delta, removed, reads) = contents.differing_from(base.index(), &promoted);
-        delta.shared.frameworks = Some(frameworks);
-        delta.shared.framework_warnings = carried;
-        Self::from_parts_with_owner(
-            (root, owner),
-            delta,
-            composition,
-            limits,
-            language,
-            text_inclusion,
-            (cache, lineage, proof),
-            None,
-        )?
-        .over(base.clone(), removed)
-        .with_shared_reads(reads)
-        .resolved_after(prior)
+        let changed = contents.changed_over(base.index(), edit.and_then(|edit| edit.near.as_ref()));
+        let moved = contents.moved_over(base.index(), &changed);
+        let following = |index: &Self| {
+            let (placed, published) = (
+                index.semantics.placed_apart(),
+                index.semantics.published_apart(),
+            );
+            placed
+                .union(published)
+                .filter(|path| contents.files.contains_key(*path))
+                .filter(|path| !changed.contains(*path) && !moved.contains(*path))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let derived = |followers: &BTreeSet<ProjectPath>, previous: Option<&Self>| {
+            let (contents, frameworks, promoted, carried) = contents.reframed_over(
+                (base.index(), &changed),
+                moved.union(followers).cloned().collect(),
+                &language,
+                limits.syntax(),
+                cancelled,
+            )?;
+            let (mut delta, removed, reads) =
+                contents.differing_from(base.index(), (&changed, &promoted), edit);
+            delta.shared.frameworks = Some(frameworks);
+            delta.shared.framework_warnings = carried;
+            delta.shared.base = Some(Arc::clone(base.index()));
+            let index = Self::from_parts_cancellable(
+                (root.clone(), owner.clone()),
+                delta,
+                composition.clone(),
+                limits,
+                Arc::clone(&language),
+                text_inclusion.clone(),
+                (cache.clone(), lineage.clone(), proof.clone()),
+                (previous, cancelled),
+            )?;
+            Ok::<_, RiftError>((index, removed, reads))
+        };
+        // The files the last publication held over its base keep what it derived: an edit on
+        // a branch derives the edited file, not every file of the branch.
+        let previous = prior.filter(|prior| prior.under().is_some());
+        let expected = previous.map(following).unwrap_or_default();
+        let mut built = derived(&expected, previous)?;
+        let found = following(&built.0);
+        if found != expected {
+            // What moved since `prior` is what the first pass found.
+            let moved_since = std::mem::take(&mut built.0.lexical_projection_changes);
+            built = derived(&found, Some(&built.0))?;
+            built.0.lexical_projection_changes = moved_since;
+        }
+        let (index, removed, reads) = built;
+        // A file the framework context reads otherwise has other syntax than the base's.
+        let republished = found
+            .into_iter()
+            .filter(|path| index.semantics.published_apart().contains(path))
+            .filter(|path| {
+                index.frameworks.for_path(path) == base.index().frameworks.for_path(path)
+            })
+            .collect();
+        index
+            .laid_over(base.clone(), removed, &republished)
+            .with_shared_reads(reads)
+            .resolved_after(prior, edit.is_some(), cancelled)
     }
 
     /// This overlay with its edges resolved: the edges of `prior`, an earlier build of the
     /// same tree, when this overlay answers for exactly the tree that build resolved, and
-    /// otherwise a resolution of the invalidated files over the base.
-    fn resolved_after(self, prior: Option<&Self>) -> Result<Self, RiftError> {
+    /// otherwise a resolution of the invalidated files over the base. A tree that outgrows
+    /// its base is built whole unless this overlay is one of an edit.
+    fn resolved_after(
+        self,
+        prior: Option<&Self>,
+        edited: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, RiftError> {
         match prior.filter(|prior| self.holds_tree_resolved_by(prior)) {
             Some(prior) => Ok(self.carrying_resolution_of(prior)),
-            None => {
-                self.resolve_edges_after(prior.and_then(Self::resolved_edges).map(AsRef::as_ref))
-            }
+            None if !edited && self.outgrows_base() => self.folded(cancelled),
+            None => self.resolve_edges_cancellable(cancelled),
         }
+    }
+
+    /// Whether the invalidated files of this overlay cover more than half of its tree, which
+    /// resolves no cheaper than a whole build.
+    fn outgrows_base(&self) -> bool {
+        self.invalidated()
+            .is_some_and(|invalidated| invalidated.len().saturating_mul(2) > self.files.len())
+    }
+
+    /// The paths at which a tree can differ from `base` once `touched` changed in this one:
+    /// those and the ones this index differs at. An index that is `base` differs at none.
+    pub(super) fn paths_near(&self, touched: &BTreeSet<&ProjectPath>) -> BTreeSet<ProjectPath> {
+        let mut near = touched
+            .iter()
+            .map(|path| (*path).clone())
+            .collect::<BTreeSet<_>>();
+        if let Some((_, shadowed)) = self.under() {
+            near.extend(
+                shadowed
+                    .iter()
+                    .chain(self.files.own().keys())
+                    .chain(self.text_files.own().keys())
+                    .cloned(),
+            );
+        }
+        near
     }
 
     /// Whether this overlay lies over the tree `prior` resolved: the same base, the same
@@ -747,20 +853,20 @@ impl WorkspaceIndex {
     /// the base joins the invalidated set. The overlay's declarations and symbol view stay
     /// as [`Self::over`] left them. An index that holds every file resolves nothing.
     ///
+    /// The build of the overlay's own files prepared the modules of this tree, so the
+    /// resolution takes them from it.
+    ///
     /// # Errors
     ///
     /// Returns the build error of the resolution when the tree does not index.
     pub fn resolve_edges(self) -> Result<Self, RiftError> {
-        self.resolve_edges_after(None)
+        self.resolve_edges_cancellable(&|| false)
     }
 
-    /// Resolves the edges of this overlay's tree as [`Self::resolve_edges`] does, taking
-    /// the prepared Rust modules of `prior`, the resolution of an earlier build of this
-    /// overlay, when every file and input they read is as it was: a build that finds the
-    /// tree it published prepares nothing again.
-    fn resolve_edges_after(
+    /// Resolves as [`Self::resolve_edges`] does, and asks `cancelled` between the phases.
+    fn resolve_edges_cancellable(
         mut self,
-        prior: Option<&WorkspaceSemantics>,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Self, RiftError> {
         let IndexLayer::Overlay {
             base, invalidated, ..
@@ -769,9 +875,6 @@ impl WorkspaceIndex {
             return Ok(self);
         };
         let invalidated = Arc::clone(invalidated);
-        if invalidated.len().saturating_mul(2) > self.files.len() {
-            return self.into_whole();
-        }
         let base = base.index();
         let (build_path_requests, build_paths) = self.build_observations(base);
         let contents = IndexContents {
@@ -794,10 +897,10 @@ impl WorkspaceIndex {
             contents.sorted(),
             self.limits,
             Some(base.semantics.as_ref()),
-            (&self.content_cache, &|| false),
+            (&self.content_cache, cancelled),
             Resolution {
                 paths: Some(invalidated.as_ref()),
-                preparation: prior,
+                preparation: Some(self.semantics.as_ref()),
             },
         )?;
         let mut answered = built.semantics.files_stating_other_uses(&base.semantics);
@@ -840,29 +943,102 @@ impl WorkspaceIndex {
         }
     }
 
+    /// The files each edit of this checkout resolves again: those whose rows this overlay
+    /// answers for in place of its base's, and at least the ones it holds itself. An index
+    /// that holds every file has none.
+    #[must_use]
+    pub fn resolved_file_count(&self) -> usize {
+        self.invalidated().map_or(0, |invalidated| {
+            invalidated.len().max(self.own_file_count())
+        })
+    }
+
+    /// The files at which this tree and the one `base` holds differ, in bytes or executable
+    /// bit, or `None` when `base` was derived under other inputs. Texts at two addresses are
+    /// compared once; no file is read.
+    #[must_use]
+    pub fn files_beside(&self, base: &Self) -> Option<usize> {
+        if !self.accepts_base(base) {
+            return None;
+        }
+        let texts = self
+            .text_files
+            .iter()
+            .filter(|(path, file)| {
+                !base
+                    .text_files
+                    .get(*path)
+                    .is_some_and(|held| shares_text(held, file) || equal_text(held, file))
+            })
+            .count();
+        // A source outside the text selection is held for its syntax alone.
+        let sources = self
+            .files
+            .iter()
+            .filter(|(path, _)| !self.text_files.contains_key(*path))
+            .filter(|(path, file)| {
+                !base
+                    .files
+                    .get(*path)
+                    .is_some_and(|held| shares_bytes(held, file) || equal_source(held, file))
+            })
+            .count();
+        let removed = base
+            .files
+            .keys()
+            .chain(base.text_files.keys())
+            .filter(|path| !self.files.contains_key(*path) && !self.text_files.contains_key(*path))
+            .collect::<BTreeSet<_>>()
+            .len();
+        Some(texts.saturating_add(sources).saturating_add(removed))
+    }
+
+    /// The files this index holds itself; the others are its base's.
+    #[must_use]
+    pub fn own_file_count(&self) -> usize {
+        self.text_files.own().len()
+    }
+
     /// Builds this tree whole: every file the overlay and its base share, held by an index
-    /// that reads no base. An overlay whose invalidated files cover more than half of the
-    /// tree resolves no cheaper than that.
-    fn into_whole(self) -> Result<Self, RiftError> {
+    /// that reads no base. A tree that shares less than half of its files with a base it is
+    /// first laid over is built this way, and a checkout's edits are folded this way into the
+    /// base its next ones lie over.
+    ///
+    /// The result holds the tree this overlay holds, so it answers for the same revision and
+    /// can take its place. `cancelled` is asked between the phases of the build.
+    ///
+    /// # Errors
+    ///
+    /// Returns the build error of the tree, or cancellation.
+    pub fn folded(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Self, RiftError> {
         let base = self.base().map(|base| Arc::clone(base.index()));
         let (build_path_requests, build_paths) = base.as_deref().map_or(
             (self.build_path_requests.clone(), self.build_paths.clone()),
             |base| self.build_observations(base),
         );
-        let contents = IndexContents {
+        let mut contents = IndexContents {
             files: self.files.flattened().into_owned(),
             text_files: self.text_files.flattened().into_owned(),
             framework_sources: self.framework_sources.flattened().into_owned(),
             build_path_requests,
-            build_paths,
+            build_paths: BTreeMap::new(),
             raw_syntax: self.raw_syntax.flattened().into_owned(),
             left_out: self.left_out.flattened().into_owned(),
             warnings: self.warnings.clone(),
             partial: false,
             shared: SharedFiles::default(),
         }
-        .with_own_reads(self.shared_reads(), &|_| false);
-        Self::from_parts_with_owner(
+        .with_own_reads(self.shared_reads());
+        // The base observed the paths of packages this tree removed as well. The fold asks for
+        // what its own manifests state, as the edit that follows it does, and keeps the kinds
+        // this tree was resolved with.
+        contents.capture_build_paths(&self.root, self.limits, (&self.content_cache, cancelled))?;
+        for (path, kind) in &mut contents.build_paths {
+            if let Some(held) = build_paths.get(path) {
+                *kind = *held;
+            }
+        }
+        let mut folded = Self::from_parts_cancellable(
             (self.root.clone(), self.owner.clone()),
             contents,
             self.composition.clone(),
@@ -874,8 +1050,10 @@ impl WorkspaceIndex {
                 self.lineage.clone(),
                 self.read_proof.clone(),
             ),
-            base.as_deref(),
-        )
+            (base.as_deref(), cancelled),
+        )?;
+        folded.revision = self.revision;
+        Ok(folded)
     }
 
     /// Source bytes this index holds that its base does not: the bytes of the overlay's
@@ -918,6 +1096,34 @@ pub(super) type Reframed<'contents> = (
     Vec<WorkspaceIndexWarning>,
 );
 
+/// What an edit of a publication can have changed over the base both trees lie over.
+pub(super) struct EditedPaths<'edit> {
+    /// Every path at which the edited tree can differ from the base, or `None` when the
+    /// publication lay over another base: every file is then compared, by the address of its
+    /// text.
+    pub(super) near: Option<BTreeSet<ProjectPath>>,
+    /// The paths the edit read again: the read of each is the one its file records.
+    pub(super) read_again: &'edit BTreeSet<&'edit ProjectPath>,
+    /// The publication's own reads of the files it shares with the base.
+    pub(super) reads: Option<&'edit BTreeMap<ProjectPath, ReadRecord>>,
+}
+
+impl EditedPaths<'_> {
+    /// The read the edited publication records for the file at `path` in place of the
+    /// base's.
+    fn read_of(&self, path: &ProjectPath) -> Option<ReadRecord> {
+        if self.read_again.contains(path) {
+            return None;
+        }
+        self.reads?.get(path).copied()
+    }
+}
+
+/// Whether a tree takes `text` from its base, as [`shares_bytes`] tells of a source.
+fn shares_text(held: &TextSourceFile, text: &TextSourceFile) -> bool {
+    Arc::ptr_eq(&held.content, &text.content) && held.executable == text.executable
+}
+
 /// Whether a tree takes `file` from its base: the bytes the base `held` at the same path,
 /// with the same executable bit.
 fn shares_bytes(held: &IndexedFile, file: &IndexedFile) -> bool {
@@ -940,13 +1146,69 @@ pub(super) type IndexParts = (
     ),
 );
 
+/// Whether two reads of a file hold the same bytes and executable bit at two addresses.
+fn equal_text(held: &TextSourceFile, text: &TextSourceFile) -> bool {
+    held.executable == text.executable && held.content == text.content
+}
+
+/// Whether two sources hold the same bytes and executable bit, as [`equal_text`] tells of a
+/// text.
+fn equal_source(held: &IndexedFile, file: &IndexedFile) -> bool {
+    held.executable() == file.executable() && held.source_content() == file.source_content()
+}
+
 impl IndexContents {
-    /// The files of these contents that differ from `base`, and the paths `base` holds
-    /// that these contents do not.
+    /// Takes from `base` each file these contents hold with the same bytes and executable
+    /// bit at another address, so that it counts as shared: a file edited back to the text
+    /// of the base leaves the overlay. The file keeps this tree's own read. Only the paths
+    /// of `among` are looked at, when given, and only texts of one length are compared.
+    pub(super) fn take_equal_files(
+        &mut self,
+        base: &WorkspaceIndex,
+        among: Option<&BTreeSet<&ProjectPath>>,
+    ) {
+        let within = |path: &ProjectPath| among.is_none_or(|among| among.contains(path));
+        let take = |files: &mut BTreeMap<ProjectPath, Arc<TextSourceFile>>,
+                    held: &LayeredMap<Arc<TextSourceFile>>| {
+            for (path, file) in files.iter_mut().filter(|(path, _)| within(path)) {
+                if let Some(held) = held.get(path)
+                    && !shares_text(held, file)
+                    && equal_text(held, file)
+                {
+                    *file = Arc::new(TextSourceFile {
+                        read: file.read,
+                        ..(**held).clone()
+                    });
+                }
+            }
+        };
+        take(&mut self.text_files, &base.text_files);
+        take(&mut self.framework_sources, &base.framework_sources);
+        for (path, file) in self.files.iter_mut().filter(|(path, _)| within(path)) {
+            if let Some(held) = base.files.get(path)
+                && !shares_bytes(held, file)
+                && equal_source(held, file)
+            {
+                *file = Arc::clone(held);
+            }
+        }
+        for (path, state) in self.left_out.iter_mut().filter(|(path, _)| within(path)) {
+            if let Some(held) = base.left_out.get(path)
+                && held.executable == state.executable
+                && held.source == state.source
+            {
+                state.source = Arc::clone(&held.source);
+            }
+        }
+    }
+
+    /// The files of these contents that differ from `base`, the paths `base` holds that
+    /// these contents do not, and this tree's reads of the files both share.
     ///
     /// A file is the base's when it shares the base's bytes at the same path and holds
-    /// the same executable bit, which is how a read takes a file from the base. Warnings
-    /// and build observations stay whole: they describe the tree, not a file.
+    /// the same executable bit, which is how a read takes a file from the base. Those that
+    /// do not are in `changed`, and a `forced` one is held all the same. Warnings and build
+    /// observations stay whole: they describe the tree, not a file.
     #[expect(
         clippy::too_many_lines,
         reason = "one comparison decides what an overlay holds"
@@ -954,39 +1216,55 @@ impl IndexContents {
     pub(super) fn differing_from(
         &self,
         base: &WorkspaceIndex,
-        forced: &BTreeSet<ProjectPath>,
+        (changed, forced): (&BTreeSet<ProjectPath>, &BTreeSet<ProjectPath>),
+        edit: Option<&EditedPaths<'_>>,
     ) -> (
         Self,
         BTreeSet<ProjectPath>,
         BTreeMap<ProjectPath, ReadRecord>,
     ) {
-        let differing = |paths: &BTreeMap<ProjectPath, Arc<IndexedFile>>| {
-            paths
-                .iter()
-                .filter(|(path, file)| {
-                    forced.contains(*path)
-                        || !base.files.get(*path).is_some_and(|held| {
-                            Arc::ptr_eq(held.source_content(), file.source_content())
-                                && held.executable() == file.executable()
-                        })
-                })
-                .map(|(path, file)| (path.clone(), Arc::clone(file)))
-                .collect::<BTreeMap<_, _>>()
+        let read_of = |path: &ProjectPath| edit.and_then(|edit| edit.read_of(path));
+        let files = changed
+            .union(forced)
+            .filter_map(|path| Some((path, self.files.get(path)?)))
+            .filter(|(path, file)| {
+                forced.contains(*path)
+                    || !base
+                        .files
+                        .get(*path)
+                        .is_some_and(|held| shares_bytes(held, file))
+            })
+            .map(|(path, file)| (path.clone(), Arc::clone(file)))
+            .collect();
+        let differs =
+            |path: &ProjectPath, file: &TextSourceFile, held: &LayeredMap<Arc<TextSourceFile>>| {
+                forced.contains(path) || !held.get(path).is_some_and(|held| shares_text(held, file))
+            };
+        // The overlay records a file it holds with the read of its own checkout.
+        let own = |(path, file): (&ProjectPath, &Arc<TextSourceFile>)| {
+            let file = read_of(path).map_or_else(
+                || Arc::clone(file),
+                |read| {
+                    Arc::new(TextSourceFile {
+                        read: Some(read),
+                        ..(**file).clone()
+                    })
+                },
+            );
+            (path.clone(), file)
         };
-        let text = |paths: &BTreeMap<ProjectPath, Arc<TextSourceFile>>,
-                    held: &LayeredMap<Arc<TextSourceFile>>| {
-            paths
-                .iter()
-                .filter(|(path, file)| {
-                    forced.contains(*path)
-                        || !held.get(*path).is_some_and(|held| {
-                            Arc::ptr_eq(&held.content, &file.content)
-                                && held.executable == file.executable
-                        })
-                })
-                .map(|(path, file)| (path.clone(), Arc::clone(file)))
-                .collect::<BTreeMap<_, _>>()
-        };
+        let text_files = changed
+            .union(forced)
+            .filter_map(|path| Some((path, self.text_files.get(path)?)))
+            .filter(|(path, file)| differs(path, file, &base.text_files))
+            .map(own)
+            .collect();
+        let framework_sources = self
+            .framework_sources
+            .iter()
+            .filter(|(path, file)| differs(path, file, &base.framework_sources))
+            .map(own)
+            .collect();
         let left_out = self
             .left_out
             .iter()
@@ -997,12 +1275,16 @@ impl IndexContents {
                             && held.executable == state.executable
                     })
             })
-            .map(|(path, state)| (path.clone(), state.clone()))
+            .map(|(path, state)| {
+                let mut state = state.clone();
+                state.read = read_of(path).or(state.read);
+                (path.clone(), state)
+            })
             .collect();
         let delta = Self {
-            files: differing(&self.files),
-            text_files: text(&self.text_files, &base.text_files),
-            framework_sources: text(&self.framework_sources, &base.framework_sources),
+            files,
+            text_files,
+            framework_sources,
             build_path_requests: self.build_path_requests.clone(),
             build_paths: self.build_paths.clone(),
             raw_syntax: self.raw_syntax.clone(),
@@ -1014,6 +1296,8 @@ impl IndexContents {
         let shared = SharedFiles {
             frameworks: None,
             framework_warnings: Vec::new(),
+            base: None,
+            differs: !changed.is_empty() || self.build_paths != base.build_paths,
             files: self
                 .files
                 .iter()
@@ -1039,10 +1323,9 @@ impl IndexContents {
                 || self.framework_sources.contains_key(path)
                 || self.left_out.contains_key(path)
         };
-        let removed = base
-            .files
-            .keys()
-            .chain(base.text_files.keys())
+        // A source or text file the base holds and this tree does not is a changed one.
+        let removed = changed
+            .iter()
             .chain(base.framework_sources.keys())
             .chain(base.left_out.keys())
             .filter(|path| !held(path))
@@ -1054,49 +1337,132 @@ impl IndexContents {
             .text_files
             .iter()
             .filter(|(path, _)| !delta.text_files.contains_key(*path))
-            .filter_map(|(path, file)| Some((path.clone(), file.read?)))
+            .filter_map(|(path, file)| Some((path.clone(), read_of(path).or(file.read)?)))
             .chain(
                 self.left_out
                     .iter()
                     .filter(|(path, _)| !delta.left_out.contains_key(*path))
-                    .filter_map(|(path, state)| Some((path.clone(), state.read?))),
+                    .filter_map(|(path, state)| {
+                        Some((path.clone(), read_of(path).or(state.read)?))
+                    }),
             )
             .collect();
         (delta, removed, reads)
     }
 
     /// The files these contents share with `base` whose module placement the other files
-    /// change: a `mod` line, a `#[path]` or a manifest that puts an unchanged file at
-    /// another address.
-    fn moved_over(&self, base: &WorkspaceIndex) -> BTreeSet<ProjectPath> {
-        let sources = self.files.iter().filter(|(path, file)| {
-            !base
-                .files
-                .get(*path)
-                .is_some_and(|held| shares_bytes(held, file))
-        });
-        let texts = self.text_files.iter().filter(|(path, file)| {
-            !base.text_files.get(*path).is_some_and(|held| {
-                Arc::ptr_eq(&held.content, &file.content) && held.executable == file.executable
-            })
-        });
-        let gone = |path: &&ProjectPath| {
-            !self.files.contains_key(*path) && !self.text_files.contains_key(*path)
-        };
-        let changed = sources
-            .map(|(path, _)| path)
-            .chain(texts.map(|(path, _)| path))
-            .chain(
-                base.files
-                    .keys()
-                    .filter(|path| !self.files.contains_key(*path)),
-            )
-            .chain(base.text_files.keys().filter(gone))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let mut moved = Structure::new(self, base).placed(&changed).moved;
+    /// change: a `mod` line, a `#[path]`, a manifest or a build path that puts an unchanged
+    /// file at another address.
+    fn moved_over(
+        &self,
+        base: &WorkspaceIndex,
+        changed: &BTreeSet<ProjectPath>,
+    ) -> BTreeSet<ProjectPath> {
+        let mut moved = Structure::new(self, base).placed(changed).moved;
+        moved.extend(rerooted(self, base));
         moved.retain(|path| self.files.contains_key(path) && !changed.contains(path));
         moved
+    }
+
+    /// The source and text files that differ from `base`, those it alone holds included.
+    /// With `near` no other path is compared.
+    fn changed_over(
+        &self,
+        base: &WorkspaceIndex,
+        near: Option<&BTreeSet<ProjectPath>>,
+    ) -> BTreeSet<ProjectPath> {
+        let differs = |path: &&ProjectPath| {
+            let source = match (self.files.get(*path), base.files.get(*path)) {
+                (Some(file), Some(held)) => !shares_bytes(held, file),
+                (None, None) => false,
+                _ => true,
+            };
+            source
+                || match (self.text_files.get(*path), base.text_files.get(*path)) {
+                    (Some(file), Some(held)) => !shares_text(held, file),
+                    (Some(_), None) => true,
+                    (None, Some(_)) => !self.files.contains_key(*path),
+                    (None, None) => false,
+                }
+        };
+        let compared = || {
+            self.files
+                .keys()
+                .chain(self.text_files.keys())
+                .chain(base.files.keys())
+                .chain(base.text_files.keys())
+                .filter(differs)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let Some(near) = near else {
+            return compared();
+        };
+        let changed = near
+            .iter()
+            .filter(differs)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        #[cfg(test)]
+        assert_eq!(changed, compared(), "an edit names every path it changed");
+        changed
+    }
+
+    /// The framework context of this tree: the base's while no path of `changed` bears on
+    /// it, else the base's with the changed sources read again.
+    fn frameworks_over(
+        &self,
+        base: &WorkspaceIndex,
+        changed: &BTreeSet<ProjectPath>,
+        language: &super::WorkspaceLanguagePolicy,
+        limits: rift_syntax::SyntaxLimits,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Arc<rift_analysis::FrameworkContext>, RiftError> {
+        fn source(file: &TextSourceFile) -> rift_analysis::PackageSource<'_> {
+            rift_analysis::PackageSource::new(file.path(), file.content())
+                .with_identity(file.file_key())
+        }
+        let explicit = language.frameworks();
+        if !base.frameworks.resolved_under(explicit, limits) {
+            let sources = self
+                .text_files
+                .values()
+                .chain(self.framework_sources.values())
+                .map(|file| source(file))
+                .collect::<Vec<_>>();
+            return rift_analysis::FrameworkContext::resolve(&sources, explicit, limits, cancelled)
+                .map(Arc::new);
+        }
+        // The sources only the framework context reads are none of the changed files above.
+        let mut changed = changed.clone();
+        changed.extend(
+            self.framework_sources
+                .iter()
+                .filter(|(path, file)| {
+                    !base
+                        .framework_sources
+                        .get(*path)
+                        .is_some_and(|held| Arc::ptr_eq(&held.content, &file.content))
+                })
+                .map(|(path, _)| path)
+                .chain(
+                    base.framework_sources
+                        .keys()
+                        .filter(|path| !self.framework_sources.contains_key(*path)),
+                )
+                .cloned(),
+        );
+        let updated = base.frameworks.updated(
+            &changed,
+            &|path| {
+                self.framework_sources
+                    .get(path)
+                    .or_else(|| self.text_files.get(path))
+                    .map(|file| source(file))
+            },
+            cancelled,
+        )?;
+        Ok(updated.map_or_else(|| Arc::clone(&base.frameworks), Arc::new))
     }
 
     /// The framework context of the whole tree these contents hold, the contents that
@@ -1106,38 +1472,33 @@ impl IndexContents {
     /// The base applied its own context to the files it holds. A file this tree shares
     /// with it keeps that syntax only where this tree's context is the base's at the
     /// path: an Angular component added over an unchanged template, or removed from one,
-    /// moves the template's syntax. Such a file is promoted, and so is one whose module
-    /// placement changes: it returns with the ordinary syntax the base kept apart, and the
-    /// build applies the context to it as to a changed file. A shared file the context
-    /// leaves as it was brings the warnings its framework syntax recorded.
+    /// moves the template's syntax. Such a file joins `promoted`, the shared files whose rows
+    /// the changed ones move. A promoted file returns with the ordinary syntax the base kept
+    /// apart, and the build applies the context to it as to a changed file. A shared file the
+    /// context leaves as it was brings the warnings its framework syntax recorded.
     ///
     /// # Errors
     ///
-    /// Returns the refusal of the framework resolution.
+    /// Returns the refusal of the framework resolution, or cancellation.
     pub(super) fn reframed_over(
         &self,
-        base: &WorkspaceIndex,
+        (base, changed): (&WorkspaceIndex, &BTreeSet<ProjectPath>),
+        mut promoted: BTreeSet<ProjectPath>,
         language: &super::WorkspaceLanguagePolicy,
         limits: rift_syntax::SyntaxLimits,
+        cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Reframed<'_>, RiftError> {
-        let sources = self
-            .text_files
-            .values()
-            .chain(self.framework_sources.values())
-            .map(|file| {
-                rift_analysis::PackageSource::new(file.path(), file.content())
-                    .with_identity(file.file_key())
-            })
-            .collect::<Vec<_>>();
-        let context = Arc::new(rift_analysis::FrameworkContext::resolve(
-            &sources,
-            language.frameworks(),
-            limits,
-            &|| false,
-        )?);
-        let mut promoted = self.moved_over(base);
+        let context = self.frameworks_over(base, changed, language, limits, cancelled)?;
         let mut carried = Vec::new();
-        for (path, file) in &self.files {
+        // Any other path has no context in either tree.
+        let interpreted = context
+            .paths()
+            .chain(base.frameworks.paths())
+            .collect::<BTreeSet<_>>();
+        for path in interpreted {
+            let Some(file) = self.files.get(path) else {
+                continue;
+            };
             let shared = base
                 .files
                 .get(path)
@@ -1179,18 +1540,11 @@ impl IndexContents {
 
     /// These contents with the reads `reads` records in place of the ones their shared
     /// files hold: the files an overlay takes from its base hold the base's.
-    ///
-    /// A path `read_again` names was read again, so its own record stands.
     pub(super) fn with_own_reads(
         mut self,
         reads: Option<&BTreeMap<ProjectPath, ReadRecord>>,
-        read_again: &dyn Fn(&ProjectPath) -> bool,
     ) -> Self {
-        for (path, read) in reads
-            .into_iter()
-            .flatten()
-            .filter(|(path, _)| !read_again(path))
-        {
+        for (path, read) in reads.into_iter().flatten() {
             if let Some(file) = self.text_files.get_mut(path) {
                 *file = Arc::new(TextSourceFile {
                     read: Some(*read),
@@ -2516,6 +2870,193 @@ mod tests {
     }
 
     #[test]
+    fn a_rust_file_edited_alone_keeps_the_module_its_unchanged_crate_root_gives_it() {
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(root.path(), RUST_MAIN));
+        fs::write(
+            root.path().join("src/a.rs"),
+            "pub fn callee() -> u8 {\n    2\n}\npub fn added() {}\n",
+        )
+        .expect("edit");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &base,
+        )
+        .expect("capture")
+        .into_changes();
+        let edited = base
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit");
+        assert_eq!(edited.own_file_count(), 1);
+        let cold = indexed(root.path(), &[]);
+        for name in ["callee", "added"] {
+            let address = symbol_of(&edited, "src/a.rs", name);
+            assert!(address.is_some(), "{name}");
+            assert_eq!(address, symbol_of(&cold, "src/a.rs", name), "{name}");
+        }
+    }
+
+    /// The address of every record `index` answers for, published names included.
+    fn recorded(index: &WorkspaceIndex) -> BTreeSet<String> {
+        index
+            .graph_layers()
+            .flat_map(|layer| {
+                layer
+                    .records()
+                    .filter_map(move |position| layer.graph().record_state(position)?.1)
+            })
+            .map(|identity| identity.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_file_that_publishes_an_edited_ones_names_is_held_until_they_are_the_bases() {
+        let root = tempfile::tempdir().expect("root");
+        let library = format!("{}pub use a::*;\n", RUST_MAIN[1].1);
+        let mut files = RUST_MAIN.to_vec();
+        files[1].1 = &library;
+        let base = Arc::new(indexed(root.path(), &files));
+        let edited = |index: &Arc<WorkspaceIndex>, text: &str| {
+            fs::write(root.path().join("src/a.rs"), text).expect("edit");
+            let changes = crate::capture_changes(
+                root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                index,
+            )
+            .expect("capture")
+            .into_changes();
+            Arc::new(
+                index
+                    .edited_cancellable(&changes, &|| false)
+                    .expect("the edit"),
+            )
+        };
+        let (library, unread) = (path("src/lib.rs"), path("src/c.rs"));
+
+        let added = edited(
+            &base,
+            "pub fn added() {}\npub fn callee() -> u8 {\n    1\n}\n",
+        );
+        assert_eq!(recorded(&added), recorded(&indexed(root.path(), &[])));
+        assert_ne!(recorded(&added), recorded(&base));
+        let invalidated = added.invalidated().expect("an overlay");
+        assert!(added.shadows(&library) && invalidated.contains(&library));
+        assert!(!invalidated.contains(&unread), "{invalidated:?}");
+
+        let again = edited(
+            &added,
+            "pub fn added() {}\npub fn callee() -> u8 {\n    1 + 1\n}\n",
+        );
+        assert_eq!(recorded(&again), recorded(&added));
+        assert!(again.shadows(&library));
+
+        let back = edited(&again, "pub fn callee() -> u8 {\n    1\n}\n");
+        assert_eq!(recorded(&back), recorded(&base));
+        assert!(!back.shadows(&library), "the base's rows answer again");
+    }
+
+    /// A file edited back to the text of the base is read from the base again, and one edited
+    /// back since a fold differs from the fold.
+    #[test]
+    fn a_file_edited_back_leaves_the_overlay_and_differs_from_an_earlier_fold() {
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(root.path(), RUST_MAIN));
+        let own = path("src/a.rs");
+        let text = fs::read_to_string(root.path().join(own.as_str())).expect("source");
+        let edited = |index: &Arc<WorkspaceIndex>, text: &str| {
+            fs::write(root.path().join(own.as_str()), text).expect("edit");
+            let changes = crate::capture_changes(
+                root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                index,
+            )
+            .expect("capture")
+            .into_changes();
+            Arc::new(
+                index
+                    .edited_cancellable(&changes, &|| false)
+                    .expect("the edit"),
+            )
+        };
+
+        let added = edited(&base, &format!("{text}pub fn added() {{}}\n"));
+        assert!(added.own_file_count() > 0);
+        let folded = Arc::new(added.folded(&|| false).expect("the fold"));
+
+        let back = edited(&added, &text);
+        assert_eq!(back.own_file_count(), 0);
+        assert_eq!(back.resolved_file_count(), 0);
+        assert_eq!(back.files_beside(&base), Some(0));
+        assert_eq!(recorded(&back), recorded(&base));
+
+        let laid = back
+            .relaid_over(&WorkspaceBase::new(None, folded), &|| false)
+            .expect("the overlay")
+            .expect("one set of inputs");
+        assert!(laid.shadows(&own));
+        assert_eq!(laid.tree_revision(), back.tree_revision());
+        assert_eq!(recorded(&laid), recorded(&base));
+    }
+
+    /// Work on an overlay in the background ends in the resolution of its edges too, the
+    /// longest phase of it.
+    #[test]
+    fn a_cancelled_resolution_ends_without_edges() {
+        let main_root = tempfile::tempdir().expect("main root");
+        let root = tempfile::tempdir().expect("worktree root");
+        let base = WorkspaceBase::new(None, Arc::new(indexed(main_root.path(), RUST_MAIN)));
+        let delta = indexed(
+            root.path(),
+            &[("src/a.rs", "pub fn renamed() -> u8 {\n    1\n}\n")],
+        );
+        let index = delta.over(base, BTreeSet::new());
+
+        assert!(index.resolved_after(None, true, &|| true).is_err());
+    }
+
+    #[test]
+    fn a_file_that_publishes_a_deleted_ones_names_is_held_until_it_returns() {
+        let root = tempfile::tempdir().expect("root");
+        let library = format!("{}pub use a::*;\n", RUST_MAIN[1].1);
+        let mut files = RUST_MAIN.to_vec();
+        files[1].1 = &library;
+        let base = Arc::new(indexed(root.path(), &files));
+        let rebuilt = |index: &Arc<WorkspaceIndex>| {
+            let changes = crate::capture_changes(
+                root.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                index,
+            )
+            .expect("capture")
+            .into_changes();
+            Arc::new(
+                index
+                    .edited_cancellable(&changes, &|| false)
+                    .expect("the edit"),
+            )
+        };
+        let (library, deleted) = (path("src/lib.rs"), root.path().join("src/a.rs"));
+        let text = fs::read_to_string(&deleted).expect("the module");
+
+        // The deletion alone: no file of the tree is a changed one.
+        fs::remove_file(&deleted).expect("delete");
+        let without = rebuilt(&base);
+        assert_eq!(recorded(&without), recorded(&indexed(root.path(), &[])));
+        assert_ne!(recorded(&without), recorded(&base));
+        assert!(without.shadows(&library));
+
+        fs::write(&deleted, text).expect("return");
+        let back = rebuilt(&without);
+        assert_eq!(recorded(&back), recorded(&base));
+        assert!(!back.shadows(&library), "the base's rows answer again");
+    }
+
+    #[test]
     fn a_rust_signature_change_resolves_as_a_whole_build() {
         check(
             &Edit {
@@ -2670,6 +3211,47 @@ mod tests {
         );
         assert_eq!(rebased.file_count(), whole.file_count());
         assert_eq!(documentation_hits(&rebased), documentation_hits(&whole));
+    }
+
+    /// An edit of an index that holds every file answers what a cold build of the edited
+    /// tree answers, holds the edited file alone, and folds into the same tree.
+    #[test]
+    fn an_edited_whole_index_shares_its_unchanged_files_and_answers_as_a_cold_build() {
+        const EDITED: &str = "pub fn kept() -> u8 {\n    9\n}\npub fn joined() {}\n";
+        let root = tempfile::tempdir().expect("root");
+        let whole = Arc::new(indexed(
+            root.path(),
+            &[
+                ("src/changed.rs", CHANGED_BASE),
+                ("src/deleted.rs", DELETED),
+                ("src/kept.rs", KEPT),
+                ("src/renamed.rs", RENAMED),
+            ],
+        ));
+        fs::write(root.path().join("src/kept.rs"), EDITED).expect("edit");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &whole,
+        )
+        .expect("capture")
+        .into_changes();
+        let edited = whole
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit must land");
+        assert!(Arc::ptr_eq(edited.base().expect("a base").index(), &whole));
+        assert_eq!(edited.own_file_count(), 1);
+
+        let cold = indexed(root.path(), &[]);
+        let folded = edited.folded(&|| false).expect("the edit must fold");
+        assert!(folded.base().is_none());
+        for index in [&edited, &folded] {
+            assert_eq!(index.file_count(), cold.file_count());
+            assert_eq!(use_rows(index.static_uses()), use_rows(cold.static_uses()));
+            assert_eq!(documentation_hits(index), documentation_hits(&cold));
+            assert_eq!(index.symbols("joined").expect("symbols").len(), 1);
+        }
     }
 
     /// Most of the tree differs from the base, so the rebase builds it whole again.
@@ -2937,24 +3519,70 @@ mod tests {
         assert!(!invalidated.contains(&path("src/f1.rs")));
     }
 
+    /// A manifest edit of `RUST_MAIN` that moves every module to another crate name.
+    const RENAMED_LIBRARY: (&str, &str) = (
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"renamed\"\n",
+    );
+
     #[test]
-    fn a_change_over_half_the_files_builds_whole() {
-        let (index, whole, _roots) = built(
-            RUST_MAIN,
-            &[(
-                "Cargo.toml",
-                Some(
-                    "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"renamed\"\n",
-                ),
-            )],
-        );
-        assert!(index.base().is_none(), "the index holds every file");
-        assert!(index.resolved_edges().is_none());
+    fn a_change_over_half_the_files_resolves_over_the_base() {
+        let (name, source) = RENAMED_LIBRARY;
+        let (index, whole, _roots) = built(RUST_MAIN, &[(name, Some(source))]);
+        assert!(index.outgrows_base(), "the change moves most of the tree");
+        assert!(index.resolved_edges().is_some());
         assert_eq!(
             use_rows(index.static_uses()),
             use_rows(whole.static_uses()),
             "a whole build of the tree"
         );
+    }
+
+    #[test]
+    fn an_edit_over_half_the_files_keeps_its_base_and_a_first_overlay_builds_whole() {
+        let root = tempfile::tempdir().expect("root");
+        let base = Arc::new(indexed(root.path(), RUST_MAIN));
+        let (name, source) = RENAMED_LIBRARY;
+        fs::write(root.path().join(name), source).expect("manifest");
+        let changes = crate::capture_changes(
+            root.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &base,
+        )
+        .expect("capture")
+        .into_changes();
+        let edited = base
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit");
+        let held = edited.base().expect("an edit keeps its base").index();
+        assert!(Arc::ptr_eq(held, &base));
+
+        // Another checkout with that manifest has no publication over this base yet.
+        let other = tempfile::tempdir().expect("other root");
+        let tree = RUST_MAIN
+            .iter()
+            .copied()
+            .filter(|(held, _)| *held != name)
+            .chain([(name, source)])
+            .collect::<Vec<_>>();
+        let whole = indexed(other.path(), &tree);
+        let rebased = whole
+            .rebased_cancellable(
+                &WorkspaceBase::new(None, base),
+                &SourceVisibility::default(),
+                &|| false,
+            )
+            .expect("no refusal")
+            .expect("the base was derived under the same inputs");
+        assert!(rebased.base().is_none(), "the index holds every file");
+        assert_eq!(
+            use_rows(edited.static_uses()),
+            use_rows(rebased.static_uses())
+        );
+        let address = symbol_of(&edited, "src/a.rs", "callee");
+        assert!(address.is_some());
+        assert_eq!(address, symbol_of(&rebased, "src/a.rs", "callee"));
     }
 
     /// The edit an overlay of `main` holds, next to a whole build, with the files that
@@ -3185,7 +3813,7 @@ mod tests {
             .expect("resolved edges");
         let next = again
             .over(base, BTreeSet::new())
-            .resolved_after(Some(&first))
+            .resolved_after(Some(&first), false, &|| false)
             .expect("carried edges");
 
         assert!(Arc::ptr_eq(
@@ -3467,6 +4095,37 @@ mod tests {
         assert!(!invalidated.contains(&path("src/f1.rs")));
     }
 
+    /// A fold observes the paths its own manifests name. One of a removed package would never
+    /// match the disk again.
+    #[test]
+    fn a_fold_leaves_the_build_paths_of_a_removed_package() {
+        let alpha = "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let beta = "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let main = [
+            ("alpha/Cargo.toml", alpha),
+            ("alpha/src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("alpha/src/a.rs", "pub fn callee() {}\n"),
+            (
+                "alpha/src/b.rs",
+                "pub fn caller() {\n    crate::a::callee();\n}\n",
+            ),
+            ("beta/Cargo.toml", beta),
+            ("beta/src/lib.rs", "pub fn deep() {}\n"),
+        ];
+        let removed = [("beta/Cargo.toml", None), ("beta/src/lib.rs", None)];
+        let (index, whole, _roots) = built(&main, &removed);
+        let base = index.base().expect("an overlay has a base").index();
+        let gone = rift_protocol::read::ProjectPath("beta/src/lib.rs".to_owned());
+        assert!(base.build_paths.contains_key(&gone));
+        let folded = index.folded(&|| false).expect("the whole build");
+        assert_eq!(folded.build_path_requests, whole.build_path_requests);
+        assert_eq!(folded.build_paths, whole.build_paths);
+        assert_eq!(
+            use_rows(folded.static_uses()),
+            use_rows(whole.static_uses())
+        );
+    }
+
     #[test]
     fn a_whole_fallback_keeps_the_observations_of_unchanged_packages() {
         let alpha = "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
@@ -3485,6 +4144,7 @@ mod tests {
         ];
         let widened = format!("{alpha}[lib]\nname = \"renamed\"\n");
         let (index, whole, _roots) = built(&main, &[("alpha/Cargo.toml", Some(widened.as_str()))]);
+        let index = index.folded(&|| false).expect("the whole build");
         assert!(index.base().is_none(), "the index holds every file");
         assert_eq!(
             use_rows(index.static_uses()),

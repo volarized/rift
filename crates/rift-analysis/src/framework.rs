@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use rift_core::ProjectPath;
 use rift_error::{RiftError, errors};
@@ -33,6 +34,61 @@ pub struct FrameworkContext {
     identities: BTreeMap<ProjectPath, rift_core::FileKey>,
     warnings: Vec<ReadWarning>,
     provider_calls: u64,
+    /// What each source states by itself, for the sources that state anything: a changed
+    /// tree reads its changed sources and joins them with these.
+    stated: BTreeMap<ProjectPath, Arc<StatedFramework>>,
+    explicit: Vec<SyntaxFrameworkConfiguration>,
+    limits: SyntaxLimits,
+}
+
+/// What one source states about frameworks: its explicit selections and the templates its
+/// own components name. Which files those templates are depends on the rest of the tree.
+#[derive(Debug, Default)]
+struct StatedFramework {
+    /// An explicit selection makes the source an Angular template.
+    angular: bool,
+    /// More than one explicit selection matches.
+    contested: bool,
+    /// The component syntax exceeds the configured bounds.
+    oversized: bool,
+    templates: Vec<AngularTemplate>,
+}
+
+/// The explicit selections with their compiled patterns.
+struct Selections<'explicit>(Vec<(&'explicit SyntaxFrameworkConfiguration, PathMatcher)>);
+
+impl<'explicit> Selections<'explicit> {
+    fn new(explicit: &'explicit [SyntaxFrameworkConfiguration]) -> Result<Self, RiftError> {
+        explicit
+            .iter()
+            .filter(|selection| !selection.include.is_empty())
+            .map(|selection| {
+                let include = selection
+                    .include
+                    .iter()
+                    .map(|pattern| pattern.0.clone())
+                    .collect::<Vec<_>>();
+                PathMatcher::build(Path::new("."), &include, &[])
+                    .map(|matcher| (selection, matcher))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
+    }
+
+    /// Whether the one selection of `path` makes it a template, and whether several match.
+    fn select(&self, path: &ProjectPath) -> (bool, bool) {
+        let mut selected = self
+            .0
+            .iter()
+            .filter(|(_, matcher)| matcher.includes(Path::new(path.as_str())))
+            .map(|(selection, _)| selection.angular);
+        let first = selected.next();
+        let contested = selected.next().is_some();
+        (
+            !contested && first == Some(true) && is_template(path),
+            contested,
+        )
+    }
 }
 
 impl ResolvedFramework {
@@ -175,109 +231,127 @@ impl FrameworkContext {
         if let Some(violation) = configuration.violation() {
             return Err(rift_core::configuration_violation_error(&violation));
         }
-        let identities = sources
-            .iter()
-            .filter_map(|source| Some((source.path(), source.identity()?.clone())))
-            .collect();
-        let sources: BTreeMap<_, _> = sources
-            .iter()
-            .map(|source| (source.path(), source.text()))
-            .collect();
-        let inputs = FrameworkInputs {
-            identities,
-            manifests: sources
-                .keys()
-                .filter(|path| file_name(path) == PACKAGE_MANIFEST)
-                .map(|path| directory(path))
-                .collect(),
-            sources,
-        };
         if cancelled() {
             return errors::index::workspace_cancelled().fail();
         }
-        let explicit = explicit
+        let selections = Selections::new(explicit)?;
+        let sources = sources
             .iter()
-            .map(|selection| {
-                let include = selection
-                    .include
-                    .iter()
-                    .map(|pattern| pattern.0.clone())
-                    .collect::<Vec<_>>();
-                PathMatcher::build(Path::new("."), &include, &[])
-                    .map(|matcher| (selection, matcher))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut answer = Self::default();
-        let mut blocked = std::collections::BTreeSet::new();
-        for (path, text) in &inputs.sources {
-            if !framework_source(path) {
+            .map(|source| (source.path(), *source))
+            .collect::<BTreeMap<_, _>>();
+        let mut answer = Self {
+            explicit: explicit.to_vec(),
+            limits,
+            ..Self::default()
+        };
+        for source in sources.values() {
+            if !framework_source(source.path()) {
                 continue;
             }
             if cancelled() {
                 return errors::index::workspace_cancelled().fail();
             }
-            let selections = explicit
-                .iter()
-                .filter(|(selection, matcher)| {
-                    !selection.include.is_empty() && matcher.includes(Path::new(path.as_str()))
-                })
-                .collect::<Vec<_>>();
-            if selections.len() > 1 {
-                blocked.insert((*path).clone());
-                answer.warn(
-                    path,
-                    SyntaxFramework::Angular,
-                    "More than one explicit framework context matches this source.",
-                );
-                continue;
-            }
-            let selected = selections.first().map(|(selection, _)| *selection);
-            let mut context = ResolvedFramework {
-                angular: answer
-                    .files
-                    .get(*path)
-                    .is_some_and(|context| context.angular)
-                    || selected.is_some_and(|selection| selection.angular)
-                        && ["html", "htm"]
-                            .iter()
-                            .any(|claimed| claimed.eq_ignore_ascii_case(extension(path))),
-                ..ResolvedFramework::default()
-            };
-            answer.resolve_components(path, text, &inputs, limits, &mut context)?;
-            if context.angular || !context.templates.is_empty() {
-                answer.files.insert((*path).clone(), context);
-            }
+            answer.read(*source, &selections)?;
         }
-        answer.files.retain(|path, _| !blocked.contains(path));
-        answer.identities = answer
-            .files
-            .keys()
-            .filter_map(|path| Some((path.clone(), inputs.identities.get(path)?.clone())))
-            .collect();
+        answer.join(&|path| sources.get(path).copied());
         Ok(answer)
     }
 
-    fn resolve_components(
-        &mut self,
-        path: &ProjectPath,
-        text: &str,
-        inputs: &FrameworkInputs<'_>,
+    /// Whether this context was resolved under these selections and bounds.
+    #[must_use]
+    pub fn resolved_under(
+        &self,
+        explicit: &[SyntaxFrameworkConfiguration],
         limits: SyntaxLimits,
-        context: &mut ResolvedFramework,
-    ) -> Result<(), RiftError> {
-        if !component_source(path, text) {
-            return Ok(());
+    ) -> bool {
+        self.explicit == explicit && self.limits == limits
+    }
+
+    /// The context of a tree that differs from the one this context was resolved over in
+    /// the `changed` paths alone, or `None` while none of them bears on it.
+    ///
+    /// `source` answers for the changed tree. Only changed sources are parsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid path selection, source-bound parser failure, or cancellation.
+    pub fn updated<'tree>(
+        &self,
+        changed: &BTreeSet<ProjectPath>,
+        source: &dyn Fn(&ProjectPath) -> Option<PackageSource<'tree>>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Self>, RiftError> {
+        let selections = Selections::new(&self.explicit)?;
+        let mut answer = Self {
+            stated: self.stated.clone(),
+            explicit: self.explicit.clone(),
+            limits: self.limits,
+            ..Self::default()
+        };
+        let mut moved = false;
+        for path in changed.iter().filter(|path| framework_source(path)) {
+            if cancelled() {
+                return errors::index::workspace_cancelled().fail();
+            }
+            moved |= answer.stated.remove(path).is_some() || self.files.contains_key(path);
+            if let Some(source) = source(path) {
+                answer.read(source, &selections)?;
+                moved |= answer.stated.contains_key(path);
+            }
         }
+        // A template or a package that comes or goes moves what unchanged components own.
+        moved |= !self.stated.is_empty()
+            && changed
+                .iter()
+                .any(|path| is_template(path) || file_name(path) == PACKAGE_MANIFEST);
+        moved |= self.identities.iter().any(|(path, identity)| {
+            source(path).and_then(PackageSource::identity) != Some(identity)
+        });
+        if !moved {
+            return Ok(None);
+        }
+        answer.join(source);
+        Ok(Some(answer))
+    }
+
+    /// Reads what one framework source states by itself.
+    fn read(
+        &mut self,
+        source: PackageSource<'_>,
+        selections: &Selections<'_>,
+    ) -> Result<(), RiftError> {
+        let path = source.path();
+        let (angular, contested) = selections.select(path);
+        let mut stated = StatedFramework {
+            angular,
+            contested,
+            ..StatedFramework::default()
+        };
+        if !contested && component_source(path, source.text()) {
+            self.read_components(source, &mut stated)?;
+        }
+        if stated.angular || stated.contested || stated.oversized || !stated.templates.is_empty() {
+            self.stated.insert(path.clone(), Arc::new(stated));
+        }
+        Ok(())
+    }
+
+    fn read_components(
+        &mut self,
+        source: PackageSource<'_>,
+        stated: &mut StatedFramework,
+    ) -> Result<(), RiftError> {
+        let path = source.path();
         let Some(provider) = rift_syntax::registry::provider_for_extension(extension(path)) else {
             return Ok(());
         };
         let source = SyntaxSource {
             path,
-            text,
-            identity: inputs.identities.get(path),
+            text: source.text(),
+            identity: source.identity(),
         };
         self.provider_calls += 1;
-        let document = match provider.analyze(source, limits) {
+        let document = match provider.analyze(source, self.limits) {
             Ok(document) => document,
             Err(error)
                 if matches!(
@@ -287,30 +361,68 @@ impl FrameworkContext {
                         | errors::syntax::too_deep::SLUG
                 ) =>
             {
-                self.warn(path, SyntaxFramework::Angular, "Angular component syntax exceeded its configured bounds; original source is retained.");
+                stated.oversized = true;
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
-        for component in rift_syntax::angular_components(source, &document) {
-            for template in component.templates {
+        stated.templates = rift_syntax::angular_components(source, &document)
+            .into_iter()
+            .flat_map(|component| component.templates)
+            .collect();
+        Ok(())
+    }
+
+    /// Joins what the sources state over the tree `source` answers for.
+    fn join<'tree>(&mut self, source: &dyn Fn(&ProjectPath) -> Option<PackageSource<'tree>>) {
+        let stated = std::mem::take(&mut self.stated);
+        for (path, stated) in &stated {
+            if stated.contested {
+                self.warn(
+                    path,
+                    SyntaxFramework::Angular,
+                    "More than one explicit framework context matches this source.",
+                );
+                continue;
+            }
+            if stated.oversized {
+                self.warn(path, SyntaxFramework::Angular, "Angular component syntax exceeded its configured bounds; original source is retained.");
+            }
+            let mut templates = Vec::new();
+            for template in &stated.templates {
                 match template {
-                    AngularTemplate::Inline { range } => context.templates.push(range),
+                    AngularTemplate::Inline { range } => templates.push(*range),
                     AngularTemplate::External { path: authored } => {
-                        let target = relative_source(path, &authored);
-                        match target.as_ref().filter(|target| inputs.sources.contains_key(target)) {
-                            Some(target) if ["html", "htm"].iter().any(|claimed| claimed.eq_ignore_ascii_case(extension(target))) && nearest(&inputs.manifests, target) == nearest(&inputs.manifests, path) => {
-                                self.files.entry(target.clone()).or_default().angular = true;
+                        match owned_template(source, path, authored) {
+                            Some(target) => {
+                                self.files.entry(target).or_default().angular = true;
                             }
-                            _ => self.warn(path, SyntaxFramework::Angular, "Angular template source is missing or outside its component package."),
+                            None => self.warn(path, SyntaxFramework::Angular, "Angular template source is missing or outside its component package."),
                         }
                     }
                     AngularTemplate::Unresolved { .. } => self.warn(path, SyntaxFramework::Angular, "Angular template expression is dynamic or escaped; original source is retained."),
                 }
             }
+            templates.sort_by_key(|range| range.start);
+            if stated.angular || !templates.is_empty() {
+                let file = self.files.entry(path.clone()).or_default();
+                file.angular |= stated.angular;
+                file.templates = templates;
+            }
         }
-        context.templates.sort_by_key(|range| range.start);
-        Ok(())
+        self.files
+            .retain(|path, _| !stated.get(path).is_some_and(|stated| stated.contested));
+        self.identities = self
+            .files
+            .keys()
+            .filter_map(|path| Some((path.clone(), source(path)?.identity()?.clone())))
+            .collect();
+        self.stated = stated;
+    }
+
+    /// The paths an interpretation applies to.
+    pub fn paths(&self) -> impl Iterator<Item = &ProjectPath> {
+        self.files.keys()
     }
 
     /// Context for one captured path, absent when ordinary syntax alone applies.
@@ -424,12 +536,6 @@ impl FrameworkContext {
     }
 }
 
-struct FrameworkInputs<'source> {
-    sources: BTreeMap<&'source ProjectPath, &'source str>,
-    identities: BTreeMap<&'source ProjectPath, rift_core::FileKey>,
-    manifests: BTreeSet<&'source str>,
-}
-
 fn warning(path: &ProjectPath, framework: SyntaxFramework, detail: &str) -> ReadWarning {
     ReadWarning::FrameworkContextUnresolved {
         unit: SourceAddress::local_file(path.as_str()).unwrap_or_else(|error| {
@@ -457,6 +563,13 @@ fn extension(path: &ProjectPath) -> &str {
         .unwrap_or_default()
 }
 
+/// Whether an Angular component can own `path` as its external template.
+fn is_template(path: &ProjectPath) -> bool {
+    ["html", "htm"]
+        .iter()
+        .any(|claimed| claimed.eq_ignore_ascii_case(extension(path)))
+}
+
 fn framework_source(path: &ProjectPath) -> bool {
     [
         rift_syntax::ShippedLanguage::Html,
@@ -481,11 +594,34 @@ fn component_source(path: &ProjectPath, text: &str) -> bool {
         && text.contains("@angular/core")
 }
 
-fn nearest<'source>(owners: &BTreeSet<&'source str>, path: &ProjectPath) -> Option<&'source str> {
+/// The template file `authored` names from `component`, when the tree holds it in the
+/// component's own package.
+fn owned_template<'tree>(
+    source: &dyn Fn(&ProjectPath) -> Option<PackageSource<'tree>>,
+    component: &ProjectPath,
+    authored: &str,
+) -> Option<ProjectPath> {
+    let target = relative_source(component, authored)?;
+    (is_template(&target)
+        && source(&target).is_some()
+        && package_directory(source, &target) == package_directory(source, component))
+    .then_some(target)
+}
+
+/// The nearest directory above `path` that holds a package manifest.
+fn package_directory<'tree, 'path>(
+    source: &dyn Fn(&ProjectPath) -> Option<PackageSource<'tree>>,
+    path: &'path ProjectPath,
+) -> Option<&'path str> {
     let mut parent = directory(path);
     loop {
-        if let Some(owner) = owners.get(parent) {
-            return Some(*owner);
+        let manifest = if parent.is_empty() {
+            PACKAGE_MANIFEST.to_owned()
+        } else {
+            format!("{parent}/{PACKAGE_MANIFEST}")
+        };
+        if ProjectPath::new(manifest).is_ok_and(|manifest| source(&manifest).is_some()) {
+            return Some(parent);
         }
         if parent.is_empty() {
             return None;

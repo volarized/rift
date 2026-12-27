@@ -10,6 +10,10 @@ mod engine_read;
 mod history;
 mod history_fill;
 mod map;
+#[cfg(test)]
+mod overlay_comparison;
+#[cfg(test)]
+mod overlay_fixture;
 mod package_manager;
 mod process;
 mod read;

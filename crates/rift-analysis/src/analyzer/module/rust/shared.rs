@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rift_protocol::identity::SymbolAddress;
 use rift_syntax::{ByteRange, RustModulePath};
 
-use super::{ChildModulePath, file_prelude, macros, module_identity, source_is_valid};
+use super::file_rows::FileRows;
+use super::{ChildModulePath, crate_prelude, macros, module_identity, source_is_valid};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::SelectedFile;
 
@@ -15,7 +16,7 @@ type Route = (String, ByteRange, macros::Scope);
 type Inventory<'a> = BTreeMap<&'a str, &'a SelectedFile<'a>>;
 
 /// One logical module projection of a single checked physical source.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SharedRustModule {
     module: SymbolAddress,
     provider_suffix: String,
@@ -450,6 +451,9 @@ impl Routes {
         ordinary: &[ChildModulePath],
         children: &[(String, Vec<String>, macros::Scope)],
     ) {
+        if ordinary.is_empty() {
+            return;
+        }
         let literal_items = file
             .syntax
             .symbols()
@@ -529,7 +533,7 @@ impl Routes {
             &BTreeMap<String, rift_syntax::RustPreludeMacros>,
         ),
         admitted: &BTreeMap<String, Option<bool>>,
-        files: &mut super::FileProducts,
+        (files, rows): (&mut super::FileProducts, &mut FileRows<'_>),
     ) -> Option<BTreeMap<String, Vec<SharedRustModule>>> {
         if self.alternatives.is_empty() {
             return Some(BTreeMap::new());
@@ -581,7 +585,7 @@ impl Routes {
                     (file, &path, &scope, textual.clone(), false),
                     (inventory, originals),
                     (configurations, crate_preludes),
-                    files,
+                    (&mut *files, &mut *rows),
                 )?);
             }
             projections.insert(path, placed);
@@ -608,35 +612,23 @@ pub(super) fn project(
         &super::configuration::Configurations<'_>,
         &BTreeMap<String, rift_syntax::RustPreludeMacros>,
     ),
-    files: &mut super::FileProducts,
+    (files, rows): (&mut super::FileProducts, &mut FileRows<'_>),
 ) -> Option<SharedRustModule> {
-    let configuration = configurations.file(path);
-    let statics =
-        super::thread_locals::collect(file, &configuration, &textual, library, input.syntax());
-    // Each declaration inherits its own textual scope. Reuse the primary walk for this
-    // file's definitions before forming the placement's union.
-    let prelude_macros = textual.prelude_macros();
-    let mut admitted = BTreeSet::new();
-    let (_, defined) = macros::children(
-        file,
-        macros::child_directory(path),
-        inventory,
-        originals,
-        (textual, &mut admitted, &mut Vec::new(), &mut Vec::new()),
+    // Each declaration inherits its own textual scope, which the rows of the file join with
+    // the file's own definitions.
+    let read = rows.module(
+        (file, scope),
+        (macros::child_directory(path), &textual, library, false),
+        (inventory, originals, configurations),
         input.syntax(),
-        (library, &[], configurations),
     );
-    let prelude = file_prelude(crate_preludes, scope, prelude_macros, defined);
-    let (anchors, _) = super::file_declarations(
-        (input, file, scope, (&admitted, prelude)),
-        statics,
-        &configuration,
-        files,
-    );
+    let prelude = crate_prelude(crate_preludes, scope).union(read.prelude);
+    let declarations = rows.declarations(input, file, (scope, &read, prelude), configurations);
+    files.generate(path, &declarations);
     Some(SharedRustModule {
         module: module_identity(input, scope)?,
         provider_suffix: scope.join("::"),
-        anchors,
+        anchors: declarations.declared.as_ref().clone(),
     })
 }
 

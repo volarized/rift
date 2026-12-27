@@ -795,7 +795,7 @@ impl RustQuery {
     ) -> Result<Vec<RustQueryCapture>, RiftError> {
         admit_query(source, captures_max)?;
         let mut parser = rust_parser()?;
-        let tree = parse_tree(&mut parser, source, SyntaxLimits::DEFAULT)
+        let tree = parse_tree(&mut parser, source, SyntaxLimits::DEFAULT, None)
             .ok_or_else(|| errors::syntax::parse_cancelled().error())?;
         self.captures_in(&tree, source, captures_max)
     }
@@ -868,19 +868,17 @@ impl Default for RustSyntaxProvider {
     }
 }
 
-impl SyntaxProvider for RustSyntaxProvider {
-    fn language(&self) -> &Language {
-        &self.language
-    }
-
-    fn analyze(
+impl RustSyntaxProvider {
+    /// Analyzes `source`, parsed whole or through the tree `held` keeps.
+    fn analyze_with(
         &self,
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
+        held: Option<&mut crate::HeldTree>,
     ) -> Result<SyntaxDocument, RiftError> {
         limits.admit_source(source)?;
         let mut parser = rust_parser()?;
-        let tree = parse_tree(&mut parser, source.text, limits)
+        let tree = parse_tree(&mut parser, source.text, limits, held)
             .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
         let mut capture = crate::static_analysis::Capture::for_rust(source.text, limits);
         let rules = RustGrammarRules {
@@ -905,9 +903,13 @@ impl SyntaxProvider for RustSyntaxProvider {
         let generic_references =
             generics::references(source.text, &syntax_elements, &symbols, &facts);
         facts.set_rust_generic_references(generic_references);
-        // The tree in hand answers the invocation ranges, so a later read parses no second time.
-        let invocation_ranges = parses_as_query(source.text, limits)
-            .then(|| macro_invocation_ranges(source.text, Some(&tree), usize::MAX));
+        // The tree in hand answers both kinds of ranges, so a later read parses no second time.
+        let ranges = parses_as_query(source.text, limits).then(|| {
+            (
+                macro_invocation_ranges(source.text, Some(&tree), usize::MAX),
+                inner_attribute_ranges(source.text, Some(&tree)),
+            )
+        });
         let document = SyntaxDocument::new_rust(
             self.language.clone(),
             source,
@@ -917,10 +919,35 @@ impl SyntaxProvider for RustSyntaxProvider {
             tree.root_node().has_error(),
         )
         .with_static_facts(Some(facts));
-        Ok(match invocation_ranges {
-            Some(ranges) => document.with_rust_macro_invocation_ranges(ranges),
+        Ok(match ranges {
+            Some((invocations, attributes)) => document
+                .with_rust_macro_invocation_ranges(invocations)
+                .with_rust_inner_attribute_ranges(attributes),
             None => document,
         })
+    }
+}
+
+impl SyntaxProvider for RustSyntaxProvider {
+    fn language(&self) -> &Language {
+        &self.language
+    }
+
+    fn analyze(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+    ) -> Result<SyntaxDocument, RiftError> {
+        self.analyze_with(source, limits, None)
+    }
+
+    fn analyze_held(
+        &self,
+        source: SyntaxSource<'_>,
+        limits: SyntaxLimits,
+        held: &mut crate::HeldTree,
+    ) -> Result<SyntaxDocument, RiftError> {
+        self.analyze_with(source, limits, Some(held))
     }
 
     fn syntax_element_kinds(&self, kind: &str) -> Vec<SyntaxKind> {
@@ -1248,9 +1275,10 @@ pub(crate) fn parse_tree(
     parser: &mut Parser,
     text: &str,
     limits: SyntaxLimits,
+    held: Option<&mut crate::HeldTree>,
 ) -> Option<tree_sitter::Tree> {
     let prepared = blanking::blank_const_trait_keywords(text);
-    let tree = parser.parse(prepared.as_ref(), None)?;
+    let tree = crate::held_tree::parse(parser, prepared.as_ref(), held)?;
     let Some(repaired) = blanking::blank_empty_trait_bounds(
         prepared.as_ref(),
         tree.root_node(),
@@ -1310,6 +1338,34 @@ pub(crate) fn macro_invocation_ranges(
     }
     .ok()
     .map(|captures| captures.into_iter().map(|capture| capture.range).collect())
+}
+
+/// Ranges of the inner attributes `source` writes for its own module, in source order.
+///
+/// Reads `tree` when the caller holds the tree [`RustQuery::captures`] parses, and parses
+/// `source` otherwise. `None` is a refusal, as [`RustQuery::captures`] refuses.
+pub(crate) fn inner_attribute_ranges(
+    source: &str,
+    tree: Option<&tree_sitter::Tree>,
+) -> Option<Box<[ByteRange]>> {
+    admit_query(source, usize::MAX).ok()?;
+    let parsed;
+    let tree = if let Some(tree) = tree {
+        tree
+    } else {
+        parsed = parse_tree(
+            &mut rust_parser().ok()?,
+            source,
+            SyntaxLimits::DEFAULT,
+            None,
+        )?;
+        &parsed
+    };
+    let root = tree.root_node();
+    root.children(&mut root.walk())
+        .filter(|node| node.kind_id() == RustGrammarSyntaxKind::InnerAttributeItem.id())
+        .map(|node| extract::byte_range(node).ok())
+        .collect()
 }
 
 /// Whether the tree parsed from `source` under `limits` is the tree [`RustQuery::captures`]

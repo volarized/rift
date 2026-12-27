@@ -12,6 +12,7 @@ use crate::{
 use crate::source::tests::captured_source;
 
 mod python_replay;
+mod rust_rows;
 
 fn assert_same_uses(left: &WorkspaceSemantics, right: &WorkspaceSemantics) {
     assert_eq!(left.modules, right.modules);
@@ -305,6 +306,34 @@ fn a_python_project_file_prepares_the_modules_below_it() {
     let cold = project_with_metadata(&files, &metadata, 2, None);
     assert!(!shares_python_file(&first, &warm, &below));
     assert!(shares_python_file(&first, &warm, &beside));
+    assert_eq!(warm.graph().records(), cold.graph().records());
+    assert_eq!(warm.graph().edges(), cold.graph().edges());
+    assert_same_uses(&warm, &cold);
+}
+
+#[test]
+fn a_text_file_beside_the_manifest_keeps_the_rust_preparation() {
+    let lib = source_file(
+        "src/lib.rs",
+        "mod helper; pub fn start() { helper::ready(); }",
+    );
+    let helper = source_file("src/helper.rs", "pub fn ready() {}");
+    let files = [&lib, &helper];
+    let manifest = ProjectPath::new("Cargo.toml").expect("manifest path");
+    let page = ProjectPath::new("README.md").expect("page path");
+    let metadata = |text: &'static str| {
+        [
+            PackageSource::new(&manifest, "[package]\nname = 'first'\nversion = '0.1.0'"),
+            PackageSource::new(&page, text),
+        ]
+    };
+    let first = project_with_metadata(&files, &metadata("# One"), 1, None);
+    let warm = project_with_metadata(&files, &metadata("# Two"), 2, Some(&first));
+    let cold = project_with_metadata(&files, &metadata("# Two"), 2, None);
+    assert!(std::ptr::eq(
+        rust_preparation(&first),
+        rust_preparation(&warm)
+    ));
     assert_eq!(warm.graph().records(), cold.graph().records());
     assert_eq!(warm.graph().edges(), cold.graph().edges());
     assert_same_uses(&warm, &cold);

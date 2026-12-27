@@ -161,7 +161,7 @@ impl PathChanges {
     }
 
     /// Records one classification a capture found, keeping the first one a path received.
-    pub(crate) fn record(&mut self, path: ProjectPath, change: PathChange) {
+    pub fn record(&mut self, path: ProjectPath, change: PathChange) {
         self.classify(path, change);
     }
 

@@ -132,6 +132,29 @@ impl RepositoryView {
     }
 }
 
+impl RepositoryView {
+    /// The files `generation` serves and their source bytes in all, counted in the store.
+    pub(crate) fn generation_size(&self, generation: i64) -> Result<(usize, usize), RiftError> {
+        self.read("count generation files", |db| {
+            let count = |row: &Row<'_>, column: usize| {
+                usize::try_from(row.get::<_, i64>(column)?)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)
+            };
+            db.query_row(
+                &format!(
+                    "{ANCESTORS}, ranked AS (
+                    SELECT p.source,row_number() OVER (PARTITION BY p.path ORDER BY a.depth) AS rank
+                    FROM ancestors a JOIN repo_paths p ON p.generation=a.id)
+                    SELECT count(*),coalesce(sum(length(b.bytes)),0)
+                    FROM ranked JOIN repo_payloads b ON b.source_key=ranked.source WHERE rank=1"
+                ),
+                [generation],
+                |row| Ok((count(row, 0)?, count(row, 1)?)),
+            )
+        })
+    }
+}
+
 /// The nearest file at `path` among `generation` and its ancestors.
 fn stored_file(
     db: &rusqlite::Connection,

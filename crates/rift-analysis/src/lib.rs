@@ -3,7 +3,7 @@
 #[cfg(feature = "collector")]
 mod analyzer;
 #[cfg(feature = "collector")]
-pub use analyzer::module::{build_paths, module_context_paths};
+pub use analyzer::module::{BuildPathRequest, build_paths, module_context_paths};
 #[cfg(feature = "archive")]
 pub mod archive;
 mod chunk;
@@ -40,7 +40,9 @@ pub use input::{
     PackageImportRootOrigin, PackageSource,
 };
 #[cfg(feature = "collector")]
-pub use input::{ModuleObservation, ModulePlacementInput, PackageDependency, RustTarget};
+pub use input::{
+    ModuleObservation, ModulePlacementInput, ModuleTree, PackageDependency, RustTarget,
+};
 pub use revision::{
     ManifestError, analyzer_manifest_path, analyzer_revision, render_analyzer_manifest,
 };

@@ -552,6 +552,7 @@ mod tests {
     };
     use tempfile::TempDir;
 
+    use crate::overlay_fixture::{Edit, LinkedWorktree, TREES};
     use crate::read::ReadService;
     use crate::traversal::tests::graph_identity;
 
@@ -1407,6 +1408,35 @@ mod tests {
             "no provider publishes a resolved reference, so no module pair is joined: {:?}",
             map.module_edges
         );
+        Ok(())
+    }
+
+    /// A worktree served over its main checkout's index maps as a whole build of the same
+    /// tree does. The last tree implements, in its own file, a type main's file defines:
+    /// both layers hold a record of it, and the tree has one.
+    #[test]
+    fn a_layered_worktree_maps_as_a_whole_build_does() -> TestResult {
+        let implementing: &[Edit] = &[(
+            "src/edited.rs",
+            Some("impl crate::Task {\n    pub fn run() {}\n}\n"),
+        )];
+        let trees = TREES
+            .iter()
+            .copied()
+            .chain([("an implementation of a shared type", implementing)]);
+        for (tree, edits) in trees {
+            let worktree = LinkedWorktree::new(edits)?;
+            let layered = worktree.overlay()?.workspace_map();
+            let mut whole = worktree.whole()?.workspace_map();
+            assert!(!whole.hubs.is_empty(), "{tree}");
+            assert!(!whole.entry_points.is_empty(), "{tree}");
+            whole.revision = layered.revision.clone();
+            assert_eq!(
+                serde_json::to_value(&layered)?,
+                serde_json::to_value(&whole)?,
+                "{tree}"
+            );
+        }
         Ok(())
     }
 }

@@ -4011,7 +4011,8 @@ mod tests {
 
     /// A linked worktree admitted before the main worktree derives its whole index, and the
     /// main worktree still builds whole: no worktree is the base of another. A second
-    /// linked worktree then lays its index over the main worktree's.
+    /// linked worktree then lays its index over the main worktree's, and the first one, which
+    /// lies near it, gives up its own for it in the background.
     #[tokio::test]
     async fn a_worktree_admitted_before_the_main_one_leaves_main_whole()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -4033,36 +4034,18 @@ mod tests {
         rift_history::fixture::settle_worktree(&second, EDITED_WORKTREE_FILES);
         let server = repository_server(&main).await?;
         let _ = repository_symbol(&server, &linked, "cedar").await?;
+        assert!(
+            served_index(&server, &linked).await?.base().is_none(),
+            "the worktree admitted first has no main index to lie over"
+        );
         let _ = repository_symbol(&server, &main, "amber").await?;
         let _ = repository_symbol(&server, &second, "amber").await?;
-        let registry = server
-            .repository_workspaces
-            .as_ref()
-            .ok_or("repository server must retain its workspace registry")?;
-        let mut indexes = Vec::new();
-        for root in [&main, &linked, &second] {
-            let cell = registry
-                .workspaces
-                .lock()
-                .await
-                .get(root)
-                .cloned()
-                .ok_or("every worktree is served")?;
-            let workspace = cell.get().ok_or("every worktree is built")?;
-            indexes.push(workspace.server.published_index().await);
-        }
-        let [main_index, linked_index, second_index] = indexes.as_slice() else {
-            return Err("three indexes".into());
-        };
-
+        let main_index = served_index(&server, &main).await?;
         assert!(
             main_index.base().is_none(),
             "the main worktree builds whole"
         );
-        assert!(
-            linked_index.base().is_none(),
-            "the worktree admitted first had no main index to lay over"
-        );
+        let second_index = served_index(&server, &second).await?;
         let base = second_index
             .base()
             .ok_or("the second linked worktree is an overlay")?;
@@ -4070,6 +4053,24 @@ mod tests {
             base.index().tree_revision(),
             main_index.tree_revision(),
             "its base is the main worktree's index, not the first linked worktree's"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let linked_index = loop {
+            let index = served_index(&server, &linked).await?;
+            if index
+                .base()
+                .is_some_and(|base| base.index().tree_revision() == main_index.tree_revision())
+            {
+                break index;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the worktree admitted first kept its whole index".into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            !linked_index.symbols("cedar")?.is_empty(),
+            "the worktree admitted first keeps its own edit"
         );
         server.stop.cancel();
         let (_deadline, stopped) = server.stopped(Duration::from_secs(10)).await;

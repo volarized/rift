@@ -12,6 +12,8 @@ mod commit_tests;
 mod documentation;
 #[cfg(test)]
 mod documentation_tests;
+#[cfg(test)]
+mod layer_tests;
 mod pattern;
 #[cfg(test)]
 mod pattern_tests;

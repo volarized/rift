@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::*;
+use crate::build_paths;
 
 const DEFAULT: &str = "[build-system]\nrequires=['pdm-backend']\nbuild-backend='pdm.backend'\n";
 const SOURCE: &str = "def application():\n    pass\n";
