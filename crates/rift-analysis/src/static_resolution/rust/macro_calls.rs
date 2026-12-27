@@ -267,7 +267,7 @@ impl<'source> Namespaces<'source> {
         let target = self
             .stated(TableName::ExportedMacros, path.as_slice())
             .target()?;
-        let definition = self.source_files.get(target.file.path.as_str())?;
+        let definition = self.source_files.of(target)?;
         let defining_crate = self
             .module(definition, target.symbol.item_range.start, work)?
             .first()?;

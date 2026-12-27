@@ -248,8 +248,12 @@ pub(super) fn restore(
     if analyzer != env!("RIFT_ANALYZER_REVISION")
         || document.path.as_str() != path
         || replay.path_witness(&path)? != PathWitness::Present(source)
-        || entry.files.len().saturating_add(entry.targets.len()) > super::READS_MAX
         || !entry.files.windows(2).all(|pair| pair[0] < pair[1])
+        || !entry.trees.windows(2).all(|pair| pair[0] < pair[1])
+        || !entry
+            .trees
+            .iter()
+            .all(|path| entry.files.binary_search(path).is_ok())
         || !entry
             .targets
             .windows(2)

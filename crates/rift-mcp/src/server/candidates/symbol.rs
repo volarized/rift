@@ -20,6 +20,11 @@ use rift_protocol::symbol_read::{SymbolReadErrorContext, SymbolUnavailableReason
 
 pub(super) mod release;
 
+/// What a snapshot of a commit holds of the documentation when symbols, their edges or their
+/// flows are read from it: they show the text of the source files alone.
+const SNAPSHOT_DOCUMENTATION: rift_index::SnapshotDocumentation =
+    rift_index::SnapshotDocumentation::LeftOut;
+
 impl RiftMcp {
     /// Reads selected candidates from one accepted workspace publication or released source.
     pub(in crate::server) async fn read_symbols(
@@ -66,8 +71,10 @@ impl RiftMcp {
                 self.read_in_source_state(selection, move |reads| candidate_read(reads, &params))
                     .await?
             } else if git.is_some() && !remote_source {
-                self.read_at(git, move |reads| candidate_read(reads, &params))
-                    .await?
+                self.read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
+                    candidate_read(reads, &params)
+                })
+                .await?
             } else {
                 let deadline = self.request_deadline().await;
                 let resolved = self
@@ -335,7 +342,9 @@ impl RiftMcp {
             }
             if git.is_some() && !remote {
                 return self
-                    .read_at(git, move |reads| edge_read(reads, &params, cut))
+                    .read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
+                        edge_read(reads, &params, cut)
+                    })
                     .await;
             }
             let deadline = self.request_deadline().await;
@@ -580,7 +589,7 @@ impl RiftMcp {
                     .walk_end(std::time::Duration::ZERO)
                     .into_std();
                 return self
-                    .read_at(git, move |reads| {
+                    .read_at((git, SNAPSHOT_DOCUMENTATION), move |reads| {
                         flow_read_of_files(reads, &params, ends_at)
                     })
                     .await;
@@ -2859,6 +2868,93 @@ mod tests {
         let answer = serde_json::to_string(&answer)?;
         assert!(answer.contains(&id("caller")), "{answer}");
         assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1, "edges");
+        Ok(())
+    }
+
+    /// Answers in progress share the snapshot of a commit, and only of that commit: `HEAD`
+    /// names another one after the next.
+    #[tokio::test]
+    async fn answers_in_progress_share_the_snapshot_of_a_commit() -> TestResult {
+        use crate::server::{SOURCE_STATE_BUILDS, one_source_state};
+
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+        let source = directory.path().join("index.ts");
+        std::fs::write(&source, "export function leaf() { return 1; }\n")?;
+        std::fs::write(directory.path().join("README.md"), "# Leaf\n")?;
+        rift_history::fixture::commit_all(directory.path(), "one");
+        let server =
+            RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
+        let deadline = server.request_deadline().await;
+        let resolved = server
+            .published_workspace(
+                crate::server::wire::ErrorPhase::Read,
+                deadline,
+                crate::server::StoreRead::Unread,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let documented = |revision: &str, documentation: rift_index::SnapshotDocumentation| {
+            let selection = rift_server::SourceStateSelection {
+                revision: Some(rift_protocol::read::RevisionId(revision.to_owned())),
+                cached: false,
+                submodule: None,
+            };
+            let (server, resolved) = (&server, &resolved);
+            Box::pin(one_source_state(async move {
+                // The answer goes on while the next one reads.
+                let reads = server
+                    .source_state_snapshot(resolved, selection, documentation)
+                    .await;
+                (reads, crate::server::SOURCE_STATE.with(Arc::clone))
+            }))
+        };
+        let at = |revision: &str| documented(revision, super::SNAPSHOT_DOCUMENTATION);
+
+        let before = SOURCE_STATE_BUILDS.get();
+        let (first, first_answer) = at("HEAD").await;
+        let first = first.map_err(|error| format!("{error:?}"))?;
+        let commit = rift_history::Repository::open(directory.path())?
+            .resolve("HEAD")?
+            .commit_id();
+        let (second, second_answer) = at(&commit).await;
+        let second = second.map_err(|error| format!("{error:?}"))?;
+        assert!(Arc::ptr_eq(&first, &second), "one commit, one snapshot");
+        assert_eq!(SOURCE_STATE_BUILDS.get() - before, 1);
+
+        std::fs::write(&source, "export function leaf() { return 2; }\n")?;
+        rift_history::fixture::commit_all(directory.path(), "two");
+        let (next, _) = at("HEAD").await;
+        let next = next.map_err(|error| format!("{error:?}"))?;
+        assert!(!Arc::ptr_eq(&first, &next), "HEAD names another commit");
+
+        drop((first_answer, second_answer));
+        let (again, _) = at(&commit).await;
+        let again = again.map_err(|error| format!("{error:?}"))?;
+        assert!(!Arc::ptr_eq(&first, &again), "no answer held it any more");
+
+        let sources = |reads: &Arc<crate::server::ReadService>| {
+            reads.documentation_snapshot().index().sources.clone()
+        };
+        // A search asks for the documentation, and what it built serves every read.
+        let collected = rift_index::SnapshotDocumentation::Collected;
+        let (searched, _searched_answer) = documented("HEAD", collected).await;
+        let searched = searched.map_err(|error| format!("{error:?}"))?;
+        assert!(!sources(&searched).is_empty());
+        let (read, _read_answer) = at("HEAD").await;
+        let read = read.map_err(|error| format!("{error:?}"))?;
+        assert!(
+            Arc::ptr_eq(&searched, &read),
+            "documentation is more than asked for"
+        );
+
+        let (read, _older_answer) = at(&commit).await;
+        let read = read.map_err(|error| format!("{error:?}"))?;
+        assert!(sources(&read).is_empty());
+        let (searched, _older_searched) = documented(&commit, collected).await;
+        let searched = searched.map_err(|error| format!("{error:?}"))?;
+        assert!(!sources(&searched).is_empty(), "a search needs it");
         Ok(())
     }
 

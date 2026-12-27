@@ -11,10 +11,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::module_edit::words;
 use super::{
-    ByteRange, MacroInvocation, RustModulePath, Scope, ScopeRange, SyntaxFacts, SyntaxSymbol,
+    ByteRange, MacroInvocation, RustModulePath, Scope, ScopeRange, SyntaxExportBinding,
+    SyntaxFacts, SyntaxSymbol,
 };
 use crate::rust::RustSymbolKind;
+use crate::static_analysis::{BodyShift, text_at};
+use crate::{EcmaScriptNodeKind, EcmaScriptSymbolKind, EcmaScriptWellKnownName, StaticBindingKind};
 use rift_protocol::language::ShippedLanguage;
 
 /// One contiguous byte change between an old and a new source of one path.
@@ -129,6 +133,23 @@ impl EditShift {
                 })
             })
             .collect()
+    }
+
+    /// The same change, described as an edit of the whole lines or statements it lies in.
+    fn of_statements(self, old: &str) -> Option<Self> {
+        let is_between = |byte: &&u8| !matches!(byte, b'\n' | b';' | b'{' | b'}');
+        let edited = self.old_inside();
+        let old = old.as_bytes();
+        let before = old.get(..usize::try_from(edited.start).ok()?)?;
+        let behind = old.get(usize::try_from(edited.end).ok()?..)?;
+        let start = before.iter().rev().take_while(is_between).count();
+        let end = behind.iter().take_while(is_between).count();
+        let end = end + usize::from(behind.get(end) == Some(&b';'));
+        Some(Self {
+            prefix: self.prefix - u64::try_from(start).ok()?,
+            suffix: self.suffix - u64::try_from(end).ok()?,
+            ..self
+        })
     }
 
     /// Whether `agrees` holds for this shift under one reading of the text inserted right at
@@ -388,12 +409,19 @@ pub struct DeclarationEdit {
     /// The earlier declarations that are gone or have another text now, by qualified name
     /// and ordinal, in order.
     touched: Vec<(String, usize)>,
+    /// See [`Self::keeps_bindings`].
+    bindings: bool,
 }
 
 impl DeclarationEdit {
-    /// `touched` is in ascending order.
+    /// The edit of a file whose readers list every name they look up there, so that nothing
+    /// is said of its bindings. `touched` is in ascending order.
     pub(super) const fn new(shift: EditShift, touched: Vec<(String, usize)>) -> Self {
-        Self { shift, touched }
+        Self {
+            shift,
+            touched,
+            bindings: false,
+        }
     }
 
     pub(super) const fn touched_count(&self) -> usize {
@@ -412,6 +440,14 @@ impl DeclarationEdit {
         self.touched
             .binary_search_by(|(name, at)| (name.as_str(), *at).cmp(&(qualified_name, ordinal)))
             .is_ok()
+    }
+
+    /// Whether a type path written outside the edit of a Rust file finds the `use` items and
+    /// the other bindings of the file it found before. What its names stand for elsewhere can
+    /// differ.
+    #[must_use]
+    pub const fn keeps_bindings(&self) -> bool {
+        self.bindings
     }
 }
 
@@ -547,9 +583,9 @@ impl SyntaxFacts {
     /// `RustExternCrate`, `RustTypeParameter`) or when it is named `std` (`Scope::new` in
     /// `rust/macros.rs`), which still refuses.
     /// Text that is only inserted or only removed can stand at several places, and right at an
-    /// end of a row it can belong to the row or stand beside it. The compare tries each
-    /// (`EditShift::alignments`, `EditShift::reads`), so a line may be added next to a
-    /// macro call or an item in the body.
+    /// end of a row it can belong to the row or stand beside it. The compare tries each of
+    /// these places and both readings, so a line may be added next to a macro call or an item
+    /// in the body.
     ///
     /// So are the macro calls inside the edited body, with the value parameters of the
     /// function, which a call can take from the symbols: the pass reads no function body, and
@@ -621,9 +657,14 @@ impl SyntaxFacts {
             .into_iter()
             .filter_map(|shift| {
                 let touched = self.touched_declarations(old_source, new, new_source, shift)?;
-                Some(DeclarationEdit { shift, touched })
+                let bindings = old_facts.rust_type_names_shift(new_facts, shift);
+                Some(DeclarationEdit {
+                    shift,
+                    touched,
+                    bindings,
+                })
             })
-            .min_by_key(|edit| edit.touched.len())
+            .min_by_key(|edit| (edit.touched.len(), !edit.bindings))
     }
 
     fn touched_declarations(
@@ -728,6 +769,308 @@ impl SyntaxFacts {
     }
 }
 
+impl SyntaxFacts {
+    /// The shift from `old_source` to `new_source` when an ECMAScript file differs by an edit
+    /// inside one function body that no other file reads: every declaration, export, written
+    /// type, returned literal and member write is there again at the place the edit moves it
+    /// to. Such an edit moves the declarations behind it and changes nothing else for the
+    /// files that import this one. `None` is a miss: the caller treats the file as changed.
+    /// A reader of the syntax tree of this file is no such file: it reads every change.
+    ///
+    /// A local name that comes or goes is no change: a local of `f` has the qualified name
+    /// `f.x` and is no property of `f`, so a file that asks for `f.x` gets a member and not the
+    /// local. An assignment counts as a change, for it can write a member.
+    ///
+    /// These facts must come from `old_source` and `new` from `new_source`; the sources are
+    /// compared byte by byte, with no digest.
+    #[must_use]
+    pub fn ecmascript_body_edit(
+        &self,
+        old_source: &str,
+        new: &Self,
+        new_source: &str,
+    ) -> Option<EditShift> {
+        let language = ShippedLanguage::of(&self.language);
+        if !language.is_some_and(ShippedLanguage::is_ecmascript)
+            || new.language != self.language
+            || self.has_errors
+            || new.has_errors
+            || self.syntax_limits.is_none()
+            || new.syntax_limits != self.syntax_limits
+            || self.left_out_declarations != 0
+            || new.left_out_declarations != 0
+        {
+            return None;
+        }
+        let mut shifts = EditShift::alignments(old_source, new_source);
+        let whole = shifts
+            .last()
+            .and_then(|shift| shift.of_statements(old_source));
+        shifts.extend(whole.filter(|whole| !shifts.contains(whole)));
+        shifts.into_iter().find(|&shift| {
+            let sources = (old_source, new_source);
+            self.agrees_outside_body(new, shift, sources) == Some(true)
+        })
+    }
+
+    /// Whether `new` states what other files read of these facts at the places `shift` moves
+    /// it to; `None` when no function body holds the change.
+    fn agrees_outside_body(
+        &self,
+        new: &Self,
+        shift: EditShift,
+        (old_source, new_source): (&str, &str),
+    ) -> Option<bool> {
+        let (facts, now) = self.static_facts.as_ref().zip(new.static_facts.as_ref())?;
+        let bodies = self
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                matches!(
+                    EcmaScriptSymbolKind::parse(symbol.kind),
+                    Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method)
+                )
+            })
+            .filter_map(|symbol| symbol.body_range);
+        let functions = bodies.chain(facts.function_value_ranges());
+        let gone = self.locals_in(shift.old_inside(), old_source)?;
+        let came = new.locals_in(shift.new_inside(), new_source)?;
+        let sources = (old_source, new_source);
+        let edit = BodyShift::within(shift, functions, sources, (&gone, &came))?;
+        let exports = match (&self.export_bindings, &new.export_bindings) {
+            (Some(old), Some(new)) => edit.rows(old, new, exported),
+            (None, None) => true,
+            _ => false,
+        };
+        let classes = self
+            .symbols
+            .iter()
+            .filter(|symbol| EcmaScriptSymbolKind::Class.matches(symbol.kind))
+            .filter_map(|symbol| symbol.body_range)
+            .collect::<BTreeSet<_>>();
+        let receivers = facts.written_receivers(old_source);
+        Some(
+            exports
+                && edit.rows_beside(
+                    (&self.symbols, &new.symbols),
+                    |locals, symbol| locals.holds(symbol.item_range),
+                    |edit, old, new| declares_alike(edit, old, new, (old_source, &receivers)),
+                )
+                && facts.agrees_outside_body(now, edit, &classes),
+        )
+    }
+
+    /// The declarations of the local names an edit of a function body writes: the variables
+    /// and functions that lie whole in `edited`. `None` when another file could see one.
+    ///
+    /// A file that asks for `f.x` gets a member assigned to `f` (`f.x = value`) or declared in
+    /// a namespace. A variable or function under that name answers it nowhere, as long as
+    /// what holds it is a function and the name is not taken twice. Names in the body lead
+    /// to a local by its scope, so none of the text that stays may write it.
+    fn locals_in(&self, edited: ByteRange, source: &str) -> Option<Vec<ByteRange>> {
+        let facts = self.static_facts.as_ref()?;
+        let locals = self.symbols.iter().filter(|symbol| {
+            matches!(
+                EcmaScriptSymbolKind::parse(symbol.kind),
+                Some(EcmaScriptSymbolKind::Variable | EcmaScriptSymbolKind::Function)
+            ) && symbol.syntax_element_kind
+                != Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+                && edited.encloses(symbol.item_range)
+                && edited.encloses(symbol.range)
+        });
+        let locals = locals.map(|symbol| symbol.item_range).collect::<Vec<_>>();
+        if locals.is_empty() {
+            return Some(locals);
+        }
+        let is_written = |range: ByteRange| locals.iter().any(|local| local.encloses(range));
+        let (written, others): (Vec<_>, Vec<_>) = self
+            .symbols
+            .iter()
+            .partition(|symbol| is_written(symbol.item_range));
+        let names = written.iter().map(|symbol| symbol.qualified_name.as_str());
+        let names = names.collect::<BTreeSet<_>>();
+        let mut holders = BTreeMap::<&str, bool>::new();
+        for symbol in others {
+            let hides = hides_locals(symbol, source);
+            holders
+                .entry(symbol.qualified_name.as_str())
+                .and_modify(|all| *all &= hides)
+                .or_insert(hides);
+        }
+        let is_hidden = |symbol: &&SyntaxSymbol| {
+            let container = symbol.container.as_deref();
+            !holders.contains_key(symbol.qualified_name.as_str())
+                && container.is_some_and(|container| {
+                    let hides = holders.get(container).copied();
+                    hides.unwrap_or_else(|| names.contains(container))
+                })
+        };
+        if !written.iter().all(is_hidden) {
+            return None;
+        }
+        // The locals with a use outside the edit in reach, and the source they reach.
+        let mut bound = BTreeSet::new();
+        let mut reach = edited;
+        for binding in facts.bindings() {
+            let is_import = !matches!(
+                binding.kind,
+                StaticBindingKind::Local
+                    | StaticBindingKind::Shadow
+                    | StaticBindingKind::JavaScriptClassValue { .. }
+                    | StaticBindingKind::JavaScriptInstance { .. }
+                    | StaticBindingKind::JavaScriptConstInstance { .. }
+            );
+            if !is_written(binding.name) {
+                continue;
+            }
+            let name = text_at(source, binding.name)?;
+            // Whether `Symbol` is the global one is asked of all names in the file.
+            if is_import || EcmaScriptWellKnownName::Symbol.matches(name) {
+                return None;
+            }
+            if !edited.encloses(binding.scope) {
+                bound.insert(name);
+                reach.start = reach.start.min(binding.scope.start);
+                reach.end = reach.end.max(binding.scope.end);
+            }
+        }
+        let before = text_at(
+            source,
+            ByteRange {
+                start: reach.start,
+                end: edited.start,
+            },
+        )?;
+        let behind = text_at(
+            source,
+            ByteRange {
+                start: edited.end,
+                end: reach.end,
+            },
+        )?;
+        let is_used = [before, behind].into_iter().any(|text| {
+            // An escape can write any name.
+            text.contains("\\u") || words(text).any(|word| bound.contains(word))
+        });
+        (!is_used).then_some(locals)
+    }
+}
+
+/// Whether no question for a member of `holder` is answered by a local name in it.
+fn hides_locals(holder: &SyntaxSymbol, source: &str) -> bool {
+    match EcmaScriptSymbolKind::parse(holder.kind) {
+        Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method) => true,
+        // The value is a function or a call that takes one. An object literal lists what is
+        // written in it as members.
+        Some(
+            EcmaScriptSymbolKind::Variable
+            | EcmaScriptSymbolKind::Property
+            | EcmaScriptSymbolKind::ClassProperty,
+        ) => holder
+            .body_range
+            .and_then(|value| text_at(source, value))
+            .is_some_and(|value| !value.starts_with('{')),
+        _ => false,
+    }
+}
+
+fn exported(edit: BodyShift<'_>, old: &SyntaxExportBinding, new: &SyntaxExportBinding) -> bool {
+    let SyntaxExportBinding {
+        kind,
+        range,
+        local,
+        exported,
+        source,
+        container,
+        type_only,
+    } = old;
+    *kind == new.kind
+        && edit.same(*range, new.range)
+        && edit.same_optional(*local, new.local)
+        && edit.same_optional(*exported, new.exported)
+        && edit.same_optional(*source, new.source)
+        && *container == new.container
+        && *type_only == new.type_only
+}
+
+/// Whether `new` is the declaration `old` at the place `edit` moves it to. The edit may lie
+/// inside a function, or in the value of a variable that is no object literal and none of the
+/// `receivers` a member is written through: such a variable may hold a class. Of any other
+/// declaration the text is read.
+fn declares_alike(
+    edit: BodyShift<'_>,
+    old: &SyntaxSymbol,
+    new: &SyntaxSymbol,
+    (old_source, receivers): (&str, &BTreeSet<&str>),
+) -> bool {
+    let SyntaxSymbol {
+        name,
+        qualified_name,
+        declaration_ordinal,
+        container,
+        kind,
+        syntax_element_kind,
+        kinds,
+        visibility,
+        range,
+        item_range,
+        name_range,
+        body_range,
+        signatures,
+        documentation,
+        documentation_ranges,
+        // Only the Rust and Python providers fill these three.
+        module_path: _,
+        python_overload: _,
+        rust_structural_impl: _,
+        ecmascript_implicit_export,
+    } = old;
+    let edited_inside = match EcmaScriptSymbolKind::parse(kind) {
+        Some(EcmaScriptSymbolKind::Function | EcmaScriptSymbolKind::Method) => true,
+        Some(EcmaScriptSymbolKind::Variable) => {
+            !receivers.contains(name.as_str())
+                && body_range.is_none_or(|value| {
+                    text_at(old_source, value).is_some_and(|text| !text.starts_with('{'))
+                })
+        }
+        _ => false,
+    };
+    let same = |old: ByteRange, new: ByteRange| {
+        if edited_inside {
+            edit.placed(old, new)
+        } else {
+            edit.same(old, new)
+        }
+    };
+    let body = match (*body_range, new.body_range) {
+        (Some(old), Some(new)) => same(old, new),
+        (None, None) => true,
+        _ => false,
+    };
+    *name == new.name
+        && *qualified_name == new.qualified_name
+        && *declaration_ordinal == new.declaration_ordinal
+        && *container == new.container
+        && *kind == new.kind
+        && *syntax_element_kind == new.syntax_element_kind
+        && *kinds == new.kinds
+        && *visibility == new.visibility
+        && same(*range, new.range)
+        && same(*item_range, new.item_range)
+        && edit.same_optional(*name_range, new.name_range)
+        && body
+        && *signatures == new.signatures
+        && *documentation == new.documentation
+        && edit.rows(
+            documentation_ranges,
+            &new.documentation_ranges,
+            |edit, old, new| edit.same(*old, *new),
+        )
+        && *ecmascript_implicit_export == new.ecmascript_implicit_export
+        && (!receivers.contains(name.as_str())
+            || edit.is_constant_alike(*item_range, new.item_range))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -741,15 +1084,20 @@ mod tests {
         "pub fn first() -> u8 {\n    1\n}\n\npub fn second() {}\n\npub struct Third;\n";
 
     fn facts(source: &str) -> Arc<SyntaxFacts> {
+        facts_at("src/lib.rs", source)
+    }
+
+    fn facts_at(path: &str, source: &str) -> Arc<SyntaxFacts> {
         let fixture_file_key_1 = rift_core::FileKey::released(
             concat!(module_path!(), "::facts").to_owned(),
             "1".to_owned(),
             "source".to_owned(),
         );
 
-        let path = ProjectPath::new("src/lib.rs").expect("valid path");
-        crate::registry::provider_for_extension("rs")
-            .expect("the Rust provider claims rs")
+        let extension = path.rsplit_once('.').expect("an extension").1;
+        let path = ProjectPath::new(path).expect("valid path");
+        crate::registry::provider_for_extension(extension)
+            .expect("a provider claims the extension")
             .analyze(
                 SyntaxSource {
                     path: &path,
@@ -758,7 +1106,7 @@ mod tests {
                 },
                 SyntaxLimits::default(),
             )
-            .expect("the Rust fixture parses")
+            .expect("the fixture parses")
             .shared_facts()
     }
 
@@ -1114,6 +1462,70 @@ mod tests {
         }
     }
 
+    /// A type path outside the edit reads the `use` items and the bindings around it.
+    #[test]
+    fn only_a_changed_name_around_a_path_changes_what_it_finds() {
+        const HELD: &str = "use std::fmt;\n\npub struct Held<T>(T);\n\n\
+                            impl<T> Held<T> {\n    pub fn one(&self) {}\n}\n";
+        let edits = [
+            (
+                "pub struct",
+                "pub fn fresh<U>(value: U) {}\npub struct",
+                true,
+            ),
+            (
+                "use std::fmt;\n",
+                "pub fn fresh<U>(value: U) {}\nuse std::fmt;\n",
+                true,
+            ),
+            (
+                "one(&self) {}\n}\n",
+                "one(&self) {}\n}\npub fn fresh() {}\n",
+                true,
+            ),
+            ("one(&self) {}", "one(&self) { let two = 2; }", true),
+            // No type path reads which attributes and macros can expand.
+            (
+                "pub struct",
+                "#[derive(Debug)]\npub struct Fresh;\n\npub struct",
+                true,
+            ),
+            ("use std::fmt;\n", "use std::fmt;\nuse std::io;\n", false),
+            ("use std::fmt;\n", "use std::fmt::*;\n", false),
+            ("use std::fmt;\n", "", false),
+            ("impl<T> Held<T>", "impl<U> Held<U>", false),
+        ];
+        let old = facts(HELD);
+        for (written, edited, expected) in edits {
+            let after = HELD.replacen(written, edited, 1);
+            let edit = old.declaration_edit(HELD, &facts(&after), &after);
+            let edit = edit.unwrap_or_else(|| panic!("a known edit to {after}"));
+            assert_eq!(edit.keeps_bindings(), expected, "{after}");
+        }
+    }
+
+    /// A type declared in a block hides the one a path in that block found outside it.
+    #[test]
+    fn a_type_declared_in_a_block_changes_what_a_path_there_finds() {
+        const HELD: &str = "pub struct Held<T>(T);\n\npub struct One;\n\npub fn hold() {\n    \
+                            impl Held<One> {\n        pub fn one(&self) {}\n    }\n}\n";
+        let edits = [
+            ("    struct One;\n}\n", false),
+            ("    let one = 1;\n}\n", true),
+            ("}\n\npub fn other() {\n    struct One;\n}\n", true),
+        ];
+        let old = facts(HELD);
+        let method = &declaration(&old, "one").qualified_name;
+        let kept = HELD.strip_suffix("}\n").expect("the end of the function");
+        for (end, expected) in edits {
+            let after = format!("{kept}{end}");
+            let edit = old.declaration_edit(HELD, &facts(&after), &after);
+            let edit = edit.unwrap_or_else(|| panic!("a known edit to {after}"));
+            assert!(!edit.touches(method, 0), "{after}");
+            assert_eq!(edit.keeps_bindings(), expected, "{after}");
+        }
+    }
+
     /// A member is read with the header it stands under.
     #[test]
     fn an_edit_of_a_header_touches_the_members_below_it() {
@@ -1192,5 +1604,167 @@ mod tests {
     #[test]
     fn a_parse_error_is_not() {
         assert_eq!(body_edit(&edited("    let = ;\n")), None);
+    }
+
+    const SHARED: &str = "export function first(value: Kind) {\n  const kept = run(value);\n  \
+        const more = kept;\n  return kept.size;\n}\nexport const arrow = (name: string) => {\n  name;\n};\n\
+        export class Store {\n  size = 0;\n  read() {\n    return this.size;\n  }\n}\n\
+        export const api = {\n  get() { return first; },\n  set: arrow,\n};\n\
+        export function made() {\n  return { one: 1 };\n}\ninterface Kind { size: number }\n";
+
+    /// Whether replacing the first `old` in `source` is an edit inside a body that no other
+    /// file reads.
+    fn edits_a_body(path: &str, source: &str, (old, new): (&str, &str)) -> bool {
+        let after = source.replacen(old, new, 1);
+        assert_ne!(after, source, "{old}");
+        let found =
+            facts_at(path, source).ecmascript_body_edit(source, &facts_at(path, &after), &after);
+        found.is_some()
+    }
+
+    #[test]
+    fn an_edit_inside_an_ecmascript_body_moves_the_declarations_behind_it() {
+        for edit in [
+            ("return kept.size", "run(kept);\n  return kept.size"),
+            ("return kept.size", "return kept.length"),
+            ("run(value)", "run(value, value)"),
+            ("  const kept", "  console.log(value);\n  const kept"),
+            ("  const more", "  console.log(kept);\n  const more"),
+            ("  name;", "  run(name);"),
+            ("return this.size;", "return this.size + 1;"),
+            ("return first;", "return made;"),
+            // A local name that comes, goes or gets another one.
+            ("return kept.size", "const other = 1;\n  return kept.size"),
+            (
+                "return kept.size",
+                "const { one, two: three } = run(value);\n  return kept.size",
+            ),
+            (
+                "return kept.size",
+                "const other: Kind = value;\n  return kept.size",
+            ),
+            (
+                "return kept.size",
+                "const other = (a: Kind) => { return { a }; };\n  return kept.size",
+            ),
+            (
+                "return kept.size",
+                "function other(a: Kind) {}\n  return kept.size",
+            ),
+            ("  const more = kept;\n", ""),
+            ("const more", "const others"),
+            ("  name;", "  const other = name;"),
+            ("return first;", "const other = 1; return first;"),
+        ] {
+            assert!(edits_a_body("src/shared.ts", SHARED, edit), "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn an_edit_of_what_other_files_read_is_no_ecmascript_body_edit() {
+        for edit in [
+            // Outside every body.
+            ("size = 0", "size = 1"),
+            ("export const api", "export const apis"),
+            ("first(value: Kind)", "first(value: Kinds)"),
+            ("(name: string)", "(names: string)"),
+            // A local name that the rest of the body writes, a returned literal and a member
+            // write inside one.
+            ("const kept", "const kepts"),
+            ("return kept.size", "const value = 1;\n  return kept.size"),
+            (
+                "return kept.size",
+                "const Symbol = run;\n  return kept.size",
+            ),
+            ("{ one: 1 }", "{ one: 2 }"),
+            ("{ one: 1 }", "{ one: 1, two: 2 }"),
+            ("return this.size;", "this.size = 1;\n    return 1;"),
+            // A spread behind a property could replace it.
+            ("return first;", "return [...first];"),
+            ("return kept.size", "return kept as Kind"),
+        ] {
+            assert!(!edits_a_body("src/shared.ts", SHARED, edit), "{edit:?}");
+        }
+    }
+
+    /// A local name stands under a name that other files can ask for.
+    #[test]
+    fn a_local_name_that_others_can_ask_for_is_no_ecmascript_body_edit() {
+        const SOURCE: &str = "export function made() {\n  return 1;\n}\n\
+            made.run = function () {};\n\
+            export const api = {\n  run: () => {\n    return 2;\n  },\n  \
+            ...wrap(() => {\n    return 5;\n  }),\n};\n\
+            export function space() {\n  return 3;\n}\n\
+            export namespace space { export const size = 1; }\n\
+            wrap(() => {\n  return 4;\n});\n";
+        for edit in [
+            // `made.run` is declared twice then.
+            ("return 1;", "const run = 1;\n  return 1;"),
+            // The function has no name in the literal, so the local has that of a member.
+            ("return 5;", "const one = 1;\n    return 5;"),
+            ("return 3;", "const one = 1;\n  return 3;"),
+            // The function has no name, so the local has the name of one at the top.
+            ("return 4;", "const one = 1;\n  return 4;"),
+        ] {
+            assert!(!edits_a_body("src/shared.ts", SOURCE, edit), "{edit:?}");
+        }
+        for edit in [
+            ("return 1;", "const one = 1;\n  return 1;"),
+            ("return 2;", "const one = 1;\n    return 2;"),
+        ] {
+            assert!(edits_a_body("src/shared.ts", SOURCE, edit), "{edit:?}");
+        }
+    }
+
+    /// A function that is called at once runs before the names behind it are bound. Others
+    /// ask for the members that such a function returns.
+    #[test]
+    fn a_function_that_is_called_at_once_is_read_by_others() {
+        const SOURCE: &str = "export function Board() {\n  \
+            later({ go() { return { run }; } });\n  later(() => size);\n  \
+            const run = () => 1;\n}\n";
+        for path in ["src/shared.ts", "src/shared.js"] {
+            let edit = ("{ run }; } });", "{ run }; } }).now();");
+            assert!(!edits_a_body(path, SOURCE, edit), "{path}");
+            let edit = ("=> size);", "=> size).now();");
+            assert!(edits_a_body(path, SOURCE, edit), "{path}");
+            // No other file comes to what the value of a new local name holds.
+            let edit = (
+                "later(() => size);",
+                "const held = later({ a: 1 }).now();\n  later(() => size);",
+            );
+            assert!(edits_a_body(path, SOURCE, edit), "{path}");
+        }
+    }
+
+    /// `Alias.run = value` replaces `run` of the class that `Alias` holds, for every file
+    /// that calls it.
+    #[test]
+    fn the_receiver_of_a_member_write_is_read_by_others() {
+        const SOURCE: &str = "export class Store { run() {} }\nclass Other { run() {} }\n\
+            export function install(value) {\n  const kept = Other;\n  \
+            later(() => { Alias.run = value; });\n  const Alias = Other;\n  \
+            later(() => { value; });\n}\n";
+        for path in ["src/shared.ts", "src/shared.js"] {
+            for edit in [
+                ("Alias = Other", "Alias = Store"),
+                ("const Alias", "let Alias"),
+                // The function runs before `Alias` holds the class.
+                ("= value; });", "= value; }).now();"),
+            ] {
+                assert!(!edits_a_body(path, SOURCE, edit), "{path}, {edit:?}");
+            }
+            for edit in [
+                ("kept = Other", "kept = Store"),
+                ("const kept", "let kept"),
+                ("{ value; });", "{ value; }).now();"),
+            ] {
+                assert!(edits_a_body(path, SOURCE, edit), "{path}, {edit:?}");
+            }
+            // A comment behind the comma of a further declarator.
+            let source = SOURCE.replacen("const Alias", "const first = 1, Alias", 1);
+            let edit = (", Alias", ", /* The other. */ Alias");
+            assert!(!edits_a_body(path, &source, edit), "{path}");
+        }
     }
 }

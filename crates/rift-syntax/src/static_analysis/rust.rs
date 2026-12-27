@@ -4,7 +4,8 @@ mod macro_scopes;
 mod macros;
 mod references;
 
-pub(super) use macros::Macros;
+pub(crate) use macros::holds_binding_macro;
+pub(super) use macros::{MacroRows, Macros};
 
 use std::sync::OnceLock;
 

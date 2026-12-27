@@ -3,6 +3,7 @@
 
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -117,7 +118,9 @@ pub(crate) type CollectionLane = Lane<Collection>;
 /// pool of as many threads, apart from every other lane's.
 pub(crate) struct Lane<Kind> {
     pub(crate) operations: Arc<Semaphore>,
-    pub(crate) queue_timeout_ms: u64,
+    /// The bound of one wait for a permit, shared by both lanes: a running server takes
+    /// over another value.
+    queue_timeout_ms: Arc<AtomicU64>,
     pub(crate) rayon_pool: Arc<ThreadPool>,
     /// The collection gate a wait for one of the lane's permits withholds turns from:
     /// the read lane's, none on the collection lane.
@@ -129,7 +132,7 @@ impl<Kind> Clone for Lane<Kind> {
     fn clone(&self) -> Self {
         Self {
             operations: Arc::clone(&self.operations),
-            queue_timeout_ms: self.queue_timeout_ms,
+            queue_timeout_ms: Arc::clone(&self.queue_timeout_ms),
             rayon_pool: Arc::clone(&self.rayon_pool),
             withholds: self.withholds.clone(),
             kind: PhantomData,
@@ -143,7 +146,7 @@ impl<Kind: LaneKind> std::fmt::Debug for Lane<Kind> {
             .debug_struct("Lane")
             .field("lane", &Kind::LABEL)
             .field("available", &self.operations.available_permits())
-            .field("queue_timeout_ms", &self.queue_timeout_ms)
+            .field("queue_timeout_ms", &self.queue_timeout_ms())
             .finish_non_exhaustive()
     }
 }
@@ -151,7 +154,7 @@ impl<Kind: LaneKind> std::fmt::Debug for Lane<Kind> {
 impl<Kind: LaneKind> Lane<Kind> {
     fn new(
         workers: usize,
-        queue_timeout_ms: u64,
+        queue_timeout_ms: Arc<AtomicU64>,
         withholds: Option<CollectionGate>,
     ) -> Result<Self, RiftError> {
         let rayon_pool = ThreadPoolBuilder::new()
@@ -172,6 +175,11 @@ impl<Kind: LaneKind> Lane<Kind> {
             withholds,
             kind: PhantomData,
         })
+    }
+
+    /// The bound of one wait for a permit, in milliseconds.
+    pub(crate) fn queue_timeout_ms(&self) -> u64 {
+        self.queue_timeout_ms.load(Ordering::Relaxed)
     }
 
     /// Runs one blocking operation after queued, bounded acceptance.
@@ -223,7 +231,7 @@ impl<Kind: LaneKind> Lane<Kind> {
         operation: &'static str,
         cancellation: &CancellationToken,
     ) -> Result<WorkerPermit, RiftError> {
-        let queue_timeout_ms = self.queue_timeout_ms;
+        let queue_timeout_ms = self.queue_timeout_ms();
         let queue = rift_tracing::debug_span!(
             "worker.queue",
             component = "worker",
@@ -552,7 +560,8 @@ impl WorkerLanes {
         gate: CollectionGate,
     ) -> Result<Self, RiftError> {
         let gate = gate.beside_with(workers);
-        let read = ReadLane::new(workers, queue_timeout_ms, Some(gate.clone()))?;
+        let queue_timeout_ms = Arc::new(AtomicU64::new(queue_timeout_ms));
+        let read = ReadLane::new(workers, Arc::clone(&queue_timeout_ms), Some(gate.clone()))?;
         let collection = CollectionLane::new(workers, queue_timeout_ms, None)?;
         Ok(Self {
             _permit_readings: permit_readings(&read, &collection, workers),
@@ -561,6 +570,14 @@ impl WorkerLanes {
             gate,
             content_cache: rift_index::WorkspaceContentCache::default(),
         })
+    }
+
+    /// Bounds the waits for a permit that start from now on, on both lanes.
+    pub(crate) fn set_queue_timeout(&self, timeout: Duration) {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self.read
+            .queue_timeout_ms
+            .store(timeout_ms, Ordering::Relaxed);
     }
 
     /// Creates isolated lanes for deterministic capacity tests.

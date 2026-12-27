@@ -282,13 +282,17 @@ impl WorkspaceIndex {
             (text_inclusion, languages),
             selection,
             read,
-            crate::WorkspaceContentCache::default(),
+            (
+                crate::WorkspaceContentCache::default(),
+                crate::SnapshotDocumentation::Collected,
+            ),
         )
     }
 
     /// Builds the tree one Git source state holds - a commit, or the index's unconflicted
     /// entries - using an existing content cache. Each file is named by the blob its entry
-    /// records, so no file content is hashed to identify it.
+    /// records, so no file content is hashed to identify it. The index holds the
+    /// documentation `documentation` names.
     ///
     /// # Errors
     /// Returns an error for invalid owner, paths, configuration, bounds, or Git objects.
@@ -307,7 +311,7 @@ impl WorkspaceIndex {
         ),
         selection: &dyn Fn(&str) -> bool,
         read: &mut CommittedBytes<'_>,
-        cache: crate::WorkspaceContentCache,
+        (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
     ) -> Result<Self, RiftError> {
         let selected = Repository::open(repository.root())?.select_source(state.clone(), None)?;
         let listed = selected.files(&|path| visible.includes(path))?;
@@ -322,7 +326,7 @@ impl WorkspaceIndex {
             (text_inclusion, languages),
             selection,
             read,
-            cache,
+            (cache, documentation),
         )
     }
 
@@ -359,7 +363,7 @@ impl WorkspaceIndex {
             (text_inclusion, languages),
             selection,
             &mut |file, limit| repository.blob_bytes(file, limit).map(Some),
-            cache,
+            (cache, crate::SnapshotDocumentation::Collected),
         )
     }
 
@@ -373,7 +377,7 @@ impl WorkspaceIndex {
         ),
         selection: &dyn Fn(&str) -> bool,
         read: &mut CommittedBytes<'_>,
-        cache: crate::WorkspaceContentCache,
+        (cache, documentation): (crate::WorkspaceContentCache, crate::SnapshotDocumentation),
     ) -> Result<Self, RiftError> {
         super::workspace::validate_project_owner(&owner)?;
         let root = repository.root().to_path_buf();
@@ -463,7 +467,7 @@ impl WorkspaceIndex {
         }
         // Resolver context establishes the selected declarations; comparison filters its rows.
         contents.set_partial(partial);
-        Self::from_parts_with_owner(
+        Self::from_parts_cancellable(
             (root, owner),
             contents,
             composition,
@@ -475,7 +479,7 @@ impl WorkspaceIndex {
                 crate::workspace::IndexLineage::detached(),
                 crate::workspace::ReadProof::default(),
             ),
-            None,
+            (None, documentation, &|| false),
         )
     }
 }
@@ -763,6 +767,75 @@ mod tests {
         assert_eq!(rows()?, 0, "the same tip, window and policy write nothing");
         seed("second")?;
         assert_eq!(rows()?, 1, "another policy seeds again");
+        Ok(())
+    }
+
+    /// A commit read for its symbols collects no documentation, and holds the files,
+    /// declarations and edges the index with documentation holds.
+    #[test]
+    fn a_commit_read_without_documentation_holds_every_other_fact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::SnapshotDocumentation;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init(root);
+        // Without a package no Rust use is resolved.
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"amber\"\nversion = \"0.1.0\"\n",
+        )?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(
+            root.join("src/lib.rs"),
+            "/// Says amber.\npub fn amber() {}\npub fn caller() { amber() }\n",
+        )?;
+        fs::write(root.join("README.md"), "# Amber\n\nCall `amber`.\n")?;
+        commit_all(root, "one");
+        let repository = Repository::open(root)?;
+        let state = rift_history::GitSourceState::Commit(repository.resolve("HEAD")?);
+        let visible = RevisionPaths::build(repository.root(), &SourceVisibility::default())?;
+        let built = |documentation: SnapshotDocumentation| {
+            WorkspaceIndex::at_revision_with_owner_and_cache(
+                (&repository, rift_protocol::identity::SymbolNamespace::Local),
+                &state,
+                WorkspaceIndexLimits::default(),
+                &visible,
+                (
+                    &rift_core::TextFileInclusion::default(),
+                    &rift_core::LanguageFileSelections::default(),
+                ),
+                &|_| true,
+                &mut |file, bytes_max| repository.blob_bytes(file, bytes_max).map(Some),
+                (crate::WorkspaceContentCache::default(), documentation),
+            )
+        };
+        let whole = built(SnapshotDocumentation::Collected)?;
+        let read = built(SnapshotDocumentation::LeftOut)?;
+
+        assert!(!whole.documentation().index().blocks.is_empty());
+        assert!(read.documentation().index().sources.is_empty());
+        assert!(read.documentation().index().blocks.is_empty());
+        assert_eq!(read.held_bytes(), whole.held_bytes());
+        let symbols = |index: &WorkspaceIndex| -> Result<Vec<String>, RiftError> {
+            let view = index.symbol_view()?;
+            Ok(view
+                .objects()
+                .map(|(identity, _)| identity.as_str().to_owned())
+                .collect())
+        };
+        assert!(!symbols(&read)?.is_empty());
+        assert_eq!(symbols(&read)?, symbols(&whole)?);
+        let uses = |index: &WorkspaceIndex| {
+            let mut rows = index
+                .static_uses()
+                .map(|row| format!("{row:?}"))
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        assert!(!uses(&read).is_empty());
+        assert_eq!(uses(&read), uses(&whole));
         Ok(())
     }
 

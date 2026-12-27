@@ -1204,7 +1204,7 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
         std::thread::sleep(POLL_INTERVAL);
     }
     let began = std::time::Instant::now();
-    let restarted = rift(root, &["config", "set", "server.workspaces", "19"])?;
+    let restarted = rift(root, &["config", "set", "server.num_workers", "5"])?;
     let took = began.elapsed();
     require_success(&restarted, "config restart during the first build")?;
     assert!(took < STOP_WAIT_MAX, "the config restart took {took:?}");
@@ -1213,8 +1213,8 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
         second.pid, first.pid,
         "the config write replaces the process"
     );
-    assert_eq!(second.server.workspaces, 19, "{:?}", second.server);
-    assert_eq!(rift_server::load_configuration(root)?.server.workspaces, 19);
+    assert_eq!(second.server.num_workers, 5, "{:?}", second.server);
+    assert_eq!(rift_server::load_configuration(root)?.server.num_workers, 5);
 
     let text = stdout_of(&restarted);
     let lines: Vec<&str> = text.lines().collect();
@@ -1230,7 +1230,7 @@ fn config_set_during_the_first_index_build_finishes_within_the_stop_timeout() ->
     assert_eq!(
         lines[1],
         harness::status_text(
-            "⏳ Restarting the rift server, so that it uses server.workspaces = 19"
+            "⏳ Restarting the rift server, so that it uses server.num_workers = 5"
         ),
         "{text}"
     );
@@ -1338,6 +1338,80 @@ fn repository_with_linked_worktree() -> TestResult<(tempfile::TempDir, tempfile:
         "pub fn beacon() {}\npub fn lantern() {}\npub fn mirror() {}\n",
     )?;
     Ok((directory, parent, linked))
+}
+
+/// A server that replaces a restarting one ends again when a stop was asked before it held
+/// the election, and a server started on request clears that mark.
+#[test]
+fn a_replacement_server_ends_after_an_asked_stop() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    let state = rift_mcp::repository::serving_state_directory(root);
+    fs::create_dir_all(&state)?;
+    rift_mcp::mark_stop(&state).finish();
+
+    let mut replacement = rift_command()?
+        .args(["server", "start", "--foreground", "--replacement"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = wait_for(START_POLL_ATTEMPT_COUNT, "the replacement to end", || {
+        exited(&mut replacement)
+    });
+    if status.is_err() {
+        let _ = replacement.kill();
+        let _ = replacement.wait();
+    }
+    assert!(
+        status?.success(),
+        "the replacement stops like a stopped server"
+    );
+    assert!(matches!(probe(root), ServerPresence::Absent));
+
+    let _guard = StopOnDrop::new(root);
+    require_success(&rift(root, &["server", "start"])?, "start after the stop")?;
+    assert!(
+        !rift_mcp::stop_marked(&state),
+        "an asked start clears the mark"
+    );
+    Ok(())
+}
+
+/// A stop asked while the server restarts itself for an edited `rift.toml` leaves no server.
+#[test]
+fn a_stop_right_after_a_startup_edit_leaves_no_server() -> TestResult {
+    let directory = workspace()?;
+    let root = directory.path();
+    rift_history::fixture::init(root);
+    rift_history::fixture::commit_all(root, "add the workspace");
+    let _guard = StopOnDrop::new(root);
+    require_success(&rift(root, &["server", "start"])?, "start")?;
+    let first = serving_document(root).ok_or("the server serves")?;
+
+    let file = root.join("rift.toml");
+    let text = fs::read_to_string(&file)?;
+    fs::write(&file, format!("{text}num_workers = 3\n"))?;
+    // The restart begins with the retired document: the stop below meets it.
+    wait_for(START_POLL_ATTEMPT_COUNT, "the restart to begin", || {
+        serving_document(root)
+            .is_none_or(|serving| serving.pid != first.pid)
+            .then_some(())
+    })?;
+    require_success(&rift(root, &["server", "stop"])?, "stop during the restart")?;
+
+    // A replacement on its way finds the mark and ends.
+    std::thread::sleep(Duration::from_secs(2));
+    wait_for(START_POLL_ATTEMPT_COUNT, "the replacement to end", || {
+        (!probe(root).election_held()).then_some(())
+    })?;
+    // On a slow machine the replacement claims only now, and still ends by itself.
+    std::thread::sleep(Duration::from_secs(1));
+    wait_for(START_POLL_ATTEMPT_COUNT, "no server to come back", || {
+        (!probe(root).election_held()).then_some(())
+    })?;
+    Ok(())
 }
 
 /// `rift index sync` in a linked worktree runs on the server the main worktree started:

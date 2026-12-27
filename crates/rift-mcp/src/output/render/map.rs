@@ -10,6 +10,9 @@ use super::facts::{quoted_value, wire_name};
 use super::layout::{Sections, counted};
 use crate::output::text::{TextError, TextWriter};
 
+/// How many of the most used symbols the text names. The JSON body holds every symbol.
+const MOST_REFERENCED_SHOWN: usize = 20;
+
 /// Languages, directories, and entry points that help locate a starting point.
 pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), TextError> {
     out.raw_line(0, "workspace map")?;
@@ -52,20 +55,7 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
             sections.entry(0, symbol.as_str())?;
         }
     }
-    let mut hubs = map.hubs.iter().filter(|hub| hub.references > 0).peekable();
-    if hubs.peek().is_some() {
-        sections.open("most referenced")?;
-        for hub in hubs {
-            sections.entry(
-                0,
-                &format!(
-                    "{} | {}",
-                    hub.symbol.as_str(),
-                    counted(hub.references, "reference")
-                ),
-            )?;
-        }
-    }
+    most_referenced_lines(&mut sections, map)?;
     if !map.docs.is_empty() {
         sections.open("documentation")?;
         for path in &map.docs {
@@ -105,6 +95,31 @@ pub(super) fn answer(out: &mut TextWriter, map: &WorkspaceMap) -> Result<(), Tex
         && map.docs.is_empty()
     {
         out.raw_line(0, "No indexed files.")?;
+    }
+    Ok(())
+}
+
+fn most_referenced_lines(sections: &mut Sections<'_>, map: &WorkspaceMap) -> Result<(), TextError> {
+    // Ranked by count, so the used symbols come first.
+    let used = map.hubs.partition_point(|hub| hub.references > 0);
+    if used > 0 {
+        sections.open("most referenced")?;
+        for hub in &map.hubs[..used.min(MOST_REFERENCED_SHOWN)] {
+            sections.entry(
+                0,
+                &format!(
+                    "{} | {}",
+                    hub.symbol.as_str(),
+                    counted(hub.references, "reference")
+                ),
+            )?;
+        }
+        if used > MOST_REFERENCED_SHOWN {
+            sections.entry(
+                0,
+                &format!("{} more in the JSON", used - MOST_REFERENCED_SHOWN),
+            )?;
+        }
     }
     Ok(())
 }

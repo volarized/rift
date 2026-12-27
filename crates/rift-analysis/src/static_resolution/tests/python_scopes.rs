@@ -189,6 +189,73 @@ fn test_python_checked_receivers_are_read_beside_a_scope_of_the_same_name() {
     }
 }
 
+/// A binding behind the read counts when it can run before the read runs again, or before the
+/// lambda that reads is called. Python was asked for each.
+#[test]
+fn test_python_checked_receivers_end_at_a_later_binding_that_runs_first() {
+    let checked = |body: &str| {
+        let source = format!(
+            "class A:\n    def m(self): pass\ndef f(value, rows):\n    \
+             if not isinstance(value, A): return\n{body}"
+        );
+        called(&source)
+    };
+    for body in [
+        "    for row in rows:\n        if not isinstance(value, A): break\n        value.m()\n        value = row\n",
+        "    for row in rows:\n        if not isinstance(value, A): continue\n        value.m()\n        value = row\n",
+        "    for row in rows:\n        if not isinstance(value, A): return\n        value.m()\n        value = row\n",
+        "    for row in rows:\n        if isinstance(value, A):\n            value.m()\n        value = row\n",
+        "    while isinstance(value, A):\n        value.m()\n        value = rows\n",
+        "    for row in value.m():\n        value = row\n",
+        "    for row in rows:\n        value.m()\n    else:\n        value = rows\n",
+        "    while rows:\n        value.m()\n    else:\n        value = rows\n",
+        "    for row in rows:\n        value.m()\n    value = rows\n",
+        "    for row in rows:\n        value.m()\n        [value for value in rows]\n",
+        "    for row in rows:\n        value.m()\n        value: object\n",
+        "    for row in rows:\n        value.m()\n        def g(): value = row\n",
+        "    lambda: value.m()\n    lambda value: value\n",
+        "    lambda row=value.m(): row\n    value = rows\n",
+        "    [value.m() for row in rows]\n    value = rows\n",
+        "    any(value.m() for row in rows)\n    value = rows\n",
+        "    for row in rows:\n        assert isinstance(value, A)\n        value.m()\n        value = row\n",
+        "    for row in rows:\n        isinstance(value, A) and value.m()\n        value = row\n",
+        "    for row in rows:\n        not isinstance(value, A) or value.m()\n        value = row\n",
+        "    for row in rows:\n        value.m() if isinstance(value, A) else None\n        value = row\n",
+        "    for row in rows:\n        if not isinstance(value, A): pass\n        else: value.m()\n        value = row\n",
+        "    for row in rows:\n        if row: pass\n        elif isinstance(value, A) and row: value.m()\n        value = row\n",
+        "    value = value.m()\n",
+        "    value = value.m() + rows\n",
+        "    value: object = value.m()\n",
+        "    for value in value.m(): pass\n",
+    ] {
+        assert_eq!(checked(body), ["f -> A/m"], "{body}");
+    }
+    for body in [
+        "    for row in rows:\n        value.m()\n        value = row\n",
+        "    for row in rows:\n        if not isinstance(value, int): continue\n        value.m()\n        value = row\n",
+        "    while value.m():\n        value = rows\n",
+        "    for row in rows:\n        if not isinstance(value, A): break\n        for other in rows:\n            value.m()\n            value = other\n",
+        "    for row in rows:\n        for other in rows:\n            value.m()\n        value = row\n",
+        "    for other in rows:\n        for row in value.m():\n            value = row\n",
+        "    for row in rows: pass\n    else:\n        for other in rows:\n            value.m()\n            value = other\n",
+        "    for row in rows:\n        value.m()\n        def g():\n            nonlocal value\n            value = row\n",
+        "    [(value.m(), (value := row)) for row in rows]\n",
+        "    lambda: value.m()\n    value = rows\n",
+        "    lambda: value.m()\n    for value in rows: pass\n",
+        "    later = (value.m() for row in rows)\n    value = rows\n",
+        "    for row in (value.m() for row in rows):\n        value = row\n",
+        "    value = lambda: value.m()\n",
+        "    for row in rows:\n        value = value.m()\n",
+        "    for row in rows:\n        if isinstance(value, A): pass\n        value.m()\n        value = row\n",
+        "    for row in rows:\n        if not isinstance(value, A): value.m()\n        value = row\n",
+        "    for row in rows:\n        if isinstance(value, A) or row: value.m()\n        value = row\n",
+        "    for row in rows:\n        [isinstance(value, A) for value in rows]\n        value.m()\n        value = row\n",
+        "    for row in (rows if isinstance(value, A) else []):\n        value.m()\n        value = row\n",
+    ] {
+        assert_eq!(checked(body), Vec::<String>::new(), "{body}");
+    }
+}
+
 /// A module variable that a function between the check and the call can rebind.
 #[test]
 fn test_python_checked_module_names_end_at_a_global_binding() {

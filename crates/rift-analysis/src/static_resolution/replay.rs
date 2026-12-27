@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 use rift_core::{ContributionReference, DeclarationBinding, FileKey, ProjectPath, SourceUnitId};
+use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::EdgeKind;
 use rift_provider::{NormalizedGraph, NormalizedTarget, PublicationSet};
 use rift_syntax::{
@@ -53,16 +54,13 @@ use answers::{Answers, Differing};
 use askers::{Asker, AskerId, Askers, Question, Questions, Step};
 use changed_rows::ChangedRows;
 use ecmascript_tier::EcmascriptTier;
-use edited::{EditedFile, ReadAlike};
-use lookups::{Asking, Interned, TableGroup, TableName};
+use edited::{EditedFile, Known, ReadAlike, Readers};
+use lookups::{Asking, Interned, QUESTIONS_MAX, TableGroup, TableName};
 use occurrences::Occurrences;
 use packages::{JavaScriptContext, PackageQuestion};
 use probes::Probes;
 use serde::{Deserialize, Serialize};
 use units::{UnitClaim, UnitLedger, UnitStamp, Units};
-
-/// One file can own this many distinct lookups. A longer read set is resolved normally.
-const READS_MAX: usize = 4096;
 
 /// An unrecorded pass can still share the first target lookups within its own file.
 const SCRATCH_LOCATIONS_MAX: usize = 128;
@@ -77,18 +75,28 @@ const RETAINED_DECLARATION_BYTES_MAX: usize = 16 * 1024 * 1024;
 /// ECMAScript scope tables have their own share of the same replay budget.
 const RETAINED_SCOPE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
+/// What one step read. The step itself bounds the record: each declaration in the graph
+/// belongs to a reference the step resolves, and each path to a file it looked for. So a step
+/// over a large file is recorded like any other, and the retained budget decides whether its
+/// result stays ([`Replay::admit`]).
 #[derive(Default)]
 struct Reads {
     path: String,
     files: BTreeSet<String>,
-    /// The files of which the step reads single declarations or places, which its questions
-    /// name. None of them is in `files`.
+    /// The files of which the step reads single declarations or names, which its questions
+    /// state. None of them is in `files`.
     parts: BTreeSet<String>,
+    /// Those of `files` whose syntax tree the step reads beside their facts.
+    trees: BTreeSet<String>,
     targets: BTreeMap<ContributionReference, Observed>,
     locations: BTreeMap<(usize, usize), Option<TargetBinding>>,
     location_hits: usize,
     /// The questions put to the tables, which have their own bound.
     asking: Asking,
+    /// Whether the step looks for the identity of a module, for which it reads which
+    /// declaration of the file has one and nothing of that declaration.
+    names_module: bool,
+    /// Whether the step keeps no record, because it goes through all files.
     uncached: bool,
 }
 
@@ -127,14 +135,6 @@ impl Recording {
 }
 
 impl Reads {
-    /// How many files and declarations the step read.
-    fn len(&self) -> usize {
-        self.files
-            .len()
-            .saturating_add(self.parts.len())
-            .saturating_add(self.targets.len())
-    }
-
     fn file(&mut self, path: &str) {
         if path != self.path && !self.files.contains(path) {
             self.files.insert(path.to_owned());
@@ -142,9 +142,9 @@ impl Reads {
         }
     }
 
-    /// The step reads a declaration or asks a table for a place of the file at `path`,
-    /// which its questions name. A step that fills the tables keeps places of the file in
-    /// its rows, so it reads the file.
+    /// The step reads a declaration or a name of the file at `path`, which its questions
+    /// state. A step that fills the tables keeps places of the file in its rows, so it reads
+    /// the file.
     fn part(&mut self, path: &str) {
         if self.asking.fills() {
             self.file(path);
@@ -153,9 +153,27 @@ impl Reads {
         }
     }
 
+    fn tree(&mut self, path: &str) {
+        self.file(path);
+        if path != self.path && !self.trees.contains(path) {
+            self.trees.insert(path.to_owned());
+        }
+    }
+
+    /// The step asks the module at `path` something that `question` states.
+    fn of_module(&mut self, path: &str, question: impl FnOnce(Arc<str>) -> Question) {
+        self.part(path);
+        if self.parts.contains(path) {
+            self.asking.module(question(path.into()));
+        }
+    }
+
     fn declaration(&mut self, target: Target<'_>) {
         let path = target.file.path.as_str();
         self.part(path);
+        if self.names_module {
+            return;
+        }
         if self.parts.contains(path) {
             self.asking.declaration(path, target.symbol);
         }
@@ -174,6 +192,15 @@ impl Reads {
         }
     }
 
+    /// The step reads a declaration and looks up what the types written there name.
+    fn naming(&mut self, target: Target<'_>) {
+        self.declaration(target);
+        let path = target.file.path.as_str();
+        if self.parts.contains(path) {
+            self.asking.bindings(path);
+        }
+    }
+
     /// Everything the step read, for the index of askers. Without a full list of questions
     /// nothing names what it read of a file, so it counts as a reader of the whole file.
     fn questions(&mut self) -> Questions {
@@ -181,11 +208,12 @@ impl Reads {
             self.files.append(&mut self.parts);
         }
         let files = self.files.iter().map(|path| path.as_str().into());
+        let trees = self.trees.iter().map(|path| path.as_str().into());
         let targets = self
             .targets
             .iter()
             .map(|(reference, read)| (reference, read.state.as_ref()));
-        let mut questions = read_questions(files, targets);
+        let mut questions = read_questions(files, trees, targets);
         let parts = self.parts.iter().map(|path| path.as_str().into());
         questions.extend(parts.map(Question::Part).map(Arc::new));
         questions.extend(std::mem::take(&mut self.asking).finish());
@@ -193,9 +221,10 @@ impl Reads {
     }
 }
 
-/// The questions that stand for files and for declarations in the graph.
+/// The questions that stand for files, for their trees and for declarations in the graph.
 fn read_questions<'read>(
     files: impl Iterator<Item = Arc<str>>,
+    trees: impl Iterator<Item = Arc<str>>,
     targets: impl Iterator<Item = (&'read ContributionReference, Option<&'read TargetBinding>)>,
 ) -> Vec<Arc<Question>> {
     let mut units = BTreeSet::new();
@@ -209,8 +238,8 @@ fn read_questions<'read>(
         }
     }
     let units = units.into_iter().map(|unit| Question::Unit(unit.clone()));
-    let questions = files.map(Question::File).chain(units).chain(unplaced);
-    questions.map(Arc::new).collect()
+    let files = files.map(Question::File).chain(trees.map(Question::Tree));
+    files.chain(units).chain(unplaced).map(Arc::new).collect()
 }
 
 fn record<R>(
@@ -233,8 +262,8 @@ fn record<R>(
 /// it read or whose declaration a row it got names. The file at `path` itself is left out,
 /// since each of its steps runs again after an edit of it.
 ///
-/// There is no list for a step that went through all files or read more files than one
-/// step can list. Such a step runs in every publication.
+/// There is no list for a step that went through all files. Such a step runs in every
+/// publication.
 ///
 /// The tables must not change while steps of one stage run, and `interned` is that stage's.
 pub(super) fn record_step<R>(
@@ -301,7 +330,6 @@ fn reads(update: impl FnOnce(&mut Reads)) {
     READS.with_borrow_mut(|slot| {
         if let Some(reads) = slot.as_mut().filter(|reads| !reads.uncached) {
             update(reads);
-            reads.uncached |= reads.len() > READS_MAX;
         }
     });
 }
@@ -317,6 +345,43 @@ pub(super) fn record_file(path: &str) {
 /// (`SyntaxFacts::python_name_edit`), and always when it is not known what it reaches.
 pub(super) fn record_name(path: &str, name: &str) {
     reads(|reads| reads.name(path, name));
+}
+
+/// Records that the step reads the syntax tree of the file at `path`, which its facts do
+/// not state in full: every edit can answer it differently.
+pub(super) fn record_tree(path: &str) {
+    reads(|reads| reads.tree(path));
+}
+
+/// Records that the step asks the ECMAScript module at `path` what it exports as `name`,
+/// and gets an answer or none from the statements of that module alone. What it reads of
+/// another module that these lead to, it records there.
+///
+/// An edit of the file runs the step again when it reaches the name
+/// (`SyntaxFacts::module_edit`), and always when it is not known what it reaches.
+pub(super) fn record_export(path: &str, name: &str) {
+    reads(|reads| reads.of_module(path, |path| Question::Export(path, name.into())));
+}
+
+/// Records that the step reads whether the statements of the JavaScript file at `path` make it
+/// a module. An edit of a function body, or one known by the names it reaches, keeps that.
+pub(super) fn record_module_form(path: &str) {
+    reads(|reads| reads.part(path));
+}
+
+/// Runs `find`, which looks for the identity of the ECMAScript module at `path`, and records
+/// the answer in place of what `find` reads of that file.
+pub(super) fn module_name(
+    path: &str,
+    find: impl FnOnce() -> Option<SymbolAddress>,
+) -> Option<SymbolAddress> {
+    reads(|reads| reads.names_module = true);
+    let name = find();
+    reads(|reads| {
+        reads.names_module = false;
+        reads.of_module(path, |path| Question::Module(path, name.clone()));
+    });
+    name
 }
 
 type TargetBinding = (NormalizedTarget, DeclarationBinding);
@@ -343,6 +408,11 @@ pub(super) fn occurrence_target(index: &Index<'_>, target: Target<'_>) -> Option
             let (_, state) = index.observe_target(target)?;
             return validate(state);
         };
+        let language = target.file.facts.shipped_language();
+        // A target found before may have been found for the name of its module.
+        if !reads.uncached && language.is_some_and(ShippedLanguage::is_ecmascript) {
+            reads.declaration(target);
+        }
         let location = (
             std::ptr::from_ref(target.file).addr(),
             std::ptr::from_ref(target.symbol).addr(),
@@ -369,20 +439,15 @@ pub(super) fn occurrence_target(index: &Index<'_>, target: Target<'_>) -> Option
         });
         if !reads.uncached && !follows {
             let path = target.file.path.as_str();
-            match target.file.facts.shipped_language() {
+            match language {
                 Some(ShippedLanguage::Rust) => reads.declaration(target),
                 Some(ShippedLanguage::Python) => reads.name(path, &target.symbol.qualified_name),
+                Some(language) if language.is_ecmascript() => {}
                 // The steps over the other languages read what they name through the whole file.
                 _ => reads.file(path),
             }
         }
-        reads.uncached |= reads.len() > READS_MAX;
-        let limit = if reads.uncached {
-            SCRATCH_LOCATIONS_MAX
-        } else {
-            READS_MAX
-        };
-        if reads.locations.len() < limit {
+        if !reads.uncached || reads.locations.len() < SCRATCH_LOCATIONS_MAX {
             reads.locations.insert(location, binding.clone());
         }
         binding
@@ -436,6 +501,32 @@ impl<'source> Files<'source> {
         let file = self.names(path)?;
         record_name(path, &target.symbol.qualified_name);
         Some(file)
+    }
+
+    /// The file at `path` for a step that records by itself what it reads of it: which names
+    /// it asks an ECMAScript module for, a declaration, or the name of the module. That there
+    /// is no file is recorded as such, so one that comes there runs the step again.
+    pub(super) fn place(&self, path: &str) -> Option<&File<'source>> {
+        let file = self.0.get(path);
+        match file {
+            Some(_) => reads(|reads| reads.part(path)),
+            None => record_file(path),
+        }
+        file
+    }
+
+    /// The file of `target`, of which the step reads this declaration and the headers around
+    /// it. In an ECMAScript file it reads on from there by the names the declaration leads to.
+    pub(super) fn of(&self, target: Target<'_>) -> Option<&File<'source>> {
+        reads(|reads| reads.declaration(target));
+        self.0.get(target.file.path.as_str())
+    }
+
+    /// The Rust file of `target`, for a step that also looks up what the types written in
+    /// this declaration and in the headers around it name.
+    pub(super) fn naming(&self, target: Target<'_>) -> Option<&File<'source>> {
+        lookups::record_naming(target);
+        self.0.get(target.file.path.as_str())
     }
 
     pub(super) fn values(&self) -> impl ExactSizeIterator<Item = &File<'source>> {
@@ -586,8 +677,8 @@ impl Source {
         (held == now).then_some(edit.shift())
     }
 
-    /// How `file` moved against the source this was captured from, when nothing else
-    /// differs that a pass over another file reads of it.
+    /// How the Rust or Python file `file` moved against the source this was captured from,
+    /// when nothing else differs that a pass over another file reads of it.
     fn shifted(&self, file: &File<'_>) -> Option<ShiftedFile> {
         let is_python = file.language == Some(ShippedLanguage::Python);
         let edit = if self.moved_aliases(file) {
@@ -600,7 +691,6 @@ impl Source {
         let has_item = |edit: EditShift| item_beside(file.document.facts, edit.new_inside());
         Some(ShiftedFile {
             unit: file.document.placement.unit().clone(),
-            start: edit.map(EditShift::prefix),
             has_item: !is_python && edit.is_some_and(has_item),
             is_python,
         })
@@ -684,9 +774,6 @@ fn admissions_outside(
 #[derive(Clone, Debug)]
 pub(super) struct ShiftedFile {
     unit: SourceUnitId,
-    /// Where the edit of a function body starts, as the earlier source counts. `None` when
-    /// the text is as it was, and only declarations its aliases name moved.
-    start: Option<u64>,
     /// Whether the edited body holds an item. The text of the item can differ, and an
     /// implementation there gives its type the same methods in every file.
     has_item: bool,
@@ -704,21 +791,6 @@ fn item_beside(facts: &SyntaxFacts, inside: ByteRange) -> bool {
         .filter_map(|function| function.body_range)
         .filter(|body| body.encloses(inside))
         .any(|body| items().any(|item| body.encloses(item.item_range)))
-}
-
-impl ShiftedFile {
-    /// Whether a step with these `questions` asked a table for a position of the file at
-    /// `path` that the edit may have moved. A step without a full list may have.
-    fn reaches(&self, path: &str, questions: &[Arc<Question>]) -> bool {
-        questions.iter().any(|question| match question.as_ref() {
-            Question::Row(_, key) | Question::Present(_, key) => key
-                .site()
-                .zip(self.start)
-                .is_some_and(|((file, range), start)| file == path && range.end >= start),
-            Question::Unlisted(_) => true,
-            _ => false,
-        })
-    }
 }
 
 /// Rust resolution indexes crate names and members across the selected Rust files. Reuse
@@ -897,6 +969,8 @@ impl GraphRead {
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry {
     files: Box<[Arc<str>]>,
+    /// Those of `files` whose syntax tree the pass read.
+    trees: Box<[Arc<str>]>,
     targets: Box<[Arc<GraphRead>]>,
     primary: Arc<Primary>,
     used: usize,
@@ -950,6 +1024,7 @@ impl Entry {
         let primary = Arc::new(Primary::capture(file, result, &targets)?);
         let mut entry = Self {
             files: files.into_iter().map(Arc::from).collect(),
+            trees: reads.trees.into_iter().map(Arc::from).collect(),
             targets,
             primary,
             used: result.used,
@@ -972,7 +1047,11 @@ impl Entry {
                 Question::Package(question) => asked.push(question.clone()),
                 Question::File(_)
                 | Question::Part(_)
+                | Question::Tree(_)
                 | Question::Declaration(..)
+                | Question::Bindings(_)
+                | Question::Export(..)
+                | Question::Module(..)
                 | Question::Unit(_)
                 | Question::Unplaced(_) => {}
                 Question::Row(..)
@@ -993,11 +1072,12 @@ impl Entry {
         language: Option<ShippedLanguage>,
     ) {
         let files = self.files.iter().map(Arc::clone);
+        let trees = self.trees.iter().map(Arc::clone);
         let targets = self
             .targets
             .iter()
             .map(|read| (&read.reference, read.expected.as_ref()));
-        let mut questions = read_questions(files, targets);
+        let mut questions = read_questions(files, trees, targets);
         if let Some(packages) = packages {
             questions.extend(packages.into_iter().map(Question::Package).map(Arc::new));
         } else {
@@ -1268,6 +1348,29 @@ impl Entry {
         }
     }
 
+    /// This pass with `more` questions, which leave its result as it is. A stored pass keeps
+    /// no questions, so it names their files too. `None` beyond what one pass can ask.
+    fn asking(&self, more: Vec<Arc<Question>>) -> Option<Self> {
+        let named = more.iter().filter_map(|question| match question.as_ref() {
+            Question::File(path) | Question::Part(path) => Some(Arc::clone(path)),
+            _ => None,
+        });
+        let files = self.files.iter().cloned().chain(named);
+        let files = files.collect::<BTreeSet<_>>();
+        let asked = self.questions.as_slice().iter().cloned();
+        let questions = Questions::from(asked.chain(more).collect::<Vec<_>>());
+        if questions.as_slice().len() > QUESTIONS_MAX {
+            return None;
+        }
+        let mut entry = Self {
+            files: files.into_iter().collect(),
+            questions,
+            ..self.clone()
+        };
+        entry.measure();
+        Some(entry)
+    }
+
     /// This pass with the present places of the declarations that `moved`, and its primary
     /// rows where one of them names such a declaration.
     fn following(&self, moved: &[MovedTarget<'_>]) -> (Self, Option<PrimaryRows>) {
@@ -1319,12 +1422,18 @@ impl Follower<'_> {
     /// identity and the place of its target. When two declarations have both in common, it
     /// does not tell which of them it names.
     fn tells_apart(&self, targets: &[Arc<GraphRead>]) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let named = targets.iter().filter_map(|read| read.expected.as_ref());
+        let named = named.chain(self.opened.iter().map(|read| &read.before));
+        let mut placed = BTreeMap::<_, Vec<_>>::new();
+        for state in named {
+            placed.entry(span(&state.1)).or_default().push(state);
+        }
         let named_once = |state: &TargetBinding| {
-            let named = targets
-                .iter()
-                .filter(|read| read.expected.as_ref() == Some(state));
-            let opened = self.opened.iter().filter(|read| read.before == *state);
-            named.count() + opened.count() == 1
+            let there = placed.get(&span(&state.1)).into_iter().flatten();
+            there.filter(|named| **named == state).count() == 1
         };
         let moved = self.moved.iter().filter_map(|read| read.expected.as_ref());
         let opened = self.opened.iter().filter(|read| read.has_moved());
@@ -1348,15 +1457,28 @@ pub(super) struct MovedTarget<'read> {
     now: &'read Arc<GraphRead>,
 }
 
+/// Where a declaration lies in its source, to find it among others.
+const fn span(binding: &DeclarationBinding) -> (u64, u64) {
+    (binding.range().start(), binding.range().end())
+}
+
 /// `rows` with the present places of the declarations that `moved`; `None` when no row names
 /// one.
 pub(super) fn following_rows(
     rows: &[StaticOccurrence],
     moved: &[MovedTarget<'_>],
 ) -> Option<PrimaryRows> {
+    let mut placed = BTreeMap::<_, Vec<_>>::new();
+    for target in moved {
+        placed
+            .entry(span(&target.before.1))
+            .or_default()
+            .push(target);
+    }
     let place = |row: &StaticOccurrence| {
         let binding = row.target_binding.as_ref()?;
-        let target = moved
+        let target = placed
+            .get(&span(binding))?
             .iter()
             .find(|target| target.before.1 == *binding && target.before.0 == row.target)?;
         target.now.expected.as_ref().map(|(_, binding)| binding)
@@ -1595,7 +1717,6 @@ impl RustTables {
             wrappers: self.wrappers.as_ref(),
             changed,
             bodies,
-            replaced: BTreeSet::new(),
         }
     }
 
@@ -1829,7 +1950,7 @@ pub(super) struct Replay<'index, 'source> {
     reused_work: usize,
     recomputed_work: usize,
     /// The largest count of files and graph targets one evaluated file pass recorded,
-    /// before its positive reads are compacted. Bounded by `READS_MAX`.
+    /// before its positive reads are compacted.
     recorded_file_reads_max: usize,
     primary: PrimaryLanguages,
     index: &'index Index<'source>,
@@ -1857,7 +1978,8 @@ pub(super) struct Succession {
     /// read them.
     pub(super) shifted: BTreeMap<ProjectPath, ShiftedFile>,
     /// The changed files whose edit is known by what it touches: Rust files by declarations,
-    /// those of `shifted` among them, and the Python files that are not in `shifted` by names.
+    /// those of `shifted` among them, the Python files that are not in `shifted` by names, and
+    /// ECMAScript files by the names it reaches.
     edited: BTreeMap<ProjectPath, EditedFile>,
     /// The index of the previous publication. A step that fills the tables registers here
     /// what it asked.
@@ -1901,6 +2023,8 @@ struct GraphChecks<'index, 'source> {
     units: Units<'index, 'source>,
     /// The steps that keep their results but take something from the present graph.
     followers: Vec<(AskerId, Follower<'index>)>,
+    /// What steps that keep their results ask from now on beside what they asked.
+    asking: BTreeMap<AskerId, Vec<Arc<Question>>>,
     /// Declarations found in another state than a step read.
     invalid_reads: usize,
     invalid_units: usize,
@@ -1930,6 +2054,7 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
             return Self {
                 units,
                 followers: Vec::new(),
+                asking: BTreeMap::new(),
                 invalid_reads: 0,
                 invalid_units: 0,
                 carried_graph_reads: 0,
@@ -1944,7 +2069,8 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                 let moved = moved.as_deref();
                 let none = ReadAlike::default();
                 let alike = if moved.is_some() { alike } else { &none };
-                stale.extend(alike.readers(askers, changed));
+                let Readers { again, asking } = alike.readers(Some(index), askers, changed);
+                stale.extend(again);
                 let mut differing = BTreeSet::new();
                 for reference in askers.unplaced() {
                     if index.target_state(reference).is_some() {
@@ -2002,6 +2128,7 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                     invalid_units,
                     carried_graph_reads: moved.map_or(0, |_| claims.saturating_sub(reads)),
                     followers,
+                    asking,
                     units,
                 }
             }
@@ -2238,7 +2365,11 @@ impl<'index, 'source> Replay<'index, 'source> {
         let read_alike = ReadAlike::new(
             read_alike,
             &edited,
-            (rust_replays && !rust_matches, python_matches),
+            Known {
+                rust: rust_replays && !rust_matches,
+                python: python_matches,
+                ecmascript: javascript_replays,
+            },
             (before, rust.as_ref()),
         );
         let shifted_python = shifted.values().filter(|file| file.is_python).count();
@@ -2390,21 +2521,36 @@ impl<'index, 'source> Replay<'index, 'source> {
                 Step::Table(_) => continue,
             };
             if self.current.take(&asker.path, pass).is_some() {
-                self.run_again(previous, asker);
+                self.pending.insert(asker);
             }
         }
         self.follow(previous);
+        self.ask_more(previous);
         // When this publication leaves the results less room, they give way together with
         // their answers, not one by one to each new result.
         self.trim();
     }
 
-    /// Lists a step that was taken out among those that run again.
-    fn run_again(&mut self, previous: &StaticReplay, asker: Asker) {
-        let questions = previous.askers.questions(&asker);
-        self.differing
-            .add_moved(&previous.askers, questions, &self.changed);
-        self.pending.insert(asker);
+    /// Lists the held passes with what they ask from now on beside what they asked. One that
+    /// asks more than a pass can hold runs again.
+    #[rift_tracing::timed("analysis.static_replay_ask_more", component = "analysis")]
+    fn ask_more(&mut self, previous: &StaticReplay) {
+        for (number, more) in std::mem::take(&mut self.checks.asking) {
+            // The passes taken out above run again and state themselves what they ask.
+            let asker = previous.askers.name(number);
+            let Some(asker) = asker.filter(|asker| asker.step == Step::Primary) else {
+                continue;
+            };
+            let Some(held) = self.current.take(&asker.path, Pass::Primary) else {
+                continue;
+            };
+            let entry = held.entry().asking(more).map(Arc::new);
+            let is_held =
+                entry.is_some_and(|entry| self.current.hold(&asker.path, HeldPass::Primary(entry)));
+            if !is_held {
+                self.pending.insert(asker.clone());
+            }
+        }
     }
 
     /// Gives the held passes that name a declaration with another place now its present
@@ -2493,7 +2639,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 self.following_rows.extend(rows);
                 self.following.insert(asker.path.clone());
             } else {
-                self.run_again(previous, asker.clone());
+                self.pending.insert(asker.clone());
             }
         }
         // No other pass has a claim on these units. One that has it all the same runs again,
@@ -2508,9 +2654,8 @@ impl<'index, 'source> Replay<'index, 'source> {
                 self.checks.units.is_unproven(ledger, unit)
             })
             .collect::<Vec<_>>();
-        for asker in self.take_unproven(&previous.askers, &unproven) {
-            self.run_again(previous, asker);
-        }
+        let unproven = self.take_unproven(&previous.askers, &unproven);
+        self.pending.extend(unproven);
     }
 
     /// Takes out the passes with a claim on one of these units, which do not have the key
@@ -3481,8 +3626,8 @@ impl StaticReplay {
     }
 
     /// Whether the primary pass of the Rust file at `path`, every deferred pass that follows
-    /// it, and the late ones are held here and are those `base` holds. A pass that read too
-    /// much, or that the retained bytes did not admit, is not held.
+    /// it, and the late ones are held here and are those `base` holds. A pass that went
+    /// through all files, or that the retained bytes did not admit, is not held.
     fn holds_rust_of(&self, base: &Self, path: &ProjectPath) -> bool {
         if !self.holds_primary_of(base, path) {
             return false;
@@ -3655,7 +3800,7 @@ impl StaticReplay {
             .map(|file| file.document.path)
             .chain(removed)
             .cloned()
-            .chain(replaced.iter().cloned())
+            .chain(replaced)
             .collect::<BTreeSet<_>>();
         // The crates and their dependencies follow from every manifest, and so do the items
         // of a file that its features admit.
@@ -3671,10 +3816,7 @@ impl StaticReplay {
                 .modules
                 .as_ref()
                 .map(|modules| modules.prior(changed.into_iter().collect(), manifests)),
-            tables: Some(PriorTables {
-                replaced,
-                ..self.rust_tables.prior(others, bodies)
-            }),
+            tables: Some(self.rust_tables.prior(others, bodies)),
             is_in_pass: false,
         })
     }
@@ -3861,12 +4003,15 @@ impl StaticReplay {
         let mut changed = BTreeSet::new();
         let mut shifted = BTreeMap::new();
         let mut edited = BTreeMap::new();
+        let mut modules = Vec::new();
         for (path, file) in files {
             let held = self.sources.get(*path).and_then(Option::as_ref);
             if held.is_some_and(|held| held.matches(file)) {
                 continue;
             }
-            let shift = held.and_then(|held| held.shifted(file));
+            let is_ecmascript = file.language.is_some_and(ShippedLanguage::is_ecmascript);
+            let shift = held.filter(|_| !is_ecmascript);
+            let shift = shift.and_then(|held| held.shifted(file));
             let edit = match file.language {
                 Some(ShippedLanguage::Rust) => held.and_then(|held| held.edited(file)),
                 Some(ShippedLanguage::Python) if shift.is_none() => {
@@ -3880,7 +4025,19 @@ impl StaticReplay {
             if let Some(edit) = edit {
                 edited.insert(file.document.path.clone(), edit);
             }
+            if is_ecmascript
+                && let Some(held) = held
+                && !self.askers.of_files([*path]).is_empty()
+            {
+                modules.push((held, file));
+            }
             changed.insert(file.document.path.clone());
+        }
+        let compares_names = modules.len() <= edited::COMPARED_MODULES_MAX;
+        for (held, file) in modules {
+            if let Some(edit) = held.edited_module(file, compares_names) {
+                edited.insert(file.document.path.clone(), edit);
+            }
         }
         let removed = self.sources.keys();
         changed.extend(
@@ -4164,7 +4321,7 @@ impl StaticReplay {
 struct Primary {
     source_identity: FileKey,
     occurrences: Occurrences,
-    rust_pattern_locals: BTreeSet<rift_protocol::identity::SymbolAddress>,
+    rust_pattern_locals: BTreeSet<SymbolAddress>,
     #[serde(with = "codec::shared_rows")]
     external: Arc<Vec<ExternalOccurrence>>,
     external_references: Option<Vec<rift_syntax::StaticReference>>,

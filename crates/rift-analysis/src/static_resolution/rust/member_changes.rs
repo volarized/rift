@@ -6,26 +6,26 @@
 //! their members come to. A type counts as another one when its declaration is written
 //! differently, not when it only moved.
 //!
-//! A step that asks for the position of a name learned it from the declaration there. Where
-//! an edit of the file moves the name, adds it or takes it out, the step runs again for the
-//! place it asked for (`EditedFile::reaches`) or for the path it found the declaration at.
-//! So these positions are not listed, which keeps an edit of a function body out of the
-//! list. A name that stays where it was can still gain or lose its type, by a `use` below
-//! it: that is listed.
+//! The type a callable or a field declares has its row under the name and the ordinal of the
+//! declaration. So an edit lists the declarations whose type it changes, adds or takes away,
+//! and none that it only moves.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rift_core::ProjectPath;
 use rift_protocol::identity::SymbolAddress;
-use rift_syntax::{ByteRange, StaticFacts, SyntaxFacts, SyntaxSymbol};
+use rift_protocol::read::SymbolKind;
+use rift_syntax::{RustSymbolKind, SyntaxFacts, SyntaxSymbol};
 
 use super::super::replay::changed_rows::ChangedRows;
-use super::super::replay::lookups::{Asked, Cell, Key, TableName, declared_cell, written_out};
+use super::super::replay::lookups::{
+    Asked, Cell, DeclarationKey, Key, TableName, declared_cell, written_out,
+};
 use super::Namespaces;
 use super::member_rows::{EarlierMembers, Found, MemberBy, MemberRows, Reached};
 use super::members::{TypeOwner, TypePlace, TypeRows};
 use super::returns::ReadRows;
-use super::stated_rows::{Contributors, PathKey, Sources, owned_key};
+use super::stated_rows::{Contributors, PathKey, owned_key};
 
 /// The tables of this module.
 const MEMBERS: [TableName; 7] = [
@@ -38,7 +38,7 @@ const MEMBERS: [TableName; 7] = [
     TableName::ContextReturnOwners,
 ];
 
-/// The tables with one row for a reference type or a wrapper, by its position.
+/// The tables with one row for a reference type or a wrapper.
 const WRAPPERS: [TableName; 2] = [TableName::LocalDeref, TableName::Referents];
 
 /// Whether `rows` names every differing row of the tables that follow from the types the
@@ -75,8 +75,15 @@ fn method_cells(
     (!found.is_empty()).then(|| cells.collect())
 }
 
-/// The types of one file by the names of the declarations, and where each is written.
-type Named<'rows> = BTreeMap<ByteRange, (&'rows TypeOwner, Option<ByteRange>)>;
+/// A declaration of a file by its qualified name and its ordinal there.
+type InFile = (String, usize);
+
+/// The types the declarations of one file name.
+type Named<'rows> = BTreeMap<InFile, &'rows TypeOwner>;
+
+fn in_file(symbol: &SyntaxSymbol) -> InFile {
+    (symbol.qualified_name.clone(), symbol.declaration_ordinal)
+}
 
 #[derive(Clone, Copy)]
 enum Naming {
@@ -89,30 +96,27 @@ impl Naming {
         match self {
             Self::Fields => {
                 let fields = rows.fields(facts);
-                fields.map(|(name, owner)| (name, (owner, None))).collect()
+                fields
+                    .map(|(field, owner)| (in_file(field), owner))
+                    .collect()
             }
-            Self::Returns => facts.static_facts().map_or_else(Named::new, |facts| {
+            Self::Returns => {
                 let returns = rows.returns(facts);
                 returns
-                    .map(|(name, written, owner)| (name, (owner, Some(written))))
+                    .map(|(callable, owner)| (in_file(callable), owner))
                     .collect()
-            }),
+            }
         }
     }
 
-    /// Every name that can have a type.
-    fn names(self, facts: &SyntaxFacts) -> Vec<ByteRange> {
-        match self {
-            Self::Fields => {
-                let symbols = facts.symbols().iter();
-                symbols.filter_map(|symbol| symbol.name_range).collect()
-            }
-            Self::Returns => {
-                let declared = facts.static_facts().map(StaticFacts::declared_types);
-                let names = declared.into_iter().flatten().map(|(name, _)| *name);
-                names.collect()
-            }
-        }
+    /// Every declaration that can have a type.
+    fn declarations(self, facts: &SyntaxFacts) -> impl Iterator<Item = InFile> {
+        let symbols = facts.symbols().iter().filter(move |symbol| {
+            let is_callable = symbol.kinds.contains(&SymbolKind::Callable);
+            RustSymbolKind::Field.matches(symbol.kind)
+                || (matches!(self, Self::Returns) && is_callable)
+        });
+        symbols.map(in_file)
     }
 }
 
@@ -145,28 +149,6 @@ impl<'rows> FieldRow<'rows> {
     }
 }
 
-/// The places of the declarations that stand in `present` where the file at the path and that
-/// placement had them in the earlier publication. `place` gives the one of a declaration.
-fn unmoved(
-    EarlierMembers { rows, touched }: EarlierMembers<'_>,
-    sources: Sources<'_, '_>,
-    at: (&ProjectPath, Option<usize>),
-    present: &SyntaxFacts,
-    place: impl Fn(&SyntaxSymbol) -> Option<ByteRange>,
-) -> BTreeSet<ByteRange> {
-    let placed = |symbol: &SyntaxSymbol| Some((place(symbol)?, symbol.qualified_name.clone()));
-    let present = present.symbols().iter().filter_map(placed);
-    let present = present.collect::<BTreeSet<_>>();
-    let earlier = rows
-        .stated
-        .earlier_file(at, (touched, sources), |facts, _| {
-            let kept = facts.symbols().iter().filter_map(placed);
-            let kept = kept.filter(|placed| present.contains(placed));
-            kept.map(|(range, _)| range).collect()
-        });
-    earlier.unwrap_or_default()
-}
-
 /// One update of the types the files name.
 struct Update<'rows, 'source> {
     namespaces: &'rows Namespaces<'source>,
@@ -182,7 +164,7 @@ struct Listed<'read> {
     /// the file.
     placement: Option<(usize, &'read SymbolAddress)>,
     read: &'read dyn Fn(&TypeRows) -> Option<&ReadRows>,
-    key: &'read dyn Fn(ByteRange) -> Key,
+    key: &'read dyn Fn(DeclarationKey<'_>) -> Key,
 }
 
 impl<'rows> Update<'rows, '_> {
@@ -316,36 +298,23 @@ impl<'rows> Update<'rows, '_> {
         let after = types.map_or_else(Named::new, |(file, types)| {
             listed.naming.types(types, file.facts)
         });
+        let mut list = |(name, ordinal): &InFile| {
+            // Two placements can stand for one key, so each states another row than before.
+            let [before, after] = differing(true, true);
+            let key = (listed.key)((path.as_str(), name.as_str(), *ordinal));
+            changed.state_cells(listed.table, key, before, after);
+        };
         let Some(before) = self.earlier_types(path, listed) else {
-            // Any name can have had a type.
-            let names = file.map_or_else(Vec::new, |file| listed.naming.names(file.facts));
-            for name in names {
-                let [before, after] = differing(true, after.contains_key(&name));
-                changed.state_cells(listed.table, (listed.key)(name), before, after);
-            }
+            // Any declaration can have had a type. A step that asked for one that is gone
+            // asked for its name as well.
+            let present = file.map(|file| listed.naming.declarations(file.facts));
+            present.into_iter().flatten().for_each(|at| list(&at));
             return;
         };
-        let is_edited = self.earlier.touched.contains(path);
-        let unmoved = file
-            .filter(|_| is_edited)
-            .map(|file| {
-                let at = (path, position);
-                unmoved(self.earlier, sources, at, file.facts, |symbol| {
-                    symbol.name_range
-                })
-            })
-            .unwrap_or_default();
-        for name in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-            let (before, after) = (before.get(name), after.get(name));
-            let is_kept = match (before, after) {
-                (Some((before, earlier)), Some((after, written))) => {
-                    earlier == written && self.is_same(before, after)
-                }
-                _ => is_edited && !unmoved.contains(name),
-            };
-            if !is_kept {
-                let [before, after] = differing(before.is_some(), after.is_some());
-                changed.state_cells(listed.table, (listed.key)(*name), before, after);
+        for declaration in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            let types = before.get(declaration).zip(after.get(declaration));
+            if !types.is_some_and(|(before, after)| self.is_same(before, after)) {
+                list(declaration);
             }
         }
     }
@@ -359,7 +328,7 @@ impl<'rows> Update<'rows, '_> {
             naming: Naming::Returns,
             placement: None,
             read: &|types| Some(&types.own),
-            key: &|name| (file, name).key(),
+            key: &|at| at.key(),
         };
         self.list_types(path, &own, changed);
         let types = [self.earlier.rows.types, self.namespaces.types.as_ref()];
@@ -376,7 +345,7 @@ impl<'rows> Update<'rows, '_> {
                     naming,
                     placement: None,
                     read: &|types| types.contexts.get(context),
-                    key: &|name| (file, context, name).key(),
+                    key: &|at| (at, context).key(),
                 };
                 self.list_types(path, &listed, changed);
             }
@@ -393,7 +362,7 @@ impl<'rows> Update<'rows, '_> {
                 naming: Naming::Returns,
                 placement: Some((placement, module)),
                 read: &|types| types.placed.get(placement),
-                key: &|name| (file, module, name).key(),
+                key: &|at| (at, module).key(),
             };
             self.list_types(path, &listed, changed);
         }
@@ -465,7 +434,7 @@ impl WrapperRows {
     pub(super) fn of(namespaces: &Namespaces<'_>) -> Self {
         let mut files = BTreeMap::<Box<str>, Vec<WrapperRow>>::new();
         for (key, row) in namespaces.local_deref.prepared_rows() {
-            let rows = files.entry(key.0.into()).or_default();
+            let rows = files.entry(key.0.0.into()).or_default();
             rows.push((TableName::LocalDeref, key.key(), written_out(row)));
         }
         for (key, row) in namespaces.referents.prepared_rows() {
@@ -475,15 +444,8 @@ impl WrapperRows {
         Self(files)
     }
 
-    /// Lists the rows that differ from the `earlier` ones. The rows of an edited file that are
-    /// the same in the same order only moved, unless one of them belongs to a declaration
-    /// that stands where it was: another declaration has its row now.
-    pub(super) fn list_changes(
-        &self,
-        earlier: &Self,
-        (members, sources): (EarlierMembers<'_>, Sources<'_, '_>),
-        changed: &mut ChangedRows,
-    ) {
+    /// Lists the rows that differ from the `earlier` ones.
+    pub(super) fn list_changes(&self, earlier: &Self, changed: &mut ChangedRows) {
         for table in WRAPPERS {
             changed.cover(table);
         }
@@ -497,35 +459,11 @@ impl WrapperRows {
             if before == after {
                 continue;
             }
-            let rows = |held: Option<&Vec<WrapperRow>>| held.cloned().unwrap_or_default();
-            let (before, after) = (rows(before), rows(after));
-            let is_moved = members.touched.get(&**path).is_some_and(|path| {
-                let written = |rows: &[WrapperRow]| {
-                    let rows = rows.iter();
-                    rows.map(|(table, _, cells)| (*table, cells.clone()))
-                        .collect::<Vec<_>>()
-                };
-                let Some(file) = sources.source(path.as_str(), None) else {
-                    return false;
-                };
-                written(&before) == written(&after) && {
-                    let item = |symbol: &SyntaxSymbol| Some(symbol.item_range);
-                    let unmoved = unmoved(members, sources, (path, None), file.facts, item);
-                    let moves = |(old, new): (&WrapperRow, &WrapperRow)| {
-                        let mut places = [&old.1, &new.1].into_iter().filter_map(Key::site);
-                        old.1 == new.1 || !places.any(|(_, place)| unmoved.contains(&place))
-                    };
-                    before.iter().zip(&after).all(moves)
-                }
-            });
-            if is_moved {
-                continue;
+            for (table, key, cells) in before.into_iter().flatten() {
+                changed.state_cells(*table, key.clone(), Some(cells.clone()), None);
             }
-            for (table, key, cells) in before {
-                changed.state_cells(table, key, Some(cells), None);
-            }
-            for (table, key, cells) in after {
-                changed.state_cells(table, key, None, Some(cells));
+            for (table, key, cells) in after.into_iter().flatten() {
+                changed.state_cells(*table, key.clone(), None, Some(cells.clone()));
             }
         }
     }

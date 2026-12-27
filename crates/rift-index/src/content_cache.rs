@@ -13,7 +13,7 @@ use rift_syntax::{
     SyntaxDocument, SyntaxFacts, SyntaxLimits, SyntaxProvider, SyntaxSource, registry,
 };
 
-use crate::held_trees::{HELD_FILE_BYTES_MIN, HeldTrees};
+use crate::held_trees::{HELD_FILE_BYTES_MIN, HeldSizeReading, HeldTrees};
 use crate::repository_content::RepositoryContent;
 
 /// `cache.entry.count`: entries held by each bounded content cache.
@@ -76,6 +76,7 @@ pub struct WorkspaceContentCache {
     state: Arc<RwLock<ContentCacheState>>,
     pub(crate) object_bytes: Arc<Mutex<crate::source_bytes::ObjectBytes>>,
     held_trees: Arc<Mutex<HeldTrees>>,
+    held_size: HeldSizeReading,
     build_path_requests: Arc<Mutex<BuildPathRequests>>,
     entry_count: Arc<AtomicU64>,
     _entry_count_reading: Option<Arc<rift_tracing::ObservationGuard>>,
@@ -104,6 +105,7 @@ impl Default for WorkspaceContentCache {
             state: Arc::new(RwLock::new(ContentCacheState::default())),
             object_bytes: Arc::default(),
             held_trees: Arc::default(),
+            held_size: HeldSizeReading::default(),
             build_path_requests: Arc::default(),
             entry_count,
             _entry_count_reading: entry_count_reading,
@@ -434,8 +436,10 @@ impl WorkspaceContentCache {
             bytes = source.text.len(),
             { provider.analyze_held(source, limits, &mut held) }
         );
-        self.held_trees()
-            .hold(source.path, provider, source.text.len(), held);
+        let mut trees = self.held_trees();
+        trees.hold(source.path, provider, source.text.len(), held);
+        self.held_size.record(&trees);
+        drop(trees);
         document
     }
 
@@ -704,6 +708,43 @@ mod tests {
             assert!(!held.is_empty(), "the edit left its tree");
             cache.held_trees().hold(&path, provider, text.len(), held);
         }
+    }
+
+    #[test]
+    fn worktrees_share_the_held_files_and_report_their_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (recorder, _drain) = rift_tracing::ScopedRecorder::builder().install()?;
+        let directory = tempfile::tempdir()?;
+        let provider = registry::provider_for_extension("py").expect("the Python provider");
+        let path = ProjectPath::new("large.py")?;
+        let statement = "limit = 1\n";
+        let text = statement.repeat(HELD_FILE_BYTES_MIN / statement.len() + 1);
+        let cache = WorkspaceContentCache::default();
+        let source = SyntaxSource {
+            path: &path,
+            text: &text,
+            identity: None,
+        };
+        for name in ["main", "linked"] {
+            let root = directory.path().join(name);
+            std::fs::create_dir(&root)?;
+            let worktree = cache.for_workspace(&root)?;
+            worktree.analyze_edited(source, provider, SyntaxLimits::new(1 << 22, 1 << 20, 512)?)?;
+        }
+        let metrics = recorder.metrics();
+        let size = |name| {
+            let labels = [("cache.name", name)];
+            let series = metrics.find("cache.held.size", &labels).expect("a reading");
+            series.value().clone()
+        };
+        let bytes = u32::try_from(text.len())?;
+        assert_eq!(
+            size("HeldSources"),
+            rift_tracing::SeriesValue::Sum(f64::from(bytes)),
+            "both worktrees hold the file once",
+        );
+        assert_ne!(size("HeldRows"), rift_tracing::SeriesValue::Sum(0.0));
+        Ok(())
     }
 
     #[test]

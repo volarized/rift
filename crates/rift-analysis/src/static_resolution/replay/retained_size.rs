@@ -6,14 +6,11 @@ use crate::analyzer::module::{CargoManifests, CargoTarget};
 
 use super::PRIMARY_ROWS_HEADER;
 use super::{
-    Entry, ExternalOccurrence, GraphRead, Overlaid, Primary, RustContext, Source, StaticReplay,
+    Entry, ExternalOccurrence, GraphRead, Overlaid, Primary, RustContext, RustTables, Source,
+    StaticReplay,
 };
 
 impl StaticReplay {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one line for each table of the record"
-    )]
     pub(crate) fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let mut tracker = tracker;
         let publication = self.publication.as_ref().map_or(0, |publication| {
@@ -71,37 +68,81 @@ impl StaticReplay {
             Some(context) => context.retained_size(tracker),
             None => (0, tracker),
         };
-        let (imports, tracker) = match &self.rust_tables.imports {
+        let (rust_tables, tracker) = self.rust_tables.retained_size(tracker);
+        let (paths, tracker) = self.rust_paths.get_heap_size_with_tracker(tracker);
+        let (units, tracker) = self.units.iter().fold(
+            (std::mem::size_of_val(self.units.as_ref()), tracker),
+            |(bytes, tracker), stamp| {
+                let (heap, tracker) = stamp.retained_heap(tracker);
+                (bytes.saturating_add(heap), tracker)
+            },
+        );
+        // The entries count the shared probes and paths; the ledgers add their own places.
+        let graph_reads = self
+            .proofs
+            .probes
+            .len()
+            .saturating_mul(6 * std::mem::size_of::<usize>());
+        let (portable, tracker) = self.portable_contexts_size(tracker);
+        (
+            sources
+                .saturating_add(overlaid)
+                .saturating_add(entries)
+                .saturating_add(javascript)
+                .saturating_add(rust)
+                .saturating_add(rust_tables)
+                .saturating_add(paths)
+                .saturating_add(graph_reads)
+                .saturating_add(
+                    self.manifests
+                        .as_ref()
+                        .map_or(0, super::HeldManifests::bytes),
+                )
+                .saturating_add(self.askers.bytes())
+                .saturating_add(self.answers.bytes())
+                .saturating_add(self.python.as_ref().map_or(0, |python| python.bytes()))
+                .saturating_add(units)
+                .saturating_add(rust_references)
+                .saturating_add(declarations)
+                .saturating_add(scopes)
+                .saturating_add(publication)
+                .saturating_add(portable),
+            tracker,
+        )
+    }
+}
+
+impl RustTables {
+    fn retained_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (imports, tracker) = match &self.imports {
             Some(imports) => retained_arc_material(imports, tracker, super::Imports::retained_size),
             None => (0, tracker),
         };
-        let (members, tracker) = match &self.rust_tables.member_types {
+        let (members, tracker) = match &self.member_types {
             Some(members) => {
                 retained_arc_material(members, tracker, super::FileTypes::retained_size)
             }
             None => (0, tracker),
         };
-        let (landings, tracker) = match &self.rust_tables.landings {
+        let (landings, tracker) = match &self.landings {
             Some(landings) => {
                 retained_arc_material(landings, tracker, super::Landings::retained_size)
             }
             None => (0, tracker),
         };
-        let members = members.saturating_add(landings);
-        let (wrappers, tracker) = match &self.rust_tables.wrappers {
+        let (wrappers, tracker) = match &self.wrappers {
             Some(wrappers) => retained_arc_material(wrappers, tracker, |wrappers, tracker| {
                 (wrappers.bytes(), tracker)
             }),
             None => (0, tracker),
         };
-        let members = members.saturating_add(wrappers);
-        let (crates, tracker) = match &self.rust_tables.crates {
+        let (crates, tracker) = match &self.crates {
             Some(crates) => {
                 retained_arc_material(crates, tracker, |crates, tracker| (crates.bytes(), tracker))
             }
             None => (0, tracker),
         };
-        let (modules, tracker) = match &self.rust_tables.modules {
+        let (modules, tracker) = match &self.modules {
             Some(modules) => {
                 let (selection, tracker) = retained_arc_material(
                     &modules.selection,
@@ -137,47 +178,13 @@ impl StaticReplay {
             }
             None => (0, tracker),
         };
-        let (paths, tracker) = self.rust_paths.get_heap_size_with_tracker(tracker);
-        let (units, tracker) = self.units.iter().fold(
-            (std::mem::size_of_val(self.units.as_ref()), tracker),
-            |(bytes, tracker), stamp| {
-                let (heap, tracker) = stamp.retained_heap(tracker);
-                (bytes.saturating_add(heap), tracker)
-            },
-        );
-        // The entries count the shared probes and paths; the ledgers add their own places.
-        let graph_reads = self
-            .proofs
-            .probes
-            .len()
-            .saturating_mul(6 * std::mem::size_of::<usize>());
-        let (portable, tracker) = self.portable_contexts_size(tracker);
         (
-            sources
-                .saturating_add(overlaid)
-                .saturating_add(entries)
-                .saturating_add(javascript)
-                .saturating_add(rust)
-                .saturating_add(imports)
+            imports
                 .saturating_add(members)
+                .saturating_add(landings)
+                .saturating_add(wrappers)
                 .saturating_add(crates)
-                .saturating_add(modules)
-                .saturating_add(paths)
-                .saturating_add(graph_reads)
-                .saturating_add(
-                    self.manifests
-                        .as_ref()
-                        .map_or(0, super::HeldManifests::bytes),
-                )
-                .saturating_add(self.askers.bytes())
-                .saturating_add(self.answers.bytes())
-                .saturating_add(self.python.as_ref().map_or(0, |python| python.bytes()))
-                .saturating_add(units)
-                .saturating_add(rust_references)
-                .saturating_add(declarations)
-                .saturating_add(scopes)
-                .saturating_add(publication)
-                .saturating_add(portable),
+                .saturating_add(modules),
             tracker,
         )
     }
@@ -308,6 +315,7 @@ impl Entry {
 
     fn direct_size<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
         let (files, tracker) = self.files.get_heap_size_with_tracker(tracker);
+        let (trees, tracker) = self.trees.get_heap_size_with_tracker(tracker);
         let (primary, tracker) =
             retained_arc_material(&self.primary, tracker, Primary::retained_size);
         let slots = std::mem::size_of_val(self.targets.as_ref());
@@ -317,6 +325,7 @@ impl Entry {
         );
         (
             files
+                .saturating_add(trees)
                 .saturating_add(primary)
                 .saturating_add(slots)
                 .saturating_add(units),

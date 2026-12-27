@@ -21,7 +21,7 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         for member in member.split('.').map(str::trim) {
             work.charge();
-            let source = self.files.get(owner.file.path.as_str())?;
+            let source = self.files.of(owner)?;
             if role != ReferenceRole::Type
                 && let Some(annotation) = owner
                     .symbol
@@ -53,7 +53,7 @@ impl<'source> Index<'source> {
                     self.javascript_class_member(class, member, MemberMode::Instance, role, work)?;
                 continue;
             }
-            let file = self.files.get(owner.file.path.as_str())?;
+            let file = self.files.of(owner)?;
             let declared =
                 file.qualified_target(&format!("{}.{}", owner.symbol.qualified_name, member));
             if let Some(target) = declared.filter(|target| {
@@ -107,12 +107,11 @@ impl<'source> Index<'source> {
                 continue;
             }
             let target = declared?;
-            if object_value && !owner.symbol.body_range?.encloses(target.symbol.item_range) {
-                return None;
-            }
-            if role == ReferenceRole::Call
-                && object_value
-                && !file.javascript_member_is_stable(owner.symbol, member, target.symbol)
+            if object_value
+                && (is_local_name(target.symbol)
+                    || !owner.symbol.body_range?.encloses(target.symbol.item_range)
+                    || role == ReferenceRole::Call
+                        && !file.javascript_member_is_stable(owner.symbol, member, target.symbol))
             {
                 return None;
             }
@@ -141,7 +140,7 @@ impl<'source> Index<'source> {
             ) {
                 return Some(current);
             }
-            let source = self.files.get(current.file.path.as_str())?;
+            let source = self.files.of(current)?;
             let Some(annotation) = source.declared_types.get(&current.symbol.name_range?) else {
                 // An alias of a structural type declares its members itself.
                 return (current.symbol.kind == EcmaScriptSymbolKind::TypeAlias.as_str())
@@ -318,9 +317,40 @@ impl<'source> Index<'source> {
             return None;
         }
         Self::javascript_literal_member(file, object, member, work)
+            .or_else(|| self.javascript_member_beside(file, object, member, work))
     }
 
-    /// The direct member `member` of the object literal at `object`, written once.
+    /// The member `member` that the file writes once through the name the literal at `object`
+    /// is bound to: `api.run = function () {}` for `const api = {}`.
+    fn javascript_member_beside(
+        &self,
+        file: &File<'source>,
+        object: rift_syntax::ByteRange,
+        member: &str,
+        work: &mut Work,
+    ) -> Option<Target<'source>> {
+        work.charge();
+        let scopes = self.javascript.scopes_of(file)?;
+        let owner = scopes.definition(file, object.start, object.end)?;
+        if !EcmaScriptSymbolKind::Variable.matches(owner.kind) || owner.body_range != Some(object) {
+            return None;
+        }
+        let symbol = file
+            .named(&format!("{}.{member}", owner.qualified_name))
+            .find(|symbol| {
+                symbol.syntax_element_kind
+                    == Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+            })?;
+        file.javascript_member_is_stable(owner, member, symbol)
+            .then_some(Target {
+                file: file.document,
+                symbol,
+            })
+    }
+
+    /// The direct member `member` of the object literal at `object`, written once. A member
+    /// assigned inside the literal, as `api.run = function () {}` in a function of `api`,
+    /// stands for it when the literal itself writes none.
     pub(super) fn javascript_literal_member(
         file: &File<'source>,
         object: rift_syntax::ByteRange,
@@ -329,6 +359,9 @@ impl<'source> Index<'source> {
     ) -> Option<Target<'source>> {
         let entries = file.facts.object_members();
         let mut found: Option<&rift_syntax::SyntaxSymbol> = None;
+        let mut assigned: Option<&rift_syntax::SyntaxSymbol> = None;
+        let mut assigned_twice = false;
+        let mut outer: Option<rift_syntax::ByteRange> = None;
         // Declarations whose name lies inside the literal, in source order.
         let names = rift_syntax::ByteRange {
             start: object.start,
@@ -340,10 +373,31 @@ impl<'source> Index<'source> {
         for symbol in file.symbols_in_range(names) {
             work.charge();
             let item = symbol.item_range;
-            if symbol.name != member || !object.encloses(item) {
+            // A literal that a file exports as its value is a declaration itself.
+            if !object.encloses(item) || item == object {
                 continue;
             }
-            // A local of a member function, or a member of a nested literal, is no member.
+            // What stands inside another declaration belongs to that one, as a named function
+            // written as the value of a member does. The name of a declaration comes first.
+            // An assignment belongs to what it writes to.
+            let is_inside = outer.is_some_and(|outer| outer.encloses(item));
+            if !is_inside {
+                outer = Some(item);
+            }
+            if symbol.name != member || is_local_name(symbol) {
+                continue;
+            }
+            let is_assigned = symbol.syntax_element_kind
+                == Some(EcmaScriptNodeKind::AssignmentExpression.as_str());
+            let is_elsewhere = if is_assigned {
+                file.writes_beside_literal(symbol, object, work)
+            } else {
+                is_inside
+            };
+            if is_elsewhere {
+                continue;
+            }
+            // Neither is what stands in a function or a literal without a name.
             let nested = entries.iter().any(|&(inner, other)| {
                 (object.encloses(inner) && inner.encloses(item) && inner != item)
                     || (other != object && object.encloses(other) && other.encloses(item))
@@ -351,17 +405,16 @@ impl<'source> Index<'source> {
             if nested {
                 continue;
             }
-            // A member and the named function written as its value share the name.
-            found = match found {
-                Some(previous) if previous.item_range.encloses(item) => Some(previous),
-                Some(previous) if item.encloses(previous.item_range) => Some(symbol),
-                Some(_) => return None,
-                None => Some(symbol),
-            };
+            if is_assigned {
+                assigned_twice |= assigned.is_some_and(|first| !first.item_range.encloses(item));
+                assigned.get_or_insert(symbol);
+            } else if found.replace(symbol).is_some() {
+                return None;
+            }
         }
         Some(Target {
             file: file.document,
-            symbol: found?,
+            symbol: found.or(assigned.filter(|_| !assigned_twice))?,
         })
     }
 
@@ -388,7 +441,7 @@ impl<'source> Index<'source> {
             if !visited.insert((class.file.path, class.symbol.qualified_name.as_str())) {
                 continue;
             }
-            let file = self.files.get(class.file.path.as_str())?;
+            let file = self.files.of(class)?;
             let target = file
                 .javascript_declared_member(
                     &format!("{}.{}", class.symbol.qualified_name, member),
@@ -453,7 +506,7 @@ impl<'source> Index<'source> {
         if replaced
             && !found.symbol.name_range.is_some_and(|name| {
                 self.files
-                    .get(found.file.path.as_str())
+                    .of(found)
                     .and_then(|file| file.declared_types.get(&name).copied().flatten())
                     .is_some()
             })
@@ -739,7 +792,7 @@ impl<'source> Index<'source> {
         class: Target<'source>,
         work: &mut Work,
     ) -> Option<Vec<Target<'source>>> {
-        let file = self.files.get(class.file.path.as_str())?;
+        let file = self.files.of(class)?;
         let mut bases = Vec::new();
         for edge in file.facts.heritage_edges() {
             work.charge();
@@ -754,7 +807,106 @@ impl<'source> Index<'source> {
     }
 }
 
+/// Whether `symbol` is a variable or function that code declares. It has the qualified name
+/// `f.x` when it stands in `f`, but a function, a class and an object literal have no such
+/// member: a member of theirs is a method, a property or an assignment.
+fn is_local_name(symbol: &rift_syntax::SyntaxSymbol) -> bool {
+    matches!(
+        EcmaScriptSymbolKind::parse(symbol.kind),
+        Some(EcmaScriptSymbolKind::Variable | EcmaScriptSymbolKind::Function)
+    ) && symbol.syntax_element_kind != Some(EcmaScriptNodeKind::AssignmentExpression.as_str())
+}
+
 impl<'source> File<'source> {
+    /// Whether the member that `write` assigns inside the object literal at `object` belongs
+    /// to something else: to a function, a class, or a variable that never holds the literal.
+    /// A member of `exports` has no declaration it belongs to. Of several with one name, as
+    /// `self` in a function and in a callback there, one that may hold the literal is enough.
+    fn writes_beside_literal(
+        &self,
+        write: &rift_syntax::SyntaxSymbol,
+        object: rift_syntax::ByteRange,
+        work: &mut Work,
+    ) -> bool {
+        let is_member = matches!(
+            EcmaScriptSymbolKind::parse(write.kind),
+            Some(EcmaScriptSymbolKind::Method | EcmaScriptSymbolKind::ClassProperty)
+        );
+        let Some(owner) = write.container.as_deref().filter(|_| is_member) else {
+            return false;
+        };
+        let mut owners = self.named(owner).peekable();
+        owners.peek().is_some()
+            && !owners.any(|owner| {
+                self.may_hold_literal(owner, object)
+                    || self
+                        .javascript_second_name(owner, work)
+                        .is_some_and(|named| self.may_hold_literal(named, object))
+            })
+    }
+
+    /// Whether `variable` is declared with the object literal at `object`, or is written
+    /// again and could hold it then.
+    fn may_hold_literal(
+        &self,
+        variable: &rift_syntax::SyntaxSymbol,
+        object: rift_syntax::ByteRange,
+    ) -> bool {
+        if !EcmaScriptSymbolKind::Variable.matches(variable.kind)
+            || variable.kinds.contains(&SymbolKind::Callable)
+        {
+            return false;
+        }
+        // In `{ part: {} }` the variable holds the outer literal alone.
+        variable.body_range.is_some_and(|value| {
+            value.encloses(object)
+                && (value.start == object.start
+                    || self.text(value).is_some_and(|text| !text.starts_with('{')))
+        }) || self.is_written_again(variable)
+    }
+
+    fn is_written_again(&self, variable: &rift_syntax::SyntaxSymbol) -> bool {
+        let bindings = self.by_name.get(variable.name.as_str());
+        bindings.into_iter().flatten().any(|binding| {
+            Some(binding.name) == variable.name_range && self.javascript_binding_reassigned(binding)
+        })
+    }
+
+    /// The variable `api` that `alias` is a second name of: `const self = api`. The value is
+    /// the name alone, and `alias` holds nothing else later.
+    fn javascript_second_name(
+        &self,
+        alias: &rift_syntax::SyntaxSymbol,
+        work: &mut Work,
+    ) -> Option<&'source rift_syntax::SyntaxSymbol> {
+        let value = alias.body_range?;
+        let name = self.text(value)?;
+        let before = self.text(rift_syntax::ByteRange {
+            start: 0,
+            end: alias.item_range.start,
+        })?;
+        let before = before.trim_end();
+        // Behind a comma stands a further name of a declaration.
+        let is_constant =
+            before.ends_with(EcmaScriptKeyword::Const.as_str()) || before.ends_with(',');
+        if !is_constant
+            || !EcmaScriptSymbolKind::Variable.matches(alias.kind)
+            || self.is_written_again(alias)
+        {
+            return None;
+        }
+        // A function of the literal runs once the name is bound, so its place is not asked.
+        let mut named = None;
+        self.innermost_bindings(
+            name,
+            value.start,
+            work,
+            |_| true,
+            |binding, is_first| named = is_first.then_some(binding),
+        );
+        self.target_at(named?.name).map(|target| target.symbol)
+    }
+
     pub(super) fn index_javascript_object_write(
         &mut self,
         member: &rift_syntax::StaticMember,
@@ -898,6 +1050,9 @@ impl<'source> File<'source> {
                     file: self.document,
                     symbol,
                 });
+                continue;
+            }
+            if is_local_name(symbol) {
                 continue;
             }
             if let Some(previous) = found {

@@ -451,21 +451,17 @@ impl FileTypes {
 
     /// The steps that can find something else: the files of `changed` and those with other
     /// crate keys, the files that read one of these or a changed row, those with an edited
-    /// body, those the graph can admit otherwise at another placement, which no step asks,
-    /// and those whose step has no list.
+    /// body, and those whose step has no list.
     fn concerned(
         &self,
         namespaces: &Namespaces<'_>,
         PriorTables {
-            changed,
-            bodies,
-            replaced,
-            ..
+            changed, bodies, ..
         }: &PriorTables<'_>,
     ) -> Concerned {
         let changed = namespaces.touched_files(changed);
         let mut due = self.steps.concerned(changed, &namespaces.changed_rows);
-        due.extend(bodies.paths().chain(replaced).cloned());
+        due.extend(bodies.paths().cloned());
         let mut moved = Vec::new();
         let paths = bodies.paths().map(ProjectPath::as_str);
         for path in self.steps.readers(paths) {

@@ -210,6 +210,145 @@ fn a_reader_follows_deref_from_one_wrapper_to_another() {
     case.check("another wrapper");
 }
 
+/// Two methods of one name are told apart by their order in the file. A third one above them
+/// takes the first place, and each of the others goes on to the next.
+#[test]
+fn a_return_type_follows_its_method_past_another_of_its_name() {
+    const FIRST: &str = "pub struct S;\npub trait One { fn make(&self) -> crate::c::T; }\n\
+        pub trait Two { fn make(&self) -> crate::c::U; }\n\
+        impl One for S { fn make(&self) -> crate::c::T { todo!() } }\n\
+        impl Two for S { fn make(&self) -> crate::c::U { todo!() } }\n";
+    const ABOVE: &str = "pub struct S;\npub trait One { fn make(&self) -> crate::c::T; }\n\
+        pub trait Two { fn make(&self) -> crate::c::U; }\n\
+        impl S { pub fn make(&self) -> crate::c::U { todo!() } }\n\
+        impl One for S { fn make(&self) -> crate::c::T { todo!() } }\n\
+        impl Two for S { fn make(&self) -> crate::c::U { todo!() } }\n";
+    let case = Case {
+        files: &[
+            LIB,
+            (
+                "src/a.rs",
+                &[Some(
+                    "use crate::b::{One, Two, S};\n\
+                     pub fn first(s: S) { <S as One>::make(&s).fire(); }\n\
+                     pub fn second(s: S) { <S as Two>::make(&s).fire(); }\n\
+                     pub fn own(s: S) { s.make().fire(); }\n",
+                )],
+            ),
+            ("src/b.rs", &[Some(FIRST), Some(ABOVE)]),
+            (
+                "src/c.rs",
+                &[Some(
+                    "pub struct T;\nimpl T { pub fn fire(&self) {} }\n\
+                     pub struct U;\nimpl U { pub fn fire(&self) {} }\n",
+                )],
+            ),
+            NO_D,
+        ],
+        states: &[
+            (&[0, 0, 0, 0, 0], false, true),
+            (&[0, 0, 1, 0, 0], false, true),
+            (&[0, 0, 0, 0, 0], false, true),
+        ],
+    };
+    case.check("another method of the name");
+}
+
+/// A receiver written by an alias that names another alias of the same file. The edit of the
+/// second one reaches the caller, which names the first.
+#[test]
+fn a_receiver_follows_an_alias_behind_an_alias() {
+    let case = Case {
+        files: &[
+            LIB,
+            (
+                "src/a.rs",
+                &[Some(
+                    "use crate::b::First;\npub fn run(value: First) { value.fire(); }\n\
+                     pub fn held(value: &First) { value.fire(); }\n",
+                )],
+            ),
+            (
+                "src/b.rs",
+                &[
+                    Some("pub type First = Second;\npub type Second = Box<crate::c::T>;\n"),
+                    Some("pub type First = Second;\npub type Second = Box<crate::c::U>;\n"),
+                    Some(
+                        "pub fn fresh() {}\npub type First = Second;\n\
+                         pub type Second = Box<crate::c::T>;\n",
+                    ),
+                ],
+            ),
+            (
+                "src/c.rs",
+                &[Some(
+                    "pub struct T;\nimpl T { pub fn fire(&self) {} }\n\
+                     pub struct U;\nimpl U { pub fn fire(&self) {} }\n",
+                )],
+            ),
+            NO_D,
+        ],
+        states: &[
+            (&[0, 0, 0, 0, 0], false, false),
+            (&[0, 0, 1, 0, 0], false, false),
+            (&[0, 0, 0, 0, 0], false, false),
+            (&[0, 0, 2, 0, 0], false, false),
+        ],
+    };
+    case.check("an alias behind an alias");
+}
+
+/// The headers of two implementations in a function body write a type by a name from outside
+/// the body. A type of that name declared beside them changes what the first header says.
+#[test]
+fn a_caller_follows_a_type_declared_beside_an_implementation_in_a_body() {
+    let case = Case {
+        files: &[
+            LIB,
+            (
+                "src/a.rs",
+                &[Some(
+                    "use crate::b::{Make, S};\nuse crate::c::{T, U};\n\
+                     pub fn first(s: S) { <S as Make<T>>::make(&s).fire(); }\n\
+                     pub fn second(s: S) { <S as Make<U>>::make(&s).fire(); }\n",
+                )],
+            ),
+            (
+                "src/b.rs",
+                &[
+                    Some(
+                        "use crate::c::{T, U};\npub struct S;\n\
+                         pub trait Make<A> { fn make(&self) -> A; }\npub fn hold() {\n    \
+                         impl Make<T> for S { fn make(&self) -> T { todo!() } }\n    \
+                         impl Make<U> for S { fn make(&self) -> U { todo!() } }\n}\n",
+                    ),
+                    Some(
+                        "use crate::c::{T, U};\npub struct S;\n\
+                         pub trait Make<A> { fn make(&self) -> A; }\npub fn hold() {\n    \
+                         impl Make<T> for S { fn make(&self) -> T { todo!() } }\n    \
+                         impl Make<U> for S { fn make(&self) -> U { todo!() } }\n    \
+                         struct T;\n}\n",
+                    ),
+                ],
+            ),
+            (
+                "src/c.rs",
+                &[Some(
+                    "pub struct T;\nimpl T { pub fn fire(&self) {} }\n\
+                     pub struct U;\nimpl U { pub fn fire(&self) {} }\n",
+                )],
+            ),
+            NO_D,
+        ],
+        states: &[
+            (&[0, 0, 0, 0, 0], false, true),
+            (&[0, 0, 1, 0, 0], false, true),
+            (&[0, 0, 0, 0, 0], false, true),
+        ],
+    };
+    case.check("a type beside an implementation in a body");
+}
+
 /// Locals above a type move it among the declarations of its file, where the file is held with
 /// them. As the local index holds it, without them, only the edited file looks its types up
 /// again, and the file that names the type keeps what it found.

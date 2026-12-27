@@ -194,8 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sampled_rate_follows_a_preparation_past_its_first_checkpoint_for_longer_than_the_window()
-    {
+    fn the_sampled_rate_follows_a_preparation_for_longer_than_the_window() {
         const FILES: usize = 700;
         let directory = tempfile::tempdir().expect("temporary workspace");
         for file in 0..FILES {
@@ -223,8 +222,7 @@ mod tests {
             sampler.sample(start, false, progress.files(), Some(total)),
             None
         );
-        // 100 files every 3 seconds for 21 seconds: the count moves past the first
-        // publication checkpoint (512) and the rate stays present after the first window.
+        // 100 files every 3 seconds: the rate stays present after the first window.
         for (step, target) in (1_u64..).zip((100..=FILES).step_by(100)) {
             preparation.advance_to(target, &|| false).expect("prepared");
             let count = progress.files();
@@ -241,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn a_status_read_counts_symbols_and_edges_so_far_and_reads_the_batch_assembly() {
+    fn a_status_read_counts_symbols_and_edges_so_far_and_reads_the_assembly() {
         use rift_protocol::lock::IndexPhase;
         const FILES: usize = 600;
         let directory = tempfile::tempdir().expect("temporary workspace");
@@ -264,17 +262,14 @@ mod tests {
             .discover(&SourceVisibility::default(), &|| false)
             .expect("selected paths");
         let progress = preparation.progress();
-        let published = |prepared: usize| crate::validation::LocalIndexPreparation {
-            prepared,
+        let published = crate::validation::LocalIndexPreparation {
             total: Some(total),
-            source_paths: Arc::default(),
-            other_paths: Arc::default(),
             discovered_paths: Arc::default(),
             progress: Arc::clone(&progress),
         };
         let start = Instant::now();
         let mut sampler = PreparationSampler::default();
-        let before = published(0).live_status(&mut sampler, start);
+        let before = published.live_status(&mut sampler, start);
         assert_eq!(before.phase, IndexPhase::Preparing);
         assert_eq!(
             (before.files, before.symbols, before.edges),
@@ -282,7 +277,7 @@ mod tests {
         );
 
         preparation.advance_to(100, &|| false).expect("prepared");
-        let preparing = published(0).live_status(&mut sampler, start + Duration::from_secs(2));
+        let preparing = published.live_status(&mut sampler, start + Duration::from_secs(2));
         assert_eq!(preparing.phase, IndexPhase::Preparing);
         assert_eq!(preparing.files, 100);
         let symbols = preparing.symbols.expect("symbols counted so far");
@@ -294,16 +289,11 @@ mod tests {
             "{preparing:?}"
         );
 
-        // Every file of the first publication batch is read: the batch assembles, and the
-        // time left does not read as done.
-        preparation.advance_to(512, &|| false).expect("prepared");
-        let assembling = published(0).live_status(&mut sampler, start + Duration::from_secs(4));
+        // Every file is read: the index assembles, and the time left does not read as done.
+        preparation.advance_to(total, &|| false).expect("prepared");
+        let assembling = published.live_status(&mut sampler, start + Duration::from_secs(4));
         assert_eq!(assembling.phase, IndexPhase::Assembling);
         assert_eq!(assembling.rate, None);
         assert!(assembling.symbols > Some(symbols), "{assembling:?}");
-        // Once that batch is published, the files past it are being prepared again.
-        let next = published(512).live_status(&mut sampler, start + Duration::from_secs(5));
-        assert_eq!(next.phase, IndexPhase::Preparing);
-        assert!(next.rate.is_some(), "{next:?}");
     }
 }

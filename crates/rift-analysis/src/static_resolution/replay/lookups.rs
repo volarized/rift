@@ -13,7 +13,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, DocumentPlacement, ShippedLanguage, SyntaxSymbol};
+use rift_syntax::{DocumentPlacement, ShippedLanguage, SyntaxSymbol};
 
 use super::super::Target;
 use super::askers::{Askers, Form, Question, Stage};
@@ -22,7 +22,7 @@ use super::{READS, reads, record_file};
 
 /// One step can put this many distinct questions to the tables. A step with more keeps no
 /// list of them.
-const QUESTIONS_MAX: usize = 16_384;
+pub(super) const QUESTIONS_MAX: usize = 16_384;
 
 /// Workers share the questions of one publication through this many locks.
 const SHARDS: usize = 16;
@@ -169,14 +169,26 @@ pub(in crate::static_resolution) enum Key {
     File(Box<str>),
     /// A declaration of a file by its qualified name and its ordinal.
     Declaration(Box<str>, Box<str>, usize),
-    /// A position in a file.
-    Site(Box<str>, ByteRange),
-    /// A position in a file, read in the crate of one of its placements.
-    PlacedSite(Box<str>, SymbolAddress, ByteRange),
-    /// A position in a file, read in one of the other crates that declare the file.
-    ContextSite(Box<str>, usize, ByteRange),
-    /// The type at a position of a file, with whether it dereferences mutably.
-    Wrapper(Box<str>, ByteRange, bool),
+    /// The same, read in the crate of one of the placements of the file.
+    PlacedDeclaration(Box<str>, Box<str>, usize, SymbolAddress),
+    /// The same, read in one of the other crates that declare the file.
+    ContextDeclaration(Box<str>, Box<str>, usize, usize),
+    /// The same for a type, with whether it dereferences mutably.
+    Wrapper(Box<str>, Box<str>, usize, bool),
+}
+
+/// A declaration as the tables name it: the path of its file, its qualified name and its
+/// ordinal there. No two declarations of a file share both, and an edit beside a declaration
+/// leaves its key as it is.
+pub(in crate::static_resolution) type DeclarationKey<'a> = (&'a str, &'a str, usize);
+
+/// The key of the declaration `symbol` of the file at `path`.
+pub(in crate::static_resolution) fn declaration_key<'a>(
+    path: &'a str,
+    symbol: &'a SyntaxSymbol,
+) -> DeclarationKey<'a> {
+    let name = symbol.qualified_name.as_str();
+    (path, name, symbol.declaration_ordinal)
 }
 
 /// A key as a lookup spells it.
@@ -185,12 +197,6 @@ pub(in crate::static_resolution) trait Asked {
 
     /// The path this key is, so that a repeated miss is found without a copy.
     fn path(&self) -> Option<&[String]> {
-        None
-    }
-
-    /// The file a position in the key belongs to. An edit of the file moves the row, and
-    /// leaves another or none at the key, so the step lists that it asked for a place there.
-    fn placed_in(&self) -> Option<&str> {
         None
     }
 }
@@ -246,43 +252,30 @@ impl Asked for str {
     }
 }
 
-impl Asked for (&str, ByteRange) {
+impl Asked for DeclarationKey<'_> {
     fn key(&self) -> Key {
-        Key::Site(self.0.into(), self.1)
-    }
-
-    fn placed_in(&self) -> Option<&str> {
-        Some(self.0)
+        Key::Declaration(self.0.into(), self.1.into(), self.2)
     }
 }
 
-impl Asked for (&str, &SymbolAddress, ByteRange) {
+impl Asked for (DeclarationKey<'_>, &SymbolAddress) {
     fn key(&self) -> Key {
-        Key::PlacedSite(self.0.into(), self.1.clone(), self.2)
-    }
-
-    fn placed_in(&self) -> Option<&str> {
-        Some(self.0)
+        let ((path, name, ordinal), module) = *self;
+        Key::PlacedDeclaration(path.into(), name.into(), ordinal, module.clone())
     }
 }
 
-impl Asked for (&str, usize, ByteRange) {
+impl Asked for (DeclarationKey<'_>, usize) {
     fn key(&self) -> Key {
-        Key::ContextSite(self.0.into(), self.1, self.2)
-    }
-
-    fn placed_in(&self) -> Option<&str> {
-        Some(self.0)
+        let ((path, name, ordinal), context) = *self;
+        Key::ContextDeclaration(path.into(), name.into(), ordinal, context)
     }
 }
 
-impl Asked for (&str, ByteRange, bool) {
+impl Asked for (DeclarationKey<'_>, bool) {
     fn key(&self) -> Key {
-        Key::Wrapper(self.0.into(), self.1, self.2)
-    }
-
-    fn placed_in(&self) -> Option<&str> {
-        Some(self.0)
+        let ((path, name, ordinal), mutable) = *self;
+        Key::Wrapper(path.into(), name.into(), ordinal, mutable)
     }
 }
 
@@ -316,7 +309,6 @@ pub(in crate::static_resolution) enum Cell {
     Nothing,
     Count(usize),
     Text(Box<str>),
-    Range(ByteRange),
     Declared(Box<Declared>),
 }
 
@@ -327,7 +319,7 @@ impl Cell {
 
     pub(in crate::static_resolution) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Nothing | Self::Count(_) | Self::Range(_) => 0,
+            Self::Nothing | Self::Count(_) => 0,
             Self::Text(text) => text.len(),
             Self::Declared(declared) => {
                 let address = |address: &Option<SymbolAddress>| {
@@ -417,12 +409,6 @@ impl Row for String {
     }
 }
 
-impl Row for ByteRange {
-    fn cells(&self, cells: &mut Vec<Cell>) {
-        cells.push(Cell::Range(*self));
-    }
-}
-
 impl<R: Row> Row for Option<R> {
     fn cells(&self, cells: &mut Vec<Cell>) {
         match self {
@@ -455,27 +441,6 @@ pub(in crate::static_resolution) fn written_out(row: &(impl Row + ?Sized)) -> Bo
 }
 
 impl Key {
-    /// The file whose position this key is.
-    pub(super) fn placed_in(&self) -> Option<&str> {
-        self.site().map(|(path, _)| path)
-    }
-
-    /// The position this key is, with its file.
-    pub(in crate::static_resolution) fn site(&self) -> Option<(&str, ByteRange)> {
-        match self {
-            Self::Path(_)
-            | Self::Pair(..)
-            | Self::Member(..)
-            | Self::Name(_)
-            | Self::File(_)
-            | Self::Declaration(..) => None,
-            Self::Site(path, range)
-            | Self::PlacedSite(path, _, range)
-            | Self::ContextSite(path, _, range)
-            | Self::Wrapper(path, range, _) => Some((path, *range)),
-        }
-    }
-
     pub(in crate::static_resolution) fn heap_bytes(&self) -> usize {
         match self {
             Self::Path(path) => path_bytes(path),
@@ -484,13 +449,11 @@ impl Key {
                 .len()
                 .saturating_add(class.len())
                 .saturating_add(member.len()),
-            Self::Declaration(path, name, _) => path.len().saturating_add(name.len()),
-            Self::Name(path)
-            | Self::File(path)
-            | Self::Site(path, _)
-            | Self::PlacedSite(path, _, _)
-            | Self::ContextSite(path, _, _)
-            | Self::Wrapper(path, _, _) => path.len(),
+            Self::Declaration(path, name, _)
+            | Self::PlacedDeclaration(path, name, _, _)
+            | Self::ContextDeclaration(path, name, _, _)
+            | Self::Wrapper(path, name, _, _) => path.len().saturating_add(name.len()),
+            Self::Name(path) | Self::File(path) => path.len(),
         }
     }
 }
@@ -583,8 +546,12 @@ pub(super) struct Asking {
     modules: HashSet<(usize, usize)>,
     /// The same of the declarations the step reads.
     declarations: HashSet<(usize, usize)>,
+    /// Addresses of the paths of the Rust files in which the step looks names up.
+    bindings: HashSet<usize>,
     /// The names the step asked of each Python file.
     names: BTreeMap<String, BTreeSet<Box<str>>>,
+    /// What the step asked of ECMAScript modules.
+    exports: BTreeSet<Question>,
     full: bool,
 }
 
@@ -654,6 +621,21 @@ impl Asking {
         self.ask(Question::Declaration(path.into(), name.into(), 0));
     }
 
+    /// Lists what the step asks an ECMAScript module.
+    pub(super) fn module(&mut self, question: Question) {
+        if self.is_complete() && !self.exports.contains(&question) {
+            self.exports.insert(question.clone());
+            self.ask(question);
+        }
+    }
+
+    /// Lists that the step looks up names written in the file at `path`.
+    pub(super) fn bindings(&mut self, path: &str) {
+        if self.is_complete() && self.bindings.insert(path.as_ptr().addr()) {
+            self.ask(Question::Bindings(path.into()));
+        }
+    }
+
     fn push(&mut self, question: Arc<Question>) {
         if self.held.len() < QUESTIONS_MAX {
             self.held.push(question);
@@ -720,9 +702,8 @@ impl Asking {
 /// file at `path`.
 ///
 /// The file joins the files the step read, so an edit of it runs the step again. A body
-/// edit does so only for a step that asked a table for a position it moved
-/// (`ShiftedFile::reaches`): that question would go on finding nothing there. Every other
-/// step reads the same of the file, and what it names there takes its present place.
+/// edit does not: the step reads the same of the file, and what it names there takes its
+/// present place.
 pub(in crate::static_resolution) fn record_declarations(path: &str) {
     record_file(path);
 }
@@ -732,10 +713,21 @@ pub(in crate::static_resolution) fn record_declarations(path: &str) {
 ///
 /// An edit of the file runs the step again when it touches the declaration
 /// (`SyntaxFacts::declaration_edit`), and always when it is not known what it touches. A
-/// step that resolves a name in the file, or goes through its items, reads more: it takes
-/// the file from `Files::get` or records it with [`record_declarations`].
+/// step that also resolves the types written there records them with [`record_naming`]. One
+/// that goes through the items of the file reads more: it takes the file from `Files::get` or
+/// records it with [`record_declarations`].
 pub(in crate::static_resolution) fn record_declaration(target: Target<'_>) {
     reads(|reads| reads.declaration(target));
+}
+
+/// Records that the step reads `target` as [`record_declaration`] does, and looks up what the
+/// types written there and in the headers around it name.
+///
+/// The names are found among the `use` items and the other bindings of the file, so an edit
+/// of these runs the step again as well (`DeclarationEdit::keeps_bindings`). What a name stands
+/// for outside the file the step asks the tables.
+pub(in crate::static_resolution) fn record_naming(target: Target<'_>) {
+    reads(|reads| reads.naming(target));
 }
 
 /// Records that the step asks whether the configuration admits the module `symbol` of the
@@ -757,8 +749,7 @@ pub(in crate::static_resolution) fn record_module(path: &str, symbol: &SyntaxSym
 
 /// The key of a module among the answers of [`TableName::ModuleAdmission`].
 pub(in crate::static_resolution) fn module_key(path: &str, symbol: &SyntaxSymbol) -> Key {
-    let name = symbol.qualified_name.as_str();
-    Key::Declaration(path.into(), name.into(), symbol.declaration_ordinal)
+    declaration_key(path, symbol).key()
 }
 
 /// Records a lookup in `table`, which finds its answers without rows of its own
@@ -776,21 +767,16 @@ pub(in crate::static_resolution) fn record_row<Q: Asked + ?Sized>(
     held: Option<usize>,
     files: impl FnOnce(&mut dyn FnMut(&str)),
 ) {
-    reads(|reads| {
-        if let Some(path) = key.placed_in() {
-            reads.part(path);
-        }
-        match held {
-            Some(address) => {
-                let first = reads
-                    .asking
-                    .found((address, false), || Question::Row(form, key.key()));
-                if first && reads.asking.fills {
-                    files(&mut |path| reads.file(path));
-                }
+    reads(|reads| match held {
+        Some(address) => {
+            let first = reads
+                .asking
+                .found((address, false), || Question::Row(form, key.key()));
+            if first && reads.asking.fills {
+                files(&mut |path| reads.file(path));
             }
-            None => reads.asking.missed(form, key),
         }
+        None => reads.asking.missed(form, key),
     });
 }
 
@@ -800,18 +786,13 @@ pub(in crate::static_resolution) fn record_presence<Q: Asked + ?Sized>(
     key: &Q,
     held: Option<usize>,
 ) {
-    reads(|reads| {
-        if let Some(path) = key.placed_in() {
-            reads.part(path);
+    reads(|reads| match held {
+        Some(address) => {
+            reads
+                .asking
+                .found((address, true), || Question::Present(form, key.key()));
         }
-        match held {
-            Some(address) => {
-                reads
-                    .asking
-                    .found((address, true), || Question::Present(form, key.key()));
-            }
-            None => reads.asking.missed(form, key),
-        }
+        None => reads.asking.missed(form, key),
     });
 }
 
@@ -967,23 +948,23 @@ impl Held for &str {
     }
 }
 
-impl Held for (&str, ByteRange) {
+impl Held for DeclarationKey<'_> {
     fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
-        let rows: &'row BTreeMap<(&'row str, ByteRange), V> = rows;
-        let Key::Site(path, range) = key else {
+        let rows: &'row BTreeMap<DeclarationKey<'row>, V> = rows;
+        let Key::Declaration(path, name, ordinal) = key else {
             return None;
         };
-        rows.get(&(&**path, *range))
+        rows.get(&(&**path, &**name, *ordinal))
     }
 }
 
-impl Held for (&str, ByteRange, bool) {
+impl Held for (DeclarationKey<'_>, bool) {
     fn find<'row, V>(rows: &'row BTreeMap<Self, V>, key: &'row Key) -> Option<&'row V> {
-        let rows: &'row BTreeMap<(&'row str, ByteRange, bool), V> = rows;
-        let Key::Wrapper(path, range, mutable) = key else {
+        let rows: &'row BTreeMap<(DeclarationKey<'row>, bool), V> = rows;
+        let Key::Wrapper(path, name, ordinal, mutable) = key else {
             return None;
         };
-        rows.get(&(&**path, *range, *mutable))
+        rows.get(&((&**path, &**name, *ordinal), *mutable))
     }
 }
 

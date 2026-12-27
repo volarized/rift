@@ -18,6 +18,7 @@ use super::javascript_scopes::Scopes;
 use super::javascript_workspaces::WorkspacePackages;
 use super::manifest_files::ManifestFiles;
 use super::replay::packages::{PackageQuestion, record_package};
+use super::replay::{record_file, record_module_form};
 use super::{Binding, File, Index, StaticOccurrence, StaticReplay, StaticResolution, Target, Work};
 use crate::ModulePlacementInput;
 use crate::analyzer::module::typescript::{
@@ -492,7 +493,7 @@ impl<'source> PackageModes<'source> {
         record_package(|| PackageQuestion::Format(directory.into()));
         match self.context.format(directory, work) {
             Some(ModuleMode::NodeDefault) => {
-                super::replay::record_file(path);
+                record_module_form(path);
                 if self.module_syntax.contains(path) {
                     ModuleMode::Esm
                 } else {
@@ -1065,10 +1066,7 @@ impl<'source> Index<'source> {
         {
             return None;
         }
-        let (file, name) = self
-            .files
-            .get(target.file.path.as_str())
-            .zip(target.symbol.name_range)?;
+        let (file, name) = self.files.of(target).zip(target.symbol.name_range)?;
         work.javascript_lookup(|work| {
             let binding = js_binding(
                 file,
@@ -1142,7 +1140,7 @@ impl<'source> Index<'source> {
         constructs: bool,
         work: &mut Work,
     ) -> bool {
-        let Some(file) = self.files.get(target.file.path.as_str()) else {
+        let Some(file) = self.files.of(target) else {
             return false;
         };
         // A declaration written with a function type, `run: () => number`, is callable.
@@ -1190,11 +1188,7 @@ impl<'source> Index<'source> {
                         .text(annotation)
                         .is_some_and(|text| EcmaScriptWellKnownName::FunctionType.matches(text));
             };
-            let Some((owner, name)) = self
-                .files
-                .get(named.file.path.as_str())
-                .zip(named.symbol.name_range)
-            else {
+            let Some((owner, name)) = self.files.of(named).zip(named.symbol.name_range) else {
                 return false;
             };
             if owner.type_signatures.contains(&(name, constructs)) {
@@ -1243,7 +1237,7 @@ impl<'source> Index<'source> {
     /// Whether the selected physical variable still holds its written class.
     pub(super) fn javascript_stable_class_value(&self, target: Target<'source>) -> bool {
         self.files
-            .get(target.file.path.as_str())
+            .of(target)
             .and_then(|file| file.javascript_class_value_body(target.symbol))
             .is_some()
     }
@@ -1540,6 +1534,7 @@ impl<'source> Index<'source> {
         {
             return None;
         }
+        record_file(supplied.document.path.as_str());
         let literal = supplied.facts.commonjs_export()?.literal?;
         let owner = supplied.qualified_target("default")?;
         if !EcmaScriptSymbolKind::Object.matches(owner.symbol.kind)
@@ -1649,7 +1644,7 @@ impl<'source> Index<'source> {
         };
         match resolver.resolve(file, file.text(module)?, name, ModuleMode::Esm, role, work)? {
             super::javascript_exports::ResolvedExport::Module(imported) => {
-                let imported = self.files.get(imported.path.as_str())?;
+                let imported = self.files.place(imported.path.as_str())?;
                 self.javascript_export_value(
                     resolver.resolve_file(imported, member, ModuleMode::Esm, role, work)?,
                     role,

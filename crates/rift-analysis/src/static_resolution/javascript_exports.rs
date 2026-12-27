@@ -3,6 +3,7 @@
 use super::javascript::{
     ImportKind, ModuleMode, PackageModes, javascript_or_typescript, js_binding,
 };
+use super::replay::{record_export, record_file};
 use super::{File, Target, Work};
 use crate::analyzer::module::typescript::{
     Loader, binding_name_from_token, folder_path, package_file_candidates,
@@ -76,6 +77,23 @@ fn literal_binding_name(
     }
 }
 
+/// Records that a step asks the module at `path` for the export `slot`. A name that is not
+/// known as the module writes it stands for the whole file.
+fn record_slot(path: &str, slot: ExportSlot<'_>, mode: ModuleMode) {
+    let name = match slot {
+        ExportSlot::Default => Some(Cow::Borrowed(EcmaScriptKeyword::Default.as_str())),
+        ExportSlot::Named(name) => match ExportName::selector(name, mode) {
+            ExportName::Value(name) => Some(name),
+            ExportName::Written(name) => Some(Cow::Borrowed(name)),
+        },
+        ExportSlot::Unknown => None,
+    };
+    match name.filter(|name| !name.contains(['\\', '"', '\'', '.'])) {
+        Some(name) => record_export(path, &name),
+        None => record_file(path),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ResolvedExport<'source> {
     Declaration {
@@ -103,8 +121,10 @@ pub(super) trait ExportFiles<'source> {
 }
 
 impl<'source> ExportFiles<'source> for super::replay::Files<'source> {
+    /// The place alone: what the resolver reads of a module it records by name
+    /// ([`record_slot`]).
     fn get(&self, path: &str) -> Option<&File<'source>> {
-        self.get(path)
+        self.place(path)
     }
 }
 
@@ -133,6 +153,11 @@ impl Names<'_> {
             || name
                 .value()
                 .is_some_and(|name| self.literals.contains(name))
+    }
+
+    /// Whether `name` is one of them, however the file writes it.
+    pub(super) fn has(&self, name: &str) -> bool {
+        self.written.contains(name) || self.literals.contains(name)
     }
 }
 
@@ -254,9 +279,10 @@ impl<'source> Exports<'_, 'source> {
     ) -> bool {
         if !ExportName::selector(name, mode).is_default() {
             return self
-                .names(file, work)
+                .names(file, Some((name, mode)), work)
                 .is_none_or(|names| names.contains(name, mode));
         }
+        record_slot(file.document.path.as_str(), ExportSlot::Default, mode);
         file.document
             .facts
             .export_bindings()
@@ -339,6 +365,7 @@ impl<'source> Exports<'_, 'source> {
         {
             return false;
         }
+        record_file(path);
         let Some(exports) = file.exports.as_ref() else {
             return false;
         };
@@ -418,6 +445,7 @@ impl<'source> Exports<'_, 'source> {
         let mut name = name;
         let mut visited = std::collections::BTreeSet::new();
         while visited.insert(path) {
+            record_file(path);
             let file = self.files.get(path)?;
             work.charge();
             if file.module_value.value == ModuleValue::Forward {
@@ -480,6 +508,7 @@ impl<'source> Exports<'_, 'source> {
             if !visited.insert((file.document.path.as_str(), name, member)) {
                 continue;
             }
+            record_slot(file.document.path.as_str(), name, mode);
             if !self.accepts(file, mode, work) {
                 continue;
             }
@@ -715,6 +744,7 @@ impl<'source> Exports<'_, 'source> {
         let Some(supplied) = self.imported(from, module, work) else {
             return false;
         };
+        record_file(supplied.document.path.as_str());
         if !supplied.named_export_is_written_once(name) {
             return false;
         }
@@ -727,9 +757,11 @@ impl<'source> Exports<'_, 'source> {
             else {
                 return false;
             };
+            let path = target.file.path.as_str();
+            record_file(path);
             return self
                 .files
-                .get(target.file.path.as_str())
+                .get(path)
                 .is_some_and(|file| file.is_symbol_declaration(target));
         }
         let value = self.resolve_slot(
@@ -754,7 +786,9 @@ impl<'source> Exports<'_, 'source> {
         let Some(owner) = owner else {
             return false;
         };
-        let Some(file) = self.files.get(owner.file.path.as_str()) else {
+        let path = owner.file.path.as_str();
+        record_file(path);
+        let Some(file) = self.files.get(path) else {
             return false;
         };
         let property = file.qualified_target(&format!("{}.{}", owner.symbol.qualified_name, name));
@@ -914,10 +948,12 @@ impl<'source> Exports<'_, 'source> {
     }
 
     /// The names a file exports, itself and through its stars. `None` when the work bound is
-    /// spent or a forward leaves open what the file exports.
+    /// spent or a forward leaves open what the file exports. A step that looks for one name
+    /// states it as `asked`, and records it at each file read.
     pub(super) fn names(
         &self,
         file: &File<'source>,
+        asked: Option<(&str, ModuleMode)>,
         work: &mut Work,
     ) -> Option<std::rc::Rc<Names<'source>>> {
         let path = file.document.path.as_str();
@@ -927,11 +963,51 @@ impl<'source> Exports<'_, 'source> {
         if let Some(names) = known {
             return names;
         }
-        let names = self.read_names(file, work).map(std::rc::Rc::new);
+        let names = self.read_names(file, asked, work).map(std::rc::Rc::new);
         if let Some(index) = self.names {
             index.borrow_mut().insert(path, names.clone());
         }
         names
+    }
+
+    /// The names that `from` passes on when it exports everything of each of `modules`, and
+    /// the paths of the files that state them, without `from`. This asks what a step asks
+    /// that looks there for a name, but for the name itself. `None` when a module on the way
+    /// is not found, or it is open what one exports.
+    pub(super) fn star_names<'module>(
+        &self,
+        from: &File<'source>,
+        modules: impl Iterator<Item = &'module str>,
+        work: &mut Work,
+    ) -> Option<(Names<'source>, BTreeSet<&'source str>)> {
+        let mut pending = Vec::new();
+        for module in modules {
+            pending.push(self.imported(from, module, work)?);
+        }
+        let from = from.document.path.as_str();
+        let mut names = Names::default();
+        let mut paths = BTreeSet::new();
+        while let Some(file) = pending.pop() {
+            work.charge();
+            let path = file.document.path.as_str();
+            // The step has asked `from` itself before it comes here.
+            if path == from || !paths.insert(path) {
+                continue;
+            }
+            // Whether the module takes part depends on its mode. Its names count in any.
+            self.accepts(file, ModuleMode::Esm, work);
+            if file.module_value.value != ModuleValue::Unwritten {
+                return None;
+            }
+            let stars = file.exports.as_ref()?.stars.iter();
+            let stars = stars.filter(|star| star.container.is_none()).count();
+            let found = pending.len();
+            self.collect_names(file, &mut names, &mut pending, work)?;
+            if pending.len() - found != stars {
+                return None;
+            }
+        }
+        Some((names, paths))
     }
 
     /// Whether the file can export `name`.
@@ -944,18 +1020,27 @@ impl<'source> Exports<'_, 'source> {
     ) -> bool {
         self.names.is_none()
             || self
-                .names(file, work)
+                .names(file, Some((name, mode)), work)
                 .is_none_or(|names| names.contains(name, mode))
     }
 
-    fn read_names(&self, file: &File<'source>, work: &mut Work) -> Option<Names<'source>> {
+    fn read_names(
+        &self,
+        file: &File<'source>,
+        asked: Option<(&str, ModuleMode)>,
+        work: &mut Work,
+    ) -> Option<Names<'source>> {
         let mut pending = vec![file];
         let mut visited = std::collections::BTreeSet::new();
         let mut names = Names::default();
         while let Some(file) = pending.pop() {
             work.charge();
-            if !visited.insert(file.document.path.as_str()) {
+            let path = file.document.path.as_str();
+            if !visited.insert(path) {
                 continue;
+            }
+            if let Some((name, mode)) = asked {
+                record_slot(path, ExportSlot::Named(name), mode);
             }
             if file.module_value.value == ModuleValue::Unsettled {
                 return None;
@@ -1082,7 +1167,8 @@ pub(crate) fn is_declaration_file(path: &str) -> bool {
 
 /// The file a declaration specifier names. Prefer the exact TypeScript source, the source
 /// substituted for a runtime spelling, or the corresponding shipped declaration. Two of one
-/// rank name none. A folder names its manifest's types or `main` entry, else its index.
+/// rank name none. A folder names its manifest's types or `main` entry, else its index, and
+/// stands behind a file of its name.
 pub(super) fn declared_file<'index, 'source>(
     files: &'index dyn ExportFiles<'source>,
     modes: &PackageModes<'source>,
@@ -1239,16 +1325,16 @@ fn typed_file<'index, 'source>(
     })
 }
 
-/// The one source of the stems, else their one declaration file.
+/// The one source of the first stem that has a file, else its one declaration file.
 fn first_declared<'index, 'source>(
     files: &'index dyn ExportFiles<'source>,
     stems: &[String],
     sources: &[EcmaScriptExtension],
     declarations: &[EcmaScriptExtension],
 ) -> Option<&'index File<'source>> {
-    for extensions in [sources, declarations] {
-        let mut found = None;
-        for stem in stems {
+    for stem in stems {
+        for extensions in [sources, declarations] {
+            let mut found = None;
             for extension in extensions {
                 if let Some(file) = typed_file(files, &format!("{stem}{}", extension.as_str()))
                     && found.replace(file).is_some()
@@ -1256,9 +1342,9 @@ fn first_declared<'index, 'source>(
                     return None;
                 }
             }
-        }
-        if found.is_some() {
-            return found;
+            if found.is_some() {
+                return found;
+            }
         }
     }
     None
@@ -1334,8 +1420,10 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
     }
     let direct = one_file(files, stem, MODULES);
     let candidate = match direct {
-        Candidate::File(_) if matches!(folder_index(files, stem), Candidate::Missing) => direct,
-        Candidate::File(_) | Candidate::Open => return None,
+        // Node and TypeScript load the file before the folder of that name. Only with
+        // `moduleResolution: node10` TypeScript takes `x/index.ts` before `x.js`.
+        Candidate::File(_) => direct,
+        Candidate::Open => return None,
         // `./x.js` never names a folder by its manifest.
         Candidate::Missing if stem != path => folder_index(files, stem),
         Candidate::Missing => folder_file(files, modes, stem, commonjs),
@@ -1348,12 +1436,9 @@ pub(super) fn module_file_with_runtime_observations<'index, 'source>(
     if found.is_some() || !declarations || std::path::Path::new(path).extension().is_some() {
         return found;
     }
-    let direct = files.get(format!("{path}{}", EcmaScriptExtension::Dts.as_str()).as_str());
-    let index = files.get(format!("{path}/index{}", EcmaScriptExtension::Dts.as_str()).as_str());
-    match (direct, index) {
-        (Some(file), None) | (None, Some(file)) => Some(file),
-        _ => None,
-    }
+    let declaration =
+        |stem: &str| files.get(format!("{stem}{}", EcmaScriptExtension::Dts.as_str()).as_str());
+    declaration(path).or_else(|| declaration(&format!("{path}/index")))
 }
 
 /// TypeScript `tryAddingExtensions` with TypeScript | JavaScript flags and no extension.
@@ -1669,6 +1754,8 @@ impl<'source> File<'source> {
         &self,
         name: &str,
     ) -> Option<[Target<'source>; 2]> {
+        let path = self.document.path.as_str();
+        record_slot(path, ExportSlot::Named(name), ModuleMode::Esm);
         if !ShippedLanguage::of(self.document.facts.language())
             .is_some_and(ShippedLanguage::is_typescript)
             || !self.document.facts.declaration_syntax_complete()
@@ -2088,8 +2175,10 @@ impl<'source> File<'source> {
                     .find_map(|call| value.trim().strip_prefix(call)?.strip_suffix(')'))
                     .is_some_and(|argument| !argument.contains(['(', ')']))
             })
-            && !self.by_name.contains_key("Symbol")
-            && !self.javascript_reassigned("Symbol", None)
+            && !self
+                .by_name
+                .contains_key(EcmaScriptWellKnownName::Symbol.as_str())
+            && !self.javascript_reassigned(EcmaScriptWellKnownName::Symbol.as_str(), None)
     }
 
     /// Whether `property` is a `name: Symbol(..)` pair of the object literal `owner` holds

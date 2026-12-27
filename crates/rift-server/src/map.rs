@@ -35,10 +35,10 @@ struct FileSymbolCounts {
 /// static dependency context.
 ///
 /// Runs once over `index.files()`, once over `index.text_files()`, once over the records
-/// and once over the references of each graph the index answers from, and once over the
-/// context's entries - each already bounded by the workspace's configured index limits and
-/// the resolvers' package bound, so this stays proportional to what this revision already
-/// built.
+/// and once over the references of each graph the index answers from, once over the used
+/// declarations, whose counts the index holds, and once over the context's entries - each
+/// already bounded by the workspace's configured index limits and the resolvers' package
+/// bound, so this stays proportional to what this revision already built.
 pub(crate) fn build_workspace_map(
     index: &WorkspaceIndex,
     context: &DependencyContext,
@@ -105,7 +105,7 @@ pub(crate) fn build_workspace_map(
         worktree_limit: None,
         languages,
         modules: module_tree(&directory_counts),
-        hubs: hubs(&records_by_identity, &references),
+        hubs: hubs(&records_by_identity, &index.usage_counts()),
         entry_points: entry_points(&records),
         docs: docs(index),
         module_edges: module_edges(&references, &unit_paths, &records_by_identity),
@@ -477,19 +477,12 @@ fn entry_points(records: &[TreeRecord<'_>]) -> Vec<SymbolAddress> {
 /// Every symbol, ranked by reference count descending with identity breaking ties.
 /// `records_by_identity` is the caller's one index over the established identities, shared
 /// with [`module_edges`]. A record for which no provider contributed portable facts is
-/// skipped rather than reported with a guessed kind.
+/// skipped rather than reported with a guessed kind. `reference_counts` holds how many
+/// places of the tree use each declaration.
 fn hubs(
     records_by_identity: &BTreeMap<&SymbolAddress, &TreeRecord<'_>>,
-    references: &[&NormalizedReference],
+    reference_counts: &BTreeMap<&SymbolAddress, u64>,
 ) -> Vec<MapHub> {
-    let mut reference_counts: BTreeMap<&SymbolAddress, u64> = BTreeMap::new();
-    for reference in references {
-        for target in reference.targets() {
-            if let NormalizedTarget::Symbol(identity) = target {
-                *reference_counts.entry(identity).or_insert(0) += 1;
-            }
-        }
-    }
     let syntax = syntax_provider_id();
     let mut hubs = records_by_identity
         .iter()
@@ -584,8 +577,7 @@ mod tests {
     /// One function calling another, twice over. A file-scope `main` proves the entry-point
     /// listing; a symbol nested four directories deep proves the tree keeps every level; `README.md` at the
     /// root and `docs/guide.md` prove the docs filter and that a root-level file earns no module
-    /// entry. No provider publishes a resolved reference, so the calls in this source reach the
-    /// map as neither hub nor module edge.
+    /// entry.
     fn fixture() -> TestResult<(TempDir, ReadService)> {
         let directory = tempfile::tempdir()?;
         fs::write(
@@ -726,7 +718,7 @@ mod tests {
 
     /// Normalizes one hand-built publication into the graph `build_workspace_map` reads. No
     /// shipped provider publishes a resolved reference, so a served workspace cannot supply the
-    /// graph the hub ranking and the module-edge fold act on.
+    /// graph the module-edge fold acts on.
     fn published_graph(
         definitions: &[Definition<'_>],
         fact_less: &[Definition<'_>],
@@ -801,14 +793,22 @@ mod tests {
             .collect()
     }
 
-    /// The hub ranking over one graph that answers for every file.
-    fn hubs(graph: &NormalizedGraph) -> Vec<MapHub> {
+    /// The hub ranking over one graph that answers for every file, with `counts` uses of
+    /// each symbol named there.
+    fn hubs(graph: &NormalizedGraph, counts: &[(&str, u64)]) -> TestResult<Vec<MapHub>> {
         let layers = [(graph, |_: &SourceUnitId| true)];
         let records = super::tree_records(&layers);
-        super::hubs(
+        let counts = counts
+            .iter()
+            .map(|(symbol, count)| Ok((SymbolAddress::parse(&graph_identity(symbol))?, *count)))
+            .collect::<TestResult<BTreeMap<_, _>>>()?;
+        Ok(super::hubs(
             &super::records_by_identity(&records),
-            &super::tree_references(&layers),
-        )
+            &counts
+                .iter()
+                .map(|(symbol, count)| (symbol, *count))
+                .collect(),
+        ))
     }
 
     /// The module edges of one graph that answers for every file.
@@ -887,6 +887,7 @@ mod tests {
 
     /// `src/lib.rs` calls a declaration `src/inner/mod.rs` defines, one module apart.
     const CROSSING_FILES: &[(&str, &str)] = &[
+        ("Cargo.toml", "[package]\nname='fixture'\nversion='0.1.0'\n"),
         (
             "src/lib.rs",
             "mod inner;\npub fn beacon() {\n    inner::helper();\n}\n",
@@ -958,24 +959,9 @@ mod tests {
                     (20, 40),
                 ),
             ],
-            &[
-                ("call_alpha", "src/lib.rs", (100, 105), "alpha"),
-                ("call_beta", "src/lib.rs", (105, 110), "beta"),
-                (
-                    "first_call_use_alpha",
-                    "src/lib.rs",
-                    (110, 120),
-                    "use_alpha",
-                ),
-                (
-                    "second_call_use_alpha",
-                    "src/lib.rs",
-                    (120, 130),
-                    "use_alpha",
-                ),
-            ],
+            &[],
         )?;
-        let hubs = hubs(&graph);
+        let hubs = hubs(&graph, &[("alpha", 1), ("beta", 1), ("use_alpha", 2)])?;
 
         let ranked: Vec<(&str, u64)> = hubs
             .iter()
@@ -998,39 +984,29 @@ mod tests {
     #[test]
     fn hubs_rank_every_callee_and_skip_candidates_with_no_portable_facts() -> TestResult {
         let callee_count = 64;
-        let callees: Vec<(String, String, String, (u64, u64))> = (0..callee_count)
+        let callees: Vec<(String, String, (u64, u64))> = (0..callee_count)
             .map(|index| {
                 (
                     format!("callee_{index:02}"),
                     format!("rift://declaration/rust/src/lib.rs/callee_{index:02}"),
-                    format!("call_callee_{index:02}"),
                     (index * 10, index * 10 + 10),
                 )
             })
             .collect();
         let definitions: Vec<Definition<'_>> = callees
             .iter()
-            .map(|(symbol, identity, _, range)| {
+            .map(|(symbol, identity, range)| {
                 (symbol.as_str(), identity.as_str(), "src/lib.rs", *range)
             })
             .collect();
-        let mut references: Vec<Occurrence<'_>> = callees
+        let counts: Vec<(&str, u64)> = callees
             .iter()
-            .map(|(symbol, _, occurrence, range)| {
-                let occurrence_range = (range.0 + 1_000, range.1 + 1_000);
-                (
-                    occurrence.as_str(),
-                    "src/lib.rs",
-                    occurrence_range,
-                    symbol.as_str(),
-                )
-            })
+            .map(|(symbol, _, _)| (symbol.as_str(), 1))
+            .chain([("ghost", 2)])
             .collect();
-        references.push(("first_call_ghost", "src/lib.rs", (10_000, 10_010), "ghost"));
-        references.push(("second_call_ghost", "src/lib.rs", (10_010, 10_020), "ghost"));
         let ghost: &[Definition<'_>] = &[("ghost", GHOST_IDENTITY, "src/lib.rs", (20_000, 20_010))];
-        let graph = published_graph(&definitions, ghost, &references)?;
-        let hubs = hubs(&graph);
+        let graph = published_graph(&definitions, ghost, &[])?;
+        let hubs = hubs(&graph, &counts)?;
 
         assert_eq!(
             hubs.len(),
@@ -1211,7 +1187,7 @@ mod tests {
             resolved_targets(&graph).contains(&ghost),
             "the ghost target must resolve to an established identity so the skip arm runs"
         );
-        let hubs = hubs(&graph);
+        let hubs = hubs(&graph, &[("ghost", 1)])?;
         assert!(
             hubs.iter()
                 .all(|hub| !hub.symbol.as_str().to_owned().ends_with("/ghost")),
@@ -1391,22 +1367,62 @@ mod tests {
         Ok(())
     }
 
-    /// The shipped state, not an accident: no provider publishes a resolved reference into the
-    /// index, so both rankings that read the graph's references answer empty for a workspace
-    /// whose source plainly calls across two modules. The ranking and the fold themselves stay
-    /// proven over the hand-built graphs above.
+    /// The functions of one file with 2, 1 and 0 uses rank in that order in every language,
+    /// against the order of their names.
     #[test]
-    fn a_served_workspace_answers_no_hub_and_no_module_edge() -> TestResult {
+    fn a_served_workspace_ranks_its_symbols_by_use() -> TestResult {
+        let languages: [(&str, &str); 3] = [
+            (
+                "src/lib.rs",
+                "pub fn never() { twice(); once(); }\npub fn once() { twice(); }\npub fn twice() {}\n",
+            ),
+            (
+                "used.py",
+                "def never():\n    twice()\n    once()\n\n\ndef once():\n    twice()\n\n\n\
+                 def twice():\n    pass\n",
+            ),
+            (
+                "used.ts",
+                "export function never() { twice(); once(); }\n\
+                 export function once() { twice(); }\nexport function twice() {}\n",
+            ),
+        ];
+        for (path, text) in languages {
+            let manifest = "[package]\nname='fixture'\nversion='0.1.0'\n";
+            let (_directory, map) = served_map(&[("Cargo.toml", manifest), (path, text)])?;
+            let ranked = map
+                .hubs
+                .iter()
+                .filter(|hub| hub.kind.0.starts_with("function"))
+                .map(|hub| {
+                    let name = hub.symbol.qualified_path().last().cloned();
+                    (name.unwrap_or_default(), hub.references)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ranked,
+                [("twice", 2), ("once", 1), ("never", 0)]
+                    .map(|(name, references)| (name.to_owned(), references)),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A use in another file counts for the declaration it names.
+    #[test]
+    fn a_use_in_another_file_counts_for_its_declaration() -> TestResult {
         let (_directory, map) = served_map(CROSSING_FILES)?;
+        let helper = map
+            .hubs
+            .iter()
+            .find(|hub| hub.symbol.as_str().ends_with("#helper"))
+            .expect("helper is listed");
+        assert_eq!(helper.references, 1);
         assert!(
-            map.hubs.is_empty(),
-            "no provider publishes a resolved reference, so no symbol ranks as a hub: {:?}",
             map.hubs
-        );
-        assert!(
-            map.module_edges.is_empty(),
-            "no provider publishes a resolved reference, so no module pair is joined: {:?}",
-            map.module_edges
+                .windows(2)
+                .all(|pair| pair[0].references >= pair[1].references)
         );
         Ok(())
     }
@@ -1420,13 +1436,32 @@ mod tests {
             "src/edited.rs",
             Some("impl crate::Task {\n    pub fn run() {}\n}\n"),
         )];
-        let trees = TREES
-            .iter()
-            .copied()
-            .chain([("an implementation of a shared type", implementing)]);
+        let using: &[Edit] = &[(
+            "src/edited.rs",
+            Some("pub fn edited() { crate::alpha(); crate::kept::kept(); }\n"),
+        )];
+        let unusing: &[Edit] = &[(
+            "src/lib.rs",
+            Some(
+                "pub mod edited;\npub mod kept;\npub struct Task;\npub fn alpha() {}\nfn main() {}\n",
+            ),
+        )];
+        let trees = TREES.iter().copied().chain([
+            ("an implementation of a shared type", implementing),
+            ("new uses of shared functions", using),
+            ("a use taken away", unusing),
+        ]);
         for (tree, edits) in trees {
             let worktree = LinkedWorktree::new(edits)?;
-            let layered = worktree.overlay()?.workspace_map();
+            let overlay = worktree.overlay_on(worktree.main_index()?)?;
+            for path in ["src/kept.rs", "src/lib.rs"] {
+                let is_edited = edits.iter().any(|(edited, _)| *edited == path);
+                let is_shared = overlay
+                    .index()
+                    .takes_from_base(&rift_core::ProjectPath::new(path)?);
+                assert_eq!(is_shared, !is_edited, "{tree}: {path}");
+            }
+            let layered = overlay.workspace_map();
             let mut whole = worktree.whole()?.workspace_map();
             assert!(!whole.hubs.is_empty(), "{tree}");
             assert!(!whole.entry_points.is_empty(), "{tree}");

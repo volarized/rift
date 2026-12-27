@@ -5,6 +5,12 @@
 //! starts - come from the grammar's [`GrammarRules`], so a new language
 //! plugs in without touching the walk or its syntax element and depth budgets.
 
+mod kept;
+mod moved;
+
+pub(crate) use kept::{Change, EditedWalk, KeptWalk, WalkContext, Walks, extract_held, unwritten};
+pub(crate) use moved::{Join, Moved, Place, row_lists, unmoved};
+
 use std::sync::Arc;
 
 use rift_error::errors;
@@ -56,6 +62,20 @@ pub(crate) struct Visits<'tree> {
 }
 
 impl<'tree> Visits<'tree> {
+    /// The links of every named syntax element under `root`, as a walk of the whole tree
+    /// records them.
+    pub(crate) fn of(root: Node<'tree>) -> Self {
+        let mut visits = Self::default();
+        let mut pending = vec![Queued::root(root)];
+        let mut cursor = root.walk();
+        while let Some(queued) = pending.pop() {
+            let element = queued.syntax_element;
+            let index = visits.visit(element, queued.parent, queued.follows_named_sibling);
+            queue_children(&mut pending, &mut cursor, element, index, "", 0);
+        }
+        visits
+    }
+
     /// Records one visited syntax element and returns its visit index.
     ///
     /// A syntax element's parent is visited before it and its earlier siblings are
@@ -230,6 +250,18 @@ pub(crate) trait GrammarRules {
 
     /// The separator qualified names join with, such as `::`.
     fn qualification_separator(&self) -> &'static str;
+
+    /// What the rows of a top-level statement depend on outside it, for a walk that is kept;
+    /// `None` when every walk covers the whole file.
+    fn walk_context(&self) -> Option<WalkContext> {
+        None
+    }
+
+    /// Whether no row of the statement after `statement` depends on `statement`, and none of
+    /// its own on what follows, except through [`Self::walk_context`].
+    fn closes_block(&self, _statement: Node<'_>) -> bool {
+        false
+    }
 }
 
 /// One declaration's rendered facts, before the walk adds qualification and
@@ -318,100 +350,158 @@ pub(crate) fn extract_with_visits<'tree>(
     limits: SyntaxLimits,
     language: &Language,
     rules: &dyn GrammarRules,
-    mut capture: Option<&mut crate::static_analysis::Capture<'_>>,
+    capture: Option<&mut crate::static_analysis::Capture<'_>>,
 ) -> Result<(Extraction, Visits<'tree>), RiftError> {
-    let text = source.text;
-    let names = SyntaxNames::new(language).expect("a syntax provider uses a shipped grammar");
-    let grammar = names.grammar();
-    assert_eq!(
-        &*root.language(),
-        grammar,
-        "a syntax provider must parse with its shipped grammar",
-    );
-    let mut syntax_elements = Vec::new();
-    let mut symbols = Vec::new();
-    let mut export_bindings = Vec::new();
-    let mut visits = Visits::default();
-    let mut pending = vec![Queued {
-        syntax_element: root,
-        parent: None,
-        qualification: String::new(),
-        depth: 0,
-        follows_named_sibling: false,
-    }];
-    let mut cursor = root.walk();
-    while let Some(queued) = pending.pop() {
-        let Queued {
-            syntax_element,
-            parent,
-            qualification,
-            depth,
-            follows_named_sibling,
-        } = queued;
-        if depth > limits.syntax_depth_max() {
-            return errors::syntax::too_deep()
-                .path(source.path)
-                .syntax_depth_max(limits.syntax_depth_max())
-                .fail();
-        }
-        assert!(
-            syntax_elements.len() < limits.syntax_elements_max(),
-            "the enqueue guard must keep the walker below the syntax_element bound: \
-             syntax_elements={}, syntax_elements_max={}",
-            syntax_elements.len(),
-            limits.syntax_elements_max(),
+    let walk = Walk {
+        root,
+        source,
+        limits,
+        language,
+        rules,
+    };
+    walk.run(capture, None)
+}
+
+/// What one walk reads.
+#[derive(Clone, Copy)]
+pub(crate) struct Walk<'walk, 'tree> {
+    pub(crate) root: Node<'tree>,
+    pub(crate) source: SyntaxSource<'walk>,
+    pub(crate) limits: SyntaxLimits,
+    pub(crate) language: &'walk Language,
+    pub(crate) rules: &'walk dyn GrammarRules,
+}
+
+impl<'tree> Walk<'_, 'tree> {
+    /// Walks the tree, or the root and the top-level statements `marks` selects.
+    fn run(
+        self,
+        mut capture: Option<&mut crate::static_analysis::Capture<'_>>,
+        mut marks: Option<&mut kept::Marks<'tree>>,
+    ) -> Result<(Extraction, Visits<'tree>), RiftError> {
+        let (text, rules) = (self.source.text, self.rules);
+        let names =
+            SyntaxNames::new(self.language).expect("a syntax provider uses a shipped grammar");
+        let grammar = names.grammar();
+        assert_eq!(
+            &*self.root.language(),
+            grammar,
+            "a syntax provider must parse with its shipped grammar",
         );
+        let mut rows: Extraction = (Vec::new(), Vec::new(), Vec::new());
+        let mut visits = Visits::default();
+        let mut pending = vec![Queued::root(self.root)];
+        let mut cursor = self.root.walk();
+        while let Some(queued) = pending.pop() {
+            let Queued {
+                syntax_element,
+                parent,
+                qualification,
+                depth,
+                follows_named_sibling,
+            } = queued;
+            self.admit_depth(depth)?;
+            assert!(
+                rows.0.len() < self.limits.syntax_elements_max(),
+                "the enqueue guard must keep the walker below the syntax_element bound: \
+                 syntax_elements={}, syntax_elements_max={}",
+                rows.0.len(),
+                self.limits.syntax_elements_max(),
+            );
+            if parent == Some(0)
+                && let Some(marks) = marks.as_deref_mut()
+            {
+                marks.enter(syntax_element, rules, || lengths(&rows, capture.as_deref()));
+            }
 
-        let syntax_element_index = visits.visit(syntax_element, parent, follows_named_sibling);
-        let range = byte_range(syntax_element)?;
-        syntax_elements.push(SyntaxElement {
-            kind: grammar
-                .node_kind_for_id(syntax_element.kind_id())
-                .expect("a parsed syntax element kind belongs to its shipped grammar"),
-            range,
-            parent,
-            has_error: syntax_element.is_error() || syntax_element.is_missing(),
-        });
+            let syntax_element_index = visits.visit(syntax_element, parent, follows_named_sibling);
+            rows.0.push(SyntaxElement {
+                kind: grammar
+                    .node_kind_for_id(syntax_element.kind_id())
+                    .expect("a parsed syntax element kind belongs to its shipped grammar"),
+                range: byte_range(syntax_element)?,
+                parent,
+                has_error: syntax_element.is_error() || syntax_element.is_missing(),
+            });
 
-        let visited = visits.visited(syntax_element_index);
-        if let Some(capture) = capture.as_deref_mut() {
-            capture.record(visited)?;
-        }
-        if let Some(binding) = rules.export_binding(visited, text, &qualification)? {
-            export_bindings.push(binding);
-        }
-        if let Some(declaration) = rules.declaration(visited, text)? {
-            let own_qualification = rules.declaration_qualification(visited, text, &qualification);
-            symbols.push(qualified_symbol(
-                declaration,
-                visited,
-                text,
-                own_qualification.as_deref().unwrap_or(&qualification),
-                language,
-                rules,
-                grammar,
-            )?);
-        }
-        let child_qualification = rules.child_qualification(syntax_element, text, &qualification);
+            let visited = visits.visited(syntax_element_index);
+            if let Some(capture) = capture.as_deref_mut() {
+                capture.record(visited)?;
+            }
+            if let Some(binding) = rules.export_binding(visited, text, &qualification)? {
+                rows.2.push(binding);
+            }
+            if let Some(declaration) = rules.declaration(visited, text)? {
+                let own = rules.declaration_qualification(visited, text, &qualification);
+                rows.1.push(qualified_symbol(
+                    declaration,
+                    visited,
+                    text,
+                    own.as_deref().unwrap_or(&qualification),
+                    self.language,
+                    rules,
+                    grammar,
+                )?);
+            }
+            let child_qualification =
+                rules.child_qualification(syntax_element, text, &qualification);
 
-        if pending.len() + syntax_elements.len() + syntax_element.named_child_count()
-            > limits.syntax_elements_max()
-        {
-            return errors::syntax::too_many_syntax_elements()
-                .path(source.path)
-                .syntax_elements_max(limits.syntax_elements_max())
-                .fail();
+            self.admit_count(pending.len() + rows.0.len() + syntax_element.named_child_count())?;
+            queue_children(
+                &mut pending,
+                &mut cursor,
+                syntax_element,
+                syntax_element_index,
+                &child_qualification,
+                depth + 1,
+            );
+            if parent.is_none()
+                && let Some(marks) = marks.as_deref_mut()
+            {
+                marks.root = lengths(&rows, capture.as_deref());
+                // The first statement is the last entry.
+                let statements = pending.len();
+                pending.truncate(statements.saturating_sub(marks.window.start));
+                pending.drain(..statements.saturating_sub(marks.window.end));
+            }
         }
-        queue_children(
-            &mut pending,
-            &mut cursor,
-            syntax_element,
-            syntax_element_index,
-            &child_qualification,
-            depth + 1,
-        );
+        if let Some(marks) = marks {
+            marks.end = lengths(&rows, capture.as_deref());
+        }
+        Ok((rows, visits))
     }
-    Ok(((syntax_elements, symbols, export_bindings), visits))
+
+    fn admit_depth(self, depth: usize) -> Result<(), RiftError> {
+        if depth > self.limits.syntax_depth_max() {
+            return errors::syntax::too_deep()
+                .path(self.source.path)
+                .syntax_depth_max(self.limits.syntax_depth_max())
+                .fail();
+        }
+        Ok(())
+    }
+
+    fn admit_count(self, syntax_elements: usize) -> Result<(), RiftError> {
+        if syntax_elements > self.limits.syntax_elements_max() {
+            return errors::syntax::too_many_syntax_elements()
+                .path(self.source.path)
+                .syntax_elements_max(self.limits.syntax_elements_max())
+                .fail();
+        }
+        Ok(())
+    }
+}
+
+/// Length of every row list, in the order a [`Join`] takes them.
+fn lengths(
+    (syntax_elements, symbols, export_bindings): &Extraction,
+    capture: Option<&crate::static_analysis::Capture<'_>>,
+) -> Vec<usize> {
+    let mut lengths = vec![syntax_elements.len(), symbols.len(), export_bindings.len()];
+    if let Some(capture) = capture {
+        capture.lengths(&mut lengths);
+    }
+    lengths
 }
 
 /// One syntax element the walk has queued, with what its visit needs from its parent.
@@ -424,6 +514,18 @@ struct Queued<'tree> {
     depth: usize,
     /// Whether a named sibling immediately precedes this syntax element.
     follows_named_sibling: bool,
+}
+
+impl<'tree> Queued<'tree> {
+    fn root(syntax_element: Node<'tree>) -> Self {
+        Self {
+            syntax_element,
+            parent: None,
+            qualification: String::new(),
+            depth: 0,
+            follows_named_sibling: false,
+        }
+    }
 }
 
 /// Queues `syntax element`'s named children so they pop in source order, each marked

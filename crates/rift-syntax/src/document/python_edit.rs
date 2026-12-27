@@ -8,9 +8,10 @@
 //! The rows the Python steps read of another file are, on [`SyntaxFacts`]: `symbols()`,
 //! `export_bindings()` and `has_errors()`; on [`StaticFacts`]: `bindings()`, `calls()`,
 //! `heritage_edges()`, `python_initializers()`, `python_deletions()`, `non_none_guards()`,
-//! `loops()`, `expression_scopes()`, `evaluated_outside()` and `unsupported_bindings()`. The
-//! rows left out here (references, keyword arguments, the lists of local reads) are read by
-//! the passes over their own file alone, which run again after every edit.
+//! `class_checks()`, `loops()`, `expression_scopes()`, `evaluated_outside()` and
+//! `unsupported_bindings()`. The rows left out here (references, keyword arguments, the lists
+//! of local reads) are read by the passes over their own file alone, which run again after
+//! every edit.
 //!
 //! Every row outside the edited body has to stand as before. Of those inside, the rows that
 //! can answer another file have to: member writes and attribute targets, `global` and
@@ -24,8 +25,8 @@ use rift_protocol::read::SymbolKind;
 use super::edit_shift::EditShift;
 use super::{ByteRange, PythonOverload, SyntaxExportBinding, SyntaxFacts, SyntaxSymbol};
 use crate::{
-    HeritageEdge, PythonBuiltin, PythonDeletion, PythonKeyword, StaticBinding, StaticBindingKind,
-    StaticCall, StaticCallee, StaticFacts, StaticPythonInitializer,
+    HeritageEdge, PythonBuiltin, PythonClassCheck, PythonDeletion, PythonKeyword, StaticBinding,
+    StaticBindingKind, StaticCall, StaticCallee, StaticFacts, StaticPythonInitializer,
 };
 
 /// An edit inside one Python function body that no other file reads.
@@ -263,6 +264,7 @@ struct Rows<'facts> {
     calls: Vec<&'facts StaticCall>,
     deletions: Vec<&'facts PythonDeletion>,
     guards: Vec<(ByteRange, ByteRange)>,
+    class_checks: Vec<PythonClassCheck>,
     loops: Vec<ByteRange>,
     expressions: Vec<ByteRange>,
     evaluated_outside: Vec<(ByteRange, ByteRange)>,
@@ -469,6 +471,7 @@ impl<'facts> Side<'facts> {
         };
         let deletions = self.facts.python_deletions().iter();
         let guards = self.facts.non_none_guards().iter().copied();
+        let class_checks = self.facts.class_checks().iter().copied();
         let evaluated_outside = self.facts.evaluated_outside().iter().copied();
         Some(Rows {
             symbols,
@@ -478,6 +481,9 @@ impl<'facts> Side<'facts> {
                 .filter(|deletion| keeps_name(deletion.name))
                 .collect(),
             guards: guards.filter(|(name, _)| keeps_name(*name)).collect(),
+            class_checks: class_checks
+                .filter(|check| keeps_name(check.name))
+                .collect(),
             loops: ranges(self.facts.loops()),
             expressions: ranges(self.facts.expression_scopes()),
             evaluated_outside: evaluated_outside
@@ -514,6 +520,12 @@ impl Moves {
         self.same(old.name, new.name)
             && self.placed(old.function, new.function)
             && self.placed(old.block, new.block)
+    }
+
+    pub(super) fn class_check(self, old: &PythonClassCheck, new: &PythonClassCheck) -> bool {
+        self.same(old.name, new.name)
+            && self.same(old.annotation, new.annotation)
+            && self.placed(old.holds, new.holds)
     }
 
     pub(super) fn heritage(self, old: &HeritageEdge, new: &HeritageEdge) -> bool {
@@ -641,6 +653,9 @@ impl Moves {
             })
             && pairs(&old.guards, &new.guards, |old, new| {
                 self.same(old.0, new.0) && self.placed(old.1, new.1)
+            })
+            && pairs(&old.class_checks, &new.class_checks, |old, new| {
+                self.class_check(old, new)
             })
             && ranges(&old.loops, &new.loops)
             && ranges(&old.expressions, &new.expressions)
@@ -946,6 +961,26 @@ pub(super) mod tests {
         ] {
             assert_eq!(edit(source, &bound), None, "{bound}");
             assert_eq!(edit(&bound, source), None, "{bound}");
+        }
+    }
+
+    /// Whether the binding runs before the next read depends on the loop that holds both.
+    #[test]
+    fn a_loop_is_held_where_a_checked_name_is_written_and_bound() {
+        let source = "class Shape:\n    def __init__(self, part, rows):\n        \
+                      if not isinstance(part, int):\n            return\n        \
+                      for row in rows:\n            self.part = part\n            part = row\n";
+        for other in [
+            source.replacen(
+                "            self.part",
+                "            if not isinstance(part, int):\n                break\n            self.part",
+                1,
+            ),
+            source.replacen("            part = row", "        part = row", 1),
+            source.replacen("            part = row", "        else:\n            part = row", 1),
+        ] {
+            assert_eq!(edit(source, &other), None, "{other}");
+            assert_eq!(edit(&other, source), None, "{other}");
         }
     }
 

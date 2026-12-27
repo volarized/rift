@@ -97,15 +97,6 @@ where
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> SharedMap<K, V> {
-    /// Which part `key` falls into.
-    pub(super) fn part_of<Q>(&self, key: &Q) -> usize
-    where
-        K: Borrow<Q>,
-        Q: Hash + ?Sized,
-    {
-        self.place(key).1
-    }
-
     /// The number of `key` and the part it falls into.
     fn place<Q: Hash + ?Sized>(&self, key: &Q) -> (u64, usize) {
         let hash = self.hasher.hash_one(key);

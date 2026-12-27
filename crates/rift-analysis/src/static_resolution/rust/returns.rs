@@ -3,15 +3,15 @@
 //!
 //! The step of a file ([`super::members`]) finds these types with those its implementations
 //! and fields name, and they are held and run again together. A lookup reads the result of
-//! the file it names a position in.
+//! the file that declares the callable or the field it names.
 
 use std::mem::size_of;
 
 use rift_protocol::identity::SymbolAddress;
 use rift_protocol::read::SymbolKind;
-use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticFacts, SyntaxFacts};
+use rift_syntax::{ByteRange, RustKeyword, RustSymbolKind, StaticFacts, SyntaxFacts, SyntaxSymbol};
 
-use super::super::replay::lookups::{Asked, record_row};
+use super::super::replay::lookups::{Asked, declaration_key, record_row};
 use super::members::{Implemented, TypeOwner, TypePlace};
 use super::stated_rows::second_address;
 use super::{
@@ -123,27 +123,31 @@ impl ReadRows {
         declared.get(row.0).map(|(_, written)| (row, *written))
     }
 
-    /// The names of the fields with a type, and the types.
-    pub(super) fn fields<'rows>(
+    /// The fields with a type, and the types.
+    pub(super) fn fields<'rows, 'facts>(
         &'rows self,
-        facts: &SyntaxFacts,
-    ) -> impl Iterator<Item = (ByteRange, &'rows TypeOwner)> {
+        facts: &'facts SyntaxFacts,
+    ) -> impl Iterator<Item = (&'facts SyntaxSymbol, &'rows TypeOwner)> {
         let symbols = facts.symbols();
-        self.fields.iter().filter_map(|(ordinal, owner)| {
-            let name = symbols.get(*ordinal)?.name_range?;
-            Some((name, owner))
-        })
+        let fields = self.fields.iter();
+        fields.filter_map(move |(ordinal, owner)| Some((symbols.get(*ordinal)?, owner)))
     }
 
-    /// The names of the callables with a type, where it is written, and the type.
-    pub(super) fn returns<'rows>(
+    /// The callables and fields whose declared type names something, and the types.
+    pub(super) fn returns<'rows, 'facts>(
         &'rows self,
-        facts: &StaticFacts,
-    ) -> impl Iterator<Item = (ByteRange, ByteRange, &'rows TypeOwner)> {
-        let declared = facts.declared_types();
-        self.returns.iter().filter_map(|(at, owner)| {
-            let (name, written) = declared.get(*at)?;
-            Some((*name, *written, owner))
+        facts: &'facts SyntaxFacts,
+    ) -> impl Iterator<Item = (&'facts SyntaxSymbol, &'rows TypeOwner)> {
+        let declared = facts.static_facts();
+        // The declarations are gone through only for a file with such a type.
+        let symbols = if self.returns.is_empty() {
+            &[][..]
+        } else {
+            facts.symbols()
+        };
+        symbols.iter().filter_map(move |symbol| {
+            let ((_, owner), _) = self.returned(declared?, symbol.name_range?)?;
+            Some((symbol, owner))
         })
     }
 
@@ -387,17 +391,15 @@ impl<'source> Namespaces<'source> {
         returned
     }
 
-    /// The return owner of the callable named at `name` in the file at `path`, read in the own
-    /// crate of the file.
-    pub(super) fn own_return(
-        &self,
-        path: &'source str,
-        name: ByteRange,
-    ) -> Option<CallableReturn<'source>> {
+    /// The return owner of `callable`, read in the own crate of its file.
+    pub(super) fn own_return(&self, callable: Target<'source>) -> Option<CallableReturn<'source>> {
+        let path = callable.file.path.as_str();
+        let name = callable.symbol.name_range?;
         let file = self.source_files.0.get(path);
         let rows = file.zip(self.types.rows(path));
         let found = rows.and_then(|(file, rows)| rows.own.returned(file.facts, name));
-        self.read_return((TableName::ReturnOwners, &(path, name)), found, |written| {
+        let key = declaration_key(path, callable.symbol);
+        self.read_return((TableName::ReturnOwners, &key), found, |written| {
             self.declared_return(file?, name, written)
         })
     }
@@ -405,17 +407,18 @@ impl<'source> Namespaces<'source> {
     /// The return owner of the same callable at the other placement of the file in `module`.
     pub(super) fn shared_return(
         &self,
-        path: &'source str,
+        callable: Target<'source>,
         module: &'source SymbolAddress,
-        name: ByteRange,
     ) -> Option<CallableReturn<'source>> {
+        let path = callable.file.path.as_str();
+        let name = callable.symbol.name_range?;
         let placed = self.placed.get(path).map_or(&[][..], Vec::as_slice);
         let is_at = |document: &&StaticSource<'_>| document.placement.module() == Some(module);
         let found = placed.iter().rposition(is_at).and_then(|at| {
             let rows = self.types.rows(path)?.placed.get(at)?;
             rows.returned(placed[at].facts.static_facts()?, name)
         });
-        let key = (path, module, name);
+        let key = (declaration_key(path, callable.symbol), module);
         self.read_return((TableName::SharedReturnOwners, &key), found, |_| None)
     }
 
@@ -424,27 +427,28 @@ impl<'source> Namespaces<'source> {
     /// resolves the type in its own module tree.
     pub(super) fn context_return(
         &self,
-        path: &'source str,
+        callable: Target<'source>,
         context: usize,
-        name: ByteRange,
     ) -> Option<CallableReturn<'source>> {
+        let path = callable.file.path.as_str();
+        let name = callable.symbol.name_range?;
         let rows = self.source_files.0.get(path).zip(self.types.rows(path));
         let found = rows.and_then(|(file, rows)| {
             let rows = rows.contexts.get(context)?;
             rows.returned(file.facts, name)
         });
-        let key = (path, context, name);
+        let key = (declaration_key(path, callable.symbol), context);
         self.read_return((TableName::ContextReturnOwners, &key), found, |_| None)
     }
 
-    /// The type of the field named at `name` in the file at `path`, in the other crate at
-    /// `context` that compiles the file.
+    /// The type of `field` in the other crate at `context` that compiles its file.
     pub(super) fn context_field(
         &self,
-        path: &'source str,
+        field: Target<'source>,
         context: usize,
-        name: ByteRange,
     ) -> Option<FieldType<'source>> {
+        let path = field.file.path.as_str();
+        let name = field.symbol.name_range?;
         let rows = self.source_files.0.get(path).zip(self.types.rows(path));
         let found = rows.and_then(|(file, rows)| {
             let rows = rows.contexts.get(context)?;
@@ -454,7 +458,8 @@ impl<'source> Namespaces<'source> {
         let held = found.filter(|_| declared.is_some());
         let held = held.map(|row| std::ptr::from_ref(row).addr());
         let form = TableName::ContextFieldTypes.into();
-        record_row(form, &(path, context, name), held, |state| {
+        let key = (declaration_key(path, field.symbol), context);
+        record_row(form, &key, held, |state| {
             if let Some(declared) = &declared {
                 state(declared.owner.file.path.as_str());
             }

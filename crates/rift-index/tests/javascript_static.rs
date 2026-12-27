@@ -1125,10 +1125,10 @@ fn test_typescript_declaration_files_resolve_unique_extensionless_type_imports()
     let source = "import type { Direct } from './direct';
 import type { Via } from './barrel';
 import type { Preferred } from './preferred';
-import type { Ambiguous } from './ambiguous';
+import type { Beside } from './beside';
 import type { Mixed } from './mixed';
-export type Selected = Direct | Via | Preferred;
-export type Unknown = Ambiguous | Mixed;
+export type Selected = Direct | Via | Preferred | Beside;
+export type Unknown = Mixed;
 export type Shadow<Direct> = Direct;
 ";
     for (path, text) in [
@@ -1143,8 +1143,9 @@ export type Shadow<Direct> = Direct;
         ("barrel/item.d.ts", "export type Via = number;"),
         ("preferred.ts", "export type Preferred = string;"),
         ("preferred.d.ts", "export type Preferred = number;"),
-        ("ambiguous.d.ts", "export type Ambiguous = number;"),
-        ("ambiguous/index.d.ts", "export type Ambiguous = string;"),
+        // TypeScript takes the file before the index of the folder.
+        ("beside.d.ts", "export type Beside = number;"),
+        ("beside/index.d.ts", "export type Beside = string;"),
         ("mixed.ts", "export type Mixed = number;"),
         ("mixed.tsx", "export type Mixed = string;"),
         ("mixed.d.ts", "export type Mixed = boolean;"),
@@ -1169,6 +1170,7 @@ export type Shadow<Direct> = Direct;
         ("direct#Direct", "Direct", true),
         ("barrel/item#Via", "Via", true),
         ("preferred#Preferred", "Preferred", true),
+        ("beside#Beside", "Beside", true),
         ("direct", "Direct", false),
         ("barrel/index", "Via", false),
     ] {
@@ -1191,7 +1193,7 @@ export type Shadow<Direct> = Direct;
     assert!(!owned_occurrences(&index).into_iter().any(|edge| {
         (occurrence_owner(&edge).as_str().ends_with("main")
             && edge.kinds[0] == EdgeKind::Imports
-            && (["#Ambiguous", "#Mixed"]
+            && (["beside/index#Beside", "#Mixed"]
                 .iter()
                 .any(|wrong| edge.target.candidate.owner.as_str().ends_with(wrong))
                 || edge.target.source.as_ref().is_some_and(|source| matches!(source.target(), rift_protocol::identity::SourceTarget::Path(path) if path == "preferred.d.ts"))))

@@ -1550,6 +1550,211 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
     Ok(())
 }
 
+/// The rows of the search examples the pages print, in their order: the example, the columns
+/// compared, and the values of each row in those columns.
+const SEARCH_ROWS: &[(&str, &[&str], &[&str])] = &[
+    (
+        "select-symbols",
+        &["symbol", "name"],
+        &[
+            "rift://symbol/rust/example_project/config#Config | Config",
+            "rift://symbol/rust/example_project/error#ConfigError | ConfigError",
+            "rift://symbol/markdown/README.md#Example%20project | Example project",
+            "rift://symbol/toml/rust-toolchain.toml#toolchain%20%3E%20channel | channel",
+            "rift://symbol/toml/rust-toolchain.toml#toolchain%20%3E%20components | components",
+        ],
+    ),
+    (
+        "symbol-name",
+        &["symbol", "kind"],
+        &["rift://symbol/rust/example_project/config#load_config | function"],
+    ),
+    (
+        "full-text",
+        &["symbol", "name"],
+        &[
+            "rift://symbol/rust/example_project/config#load_config | load_config",
+            "rift://symbol/rust/example_project/config#load_default_config | load_default_config",
+            "rift://symbol/rust/example_project#main | main",
+        ],
+    ),
+    (
+        "regex",
+        &["path", "start", "end", "source"],
+        &["src/main.rs | 158 | 172 |     let runtime = tokio::runtime::Runtime::new()?;"],
+    ),
+    (
+        "physical-usages",
+        &["unit", "start", "end"],
+        &["rift://source?namespace=local&path=src/config.rs | 478 | 513"],
+    ),
+    (
+        "references",
+        &["caller"],
+        &["rift://symbol/rust/example_project/config#load_default_config"],
+    ),
+    (
+        "calls",
+        &["callee"],
+        &[
+            "rift://symbol/rust/core/result#Result/Err",
+            "rift://symbol/rust/core/result#Result/Ok",
+            "rift://symbol/rust/example_project/config#Config",
+        ],
+    ),
+    (
+        "transitive-references",
+        &["caller"],
+        &[
+            "rift://symbol/rust/example_project#main",
+            "rift://symbol/rust/example_project/config#load_config",
+            "rift://symbol/rust/example_project/config#load_default_config",
+        ],
+    ),
+    (
+        "changes",
+        &["symbol", "kind"],
+        &["rift://symbol/rust/example_project/config#load_config | modified"],
+    ),
+    (
+        "package-scope",
+        &["id", "registry", "name"],
+        &[
+            "rift://symbol/rust/demo#beacon | crates.io | beacon",
+            "rift://symbol/rust/demo#helper_beacon | crates.io | helper_beacon",
+        ],
+    ),
+    (
+        "pinned-package",
+        &["id", "registry", "name"],
+        &[
+            "rift://symbol/rust/docs_example#beacon |  | beacon",
+            "rift://symbol/rust/demo#beacon | crates.io | beacon",
+            "rift://symbol/rust/demo#helper_beacon | crates.io | helper_beacon",
+        ],
+    ),
+];
+
+/// Checks the rows of the search examples in both answer forms.
+fn check_search_rows(queries: &Map<String, Value>) -> TestResult {
+    for &(name, columns, expected) in SEARCH_ROWS {
+        let example = &queries[name];
+        let rows: Vec<_> = workspace_client::query::rows(&example["json"])?
+            .iter()
+            .map(|row| {
+                let cells = columns
+                    .iter()
+                    .map(|&column| row[column]["value"].as_str().unwrap_or_default());
+                cells.collect::<Vec<_>>().join(" | ")
+            })
+            .collect();
+        assert_eq!(rows, expected, "{name}: {example}");
+        // The table follows the row count, the context, an empty line, the header and a divider.
+        let text = example["text"].as_str().ok_or("search text")?;
+        let lines: Vec<_> = text.lines().skip(5).collect();
+        assert_eq!(lines.len(), expected.len(), "{name}: {text}");
+        for (line, row) in lines.iter().zip(expected) {
+            let first = row.split(" | ").next().unwrap_or_default();
+            assert!(line.contains(first), "{name}: {text}");
+        }
+    }
+    Ok(())
+}
+
+/// Checks what the map says about the example project.
+fn check_map_example(map: &Value) -> TestResult {
+    let answer = &map["json"];
+    let languages: Vec<_> = answer["languages"]
+        .as_array()
+        .ok_or("map languages")?
+        .iter()
+        .filter(|language| language["files"] != 0)
+        .map(|language| json!([language["language"], language["files"], language["symbols"]]))
+        .collect();
+    assert_eq!(
+        languages,
+        [
+            json!(["markdown", 1, 1]),
+            json!(["rust", 4, 10]),
+            json!(["toml", 2, 11])
+        ],
+        "{map}"
+    );
+    let referenced: Vec<_> = answer["hubs"]
+        .as_array()
+        .ok_or("map hubs")?
+        .iter()
+        .take(3)
+        .map(|hub| json!([hub["symbol"], hub["references"]]))
+        .collect();
+    assert_eq!(
+        referenced,
+        [
+            json!(["rift://symbol/rust/example_project/config#Config", 4]),
+            json!(["rift://symbol/rust/example_project/error#ConfigError", 4]),
+            json!(["rift://symbol/rust/example_project/error", 2])
+        ],
+        "{map}"
+    );
+    let text = map["text"].as_str().ok_or("map text")?;
+    for section in [
+        "\trust: 4 files | 10 symbols\n",
+        "directories:\n\tsrc | 4 files\n",
+        "entry points:\n\trift://symbol/rust/example_project#main\n",
+        "documentation:\n\tREADME.md\n",
+        "\ttokio (cargo) | Version requirement: ^1.53.1 | Cargo.toml\n",
+        "\trust (stdlib) | Version: 1.98.1 | rust-toolchain.toml\n",
+        "rustup component add --toolchain 1.98.1 rust-analyzer\n",
+        "rift config set languages.rust.lsp.package_manager cargo\n",
+    ] {
+        assert!(text.contains(section), "{section}: {text}");
+    }
+    Ok(())
+}
+
+/// Checks the answers whose content no other check names, so a changed answer fails the
+/// capture.
+fn check_fixed_answers(capture: &Value) -> TestResult {
+    check_map_example(&capture["map"])?;
+    let queries = capture["queries"]
+        .as_object()
+        .ok_or("docs example queries")?;
+    check_search_rows(queries)?;
+    let messages = workspace_client::query::rows(&queries["commits"]["json"])?
+        .iter()
+        .map(|row| workspace_client::query::literal(row, "message"))
+        .collect::<TestResult<Vec<_>>>()?;
+    assert_eq!(
+        messages,
+        [
+            "Add workspace configuration reader\n",
+            "Document configuration loading\n"
+        ]
+    );
+    assert_eq!(
+        queries["missing-symbol"]["json"]["symbols"][0]["closest"],
+        json!([
+            "rift://symbol/rust/docs_example#beacon",
+            "rift://symbol/rust/docs_example#data_dir"
+        ])
+    );
+    let [all, first, next] = ["full", "first", "next"].map(|page| {
+        let answer = &queries[&format!("multi-declaration-{page}")]["json"];
+        answer["symbols"][0]["sources"].clone()
+    });
+    assert_eq!(all, json!([first[0], next[0]]));
+    assert_eq!(
+        all[0]["source"],
+        "rift://source?namespace=local&path=lib.rs#33-86"
+    );
+    assert_eq!(
+        all[1]["source"],
+        "rift://source?namespace=local&path=lib.rs#104-163"
+    );
+    assert_eq!(queries["source-syntax"]["json"]["total"], 31);
+    Ok(())
+}
+
 /// Writes map worktree folders as the example project in both resource contents.
 fn normalize_map_worktrees(map: &mut Value) -> TestResult<()> {
     let mut text = map["text"].as_str().ok_or("map text")?.to_owned();
@@ -1814,32 +2019,6 @@ fn docs_checker_reports_address_and_content_failures_together() {
         failure.ends_with("1 of 2 examples failed. Run `just generate` to repeat this check."),
         "{failure}"
     );
-}
-
-#[test]
-fn docs_checker_accepts_recorded_content_and_page_uses() -> TestResult {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let capture: Value = serde_json::from_str(&fs::read_to_string(
-        root.join("docs/src/components/workspace-examples.generated.json"),
-    )?)?;
-    let used = used_examples(&root.join("docs/content"))?;
-    for (name, example) in std::iter::once(("map", &capture["map"])).chain(
-        capture["queries"]
-            .as_object()
-            .ok_or("recorded examples")?
-            .iter()
-            .map(|(name, example)| (name.as_str(), example)),
-    ) {
-        assert!(
-            check_answer_content(example).is_empty(),
-            "{name}: {example}"
-        );
-        assert!(
-            used.contains(name),
-            "docs example {name} is not used by a page"
-        );
-    }
-    Ok(())
 }
 
 #[test]
@@ -2424,6 +2603,7 @@ async fn capture_docs_examples() -> TestResult {
         .as_str()
         .ok_or("local symbol address")?;
     check_local_symbol_examples(symbol, queries)?;
+    check_fixed_answers(&capture)?;
     normalize_tree_revisions(&mut capture);
     normalize_context_worktrees(&mut capture);
     let generated = serde_json::to_string_pretty(&capture)? + "\n";

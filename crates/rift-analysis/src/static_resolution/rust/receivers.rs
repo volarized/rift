@@ -208,7 +208,7 @@ impl<'source> Namespaces<'source> {
         let mut fits = Vec::new();
         for method in methods {
             work.charge();
-            let declared = self.source_files.get(method.target.file.path.as_str())?;
+            let declared = self.source_files.naming(method.target)?;
             let header = arguments_after(declared, method.implementation.type_path, work)?;
             let fit = self.header_fit((file, &arguments), (declared, header), work)?;
             fits.push((fit, *method));
@@ -580,7 +580,7 @@ impl<'source> Namespaces<'source> {
             else {
                 return Some(site);
             };
-            let file = self.source_files.get(alias.file.path.as_str())?;
+            let file = self.source_files.naming(alias)?;
             let name = alias.symbol.name_range?;
             // Generic aliases require substitution, including unused or defaulted parameters.
             if site.0.text(site.1)?.contains('<') || arguments_after(file, name, work).is_some() {
@@ -769,9 +769,7 @@ impl<'source> Namespaces<'source> {
                 if !aliases.insert((alias.file.path.as_str(), alias.symbol.name_range)) {
                     return None;
                 }
-                if alias.file.path != file.document.path {
-                    file = self.source_files.get(alias.file.path.as_str())?;
-                }
+                file = self.source_files.naming(alias)?;
                 range = file
                     .declared_types
                     .get(&alias.symbol.name_range?)

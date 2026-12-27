@@ -45,7 +45,8 @@ use super::replay::askers::{Form, Stage};
 use super::replay::changed_rows::ChangedRows;
 use super::replay::is_rust_module;
 use super::replay::lookups::{
-    Cell, Key, Row, Table, TableName, record_declaration, record_declarations, record_module,
+    Cell, DeclarationKey, Key, Row, Table, TableName, declaration_key, record_declaration,
+    record_declarations, record_module,
 };
 use super::{Binding, File, StaticSource, Target, Work};
 use crate::analyzer::module::{CargoTargets, ManifestChanges, RustConfigurations};
@@ -152,7 +153,7 @@ pub(super) struct Namespaces<'source> {
     calls: BTreeMap<&'source str, StaticCallLookup<'source>>,
     bounds: BTreeMap<(&'source str, ByteRange), Vec<ByteRange>>,
     local_deref: Table<deref::WrapperKey<'source>, Option<deref::Implementation<'source>>>,
-    referents: Table<(&'source str, ByteRange), (Target<'source>, Target<'source>)>,
+    referents: Table<DeclarationKey<'source>, (Target<'source>, Target<'source>)>,
     /// The crate root of each crate name and each target crate key: `None` when library
     /// roots of several packages share the name.
     crate_roots: BTreeMap<String, Option<&'source str>>,
@@ -272,9 +273,6 @@ pub(super) struct PriorTables<'previous> {
     /// Only under the same manifests does a file count as one. Other features can admit
     /// other items of a file whose text differs in a body alone.
     pub(super) bodies: EditedBodies,
-    /// The files with other placements beside their own, or whose declarations the graph can
-    /// admit otherwise there. Their texts may be the same.
-    pub(super) replaced: BTreeSet<ProjectPath>,
 }
 
 #[derive(Clone, Copy)]
@@ -819,8 +817,7 @@ impl<'source> Namespaces<'source> {
         };
         let mut rows = std::mem::take(&mut self.changed_rows);
         let changed = Arc::get_mut(&mut rows).expect("no reader of the list yet");
-        self.wrapper_rows
-            .list_changes(wrappers, (earlier, self.sources()), changed);
+        self.wrapper_rows.list_changes(wrappers, changed);
         self.list_member_changes(earlier, reached, changed);
         // Every test that publishes twice asks for the rows of every file as well.
         #[cfg(test)]
@@ -1061,17 +1058,16 @@ impl<'source> Namespaces<'source> {
         declared: ReadCrate<'source>,
         callable: Target<'source>,
     ) -> Option<CallableReturn<'source>> {
-        let path = callable.file.path.as_str();
-        let name = callable.symbol.name_range?;
         if let Some(context) = self.callable_context(declared, callable) {
-            return self.context_return(path, context, name);
+            return self.context_return(callable, context);
         }
+        let path = callable.file.path.as_str();
         if let Some(module) = callable.file.placement.module()
             && self.shared_files.contains_key(&(path, module))
         {
-            return self.shared_return(path, module, name);
+            return self.shared_return(callable, module);
         }
-        self.own_return(path, name)
+        self.own_return(callable)
     }
 
     /// Reads the bounds of the type parameters, the calls and the types that reference
@@ -1196,7 +1192,7 @@ impl<'source> Namespaces<'source> {
                         })
                 {
                     self.referents
-                        .insert((path, owner.symbol.item_range), (owner, referent));
+                        .insert(declaration_key(path, owner.symbol), (owner, referent));
                 }
             }
         }
@@ -1206,7 +1202,7 @@ impl<'source> Namespaces<'source> {
     /// The nominal type a reference implementation owner refers to.
     fn referent(&self, owner: Target<'source>) -> Option<Target<'source>> {
         self.referents
-            .get(&(owner.file.path.as_str(), owner.symbol.item_range))
+            .get(&declaration_key(owner.file.path.as_str(), owner.symbol))
             .map(|(_, referent)| *referent)
     }
 
@@ -1361,10 +1357,7 @@ impl<'source> Namespaces<'source> {
         path: &[String],
     ) -> Option<(Target<'source>, ReadCrate<'source>)> {
         let read = match self.callable_context(declared, field) {
-            Some(context) => {
-                let name = field.symbol.name_range?;
-                self.context_field(field.file.path.as_str(), context, name)
-            }
+            Some(context) => self.context_field(field, context),
             None => self.own_field(path),
         }?;
         Some((read.owner, read.ended.unwrap_or(declared)))
@@ -1934,7 +1927,7 @@ impl<'source> Namespaces<'source> {
             path.push(cast.member.to_owned());
             for method in self.methods_at(&path) {
                 work.charge();
-                let declared = self.source_files.get(method.target.file.path.as_str())?;
+                let declared = self.source_files.naming(method.target)?;
                 let mut implemented = None::<receivers::Fit>;
                 for edge in declared.heritage_from(method.implementation.type_path) {
                     if !self.implements_written_trait(

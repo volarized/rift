@@ -26,7 +26,6 @@ use super::lookups::{Asked, Cell, Interned, Row, TableName, record_presence, rec
 use super::shared_map::SharedMap;
 use super::{
     ShiftedFile, StaticReplay, Succession, record_file, record_name, record_placeless_step,
-    record_step,
 };
 
 /// The chains that lead from one file to the next, in the order they are stated.
@@ -54,12 +53,6 @@ impl Chain {
 
     const fn step(self) -> Step {
         Step::Table(self.stage())
-    }
-
-    /// Whether the rows of the chain hold places of other files. Imports and bases lead to a
-    /// path and a name, and an alias to the place of a further alias.
-    const fn has_places(self) -> bool {
-        matches!(self, Self::Aliases)
     }
 }
 
@@ -119,16 +112,16 @@ pub(in crate::static_resolution) struct AliasTarget {
     pub(in crate::static_resolution) path: Box<str>,
     pub(in crate::static_resolution) qualified_name: Box<str>,
     pub(in crate::static_resolution) ordinal: usize,
-    /// The name range where the declaration can be an alias itself; `None` for a class.
-    pub(in crate::static_resolution) alias: Option<ByteRange>,
+    /// Whether the declaration can be an alias itself, which a class cannot.
+    pub(in crate::static_resolution) leads_on: bool,
 }
 
-/// One assignment of a name to a module name, by the range of the assigned name.
+/// A name the module binds once, to another name. A file has one row of a name at most, so
+/// the name finds it wherever the assignment stands.
 #[derive(Debug)]
 pub(in crate::static_resolution) struct Alias {
-    pub(in crate::static_resolution) name: ByteRange,
-    /// `None` where the chain ends without a class.
-    pub(in crate::static_resolution) target: Option<AliasTarget>,
+    pub(in crate::static_resolution) name: Box<str>,
+    pub(in crate::static_resolution) target: AliasTarget,
 }
 
 /// What one step states.
@@ -175,16 +168,11 @@ impl Row for ClassBases {
 }
 
 impl Row for Alias {
-    /// The range of a further alias is left out. A lookup goes on to it in its own file and
-    /// records that file.
     fn cells(&self, cells: &mut Vec<Cell>) {
-        let Some(target) = &self.target else {
-            cells.push(Cell::Nothing);
-            return;
-        };
+        let target = &self.target;
         (&*target.path, &*target.qualified_name).cells(cells);
         cells.push(Cell::Count(target.ordinal));
-        cells.push(Cell::Count(usize::from(target.alias.is_some())));
+        cells.push(Cell::Count(usize::from(target.leads_on)));
     }
 }
 
@@ -487,12 +475,12 @@ impl PythonTables {
         Some(bases)
     }
 
-    /// The class the module alias at `name` of the file at `path` holds, through any further
-    /// aliases. Every file on the way is recorded, since an alias is found by its position.
+    /// The class the module alias `name` of the file at `path` holds, through any further
+    /// aliases. Every name on the way is recorded, also the one without a row that ends it.
     pub(in crate::static_resolution) fn alias_class<'rows>(
         &'rows self,
         path: &'rows str,
-        name: ByteRange,
+        name: &'rows str,
     ) -> Option<&'rows AliasTarget> {
         if !self.states(Chain::Aliases) {
             return None;
@@ -500,20 +488,19 @@ impl PythonTables {
         let (mut path, mut name) = (path, name);
         let mut visited = BTreeSet::new();
         loop {
-            record_file(path);
-            let aliases = self.aliases.get(path)?;
-            let found = aliases.binary_search_by(|alias| alias.name.cmp(&name));
-            let alias = &aliases[found.ok()?];
-            record_lookup(TableName::PythonAliases, &(path, name), Some(alias));
-            let target = alias.target.as_ref()?;
-            let Some(next) = target.alias else {
+            let aliases = self.aliases.get(path).map_or(&[][..], |aliases| &**aliases);
+            let found = aliases.binary_search_by(|alias| (*alias.name).cmp(name));
+            let alias = found.ok().map(|at| &aliases[at]);
+            record_lookup(TableName::PythonAliases, &(path, name), alias);
+            let target = &alias?.target;
+            if !target.leads_on {
                 return Some(target);
-            };
+            }
             if !visited.insert((path, name)) {
                 return None;
             }
             path = &target.path;
-            name = next;
+            name = &target.qualified_name;
         }
     }
 
@@ -731,7 +718,7 @@ impl PythonTables {
                 let order = |left: &Alias, right: &Alias| left.name.cmp(&right.name);
                 differences(&before, &after, order, |before, after| {
                     if let Some(alias) = before.or(after) {
-                        let key = (&**path, alias.name);
+                        let key = (&**path, &*alias.name);
                         state(changed, TableName::PythonAliases, &key, before, after);
                     }
                 });
@@ -814,8 +801,7 @@ impl ChainRow for ClassBases {
 
 impl ChainRow for Alias {
     fn heap_bytes(&self) -> usize {
-        let target = self.target.as_ref();
-        target.map_or(0, |target| target.path.len() + target.qualified_name.len())
+        self.name.len() + self.target.path.len() + self.target.qualified_name.len()
     }
 }
 
@@ -1015,8 +1001,7 @@ impl Touched {
     /// The files whose step for `chain` can state something else: the changed ones, and
     /// those that read a changed row or something of a changed file that is not as it was.
     ///
-    /// The rows of imports and bases hold no place of another file, so what is only moved
-    /// leaves them. The row of an alias holds the place of a further alias.
+    /// No row of a chain holds a place of another file, so what is only moved leaves it.
     fn due(
         &self,
         chain: Chain,
@@ -1030,12 +1015,9 @@ impl Touched {
     ) -> Vec<ProjectPath> {
         let mut due = self.present.clone();
         if let Some(changed) = changed {
-            let alike = if chain.has_places() {
-                ReadAlike::default()
-            } else {
-                ReadAlike::python(shifted, edited)
-            };
-            let mut numbers = alike.readers(askers, self.present.iter().chain(&self.gone));
+            let alike = ReadAlike::python(shifted, edited);
+            let changed_files = self.present.iter().chain(&self.gone);
+            let mut numbers = alike.readers(None, askers, changed_files).again;
             numbers.extend(askers.of_rows(changed, |_, _| None));
             let step = chain.step();
             let readers = numbers
@@ -1147,11 +1129,7 @@ fn state_chain(
                 };
                 (stated, work.used)
             };
-            let ((stated, used), questions) = if chain.has_places() {
-                record_step(path.as_str(), &interned, run)
-            } else {
-                record_placeless_step(path.as_str(), &interned, run)
-            };
+            let ((stated, used), questions) = record_placeless_step(path.as_str(), &interned, run);
             // These steps read no declaration in the graph. One that did would not be
             // selected by a change there, so it counts as a step without a list.
             let graph = |question: &Arc<Question>| {

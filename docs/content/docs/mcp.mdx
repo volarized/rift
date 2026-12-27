@@ -575,7 +575,8 @@ errors.
 Send `resources/read` with `rift://map` to see project directories, documentation paths,
 and dependencies at the indexed revision. Languages with indexed files or symbols appear by name
 with their counts and settings. The sorted `unused, but can be configured:` list names the rest.
-Open JSON for their effective settings. The map also lists worktrees with their folders,
+Open JSON for their effective settings. The text names the 20 most referenced symbols with their
+reference counts, and JSON holds the count of every symbol. The map also lists worktrees with their folders,
 branches, context values and indexing states. Copy the context for the checkout the agent works in.
 Resources have no context argument; source resources read the main worktree unless their
 address selects another one.

@@ -97,7 +97,7 @@ async fn sync_writes_documentation_pages_while_source_preparation_is_held() -> T
         !source_indexed,
         "the source step stays held while the pages are written"
     );
-    assert_eq!(pages, 1, "the held publication holds the README page");
+    assert_eq!(pages, 1, "the held preparation read the README page");
     drop(held);
     let synced = running.await??;
     assert_eq!(synced.pages, 1, "the README is the one documentation page");

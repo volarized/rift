@@ -7,7 +7,7 @@
 //! they finish. The whole build that held the last turn keeps the lane between its batches;
 //! only a waiting whole build of higher priority takes it from it.
 //!
-//! The last batch of a whole build derives every file left, minutes on a large repository.
+//! The preparation of a server's start is one batch, minutes on a large repository.
 //! A rebuild a read waits on therefore runs beside it, in a side slot of one turn, when the
 //! lane has a second worker. It takes no turn from the whole build, so a stream of rebuilds
 //! delays no whole build. On a lane of one worker such a rebuild runs between two batches,

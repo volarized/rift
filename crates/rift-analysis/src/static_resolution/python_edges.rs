@@ -1286,7 +1286,7 @@ fn later_bindings(
 }
 
 impl File<'_> {
-    /// Whether `position` is in a part of `scope` that the enclosing scope evaluates.
+    /// Whether `position` is in a part of `scope`, a scope or a loop, that runs once outside it.
     fn python_evaluated_outside(&self, scope: ByteRange, position: u64) -> bool {
         // The parts of one scope are disjoint. Check the last one that starts by this position.
         self.python_evaluated_outside
@@ -1327,12 +1327,102 @@ impl File<'_> {
         }
     }
 
+    /// Whether the binding at `bound`, which takes effect behind a read at `position`, can run
+    /// between the check `selected` and the read. It can when a loop or a comprehension reads
+    /// again, and when the read waits in a lambda or a generator. Neither counts where the
+    /// read stands in a part of it that a check for the same class lets run.
+    fn python_runs_before(
+        &self,
+        selected: &StaticBinding,
+        bound: u64,
+        position: u64,
+        work: &mut Work,
+    ) -> bool {
+        let end = position.saturating_add(1);
+        let repeats = |range: ByteRange| {
+            range.contains(bound)
+                && !self.python_evaluated_outside(range, bound)
+                && !self.python_evaluated_outside(range, position)
+        };
+        let loops = self.python_loops.containing(position, end);
+        let expressions = self.python_expressions.containing(position, end);
+        let around = loops
+            .into_iter()
+            .flatten()
+            .filter(|range| !range.encloses(selected.name) && repeats(**range))
+            .chain(
+                expressions
+                    .into_iter()
+                    .flatten()
+                    .filter(|range| repeats(**range) || self.python_waits(**range, position)),
+            );
+        for range in around {
+            if !self.python_checks_again(selected, *range, position, work) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the read at `position` can wait in `expression` until later statements have
+    /// run. A lambda can be called at any later time. A generator is read later as well,
+    /// unless it is written as an argument, which the called function reads.
+    fn python_waits(&self, expression: ByteRange, position: u64) -> bool {
+        let Some(text) = self.text(expression) else {
+            return true;
+        };
+        if self.python_evaluated_outside(expression, position) {
+            return false;
+        }
+        text.starts_with(PythonKeyword::Lambda.as_str())
+            || (text.starts_with('(')
+                && !self.facts.calls().iter().any(|call| {
+                    call.callee_range.end <= expression.start && call.range.encloses(expression)
+                }))
+    }
+
+    /// Whether a check inside `range` lets the read at `position` run only for the name and
+    /// class of `selected`.
+    fn python_checks_again(
+        &self,
+        selected: &StaticBinding,
+        range: ByteRange,
+        position: u64,
+        work: &mut Work,
+    ) -> bool {
+        let StaticBindingKind::PythonGuard { annotation } = selected.kind else {
+            return false;
+        };
+        let Some(asked) = self.text(selected.name).zip(self.text(annotation)) else {
+            return false;
+        };
+        self.facts.class_checks().iter().any(|check| {
+            work.charge();
+            check.holds.contains(position)
+                && range.encloses(check.name)
+                && self.text(check.name).zip(self.text(check.annotation)) == Some(asked)
+        })
+    }
+
+    /// Whether the read at `position` stands in the value `binding` takes, or in the iterable
+    /// of its loop. Python evaluates both before it binds the name.
+    fn python_read_first(&self, binding: &StaticBinding, position: u64) -> bool {
+        binding.available_from > position
+            || self.target_at(binding.name).is_some_and(|target| {
+                // Only an assignment starts with the name it binds and holds a value.
+                let assignment = target.symbol.item_range;
+                assignment.start == binding.name.start && assignment.contains(position)
+            })
+    }
+
     /// Whether a name still holds at `position` what the `isinstance` check `selected` found.
     ///
     /// A binding between the two ends that when it binds the same variable. One in the scope
     /// of the read does. A comprehension, a lambda, a class body or an inner function binds a
     /// variable of its own, unless it declares the name `global` or `nonlocal`. The check
-    /// itself is of a plain name, so a write to a member of its value rebinds nothing.
+    /// itself is of a plain name, so a write to a member of its value rebinds nothing. A
+    /// binding that takes effect behind the read counts where [`Self::python_runs_before`]
+    /// finds it can run first.
     pub(super) fn python_guard_available(
         &self,
         selected: &StaticBinding,
@@ -1368,7 +1458,8 @@ impl File<'_> {
         };
         for binding in self.by_name.get(name).into_iter().flatten() {
             work.charge();
-            if binding.name.start < selected.available_from || binding.name.start >= position {
+            let bound = binding.name.start;
+            if bound < selected.available_from {
                 continue;
             }
             let rebinds = match binding.kind {
@@ -1385,7 +1476,8 @@ impl File<'_> {
                         && !self.python_evaluated_outside(binding.scope, position)
                 }
             };
-            if rebinds {
+            let is_before = bound < position && !self.python_read_first(binding, position);
+            if rebinds && (is_before || self.python_runs_before(selected, bound, position, work)) {
                 return false;
             }
         }

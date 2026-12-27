@@ -19,6 +19,7 @@ use crate::{
     WorkspaceSemantics,
 };
 
+mod aliases;
 mod names;
 
 /// A file with its new text; `None` takes it out.

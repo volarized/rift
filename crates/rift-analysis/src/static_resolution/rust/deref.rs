@@ -12,12 +12,13 @@ use super::receiver_depth::ReceiverDepth;
 use super::receivers::ArgumentSite;
 use super::references::{ReceiverOwner, callee_parameters, source_text};
 use super::{
-    CallableReturn, Cell, Namespaces, Row, SelfKind, generic_end, is_type_binding,
-    is_value_binding, record_declaration, self_kind,
+    CallableReturn, Cell, DeclarationKey, Namespaces, Row, SelfKind, declaration_key, generic_end,
+    is_type_binding, is_value_binding, record_declaration, self_kind,
 };
 use crate::static_resolution::{Binding, File, Target, Work};
 
-pub(super) type WrapperKey<'source> = (&'source str, ByteRange, bool);
+/// A wrapper with whether it dereferences mutably.
+pub(super) type WrapperKey<'source> = (DeclarationKey<'source>, bool);
 type TraitHeaders<'source> = BTreeMap<ByteRange, Option<(ByteRange, &'source str, bool)>>;
 
 pub(super) struct Implementation<'source> {
@@ -93,8 +94,7 @@ impl<'source> Namespaces<'source> {
             self.deref_implementation(file, implementation, target, *trait_range, name, work);
         self.local_deref
             .entry((
-                file.document.path.as_str(),
-                wrapper.symbol.item_range,
+                declaration_key(file.document.path.as_str(), wrapper.symbol),
                 *mutable,
             ))
             .and_modify(|entry| *entry = None)
@@ -172,8 +172,8 @@ impl<'source> Namespaces<'source> {
         depth: ReceiverDepth<'_, 'source>,
     ) -> Option<Target<'source>> {
         let depth = depth.deeper();
-        let key = (wrapper.file.path.as_str(), wrapper.symbol.item_range);
-        let selected = self.local_deref.get(&(key.0, key.1, false))?.as_ref()?;
+        let key = declaration_key(wrapper.file.path.as_str(), wrapper.symbol);
+        let selected = self.local_deref.get(&(key, false))?.as_ref()?;
         let mut path = self.key_path(wrapper)?;
         let crate_name = self.module(file, receiver.start, work)?.first()?;
         let origin = file.document.placement.origin();
@@ -234,7 +234,7 @@ impl<'source> Namespaces<'source> {
             SelfKind::Shared => Some(method),
             SelfKind::Unique => self
                 .local_deref
-                .get(&(key.0, key.1, true))?
+                .get(&(key, true))?
                 .as_ref()
                 .filter(|mutable| {
                     equal_parameters(mutable.application, selected.application)

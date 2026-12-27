@@ -2058,6 +2058,7 @@ mod status_terminal_tests {
                 command: ServerCommand::Start {
                     foreground: false,
                     auth: AuthMode::Token,
+                    replacement: false,
                 },
             },
         ] {

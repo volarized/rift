@@ -26,7 +26,7 @@ impl<'source> Index<'source> {
                 return None;
             }
             let owner = self.javascript_declared_type(file, asserted, work)?;
-            let source = self.files.get(owner.file.path.as_str())?;
+            let source = self.files.of(owner)?;
             let declarations = source.named(owner.symbol.qualified_name.as_str());
             if declarations.len() != 1 {
                 return None;

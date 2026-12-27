@@ -31,14 +31,18 @@ The configuration allows you to describe settings read at different points:
 
 | Tables | When changes apply |
 | --- | --- |
-| `[server]`, `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
+| `[server]` keys `workspaces`, `worker_queue_timeout`, `idle_timeout`, `readiness_timeout`, `validation_interval`, `version_control_timeout` | At once in the running server |
+| `[server]` keys `num_workers`, `port`, `port_range`; `[logs]`, `[providers.history]` | On server start; `rift config set` restarts a running server |
 | `[search]` keys `pool_slots`, `busy_timeout`, `journal_size_limit`, `pattern_compiled_size`; `[search.lexical]`, `[search.ranking]` | On server start; the index database and search tier keep these settings while running |
 | `[projects]`, and the names and `root` folders in `[profiles]` | When `rift mcp` starts; reconnect each agent's MCP client |
 | `[telemetry]` and user-scope settings | Before each request |
 | Other workspace tables, and the other settings of an existing profile | On later requests after validation; indexing changes rebuild the index |
 
-Only `rift.toml` at the main worktree's root controls repository server restarts, including
-uncommitted edits. A change to a startup setting there restarts the server.
+Only `rift.toml` at the main worktree's root controls the repository server's `[server]` table
+and its restarts, including uncommitted edits. A change to the value of a startup setting there
+restarts the server. After you raise `readiness_timeout` or `worker_queue_timeout`, reconnect each
+agent's MCP client: `rift mcp` waits for an answer as long as these keys allowed when it started. While the file is invalid, the running server keeps its settings and
+records the cause in `rift server logs`.
 A linked worktree's file does not control restarts. Its own `[providers.history]` applies to that
 worktree; run `rift server restart` after changing it.
 
@@ -120,7 +124,8 @@ readiness_timeout = "10s"
   The two keys exclude each other.
 
 The worker pool exists before the first request, so the server sizes it once at startup.
-A change to this table applies through the restart described under [Applying changes](#applying-changes).
+A change to `num_workers`, `port` or `port_range` applies through the restart described under
+[Applying changes](#applying-changes). The running server applies the other keys of this table.
 
 <VersionBadge version="v0.0.47" />
 
@@ -148,7 +153,8 @@ workspaces = 16
   The main worktree counts toward the limit and stays indexed. The server indexes the newest
   linked worktrees in the background, one at a time. When every place is
   taken, a newer or requested worktree takes the place of the oldest linked one with no read in
-  progress. A request is refused only while every other place has a read in progress. Concurrent admission waits within `worker_queue_timeout` for an available worker.
+  progress. A raised limit applies at once; a lowered one applies when the next worktree needs a
+  place. A request is refused only while every other place has a read in progress. Concurrent admission waits within `worker_queue_timeout` for an available worker.
 
 The server holds main's base index once per repository, and one database pool serves main and
 its worktrees. For worktrees with 10 to 50 changed files, the measured case used 20 changed Rust
@@ -163,9 +169,8 @@ prepares the shared base. These are CPU measurements under machine load, not wal
 The server of a Git repository accepts its `[server]` table from the main worktree, including
 environment overrides, and serves every worktree under it. A `[server]` table in a linked
 worktree does not apply, and the server logs a warning when it differs. A repository without a
-main worktree takes the table from the worktree that starts the server. While the main worktree's
-`rift.toml` is invalid, the server runs under the default table. A running server keeps its
-startup settings until restart.
+main worktree takes the table from the worktree that starts the server. A server that starts
+while the main worktree's `rift.toml` is invalid runs under the default table.
 
 A worktree becomes newer when it is created, its `HEAD` moves, or a read or sync names it.
 When the limit is reached, the oldest indexed linked worktree leaves the index; its stored

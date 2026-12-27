@@ -26,12 +26,25 @@ enum TypingName {
     TypeChecking,
 }
 
+/// What decides the overload state of a function outside its own statement: the typing names
+/// the file imports, and which of them and of the names Python gives every file it hides. A
+/// state names the import it was read from, so its place follows from the state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverloadNames {
+    imports: BTreeMap<String, TypingName>,
+    shadowed: BTreeSet<String>,
+    unknown: bool,
+    writes_guard: bool,
+}
+
 /// Bounded import bindings from the existing Python parse.
 #[derive(Debug, Default)]
 pub(super) struct OverloadContext {
     imports: BTreeMap<String, TypingImport>,
     shadowed: BTreeSet<String>,
     unknown: bool,
+    /// Whether the file assigns a member named `TYPE_CHECKING`.
+    writes_guard: bool,
     stub_signatures: BTreeSet<ByteRange>,
     guarded_members: BTreeMap<ByteRange, (ByteRange, PythonOverload)>,
 }
@@ -52,7 +65,6 @@ impl OverloadContext {
         }
         let mut work = vec![(root, 0_usize)];
         let mut guarded = Vec::new();
-        let mut writes_guard = false;
         while let Some((syntax_element, depth)) = work.pop() {
             if depth > limits.syntax_depth_max() {
                 context.unknown = true;
@@ -62,7 +74,7 @@ impl OverloadContext {
                 id if id == kinds.assignment || id == kinds.augmented_assignment => {
                     if let Some(left) = syntax_element.child_by_field_name("left") {
                         context.shadow(left, source);
-                        writes_guard |= left
+                        context.writes_guard |= left
                             .child_by_field_id(python_kinds().attribute_name.get())
                             .is_some_and(|name| {
                                 source
@@ -106,7 +118,7 @@ impl OverloadContext {
                     .map(|child| (child, depth.saturating_add(1))),
             );
         }
-        if !context.unknown && !writes_guard {
+        if !context.unknown && !context.writes_guard {
             for (function, suite, condition) in guarded {
                 if context.type_checking(condition, source) {
                     let state = context.decorated_state(function, wrapper(function), source)?;
@@ -119,16 +131,39 @@ impl OverloadContext {
         Ok(context)
     }
 
+    pub(super) fn names(&self) -> OverloadNames {
+        let imports = self.imports.iter();
+        OverloadNames {
+            imports: imports
+                .map(|(name, import)| (name.clone(), import.name))
+                .collect(),
+            // An import that hides none of the names a state asks for decides no state.
+            shadowed: self
+                .shadowed
+                .iter()
+                .filter(|name| self.decides(name))
+                .cloned()
+                .collect(),
+            unknown: self.unknown,
+            writes_guard: self.writes_guard,
+        }
+    }
+
     fn shadow(&mut self, syntax_element: Node<'_>, source: &str) {
         if let Some(name) = source.get(syntax_element.byte_range())
-            && (self.imports.contains_key(name)
-                || matches!(
-                    PythonName::parse(name),
-                    Some(PythonName::Classmethod | PythonName::Staticmethod)
-                ))
+            && self.decides(name)
         {
             self.shadowed.insert(name.to_owned());
         }
+    }
+
+    /// Whether a state depends on what `name` is bound to.
+    fn decides(&self, name: &str) -> bool {
+        self.imports.contains_key(name)
+            || matches!(
+                PythonName::parse(name),
+                Some(PythonName::Classmethod | PythonName::Staticmethod)
+            )
     }
 
     fn shadow_import(&mut self, statement: Node<'_>, source: &str) {

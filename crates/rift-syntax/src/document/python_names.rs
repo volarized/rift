@@ -294,6 +294,16 @@ impl<'facts> Compared<'facts> {
             |(name, _)| *name,
             |old, new| moves.same(old.0, new.0) && moves.placed(old.1, new.1),
         );
+        let class_checks = apart(
+            sides.map(|side| side.facts.class_checks()),
+            |check| check.name,
+            |old, new| moves.class_check(old, new),
+        );
+        for (side, checks) in sides.into_iter().zip(class_checks) {
+            for check in checks {
+                self.touched.add(side.text(check.name));
+            }
+        }
         let bases = apart(
             sides.map(|side| side.facts.heritage_edges()),
             |edge| edge.target,

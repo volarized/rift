@@ -358,6 +358,8 @@ impl RiftMcp {
                         cached: false,
                         submodule: None,
                     },
+                    // The searches of the query read the same snapshot.
+                    rift_index::SnapshotDocumentation::Collected,
                 )
                 .await?;
             resolved.published = Arc::new(resolved.published.at_reads(reads));

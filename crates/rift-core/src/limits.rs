@@ -56,6 +56,12 @@ impl LoopBudget {
         Ok(())
     }
 
+    /// Returns consumed body executions.
+    #[must_use]
+    pub const fn consumed(self) -> usize {
+        self.limit - self.remaining
+    }
+
     /// Returns unconsumed body executions.
     #[must_use]
     pub const fn remaining(self) -> usize {

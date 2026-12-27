@@ -1825,7 +1825,7 @@ fn resolution_with_contents(
         &package_sources,
         &context,
         &[],
-        ExactPackageLimits::new(32, 32_768),
+        ExactPackageLimits::new(32, 262_144),
     )
     .expect("fixture namespace");
     let mut namespaces = prepare_context(&input, &selected);
@@ -4267,6 +4267,42 @@ fn captured_static_replay_restores_checked_rows_after_restart() {
         replay.restored, 1,
         "a valid row cannot move to a different file"
     );
+}
+
+/// A stored pass is taken over however many declarations it names.
+#[test]
+fn a_pass_over_a_large_file_is_restored_after_a_restart() {
+    use std::fmt::Write as _;
+
+    const PARTS: usize = 4_200;
+    let mut large = String::new();
+    for part in 0..PARTS {
+        writeln!(large, "function part{part}() {{}}").expect("a declaration");
+    }
+    large.push_str("export function run() {\n");
+    for part in 0..PARTS {
+        writeln!(large, "part{part}();").expect("a call");
+    }
+    large.push_str("}\n");
+    let sources = [
+        ("large.ts", large.as_str()),
+        (
+            "other.ts",
+            "function own() {} export function other() { own(); }",
+        ),
+    ];
+    let parsed = parse_sources(&sources);
+    let initial = resolve_replayed(&sources, &parsed, None);
+    assert_eq!(calls(&initial, "large.ts").count(), PARTS);
+    let replay = initial.replay.as_deref().expect("initial replay");
+    let stored = parsed.iter().map(|(path, _, _)| {
+        let artifact = replay.encode_path(path, None).expect("a stored pass");
+        (path.clone(), artifact)
+    });
+    let stored = stored.collect();
+    let lookups = std::sync::atomic::AtomicUsize::new(0);
+    let (_, restored) = resolve_artifact_fixture(&sources, &parsed, None, &stored, &lookups);
+    assert_eq!(restored.restored, sources.len());
 }
 
 fn resolve_artifact_fixture(

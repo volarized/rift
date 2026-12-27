@@ -619,7 +619,7 @@ impl<'source> Forwarding<'_, '_, 'source> {
         if let Some(module) = self.module(binding) {
             if binding.kind == SyntaxExportKind::All {
                 let imported = resolver.imported(file, module, work)?;
-                let names = resolver.names(imported, work)?;
+                let names = resolver.names(imported, None, work)?;
                 let default = commonjs.then_some(DEFAULT_NAME);
                 return Some(names.written.iter().copied().chain(default).collect());
             }

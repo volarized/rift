@@ -64,6 +64,7 @@ use crate::metrics::{
 use crate::output::{Json, ToolFailure};
 use crate::parameters::{ParameterFailure, Parameters, SymbolExamples};
 use crate::resource;
+use crate::server_settings::ServerSettings;
 use crate::storage::WorkspaceStorage;
 use crate::validation::{
     ConfigurationFingerprint, ConfigurationState, INDEX_CAPTURE_ATTEMPTS_MAX, IndexState,
@@ -1128,11 +1129,57 @@ tokio::task_local! {
     static SOURCE_STATE: Arc<tokio::sync::Mutex<Option<HeldSourceState>>>;
 }
 
-/// A snapshot of committed source with the checkout and the state it was built from.
+/// The snapshot of committed source an answer reads, with the checkout and the state the
+/// answer names.
 struct HeldSourceState {
     root: PathBuf,
     selection: rift_server::SourceStateSelection,
-    reads: Arc<ReadService>,
+    snapshot: Arc<CommitSnapshot>,
+}
+
+/// A snapshot of one commit, built by the first answer that reads it.
+struct CommitSnapshot {
+    /// The state, its revision named by the commit.
+    selection: rift_server::SourceStateSelection,
+    /// The publication whose configuration and ignore rules the snapshot was built under.
+    epoch: u64,
+    configuration: ConfigurationFingerprint,
+    /// The documentation the snapshot holds: a search asks for it, and a read of symbols,
+    /// edges or flows for none.
+    documentation: rift_index::SnapshotDocumentation,
+    reads: tokio::sync::OnceCell<Arc<ReadService>>,
+}
+
+/// The snapshots of commits that answers in progress read. Each goes with the last answer
+/// that holds it, so there are never more than such answers.
+#[derive(Debug, Default)]
+struct CommitSnapshots(std::sync::Mutex<Vec<std::sync::Weak<CommitSnapshot>>>);
+
+impl CommitSnapshots {
+    /// The snapshot of the state `wanted` names that an answer in progress holds, else
+    /// `wanted` itself, held for the answers to come.
+    fn shared(&self, wanted: CommitSnapshot) -> Arc<CommitSnapshot> {
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.retain(|snapshot| snapshot.strong_count() > 0);
+        if let Some(snapshot) = held
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|held| {
+                held.selection == wanted.selection
+                    && held.epoch == wanted.epoch
+                    && held.configuration == wanted.configuration
+                    && held.documentation.serves(wanted.documentation)
+            })
+        {
+            return snapshot;
+        }
+        let snapshot = Arc::new(wanted);
+        held.push(Arc::downgrade(&snapshot));
+        snapshot
+    }
 }
 
 /// Runs `answer` so that its reads of one commit share one snapshot, which goes with it.
@@ -1495,6 +1542,7 @@ pub struct RiftMcp {
     forced_capture: ForcedCapture,
     tool_router: ToolRouter<Self>,
     local_views: Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>,
+    commit_snapshots: Arc<CommitSnapshots>,
     candidate_responses: Arc<candidates::CandidateResponses>,
     /// The index supervisor's parts while no request has needed the index yet.
     deferred_supervisor: Arc<DeferredSupervisor>,
@@ -2008,6 +2056,7 @@ impl RiftMcp {
             forced_capture: ForcedCapture::default(),
             tool_router: Self::tool_router(),
             local_views,
+            commit_snapshots: Arc::default(),
             candidate_responses: Arc::default(),
             deferred_supervisor: Arc::default(),
             streams,
@@ -2176,6 +2225,22 @@ impl RiftMcp {
         IndexSupervisor {
             validation: Arc::clone(&self.validation),
         }
+    }
+
+    /// Fires `moved` each time the file watcher reports the workspace's `rift.toml`.
+    pub(crate) fn report_configuration_edits(&self, moved: Arc<tokio::sync::Notify>) {
+        self.validation.feed_configuration_edits(moved);
+    }
+
+    /// Runs the workspace under `settings`: its background work and its requests follow them
+    /// as the server takes values over.
+    pub(crate) fn follow_server_settings(&self, settings: ServerSettings) {
+        self.validation.feed_server_settings(settings);
+    }
+
+    /// The lanes the server's blocking work runs on.
+    pub(crate) fn worker_lanes(&self) -> WorkerLanes {
+        self.lanes.clone()
     }
 
     /// The `[server]` table from the currently published acceptance, or the
@@ -2493,7 +2558,8 @@ impl RiftMcp {
         };
         // The search index only ever holds the current tree, so a revision-addressed
         // search never consults it.
-        self.read_at(Some(git), move |reads| {
+        let documentation = rift_index::SnapshotDocumentation::Collected;
+        self.read_at((Some(git), documentation), move |reads| {
             reads.search(&params, &StoreAnswer::identifier_only())
         })
         .await
@@ -3439,10 +3505,14 @@ impl RiftMcp {
     ///
     /// A revision snapshot is built per request from the workspace's git
     /// objects, under the same `[source]` policy and bounds as the current
-    /// one; `[providers.history] enabled = false` refuses it.
+    /// one; `[providers.history] enabled = false` refuses it. It holds the documentation
+    /// `documentation` names.
     async fn read_at<Answer>(
         &self,
-        git: Option<rift_protocol::read::RevisionId>,
+        (git, documentation): (
+            Option<rift_protocol::read::RevisionId>,
+            rift_index::SnapshotDocumentation,
+        ),
         operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
     ) -> Result<Json<Answer>, ToolFailure>
     where
@@ -3464,13 +3534,14 @@ impl RiftMcp {
             cached: false,
             submodule: None,
         };
-        self.source_state_read(&resolved, selection, operation)
+        self.source_state_read(&resolved, (selection, documentation), operation)
             .await
     }
 
     /// Runs one read against the Git state a local source address selects - a commit,
     /// the index, or a submodule's child commit - built per request from Git objects
-    /// under the same `[source]` policy and bounds as the current tree.
+    /// under the same `[source]` policy and bounds as the current tree, and without
+    /// documentation.
     async fn read_in_source_state<Answer>(
         &self,
         selection: rift_server::SourceStateSelection,
@@ -3483,20 +3554,26 @@ impl RiftMcp {
         let resolved = self
             .published_workspace(wire::ErrorPhase::Read, deadline, StoreRead::Unread)
             .await?;
-        self.source_state_read(&resolved, selection, operation)
+        let documentation = rift_index::SnapshotDocumentation::LeftOut;
+        self.source_state_read(&resolved, (selection, documentation), operation)
             .await
     }
 
     async fn source_state_read<Answer>(
         &self,
         resolved: &ResolvedWorkspace,
-        selection: rift_server::SourceStateSelection,
+        (selection, documentation): (
+            rift_server::SourceStateSelection,
+            rift_index::SnapshotDocumentation,
+        ),
         operation: impl FnOnce(&ReadService) -> Result<Answer, RiftError> + Send + 'static,
     ) -> Result<Json<Answer>, ToolFailure>
     where
         Answer: ReadAnswer + Send + 'static,
     {
-        let reads = self.source_state_snapshot(resolved, selection).await?;
+        let reads = self
+            .source_state_snapshot(resolved, selection, documentation)
+            .await?;
         self.lanes
             .read
             .run("revision workspace read", move || operation(&reads))
@@ -3505,38 +3582,106 @@ impl RiftMcp {
             .map_err(candidates::read_failure)
     }
 
-    /// The snapshot of the Git state `selection` names: the one the answer in progress holds,
-    /// else one built now. An answer holds one snapshot at a time, because a request can name
-    /// many commits.
+    /// The snapshot of the Git state `selection` names: the one this answer holds, else for
+    /// a commit the one another answer holds, else one built now. An answer holds one
+    /// snapshot at a time, because a request can name many commits. The snapshot holds at
+    /// least the documentation asked for.
     async fn source_state_snapshot(
         &self,
         resolved: &ResolvedWorkspace,
         selection: rift_server::SourceStateSelection,
+        documentation: rift_index::SnapshotDocumentation,
     ) -> Result<Arc<ReadService>, ToolFailure> {
         let Ok(answer) = SOURCE_STATE.try_with(Arc::clone) else {
-            return self.build_source_state(resolved, selection).await;
+            let snapshot = self
+                .commit_snapshot(resolved, selection, documentation)
+                .await?;
+            return self.snapshot_reads(resolved, &snapshot).await;
         };
         let mut held = answer.lock().await;
-        if let Some(state) = held
-            .as_ref()
-            .filter(|state| state.root == self.root && state.selection == selection)
-        {
-            return Ok(Arc::clone(&state.reads));
+        if let Some(state) = held.as_ref().filter(|state| {
+            state.root == self.root
+                && state.selection == selection
+                && state.snapshot.documentation.serves(documentation)
+        }) {
+            return self.snapshot_reads(resolved, &state.snapshot).await;
         }
+        // The state held may be the same commit under another name, so it goes after the search.
+        let snapshot = self
+            .commit_snapshot(resolved, selection.clone(), documentation)
+            .await?;
         *held = None;
-        let reads = self.build_source_state(resolved, selection.clone()).await?;
+        let reads = self.snapshot_reads(resolved, &snapshot).await?;
         *held = Some(HeldSourceState {
             root: self.root.clone(),
             selection,
-            reads: Arc::clone(&reads),
+            snapshot,
         });
         Ok(reads)
+    }
+
+    /// The snapshot to read `selection` from, built or not. Only a commit is shared with
+    /// other answers: the index and a child checkout move without a publication.
+    async fn commit_snapshot(
+        &self,
+        resolved: &ResolvedWorkspace,
+        mut selection: rift_server::SourceStateSelection,
+        documentation: rift_index::SnapshotDocumentation,
+    ) -> Result<Arc<CommitSnapshot>, ToolFailure> {
+        let commit = if let Some(revision) = selection.revision.take() {
+            let RevisionRead { root, .. } = self.revision_read(&resolved.published)?;
+            let commit = self
+                .lanes
+                .read
+                .run("revision resolution", move || {
+                    ReadService::commit_of(&root, &revision)
+                })
+                .await
+                .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+            Some(commit)
+        } else {
+            None
+        };
+        let shared = commit.is_some();
+        selection.revision = commit;
+        let snapshot = CommitSnapshot {
+            selection,
+            epoch: resolved.published.epoch,
+            configuration: resolved.published.configuration.fingerprint.clone(),
+            documentation,
+            reads: tokio::sync::OnceCell::new(),
+        };
+        Ok(if shared {
+            self.commit_snapshots.shared(snapshot)
+        } else {
+            Arc::new(snapshot)
+        })
+    }
+
+    /// The reads of `snapshot`, built by the first answer that asks for them.
+    async fn snapshot_reads(
+        &self,
+        resolved: &ResolvedWorkspace,
+        snapshot: &CommitSnapshot,
+    ) -> Result<Arc<ReadService>, ToolFailure> {
+        snapshot
+            .reads
+            .get_or_try_init(|| {
+                self.build_source_state(
+                    resolved,
+                    snapshot.selection.clone(),
+                    snapshot.documentation,
+                )
+            })
+            .await
+            .map(Arc::clone)
     }
 
     async fn build_source_state(
         &self,
         resolved: &ResolvedWorkspace,
         selection: rift_server::SourceStateSelection,
+        documentation: rift_index::SnapshotDocumentation,
     ) -> Result<Arc<ReadService>, ToolFailure> {
         #[cfg(test)]
         SOURCE_STATE_BUILDS.set(SOURCE_STATE_BUILDS.get() + 1);
@@ -3550,6 +3695,7 @@ impl RiftMcp {
         } = self.revision_read(&resolved.published)?;
         let stored = self.history.as_ref().map(|lane| lane.stored().clone());
         let cache = self.lanes.content_cache();
+        let views = Arc::clone(&self.local_views);
         self.lanes
             .read
             .run("revision workspace read", move || {
@@ -3560,12 +3706,16 @@ impl RiftMcp {
                     &visibility,
                     (&text_inclusion, &languages),
                     history,
-                    cache,
+                    (cache, documentation),
                 )?;
                 if let Some(stored) = &stored {
                     reads.attach_history_store(stored);
                 }
-                Ok(Arc::new(reads))
+                let reads = Arc::new(reads);
+                if let Some(views) = views.get() {
+                    views.charge_source_state(&reads);
+                }
+                Ok(reads)
             })
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
@@ -4095,11 +4245,15 @@ impl RiftMcp {
             .unwrap_or_else(|_elapsed| Err(deadline_failure(operation)))
     }
 
-    /// The `[server] readiness_timeout` this request's waits are bounded by,
-    /// read from whatever configuration is currently published - stale or
+    /// The `[server] readiness_timeout` this request's waits are bounded by: the one in force
+    /// of the server that holds the workspace. A workspace no server holds yet reads it from
+    /// whatever configuration is currently published - stale or
     /// not, since a deadline this call needs before validation can even
     /// begin cannot itself wait on that validation.
-    async fn readiness_timeout(&self) -> Duration {
+    pub(crate) async fn readiness_timeout(&self) -> Duration {
+        if let Some(settings) = self.validation.server_settings() {
+            return settings.readiness_timeout();
+        }
         rift_tracing::debug!(
             component = "index",
             operation = "index.readiness",
@@ -4137,8 +4291,8 @@ impl RiftMcp {
     /// publication whose rebuild failed returns that failure for Git workspaces. In an
     /// unversioned workspace it serves the previous publication with a warning. The next
     /// filesystem event retries the rebuild in either case. A failed startup
-    /// preparation cannot answer the whole workspace from its empty or partial publication,
-    /// so the read returns the recorded failure.
+    /// preparation cannot answer the whole workspace from its empty publication, so the read
+    /// returns the recorded failure.
     ///
     /// The first is the filesystem epoch, which counts observations rather than content.
     /// [`IndexValidation::observe_locked`] increments it for every classified event, and
@@ -4577,8 +4731,8 @@ impl RiftMcp {
         .await
     }
 
-    /// Validates only the selected paths represented by this immutable partial publication.
-    /// A later batch cannot expand the scope while this request holds the earlier answer.
+    /// Captures the tree beside the publication of a preparation, which holds no file: the
+    /// capture names none of the files the preparation still reads.
     async fn capture_prepared_tree(
         &self,
         current: &Arc<PublishedWorkspace>,
@@ -4837,7 +4991,11 @@ impl RiftMcp {
         };
         map.worktrees = map_worktree_rows(worktrees, stored, &indexed);
         if !map.worktrees.is_empty() {
-            map.worktree_limit = u32::try_from(self.server_configuration().await.workspaces).ok();
+            let server = match self.validation.server_settings() {
+                Some(settings) => settings.current(),
+                None => self.server_configuration().await,
+            };
+            map.worktree_limit = u32::try_from(server.workspaces).ok();
         }
         if !map.languages.iter().any(|language| language.lsp.is_some()) {
             return resource::map_answer(uri, &map);
@@ -6443,111 +6601,6 @@ done
         Ok(())
     }
 
-    async fn publish_first_matching_source_for_preparation(
-        context: &crate::validation::IndexSupervisorContext,
-    ) -> TestResult {
-        let current = Arc::clone(&context.published.read().await.current);
-        let (mut partial, mut preparation) = crate::validation::empty_workspace_preparation(
-            &context.root,
-            context.limits,
-            current.configuration.clone(),
-            current.epoch,
-            &context.lanes.content_cache(),
-        )?;
-        preparation.discover(&current.configuration.source_visibility(), &|| false)?;
-        let index = preparation.advance_to(2, &|| false)?;
-        let (source_paths, other_paths) = preparation.prepared_path_classes()?;
-        assert_eq!(
-            source_paths,
-            [
-                CoreProjectPath::new("rift.toml")?,
-                CoreProjectPath::new("src/lib.rs")?,
-            ]
-        );
-        assert!(other_paths.is_empty());
-        assert_eq!(preparation.prepared(), 2);
-        assert_eq!(preparation.total(), Some(3));
-        let reads = rift_server::ReadService::from_prepared_index(
-            index,
-            current.source_policy.as_ref().map(Arc::clone),
-            Arc::new(rift_dependency::DependencyContext::default()),
-            current.configuration.history_configuration(),
-            current.configuration.dependencies_configuration(),
-        );
-        let mut progress = current
-            .preparation
-            .clone()
-            .ok_or("discovery retains preparation")?;
-        progress.prepared = preparation.prepared();
-        progress.source_paths = Arc::new(source_paths);
-        progress.other_paths = Arc::new(other_paths);
-        let publication = Arc::get_mut(&mut partial).ok_or("fixture owns partial publication")?;
-        publication.revision = *reads.workspace_revision();
-        publication.reads = Arc::new(reads);
-        publication.source_policy = current.source_policy.as_ref().map(Arc::clone);
-        publication.preparation = Some(progress);
-        publication.map = Arc::default();
-        context.published.write().await.current = partial;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_partial_preparation_fails_reads_until_every_matching_file_is_prepared() -> TestResult
-    {
-        let (directory, assembled) = starting_fixture().await?;
-        fs::write(directory.path().join("src/more.rs"), "pub fn beacon() {}\n")?;
-        crate::validation::discover_initial_workspace(&assembled.context)
-            .await?
-            .ok_or("initial discovery was cancelled")?;
-        // Issue #491: TOML configuration is a selected source before either Rust file.
-        publish_first_matching_source_for_preparation(&assembled.context).await?;
-        let server = assembled.server.clone();
-        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-        let serving = tokio::spawn(async move {
-            let service = server
-                .serve(server_transport)
-                .await
-                .expect("server initializes");
-            service.waiting().await.expect("server stops")
-        });
-        let client = ().serve(client_transport).await?;
-        let request =
-            CallToolRequestParams::new("search_retrieval").with_arguments(arguments(&json!({
-                "pattern": "beacon", "target": "symbol", "scope": "local", "include": {"source": true}
-            }))?);
-        assert_indexing_failure(&client.call_tool(request.clone()).await?);
-        assembled.context.validation.observe_whole_workspace()?;
-        let pending = assembled.context.validation.take_pending();
-        assert_eq!(
-            rebuild_workspace(&assembled.context, pending, workspace_capture()).await?,
-            RebuildOutcome::Published
-        );
-        let answer = client.call_tool(request).await?;
-        let complete: SearchResult = serde_json::from_value(
-            answer
-                .structured_content
-                .ok_or("structured complete symbol answer")?,
-        )?;
-        let mut paths: Vec<_> = complete
-            .results
-            .iter()
-            .filter_map(|hit| hit.path.as_ref())
-            .map(|path| path.0.as_str())
-            .collect();
-        paths.sort_unstable();
-        assert_eq!(paths, ["src/lib.rs", "src/more.rs"]);
-        assert!(
-            complete
-                .results
-                .iter()
-                .all(|hit| hit.source.as_deref() == Some("pub fn beacon() {}"))
-        );
-        assert_ne!(complete.results[0].path, complete.results[1].path);
-        client.cancel().await?;
-        serving.await?;
-        Ok(())
-    }
-
     #[test]
     fn package_and_runtime_symbols_are_release_symbols_and_project_symbols_are_not() {
         for (id, _released) in [
@@ -6748,10 +6801,11 @@ done
             rift_protocol::error::RetryDirective::SameRequest
         );
         let partial = Arc::clone(&assembled.server.published.read().await.current);
+        assert!(partial.preparation.is_some());
         assert_eq!(
-            partial.preparation.as_ref().map(|state| state.prepared),
-            Some(512),
-            "the first checkpoint remains published after the second batch fails"
+            partial.reads.workspace_index().file_count(),
+            0,
+            "a build that fails publishes no part of the files"
         );
 
         fs::write(&changed_file, "pub fn marker_0512() {}\n")?;
@@ -7377,7 +7431,7 @@ done
         super::hermetic_workspace(directory.path(), configured)?;
         let server =
             RiftMcp::build_settled(directory.path(), WorkspaceIndexLimits::default()).await?;
-        assert_eq!(server.lanes.read.queue_timeout_ms, 1_250);
+        assert_eq!(server.lanes.read.queue_timeout_ms(), 1_250);
         // Work of the new server may hold the permits; how long is not the claim here.
         let held = tokio::time::timeout(
             Duration::from_secs(30),
@@ -7395,7 +7449,7 @@ done
         let (_directory, server) = fixture().await?;
         let default_table = rift_protocol::configuration::ServerConfiguration::default();
         assert_eq!(
-            server.lanes.read.queue_timeout_ms,
+            server.lanes.read.queue_timeout_ms(),
             default_table.worker_queue_timeout.milliseconds()
         );
         assert_eq!(

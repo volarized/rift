@@ -80,7 +80,8 @@ impl FileSteps {
     }
 
     /// Runs `step` for each file of `due`, and gives the results in the same order. With
-    /// `capture` each comes with the list of what the step read, unless it read too much.
+    /// `capture` each comes with the list of what the step read, unless it went through all
+    /// files.
     pub(super) fn run<R: Send>(
         &self,
         due: &[ProjectPath],

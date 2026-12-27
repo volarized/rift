@@ -12,6 +12,7 @@ use crate::{
 
 use crate::source::tests::captured_source;
 
+mod module_names;
 mod python_replay;
 mod rust_imports;
 mod rust_member_types;
@@ -167,7 +168,7 @@ fn project_following(
         &sources,
         &metadata,
         &[],
-        ExactPackageLimits::new(64, 65_536),
+        ExactPackageLimits::new(64, 262_144),
     )
     .expect("captured context")
     .with_module_preparation_of(followed.prepared)
@@ -926,6 +927,67 @@ fn normal_captured_edit_shares_unchanged_primary_rows_and_keeps_usages_current()
         after.static_usages(target).collect::<Vec<_>>(),
         cold.static_usages(target).collect::<Vec<_>>(),
     );
+}
+
+/// The pass over a bundle names thousands of its own declarations. It is kept like any other
+/// while nothing it read changes, and runs again when a declaration it names comes, goes or
+/// gets another name.
+#[test]
+fn a_pass_over_a_large_file_is_kept_until_something_it_read_changes() {
+    use std::fmt::Write as _;
+
+    const PARTS: usize = 4_200;
+    let bundle = |called: usize| {
+        let mut text = String::from("import { leaf } from './leaf.mjs';\n");
+        for part in 0..PARTS {
+            writeln!(text, "function part{part}() {{}}").expect("a declaration");
+        }
+        text.push_str("export function run() {\nleaf();\n");
+        for part in 0..called {
+            writeln!(text, "part{part}();").expect("a call");
+        }
+        text.push_str("}\n");
+        local_file("bundle.mjs", &text)
+    };
+    let (large, shorter) = (bundle(PARTS), bundle(PARTS - 1));
+    let leaf = local_file("leaf.mjs", "export function leaf() {}\n");
+    let moved = local_file("leaf.mjs", "\n\nexport function leaf() {}\n");
+    let renamed = local_file("leaf.mjs", "export function other() {}\n");
+    let others = [1, 2, 3].map(|count| {
+        let text = format!("export const count = {count};\n");
+        local_file("unrelated.mjs", &text)
+    });
+    let calls = |view: &WorkspaceSemantics| {
+        view.static_occurrences()
+            .filter(|row| row.role == rift_core::ReferenceRole::Call)
+            .count()
+    };
+
+    let mut revision = 1;
+    let mut previous = static_project(&[&large, &leaf, &others[0]], revision, None);
+    assert_eq!(calls(&previous), PARTS + 1);
+    // The files, how many calls resolve, and whether the pass over the bundle is kept.
+    let steps: [(&[&IndexedFile], usize, bool); 8] = [
+        (&[&large, &leaf, &others[1]], PARTS + 1, true),
+        (&[&large, &moved, &others[1]], PARTS + 1, false),
+        (&[&large, &others[1]], PARTS, false),
+        (&[&large, &others[2]], PARTS, true),
+        (&[&large, &leaf, &others[2]], PARTS + 1, false),
+        (&[&large, &renamed, &others[2]], PARTS, false),
+        (&[&shorter, &renamed, &others[2]], PARTS - 1, false),
+        (&[&shorter, &renamed, &others[0]], PARTS - 1, true),
+    ];
+    for (step, (files, resolved, is_kept)) in steps.into_iter().enumerate() {
+        revision += 1;
+        let next = static_project(files, revision, Some(&previous));
+        assert_eq!(calls(&next), resolved, "step {step}");
+        let rows = &next.static_resolution.occurrences;
+        let before = &previous.static_resolution.occurrences;
+        let is_shared = rows.shares_primary_at(before, "bundle.mjs");
+        assert_eq!(is_shared, is_kept, "step {step}");
+        assert_same_uses(&next, &static_project(files, revision, None));
+        previous = next;
+    }
 }
 
 #[test]
@@ -3523,6 +3585,150 @@ fn callers_follow_a_return_type_past_what_moves_around_it() {
     }
 }
 
+/// A new function above, between and below the functions that many files call. No place
+/// makes a caller run again: the types of the callables are asked for by declaration.
+#[test]
+fn a_new_function_at_any_place_keeps_the_callers() {
+    const FIRST: &str = "pub fn first() -> Kind { todo!() }\n";
+    const SECOND: &str = "pub fn second() -> Kind { todo!() }\n";
+    const NEW: &str = "pub fn fresh() -> u8 { 1 }\n";
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let callers = (0..12).map(|at| format!("use{at:02}"));
+    let callers = callers.collect::<Vec<_>>();
+    let modules = callers.iter().map(|caller| format!("pub mod {caller};\n"));
+    let root = format!(
+        "pub mod api;\npub mod kinds;\n{}",
+        modules.collect::<String>()
+    );
+    let mut others = vec![
+        source_file(APP_LIB.0, &root),
+        source_file(
+            "src/kinds.rs",
+            "pub struct Kind;\nimpl Kind { pub fn leaf(&self) {} }\n",
+        ),
+    ];
+    others.extend(callers.iter().map(|caller| {
+        source_file(
+            &format!("src/{caller}.rs"),
+            "pub fn run() {\n    crate::api::first().leaf();\n    \
+             crate::api::second().leaf();\n}\n",
+        )
+    }));
+    let api = |parts: &[&str]| {
+        let text = format!("use crate::kinds::Kind;\n{}", parts.concat());
+        source_file("src/api.rs", &text)
+    };
+    let before = api(&[FIRST, SECOND]);
+    let places = [
+        ("above", api(&[NEW, FIRST, SECOND])),
+        ("between", api(&[FIRST, NEW, SECOND])),
+        ("below", api(&[FIRST, SECOND, NEW])),
+    ];
+    let tree = |api| {
+        let mut files = others.iter().chain([api]).collect::<Vec<_>>();
+        files.sort_by_key(|file| file.path().clone());
+        files
+    };
+    let base = project_with_metadata(&tree(&before), &metadata, 1, None);
+    for (name, after) in &places {
+        let added = project_with_metadata(&tree(after), &metadata, 2, Some(&base));
+        let removed = project_with_metadata(&tree(&before), &metadata, 3, Some(&added));
+        for (warm, files, revision) in [(&added, tree(after), 2), (&removed, tree(&before), 3)] {
+            let step = format!("{name}, revision {revision}");
+            let cold = project_with_metadata(&files, &metadata, revision, None);
+            assert_eq!(warm.graph().records(), cold.graph().records(), "{step}");
+            assert_same_uses(warm, &cold);
+            assert_eq!(static_outputs(warm), static_outputs(&cold), "{step}");
+            let replay = warm.static_resolution.replay.as_deref().expect("a record");
+            let counts = (replay.recomputed_rust, replay.recomputed_rust_late);
+            // The module itself, and the root that declares it.
+            assert!(
+                counts.0 <= 2 && counts.1 <= 2,
+                "{step}: {counts:?} files ran again"
+            );
+        }
+    }
+}
+
+/// The headers of two implementations write a type by a name their file imports. A new
+/// function in that file keeps the callers, whose written arguments choose between the two.
+/// Another `use` item under the same name changes what each header says, and no declaration.
+#[test]
+fn a_caller_follows_the_names_an_implementation_header_writes() {
+    const HEADERS: &str = "pub struct S;\npub trait Make<A> { fn make(&self) -> A; }\n\
+        impl Make<T> for S { fn make(&self) -> T { todo!() } }\n\
+        impl Make<U> for S { fn make(&self) -> U { todo!() } }\n";
+    const NAMES: &str = "use crate::kinds::{T, U};\n";
+    const OTHERS: &str = "use crate::kinds::{T as U, U as T};\n";
+    const NEW: &str = "pub fn fresh<A>(value: A) -> A { value }\n";
+    let manifest = ProjectPath::new(APP.0).expect("manifest path");
+    let metadata = [PackageSource::new(&manifest, APP.1)];
+    let callers = (0..12).map(|at| format!("use{at:02}"));
+    let callers = callers.collect::<Vec<_>>();
+    let modules = callers.iter().map(|caller| format!("pub mod {caller};\n"));
+    let root = format!(
+        "pub mod api;\npub mod kinds;\n{}",
+        modules.collect::<String>()
+    );
+    let mut others = vec![
+        source_file(APP_LIB.0, &root),
+        source_file("src/kinds.rs", "pub struct T;\npub struct U;\n"),
+    ];
+    others.extend(callers.iter().map(|caller| {
+        source_file(
+            &format!("src/{caller}.rs"),
+            "use crate::api::{Make, S};\nuse crate::kinds::{T, U};\n\
+             pub fn first(value: S) { <S as Make<T>>::make(&value); }\n\
+             pub fn second(value: S) { <S as Make<U>>::make(&value); }\n",
+        )
+    }));
+    let apis = [
+        [NAMES, HEADERS, ""],
+        [NAMES, NEW, HEADERS],
+        [NAMES, HEADERS, NEW],
+        [OTHERS, HEADERS, NEW],
+        [OTHERS, HEADERS, ""],
+    ];
+    let apis = apis.map(|parts| source_file("src/api.rs", &parts.concat()));
+    let mut held: Option<WorkspaceSemantics> = None;
+    // The text of the module, and whether the callers can stay. One edit that takes the
+    // function from above the headers to below them holds the headers too.
+    let steps = [
+        (0, false),
+        (1, true),
+        (0, true),
+        (2, true),
+        (1, false),
+        (2, false),
+        (3, false),
+        (4, true),
+        (0, false),
+    ];
+    for (revision, (api, stays)) in (1..).zip(steps) {
+        let mut files = others.iter().chain([&apis[api]]).collect::<Vec<_>>();
+        files.sort_by_key(|file| file.path().clone());
+        let warm = project_with_metadata(&files, &metadata, revision, held.as_ref());
+        let cold = project_with_metadata(&files, &metadata, revision, None);
+        assert_eq!(warm.graph().records(), cold.graph().records(), "{revision}");
+        assert_same_uses(&warm, &cold);
+        assert_eq!(static_outputs(&warm), static_outputs(&cold), "{revision}");
+        let mut reached = cold.static_occurrences();
+        assert!(
+            reached.any(|row| row.role == rift_core::ReferenceRole::Call),
+            "{revision}"
+        );
+        let replay = warm.static_resolution.replay.as_deref().expect("a record");
+        let counts = (replay.recomputed_rust, replay.recomputed_rust_late);
+        // The module itself, and the root that declares it.
+        assert!(
+            !stays || (counts.0 <= 2 && counts.1 <= 2),
+            "{revision}: {counts:?} files ran again"
+        );
+        held = Some(warm);
+    }
+}
+
 /// An edited declaration in one step with a feature that takes another one out of the file:
 /// the files that call the other one change too.
 #[test]
@@ -4842,15 +5048,16 @@ const SOURCE_EDITS: &[SourceEdit] = &[
         ],
         recomputed_max: 1,
     },
-    // The file and the three that reach it.
+    // The three that reach the file read nothing of the body. The aliases of `src/barrel.ts`
+    // hold where the declaration stands, so that file is resolved again too.
     SourceEdit {
-        name: "a body other files read",
+        name: "a body of a file others read",
         path: "src/leaf.ts",
         texts: [
             Some(LEAF_TEXT),
             Some("export function leaf() { return 1 + 1; }\nexport function extra() {}\n"),
         ],
-        recomputed_max: 4,
+        recomputed_max: 2,
     },
     SourceEdit {
         name: "a new export",
@@ -4862,7 +5069,7 @@ const SOURCE_EDITS: &[SourceEdit] = &[
                  export function more() {}\n",
             ),
         ],
-        recomputed_max: 4,
+        recomputed_max: 1,
     },
     SourceEdit {
         name: "a removed export",
@@ -4871,7 +5078,7 @@ const SOURCE_EDITS: &[SourceEdit] = &[
             Some(LEAF_TEXT),
             Some("export function leaf() { return 1; }\n"),
         ],
-        recomputed_max: 4,
+        recomputed_max: 1,
     },
     SourceEdit {
         name: "a renamed export",

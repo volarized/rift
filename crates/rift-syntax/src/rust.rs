@@ -874,24 +874,29 @@ impl RustSyntaxProvider {
         &self,
         source: SyntaxSource<'_>,
         limits: SyntaxLimits,
-        held: Option<&mut crate::HeldTree>,
+        mut held: Option<&mut crate::HeldTree>,
     ) -> Result<SyntaxDocument, RiftError> {
         limits.admit_source(source)?;
         let mut parser = rust_parser()?;
-        let tree = parse_tree(&mut parser, source.text, limits, held)
+        let tree = parse_tree(&mut parser, source.text, limits, held.as_deref_mut())
             .ok_or_else(|| errors::syntax::parse_cancelled().path(source.path).error())?;
-        let mut capture = crate::static_analysis::Capture::for_rust(source.text, limits);
         let rules = RustGrammarRules {
             traits: file_traits(tree.root_node(), source.text),
+            binding_macro: crate::static_analysis::holds_binding_macro(
+                tree.root_node(),
+                source.text,
+            ),
         };
-        let (syntax_elements, mut symbols, _) = extract::extract_with_capture(
-            tree.root_node(),
+        let walk = extract::Walk {
+            root: tree.root_node(),
             source,
             limits,
-            &self.language,
-            &rules,
-            Some(&mut capture),
-        )?;
+            language: &self.language,
+            rules: &rules,
+        };
+        let capture = || crate::static_analysis::Capture::for_rust(source.text, limits);
+        let ((syntax_elements, mut symbols, _), capture, _) =
+            extract::extract_held(walk, capture, held)?;
         let mut facts = capture.finish();
         local_bindings::prepare(
             source.text,
@@ -976,9 +981,28 @@ impl SyntaxProvider for RustSyntaxProvider {
 /// tree-sitter-rust's decisions for the shared bounded walk.
 #[derive(Debug)]
 struct RustGrammarRules {
-    /// The visibility of every trait the file declares, by name; `None`
-    /// for a name two traits share with different visibilities.
-    traits: BTreeMap<String, Option<RustVisibility>>,
+    traits: FileTraits,
+    /// Whether a macro the file defines can add bindings to the functions behind it.
+    binding_macro: bool,
+}
+
+/// The visibility of every trait the file declares, by name; `None` for a name two traits
+/// share with different visibilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileTraits(BTreeMap<String, Option<RustVisibility>>);
+
+impl FileTraits {
+    /// Whether the impls in the texts `kept` find the same here and in `old`: none of the
+    /// texts holds the name of a trait that differs.
+    pub(crate) fn agree(&self, old: &Self, kept: [&str; 2]) -> bool {
+        let changed = |traits: &Self, others: &Self| {
+            let traits = traits.0.iter();
+            let changed =
+                traits.filter(|(name, visibility)| others.0.get(*name) != Some(*visibility));
+            changed.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        };
+        extract::unwritten(&[changed(self, old), changed(old, self)].concat(), kept)
+    }
 }
 
 /// Where a declaration's visibility comes from.
@@ -998,7 +1022,7 @@ enum VisibilityOwner {
 /// the source root and the bodies of inline `mod` items, never function
 /// bodies - by trait name. Each syntax element is read once, so the work is linear in
 /// the parsed tree.
-fn file_traits(root: Node<'_>, text: &str) -> BTreeMap<String, Option<RustVisibility>> {
+fn file_traits(root: Node<'_>, text: &str) -> FileTraits {
     let mut traits: BTreeMap<String, Option<RustVisibility>> = BTreeMap::new();
     let mut pending = vec![root];
     let mut cursor = root.walk();
@@ -1026,7 +1050,7 @@ fn file_traits(root: Node<'_>, text: &str) -> BTreeMap<String, Option<RustVisibi
             }
         }
     }
-    traits
+    FileTraits(traits)
 }
 
 /// The trait path an impl's `trait` field spells, without generic arguments.
@@ -1079,7 +1103,7 @@ impl RustGrammarRules {
                     return VisibilityOwner::Own;
                 }
                 implemented_trait_name(implementation, text)
-                    .and_then(|name| self.traits.get(name).cloned().flatten())
+                    .and_then(|name| self.traits.0.get(name).cloned().flatten())
                     .map_or(VisibilityOwner::Unknown, VisibilityOwner::Inherited)
             }
             (
@@ -1255,6 +1279,23 @@ impl GrammarRules for RustGrammarRules {
         "::"
     }
 
+    fn walk_context(&self) -> Option<extract::WalkContext> {
+        (!self.binding_macro).then(|| extract::WalkContext::Rust(self.traits.clone()))
+    }
+
+    /// An attribute and a comment belong to an item after them, wherever it stands.
+    fn closes_block(&self, statement: Node<'_>) -> bool {
+        !statement.is_extra()
+            && !statement.is_error()
+            && !matches!(
+                RustGrammarSyntaxKind::from_id(statement.kind_id()),
+                Some(
+                    RustGrammarSyntaxKind::AttributeItem
+                        | RustGrammarSyntaxKind::InnerAttributeItem
+                )
+            )
+    }
+
     fn module_path(
         &self,
         visited: Visited<'_, '_>,
@@ -1275,15 +1316,22 @@ pub(crate) fn parse_tree(
     parser: &mut Parser,
     text: &str,
     limits: SyntaxLimits,
-    held: Option<&mut crate::HeldTree>,
+    mut held: Option<&mut crate::HeldTree>,
 ) -> Option<tree_sitter::Tree> {
     let prepared = blanking::blank_const_trait_keywords(text);
-    let tree = crate::held_tree::parse(parser, prepared.as_ref(), held)?;
-    let Some(repaired) = blanking::blank_empty_trait_bounds(
+    let tree = crate::held_tree::parse(parser, prepared.as_ref(), held.as_deref_mut())?;
+    let repaired = blanking::blank_empty_trait_bounds(
         prepared.as_ref(),
         tree.root_node(),
         limits.syntax_elements_max(),
-    ) else {
+    );
+    // The walk reads the authored text, and the repaired tree when there is one.
+    if (matches!(prepared, std::borrow::Cow::Owned(_)) || repaired.is_some())
+        && let Some(held) = held
+    {
+        held.leave_walk();
+    }
+    let Some(repaired) = repaired else {
         return Some(tree);
     };
     parser.parse(repaired, None).or(Some(tree))

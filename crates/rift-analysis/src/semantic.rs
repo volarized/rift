@@ -1614,6 +1614,44 @@ impl WorkspaceSemantics {
             .map(|usage| (usage.binding, usage.range, usage.file_key, usage.role))
     }
 
+    /// Each declaration this publication uses with the number of places that use it, in
+    /// address order. A use of a package or runtime declaration counts nowhere. The rows are
+    /// counted once, on the first read, and the counts are held with the publication.
+    pub fn usage_counts(
+        &self,
+    ) -> impl Iterator<Item = (&rift_protocol::identity::SymbolAddress, u64)> {
+        self.static_occurrence_order
+            .counts(&self.static_resolution.occurrences)
+    }
+
+    /// The part of [`Self::usage_counts`] the file `unit` states.
+    #[must_use]
+    pub fn usage_counts_in(
+        &self,
+        unit: &rift_core::SourceUnitId,
+    ) -> std::collections::BTreeMap<&rift_protocol::identity::SymbolAddress, u64> {
+        let mut places = std::collections::BTreeSet::new();
+        for rows in self.static_occurrence_files().file(unit) {
+            for row in self
+                .static_resolution
+                .occurrences
+                .range(rows.clone())
+                .iter()
+            {
+                if let rift_provider::NormalizedTarget::Symbol(target) = &row.target
+                    && row.is_usage()
+                {
+                    places.insert((target, row.place()));
+                }
+            }
+        }
+        let mut counts = std::collections::BTreeMap::new();
+        for (target, _) in places {
+            *counts.entry(target).or_default() += 1;
+        }
+        counts
+    }
+
     /// Resolved physical usages, including each exact target coordinate the resolver selected.
     pub fn static_usage_evidence(
         &self,
