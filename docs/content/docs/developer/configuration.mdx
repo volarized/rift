@@ -41,8 +41,11 @@ The configuration allows you to describe settings read at different points:
 Only `rift.toml` at the main worktree's root controls the repository server's `[server]` table
 and its restarts, including uncommitted edits. A change to the value of a startup setting there
 restarts the server. After you raise `readiness_timeout` or `worker_queue_timeout`, reconnect each
-agent's MCP client: `rift mcp` waits for an answer as long as these keys allowed when it started. While the file is invalid, the running server keeps its settings and
-records the cause in `rift server logs`.
+agent's MCP client: `rift mcp` waits for an answer as long as these keys allowed when it started.
+
+While the file is invalid, the running server keeps its `[server]` settings and records the cause
+in `rift server logs`. Reads fail with `configuration_invalid` until you fix it.
+
 A linked worktree's file does not control restarts. Its own `[providers.history]` applies to that
 worktree; run `rift server restart` after changing it.
 
@@ -178,7 +181,8 @@ index stays on disk for later reads. A worktree with a read in progress stays in
 
 An explicit read or sync takes priority over background indexing. Syncs wait for collection
 workers in a queue. Reads use separate workers and wait for their selected index only within
-`readiness_timeout`. Worktrees with no request for `idle_timeout` are released.
+`readiness_timeout`. A linked worktree no request reads for `idle_timeout` is released; the main
+worktree stays.
 
 [`rift index info --worktrees`](/docs/cli#rift-index-info), `rift://map` and
 `rift server status` show each worktree's indexing state. On Windows, background worktree
@@ -262,6 +266,18 @@ The four glob lists decide in one order:
 4. `include`, when it is not empty, is what a remaining file has to match. Empty `include`
    includes every file the steps above leave standing.
 
+Inside a Git submodule the patterns still name paths below the workspace root: `vendor/**` covers
+every file of a submodule at `vendor/lib`.
+
+The table decides for manifests as well. `Cargo.toml`, `package.json`, and `pyproject.toml` give
+symbols their package and module names, so an `include` list that names only sources should name the
+manifests too. A read at a commit leaves out the same manifests:
+
+```toml
+[source]
+include = ["src/**", "Cargo.toml"]
+```
+
 `force_include` is what an operator reaches for when a directory belongs in the index and outside
 version control at once - design documents, a scratch corpus, a generated tree the build ignores:
 
@@ -279,8 +295,8 @@ any letter case, `target` only as written.
 
 `files` bounds how many files the index holds, 1000 to 5000000, and `workspace_size` bounds the
 bytes they hold together, 16mb to 64gb. The server refuses to index a workspace past either bound
-and names the key in the refusal. A change to either key rebuilds the index, as a change to
-`include`, `exclude`, or `force_include` does.
+and names the key in the refusal. A change to either key reads the whole workspace again. A change
+to `include`, `exclude`, `force_include`, or `respect_gitignore` reads the files it hides or shows.
 
 `directory_depth` bounds the directory levels scanned
 below the workspace root, 1 to 4096. A deeper directory refuses the rebuild naming this key.
@@ -1137,8 +1153,8 @@ the server records it under `rift server logs --component history`.
 
 A fill waits a bounded time for the server to run no request before each batch, then parses at
 `cpu_share`, pausing after each commit. The server reads this table at startup;
-[Applying changes](#applying-changes) says when it restarts. The store keeps one file per server build and strategy, so changing `strategy`
-or `releases` fills a new store file.
+[Applying changes](#applying-changes) says when it restarts. The store keeps the revisions of each
+server build and strategy apart, so changing `strategy` or `releases` fills it again.
 
 The commit a live worktree has checked out stays in the store even when `max_revisions` is too low
 to reach it. `rift index sync --max-revisions 10` indexes at most 10 revisions in total instead,
@@ -1160,14 +1176,13 @@ max_depth = 512
 - `max_syntax_elements` bounds the syntax elements one source produces, 1 to 100000000
 - `max_depth` bounds how deep one source's syntax tree nests, 1 to 65536
 
-A source whose syntax tree is past `max_syntax_elements` or `max_depth` is left out of the index
-while the rest of the workspace serves: a generated file of deeply nested literals answers no
-[`search`](/docs/mcp#tool-search), and every other file still does. A source whose tree fits,
-but whose declarations and references take more than these bounds allow, keeps its text and
-leaves out its declarations: `search` finds it by its text alone.
+A source past `max_syntax_elements` or `max_depth`, such as a generated file of deeply nested
+literals, keeps its text and leaves out its declarations:
+[`search`](/docs/mcp#tool-search) finds it by its text alone, and every other file answers in full.
 [`large_files`](#search) decides what stays of a source past `max_file`. The server records each
 such file under `rift server logs --component index`, with the path and the bound it crossed.
-Raise that key to index the file in full.
+If the bound is one of these keys, raise it to index the file in full. The parser's other limits
+are fixed.
 
 <VersionBadge version="v0.0.66" languages={["Angular"]} />
 
@@ -1186,12 +1201,11 @@ matching a source leaves its framework context unknown and records warnings.
 
 Explicit Angular selection applies to matched HTML and templates owned by matched TypeScript
 components. It does not change the TypeScript class's parser identity. Paths outside selected
-or established context retain ordinary syntax. Tailwind references come from the selected-build
-[semantic collector](https://github.com/volarized/rift/tree/main/tools/semantic-collectors).
+or established context retain ordinary syntax.
 
-Provider configuration does not set merge order or freshness. A provider rebuilding after a file
-change can serve its previous immutable revision. The server logs `stale_index` with the two
-tree revisions.
+Provider configuration does not set merge order or freshness. After a file change, the server
+publishes the providers' facts together with the index of the changed files. A read waits for that
+index within [`readiness_timeout`](#server).
 
 ## Search
 
@@ -1234,7 +1248,7 @@ retained_size = "8gb"
 A new capture or publication that passes a bound releases the least recently used views first.
 An answer and each later page from its view count as a use. A later page of a released view
 evaluates the query again. A new view whose own charge exceeds `retained_size` is refused with
-`read_unavailable`.
+`temporarily_unavailable`.
 
 A symbol with several independent definitions makes a graph query evaluate once per combination of them.
 `resolutions` in `[search.query]` caps those evaluations, 1 to 4096, default `64`. A query

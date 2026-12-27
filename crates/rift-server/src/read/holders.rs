@@ -111,7 +111,10 @@ impl ReadService {
     }
 
     /// Whether a project file declares `address`.
-    fn declares(&self, address: &SymbolAddress) -> Result<bool, RiftError> {
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    pub fn declares(&self, address: &SymbolAddress) -> Result<bool, RiftError> {
         let request = SymbolCandidatesParams {
             fqdn: address.clone(),
             revision: None,

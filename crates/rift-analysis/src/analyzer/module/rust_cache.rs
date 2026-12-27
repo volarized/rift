@@ -1,5 +1,6 @@
 //! Carries Rust namespace preparation from one publication of a workspace to the next.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rift_syntax::{ShippedLanguage, SyntaxFacts};
@@ -72,6 +73,11 @@ impl RustModuleCache {
         let held = &self.prepared;
         held.rust_macro_items.get(path) == prepared.rust_macro_items.get(path)
             && held.shared_rust_modules.get(path) == prepared.shared_rust_modules.get(path)
+    }
+
+    /// The other module paths of each file that several crates or paths reach.
+    pub(crate) fn shared_modules(&self) -> &BTreeMap<String, Vec<rust::SharedRustModule>> {
+        &self.prepared.shared_rust_modules
     }
 
     #[cfg(test)]

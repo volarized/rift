@@ -65,8 +65,7 @@ impl WorkspaceIndex {
 
     /// The contributions [`Self::symbol_candidates`] retains, and whether every record the
     /// address names holds one with facts. Coverage of the whole index is not read here: it
-    /// is the same for every address, and matching each left-out file against the language
-    /// patterns costs more than the contributions of one symbol.
+    /// is the same for every address.
     fn contributions_of(
         &self,
         request: &SymbolCandidatesParams,

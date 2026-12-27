@@ -680,7 +680,7 @@ mod tests {
             .collect()
     }
 
-    /// The change that replaces every file of `files` with one unit and its digest.
+    /// The change that replaces every file of `files` with one unit and its file key.
     fn note_change(
         files: &[(String, String)],
     ) -> Result<crate::LexicalChange, Box<dyn std::error::Error>> {
@@ -728,10 +728,10 @@ mod tests {
         /// Files one write names: three delete batches and ten insert batches.
         const FILES: usize = 600;
         /// Statements one delete batch runs: the word index, the trigram index, its pending
-        /// set, the typed rows, the recorded digests, and the documentation references and
+        /// set, the typed rows, the recorded file keys, and the documentation references and
         /// sources.
         const DELETE_BATCH_STATEMENTS: usize = 7;
-        /// Statements one insert batch runs: the typed rows, the recorded digests, and the
+        /// Statements one insert batch runs: the typed rows, the recorded file keys, and the
         /// documentation sources.
         const INSERT_BATCH_STATEMENTS: usize = 3;
         /// Statements one write runs whatever it names: the unit count, the last row id,
@@ -788,11 +788,11 @@ mod tests {
              of {bound}"
         );
 
-        let digests = store
+        let file_keys = store
             .recorded_files("derivation")
             .await?
             .ok_or("the store records the files it wrote")?;
-        assert_eq!(digests.len(), FILES);
+        assert_eq!(file_keys.len(), FILES);
         let RevisionScoped::Matched(Some(loaded)) = store.documentation("tree2").await? else {
             panic!("the replacing write stores its metadata");
         };

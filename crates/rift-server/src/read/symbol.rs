@@ -9,6 +9,7 @@ use rift_protocol::symbol_read::{SYMBOL_CLOSEST_MAX, SymbolUnavailableReason};
 use rift_index::WorkspaceSymbolView;
 
 use super::ReadService;
+use crate::file_lines::FileLines;
 
 /// The most lines of code a source preview holds.
 const SYMBOL_PREVIEW_LINES: usize = 100;
@@ -142,6 +143,7 @@ impl ReadService {
     /// Sets the line where each local source of `answer` begins, read from the served file.
     /// A source whose file the index does not hold keeps no line.
     fn place_sources(&self, answer: &mut rift_protocol::symbol_read::SymbolCandidatesResult) {
+        let mut lines = FileLines::default();
         for source in answer
             .candidates
             .iter_mut()
@@ -156,7 +158,7 @@ impl ReadService {
             };
             if let Some(file) = self.index.file(&path) {
                 let text = file.source();
-                source.line = Some(rift_core::line::line_number_at(text, range.start));
+                source.line = Some(lines.line(path.as_str(), text, range.start));
                 let code = usize::try_from(range.start)
                     .ok()
                     .zip(usize::try_from(range.end).ok())
@@ -324,43 +326,46 @@ impl ReadService {
     > {
         let records = self.index.occurrence_records(&self.local_context()?);
         Ok(records.and_then(|mut records| {
-            let owners = self
-                .index
-                .static_uses()
-                .filter_map(|row| {
-                    let owner = row.target_owner?;
-                    let rift_provider::NormalizedTarget::Symbol(target) = row.target else {
-                        return None;
-                    };
-                    Some((target, owner.clone()))
-                })
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let mut releases = std::collections::BTreeMap::new();
-            for record in &mut records {
-                let target = &mut record.target;
-                let Some(owner) = owners.get(&target.candidate.owner) else {
-                    continue;
-                };
-                if target.revision.is_some()
-                    || !matches!(
-                        owner,
-                        rift_protocol::identity::SymbolNamespace::Runtime { .. }
-                    )
-                {
-                    continue;
-                }
-                let selected = match releases.entry(owner.clone()) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                        self.dependency_context()
-                            .select_release(&owner.address_namespace(), None)
-                            .map_err(|_| SymbolUnavailableReason::Selection)?,
-                    ),
-                };
-                target.revision.clone_from(selected);
-            }
+            let owners = self.index.external_target_owners();
+            self.select_runtime_releases(&mut records, &|target| owners.get(target).copied())?;
             Ok(records)
         }))
+    }
+
+    /// Gives each of `records` whose target a runtime owns, by `owner_of`, the release of that
+    /// runtime the project selects.
+    pub(super) fn select_runtime_releases<'owner>(
+        &self,
+        records: &mut [rift_protocol::occurrence::StoredOccurrence],
+        owner_of: &dyn Fn(
+            &SymbolAddress,
+        ) -> Option<&'owner rift_protocol::identity::SymbolNamespace>,
+    ) -> Result<(), SymbolUnavailableReason> {
+        let mut releases = std::collections::BTreeMap::new();
+        for record in records {
+            let target = &mut record.target;
+            if target.revision.is_some() {
+                continue;
+            }
+            let Some(owner) = owner_of(&target.candidate.owner).filter(|owner| {
+                matches!(
+                    owner,
+                    rift_protocol::identity::SymbolNamespace::Runtime { .. }
+                )
+            }) else {
+                continue;
+            };
+            let selected = match releases.entry(owner.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    self.dependency_context()
+                        .select_release(&owner.address_namespace(), None)
+                        .map_err(|_| SymbolUnavailableReason::Selection)?,
+                ),
+            };
+            target.revision.clone_from(selected);
+        }
+        Ok(())
     }
 
     /// The uses in the served project of `targets`, the addresses of one symbol outside it (the

@@ -262,7 +262,8 @@ impl RebuildRequest {
 
     /// Resolves this observation into the change set the candidate builds from.
     ///
-    /// Changed source, language, or text-search configuration reads the whole workspace.
+    /// Changed source, language, text-search, dependency, or syntax configuration asks for the
+    /// whole workspace, which [`named_changes`] narrows to the files that moved where it can.
     /// Any other setting changes the text of `rift.toml` alone, which is compared as every
     /// named file is. A path whose bytes cannot be read for any reason other than its absence,
     /// a directory, or the per-file byte bound asks for a whole scan, because that scan
@@ -274,7 +275,7 @@ impl RebuildRequest {
         if self.work.whole_workspace {
             return ChangeSet::Full;
         }
-        if previous.configuration.fingerprint != configuration.fingerprint
+        if previous.configuration.file_state != configuration.file_state
             && previous
                 .configuration
                 .index_configuration_differs(configuration)
@@ -330,8 +331,8 @@ fn observed_records(
 /// the identity key of what it holds, the warning of a file past the per-file byte bound,
 /// or none for a path the policy excludes, one gone from the disk, or a directory.
 ///
-/// A file the index holds keeps that file's key while its proven stat matches or its bytes
-/// equal the held bytes, so a rewrite of the same bytes is no change.
+/// A file the index holds keeps that file's key while its stat matches and either that stat
+/// is proven or the bytes are equal.
 /// A file past the bound is still on disk, and its warning is what a publication that left
 /// it out records too, so the two compare equal while a deleted one compares as removed.
 /// A directory reaches here as a path a modify event named, which Windows reports for a
@@ -368,7 +369,7 @@ fn spelled_as_on_disk(root: &Path, path: &ProjectPath) -> bool {
 
 #[derive(Clone, Debug)]
 struct VisibleWorkspaceFileKeys {
-    digests: Arc<WorkspaceFileKeys<rift_core::FileState>>,
+    file_keys: Arc<WorkspaceFileKeys<rift_core::FileState>>,
     refused: Arc<BTreeMap<ProjectPath, rift_index::WorkspaceIndexWarning>>,
 }
 
@@ -442,7 +443,7 @@ impl PublishedWorkspace {
     /// A configuration change refreshes its settings on the blocking publication
     /// lane before the same tree answers the later observation.
     fn under(&self, configuration: ConfigurationState, epoch: u64) -> Self {
-        let map = if self.configuration.fingerprint == configuration.fingerprint {
+        let map = if self.configuration.file_state == configuration.file_state {
             Arc::clone(&self.map)
         } else if let Some(map) = self.map.get() {
             let mut map = map.clone();
@@ -457,7 +458,7 @@ impl PublishedWorkspace {
             Arc::default()
         };
         Self {
-            engine_inventory: if self.configuration.fingerprint == configuration.fingerprint {
+            engine_inventory: if self.configuration.file_state == configuration.file_state {
                 Arc::clone(&self.engine_inventory)
             } else {
                 Arc::default()
@@ -510,7 +511,7 @@ impl PublishedWorkspace {
         paths: &BTreeSet<ProjectPath>,
     ) -> Result<VisibleWorkspaceFileKeys, RiftError> {
         let unchanged = VisibleWorkspaceFileKeys {
-            digests: Arc::clone(&self.visible_keys),
+            file_keys: Arc::clone(&self.visible_keys),
             refused: Arc::clone(&self.visible_refused),
         };
         if self.preparation.is_some() || paths.is_empty() {
@@ -546,18 +547,18 @@ impl PublishedWorkspace {
         if updates.is_empty() {
             return Ok(unchanged);
         }
-        let mut digests: BTreeMap<ProjectPath, rift_core::FileState> = self
+        let mut file_keys: BTreeMap<ProjectPath, rift_core::FileState> = self
             .visible_keys
             .iter()
-            .map(|(path, digest)| (path.clone(), digest))
+            .map(|(path, file_key)| (path.clone(), file_key))
             .collect();
         let mut refused = self.visible_refused.as_ref().clone();
         for (path, record) in updates {
-            digests.remove(path);
+            file_keys.remove(path);
             refused.remove(path);
             match record {
-                Some(FileRecord::Identity(digest)) => {
-                    digests.insert(path.clone(), digest);
+                Some(FileRecord::Identity(file_key)) => {
+                    file_keys.insert(path.clone(), file_key);
                 }
                 Some(FileRecord::LeftOut(warning)) => {
                     refused.insert(path.clone(), warning);
@@ -566,7 +567,7 @@ impl PublishedWorkspace {
             }
         }
         Ok(VisibleWorkspaceFileKeys {
-            digests: Arc::new(WorkspaceFileKeys::new(digests)),
+            file_keys: Arc::new(WorkspaceFileKeys::new(file_keys)),
             refused: Arc::new(refused),
         })
     }
@@ -989,7 +990,7 @@ struct ReadAsks {
 struct ReadAsk {
     epoch: u64,
     capture: TreeCapture,
-    configuration: ConfigurationFingerprint,
+    configuration: ConfigurationFileState,
 }
 
 impl ReadAsks {
@@ -999,7 +1000,7 @@ impl ReadAsks {
         &self,
         published_epoch: u64,
         capture: &TreeCapture,
-        configuration: &ConfigurationFingerprint,
+        configuration: &ConfigurationFileState,
     ) -> Option<u64> {
         self.last
             .as_ref()
@@ -1186,16 +1187,16 @@ pub(crate) fn workspace_context_reader() -> DependencyContextReader {
 #[derive(Debug, Clone)]
 pub(crate) struct ConfigurationState {
     pub(crate) accepted: Result<WorkspaceConfiguration, Arc<RiftError>>,
-    pub(crate) fingerprint: ConfigurationFingerprint,
+    pub(crate) file_state: ConfigurationFileState,
 }
 
 impl ConfigurationState {
     /// Accepts the workspace's current `rift.toml`.
     pub(crate) fn accept(root: &Path) -> Self {
-        let fingerprint = configuration_fingerprint(root);
+        let file_state = configuration_file_state(root);
         Self {
             accepted: load_configuration(root).map_err(Arc::new),
-            fingerprint,
+            file_state,
         }
     }
 
@@ -1410,7 +1411,7 @@ impl ConfigurationState {
 
 /// Captured stat identity of the configuration policy source.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConfigurationFingerprint {
+pub(crate) enum ConfigurationFileState {
     /// No readable configuration file exists.
     MissingOrUnreadable,
     /// The selected readable file and its captured stat.
@@ -1421,24 +1422,24 @@ pub(crate) enum ConfigurationFingerprint {
 }
 
 /// The current `rift.toml` file state. Acceptance reads bytes only when this state changes.
-pub(crate) fn configuration_fingerprint(root: &Path) -> ConfigurationFingerprint {
+pub(crate) fn configuration_file_state(root: &Path) -> ConfigurationFileState {
     let path = rift_server::configuration_file(root);
     let Ok(file) = std::fs::File::open(&path) else {
-        return ConfigurationFingerprint::MissingOrUnreadable;
+        return ConfigurationFileState::MissingOrUnreadable;
     };
     let Ok(metadata) = file.metadata() else {
-        return ConfigurationFingerprint::MissingOrUnreadable;
+        return ConfigurationFileState::MissingOrUnreadable;
     };
     if !metadata.is_file() {
-        return ConfigurationFingerprint::MissingOrUnreadable;
+        return ConfigurationFileState::MissingOrUnreadable;
     }
-    ConfigurationFingerprint::Captured {
+    ConfigurationFileState::Captured {
         path,
         stat: rift_protocol::file_identity::FileStat::of(&metadata),
     }
 }
 
-impl ConfigurationFingerprint {
+impl ConfigurationFileState {
     /// Whether the file exists and holds at least one byte.
     pub(crate) fn holds_text(&self) -> bool {
         matches!(self, Self::Captured { stat, .. } if stat.length > 0)
@@ -2064,7 +2065,7 @@ impl IndexValidation {
         &self,
         published_epoch: u64,
         capture: &TreeCapture,
-        configuration: &ConfigurationFingerprint,
+        configuration: &ConfigurationFileState,
         names_reach: bool,
     ) -> Result<u64, RiftError> {
         let mut asks = self.locked_read_asks();
@@ -2107,7 +2108,7 @@ impl IndexValidation {
         &self,
         published_epoch: u64,
         capture: &TreeCapture,
-        configuration: &ConfigurationFingerprint,
+        configuration: &ConfigurationFileState,
     ) -> Option<u64> {
         self.locked_read_asks()
             .owed(published_epoch, capture, configuration)
@@ -3532,9 +3533,8 @@ pub(crate) enum WorkspaceCandidate {
     },
     /// Configuration moved during capture.
     ConfigurationChanged,
-    /// An observation made while the capture ran asks for the whole workspace, or names a
-    /// path whose bytes on disk differ from the record the capture holds for it. The
-    /// capture stopped between files or at a phase boundary and built no candidate.
+    /// An observation made while the capture ran asks for the whole workspace and names no
+    /// path. The capture stopped between files or at a phase boundary and built no candidate.
     Superseded,
 }
 
@@ -3825,7 +3825,7 @@ fn build_workspace_candidate_with_cache(
         return Ok(WorkspaceCandidate::Superseded);
     }
     let candidate = captured?;
-    if candidate.configuration.fingerprint != configuration_fingerprint(root) {
+    if candidate.configuration.file_state != configuration_file_state(root) {
         return Ok(WorkspaceCandidate::ConfigurationChanged);
     }
     if !captured_build_paths_match(root, &candidate.reads, &cancelled)? {
@@ -3857,7 +3857,7 @@ struct NamedChanges {
 ///
 /// Answers `None` when named files cannot reach the tree: the publication is a part of a
 /// preparation, a table that decides what a file holds, a bound, the build paths or a project
-/// environment moved, or at least half of the files did.
+/// environment moved, or more than half of the files did.
 ///
 /// It answers `None` as well when files kept moving while they were compared: the whole
 /// capture reads each file once and refuses no tree for that.
@@ -3955,7 +3955,7 @@ fn named_changes(
 /// their units when it writes the generation, so the candidate hands over the paths alone and
 /// publishes without them. Elsewhere deriving them is the candidate's own work, so it runs
 /// beside the parse rather than inside the commit. A whole rebuild names no difference: the
-/// lane compares every file the publication holds with the digests the store recorded, and
+/// lane compares every file the publication holds with the file keys the store recorded, and
 /// derives units only for the files that differ.
 pub(crate) fn lexical_write(
     published: &PublishedWorkspace,
@@ -4005,14 +4005,14 @@ fn complete_visible_keys(
     reads: &ReadService,
     policy: &WorkspaceSourcePolicy,
 ) -> Result<VisibleWorkspaceFileKeys, RiftError> {
-    let mut digests = Vec::new();
+    let mut file_keys = Vec::new();
     let mut refused = BTreeMap::new();
     for path in policy.visible_paths()? {
         if reads.file_state(&path).is_some() {
             continue;
         }
         match unindexed_record(policy, root, reads, &path)? {
-            Some(FileRecord::Identity(digest)) => digests.push((path, digest)),
+            Some(FileRecord::Identity(file_key)) => file_keys.push((path, file_key)),
             Some(FileRecord::LeftOut(warning)) => {
                 refused.insert(path, warning);
             }
@@ -4020,7 +4020,7 @@ fn complete_visible_keys(
         }
     }
     Ok(VisibleWorkspaceFileKeys {
-        digests: Arc::new(WorkspaceFileKeys::new(digests)),
+        file_keys: Arc::new(WorkspaceFileKeys::new(file_keys)),
         refused: Arc::new(refused),
     })
 }
@@ -4124,7 +4124,7 @@ fn whole_workspace_candidate(
         source_policy,
         preparation: None,
         prepared_read_capture: std::sync::Mutex::default(),
-        visible_keys: visible_files.digests,
+        visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
         epoch,
@@ -4199,9 +4199,9 @@ fn whole_workspace_standing(
         .saturating_add(previous.visible_keys.len());
     let unchanged = refused.is_empty()
         && observed.len() == held
-        && observed
-            .iter()
-            .all(|(path, digest)| previous.file_record(path) == Some(FileRecord::Identity(digest)));
+        && observed.iter().all(|(path, file_key)| {
+            previous.file_record(path) == Some(FileRecord::Identity(file_key))
+        });
     Ok(if unchanged {
         WholeWorkspaceStanding::Unchanged
     } else {
@@ -4288,7 +4288,7 @@ fn shared_workspace_candidate(
         source_policy,
         preparation: previous.preparation.clone(),
         prepared_read_capture: std::sync::Mutex::default(),
-        visible_keys: visible_files.digests,
+        visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
         epoch,
@@ -4359,7 +4359,7 @@ pub(crate) const LEXICAL_UNIT_COMMIT_BUDGET: Duration = Duration::from_millis(1)
 /// The longest deadline any one lexical transaction gets, whatever its unit count.
 pub(crate) const LEXICAL_COMMIT_TIMEOUT_MAX: Duration = Duration::from_secs(600);
 /// Paths one held write names before it compares the whole publication instead: past
-/// it, reading every recorded digest costs less than deriving each named path.
+/// it, reading every recorded file key costs less than deriving each named path.
 pub(crate) const LEXICAL_HELD_PATHS_MAX: usize = 65_536;
 /// Tree revisions one held write answers for, the newest kept. A revision past it reads as
 /// settled, and a request that captured it recaptures the publication the store holds.
@@ -4473,7 +4473,7 @@ impl LexicalWrite {
 /// on an operator raising a bound the configuration does not expose. The unit is left out
 /// of the lexical index instead: its file stays in the syntax index and keeps answering
 /// `symbols` and symbol search, and only its text ranking is absent. The change keeps
-/// every replaced path and recorded digest, so the stored units of a file whose one unit
+/// every replaced path and recorded file key, so the stored units of a file whose one unit
 /// grew past the bound are still deleted, and the file is not derived again until its
 /// bytes change.
 fn within_unit_bound(
@@ -4519,7 +4519,7 @@ pub(crate) trait LexicalStore: Send + Sync + 'static {
         derivation_revision: &str,
     ) -> impl Future<Output = Result<Option<WorkspaceFileKeys<LexicalSource>>, RiftError>> + Send;
 
-    /// Deletes every row and recorded digest, and stamps no publication under
+    /// Deletes every row and recorded file key, and stamps no publication under
     /// `derivation_revision`.
     fn clear(
         &self,
@@ -4538,6 +4538,10 @@ pub(crate) trait LexicalStore: Send + Sync + 'static {
     /// Indexes the oldest file rows the trigram index lacks in one bounded transaction, and
     /// answers what it indexed and how many rows it still lacks.
     fn index_trigrams(&self) -> impl Future<Output = Result<TrigramBatch, RiftError>> + Send;
+
+    /// Carries the committed pages in the store's write-ahead log over into its file. It
+    /// blocks on the file, beside the store's writers and readers.
+    fn carry_log_over(&self) -> Result<(), RiftError>;
 }
 
 impl LexicalStore for SearchIndex {
@@ -4577,6 +4581,10 @@ impl LexicalStore for SearchIndex {
 
     fn index_trigrams(&self) -> impl Future<Output = Result<TrigramBatch, RiftError>> + Send {
         SearchIndex::index_trigrams(self)
+    }
+
+    fn carry_log_over(&self) -> Result<(), RiftError> {
+        SearchIndex::carry_log_over(self)
     }
 }
 
@@ -4662,7 +4670,7 @@ pub(crate) enum LexicalCommitState {
     Committing,
     /// No write for it is held or running, and the store missed a commit for the reason
     /// `cause` renders: the next write compares every file the publication holds with
-    /// the digests the store recorded.
+    /// the file keys the store recorded.
     Owed {
         /// The refused transaction's own rendering.
         cause: String,
@@ -4683,7 +4691,7 @@ struct LexicalBacklog {
     /// The tree revisions the running write answers for, while one runs.
     running: Vec<String>,
     /// Why the store missed a commit, while it has. The next write then compares every file
-    /// its publication holds with the digests the store recorded.
+    /// its publication holds with the file keys the store recorded.
     whole_owed: Option<String>,
     /// Whether the lane's task has ended, so a later write has no one to run it.
     ended: bool,
@@ -4884,7 +4892,7 @@ impl LexicalQueue {
 /// into it: the population lane coalesces the same way, running the newest publication
 /// rather than a backlog of superseded ones, and a merged write answers for every revision
 /// it absorbed. A burst of publications therefore costs one write per lane turn however
-/// long it runs, and a missed commit costs a comparison of every file with the digests
+/// long it runs, and a missed commit costs a comparison of every file with the file keys
 /// the store recorded, never a rewrite of every row.
 ///
 /// Every write runs in transactions of at most [`LexicalLaneBounds::transaction_units_max`]
@@ -5264,12 +5272,16 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                     "the trigram index took a batch of file rows"
                 );
                 let pending = batch.pending() > 0;
-                {
+                let caught_up = {
                     let mut backlog = self.queue.locked();
                     backlog.trigrams_ready =
                         !pending && backlog.held.is_none() && backlog.running.is_empty();
-                }
+                    backlog.trigrams_ready
+                };
                 self.queue.landed.notify_waiters();
+                if caught_up {
+                    self.carry_log_over();
+                }
                 pending
             }
             Err(error) => {
@@ -5285,6 +5297,23 @@ impl<Store: LexicalStore> LexicalTask<Store> {
                 false
             }
         }
+    }
+
+    /// Carries the store's log over on the blocking pool, once no write is held. The lane
+    /// goes on beside it, so a write handed meanwhile runs at once. Without it, a later
+    /// commit carries the log over.
+    fn carry_log_over(&self) {
+        let store = Arc::clone(&self.store);
+        drop(tokio::task::spawn_blocking(move || {
+            if let Err(error) = store.carry_log_over() {
+                rift_tracing::debug!(
+                    component = "search",
+                    operation = "search.commit",
+                    error = %error,
+                    "the store's log could not be carried over"
+                );
+            }
+        }));
     }
 
     /// Runs one write: derives the change it owes, then commits it in parts, the last one
@@ -5305,7 +5334,7 @@ impl<Store: LexicalStore> LexicalTask<Store> {
     /// for it (`toasty::db::Transaction`: "If dropped without calling commit or rollback,
     /// the transaction is automatically rolled back"). The connection runs the rollback
     /// after the statement it is executing, so the write turn frees within one statement's
-    /// time. The parts already committed stay: each recorded its paths' digests with their
+    /// time. The parts already committed stay: each recorded its paths' file keys with their
     /// rows and stamped no publication, so the next start's comparison
     /// (`RebuildRequest::initial` publishes a whole write) writes only the paths the
     /// interrupted write did not reach.
@@ -5645,7 +5674,7 @@ fn record_commit_failure(tree_revision: &str, form: &'static str, error: &RiftEr
         error = %error,
         causes,
         "the lexical commit failed; the next publication compares every file with the \
-         digests the store recorded"
+         file keys the store recorded"
     );
 }
 
@@ -6241,7 +6270,7 @@ fn prepare_initial_batch(
     }
     let selection_moved = selection == CompleteSelection::Moved;
     if selection_moved {
-        // The visible digests were read from the moved tree, so they name files this
+        // The visible file states were read from the moved tree, so they name files this
         // batch never prepared. Dropped, they cannot make the next whole capture compare
         // this publication equal to that tree.
         candidate.visible_keys = Arc::new(WorkspaceFileKeys::default());
@@ -6356,14 +6385,14 @@ fn complete_preparation_matches(
 }
 
 /// Builds one publication of the startup preparation: the preparation counts alone while
-/// `preparation` is given, and every visible digest for the complete index without it.
+/// `preparation` is given, and every visible file state for the complete index without it.
 ///
 /// Neither reads the dependency context: a version probe that hangs must not keep
 /// prepared files from being served. Both publish with the empty context, and the
 /// complete index marks it [`DependencyContextState::Pending`];
 /// [`publish_dependency_context_after`] reads the context after that publication.
 ///
-/// `cancelled` is read before the build starts and before the visible digests are read. A
+/// `cancelled` is read before the build starts and before the visible file states are read. A
 /// cancelled build answers `rift.server.read_cancelled` and builds nothing.
 fn preparation_publication(
     root: &Path,
@@ -6391,7 +6420,7 @@ fn preparation_publication(
     };
     let visible_files = if preparation.is_some() {
         VisibleWorkspaceFileKeys {
-            digests: Arc::new(WorkspaceFileKeys::default()),
+            file_keys: Arc::new(WorkspaceFileKeys::default()),
             refused: Arc::new(BTreeMap::new()),
         }
     } else {
@@ -6408,7 +6437,7 @@ fn preparation_publication(
         source_policy: Some(source_policy),
         preparation,
         prepared_read_capture: std::sync::Mutex::default(),
-        visible_keys: visible_files.digests,
+        visible_keys: visible_files.file_keys,
         visible_refused: visible_files.refused,
         map: Arc::default(),
         epoch,
@@ -6466,14 +6495,14 @@ async fn ensure_dependency_context_read(context: &IndexSupervisorContext) {
 /// "Same" is one awaited read under one configuration: both snapshots await the same
 /// read (see [`ReadService::awaits_same_context_read`]), so every rebuild between them
 /// left the context inputs and the set of languages in the index as they were, and their
-/// configuration fingerprints are equal, so the same `[dependencies]` table. A source
+/// configuration file states are equal, so the same `[dependencies]` table. A source
 /// edit therefore keeps the read under way. A rebuild that touched a manifest, a
 /// lockfile or the set of languages, and every rescan, awaits a read of its own, so a
 /// context read for another one is never published onto it.
 fn awaits_same_context(current: &PublishedWorkspace, pending: &PublishedWorkspace) -> bool {
     current.preparation.is_none()
         && current.reads.awaits_same_context_read(&pending.reads)
-        && current.configuration.fingerprint == pending.configuration.fingerprint
+        && current.configuration.file_state == pending.configuration.file_state
 }
 
 /// Reads the dependency context the complete publication `pending` awaits and publishes it
@@ -6674,7 +6703,7 @@ fn publish_preparation(
     // Owed a whole capture, which this publication stands behind and never answers.
     let owed_whole = selection_moved || (complete && pending.is_unscoped());
     if (pending.is_unscoped() && !complete)
-        || candidate.configuration.fingerprint != configuration_fingerprint(root)
+        || candidate.configuration.file_state != configuration_file_state(root)
     {
         trace_preparation_superseded(candidate.epoch, observed_epoch, &pending);
         drop(pending);
@@ -7463,7 +7492,7 @@ pub(crate) fn capture_rebuild_with(
         return Ok(CapturedRebuild::Cancelled);
     }
     let unchanged = (change_set.is_empty() || Arc::ptr_eq(&candidate.reads, &previous.reads))
-        && candidate.configuration.fingerprint == previous.configuration.fingerprint;
+        && candidate.configuration.file_state == previous.configuration.file_state;
     if unchanged {
         return Ok(CapturedRebuild::Unchanged {
             published: candidate,
@@ -7665,7 +7694,7 @@ impl CandidateAnswer {
 /// A candidate answers the epoch its capture took. When the observation moved while the
 /// capture ran, the paths that moved are still the lane's pending work, so the same
 /// comparison a rebuild makes - [`PathChanges::resolve`] against the candidate's own
-/// digests - says whether the candidate already holds what they name. A candidate that
+/// file keys - says whether the candidate already holds what they name. A candidate that
 /// holds all of them answers the later observation too, as its twin under that epoch: a
 /// change's own write reaches the watcher after the change captured it, and reading the
 /// same bytes a second time is the work this drops. An observation that names a path the
@@ -7676,7 +7705,7 @@ impl CandidateAnswer {
 /// asks for a rescan too.
 ///
 /// Named full observations inspect the whole tree under [`WorkspaceIndexLimits`]. Other
-/// observations read one digest per retained path. Both run under the publication lane.
+/// observations read one file state per retained path. Both run under the publication lane.
 fn answered_candidate(
     root: &Path,
     candidate: &Arc<PublishedWorkspace>,
@@ -7693,7 +7722,7 @@ fn answered_candidate(
     if pending.whole_waits {
         // The whole work waits for the Git index lock, so its answer comes later whatever
         // it finds. This candidate holds the files named before it.
-        return if candidate.configuration.fingerprint == configuration_fingerprint(root) {
+        return if candidate.configuration.file_state == configuration_file_state(root) {
             CandidateAnswer::Behind
         } else {
             CandidateAnswer::Rescan
@@ -7703,7 +7732,7 @@ fn answered_candidate(
         return CandidateAnswer::Current(Arc::clone(candidate));
     }
     if pending.is_unscoped()
-        || candidate.configuration.fingerprint != configuration_fingerprint(root)
+        || candidate.configuration.file_state != configuration_file_state(root)
         || candidate.holds_files_below_a_gone_path(root, &pending.paths)
         || candidate.names_an_opened_folder(root, &pending.paths)
     {
@@ -7858,7 +7887,7 @@ pub(crate) mod lexical_double {
     pub(crate) const PRODUCT_VERSION: &str = "0.0.45";
 
     /// A lexical store a test controls: every write records what it was asked and waits for
-    /// one permit before it answers, refusing changes, recorded-digest reads, or trigram
+    /// one permit before it answers, refusing changes, recorded-file-key reads, or trigram
     /// batches when told to, and writing through to the attached index when one is held. A write whose future is dropped while the
     /// store still holds it is counted, so a test can prove an abort reached it.
     ///
@@ -7876,6 +7905,7 @@ pub(crate) mod lexical_double {
         trigram_gate: watch::Sender<TrigramGate>,
         trigram_arrivals: watch::Sender<usize>,
         trigram_batches: AtomicUsize,
+        log_carries: watch::Sender<usize>,
     }
 
     /// Which trigram batches wait at the double's gate, and how many held ones may pass.
@@ -7943,6 +7973,7 @@ pub(crate) mod lexical_double {
                 trigram_gate: watch::Sender::new(TrigramGate::default()),
                 trigram_arrivals: watch::Sender::new(0),
                 trigram_batches: AtomicUsize::new(0),
+                log_carries: watch::Sender::new(0),
             })
         }
 
@@ -7997,6 +8028,21 @@ pub(crate) mod lexical_double {
             self.trigram_batches.load(Ordering::SeqCst)
         }
 
+        /// How many times the lane had the log carried over.
+        pub(crate) fn log_carries(&self) -> usize {
+            *self.log_carries.borrow()
+        }
+
+        /// Waits until the lane had the log carried over `count` times.
+        pub(crate) async fn log_carries_reach(&self, count: usize) -> TestResult {
+            let mut carries = self.log_carries.subscribe();
+            carries
+                .wait_for(|carried| *carried >= count)
+                .await
+                .map(drop)?;
+            Ok(())
+        }
+
         /// How many writes had their future dropped while the store still held them.
         pub(crate) fn dropped_while_held(&self) -> usize {
             self.dropped_while_held.load(Ordering::SeqCst)
@@ -8020,12 +8066,12 @@ pub(crate) mod lexical_double {
             self.refuse_changes.store(false, Ordering::SeqCst);
         }
 
-        /// Refuses every recorded-digest read until [`Self::accept_reads`].
+        /// Refuses every recorded-file-key read until [`Self::accept_reads`].
         pub(crate) fn refuse_reads(&self) {
             self.refuse_reads.store(true, Ordering::SeqCst);
         }
 
-        /// Answers recorded-digest reads again, as a store that recovered would.
+        /// Answers recorded-file-key reads again, as a store that recovered would.
         pub(crate) fn accept_reads(&self) {
             self.refuse_reads.store(false, Ordering::SeqCst);
         }
@@ -8171,6 +8217,11 @@ pub(crate) mod lexical_double {
                 None => Ok(TrigramBatch::default()),
             }
         }
+
+        fn carry_log_over(&self) -> Result<(), RiftError> {
+            self.log_carries.send_modify(|carried| *carried += 1);
+            Ok(())
+        }
     }
 }
 
@@ -8226,20 +8277,20 @@ pub(crate) mod tests {
     use rift_protocol::error as wire;
     use rift_server::LspProcessKey;
     #[test]
-    fn profile_configuration_fingerprint_tracks_root_edits() -> TestResult {
+    fn profile_configuration_file_state_tracks_root_edits() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("docs"))?;
         let path = directory.path().join("rift.toml");
         fs::write(&path, "[profiles.docs]\nroot = 'docs'\n")?;
         let root = directory.path().join("docs");
-        let before = super::configuration_fingerprint(&root);
+        let before = super::configuration_file_state(&root);
         fs::write(
             &path,
             "[profiles.docs]\nroot = 'docs'\n[profiles.docs.languages.typescript]\nenabled = false\n",
         )?;
-        let after = super::configuration_fingerprint(&root);
+        let after = super::configuration_file_state(&root);
         assert_ne!(before, after);
-        assert_eq!(after, super::configuration_fingerprint(directory.path()));
+        assert_eq!(after, super::configuration_file_state(directory.path()));
         Ok(())
     }
 
@@ -8252,13 +8303,13 @@ pub(crate) mod tests {
         let text = "[source]\nrespect_gitignore = false\n";
         fs::write(&path, text)?;
         fs::write(&replacement, text)?;
-        let before = super::configuration_fingerprint(directory.path());
+        let before = super::configuration_file_state(directory.path());
         fs::rename(&replacement, &path)?;
-        let after = super::configuration_fingerprint(directory.path());
+        let after = super::configuration_file_state(directory.path());
         assert_ne!(before, after);
         assert_eq!(
             after,
-            ConfigurationFingerprint::Captured {
+            ConfigurationFileState::Captured {
                 stat: rift_protocol::file_identity::FileStat::of(&fs::metadata(&path)?),
                 path: rift_server::configuration_file(directory.path()),
             }
@@ -8274,8 +8325,8 @@ pub(crate) mod tests {
             "[source]\nrespect_gitignore = false\n",
         )?;
         assert!(matches!(
-            super::configuration_fingerprint(directory.path()),
-            ConfigurationFingerprint::Captured { .. }
+            super::configuration_file_state(directory.path()),
+            ConfigurationFileState::Captured { .. }
         ));
 
         fs::write(directory.path().join("rift.toml"), "invalid = true\n")?;
@@ -8315,8 +8366,8 @@ pub(crate) mod tests {
             ],
         )?;
         assert!(matches!(
-            super::configuration_fingerprint(directory.path()),
-            ConfigurationFingerprint::Captured { stat, .. } if stat.length > rift_server::CONFIGURATION_FILE_BYTES_MAX
+            super::configuration_file_state(directory.path()),
+            ConfigurationFileState::Captured { stat, .. } if stat.length > rift_server::CONFIGURATION_FILE_BYTES_MAX
         ));
         Ok(())
     }
@@ -8344,7 +8395,7 @@ pub(crate) mod tests {
 
     use super::lexical_double::{LANE_ATTEMPTS_MAX, LANE_POLL, LANE_WAIT_MAX, StoreDouble};
     use super::{
-        ChangeSet, ConfigurationFingerprint, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT,
+        ChangeSet, ConfigurationFileState, IndexState, IndexValidation, LEXICAL_COMMIT_TIMEOUT,
         LEXICAL_COMMIT_TIMEOUT_MAX, LEXICAL_HELD_PATHS_MAX, LEXICAL_HELD_REVISIONS_MAX,
         LEXICAL_UNIT_COMMIT_BUDGET, LexicalCommitState, LexicalLane, LexicalWrite, PathChanges,
         PublishedWorkspace, RebuildOutcome, RebuildRequest, WorkerLanes, WorkspaceCandidate,
@@ -8480,7 +8531,7 @@ pub(crate) mod tests {
 
     /// The publication the context reader makes of `published`: the same index with the
     /// dependency context read for it. A capture reads no context itself.
-    pub(super) fn with_read_context(
+    pub(crate) fn with_read_context(
         root: &std::path::Path,
         published: Arc<PublishedWorkspace>,
     ) -> TestResult<Arc<PublishedWorkspace>> {
@@ -8776,8 +8827,8 @@ pub(crate) mod tests {
         assert_eq!(actual.epoch, expected.epoch);
         assert_eq!(actual.revision, expected.revision);
         assert_eq!(
-            actual.configuration.fingerprint,
-            expected.configuration.fingerprint
+            actual.configuration.file_state,
+            expected.configuration.file_state
         );
         assert_eq!(
             actual.configuration.source_visibility().respect_gitignore(),
@@ -9162,7 +9213,7 @@ pub(crate) mod tests {
                 super::capture_prepared_workspace(fixture.root(), &fixture.before, &last, &|| {
                     false
                 })?;
-            Ok((tree, super::configuration_fingerprint(fixture.root())))
+            Ok((tree, super::configuration_file_state(fixture.root())))
         };
         let published_epoch = fixture.before.epoch;
         fs::write(fixture.root().join(".gitignore"), "generated.rs\n")?;
@@ -9220,7 +9271,7 @@ pub(crate) mod tests {
     fn reads_of_a_moving_tree_stop_no_whole_capture() -> TestResult {
         let fixture = publication_fixture()?;
         let validation = &fixture.validation;
-        let configuration = super::configuration_fingerprint(fixture.root());
+        let configuration = super::configuration_file_state(fixture.root());
         let capture = |text: &str| -> TestResult<_> {
             fs::write(fixture.root().join("lib.rs"), text)?;
             let last = rift_index::LastCapture::default();
@@ -10073,8 +10124,8 @@ pub(crate) mod tests {
             return Err("the fixture capture must be stable".into());
         };
 
-        let digests = published.reads.workspace_states();
-        let held: Vec<&str> = digests.iter().map(|(path, _)| path.as_str()).collect();
+        let file_keys = published.reads.workspace_states();
+        let held: Vec<&str> = file_keys.iter().map(|(path, _)| path.as_str()).collect();
         assert!(
             held.iter()
                 .all(|path| !path.starts_with(rift_core::constants::RIFT_STATE_DIRECTORY)),
@@ -10660,7 +10711,7 @@ pub(crate) mod tests {
         assert_eq!(
             published.visible_keys.get(&ProjectPath::new("docs")?),
             None,
-            "a directory has no visible file digest"
+            "a directory has no visible file state"
         );
         Ok(())
     }
@@ -10668,11 +10719,11 @@ pub(crate) mod tests {
     /// A per-file byte bound small enough that [`LEFT_OUT_FILES`]'s oversized file passes it.
     ///
     /// Under the default `[search.text] large_files = "split"` a file past the bound is held
-    /// as unparsed text with a digest; `"skip"` leaves it out before its bytes are read.
+    /// as unparsed text with a file key; `"skip"` leaves it out before its bytes are read.
     const SMALL_MAX_FILE: &str =
         "[providers.syntax]\nmax_file = \"60b\"\n\n[search.text]\nlarge_files = \"skip\"\n";
 
-    /// Files the catalog leaves out before digesting their bytes: one past
+    /// Files the catalog leaves out before it holds their bytes: one past
     /// [`SMALL_MAX_FILE`], and one holding a NUL byte.
     const LEFT_OUT_FILES: [(&str, &[u8]); 2] = [
         (
@@ -10697,7 +10748,7 @@ pub(crate) mod tests {
         assert!(
             previous.reads.file_key(&path).is_none()
                 && previous.reads.file_warning(&path).is_some(),
-            "{name} is left out with a warning and no digest"
+            "{name} is left out with a warning and no file key"
         );
         Ok(previous)
     }
@@ -10823,7 +10874,7 @@ pub(crate) mod tests {
                 .visible_file_states_cancellable(&|| false)?
                 .iter()
                 .filter(|(path, _)| published.reads.file_state(path).is_none())
-                .map(|(path, digest)| (path.clone(), digest)),
+                .map(|(path, file_key)| (path.clone(), file_key)),
         ))
     }
 
@@ -10882,8 +10933,8 @@ pub(crate) mod tests {
             super::complete_visible_keys(root, &built.reads, policy)?,
             built.update_visible_keys(root, &built.reads, &named)?,
         ] {
-            assert!(keyed.digests.get(&late).is_none());
-            assert!(keyed.digests.get(&opaque).is_some());
+            assert!(keyed.file_keys.get(&late).is_none());
+            assert!(keyed.file_keys.get(&opaque).is_some());
         }
 
         // The rebuild that took in another path of the same moment leaves the file to the next.
@@ -10958,7 +11009,7 @@ pub(crate) mod tests {
                 .visible_file_states_cancellable(&|| false)?
                 .iter()
                 .filter(|(path, _)| excluded.reads.file_state(path).is_none())
-                .map(|(path, digest)| (path.clone(), digest)),
+                .map(|(path, file_key)| (path.clone(), file_key)),
         );
         assert_eq!(excluded.visible_keys.as_ref(), &unheld);
         assert!(
@@ -10968,7 +11019,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A file left out before its bytes were digested has no digest, and a deleted path
+    /// A file left out before its bytes were held has no file key, and a deleted path
     /// has none either. The warning the publication records tells them apart, so the
     /// rebuild that observes the deletion removes the path and its warning with it.
     #[test]
@@ -10995,7 +11046,7 @@ pub(crate) mod tests {
     }
 
     /// A left-out file written again with the same bytes is still on disk and still left
-    /// out, so it keeps its warning. Captured raw digests compare binary files; oversized
+    /// out, so it keeps its warning. Captured file states compare binary files; oversized
     /// files compare their refusal. Neither unchanged file requires an index rebuild.
     #[test]
     fn a_left_out_file_written_with_the_same_bytes_keeps_its_warning() -> TestResult {
@@ -11877,7 +11928,7 @@ pub(crate) mod tests {
         )?;
         let reconfigured = rebuild(2)?;
         assert_ne!(
-            reconfigured.configuration.fingerprint, previous.configuration.fingerprint,
+            reconfigured.configuration.file_state, previous.configuration.file_state,
             "an index-owned change builds under the new configuration"
         );
         Ok(())
@@ -12053,8 +12104,8 @@ pub(crate) mod tests {
             assert_eq!(changed_paths(&change_set), Some(Vec::new()), "{workers}");
             assert!(Arc::ptr_eq(&previous.reads, &published.reads), "{workers}");
             assert_eq!(
-                published.configuration.fingerprint,
-                super::configuration_fingerprint(root),
+                published.configuration.file_state,
+                super::configuration_file_state(root),
                 "{workers}"
             );
             previous = published;
@@ -12327,26 +12378,26 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_configuration_fingerprints_as_missing() -> TestResult {
+    fn an_unreadable_configuration_reads_as_missing() -> TestResult {
         use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("rift.toml");
         fs::write(&path, "[providers.history]\nenabled = true\n")?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
-        let fingerprint = super::configuration_fingerprint(directory.path());
+        let file_state = super::configuration_file_state(directory.path());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        assert_eq!(fingerprint, ConfigurationFingerprint::MissingOrUnreadable);
+        assert_eq!(file_state, ConfigurationFileState::MissingOrUnreadable);
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_configuration_bytes_fingerprint_as_missing() -> TestResult {
+    fn unreadable_configuration_bytes_read_as_missing() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("rift.toml"))?;
         assert_eq!(
-            super::configuration_fingerprint(directory.path()),
-            ConfigurationFingerprint::MissingOrUnreadable
+            super::configuration_file_state(directory.path()),
+            ConfigurationFileState::MissingOrUnreadable
         );
         Ok(())
     }
@@ -12993,7 +13044,7 @@ pub(crate) mod tests {
         let cold = published_facts(stable_candidate(root, 0)?.as_ref())?;
         let watcher = super::unwatched(root, &validation)?;
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
-        let published = publication_matching(&state, &validation, &cold.digests).await;
+        let published = publication_matching(&state, &validation, &cold.held_bytes).await;
         validation.cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
         assert_eq!(published_facts(published?.as_ref())?, cold);
@@ -13568,7 +13619,7 @@ pub(crate) mod tests {
             let watcher = super::unwatched(root, &validation)?;
             let supervisor =
                 tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
-            let published = publication_matching(&state, &validation, &cold.digests).await;
+            let published = publication_matching(&state, &validation, &cold.held_bytes).await;
             validation.cancellation.cancel();
             tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
             let published = published?;
@@ -13629,7 +13680,7 @@ pub(crate) mod tests {
         assert!(validation.locked_pending().covers_whole_workspace());
         let watcher = super::unwatched(root, &validation)?;
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
-        let published = publication_matching(&state, &validation, &cold.digests).await;
+        let published = publication_matching(&state, &validation, &cold.held_bytes).await;
         validation.cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
         assert_eq!(published_facts(published?.as_ref())?, cold);
@@ -13699,7 +13750,7 @@ pub(crate) mod tests {
         let cold = published_facts(stable_candidate(root, 0)?.as_ref())?;
         let watcher = super::unwatched(root, &validation)?;
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
-        let published = publication_matching(&state, &validation, &cold.digests).await;
+        let published = publication_matching(&state, &validation, &cold.held_bytes).await;
         validation.cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(30), supervisor).await??;
         assert_eq!(published_facts(published?.as_ref())?, cold);
@@ -13737,7 +13788,7 @@ pub(crate) mod tests {
         assert_eq!(outcome, RebuildOutcome::Superseded);
         let watcher = super::unwatched(root, &validation)?;
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
-        let published = publication_matching(&state, &validation, &cold.digests).await;
+        let published = publication_matching(&state, &validation, &cold.held_bytes).await;
         validation.cancellation.cancel();
         tokio::time::timeout(Duration::from_secs(5), supervisor).await??;
         let published = published?;
@@ -13755,7 +13806,7 @@ pub(crate) mod tests {
     }
 
     /// The complete batch's publication reads its cancellation at two points: before it
-    /// starts and before the visible digests. It reads no dependency context, so the two
+    /// starts and before the visible file states. It reads no dependency context, so the two
     /// checks that guarded that read are gone with it; the read that follows the
     /// publication observes its own cancellation. A cancellation seen at either check
     /// answers `rift.server.read_cancelled` and builds no publication.
@@ -14833,8 +14884,8 @@ pub(crate) mod tests {
         );
         let published = Arc::clone(&context.published.read().await.current);
         assert_eq!(
-            published.configuration.fingerprint,
-            super::configuration_fingerprint(root)
+            published.configuration.file_state,
+            super::configuration_file_state(root)
         );
         assert!(published.reads.file_key(&lib).is_some());
         assert!(
@@ -15293,6 +15344,49 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The log is carried over once the trigram batch after a write ended and no other write
+    /// is held: not before the first write answers, and not between two writes.
+    #[tokio::test]
+    async fn the_log_is_carried_over_once_no_write_is_held() -> TestResult {
+        let directory = pinned_workspace()?;
+        let first = candidate_declaring(directory.path(), 0, "firstbeta")?;
+        let first_revision = first.reads.tree_revision().to_owned();
+        let second = candidate_declaring(directory.path(), 1, "beacon")?;
+        let second_revision = second.reads.tree_revision().to_owned();
+        let double = StoreDouble::new();
+        let cancellation = CancellationToken::new();
+        let _cancel = cancellation.clone().drop_guard();
+        let lane = LexicalLane::spawn_over(
+            Arc::clone(&double),
+            super::lexical_double::UNBOUNDED,
+            WorkerLanes::isolated(2, 60_000).collection,
+            cancellation.clone(),
+            Arc::from(super::lexical_double::PRODUCT_VERSION),
+        );
+        // The batch a new lane owes ends before the first write is handed.
+        tokio::time::timeout(LANE_WAIT_MAX, double.log_carries_reach(1)).await??;
+
+        double.hold_trigrams_after_writes(1);
+        double.release_one();
+        lane.request(super::lexical_write(&first, &ChangeSet::Full), first);
+        commit_state_within_bound(&lane, &first_revision, LexicalCommitState::Settled).await?;
+        tokio::time::timeout(LANE_WAIT_MAX, double.trigram_arrivals_reach(2)).await??;
+        assert_eq!(double.log_carries(), 1, "the first write answered");
+
+        lane.request(super::lexical_write(&second, &ChangeSet::Full), second);
+        double.release_trigram_batch();
+        double.release_one();
+        commit_state_within_bound(&lane, &second_revision, LexicalCommitState::Settled).await?;
+        tokio::time::timeout(LANE_WAIT_MAX, double.trigram_arrivals_reach(3)).await??;
+        assert_eq!(double.log_carries(), 1, "the second write was held");
+
+        double.release_trigrams();
+        tokio::time::timeout(LANE_WAIT_MAX, double.log_carries_reach(2)).await??;
+        cancellation.cancel();
+        ended_within_bound(&lane).await?;
+        Ok(())
+    }
+
     /// A trigram batch the store refuses is recorded as a warning and owes nothing more:
     /// the lane waits for the next write, which owes a batch again.
     #[tokio::test]
@@ -15340,7 +15434,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_whole_write_compares_the_recorded_digests_and_writes_only_what_moved() -> TestResult
+    async fn a_whole_write_compares_the_recorded_file_keys_and_writes_only_what_moved() -> TestResult
     {
         let directory = pinned_workspace()?;
         fs::write(directory.path().join("kept.rs"), "pub fn keptalpha() {}\n")?;
@@ -15490,11 +15584,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_change_keeps_its_replaced_paths_and_digests_while_leaving_out_the_unit() -> TestResult {
+    fn a_change_keeps_its_replaced_paths_and_file_keys_while_leaving_out_the_unit() -> TestResult {
         let fixture_file_key_1 = rift_core::FileKey::released(
             concat!(
                 module_path!(),
-                "::a_change_keeps_its_replaced_paths_and_digests_while_leaving_out_the_unit"
+                "::a_change_keeps_its_replaced_paths_and_file_keys_while_leaving_out_the_unit"
             )
             .to_owned(),
             "1".to_owned(),
@@ -16002,11 +16096,11 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A whole write reads the digests the store recorded before it opens a transaction, so a
+    /// A whole write reads the file keys the store recorded before it opens a transaction, so a
     /// store that refuses the read leaves the comparison owed with the store's own cause,
     /// and the next publication compares again once the store answers.
     #[tokio::test]
-    async fn a_refused_recorded_digest_read_leaves_the_whole_comparison_owed() -> TestResult {
+    async fn a_refused_recorded_file_key_read_leaves_the_whole_comparison_owed() -> TestResult {
         let directory = pinned_workspace()?;
         let first = candidate_declaring(directory.path(), 0, "firstbeta")?;
         let second = candidate_declaring(directory.path(), 1, "secondgamma")?;
@@ -16036,7 +16130,7 @@ pub(crate) mod tests {
         );
         assert!(
             double.calls().is_empty(),
-            "no transaction opens without the recorded digests"
+            "no transaction opens without the recorded file keys"
         );
 
         double.accept_reads();
@@ -16444,7 +16538,7 @@ pub(crate) mod tests {
         );
         commit_state_within_bound(&lane, &revision, LexicalCommitState::Settled).await?;
         let written = restarted.applied().pop().ok_or("the restart wrote once")?;
-        for (path, _digest) in kept.iter() {
+        for (path, _file_key) in kept.iter() {
             assert!(
                 !written.contains(path),
                 "{path} was already written: {written:?}"
@@ -17755,8 +17849,8 @@ pub(crate) mod tests {
 
     /// Complete indexed facts exposed by one immutable read publication.
     #[derive(Debug, PartialEq)]
-    pub(super) struct PublishedFacts {
-        digests: BTreeMap<ProjectPath, (String, bool)>,
+    pub(crate) struct PublishedFacts {
+        held_bytes: BTreeMap<ProjectPath, (String, bool)>,
         map: WorkspaceMap,
         documents: Vec<IndexDocument>,
         documentation: serde_json::Value,
@@ -17766,7 +17860,7 @@ pub(crate) mod tests {
         edges: BTreeSet<EdgeRow>,
     }
 
-    pub(super) fn published_facts(published: &PublishedWorkspace) -> TestResult<PublishedFacts> {
+    pub(crate) fn published_facts(published: &PublishedWorkspace) -> TestResult<PublishedFacts> {
         let reads = &published.reads;
         let documents = reads.index_documents();
         let mut ids = BTreeSet::new();
@@ -17839,7 +17933,7 @@ pub(crate) mod tests {
         let mut map = reads.workspace_map();
         map.revision = rift_protocol::read::TreeRevision(String::new());
         Ok(PublishedFacts {
-            digests: reads.workspace_index().held_bytes(),
+            held_bytes: reads.workspace_index().held_bytes(),
             map,
             documents,
             documentation: serde_json::to_value(reads.documentation_snapshot().index())?,
@@ -17974,7 +18068,7 @@ pub(crate) mod tests {
 
     /// A native workspace watcher publishes complete facts equal to a cold build.
     ///
-    /// The startup publication is the first whose digests equal a cold build's, read once
+    /// The startup publication is the first whose held bytes equal a cold build's, read once
     /// the supervisor runs. `FSEvents` can deliver the fixture's own writes, made before the
     /// watcher started, while the preparation runs: a `src` directory event asks for the
     /// whole workspace, the preparation's publication is superseded, and the supervisor's
@@ -18022,7 +18116,7 @@ pub(crate) mod tests {
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));
 
         let observed = async {
-            let startup = publication_matching(&state, &validation, &cold_a_facts.digests)
+            let startup = publication_matching(&state, &validation, &cold_a_facts.held_bytes)
                 .await
                 .map_err(|error| {
                     format!(
@@ -18055,7 +18149,7 @@ pub(crate) mod tests {
                 "changed fixture must retain documentation references"
             );
             let expected_facts = published_facts(&cold_b)?;
-            let expected = &expected_facts.digests;
+            let expected = &expected_facts.held_bytes;
             let publication = publication_matching(&state, &validation, expected).await?;
             let watched_facts = published_facts(&publication)?;
 

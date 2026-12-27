@@ -1,23 +1,34 @@
 //! New places of rows whose text an edit left unchanged.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rift_protocol::read::{Documentation, EdgeKind, Signature, SymbolKind};
 
 use crate::{ByteRange, RustPreludeMacros, ScopeRange, StaticFunctionContext};
 
-/// Where a position of the old text lies in the new one, for rows of statements outside an edit.
+/// Elements from a statement down to the body that holds its members, both counted, at most.
+pub(super) const SPINE_MAX: usize = 4;
+
+/// Where a position of the old text lies in the new one, for rows of statements outside an edit
+/// and of members outside it in the statement that holds it.
 ///
-/// Such a row names positions of its own statement, of the whole file, or of another statement
-/// it was checked with. Only the last can lie inside the edit, and has no new place then.
+/// Such a row names positions of its own statement, of the statement around it, of the whole
+/// file, or of another statement it was checked with. Only the last can lie inside the edit, and
+/// has no new place then.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Place {
-    /// End of the last statement before the edit.
+    /// Start of the scope of the file, in the old and in the new text. It moves with the spaces
+    /// before the first statement.
+    pub(super) start: (u64, u64),
+    /// End of the last statement or member before the edit, or the start of the body around it,
+    /// or zero.
     pub(super) front_end: u64,
-    /// Start of the first statement after the edit, in the old and in the new text.
+    /// Start of the first statement or member after the edit, in the old and in the new text.
     pub(super) back: Option<(u64, u64)>,
-    /// Ends of the tree and of the text, in the old and in the new text.
-    pub(super) ends: [(u64, u64); 2],
+    /// Ends of the tree, of the text and of the elements around the edit, in the old and in the
+    /// new text.
+    pub(super) ends: [(u64, u64); 2 + SPINE_MAX],
 }
 
 impl Place {
@@ -52,11 +63,14 @@ impl Place {
 
     /// The new place of `position`, or `None` when the edit holds it.
     pub(super) fn position(self, position: u64) -> Option<u64> {
+        if position == self.start.0 {
+            return Some(self.start.1);
+        }
         if position <= self.front_end {
             return Some(position);
         }
-        if let Some((old, new)) = self.back {
-            return position.checked_sub(old)?.checked_add(new);
+        if let Some((old, new)) = self.back.filter(|(old, _)| *old <= position) {
+            return (position - old).checked_add(new);
         }
         let mut ends = self.ends.iter();
         ends.find(|(old, _)| *old == position).map(|(_, new)| *new)
@@ -295,33 +309,86 @@ impl Moved for StaticFunctionContext {
     }
 }
 
-/// Bounds of one row list: how many rows each part of a walk had collected.
+/// Parts of one kind in a joined walk. Walked and kept parts take turns, a walked one first:
+/// the root and the statements before the edit; the edited statements down to the body that
+/// holds the edit and its members before it; the edited members and those after them; what
+/// follows that body among the edited statements and the statements after the edit.
+const PARTS: usize = 4;
+
+/// One part of a joined walk.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Part {
+    Walked(usize),
+    Kept(usize),
+}
+
+impl Part {
+    /// Every part, in the order of the joined walk.
+    pub(super) fn all() -> impl Iterator<Item = Self> {
+        (0..PARTS).flat_map(|part| [Self::Walked(part), Self::Kept(part)])
+    }
+}
+
+/// Bounds of one row list: which rows of the new and of the kept list each part has.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Bounds {
-    /// Rows of the root alone, in the kept and in the new list.
-    pub(super) root: (usize, usize),
-    /// Kept rows up to the edited statements.
-    pub(super) front: usize,
-    /// Kept rows up to the statements after the edit.
-    pub(super) back: usize,
-    /// Rows of the new list, which holds the root and the edited statements.
-    pub(super) edited: usize,
+    /// Ends of the walked parts, which follow each other in the new list.
+    walked: [usize; PARTS],
+    /// Starts and ends of the kept parts in the kept list.
+    kept: [(usize, usize); PARTS],
 }
 
 impl Bounds {
-    /// The new place of an index of the kept list before the edit.
-    pub(super) fn before(self, index: usize) -> Option<usize> {
-        index.checked_sub(self.root.0)?.checked_add(self.root.1)
+    /// `None` when the parts do not follow each other.
+    pub(super) fn new(walked: [usize; PARTS], kept: [(usize, usize); PARTS]) -> Option<Self> {
+        let ordered =
+            walked.is_sorted() && kept.iter().flat_map(|part| [part.0, part.1]).is_sorted();
+        ordered.then_some(Self { walked, kept })
     }
 
-    /// The place of an index of the new list between the kept rows.
-    pub(super) fn within(self, index: usize) -> Option<usize> {
-        index.checked_add(self.front.checked_sub(self.root.0)?)
+    /// The rows of `part` in its own list.
+    pub(super) fn rows(self, part: Part) -> Range<usize> {
+        match part {
+            Part::Walked(0) => 0..self.walked[0],
+            Part::Walked(part) => self.walked[part - 1]..self.walked[part],
+            Part::Kept(part) => self.kept[part].0..self.kept[part].1,
+        }
     }
 
-    /// The new place of an index of the kept list after the edit.
-    pub(super) fn after(self, index: usize) -> Option<usize> {
-        self.within(index.checked_sub(self.back)?.checked_add(self.edited)?)
+    /// Rows of the joined list before `part`.
+    fn start(self, part: Part) -> usize {
+        let (walked, kept) = match part {
+            Part::Walked(part) => (part.checked_sub(1), part),
+            Part::Kept(part) => (Some(part), part),
+        };
+        let kept = self.kept[..kept].iter().map(|(start, end)| end - start);
+        walked.map_or(0, |last| self.walked[last]) + kept.sum::<usize>()
+    }
+
+    /// The new place of a length its list had inside `part` or at one of its ends.
+    pub(super) fn length(self, part: Part, length: usize) -> Option<usize> {
+        let rows = self.rows(part);
+        (rows.start <= length && length <= rows.end).then(|| self.start(part) + length - rows.start)
+    }
+
+    /// The new place of the row at `index` of the new list.
+    pub(super) fn walked_row(self, index: usize) -> Option<usize> {
+        self.row(index, Part::Walked)
+    }
+
+    /// The new place of the element at `index` of the kept list. The body that holds the edit
+    /// is the last element before its members, and is walked again.
+    pub(super) fn kept_element(self, index: usize) -> Option<usize> {
+        if index.checked_add(1)? == self.kept[1].0 {
+            return self.start(Part::Kept(1)).checked_sub(1);
+        }
+        self.row(index, Part::Kept)
+    }
+
+    fn row(self, index: usize, part: fn(usize) -> Part) -> Option<usize> {
+        let mut parts = (0..PARTS).map(part);
+        let part = parts.find(|part| self.rows(*part).contains(&index))?;
+        self.length(part, index)
     }
 }
 
@@ -341,17 +408,22 @@ impl Join {
     /// Puts the `kept` rows around the edited ones of the next list.
     pub(crate) fn rows<Row: Moved>(&mut self, rows: &mut Vec<Row>, kept: Vec<Row>) -> Option<()> {
         let bounds = self.bounds.next()?;
-        let before = bounds.front.checked_sub(bounds.root.0)?;
-        let between = bounds.back.checked_sub(bounds.front)?;
-        rows.reserve(kept.len().saturating_sub(between));
-        let edited = rows.split_off(bounds.root.1);
-        let mut kept = kept.into_iter().skip(bounds.root.0);
-        for row in kept.by_ref().take(before) {
-            rows.push(row.moved(self.place)?);
-        }
-        rows.extend(edited);
-        for row in kept.skip(between) {
-            rows.push(row.moved(self.place)?);
+        let mut walked = std::mem::take(rows).into_iter();
+        let mut kept = kept.into_iter();
+        let mut taken = 0;
+        rows.reserve(bounds.start(Part::Walked(PARTS)));
+        for part in Part::all() {
+            let range = bounds.rows(part);
+            match part {
+                Part::Walked(_) => rows.extend(walked.by_ref().take(range.len())),
+                Part::Kept(_) => {
+                    kept.by_ref().take(range.start - taken).for_each(drop);
+                    taken = range.end;
+                    for row in kept.by_ref().take(range.len()) {
+                        rows.push(row.moved(self.place)?);
+                    }
+                }
+            }
         }
         Some(())
     }

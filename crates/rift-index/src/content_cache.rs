@@ -770,7 +770,7 @@ mod tests {
         let provider = registry::provider_for_extension("rs").ok_or("Rust provider")?;
         let path = ProjectPath::new("lib.rs")?;
         let limits = SyntaxLimits::default();
-        let digest = identity(7, source.len());
+        let file_key = identity(7, source.len());
         let facts = provider
             .analyze(
                 SyntaxSource {
@@ -786,14 +786,14 @@ mod tests {
             )?
             .into_facts();
         let cache = WorkspaceContentCache::default().for_workspace(&main)?;
-        cache.remember(&digest, (limits, 0), provider, &facts, 2, false);
+        cache.remember(&file_key, (limits, 0), provider, &facts, 2, false);
         cache.flush_repository()?;
         drop(cache);
 
         let cache = WorkspaceContentCache::default().for_workspace(&linked)?;
         let restored = cache
             .restore(
-                &digest,
+                &file_key,
                 (
                     source,
                     FileKey::released("fixture-record".into(), "7".into(), "source".into()),
@@ -805,15 +805,15 @@ mod tests {
         assert_eq!(restored.as_ref(), facts.as_ref());
         assert!(!Arc::ptr_eq(&restored, &facts));
         assert!(
-            cache.holds_syntax(&digest, (limits, 0), provider),
+            cache.holds_syntax(&file_key, (limits, 0), provider),
             "a linked worktree finds the saved facts without reading them"
         );
-        assert!(!cache.holds_syntax(&digest, (limits, 1), provider));
+        assert!(!cache.holds_syntax(&file_key, (limits, 1), provider));
         assert!(!cache.holds_syntax(&identity(9, source.len()), (limits, 0), provider));
         assert!(
             cache
                 .restore(
-                    &digest,
+                    &file_key,
                     (
                         source,
                         FileKey::released("fixture-record".into(), "7".into(), "source".into())
@@ -869,10 +869,10 @@ mod tests {
             )
             .expect("source parses")
             .into_facts();
-        let digest = identity(7, source.len());
+        let file_key = identity(7, source.len());
         let cache = WorkspaceContentCache::default();
         cache.insert(
-            &digest,
+            &file_key,
             (SyntaxLimits::default(), 0),
             registered,
             &source,
@@ -881,11 +881,11 @@ mod tests {
         );
 
         let (custom_source, custom_syntax) =
-            cache.get(&digest, (SyntaxLimits::default(), 0), &custom);
+            cache.get(&file_key, (SyntaxLimits::default(), 0), &custom);
         assert!(custom_source.is_none());
         assert!(custom_syntax.is_none());
         let (registered_source, registered_syntax) =
-            cache.get(&digest, (SyntaxLimits::default(), 0), registered);
+            cache.get(&file_key, (SyntaxLimits::default(), 0), registered);
         assert!(registered_source.is_some());
         assert!(registered_syntax.is_some());
         assert_eq!(cache.entry_count(), 1);
@@ -916,22 +916,22 @@ mod tests {
                 )
                 .expect("source parses")
                 .into_facts();
-            let digest = identity(u8::try_from(index).expect("fixture id"), source.len());
-            cache.insert(&digest, (limits, 0), provider, &source, &syntax, 128);
-            live.push((digest, source, syntax));
+            let file_key = identity(u8::try_from(index).expect("fixture id"), source.len());
+            cache.insert(&file_key, (limits, 0), provider, &source, &syntax, 128);
+            live.push((file_key, source, syntax));
         }
         assert_eq!(cache.entry_count(), 128);
 
-        let (digest, source, syntax) = live.last().expect("last live source");
+        let (file_key, source, syntax) = live.last().expect("last live source");
         let (shared_source, shared_syntax) =
-            cache.insert(digest, (limits, 0), provider, source, syntax, 8);
+            cache.insert(file_key, (limits, 0), provider, source, syntax, 8);
 
         assert_eq!(cache.entry_count(), 8);
         assert!(Arc::ptr_eq(source, &shared_source));
         assert!(Arc::ptr_eq(syntax, &shared_syntax));
         assert_eq!(shared_source.as_str(), "pub fn beacon_127() {}\n");
         assert_eq!(shared_syntax.symbols()[0].name, "beacon_127");
-        let (reused_source, reused_syntax) = cache.get(digest, (limits, 0), provider);
+        let (reused_source, reused_syntax) = cache.get(file_key, (limits, 0), provider);
         assert!(Arc::ptr_eq(
             &reused_source.expect("cached source remains live"),
             source

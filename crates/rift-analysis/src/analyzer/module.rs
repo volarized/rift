@@ -54,7 +54,7 @@ impl SelectedFile<'_> {
 pub(super) type Anchors = BTreeMap<String, Arc<BTreeMap<String, SymbolAddress>>>;
 
 #[cfg(test)]
-mod digest_tests;
+mod captured_key_tests;
 #[cfg(test)]
 mod symbol_fqdns;
 
@@ -615,11 +615,15 @@ fn python_file_module(
 }
 
 /// The addresses of the declarations one Python file makes as `module`.
+///
+/// An address follows from the module and the qualified name, so one an earlier state of the
+/// file made as the same module, in `known`, is taken as it is.
 fn python_anchors(
     input: &ModulePlacementInput<'_>,
     syntax: &SyntaxFacts,
     source: crate::PackageSource<'_>,
     module: &[String],
+    known: Option<&BTreeMap<String, SymbolAddress>>,
 ) -> BTreeMap<String, SymbolAddress> {
     let mut anchors = BTreeMap::new();
     for symbol in syntax.symbols() {
@@ -663,6 +667,10 @@ fn python_anchors(
                 }
                 names
             };
+            if let Some(identity) = known.and_then(|known| known.get(&symbol.qualified_name)) {
+                anchors.insert(symbol.qualified_name.clone(), identity.clone());
+                continue;
+            }
             names.into_iter().map(str::to_owned).collect()
         };
         let path = if let [script] = module
@@ -1050,14 +1058,18 @@ mod tests {
 #[cfg(test)]
 mod runtime_tests;
 
-/// Ancestor metadata read by module placement for one source path.
+/// The files above one source path that module placement reads for it.
 #[must_use]
 pub fn module_context_paths(path: &str) -> Vec<String> {
     let mut paths = Vec::new();
+    let is_python = PythonExtension::split(path).is_some();
     let mut directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
     loop {
         paths.push(rust::manifest_path(directory));
         paths.push(typescript::manifest_path(directory));
+        if is_python {
+            paths.extend(python::context_paths(directory));
+        }
         if directory.is_empty() {
             break;
         }
@@ -1080,7 +1092,10 @@ pub(crate) fn module_source_paths(
             .filter(|path| contains(path.as_str())),
     );
     for metadata in input.files().iter().chain(input.context_sources()) {
-        if !selected.contains(metadata.path()) {
+        // A local Python project places a listed module only beside every other one it lists.
+        let places_modules =
+            input.namespace().is_local() && python::is_project_manifest(metadata.path());
+        if !places_modules && !selected.contains(metadata.path()) {
             continue;
         }
         if let Some(paths) = build_paths(*metadata, input.files(), input.syntax()) {

@@ -20,7 +20,7 @@ pub(super) fn identity() -> PackageIdentity {
 }
 
 #[test]
-fn parsed_file_preserves_source_path_digest_and_declarations() {
+fn parsed_file_preserves_source_path_file_key_and_declarations() {
     let path = ProjectPath::new("src/lib.rs").expect("path");
     let text = "/// Opens a file.\npub fn café() {}\n";
     let namespace = identity().namespace().expect("fixture owner");
@@ -168,7 +168,7 @@ pub(super) fn package_result_observed(
         |text| {
             captures
                 .entry((text.as_ptr() as usize, text.len()))
-                .or_insert_with(|| crate::test_capture::digest(text))
+                .or_insert_with(|| crate::test_capture::captured_key(text))
                 .clone()
         },
     )
@@ -217,7 +217,7 @@ fn package_result_captured(
     let default_metadata = fixture_metadata(shipped, &files, python_module);
     let (metadata_name, metadata_text) = metadata.unwrap_or(default_metadata);
     let metadata_path = ProjectPath::new(metadata_name).expect("fixture metadata path");
-    let metadata_key = crate::test_capture::digest(metadata_text);
+    let metadata_key = crate::test_capture::captured_key(metadata_text);
     let metadata = [PackageSource::new(&metadata_path, metadata_text).with_identity(&metadata_key)];
     let context = if (shipped == ShippedLanguage::Rust
         || python_module.is_some()
@@ -375,7 +375,7 @@ pub(super) fn captured_analysis(
         .map(|(_, text)| {
             (
                 (text.as_ptr() as usize, text.len()),
-                crate::test_capture::static_digest(text),
+                crate::test_capture::static_key(text),
             )
         })
         .collect();

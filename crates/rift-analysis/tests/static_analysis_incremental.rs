@@ -18,7 +18,7 @@ use rift_protocol::read::{EdgeKind, Language, PackageIdentity};
 use rift_syntax::{SyntaxLimits, SyntaxSource, registry};
 
 fn document(path: &str, source: &str) -> IndexedFile {
-    let fixture_file_key_1 = super::test_capture::digest(source);
+    let fixture_file_key_1 = super::test_capture::captured_key(source);
     let path = ProjectPath::new(path).expect("fixture path");
     let extension = path.as_str().rsplit_once('.').expect("extension").1;
     let syntax = registry::provider_for_extension(extension)
@@ -145,14 +145,14 @@ fn workspace_edits_match_cold_calls_and_keep_held_evidence() {
     for (target, original, expected_source) in
         [(&jobs_id, &main, "launch"), (&common_id, &common, "run")]
     {
-        let (_, range, digest, _) = held
+        let (_, range, file_key, _) = held
             .static_usages(target)
             .find(|(_, _, _, role)| *role == ReferenceRole::Call)
             .expect("held call");
         let range =
             usize::try_from(range.start).expect("start")..usize::try_from(range.end).expect("end");
         assert_eq!(&original.source()[range], expected_source);
-        assert_eq!(&digest, original.file_key());
+        assert_eq!(&file_key, original.file_key());
     }
 }
 
@@ -182,7 +182,7 @@ fn dependency_reselection_rebuilds_export_evidence_over_retained_syntax() {
     let app = package("app");
     let owner = app.namespace().expect("app owner");
     let app_origin = origin(app);
-    let app_key = super::test_capture::static_digest("pub use selected::start as launch;");
+    let app_key = super::test_capture::static_key("pub use selected::start as launch;");
     let app_sources =
         [PackageSource::new(&root, "pub use selected::start as launch;").with_identity(&app_key)];
     let mut capture: Option<PackageSyntax> = None;

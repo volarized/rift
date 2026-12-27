@@ -3,6 +3,7 @@
 mod kept;
 mod live;
 mod pattern;
+mod pieces;
 mod search;
 
 pub(crate) use kept::{FormerProjection, KEPT_SOURCE_BYTES_MIN, LargeFile};
@@ -12,11 +13,13 @@ pub use search::{HistoryDeclaration, HistoryMatch};
 use std::collections::BTreeSet;
 
 use crate::lexical::{LexicalDocumentRecord, RepositoryLexicalRecord};
+use crate::repository_generation::{DerivedRecords, LexicalRows};
 use kept::Kept;
+use pieces::{FilePieces, PieceWriter};
 use rusqlite::{CachedStatement, Connection, Transaction, params};
 
 /// The statements that create the lexical projection tables, in order.
-pub(crate) fn layout() -> [String; 13] {
+pub(crate) fn layout() -> [String; 18] {
     [
         "CREATE TABLE repo_lexical_ready(
             generation INTEGER PRIMARY KEY REFERENCES repo_generations ON DELETE CASCADE
@@ -60,6 +63,34 @@ pub(crate) fn layout() -> [String; 13] {
         ),
         "CREATE VIRTUAL TABLE repo_lexical_words USING fts5vocab(repo_lexical_fts,'instance')"
             .to_owned(),
+        // The pieces that hold the text of a large file's document, each with the words of
+        // the document before it. Projections name one piece together while its text stays.
+        "CREATE TABLE repo_lexical_pieces(
+            projection INTEGER NOT NULL, document INTEGER NOT NULL, byte_offset INTEGER NOT NULL,
+            byte_length INTEGER NOT NULL, piece INTEGER NOT NULL, first_token INTEGER NOT NULL,
+            tokens INTEGER NOT NULL, PRIMARY KEY(projection,document,byte_offset)
+        ) WITHOUT ROWID"
+            .to_owned(),
+        "CREATE INDEX repo_lexical_pieces_piece ON repo_lexical_pieces(
+            piece,projection,document,first_token
+        )"
+        .to_owned(),
+        format!(
+            "CREATE VIRTUAL TABLE repo_lexical_piece_fts USING fts5(
+            file_content,content='',contentless_delete=1,tokenize='{}'
+        )",
+            rift_ranking::CORPUS_TOKENIZER
+        ),
+        format!(
+            "CREATE VIRTUAL TABLE repo_lexical_piece_trigram USING fts5(
+            file_content,content='',contentless_delete=1,detail=none,tokenize='{}'
+        )",
+            rift_ranking::TRIGRAM_TOKENIZER
+        ),
+        "CREATE VIRTUAL TABLE repo_lexical_piece_words USING fts5vocab(
+            repo_lexical_piece_fts,'instance'
+        )"
+        .to_owned(),
         // History rows live apart from the rows of served trees. The tables above then
         // hold current rows only, and their counts and scores never see history.
         "CREATE TABLE repo_history_versions(
@@ -95,6 +126,10 @@ pub(crate) fn mark_ready(tx: &Transaction<'_>, generation: i64) -> rusqlite::Res
     Ok(())
 }
 
+fn stored_length(bytes: usize) -> rusqlite::Result<i64> {
+    i64::try_from(bytes).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
 fn stored_offset(offset: u64) -> rusqlite::Result<i64> {
     i64::try_from(offset).map_err(|_| rusqlite::Error::InvalidQuery)
 }
@@ -107,10 +142,16 @@ fn invalid_payload(error: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
 }
 
-/// The lexical units an encoded projection holds. A payload that does not parse counts none
+/// The lexical units a projection holds. An encoded one that does not parse counts none
 /// here; the write that stores it refuses it.
-pub(crate) fn unit_count(payload: &[u8]) -> usize {
-    serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(payload).map_or(0, |units| units.len())
+pub(crate) fn unit_count(rows: LexicalRows<'_>) -> usize {
+    match rows {
+        LexicalRows::Encoded(payload) => {
+            serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(payload)
+                .map_or(0, |units| units.len())
+        }
+        LexicalRows::Derived(DerivedRecords(records)) => records.len(),
+    }
 }
 
 /// Writes one changed path's lexical projection within a publication transaction.
@@ -123,6 +164,7 @@ pub(crate) struct ProjectionWriter<'db> {
     words: CachedStatement<'db>,
     trigrams: CachedStatement<'db>,
     size: CachedStatement<'db>,
+    pieces: PieceWriter<'db>,
     /// The row id the next document takes. The transaction holds the only writer, so the ids
     /// follow the highest stored one.
     next: i64,
@@ -152,6 +194,7 @@ impl<'db> ProjectionWriter<'db> {
                 "INSERT INTO repo_lexical_trigram(rowid,file_content) VALUES(?1,?2)",
             )?,
             size: db.prepare_cached("SELECT sz FROM repo_lexical_fts_docsize WHERE id=?1")?,
+            pieces: PieceWriter::new(db)?,
             next: db.query_row(
                 "SELECT coalesce(max(id),0)+1 FROM repo_lexical_documents",
                 [],
@@ -160,21 +203,30 @@ impl<'db> ProjectionWriter<'db> {
         })
     }
 
-    /// Stages the encoded lexical records of `path` and answers the projection's row id and
-    /// its document count. The projection of a large file keeps the documents of the former
-    /// one that hold the same, and writes the others.
+    /// Stages the lexical records of `path` and answers the projection's row id and
+    /// its document count. The projection of a large file keeps the documents and the pieces
+    /// of text of the former one that hold the same, and writes the others.
     pub(crate) fn stage(
         &mut self,
         path: &str,
-        payload: &[u8],
+        rows: LexicalRows<'_>,
         large: Option<&LargeFile<'_>>,
     ) -> rusqlite::Result<(i64, i64)> {
-        let records: Vec<LexicalDocumentRecord> =
-            serde_json::from_slice(payload).map_err(invalid_payload)?;
+        let decoded: Vec<LexicalDocumentRecord>;
+        let records = match rows {
+            LexicalRows::Encoded(payload) => {
+                decoded = serde_json::from_slice(payload).map_err(invalid_payload)?;
+                decoded.as_slice()
+            }
+            LexicalRows::Derived(DerivedRecords(records)) => records,
+        };
         let kept = match large {
-            Some(file) => Kept::of(self.db, &records, file)?,
+            Some(file) => Kept::of(self.db, records, file)?,
             None => Kept::default(),
         };
+        let mut pieces = large
+            .map(|file| FilePieces::of(self.db, file))
+            .transpose()?;
         self.projection.execute([path])?;
         let projection = self.db.last_insert_rowid();
         let mut total = 0i64;
@@ -190,6 +242,15 @@ impl<'db> ProjectionWriter<'db> {
             }
             let id = self.next;
             self.next += 1;
+            let in_pieces = match (&mut pieces, &rec.file_content) {
+                (Some(pieces), Some(content)) => {
+                    let document = (projection, id);
+                    self.pieces
+                        .write(pieces, document, rec.byte_offset, content)?
+                }
+                _ => None,
+            };
+            let content = rec.file_content.as_ref().filter(|_| in_pieces.is_none());
             self.words.execute(params![
                 id,
                 rec.name,
@@ -197,14 +258,16 @@ impl<'db> ProjectionWriter<'db> {
                 rec.identifier_terms,
                 rec.signature,
                 rec.documentation,
-                rec.file_content
+                content
             ])?;
-            if let Some(content) = &rec.file_content {
+            if let Some(content) = content {
                 self.trigrams.execute(params![id, content])?;
             }
-            let tokens = self
-                .size
-                .query_row([id], |r| column_tokens(r.get_ref(0)?.as_blob()?))?;
+            let columns = rift_ranking::SearchableField::ALL.len();
+            let tokens = in_pieces.unwrap_or_default()
+                + self
+                    .size
+                    .query_row([id], |r| column_tokens(r.get_ref(0)?.as_blob()?, columns))?;
             self.document.execute(params![
                 id,
                 projection,
@@ -213,7 +276,7 @@ impl<'db> ProjectionWriter<'db> {
                 rec.byte_offset,
                 rec.byte_length,
                 tokens,
-                large.and_then(|file| kept::compared_fields(rec, file.source))
+                large.and_then(|_| kept::compared_fields(rec))
             ])?;
             total += tokens;
         }
@@ -304,10 +367,10 @@ impl<'db> HistoryWriter<'db> {
 
 // FTS5's documented %_docsize record contains one SQLite varint per indexed column.
 // Column token counts fit an unsigned 32-bit integer under SQLite's text length limit.
-fn column_tokens(bytes: &[u8]) -> rusqlite::Result<i64> {
+fn column_tokens(bytes: &[u8], columns: usize) -> rusqlite::Result<i64> {
     let mut input = bytes.iter();
     let mut total = 0;
-    for _ in rift_ranking::SearchableField::ALL {
+    for _ in 0..columns {
         let mut count = 0u32;
         loop {
             let byte = *input.next().ok_or(rusqlite::Error::InvalidQuery)?;
@@ -327,8 +390,8 @@ fn column_tokens(bytes: &[u8]) -> rusqlite::Result<i64> {
     Ok(total)
 }
 
-/// Deletes projections no generation path references, with the documents and postings no
-/// other projection keeps. History rows go with the retained commit that held them.
+/// Deletes projections no generation path references, with the documents, pieces of text and
+/// postings no other projection keeps. History rows go with the retained commit that held them.
 pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "DELETE FROM repo_lexical_projections WHERE id NOT IN
@@ -349,6 +412,14 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
                 (SELECT 1 FROM repo_lexical_projections p WHERE p.id=d.projection)
             AND NOT EXISTS (SELECT 1 FROM repo_lexical_runs r
                 WHERE r.origin=d.projection AND r.first<=d.id AND r.last>=d.id);
+        DELETE FROM repo_lexical_pieces WHERE projection NOT IN
+            (SELECT id FROM repo_lexical_projections);
+        DELETE FROM repo_lexical_piece_trigram WHERE rowid IN (
+            SELECT id FROM repo_lexical_piece_fts_docsize WHERE id NOT IN
+                (SELECT piece FROM repo_lexical_pieces));
+        DELETE FROM repo_lexical_piece_fts WHERE rowid IN (
+            SELECT id FROM repo_lexical_piece_fts_docsize WHERE id NOT IN
+                (SELECT piece FROM repo_lexical_pieces));
         DELETE FROM repo_history_versions WHERE generation NOT IN
             (SELECT generation FROM repo_commits);
         DELETE FROM repo_history_fts WHERE rowid IN (
@@ -361,7 +432,8 @@ pub(crate) fn release_unreferenced(tx: &Transaction<'_>) -> rusqlite::Result<()>
 }
 
 /// Deletes at most `projections_max` projections no generation path references, with the
-/// documents and postings no other projection keeps, and answers how many it deleted.
+/// documents, pieces of text and postings no other projection keeps, and answers how many it
+/// deleted.
 pub(crate) fn release_projections(
     tx: &Transaction<'_>,
     projections_max: usize,
@@ -386,8 +458,18 @@ pub(crate) fn release_projections(
             }
         }
     }
+    let mut pieces = BTreeSet::new();
+    {
+        let mut named = tx.prepare("SELECT piece FROM repo_lexical_pieces WHERE projection=?1")?;
+        for id in &projections {
+            for piece in named.query_map([id], |row| row.get::<_, i64>(0))? {
+                pieces.insert(piece?);
+            }
+        }
+    }
     for statement in [
         "DELETE FROM repo_lexical_runs WHERE projection=?1",
+        "DELETE FROM repo_lexical_pieces WHERE projection=?1",
         "DELETE FROM repo_lexical_projections WHERE id=?1",
     ] {
         let mut delete = tx.prepare(statement)?;
@@ -409,6 +491,15 @@ pub(crate) fn release_projections(
             delete.execute([origin])?;
         }
     }
+    for table in ["repo_lexical_piece_trigram", "repo_lexical_piece_fts"] {
+        let mut delete = tx.prepare(&format!(
+            "DELETE FROM {table} WHERE rowid=?1
+             AND NOT EXISTS (SELECT 1 FROM repo_lexical_pieces WHERE piece=?1)"
+        ))?;
+        for piece in &pieces {
+            delete.execute([piece])?;
+        }
+    }
     Ok(projections.len())
 }
 
@@ -421,6 +512,8 @@ pub(crate) fn optimize(
     let tables = [
         "repo_lexical_fts",
         "repo_lexical_trigram",
+        "repo_lexical_piece_fts",
+        "repo_lexical_piece_trigram",
         "repo_history_fts",
     ];
     progress(IndexCompactStep::Tables {

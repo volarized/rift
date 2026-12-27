@@ -50,10 +50,10 @@ fn click() -> PackagePublication {
     .expect("authored package");
     let path = ProjectPath::new("click/core.py".to_owned()).expect("package path");
     let notes = ProjectPath::new("click/notes.txt".to_owned()).expect("notes path");
-    let digest = crate::test_capture(NOTES);
+    let file_key = crate::test_capture(NOTES);
     let sources = [
         PackageSource::new(&path, SOURCE),
-        PackageSource::new(&notes, NOTES).with_identity(&digest),
+        PackageSource::new(&notes, NOTES).with_identity(&file_key),
     ];
     let roots = [PackageImportRoot::new(
         None,

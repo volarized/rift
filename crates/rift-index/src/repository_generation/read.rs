@@ -96,7 +96,7 @@ impl RepositoryView {
         })
     }
 
-    /// Returns live path digests without loading any source or projection payload.
+    /// Returns the file key of each live path without loading any source or projection payload.
     ///
     /// # Errors
     /// Returns a database error for an unknown generation, invalid path or exceeded file count.

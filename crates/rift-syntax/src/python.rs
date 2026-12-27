@@ -1411,6 +1411,17 @@ impl GrammarRules for PythonRules {
     fn closes_block(&self, _statement: Node<'_>) -> bool {
         true
     }
+
+    fn member_context(
+        &self,
+        owner: Node<'_>,
+        body: Node<'_>,
+        _text: &str,
+    ) -> Option<extract::MemberContext> {
+        let class = owner.kind_id() == self.kinds.class
+            && owner.child_by_field_id(self.kinds.body.get()) == Some(body);
+        class.then(extract::MemberContext::default)
+    }
 }
 
 /// Bounded Tree-sitter Python fact provider.

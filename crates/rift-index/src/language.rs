@@ -292,7 +292,7 @@ impl WorkspaceLanguagePolicy {
     /// Whether the index leaves `path` out of search as a lockfile: its final path segment
     /// is a name `[search.text].excluded_lockfiles` lists.
     ///
-    /// The index still reads such a file and records its digests, so an edit to it moves
+    /// The index still reads such a file and records its file key, so an edit to it moves
     /// the workspace and the dependency context reads it again, but no syntax provider
     /// parses it and it stores no row. `Self::classifies` still answers for it, so
     /// `paths.force_include` reaches it for one request.

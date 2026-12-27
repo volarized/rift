@@ -2,8 +2,8 @@
 
 use super::internal_modules::NestedManifest;
 use super::{
-    Exports, Loader, ModuleType, PACKAGE_MANIFEST, consumer_conditions, export_subpath_is_valid,
-    folder_path, manifest_directory,
+    EXPANDED_TARGET_BYTES_MAX, Exports, Loader, ModuleType, PACKAGE_MANIFEST, consumer_conditions,
+    expanded_pattern, export_subpath_is_valid, folder_path, manifest_directory,
 };
 use crate::PackageSource;
 use rift_syntax::{EcmaScriptExtension, EcmaScriptWellKnownName, ShippedLanguage};
@@ -165,6 +165,14 @@ fn config_file(sources: &BTreeMap<&str, &str>, path: String) -> Option<String> {
     }
 }
 
+/// The target of an export, with the part its key captured in place of every star.
+fn expanded_target(target: &str, capture: Option<&str>) -> Option<String> {
+    capture.map_or_else(
+        || Some(target.to_owned()),
+        |capture| expanded_pattern(target, capture, EXPANDED_TARGET_BYTES_MAX),
+    )
+}
+
 fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> Option<String> {
     if base.starts_with("./") || base.starts_with("../") {
         return config_file(sources, folder_path(directory, base)?);
@@ -214,20 +222,16 @@ fn config_path(directory: &str, base: &str, sources: &BTreeMap<&str, &str>) -> O
                 }
                 Exports::Direct(_) => None,
             };
-            if let Some((target, capture)) = exported {
-                let target = capture
-                    .map_or_else(|| target.to_owned(), |capture| target.replace('*', capture));
-                if target
+            if let Some((target, capture)) = exported
+                && let Some(target) = expanded_target(target, capture)
+                && target
                     .strip_prefix("./")
                     .is_some_and(export_subpath_is_valid)
-                    && target.ends_with(EcmaScriptExtension::Json.as_str())
-                {
-                    let path = folder_path(&package, &target)?;
-                    if path.starts_with(&format!("{package}/"))
-                        && sources.contains_key(path.as_str())
-                    {
-                        return Some(path);
-                    }
+                && target.ends_with(EcmaScriptExtension::Json.as_str())
+            {
+                let path = folder_path(&package, &target)?;
+                if path.starts_with(&format!("{package}/")) && sources.contains_key(path.as_str()) {
+                    return Some(path);
                 }
             }
         } else {
@@ -603,6 +607,43 @@ mod tests {
                 Loader::Module,
                 "{extends}: {manifest}"
             );
+        }
+    }
+
+    #[test]
+    fn extends_takes_no_configuration_from_a_target_past_the_path_bound() {
+        let paths = [
+            "package.json",
+            "tsconfig.json",
+            "node_modules/pkg/package.json",
+            "node_modules/pkg/configs/base.json",
+        ]
+        .map(|path| ProjectPath::new(path).expect("path"));
+        let long = "a".repeat(100_000);
+        let stars = "*".repeat(100_000);
+        for (name, target, expected) in [
+            ("base", "./configs/*.json", Loader::Module),
+            (
+                long.as_str(),
+                format!("./{stars}.json").as_str(),
+                Loader::CommonJs,
+            ),
+        ] {
+            let config = format!(r#"{{"extends":"pkg/{name}"}}"#);
+            let manifest = format!(r#"{{"exports":{{"./*":"{target}"}}}}"#);
+            let texts = [
+                r#"{"type":"module"}"#,
+                config.as_str(),
+                manifest.as_str(),
+                r#"{"compilerOptions":{"moduleResolution":"node16"}}"#,
+            ];
+            let modes = ResolutionModes::captured(
+                paths
+                    .iter()
+                    .zip(texts)
+                    .map(|(path, text)| PackageSource::new(path, text)),
+            );
+            assert_eq!(modes.mode("main.ts"), expected, "{} bytes", name.len());
         }
     }
 

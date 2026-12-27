@@ -9,8 +9,8 @@ fn anchors(
     parsed: &'static str,
     captured: bool,
 ) -> BTreeMap<String, SymbolAddress> {
-    let fixture_file_key_1 = crate::test_capture::static_digest(text);
-    let fixture_file_key_2 = crate::test_capture::static_digest(parsed);
+    let fixture_file_key_1 = crate::test_capture::static_key(text);
+    let fixture_file_key_2 = crate::test_capture::static_key(parsed);
     let path = ProjectPath::new("main.py").expect("selected source");
     let original =
         SourcePath::new("typeshed-0123456789abcdef0123456789abcdef01234567/stdlib/main.pyi")
@@ -73,12 +73,12 @@ fn anchors(
         &BTreeSet::new(),
     )
     .map_or_else(BTreeMap::new, |module| {
-        python_anchors(&input, &syntax, source, &module)
+        python_anchors(&input, &syntax, source, &module, None)
     })
 }
 
 #[test]
-fn python_captured_and_uncaptured_digest_keep_identical_unique_identity() {
+fn python_captured_and_uncaptured_file_key_keep_identical_unique_identity() {
     let text = "def beacon():\n    return 1\n";
     let ordinary = anchors(text, text, false);
     assert_eq!(ordinary.len(), 2);
@@ -87,7 +87,7 @@ fn python_captured_and_uncaptured_digest_keep_identical_unique_identity() {
 }
 
 #[test]
-fn python_cached_digest_rejects_facts_from_different_bytes() {
+fn python_cached_file_key_rejects_facts_from_different_bytes() {
     let text = "def beacon():\n    return 1\n";
     let changed = "def beacon():\n    return 2\n";
     assert!(anchors(text, changed, true).is_empty());
@@ -120,7 +120,7 @@ fn python_repeated_declarations_share_one_identity() {
 }
 
 #[test]
-fn python_captured_digest_keeps_module_for_malformed_source_facts() {
+fn python_captured_file_key_keeps_module_for_malformed_source_facts() {
     let malformed = "def beacon(\n";
     let ordinary = anchors(malformed, malformed, false);
     assert_eq!(anchors(malformed, malformed, true), ordinary);

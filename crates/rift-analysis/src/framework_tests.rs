@@ -20,7 +20,7 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
 
     let paths = ["first.ts", "second.ts"].map(|name| ProjectPath::new(name).expect("source path"));
     let text = "export const ordinary = 1;";
-    let digest = fixture_file_key_1.clone();
+    let file_key = fixture_file_key_1.clone();
     let limits = SyntaxLimits::default();
     let parse = |source: SyntaxSource<'_>| {
         rift_syntax::language::definition(rift_syntax::ShippedLanguage::TypeScript)
@@ -52,7 +52,7 @@ fn each_publication_logs_one_framework_refusal_per_affected_source() {
             identities: paths
                 .iter()
                 .cloned()
-                .map(|path| (path, digest.clone()))
+                .map(|path| (path, file_key.clone()))
                 .collect(),
             ..FrameworkContext::default()
         };

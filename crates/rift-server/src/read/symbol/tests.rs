@@ -2428,6 +2428,169 @@ fn captured_edges_keep_an_import_of_an_empty_module() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn edges_at_an_address_are_those_of_the_whole_read() -> TestResult {
+    use rift_protocol::read::TraversalDirection;
+
+    let directory = tempfile::tempdir()?;
+    file_module_and_release_sources(directory.path())?;
+    let service = build(directory.path())?;
+    let other = build(directory.path())?;
+    let whole = other.edges()?;
+    let form = |edges: Vec<&crate::CapturedEdge>| {
+        edges
+            .into_iter()
+            .map(|edge| {
+                (
+                    edge.to_protocol(),
+                    edge.target_owner(),
+                    edge.static_callee(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let addresses = whole
+        .edges()
+        .flat_map(|edge| [edge.from().clone(), edge.to().clone()])
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!addresses.is_empty());
+    for address in &addresses {
+        for (direction, expected) in [
+            (TraversalDirection::Out, whole.outgoing(address)),
+            (TraversalDirection::In, whole.incoming(address)),
+        ] {
+            let read = service.edges_at(address, direction)?;
+            assert_eq!(form(read.list()), form(expected), "{address} {direction:?}");
+        }
+    }
+    for edge in whole.edges() {
+        let unit = edge.occurrence().unit();
+        assert_eq!(
+            service.unit_module(unit)?.as_ref(),
+            whole.edge_module(unit),
+            "{unit}"
+        );
+    }
+    assert!(
+        service.captured_edges.whole.get().is_none(),
+        "a read at an address reads no other edge"
+    );
+    Ok(())
+}
+
+#[test]
+fn facts_at_a_name_are_those_of_the_whole_read_and_no_others() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let names = |name: &str| BTreeSet::from([name.to_owned()]);
+    let encoded =
+        |records: Vec<&rift_protocol::occurrence::StoredOccurrence>| -> TestResult<Vec<String>> {
+            let mut rows = records
+                .into_iter()
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.sort();
+            Ok(rows)
+        };
+    let loaded = |others: usize| -> TestResult<(usize, usize, usize)> {
+        let directory = tempfile::tempdir()?;
+        let write = |path: &str, text: &str| std::fs::write(directory.path().join(path), text);
+        write("leaf.mjs", "export function leaf() { return leaf(); }\n")?;
+        write(
+            "app.mjs",
+            "import { leaf } from './leaf.mjs';\nexport function run() { leaf(); }\nrun();\n",
+        )?;
+        for other in 0..others {
+            write(
+                &format!("other{other}.mjs"),
+                &format!("export function other{other}() {{ return other{other}(); }}\n"),
+            )?;
+        }
+        let service = build(directory.path())?;
+        let missing = service.named_facts(&names("missing"))?.ok_or("no facts")?;
+        assert!(missing.symbols.is_empty() && missing.records.is_empty());
+        assert!(missing.ends.is_empty());
+        let facts = service.named_facts(&names("leaf"))?.ok_or("facts")?;
+        assert!(
+            service.captured_edges.whole.get().is_none(),
+            "a read at a name reads no other edge"
+        );
+        let whole = service
+            .occurrence_records()?
+            .map_err(|error| format!("{error:?}"))?;
+        let near = whole.iter().filter(|record| {
+            let owner = record.owner.iter().map(|owner| &owner.candidate.owner);
+            owner
+                .chain([&record.target.candidate.owner])
+                .any(|address| facts.symbols.contains(address))
+        });
+        assert_eq!(
+            encoded(facts.records.iter().collect())?,
+            encoded(near.collect())?
+        );
+        assert!(facts.ends.iter().any(|end| end.as_str().ends_with("#run")));
+        Ok((facts.symbols.len(), facts.ends.len(), facts.records.len()))
+    };
+    let few = loaded(2)?;
+    assert!(few.0 == 1 && few.2 > 0, "{few:?}");
+    assert_eq!(loaded(40)?, few);
+    Ok(())
+}
+
+#[test]
+fn facts_at_a_name_leave_an_address_a_package_shares_to_the_whole_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"name":"fixture","version":"1.0.0","dependencies":{"lib":"1.0.0"}}"#,
+        ),
+        ("lib.mjs", "export function load() {}\n"),
+        (
+            "far.mjs",
+            "import { load } from 'lib';\nexport function far() { load(); }\n",
+        ),
+    ] {
+        std::fs::write(directory.path().join(path), text)?;
+    }
+    let service = build(directory.path())?;
+    let names = std::collections::BTreeSet::from(["load".to_owned()]);
+    assert!(service.named_facts(&names)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn facts_at_a_name_find_a_value_its_declaration_file_names_otherwise() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"name":"beacon","version":"1.0.0","main":"index.mjs","types":"index.d.ts"}"#,
+        ),
+        ("index.mjs", "export const load = 1;\n"),
+        (
+            "index.d.ts",
+            "declare const typed: number;\nexport { typed as load };\n",
+        ),
+    ] {
+        std::fs::write(directory.path().join(path), text)?;
+    }
+    let service = build(directory.path())?;
+    let address = SymbolAddress::parse("rift://symbol/javascript/beacon#load")?;
+    let held = crate::read::canonical::symbol_contributions(&service, &address)?;
+    let named = held
+        .contributions()
+        .map(|row| row.symbol().name.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(named, ["load", "typed"].into());
+    // The two declarations are candidates of one address, so the whole read decides.
+    for name in ["load", "typed"] {
+        let asked = std::collections::BTreeSet::from([name.to_owned()]);
+        assert!(service.named_facts(&asked)?.is_none(), "{name}");
+    }
+    Ok(())
+}
+
 fn assert_captured_release_revision(
     service: &ReadService,
     records: &[rift_protocol::occurrence::StoredOccurrence],

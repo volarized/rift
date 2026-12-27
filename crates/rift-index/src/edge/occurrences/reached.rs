@@ -30,22 +30,17 @@ thread_local! {
 struct Wanted {
     units: BTreeSet<SourceUnitId>,
     addresses: BTreeSet<SymbolAddress>,
-    /// Targets named without a source: the files that declare them are wanted too, because
-    /// a declaration inside a callable is reached through that callable.
-    targets: BTreeSet<SymbolAddress>,
 }
 
 /// The members of one language read so far. A file is read whole and an address with every
 /// declaration of it, so a use whose file, owner and target are read binds as it does
-/// through the members of the whole workspace.
+/// through the members of the whole workspace. A declaration inside a callable is the target of
+/// its own uses.
 pub(super) struct ReachedMembers<'index> {
     index: &'index crate::WorkspaceIndex,
     context: &'index LocalContext,
     language: ShippedLanguage,
     name: String,
-    /// Whether a local declaration is the target of its own uses, where a candidate read
-    /// reaches it through its callable.
-    locals_reached: bool,
     /// Whether nobody waits for the read any more.
     cancelled: &'index (dyn Fn() -> bool + Sync),
     members: OccurrenceMembers,
@@ -58,7 +53,6 @@ impl<'index> ReachedMembers<'index> {
         index: &'index crate::WorkspaceIndex,
         language: &Language,
         context: &'index LocalContext,
-        locals_reached: bool,
     ) -> Result<Self, SymbolUnavailableReason> {
         Ok(Self {
             index,
@@ -66,7 +60,6 @@ impl<'index> ReachedMembers<'index> {
             language: ShippedLanguage::of(language)
                 .ok_or(SymbolUnavailableReason::NoResultsFound)?,
             name: language.name.clone(),
-            locals_reached,
             cancelled: &|| false,
             members: OccurrenceMembers::empty(),
             units: BTreeSet::new(),
@@ -86,20 +79,10 @@ impl<'index> ReachedMembers<'index> {
 
     /// Reads the wanted declarations that are not read yet.
     fn read(&mut self, wanted: Wanted) -> Result<(), SymbolUnavailableReason> {
-        let Wanted {
-            units,
-            mut addresses,
-            targets,
-        } = wanted;
-        addresses.extend(targets.iter().cloned());
+        let Wanted { units, addresses } = wanted;
         self.read_addresses(addresses)?;
-        let declaring = targets
-            .iter()
-            .flat_map(|target| self.members.owned_by(target))
-            .map(|position| self.members.coordinates[*position].0.clone())
-            .collect::<BTreeSet<_>>();
         let mut declared = BTreeSet::new();
-        for unit in units.into_iter().chain(declaring) {
+        for unit in units {
             if !self.units.contains(&unit) {
                 declared.extend(self.index.unit_addresses(self.language, &unit));
                 self.units.insert(unit);
@@ -107,9 +90,7 @@ impl<'index> ReachedMembers<'index> {
         }
         self.read_addresses(declared)?;
         self.members.link();
-        if self.locals_reached {
-            self.members.locals.clear();
-        }
+        self.members.locals.clear();
         Ok(())
     }
 
@@ -218,29 +199,33 @@ pub(super) struct Reach {
     incoming: bool,
     spans: BTreeMap<SourceUnitId, Vec<(u64, u64)>>,
     owners: BTreeSet<SymbolAddress>,
+    /// The selected contributions, which a use can name to reach the selection.
     sources: BTreeSet<ContributionReference>,
-    /// Addresses and contributions a use can name to reach the selection: its own, and
-    /// those declared inside a selected callable.
+    /// Addresses a use can name to reach the selection.
     names: BTreeSet<SymbolAddress>,
-    contributions: BTreeSet<ContributionReference>,
 }
 
 impl Reach {
-    /// The reach of `selected`, read into `members`, and of the `named` addresses.
+    /// The reach of `selected`, read into `members`, and of the other `addresses`, which can
+    /// own uses that no declaration holds, as a file module does.
     pub(super) fn new<'a>(
         members: &mut ReachedMembers<'_>,
         selected: impl Iterator<Item = &'a CandidateContribution>,
-        named: impl IntoIterator<Item = SymbolAddress>,
+        addresses: impl IntoIterator<Item = SymbolAddress>,
         (outgoing, incoming): (bool, bool),
     ) -> Result<Self, SymbolUnavailableReason> {
+        let names = addresses.into_iter().collect::<BTreeSet<_>>();
         let mut reach = Self {
             outgoing,
             incoming,
             spans: BTreeMap::new(),
-            owners: BTreeSet::new(),
+            owners: if outgoing {
+                names.clone()
+            } else {
+                BTreeSet::new()
+            },
             sources: BTreeSet::new(),
-            names: named.into_iter().collect(),
-            contributions: BTreeSet::new(),
+            names,
         };
         for contribution in selected {
             if let Some((unit, start, end)) = local_coordinate(&contribution.source().uri)? {
@@ -252,27 +237,8 @@ impl Reach {
         members.read(Wanted {
             units: reach.spans.keys().cloned().collect(),
             addresses: reach.owners.clone(),
-            targets: BTreeSet::new(),
         })?;
         reach.names.extend(reach.owners.iter().cloned());
-        reach.contributions.clone_from(&reach.sources);
-        let read = &members.members;
-        for (position, coordinate) in read.coordinates.iter().enumerate() {
-            let inside = read
-                .locals
-                .get(coordinate)
-                .is_some_and(|(unit, start, end)| {
-                    reach
-                        .spans
-                        .get(unit)
-                        .is_some_and(|spans| spans.contains(&(*start, *end)))
-                });
-            if inside {
-                let contribution = &read.contributions[position];
-                reach.names.insert(contribution.identity().owner().clone());
-                reach.contributions.insert(contribution.member().clone());
-            }
-        }
         Ok(reach)
     }
 
@@ -293,7 +259,7 @@ impl Reach {
         }
         match target {
             NormalizedTarget::Symbol(symbol) => self.names.contains(symbol),
-            NormalizedTarget::Contribution(reference) => self.contributions.contains(reference),
+            NormalizedTarget::Contribution(reference) => self.sources.contains(reference),
         }
     }
 
@@ -333,7 +299,7 @@ impl Reach {
                 for name in &self.names {
                     units.extend(directory.naming(name).cloned());
                 }
-                for reference in &self.contributions {
+                for reference in &self.sources {
                     units.extend(directory.naming_contribution(reference).cloned());
                 }
             }
@@ -385,6 +351,14 @@ impl<'index> ReachedUses<'index> {
         members: &mut ReachedMembers<'_>,
     ) -> Result<Vec<Use>, PublicationEnd> {
         self.bind(members, |row| reach.takes(row))
+    }
+
+    /// Binds every row.
+    pub(super) fn every(
+        &mut self,
+        members: &mut ReachedMembers<'_>,
+    ) -> Result<Vec<Use>, PublicationEnd> {
+        self.bind(members, |_| true)
     }
 
     /// Binds the rows not bound yet at one of the `reached` places, by file and key.
@@ -440,11 +414,11 @@ impl<'index> ReachedUses<'index> {
                     wanted.units.insert(source.unit().clone());
                 }
                 (None, NormalizedTarget::Symbol(symbol)) => {
-                    wanted.targets.insert(symbol.clone());
+                    wanted.addresses.insert(symbol.clone());
                 }
                 (None, NormalizedTarget::Contribution(reference)) => {
                     wanted
-                        .targets
+                        .addresses
                         .extend(members.index.contribution_addresses(reference));
                 }
             }
@@ -478,7 +452,7 @@ pub(super) fn claimed_uses(
             .units
             .extend(spans.into_iter().flatten().filter_map(unit).map(|at| at.0));
         wanted.addresses.insert(row.from.clone());
-        wanted.targets.insert(row.to.clone());
+        wanted.addresses.insert(row.to.clone());
     }
     members.read(wanted)?;
     let mut uses = Vec::new();

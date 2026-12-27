@@ -918,11 +918,12 @@ impl WorkspaceIndex {
         )?;
         let mut answered = built.semantics.files_stating_other_uses(&base.semantics);
         answered.extend(invalidated.iter().cloned());
+        let answering = built.semantics.answering(&answered, &base.semantics);
         if let IndexLayer::Overlay {
             edges, invalidated, ..
         } = &mut self.layer
         {
-            *edges = Some(Arc::new(built.semantics.answering(&answered)));
+            *edges = Some(Arc::new(answering));
             *invalidated = Arc::new(answered);
         }
         Ok(self)
@@ -2433,6 +2434,52 @@ mod tests {
     }
 
     #[test]
+    fn the_uses_of_an_edited_file_are_resolved_with_the_whole_tree_alone() {
+        let trees = [
+            (
+                [
+                    ("shape.py", "def area():\n    return 1\n"),
+                    (
+                        "report.py",
+                        "from shape import area\n\n\ndef first():\n    return area()\n",
+                    ),
+                ],
+                (
+                    "report.py",
+                    "from shape import area\n\n\ndef first():\n    return area() + area()\n",
+                ),
+            ),
+            (
+                [
+                    ("shape.ts", "export function area() { return 1; }\n"),
+                    (
+                        "report.ts",
+                        "import { area } from './shape';\nexport function first() { return area(); }\n",
+                    ),
+                ],
+                (
+                    "report.ts",
+                    "import { area } from './shape';\nexport function first() { return area() + area(); }\n",
+                ),
+            ),
+        ];
+        for (files, edit) in trees {
+            let (edited, whole, _roots) = edited_beside_whole(&files, edit);
+            assert!(edited.base().is_some(), "{}", edit.0);
+            // The build of the edited file alone resolves none of them.
+            assert_eq!(edited.semantics.static_use_count(), 0, "{}", edit.0);
+            assert!(whole.static_use_count() > 0, "{}", edit.0);
+            assert_eq!(
+                edited.static_use_count(),
+                whole.static_use_count(),
+                "{}",
+                edit.0
+            );
+            assert_eq!(edited.usage_counts(), whole.usage_counts(), "{}", edit.0);
+        }
+    }
+
+    #[test]
     fn an_edited_file_leaves_the_rest_of_its_package_as_complete_as_it_was() {
         let files = [
             ("beta/Cargo.toml", MANIFEST_B),
@@ -2569,6 +2616,54 @@ mod tests {
         assert!(!complete(&base));
         assert!(complete(&whole));
         assert!(complete(&edited));
+    }
+
+    /// A file the base could not read leaves the inventory of an edit or of a worktree
+    /// short only while that tree holds it so.
+    #[test]
+    fn each_tree_answers_for_the_files_it_leaves_out_itself() {
+        const HELD: [(&str, &str); 2] = [("src/kept.rs", KEPT), ("src/deleted.rs", DELETED)];
+        const BROKEN_FILE: &str = "src/broken.rs";
+        let trees = [
+            ((BROKEN_FILE, CHANGED_BASE), false),
+            (("src/added.rs", ADDED), true),
+        ];
+        for ((name, text), short) in trees {
+            let roots = [(); 2].map(|()| tempfile::tempdir().expect("root"));
+            for root in &roots {
+                fs::create_dir_all(root.path().join("src")).expect("source directory");
+                fs::write(root.path().join(BROKEN_FILE), [0xff, 0xfe, 0xff])
+                    .expect("left-out source");
+            }
+            let base = Arc::new(indexed(roots[0].path(), &HELD));
+            assert!(base.inventory_partial());
+
+            fs::write(roots[0].path().join(name), text).expect("edit");
+            let changes = crate::capture_changes(
+                roots[0].path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &base,
+            )
+            .expect("capture")
+            .into_changes();
+            let edited = base
+                .edited_cancellable(&changes, &|| false)
+                .expect("the edit");
+
+            let whole = indexed(roots[1].path(), &[HELD[0], HELD[1], (name, text)]);
+            let worktree = whole
+                .relaid_over(&WorkspaceBase::new(Some(7), Arc::clone(&base)), &|| false)
+                .expect("the worktree")
+                .expect("a base of the same inputs");
+
+            assert_eq!(whole.inventory_partial(), short, "{name}");
+            for index in [&edited, &worktree] {
+                assert!(index.base().is_some(), "{name}");
+                assert_eq!(index.inventory_partial(), short, "{name}");
+            }
+            assert!(base.inventory_partial(), "{name}");
+        }
     }
 
     /// Lays a delta of `changed` files over a base of `main` files with `removed` paths
@@ -2922,14 +3017,12 @@ mod tests {
     }
 
     #[test]
-    fn an_overlay_view_retains_only_its_own_documents() {
+    fn an_overlay_view_retains_only_its_own_files() {
         let (index, _whole, _roots) = symbol_layers();
         let base = Arc::clone(index.base().expect("an overlay has a base").index());
         let view = index.symbol_view().expect("view");
         let below = base.symbol_view().expect("base view");
 
-        assert!(!view.index_documents().is_empty());
-        assert!(view.index_documents().len() < below.index_documents().len());
         assert!(view.retained_material_bytes() < below.retained_material_bytes());
     }
 

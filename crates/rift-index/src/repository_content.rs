@@ -17,6 +17,9 @@ use crate::DatabaseName;
 
 const BATCH_FILES: usize = 8;
 const WAL_BYTES_TARGET: i64 = 64 * 1024 * 1024;
+/// Bytes of committed pages in the write-ahead log from which a pause between writes carries
+/// them over into the database file.
+const CARRY_OVER_BYTES_MIN: i64 = 4 * 1024 * 1024;
 pub(crate) const WRITE_WAIT: Duration = Duration::from_millis(50);
 // Concurrent openers of one fresh file, the history store and the workspace database among
 // them, each hold the write lock while they create their tables. Creating the store waits
@@ -188,7 +191,7 @@ impl RepositoryContent {
     pub(crate) fn restore(
         &self,
         identity: &FileKey,
-        (source, digest): (&str, FileKey),
+        (source, file_key): (&str, FileKey),
         context: (SyntaxLimits, u8),
         provider: &dyn SyntaxProvider,
     ) -> Option<Arc<SyntaxFacts>> {
@@ -206,7 +209,7 @@ impl RepositoryContent {
                     .optional()
             })
             .ok()?;
-        let facts = SyntaxFacts::decode(source, digest, context.0, &bytes?).ok()?;
+        let facts = SyntaxFacts::decode(source, file_key, context.0, &bytes?).ok()?;
         (facts.language() == provider.language()
             && facts.origin() == rift_syntax::SyntaxOrigin::Provider)
             .then(|| Arc::new(facts))
@@ -702,6 +705,33 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> rusqlite::Result<Con
     Ok(connection)
 }
 
+/// Carries the committed pages in the write-ahead log of the database at `path` over into its
+/// file, once [`CARRY_OVER_BYTES_MIN`] of them wait. The next write then starts the log again
+/// from its beginning, so commits stay below the threshold at which they carry it over.
+///
+/// It runs beside the file's writers and readers. A passive checkpoint takes neither the
+/// database's write lock nor the file's write turn, and calls no busy handler. It leaves the
+/// pages a reader's older snapshot needs for a later call, and all of them to another
+/// connection that carries them over.
+#[rift_tracing::timed("index.repository_log_carry_over", component = "index")]
+pub(crate) fn carry_log_over(path: &Path) -> Result<(), RiftError> {
+    let carry = || -> rusqlite::Result<()> {
+        let connection = open_connection(path, false)?;
+        let checkpoint = |mode: &str| {
+            connection.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |row| {
+                Ok(row.get::<_, i64>(1)? - row.get::<_, i64>(2)?)
+            })
+        };
+        let waiting = checkpoint("NOOP")?;
+        let page_size: i64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
+        if waiting * page_size >= CARRY_OVER_BYTES_MIN {
+            checkpoint("PASSIVE")?;
+        }
+        Ok(())
+    };
+    carry().map_err(|source| storage_error(path, "carry the log over", source))
+}
+
 pub(crate) fn storage_error(
     path: &Path,
     operation: &'static str,
@@ -815,10 +845,86 @@ mod tests {
         Ok(())
     }
 
-    fn remember(store: &RepositoryContent, digest: &FileKey, facts: &Arc<SyntaxFacts>) {
+    /// Creates a database at `path` with one table of payloads, and answers a connection that
+    /// writes it.
+    fn payloads(path: &Path) -> rusqlite::Result<Connection> {
+        open_connection(path, true)?.execute_batch("CREATE TABLE payload(bytes BLOB)")?;
+        open_connection(path, false)
+    }
+
+    /// The pages the log of the database at `path` holds, and how many of them its file has.
+    fn log_pages(path: &Path) -> rusqlite::Result<(i64, i64)> {
+        open_connection(path, false)?.query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| {
+            Ok((row.get(1)?, row.get(2)?))
+        })
+    }
+
+    /// The log is carried over while an edit holds the file's write turn and the database's
+    /// write lock. It takes neither, so an edit that arrives meanwhile waits for neither.
+    #[test]
+    fn the_log_is_carried_over_while_an_edit_holds_the_writer() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().canonicalize()?.join("index.db");
+        let mut writer = payloads(&path)?;
+        writer.execute("INSERT INTO payload VALUES(zeroblob(8388608))", [])?;
+        let turn = rift_core::write_turn(&path);
+        let held = turn.blocking_lock();
+        let edit = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        edit.execute("INSERT INTO payload VALUES(x'01')", [])?;
+
+        let (done, carried_over) = std::sync::mpsc::channel();
+        let carried_path = path.clone();
+        std::thread::spawn(move || done.send(carry_log_over(&carried_path)));
+        carried_over.recv_timeout(Duration::from_secs(10))??;
+
+        let (pages, carried) = log_pages(&path)?;
+        assert!(pages > 0);
+        assert_eq!(carried, pages);
+        // A checkpoint that wants the write lock and does not get it answers busy, and copies
+        // the pages all the same.
+        for (mode, expected) in [("PASSIVE", 0), ("FULL", 1)] {
+            let busy: i64 = open_connection(&path, false)?.query_row(
+                &format!("PRAGMA wal_checkpoint({mode})"),
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(busy, expected, "{mode}");
+        }
+        edit.commit()?;
+        drop(held);
+        Ok(())
+    }
+
+    /// Edits with a pause after each keep the log at the size of one of them. A log with few
+    /// pages stays as it is.
+    #[test]
+    fn the_log_starts_again_after_a_pause_between_edits() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().canonicalize()?.join("index.db");
+        let writer = payloads(&path)?;
+        carry_log_over(&path)?;
+        assert_eq!(log_pages(&path)?.1, 0);
+
+        let mut pages = Vec::new();
+        for _ in 0..4 {
+            writer.execute("INSERT INTO payload VALUES(zeroblob(6291456))", [])?;
+            let held = log_pages(&path)?.0;
+            pages.push(held);
+            carry_log_over(&path)?;
+            // The next write starts the log again, not the checkpoint.
+            assert_eq!(log_pages(&path)?, (held, held));
+        }
+        assert!(
+            pages.iter().all(|held| *held < 2 * pages[0]),
+            "the log grew with every edit: {pages:?}"
+        );
+        Ok(())
+    }
+
+    fn remember(store: &RepositoryContent, file_key: &FileKey, facts: &Arc<SyntaxFacts>) {
         let provider = rift_syntax::registry::provider_for_extension("rs").expect("Rust provider");
         store.remember(
-            digest,
+            file_key,
             (SyntaxLimits::default(), 0),
             provider,
             facts,
@@ -827,11 +933,11 @@ mod tests {
         );
     }
 
-    fn restored(store: &RepositoryContent, digest: &FileKey, source: &str) -> bool {
+    fn restored(store: &RepositoryContent, file_key: &FileKey, source: &str) -> bool {
         let provider = rift_syntax::registry::provider_for_extension("rs").expect("Rust provider");
         store
             .restore(
-                digest,
+                file_key,
                 (
                     source,
                     FileKey::released("fixture-record".into(), "7".into(), "source".into()),
@@ -847,8 +953,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let store = RepositoryContent::open(directory.path().canonicalize()?.join("index.db"))?;
         let source = "pub fn beacon() {}\n";
-        let (digest, facts) = analyzed(source, 7)?;
-        remember(&store, &digest, &facts);
+        let (file_key, facts) = analyzed(source, 7)?;
+        remember(&store, &file_key, &facts);
         store.flush()?;
         let mut incomplete: serde_json::Value = serde_json::from_slice(&facts.encode()?)?;
         incomplete.as_array_mut().ok_or("record")?.pop();
@@ -857,12 +963,12 @@ mod tests {
             "UPDATE source_syntax SET facts = ?1",
             [serde_json::to_vec(&incomplete)?],
         )?;
-        assert!(!restored(&store, &digest, source));
+        assert!(!restored(&store, &file_key, source));
 
         let (_, rebuilt) = analyzed(source, 7)?;
-        remember(&store, &digest, &rebuilt);
+        remember(&store, &file_key, &rebuilt);
         store.flush()?;
-        assert!(restored(&store, &digest, source));
+        assert!(restored(&store, &file_key, source));
         let bytes: Vec<u8> =
             db.query_row("SELECT facts FROM source_syntax", [], |row| row.get(0))?;
         assert_eq!(bytes, rebuilt.encode()?);
@@ -1007,8 +1113,8 @@ mod tests {
             directory.path().canonicalize()?.join("index.db"),
         )?);
         let source = "pub fn beacon() {}\n";
-        let (digest, facts) = analyzed(source, 7)?;
-        remember(&store, &digest, &facts);
+        let (file_key, facts) = analyzed(source, 7)?;
+        remember(&store, &file_key, &facts);
         Connection::open(&store.path)?.execute_batch("DROP TABLE source_syntax")?;
 
         scheduled_flush(&store, || {});
@@ -1018,7 +1124,7 @@ mod tests {
         Connection::open(&store.path)?.execute_batch(SYNTAX_LAYOUT[0])?;
         scheduled_flush(&store, || {});
         assert!(store.pending.lock().expect("pending").is_empty());
-        assert!(restored(&store, &digest, source));
+        assert!(restored(&store, &file_key, source));
         Ok(())
     }
 

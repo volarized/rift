@@ -870,8 +870,8 @@ mod tests {
     use super::*;
     use crate::blocking::{CollectionLane, WorkerLanes};
     use crate::validation::tests::{
-        commit_state_within_bound, initial_preparation_context, owed_within_bound,
-        running_within_bound, stable_candidate,
+        commit_state_within_bound, initial_preparation_context, owed_within_bound, published_facts,
+        running_within_bound, stable_candidate, with_read_context,
     };
     use crate::validation::{
         CaptureWorkspace, IndexSupervisorContext, LexicalCommitState, LexicalLane,
@@ -959,6 +959,26 @@ mod tests {
         rebuild_workspace(context, request, capture).await
     }
 
+    /// Publishes the rebuild `context` owes for what was observed so far, and answers what it
+    /// covered.
+    async fn published_change_set(context: &IndexSupervisorContext) -> TestResult<ChangeSet> {
+        let covered = Arc::new(Mutex::new(None));
+        let recorded = Arc::clone(&covered);
+        let capture = move |root: &Path, limits, request: &RebuildRequest| {
+            let candidate = build_workspace_candidate(root, limits, request)?;
+            if let WorkspaceCandidate::Stable { change_set, .. } = &candidate {
+                *recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(change_set.clone());
+            }
+            Ok(candidate)
+        };
+        assert_eq!(rebuilt(context, capture).await?, RebuildOutcome::Published);
+        let covered = covered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        Ok(covered.ok_or("a published rebuild has a change set")?)
+    }
+
     /// The index the checkout publishes now.
     async fn held(context: &IndexSupervisorContext) -> Arc<WorkspaceIndex> {
         let current = Arc::clone(&context.published.read().await.current);
@@ -1012,21 +1032,8 @@ mod tests {
             "pub fn wide() {}\npub fn maple() {}\n",
         )?;
         linked.validation.observe_paths([edited.clone()])?;
-        let covered = Arc::new(Mutex::new(None));
-        let recorded = Arc::clone(&covered);
-        let capture = move |root: &Path, limits, request: &RebuildRequest| {
-            let candidate = build_workspace_candidate(root, limits, request)?;
-            if let WorkspaceCandidate::Stable { change_set, .. } = &candidate {
-                *recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(change_set.clone());
-            }
-            Ok(candidate)
-        };
-        assert_eq!(rebuilt(&linked, capture).await?, RebuildOutcome::Published);
-        let covered = covered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let Some(ChangeSet::Incremental(changes)) = &covered else {
+        let covered = published_change_set(&linked).await?;
+        let ChangeSet::Incremental(changes) = &covered else {
             return Err(format!("the edit reads the whole workspace: {covered:?}").into());
         };
         assert_eq!(changes.paths().collect::<Vec<_>>(), [&edited]);
@@ -1038,6 +1045,176 @@ mod tests {
             "one file is parsed"
         );
         Ok(())
+    }
+
+    /// Dates every source of the linked worktree past the index Git wrote and past every
+    /// boundary of a read, so that no stat proves one: only its text tells that it is the main
+    /// checkout's. `rift.toml` keeps its time, because the served checkout accepted that file
+    /// under it.
+    fn leave_unproven(linked: &IndexSupervisorContext) -> TestResult {
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let named = ["lib.rs", "wide.rs"].map(str::to_owned);
+        let extra = (0..24).map(|number| format!("extra{number}.rs"));
+        for file in named.into_iter().chain(extra) {
+            std::fs::File::options()
+                .write(true)
+                .open(linked.root.join(file))?
+                .set_modified(later)?;
+        }
+        Ok(())
+    }
+
+    /// Asserts that `context` publishes what a build of its tree from nothing does.
+    async fn assert_answers_as_built_from_nothing(context: &IndexSupervisorContext) -> TestResult {
+        let current = Arc::clone(&context.published.read().await.current);
+        let published = with_read_context(&context.root, current)?;
+        let cold = stable_candidate(&context.root, 0)?;
+        assert_eq!(published_facts(&published)?, published_facts(&cold)?);
+        Ok(())
+    }
+
+    /// A named file that became a pipe can no longer be read as a file, so the worktree reads
+    /// every file. The file edited in the same step is published, and the others stay the
+    /// main checkout's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_replaced_by_a_pipe_beside_an_edit_has_the_worktree_read_whole() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        leave_unproven(&linked)?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+
+        let pipe = linked.root.join("extra10.rs");
+        std::fs::remove_file(&pipe)?;
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRUSR)?;
+        std::fs::write(linked.root.join("wide.rs"), "pub fn maple() {}\n")?;
+        linked.validation.observe_paths([
+            ProjectPath::new("extra10.rs")?,
+            ProjectPath::new("wide.rs")?,
+        ])?;
+        let covered = published_change_set(&linked).await?;
+
+        assert_eq!(covered, ChangeSet::Full);
+        let after = held(&linked).await;
+        assert!(after.symbols("extra10")?.is_empty(), "a pipe is no source");
+        assert!(!after.symbols("maple")?.is_empty(), "the edit is read");
+        assert!(lies_over(&after, &first));
+        assert_eq!(
+            after.sources_shared_with(&first),
+            first.file_count() - 3,
+            "extra10.rs, lib.rs and wide.rs differ"
+        );
+        assert_answers_as_built_from_nothing(&linked).await
+    }
+
+    /// A whole capture meets a base derived under another language selection before the
+    /// comparison does. The worktree refuses it, reads every file over the base it holds, and
+    /// publishes the file edited in the same step.
+    #[tokio::test]
+    async fn a_whole_capture_that_refuses_a_base_publishes_the_edit_beside_it() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        // The comparisons wait for this turn, so the capture alone decides on the base.
+        let peers = linked.peers.clone().ok_or("served beside a peer")?;
+        let _folding = peers
+            .folding_turn(&linked.root)
+            .await
+            .ok_or("the worktree is served")?;
+        leave_unproven(&linked)?;
+        prepare_initial_workspace(&main).await?;
+        prepare_initial_workspace(&linked).await?;
+        let first = held(&main).await;
+        assert!(lies_over(held(&linked).await.as_ref(), &first));
+
+        let configuration = std::fs::read_to_string(main.root.join("rift.toml"))?;
+        std::fs::write(
+            main.root.join("rift.toml"),
+            format!("{configuration}\n[languages.typescript]\nenabled = false\n"),
+        )?;
+        let other = stable_candidate(&main.root, 1)?
+            .reads
+            .workspace_index_handle();
+        linked
+            .validation
+            .set_rebase_target(rift_index::WorkspaceBase::new(None, other));
+        std::fs::write(linked.root.join("wide.rs"), "pub fn maple() {}\n")?;
+        linked.validation.observe_whole_workspace()?;
+        let covered = published_change_set(&linked).await?;
+
+        assert_eq!(covered, ChangeSet::Full);
+        assert!(linked.validation.rebase_target().is_none());
+        let after = held(&linked).await;
+        assert!(!after.symbols("maple")?.is_empty(), "the edit is read");
+        assert!(lies_over(&after, &first), "the worktree keeps its base");
+        assert_eq!(
+            after.sources_shared_with(&first),
+            first.file_count() - 2,
+            "lib.rs and wide.rs differ"
+        );
+        assert_answers_as_built_from_nothing(&linked).await
+    }
+
+    /// A whole capture meets the main checkout's base before the comparison does, in a
+    /// worktree with a whole index of its own that is too far from that base to give it up.
+    /// The base is dropped, every file is read over the worktree's own index, and the file
+    /// edited in the same step is published.
+    #[tokio::test]
+    async fn a_whole_capture_that_drops_a_far_base_publishes_the_edit_beside_it() -> TestResult {
+        let Checkouts {
+            _folders,
+            _invalidations,
+            main,
+            linked,
+        } = Checkouts::served()?;
+        // The comparisons wait for this turn, so the capture alone decides on the base.
+        let peers = linked.peers.clone().ok_or("served beside a peer")?;
+        let _folding = peers
+            .folding_turn(&linked.root)
+            .await
+            .ok_or("the worktree is served")?;
+        for number in 0..9 {
+            std::fs::write(
+                linked.root.join(format!("extra{number}.rs")),
+                format!("pub fn moved{number}() {{}}\n"),
+            )?;
+        }
+        leave_unproven(&linked)?;
+        prepare_initial_workspace(&linked).await?;
+        let own = held(&linked).await;
+        assert!(own.base().is_none(), "prepared before the main checkout");
+        edit(&linked, "extra10.rs", "pub fn moved10() {}\n").await?;
+        assert!(lies_over(held(&linked).await.as_ref(), &own));
+        prepare_initial_workspace(&main).await?;
+        assert!(linked.validation.rebase_target().is_some());
+
+        // With `lib.rs` 12 of the 27 files differ from the main checkout's: fewer than half,
+        // and more than the three eighths that bring a whole index back over it.
+        std::fs::write(linked.root.join("wide.rs"), "pub fn maple() {}\n")?;
+        linked.validation.observe_whole_workspace()?;
+        let covered = published_change_set(&linked).await?;
+
+        assert_eq!(covered, ChangeSet::Full);
+        assert!(linked.validation.rebase_target().is_none());
+        let after = held(&linked).await;
+        assert!(!after.symbols("maple")?.is_empty(), "the edit is read");
+        assert!(lies_over(&after, &own), "the worktree keeps its own index");
+        assert_eq!(
+            after.sources_shared_with(&own),
+            own.file_count() - 2,
+            "extra10.rs and wide.rs differ"
+        );
+        assert_answers_as_built_from_nothing(&linked).await
     }
 
     /// Git moves the main checkout's `HEAD` while a capture that holds a part of the

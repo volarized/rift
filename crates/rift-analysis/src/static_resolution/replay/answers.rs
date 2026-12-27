@@ -79,6 +79,7 @@ fn answer<'table>(
         | Question::Module(..)
         | Question::Declaration(..)
         | Question::Bindings(_)
+        | Question::Any(_)
         | Question::Unit(_)
         | Question::Unplaced(_)
         | Question::Unlisted(_) => {
@@ -356,6 +357,18 @@ impl Answers {
             self.parts = Box::default();
             self.bytes = 0;
         }
+    }
+
+    /// Whether each part with answers has one for every question of its part of `askers`.
+    #[cfg(test)]
+    pub(super) fn stand_beside(&self, askers: &Askers) -> bool {
+        let asked = askers.asked().parts();
+        self.parts.iter().enumerate().all(|(at, part)| {
+            part.answers.is_empty()
+                || asked
+                    .get(at)
+                    .is_some_and(|asked| asked.len() == part.answers.len())
+        })
     }
 
     /// The bytes a publication is charged for the answers.

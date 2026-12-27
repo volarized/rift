@@ -784,7 +784,10 @@ fn split_verifies_unparsed_text_and_names_it_only_where_selected() -> TestResult
                 .expect("source address")
         ]
     );
-    assert!(detail.contains("max_file"), "{detail}");
+    assert!(
+        detail.contains("1 past [providers.syntax] max_file;"),
+        "{detail}"
+    );
     Ok(())
 }
 

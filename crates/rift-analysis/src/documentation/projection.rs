@@ -683,13 +683,14 @@ impl<'layer> DocumentationProjection<'layer> {
         &self,
         identity: &DocumentIdentity,
     ) -> Option<(&DocumentationCollection, &DocumentationBlock)> {
-        let digest = DocumentationRecordKey(
+        let record_key = DocumentationRecordKey(
             identity
                 .as_str()
                 .strip_prefix("\u{1f}documentation-block/")?
                 .to_owned(),
         );
-        self.layers().find_map(|layer| layer.located_block(&digest))
+        self.layers()
+            .find_map(|layer| layer.located_block(&record_key))
     }
 }
 
@@ -1964,7 +1965,7 @@ mod tests {
             )
         };
         let mut blocks = vec![owned("guide", 0), owned("other", 6), owned("third", 12)];
-        let digests = blocks.iter().map(|block| block.identity.clone()).collect();
+        let record_keys = blocks.iter().map(|block| block.identity.clone()).collect();
         let guide = source_named("guide.md");
         let plain = block(
             &guide,
@@ -1976,12 +1977,16 @@ mod tests {
         );
         let unowned = plain.identity.clone();
         blocks.push(plain);
-        (collection(vec![source, guide], blocks), digests, unowned)
+        (
+            collection(vec![source, guide], blocks),
+            record_keys,
+            unowned,
+        )
     }
 
     #[test]
     fn pairs_associated_in_one_pass_equal_pairs_associated_one_at_a_time() {
-        let (collection, digests, unowned) = owned_blocks();
+        let (collection, record_keys, unowned) = owned_blocks();
         let unknown = fixture_key(b"absent");
         let layer = || bounded(&[&collection]);
         let package = |name: &str| DocumentIdentity::new(name).expect("package identity");
@@ -1989,16 +1994,16 @@ mod tests {
         // Repeated pairs, identities out of order, one identity over several blocks, and
         // an identity the layer already maps to its own block.
         let accepted = vec![
-            (package("m"), &digests[1]),
-            (package("b"), &digests[0]),
-            (package("m"), &digests[0]),
-            (package("m"), &digests[1]),
-            (package("z"), &digests[2]),
-            (package("b"), &digests[2]),
-            (package("a"), &digests[1]),
-            (package("b"), &digests[0]),
-            (package(&guide), &digests[0]),
-            (package("m"), &digests[2]),
+            (package("m"), &record_keys[1]),
+            (package("b"), &record_keys[0]),
+            (package("m"), &record_keys[0]),
+            (package("m"), &record_keys[1]),
+            (package("z"), &record_keys[2]),
+            (package("b"), &record_keys[2]),
+            (package("a"), &record_keys[1]),
+            (package("b"), &record_keys[0]),
+            (package(&guide), &record_keys[0]),
+            (package("m"), &record_keys[2]),
         ];
         let mut refused_block = accepted.clone();
         refused_block.insert(4, (package("c"), &unowned));

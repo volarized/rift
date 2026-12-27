@@ -1,6 +1,6 @@
 //! Admission of a parsed query: the forms, clauses and joins the graph does not serve.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use oxrdf::NamedNode;
 use oxrdf::vocab::rdf;
@@ -41,6 +41,8 @@ pub(super) struct Admission {
     pub(super) named_local: bool,
     pub(super) embedded_patterns: usize,
     pub(super) semantics: Option<SemanticInventory>,
+    /// The constant names that select every fact the patterns read, while they do.
+    pub(super) names: Option<BTreeSet<String>>,
     pub(super) reification: EdgeReification,
     /// Whether the answer must hold in every resolution: any form but a `SELECT` of positive
     /// patterns under at most an outer slice.
@@ -118,6 +120,7 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
             ..Default::default()
         },
         semantics: (!describes).then(SemanticInventory::default),
+        names: Some(BTreeSet::new()),
         named_local,
         ..Admission::default()
     };
@@ -311,6 +314,7 @@ fn admit_pattern<'a>(
                 requirements.include_path(path)?;
                 Some(requirements)
             });
+            admission.names = None;
         }
         QueryExpression::Bgp { patterns } if !pending.in_retrieval && !patterns.is_empty() => {
             admission.base.any = true;
@@ -332,6 +336,10 @@ fn admit_pattern<'a>(
             admission.semantics = admission.semantics.and_then(|mut requirements| {
                 requirements.include_patterns(patterns, &mut admission.reifier.required)?;
                 Some(requirements)
+            });
+            admission.names = admission.names.take().and_then(|mut names| {
+                names.extend(super::inventory::constant_names(patterns)?);
+                Some(names)
             });
             admission.symbol_only &=
                 super::requirements::symbol_patterns(patterns).is_some_and(|selection| {

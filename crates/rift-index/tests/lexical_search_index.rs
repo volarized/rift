@@ -1680,7 +1680,7 @@ async fn test_a_later_typed_insert_batch_failure_rolls_back_the_whole_change() -
     assert_eq!(
         index.recorded_files("derivation").await?,
         Some(WorkspaceFileKeys::new(prior_files)),
-        "the failed change keeps the previous recorded digests"
+        "the failed change keeps the previous recorded file keys"
     );
     for document in [&prior, &kept] {
         assert_eq!(

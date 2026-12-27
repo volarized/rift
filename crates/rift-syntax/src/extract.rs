@@ -8,7 +8,9 @@
 mod kept;
 mod moved;
 
-pub(crate) use kept::{Change, EditedWalk, KeptWalk, WalkContext, Walks, extract_held, unwritten};
+pub(crate) use kept::{
+    Change, EditedWalk, KeptWalk, MemberContext, WalkContext, Walks, extract_held, unwritten,
+};
 pub(crate) use moved::{Join, Moved, Place, row_lists, unmoved};
 
 use std::sync::Arc;
@@ -262,6 +264,18 @@ pub(crate) trait GrammarRules {
     fn closes_block(&self, _statement: Node<'_>) -> bool {
         false
     }
+
+    /// What the rows of the members that `body` holds for `owner` depend on outside each of
+    /// them, besides the text of the statement before the body and what [`Self::closes_block`]
+    /// and [`Self::walk_context`] say of statements. `None` when they are walked together.
+    fn member_context(
+        &self,
+        _owner: Node<'_>,
+        _body: Node<'_>,
+        _text: &str,
+    ) -> Option<MemberContext> {
+        None
+    }
 }
 
 /// One declaration's rendered facts, before the walk adds qualification and
@@ -408,10 +422,9 @@ impl<'tree> Walk<'_, 'tree> {
                 rows.0.len(),
                 self.limits.syntax_elements_max(),
             );
-            if parent == Some(0)
-                && let Some(marks) = marks.as_deref_mut()
-            {
-                marks.enter(syntax_element, rules, || lengths(&rows, capture.as_deref()));
+            if let Some(marks) = marks.as_deref_mut() {
+                let lengths = || lengths(&rows, capture.as_deref());
+                marks.enter(syntax_element, parent, rules, lengths);
             }
 
             let syntax_element_index = visits.visit(syntax_element, parent, follows_named_sibling);
@@ -455,18 +468,13 @@ impl<'tree> Walk<'_, 'tree> {
                 &child_qualification,
                 depth + 1,
             );
-            if parent.is_none()
-                && let Some(marks) = marks.as_deref_mut()
-            {
-                marks.root = lengths(&rows, capture.as_deref());
-                // The first statement is the last entry.
-                let statements = pending.len();
-                pending.truncate(statements.saturating_sub(marks.window.start));
-                pending.drain(..statements.saturating_sub(marks.window.end));
+            if let Some(marks) = marks.as_deref_mut() {
+                let lengths = || lengths(&rows, capture.as_deref());
+                marks.queued(syntax_element, syntax_element_index, &mut pending, lengths);
             }
         }
         if let Some(marks) = marks {
-            marks.end = lengths(&rows, capture.as_deref());
+            marks.finish(|| lengths(&rows, capture.as_deref()));
         }
         Ok((rows, visits))
     }

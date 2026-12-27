@@ -366,7 +366,7 @@ mod tests {
 
     fn manifests(text: &str, previous: Option<&Arc<CargoManifests>>) -> Arc<CargoManifests> {
         let path = ProjectPath::new("app/Cargo.toml").expect("manifest path");
-        let key = crate::test_capture::static_digest(text);
+        let key = crate::test_capture::static_key(text);
         let sources = [PackageSource::new(&path, text).with_identity(&key)];
         let language = rift_syntax::ShippedLanguage::Rust.language();
         let input = ModulePlacementInput::project(

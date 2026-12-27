@@ -41,7 +41,7 @@ fn named_commonjs_analysis(
         target,
         "exports.check = function () {};",
     ];
-    let keys = texts.map(crate::test_capture::digest);
+    let keys = texts.map(crate::test_capture::captured_key);
     let sources = paths
         .iter()
         .zip(texts)

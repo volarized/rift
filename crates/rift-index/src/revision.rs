@@ -7,11 +7,12 @@
 //! answers. A future language joins revision reads the same way it joins
 //! the scan - by its provider's declared extensions and a syntax step.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rift_core::{CompositionId, FileKey, ProjectPath, SourceVisibility};
 use rift_error::{RiftError, errors};
-use rift_history::{Repository, ResolvedRevision, TreeFile};
+use rift_history::{GitSourceSelection, PathState, Repository, ResolvedRevision, TreeFile};
 use rift_protocol::source::SOURCE_FILES_FIELD;
 use rift_provider::CompositionBuilder;
 use rift_provider::ProviderComposition;
@@ -31,6 +32,13 @@ type CommittedBytes<'read> =
     dyn FnMut(&TreeFile, usize) -> Result<Option<Vec<u8>>, RiftError> + 'read;
 
 type TreeLookup<'read> = dyn Fn(&str) -> Option<TreeFile> + 'read;
+
+/// What a Git tree states of the paths the build manifests request. A path without a state
+/// is unknown.
+pub(crate) type BuildPathStates<'read> = dyn Fn(
+        &BTreeSet<rift_protocol::read::ProjectPath>,
+    ) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>>
+    + 'read;
 
 const SEED_BATCH_FILES: usize = 32;
 
@@ -317,11 +325,9 @@ impl WorkspaceIndex {
         let listed = selected.files(&|path| visible.includes(path))?;
         Self::from_git_files(
             (selected.repository(), owner),
-            (
-                &listed,
-                Some(&|path| selected.entry(path).ok().flatten()),
-                false,
-            ),
+            // The listing holds every file the policy keeps. No other file is looked up, so a
+            // manifest or a module it leaves out is neither read nor answered.
+            (&listed, None, None, false),
             limits,
             (text_inclusion, languages),
             selection,
@@ -357,6 +363,7 @@ impl WorkspaceIndex {
                         .then(|| selected.entry(path).ok().flatten())
                         .flatten()
                 }),
+                Some(&|paths| selected_path_states(selected, paths)),
                 true,
             ),
             limits,
@@ -369,7 +376,12 @@ impl WorkspaceIndex {
 
     fn from_git_files(
         (repository, owner): (&Repository, rift_protocol::identity::SymbolNamespace),
-        (listed, lookup, partial): (&[TreeFile], Option<&TreeLookup<'_>>, bool),
+        (listed, lookup, states, partial): (
+            &[TreeFile],
+            Option<&TreeLookup<'_>>,
+            Option<&BuildPathStates<'_>>,
+            bool,
+        ),
         limits: WorkspaceIndexLimits,
         (text_inclusion, languages): (
             &rift_core::TextFileInclusion,
@@ -419,13 +431,8 @@ impl WorkspaceIndex {
             .iter()
             .filter_map(|path| lookup(path))
             .collect::<Vec<_>>();
-        for path in &selected_names {
-            pending.extend(
-                rift_analysis::module_context_paths(path)
-                    .iter()
-                    .filter_map(|path| lookup(path)),
-            );
-        }
+        let context = module_context(&selected_names);
+        pending.extend(context.iter().filter_map(|path| lookup(path)));
         let mut attempted = std::collections::BTreeSet::new();
         let mut catalog_bytes = 0_usize;
         let mut contents = IndexContents::default();
@@ -465,6 +472,9 @@ impl WorkspaceIndex {
                 break;
             }
         }
+        if let Some(states) = states {
+            contents.capture_committed_build_paths(&root, limits, &cache, states)?;
+        }
         // Resolver context establishes the selected declarations; comparison filters its rows.
         contents.set_partial(partial);
         Self::from_parts_cancellable(
@@ -482,6 +492,39 @@ impl WorkspaceIndex {
             (None, documentation, &|| false),
         )
     }
+}
+
+/// The files above the `selected` ones that module placement reads, each named once.
+fn module_context(selected: &BTreeSet<&str>) -> BTreeSet<String> {
+    let paths = selected.iter();
+    paths
+        .flat_map(|path| rift_analysis::module_context_paths(path))
+        .collect()
+}
+
+/// What `selected` states of `paths`.
+///
+/// A path is absent where the tree holds the folder around it. A folder the tree does not
+/// hold can be one that a build writes and Git ignores, so what lies in it stays unknown.
+fn selected_path_states(
+    selected: &GitSourceSelection,
+    paths: &BTreeSet<rift_protocol::read::ProjectPath>,
+) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>> {
+    let holds_folder = |path: &str| {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        matches!(selected.path_state(folder), Ok(PathState::Directory))
+    };
+    let mut states = BTreeMap::new();
+    for path in paths {
+        let state = match selected.path_state(&path.0) {
+            Ok(PathState::File) => Some(rift_analysis::ArchiveMemberKind::File),
+            Ok(PathState::Directory) => Some(rift_analysis::ArchiveMemberKind::Directory),
+            Ok(PathState::Absent) if holds_folder(&path.0) => None,
+            Ok(PathState::Absent) | Err(_) => continue,
+        };
+        states.insert(path.clone(), state);
+    }
+    states
 }
 
 /// The committed paths one revision read may hold: the hard floor every
@@ -508,7 +551,7 @@ impl RevisionPaths {
             root: root.to_path_buf(),
             submodule: None,
             matcher: PathMatcher::build_with_force_include(
-                root,
+                visibility.pattern_root(root),
                 visibility.include(),
                 visibility.exclude(),
                 visibility.force_include(),
@@ -1209,6 +1252,90 @@ path = "src/lib.rs"
         assert!(!has_symbol(&index, "floor"), "the hard floor applies");
     }
 
+    /// What a manifest, a package or a `mod` item leads to stays out of a commit's index when
+    /// the source policy leaves it out, and the visible files keep the names of the saved tree.
+    #[test]
+    fn test_at_revision_reads_no_context_the_source_policy_leaves_out() {
+        const MODULES: &str = "[build-system]\nrequires = ['setuptools==80.9.0']\n\
+            build-backend = 'setuptools.build_meta'\n[tool.setuptools]\n\
+            py-modules = ['a', 'hidden']\npackage-dir = { '' = 'lib' }\n";
+        const CARGO: &str = "[package]\nname = \"fixture\"\nversion = \"1.0.0\"\n";
+        let directory = tempfile::tempdir().expect("temp dir");
+        let root = directory.path();
+        init(root);
+        for (path, text) in [
+            ("kit/pyproject.toml", MODULES),
+            ("kit/lib/a.py", "def shown():\n    pass\n"),
+            ("kit/lib/hidden.py", "def listed():\n    pass\n"),
+            ("kit/lib/pkg/__init__.py", "def packaged():\n    pass\n"),
+            ("kit/lib/pkg/inner.py", "def inner():\n    pass\n"),
+            ("Cargo.toml", CARGO),
+            ("src/lib.rs", "mod hidden;\npub fn outer() {}\n"),
+            ("src/hidden.rs", "pub fn declared() {}\n"),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().expect("folder")).expect("directory");
+            fs::write(path, text).expect("source");
+        }
+        commit_all(root, "projects of two languages");
+        let hidden = [
+            "kit/lib/hidden.py",
+            "kit/lib/pkg/__init__.py",
+            "src/hidden.rs",
+        ];
+        let excluding = SourceVisibility::new(
+            Vec::new(),
+            hidden.iter().map(ToString::to_string).collect(),
+            true,
+        );
+        let sources = vec!["**/*.py".to_owned(), "**/*.rs".to_owned()];
+        let including = SourceVisibility::new(sources, Vec::new(), true);
+        let paths = |index: &WorkspaceIndex| {
+            let files = index.text_files().map(|file| file.path().clone());
+            files.collect::<Vec<_>>()
+        };
+        let names = |index: &WorkspaceIndex| {
+            let view = index.symbol_view().expect("symbol view");
+            view.objects()
+                .map(|(identity, _)| identity.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        for (visibility, left_out, answered) in [
+            (&excluding, &hidden[..], false),
+            (&including, &["kit/pyproject.toml", "Cargo.toml"][..], true),
+        ] {
+            let limits = WorkspaceIndexLimits::default();
+            let committed = revision_index(root, limits, visibility).expect("revision index");
+            let saved = WorkspaceIndex::build(
+                root,
+                limits,
+                visibility,
+                &rift_core::TextFileInclusion::default(),
+            )
+            .expect("saved index");
+            for path in left_out {
+                let path = ProjectPath::new(*path).expect("path");
+                assert!(committed.text_file(&path).is_none(), "{path:?}");
+                assert!(committed.file(&path).is_none(), "{path:?}");
+            }
+            for name in ["listed", "packaged", "declared"] {
+                assert_eq!(has_symbol(&committed, name), answered, "{name}");
+            }
+            for name in ["shown", "inner", "outer"] {
+                assert!(has_symbol(&committed, name), "{name}");
+            }
+            assert_eq!(paths(&committed), paths(&saved));
+            assert_eq!(names(&committed), names(&saved));
+            for name in ["#shown", "#inner"] {
+                let identities = names(&committed);
+                assert!(
+                    identities.iter().any(|identity| identity.ends_with(name)),
+                    "{identities:?}"
+                );
+            }
+        }
+    }
+
     /// The effective language table compiles before any blob is read, so an
     /// invalid `[search.text].include` pattern refuses the whole revision read.
     #[test]
@@ -1373,18 +1500,18 @@ path = "src/lib.rs"
         );
     }
 
-    /// A committed file the syntax provider refuses under its depth bound is left out the
-    /// way the workspace scan leaves it out: the revision index still serves the file
-    /// beside it, and its warnings name the refused one.
+    /// A committed file the syntax provider refuses under its depth bound is held as text,
+    /// the way the workspace scan holds it: the revision index still serves the file beside
+    /// it, and its warnings name the refused one.
     #[test]
-    fn test_at_revision_leaves_out_a_file_past_a_syntax_bound_and_serves_the_rest() {
+    fn test_at_revision_holds_a_file_past_a_syntax_bound_as_text_and_serves_the_rest() {
         let directory = committed_workspace();
         let deep = format!(
             "pub fn deep() -> i32 {{ {open}1{close} }}\n",
             open = "(".repeat(600),
             close = ")".repeat(600),
         );
-        fs::write(directory.path().join("src/deep.rs"), deep).expect("deep source");
+        fs::write(directory.path().join("src/deep.rs"), &deep).expect("deep source");
         commit_all(
             directory.path(),
             "commit a source past the syntax depth bound",
@@ -1401,11 +1528,16 @@ path = "src/lib.rs"
         );
         assert!(
             !has_symbol(&index, "deep"),
-            "the refused file answers nothing"
+            "the refused file has no declarations"
         );
         let deep_path = ProjectPath::new("src/deep.rs").expect("path");
         assert!(index.file(&deep_path).is_none());
-        assert!(index.text_file(&deep_path).is_none());
+        assert_eq!(
+            index
+                .text_file(&deep_path)
+                .map(crate::TextSourceFile::content),
+            Some(deep.as_str())
+        );
         assert_eq!(index.left_out_file_count(), 1);
         assert!(matches!(
             index.warnings(),

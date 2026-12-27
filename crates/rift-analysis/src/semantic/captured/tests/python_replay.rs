@@ -85,7 +85,7 @@ impl Tree {
         if std::path::Path::new(path).extension() == Some("toml".as_ref()) {
             self.manifests.remove(path);
             if let Some(text) = text {
-                let key = crate::test_capture::static_digest(text);
+                let key = crate::test_capture::static_key(text);
                 let named = ProjectPath::new(path).expect("a manifest path");
                 self.manifests.insert(path, (named, key, text));
             }

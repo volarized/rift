@@ -1397,11 +1397,20 @@ mod tests {
         configuration: &str,
         body: &str,
     ) -> TestResult<(tempfile::TempDir, RiftMcp)> {
+        edge_server_of("index.ts", configuration, body).await
+    }
+
+    /// [`edge_server_with`] whose one source is `file`.
+    async fn edge_server_of(
+        file: &str,
+        configuration: &str,
+        body: &str,
+    ) -> TestResult<(tempfile::TempDir, RiftMcp)> {
         let directory = tempfile::tempdir()?;
         crate::server::hermetic_workspace(directory.path(), configuration)?;
-        std::fs::write(directory.path().join("index.ts"), body)?;
+        std::fs::write(directory.path().join(file), body)?;
         // Replayed setup events must not rebuild a preparation installed by the fixture.
-        let server = RiftMcp::assemble_settled(
+        let server = Box::pin(RiftMcp::assemble_settled(
             crate::server::absolute_root(directory.path())?,
             WorkspaceIndexLimits::default(),
             None,
@@ -1409,7 +1418,7 @@ mod tests {
             crate::validation::unwatched,
             crate::validation::LexicalLane::spawn,
             None,
-        )
+        ))
         .await?
         .supervised()
         .await
@@ -1433,9 +1442,16 @@ mod tests {
         server: &RiftMcp,
         name: &str,
     ) -> TestResult<rift_protocol::mcp_symbol::SymbolsResult> {
-        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
-            "symbol": format!("rift://symbol/typescript/index#{name}"),
-        }))?;
+        symbols_at(server, &format!("rift://symbol/typescript/index#{name}")).await
+    }
+
+    /// [`symbols_of`] the address `symbol`.
+    async fn symbols_at(
+        server: &RiftMcp,
+        symbol: &str,
+    ) -> TestResult<rift_protocol::mcp_symbol::SymbolsResult> {
+        let params: rift_protocol::mcp_symbol::SymbolsParams =
+            serde_json::from_value(json!({"symbol": symbol}))?;
         let request = params.request(None)?;
         let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
         let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
@@ -1893,8 +1909,7 @@ mod tests {
 
     /// The edges `symbols` shows at the first source of `symbol`.
     async fn shown_edges(server: &RiftMcp, symbol: &str) -> TestResult<EdgeEnds> {
-        let name = symbol.rsplit_once('#').ok_or("a declaration")?.1;
-        let answer = symbols_of(server, name).await?;
+        let answer = symbols_at(server, symbol).await?;
         let edges = answer
             .symbols
             .first()
@@ -1914,30 +1929,96 @@ mod tests {
         ))
     }
 
+    /// Asserts that `edges` and `symbols` list the edge from `from` to `to` at both ends.
+    async fn assert_listed_at_both_ends(
+        server: &RiftMcp,
+        (from, kind, to): (&str, &str, &str),
+    ) -> TestResult {
+        let listed = (
+            listed_edges(server, from).await?.1,
+            listed_edges(server, to).await?.0,
+        );
+        let shown = (
+            shown_edges(server, from).await?.1,
+            shown_edges(server, to).await?.0,
+        );
+        for (tool, (outgoing, incoming)) in [("edges", listed), ("symbols", shown)] {
+            assert!(
+                outgoing.contains(&(kind.to_owned(), to.to_owned())),
+                "{tool} of {from}: {outgoing:?}"
+            );
+            assert!(
+                incoming.contains(&(kind.to_owned(), from.to_owned())),
+                "{tool} of {to}: {incoming:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn local_targets_bind_their_owner_with_each_scope() -> TestResult {
+    async fn a_name_inside_a_function_ends_its_own_edges() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export class Rect {\n  constructor(readonly size: number) {}\n  area(): number { return this.size; }\n}\nexport function leaf(): number { const inner = 1; return inner; }\nexport function gives() { return { first: 1 }; }\n",
+        )
+        .await?;
+        let module = "rift://symbol/typescript/index";
+        let at = |name: &str| format!("{module}#{name}");
+        for (from, kind, to) in [
+            ("Rect", "contains", "Rect/size"),
+            ("Rect/area", "reads", "Rect/size"),
+            ("leaf", "contains", "leaf/inner"),
+            ("leaf", "reads", "leaf/inner"),
+            ("gives", "contains", "gives/first"),
+        ] {
+            assert_listed_at_both_ends(&server, (&at(from), kind, &at(to))).await?;
+        }
+        let edge = |kind: &str, symbol: String| (kind.to_owned(), symbol);
+        let expected = (
+            vec![edge("contains", module.to_owned())],
+            vec![
+                edge("contains", at("leaf/inner")),
+                edge("reads", at("leaf/inner")),
+            ],
+        );
+        assert_eq!(listed_edges(&server, &at("leaf")).await?, expected);
+        assert_eq!(shown_edges(&server, &at("leaf")).await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_python_field_ends_its_own_edges() -> TestResult {
+        let (_directory, server) = edge_server_of(
+            "main.py",
+            "",
+            "class Discount:\n    def __init__(self, rate):\n        self.rate = rate\n\n    def apply(self):\n        return self.rate\n",
+        )
+        .await?;
+        let rate = "rift://symbol/python/main#Discount/rate";
+        for (from, kind) in [
+            ("rift://symbol/python/main#Discount", "contains"),
+            ("rift://symbol/python/main#Discount/apply", "reads"),
+        ] {
+            assert_listed_at_both_ends(&server, (from, kind, rate)).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_targets_are_named_by_their_own_address() -> TestResult {
         let body = "export function run() { const first = () => 1; const second = () => 2; return first() + second(); }\n";
         let (_directory, server) = edge_server(body).await?;
         let answer = read_edges_of(&server, "run").await?;
         let candidate = only_candidate(&answer, "run")?;
-        let scopes = calls(candidate)
+        let targets = calls(candidate)
             .into_iter()
-            .filter(|edge| edge.to.as_str().ends_with("#run"))
-            .flat_map(|edge| &edge.entries)
-            .filter_map(|entry| entry.target_binding.as_ref()?.range.clone())
-            .map(|range| {
-                let (start, end) = (usize::try_from(range.start)?, usize::try_from(range.end)?);
-                Ok(body[start..end].to_owned())
-            })
-            .collect::<Result<std::collections::BTreeSet<_>, std::num::TryFromIntError>>()?;
-        assert_eq!(scopes.len(), 2, "{candidate:#?}");
-        assert!(
-            scopes.iter().any(|scope| scope.contains("first")),
-            "{scopes:?}"
-        );
-        assert!(
-            scopes.iter().any(|scope| scope.contains("second")),
-            "{scopes:?}"
+            .map(|edge| edge.to.to_string())
+            .collect::<std::collections::BTreeSet<_>>();
+        let run = "rift://symbol/typescript/index#run";
+        let expected = ["first", "second"].map(|name| format!("{run}/{name}"));
+        assert_eq!(
+            targets,
+            std::collections::BTreeSet::from(expected),
+            "{candidate:#?}"
         );
         Ok(())
     }

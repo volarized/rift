@@ -734,7 +734,7 @@ impl WorkspaceSourcePolicy {
         let root = canonical_root(root)?;
         let source_root_identity = crate::source_bytes::root_identity(&root)?;
         let matcher = Arc::new(PathMatcher::build_with_force_include(
-            &root,
+            visibility.pattern_root(&root),
             visibility.include(),
             visibility.exclude(),
             visibility.force_include(),
@@ -951,7 +951,7 @@ impl WorkspaceSourcePolicy {
         self.visible_keys_cancellable(&|| false)
     }
 
-    /// Captures visible file digests, checking cancellation between files.
+    /// Captures the visible files' states, checking cancellation between files.
     ///
     /// # Errors
     /// Returns the same refusals as [`Self::visible_keys`], plus cancellation.
@@ -977,12 +977,12 @@ impl WorkspaceSourcePolicy {
         cancelled: &(dyn Fn() -> bool + Sync),
         project: impl Fn(FileState) -> K,
     ) -> Result<WorkspaceFileKeys<K>, RiftError> {
-        let mut digests = Vec::new();
+        let mut file_keys = Vec::new();
         for path in self.visible_paths_cancellable(cancelled)? {
             check_cancelled(cancelled)?;
             let absolute = self.root.join(path.as_str());
             match self.capture_file_state(&absolute) {
-                Ok(Some(state)) => digests.push((path, project(state))),
+                Ok(Some(state)) => file_keys.push((path, project(state))),
                 Ok(None) => {}
                 Err(error) => match left_out_file(error, path.clone()) {
                     Ok(Some(_)) => {}
@@ -991,7 +991,7 @@ impl WorkspaceSourcePolicy {
                 },
             }
         }
-        Ok(WorkspaceFileKeys::new(digests))
+        Ok(WorkspaceFileKeys::new(file_keys))
     }
 
     /// Whether both policies compiled the same repository ignore files and bytes.
@@ -1149,11 +1149,10 @@ pub enum WorkspaceIndexWarning {
         /// Registered failure details.
         error: Arc<RiftError>,
     },
-    /// The syntax provider refused the file under one of its bounds. A file refused for its
-    /// source size, or for what its facts hold, stays in the index as text without
-    /// declarations; see [`Self::holds_text`].
+    /// The syntax provider refused the file under one of its bounds. The file stays in the
+    /// index as text without declarations; see [`Self::holds_text`].
     SyntaxTooLarge {
-        /// The file left out.
+        /// The file held as text.
         path: ProjectPath,
         /// Which bound the provider's refusal names.
         error: Arc<RiftError>,
@@ -1308,24 +1307,17 @@ fn source_rift_error(error: &RiftError) -> Option<&RiftError> {
     None
 }
 
+/// Whether a syntax provider refuses a file under a bound: one on the source, on its syntax
+/// tree, or on the facts read from it and the work of reading them.
 fn is_syntax_bound(slug: ErrorSlug) -> bool {
-    leaves_text(slug)
-        || matches!(
-            slug,
-            errors::syntax::too_many_syntax_elements::SLUG
-                | errors::syntax::too_deep::SLUG
-                | errors::syntax::too_many_captures::SLUG
-                | errors::syntax::too_many_markdown_inline_ranges::SLUG
-                | errors::syntax::markdown_progress_exceeded::SLUG
-        )
-}
-
-/// Whether a file refused under this bound keeps its text in the index: the bound is on the
-/// size of the source, or on the facts read from it and the work of reading them.
-fn leaves_text(slug: ErrorSlug) -> bool {
     matches!(
         slug,
         errors::syntax::source_too_large::SLUG
+            | errors::syntax::too_many_syntax_elements::SLUG
+            | errors::syntax::too_deep::SLUG
+            | errors::syntax::too_many_captures::SLUG
+            | errors::syntax::too_many_markdown_inline_ranges::SLUG
+            | errors::syntax::markdown_progress_exceeded::SLUG
             | errors::syntax::facts_count_exceeded::SLUG
             | errors::syntax::facts_depth_exceeded::SLUG
             | errors::syntax::facts_source_too_large::SLUG
@@ -1519,14 +1511,51 @@ impl IndexContents {
         Ok(contents)
     }
 
-    /// Observes the paths the build manifests request. A manifest is parsed once, and
-    /// `content_cache` keeps what it requests; the state of each path is read every time.
+    /// Observes the paths the build manifests request. The state of each path is read every
+    /// time.
     fn capture_build_paths(
         &mut self,
         root: &Path,
         limits: WorkspaceIndexLimits,
         (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
     ) -> Result<(), RiftError> {
+        let paths =
+            self.requested_build_paths(root, limits, (content_cache, cancelled), &|_| true)?;
+        self.build_paths = observed_build_paths(root, &paths, cancelled)?;
+        self.build_path_requests = paths;
+        Ok(())
+    }
+
+    /// [`Self::capture_build_paths`] for the Python projects of a Git tree, which `states`
+    /// answers for in place of the disk.
+    ///
+    /// What other manifests request stays unknown: the entry of an npm package can be a file
+    /// that a build writes and Git ignores, which the tree cannot tell from an absent one.
+    pub(crate) fn capture_committed_build_paths(
+        &mut self,
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        content_cache: &WorkspaceContentCache,
+        states: &crate::revision::BuildPathStates<'_>,
+    ) -> Result<(), RiftError> {
+        let is_python =
+            |manifest: &ProjectPath| manifest.as_str().rsplit('/').next() == Some("pyproject.toml");
+        let paths =
+            self.requested_build_paths(root, limits, (content_cache, &|| false), &is_python)?;
+        self.build_paths = states(&paths);
+        self.build_path_requests = paths;
+        Ok(())
+    }
+
+    /// The paths requested by the build manifests that `asks` accepts. A manifest is parsed
+    /// once, and `content_cache` keeps what it requests.
+    fn requested_build_paths(
+        &self,
+        root: &Path,
+        limits: WorkspaceIndexLimits,
+        (content_cache, cancelled): (&WorkspaceContentCache, &(dyn Fn() -> bool + Sync)),
+        asks: &dyn Fn(&ProjectPath) -> bool,
+    ) -> Result<BTreeSet<rift_protocol::read::ProjectPath>, RiftError> {
         let files = self
             .files
             .values()
@@ -1553,7 +1582,7 @@ impl IndexContents {
         let manifests = sources
             .map(|file| (file.path(), file.source_content()))
             .chain(metadata.values().map(|file| (file.path(), &file.content)))
-            .filter(|(path, _)| rift_analysis::BuildPathRequest::is_manifest(path));
+            .filter(|(path, _)| rift_analysis::BuildPathRequest::is_manifest(path) && asks(path));
         // The entry paths of a package manifest come last: they fit the remaining bounds or
         // stay unobserved, which leaves the entry unresolved and never refuses the build.
         let npm_manifest =
@@ -1612,9 +1641,7 @@ impl IndexContents {
                 }
             }
         }
-        self.build_paths = observed_build_paths(root, &paths, cancelled)?;
-        self.build_path_requests = paths;
-        Ok(())
+        Ok(paths)
     }
 
     fn build_with_frameworks(
@@ -2895,7 +2922,7 @@ impl IndexContents {
 
     /// Holds one cataloged file a provider claims: in both maps when its syntax facts fit
     /// the provider's bounds. A file the provider refuses under one of its bounds keeps
-    /// only its digests, so a capture of the tree still agrees with the index, and
+    /// only its file key, so a capture of the tree still agrees with the index, and
     /// `warnings` names it.
     #[cfg(test)]
     pub(crate) fn hold_source_file(
@@ -2937,8 +2964,8 @@ impl IndexContents {
     }
 
     /// Holds one cataloged file with the syntax outcome already read for it. A file the
-    /// provider refused for its source size or its facts is held as text, since its text
-    /// still answers search; any other refusal keeps only its digests.
+    /// provider refused under one of its bounds is held as text, since its text still
+    /// answers search; any other refusal keeps only its file key.
     fn hold_parsed_source(
         &mut self,
         text_file: TextSourceFile,
@@ -3144,7 +3171,7 @@ impl IndexContents {
         Ok(completed)
     }
 
-    /// Reads every lockfile search leaves out, in walk order, keeping each one's digests
+    /// Reads every lockfile search leaves out, in walk order, keeping each one's file key
     /// alone: the bytes count against `workspace_bytes_max` exactly as a text file's do,
     /// so a request-time capture of the tree agrees with the index.
     fn hold_read_lockfiles(
@@ -3200,7 +3227,7 @@ impl IndexContents {
         Ok(completed)
     }
 
-    /// Keeps one lockfile search leaves out by its digests alone: the index serves nothing
+    /// Keeps one lockfile search leaves out by its file key alone: the index serves nothing
     /// from it, and the capture and the dependency context still see it move.
     pub(crate) fn hold_lockfile(&mut self, text_file: &TextSourceFile) {
         if text_file.path().as_str().rsplit('/').next() == Some("package-lock.json") {
@@ -3237,7 +3264,7 @@ impl IndexContents {
     }
 
     /// Leaves one held source file out after its declarations were refused: the file
-    /// leaves both maps and keeps only its digests, and `warnings` names it. Answers
+    /// leaves both maps and keeps only its file key, and `warnings` names it. Answers
     /// whether `path` named a held file.
     fn leave_out_held(&mut self, path: &ProjectPath, warning: WorkspaceIndexWarning) -> bool {
         let Some(file) = self.files.remove(path) else {
@@ -3277,9 +3304,10 @@ impl WorkspaceIndexWarning {
     }
 
     /// Whether a bound left the file's declarations out: the file's byte size or a syntax
-    /// provider bound. Such a file is outside the
-    /// indexed set, as a file the source policy excludes is, so it neither makes an
-    /// inventory partial nor reaches an answer; the build names it in the log instead.
+    /// provider bound. These declarations are outside the indexed set, as those of a file the
+    /// source policy excludes are, so they make no inventory partial, and the build names the
+    /// file in the log. The text of a file past a syntax provider bound stays in the index;
+    /// see [`Self::holds_text`].
     #[must_use]
     pub const fn is_left_out_by_bound(&self) -> bool {
         matches!(
@@ -3295,20 +3323,31 @@ impl WorkspaceIndexWarning {
         self.leaves_declarations_out() && !self.is_left_out_by_bound()
     }
 
-    /// Whether the file keeps its text in the index: the provider refused its source for
-    /// its size, or what its facts hold, so the file is held as text no declaration was
-    /// extracted from.
+    /// Whether the file keeps its text in the index: the provider refused it under one of
+    /// its bounds, so the file is held as text no declaration was extracted from.
     #[must_use]
-    pub fn holds_text(&self) -> bool {
-        matches!(
-            self,
-            Self::SyntaxTooLarge { error, .. }
-                if std::error::Error::source(error.as_ref()).is_some_and(|source| {
-                    source
-                        .downcast_ref::<RiftError>()
-                        .is_some_and(|source| leaves_text(source.slug()))
-                })
-        )
+    pub const fn holds_text(&self) -> bool {
+        matches!(self, Self::SyntaxTooLarge { .. })
+    }
+
+    /// The `[providers.syntax]` key whose limit the file is past, or `None` when the bound
+    /// that refused it is fixed or is not one of the syntax provider's.
+    #[must_use]
+    pub fn syntax_limit_key(&self) -> Option<&'static str> {
+        let Self::SyntaxTooLarge { error, .. } = self else {
+            return None;
+        };
+        match source_rift_error(error)?.slug() {
+            errors::syntax::source_too_large::SLUG
+            | errors::syntax::facts_source_too_large::SLUG
+            | errors::syntax::facts_text_exceeded::SLUG => Some("max_file"),
+            errors::syntax::too_many_syntax_elements::SLUG
+            | errors::syntax::facts_count_exceeded::SLUG => Some("max_syntax_elements"),
+            errors::syntax::too_deep::SLUG | errors::syntax::facts_depth_exceeded::SLUG => {
+                Some("max_depth")
+            }
+            _ => None,
+        }
     }
 
     /// The file this warning names.
@@ -3385,6 +3424,9 @@ pub struct WorkspaceIndex {
     documentation_layer: OnceLock<Result<Arc<DocumentationLayer<'static>>, RiftError>>,
     symbol_declarations: OnceLock<Result<Arc<SymbolDeclarations>, RiftError>>,
     symbol_view: OnceLock<Result<Arc<WorkspaceSymbolView>, RiftError>>,
+    /// Whether a left-out file leaves the inventory short, found by the first read that
+    /// asks; the next publication is a new index and finds its own.
+    inventory_partial: OnceLock<bool>,
     candidate_reads: Arc<symbol_view::CandidateReads>,
     canonical_examples: Vec<SymbolAddress>,
     /// The held text files holding a line longer than `[search.text] max_chunk`, found by
@@ -3650,11 +3692,12 @@ impl WorkspaceIndex {
     ///
     /// A folder created or removed, a directory renamed, or an ignore file rewritten names
     /// no set of files a rebuild could read alone, so the whole tree is walked and every
-    /// visible file read and digested again, under the visibility the ignore files decide
+    /// visible file read again, under the visibility the ignore files decide
     /// now. Parsing is what the scan saves: a file this index parsed from the same bytes is
-    /// shared, not parsed again. The caller keeps this index's language entries, bounds,
-    /// and text selection, so it rescans only when index-owned configuration is unchanged;
-    /// a configuration change takes a full build instead.
+    /// shared, not parsed again. An overlay stays one of its base: a file whose bytes equal
+    /// the base's is the base's, whatever its stat says. The caller keeps this index's language
+    /// entries, bounds, and text selection, so it rescans only when index-owned configuration
+    /// is unchanged; a configuration change takes a full build instead.
     ///
     /// # Errors
     ///
@@ -3765,7 +3808,8 @@ impl WorkspaceIndex {
         if let Some(base) = rebase.or_else(|| previous.and_then(Self::under).map(|(base, _)| base))
         {
             // A rebase takes the files Git proves clean from the new base, as a build over
-            // it does.
+            // it does. A scan over the same base reads every file, so it finds a write that no
+            // stat shows.
             let read = read.beside(rebase.map(|base| Arc::clone(base.index())));
             return Self::scanned_over(
                 base,
@@ -3846,6 +3890,7 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            inventory_partial: OnceLock::new(),
             candidate_reads: Arc::default(),
             canonical_examples,
             split_line_files: OnceLock::new(),
@@ -3917,6 +3962,9 @@ impl WorkspaceIndex {
                     .is_some_and(|(held, _)| held.index().root() == base.index().root())
             })
             .unwrap_or(base.index());
+        // The base can be the index of another checkout, whose stats tell nothing of the files
+        // here: where Git proves nothing, the text tells that a file is the base's.
+        let read = &read.sharing(base.index());
         let mut contents =
             rift_tracing::traced!(component = "index", operation = "index.parse", {
                 IndexContents::held_scan(
@@ -4000,7 +4048,7 @@ impl WorkspaceIndex {
     /// Builds the next index by reading only the paths `changes` names, sharing every
     /// other file with this one.
     ///
-    /// The caller resolved `changes` against this index's own digests under the same
+    /// The caller resolved `changes` against this index's own file keys under the same
     /// visibility policy this index was built with, so a path here is already one the
     /// workspace includes; a configuration change takes a full rebuild and the whole scan
     /// instead. Work is one read and one parse per named path plus one map clone,
@@ -4121,6 +4169,7 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            inventory_partial: OnceLock::new(),
             candidate_reads,
             canonical_examples,
             split_line_files: OnceLock::new(),
@@ -4688,6 +4737,7 @@ impl WorkspaceIndex {
             documentation_layer: OnceLock::new(),
             symbol_declarations: OnceLock::new(),
             symbol_view: OnceLock::new(),
+            inventory_partial: OnceLock::new(),
             candidate_reads: Arc::default(),
             canonical_examples,
             split_line_files: OnceLock::new(),
@@ -5301,11 +5351,7 @@ impl WorkspaceIndex {
         ),
         (files, cancelled): (&Arc<crate::FileProgress>, &dyn Fn() -> bool),
     ) -> Result<crate::repository_generation::PublishResult, RiftError> {
-        use crate::repository_generation::{GenerationChange, PublishResult};
-
-        fn source_bytes(change: &GenerationChange<'_>) -> usize {
-            change.file.as_ref().map_or(0, |file| file.source.len())
-        }
+        use crate::repository_generation::PublishResult;
 
         let written = changes
             .iter()
@@ -5394,12 +5440,32 @@ impl WorkspaceIndex {
         {
             capacity.take()?;
         }
-        let projections = rift_tracing::traced!(
+        let (projections, records) = rift_tracing::traced!(
             component = "index",
             operation = "index.repository_projections",
             paths = changes.len(),
             {
-                let derive = || self.repository_lexical_rows(paths(), bounds.unit_bytes_max);
+                let derive = || {
+                    let (large, small) = changes
+                        .iter()
+                        .filter(|change| change.file.is_some())
+                        .partition::<Vec<_>, _>(|change| {
+                            source_bytes(change) >= crate::repository_lexical::KEPT_SOURCE_BYTES_MIN
+                        });
+                    let encoded = self.repository_lexical_rows(
+                        small.into_iter().map(|change| change.path),
+                        bounds.unit_bytes_max,
+                    )?;
+                    let records = large
+                        .par_iter()
+                        .map(|change| {
+                            let records =
+                                self.large_file_records(change.path, bounds.unit_bytes_max)?;
+                            Ok((change.path.clone(), records))
+                        })
+                        .collect::<Result<BTreeMap<_, _>, RiftError>>()?;
+                    Ok::<_, RiftError>((encoded, records))
+                };
                 match work.pool {
                     Some(pool) => {
                         let parent = rift_tracing::Span::current();
@@ -5409,15 +5475,25 @@ impl WorkspaceIndex {
                 }
             }
         )?;
-        let artifacts = paths()
-            .filter_map(|path| {
-                let artifact = self.semantics.static_replay_artifact(path);
-                files.advance(crate::WriteStep::Artifacts, 1);
-                Some((path.clone(), artifact?))
-            })
-            .collect();
+        let artifacts = rift_tracing::traced!(
+            component = "index",
+            operation = "index.repository_replay_artifacts",
+            paths = changes.len(),
+            {
+                // The passes of an overlay's files are those of its tree's resolution.
+                let resolved = self.resolved_edges().unwrap_or(&self.semantics);
+                paths()
+                    .filter_map(|path| {
+                        let artifact = resolved.static_replay_artifact(path);
+                        files.advance(crate::WriteStep::Artifacts, 1);
+                        Some((path.clone(), artifact?))
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            }
+        );
         Ok(DerivedRows {
             projections,
+            records,
             artifacts,
         })
     }
@@ -5523,6 +5599,17 @@ impl WorkspaceIndex {
             framework,
         ))
         .expect("lexical classification and source ranges serialize")
+    }
+
+    /// The records of one large file, as the store writes them.
+    fn large_file_records(
+        &self,
+        path: &ProjectPath,
+        unit_bytes_max: usize,
+    ) -> Result<Vec<crate::lexical::LexicalDocumentRecord>, RiftError> {
+        let mut documents = self.index_documents_for([path]);
+        leave_out_wide_units(&mut documents, unit_bytes_max);
+        crate::lexical::lexical_records(&documents)
     }
 
     fn repository_lexical_rows<'a>(
@@ -5665,6 +5752,12 @@ fn bounded_lexical_projections(
     declarations: &HashMap<String, crate::lexical::RepositoryDeclaration>,
     unit_bytes_max: usize,
 ) -> Result<BTreeMap<ProjectPath, Vec<u8>>, RiftError> {
+    leave_out_wide_units(&mut documents, unit_bytes_max);
+    crate::lexical::repository_lexical_projections(&documents, declarations)
+}
+
+/// Leaves out each document wider than `unit_bytes_max`, each with a warning.
+fn leave_out_wide_units(documents: &mut Vec<IndexDocument>, unit_bytes_max: usize) {
     documents.retain(|document| {
         let observed = document.content().len();
         if observed <= unit_bytes_max {
@@ -5680,7 +5773,6 @@ fn bounded_lexical_projections(
         );
         false
     });
-    crate::lexical::repository_lexical_projections(&documents, declarations)
 }
 
 /// Adds the declaration facts of every symbol `file` declares in `source`, keyed by the
@@ -5854,7 +5946,7 @@ impl WorkspaceIndex {
     }
 
     /// The files this index leaves out of search as lockfiles `[search.text]
-    /// excluded_lockfiles` names, in project-path order. Each one's digests stay recorded,
+    /// excluded_lockfiles` names, in project-path order. Each one's file key stays recorded,
     /// but no search answers from it.
     pub fn excluded_lockfiles(&self) -> impl Iterator<Item = &ProjectPath> {
         self.left_out
@@ -5972,9 +6064,7 @@ impl WorkspaceIndex {
                 let mut documents = Vec::with_capacity(self.files.len() + self.text_files.len());
                 let mut left_out = LeftOut::default();
                 for file in self.files() {
-                    for symbol in file.syntax().symbols() {
-                        documents.extend(symbol_document(file, symbol, &mut left_out));
-                    }
+                    push_symbol_documents(&mut documents, file, &mut left_out);
                 }
                 for file in self.searched_text_files() {
                     if is_notebook_path(file.path()) {
@@ -6050,9 +6140,7 @@ impl WorkspaceIndex {
         left_out: &mut LeftOut,
     ) {
         if let Some(file) = file {
-            for symbol in file.syntax().symbols() {
-                units.extend(symbol_document(file, symbol, left_out));
-            }
+            push_symbol_documents(units, file, left_out);
         }
         if let Some(file) = text
             && !is_notebook_path(file.path())
@@ -6232,25 +6320,59 @@ impl WorkspaceIndex {
         self.external_target_owner_within(target, &|_| true)
     }
 
+    /// The owner of every target a use names outside the project, as
+    /// [`Self::external_target_owner`] gives it, read in one pass over the uses.
+    #[must_use]
+    pub fn external_target_owners(
+        &self,
+    ) -> std::collections::BTreeMap<
+        rift_protocol::identity::SymbolAddress,
+        &rift_protocol::identity::SymbolNamespace,
+    > {
+        use rift_protocol::identity::SymbolNamespace;
+        let mut owners = std::collections::BTreeMap::new();
+        for row in self.static_uses() {
+            if let (rift_provider::NormalizedTarget::Symbol(target), Some(owner)) =
+                (row.target, row.target_owner)
+                && matches!(
+                    owner,
+                    SymbolNamespace::Runtime { .. } | SymbolNamespace::Package { .. }
+                )
+            {
+                let held = owners.entry(target).or_insert(owner);
+                *held = std::cmp::max(*held, owner);
+            }
+        }
+        owners
+    }
+
     fn external_target_owner_within(
         &self,
         target: &rift_protocol::identity::SymbolAddress,
         within: &dyn Fn(&rift_core::SourceUnitId) -> bool,
     ) -> Option<&rift_protocol::identity::SymbolNamespace> {
-        // The base's rows follow the overlay's in `static_uses`, and the last one counts.
         let base = self.base().and_then(|base| {
             base.index().external_target_owner_within(target, &|unit| {
                 within(unit) && !self.hides_base_uses(unit)
             })
         });
-        base.or_else(|| {
-            let resolved = self.resolved_edges();
-            resolved
-                .unwrap_or(&self.semantics)
-                .external_target_owner(target, &|unit| {
-                    within(unit) && (resolved.is_none() || self.hides_base_uses(unit))
-                })
-        })
+        // No owner is greater than a runtime, so the overlay's uses can't change it.
+        if base.is_some_and(|owner| {
+            matches!(
+                owner,
+                rift_protocol::identity::SymbolNamespace::Runtime { .. }
+            )
+        }) {
+            return base;
+        }
+        let resolved = self.resolved_edges();
+        let own = resolved
+            .unwrap_or(&self.semantics)
+            .external_target_owner(target, &|unit| {
+                within(unit) && (resolved.is_none() || self.hides_base_uses(unit))
+            });
+        // The greatest owner counts, in whichever layer a use names it.
+        base.max(own)
     }
 
     /// How many uses [`Self::static_uses`] yields. An overlay reads its base's held count
@@ -6391,7 +6513,7 @@ impl WorkspaceIndex {
     ///
     /// Build and rebuild continue after invalid UTF-8, NUL bytes, a file beyond
     /// the configured per-file byte bound, or a syntax tree the provider refuses
-    /// under one of its bounds. A file refused for its source size or its facts keeps its text
+    /// under one of its bounds. A file refused under one of those keeps its text
     /// ([`WorkspaceIndexWarning::holds_text`]).
     #[must_use]
     pub fn warnings(&self) -> &[WorkspaceIndexWarning] {
@@ -6629,26 +6751,24 @@ impl WorkspaceIndex {
     /// Whether a left-out file leaves the captured object inventory short. Only a file a
     /// syntax provider claims holds declarations: a text file left out, binary or not, takes
     /// none with it.
+    ///
+    /// The warnings of an overlay name every file its own tree leaves out, the ones its base
+    /// leaves out as well, so a file the base alone could not read counts for nothing here.
+    ///
+    /// Every candidate read asks, and a query over all symbols makes one per symbol, so
+    /// the left-out files are matched against the language patterns once per index.
     fn inventory_partial(&self) -> bool {
-        self.inventory_partial_but(&|_| false)
-    }
-
-    /// Whether a left-out file outside the `hidden` paths leaves the inventory of this
-    /// index or of its base short.
-    fn inventory_partial_but(&self, hidden: &dyn Fn(&ProjectPath) -> bool) -> bool {
-        #[cfg(test)]
-        symbol_view::candidates::COVERAGE_READS.with(|reads| reads.set(reads.get() + 1));
-        self.warnings.iter().any(|warning| {
-            warning.leaves_inventory_partial()
-                && !hidden(warning.path())
-                && !matches!(
-                    self.language
-                        .classifies(&self.root.join(warning.path().as_str())),
-                    Ok(Some(ClassifiedPath::Text))
-                )
-        }) || self.under().is_some_and(|(base, shadowed)| {
-            base.index()
-                .inventory_partial_but(&|path| hidden(path) || shadowed.contains(path))
+        *self.inventory_partial.get_or_init(|| {
+            #[cfg(test)]
+            symbol_view::candidates::COVERAGE_READS.with(|reads| reads.set(reads.get() + 1));
+            self.warnings.iter().any(|warning| {
+                warning.leaves_inventory_partial()
+                    && !matches!(
+                        self.language
+                            .classifies(&self.root.join(warning.path().as_str())),
+                        Ok(Some(ClassifiedPath::Text))
+                    )
+            })
         })
     }
 
@@ -6766,14 +6886,9 @@ impl WorkspaceIndex {
             }));
         declarations.assembled = self.assembled_objects(&declarations.objects);
         for file in self.files.own().values() {
-            for index in 0..file.syntax().symbols().len() {
-                let Some(matched) = self.declaration_match(file.path(), index) else {
-                    continue;
-                };
-                let provider = matched.symbol.provider_address(
-                    &file.syntax().language().identity_segment(),
-                    file.path().as_str(),
-                );
+            let segment = file.syntax().language().identity_segment();
+            for (index, symbol) in file.syntax().symbols().iter().enumerate() {
+                let provider = symbol.provider_address(&segment, file.path().as_str());
                 declarations
                     .provider
                     .entry(provider.clone())
@@ -7320,9 +7435,17 @@ fn committed<Output>(
     )
 }
 
+/// The source bytes a change writes.
+fn source_bytes(change: &crate::repository_generation::GenerationChange<'_>) -> usize {
+    change.file.as_ref().map_or(0, |file| file.source.len())
+}
+
 /// The derived rows of one group of changed files.
 struct DerivedRows {
+    /// The encoded rows of the files that are not large.
     projections: BTreeMap<ProjectPath, Vec<u8>>,
+    /// The records of the large files.
+    records: BTreeMap<ProjectPath, Vec<crate::lexical::LexicalDocumentRecord>>,
     artifacts: BTreeMap<ProjectPath, rift_analysis::StaticReplayArtifact>,
 }
 
@@ -7332,18 +7455,20 @@ impl DerivedRows {
         &'a self,
         changes: Vec<crate::repository_generation::GenerationChange<'a>>,
     ) -> Vec<crate::repository_generation::GenerationChange<'a>> {
-        use crate::repository_generation::{GenerationChange, GenerationFile};
+        use crate::repository_generation::{
+            DerivedRecords, GenerationChange, GenerationFile, LexicalRows,
+        };
 
+        let rows = |path: &ProjectPath| match self.records.get(path) {
+            Some(records) => LexicalRows::Derived(DerivedRecords(records)),
+            None => LexicalRows::Encoded(self.projections.get(path).map_or(b"[]", Vec::as_slice)),
+        };
         changes
             .into_iter()
             .map(|change| GenerationChange {
                 path: change.path,
                 file: change.file.map(|file| GenerationFile {
-                    lexical: Some(
-                        self.projections
-                            .get(change.path)
-                            .map_or(b"[]", Vec::as_slice),
-                    ),
+                    lexical: Some(rows(change.path)),
                     semantic: self
                         .artifacts
                         .get(change.path)
@@ -7455,6 +7580,11 @@ fn build_captured(
     let graph = previous.map(WorkspaceSemantics::graph);
     if contents.partial {
         return prepared.build_deferring_static(graph);
+    }
+    // The files that differ from a base. The resolution of the tree they are laid over
+    // answers for their uses.
+    if contents.shared.base.is_some() {
+        return prepared.build_declarations(graph);
     }
     if previous.is_some_and(WorkspaceSemantics::holds_static_replay) {
         return prepared.build(graph);
@@ -7799,7 +7929,7 @@ struct DiscoveredPaths {
     source: Vec<(PathBuf, &'static dyn SyntaxProvider)>,
     text: Vec<PathBuf>,
     /// The lockfiles `[search.text].excluded_lockfiles` leaves out of search: read for
-    /// their digests alone, so the workspace still moves when one is edited.
+    /// their file keys alone, so the workspace still moves when one is edited.
     lockfiles: Vec<PathBuf>,
     /// The folders this process has no permission to list. The files below them are in no
     /// list here.
@@ -7907,7 +8037,7 @@ fn discover_counted(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<DiscoveredPaths, RiftError> {
     let matcher = Arc::new(PathMatcher::build_with_force_include(
-        root,
+        visibility.pattern_root(root),
         visibility.include(),
         visibility.exclude(),
         visibility.force_include(),
@@ -8552,7 +8682,7 @@ impl WorkspaceIndex {
         RiftError,
     > {
         let paths = policy.visible_paths_cancellable(cancelled)?;
-        let mut digests = Vec::with_capacity(paths.len());
+        let mut file_keys = Vec::with_capacity(paths.len());
         let mut refused = BTreeMap::new();
         for batch in paths.chunks(SOURCE_BATCH_FILES) {
             check_cancelled(cancelled)?;
@@ -8562,7 +8692,9 @@ impl WorkspaceIndex {
                 .collect::<Vec<_>>();
             for (path, record) in batch.iter().zip(records) {
                 match record? {
-                    Some(FileRecord::Identity(file_key)) => digests.push((path.clone(), file_key)),
+                    Some(FileRecord::Identity(file_key)) => {
+                        file_keys.push((path.clone(), file_key));
+                    }
                     Some(FileRecord::LeftOut(warning)) => {
                         refused.insert(path.clone(), warning);
                     }
@@ -8570,7 +8702,7 @@ impl WorkspaceIndex {
                 }
             }
         }
-        Ok((WorkspaceFileKeys::new(digests), refused))
+        Ok((WorkspaceFileKeys::new(file_keys), refused))
     }
 
     /// Whether a capture under `boundary` of the root `root_identity` names may trust the
@@ -9594,9 +9726,8 @@ fn read_file(
     )
 }
 
-/// Reads one cataloged file's syntax facts. A file the provider refuses for its source
-/// size alone is held as text it does not parse; one refused under any other bound is
-/// left out.
+/// Reads one cataloged file's syntax facts. A file the provider refuses under one of its
+/// bounds is held as text without them.
 fn syntax_read(
     file: &TextSourceFile,
     context_path: &Path,
@@ -10259,6 +10390,43 @@ pub fn declaration_identity(matched: SymbolMatch<'_>) -> DocumentIdentity {
     })
 }
 
+/// Declarations one task derives documents for. Most files hold fewer and stay one task.
+const SYMBOLS_PER_TASK: usize = 1024;
+
+/// Appends the document of every declaration of `file`, in the order the file states them.
+/// A file with many declarations is derived in parts across the Rayon pool of the caller.
+fn push_symbol_documents(
+    documents: &mut Vec<IndexDocument>,
+    file: &IndexedFile,
+    left_out: &mut LeftOut,
+) {
+    let segment = file.syntax().language().identity_segment();
+    let symbols = file.syntax().symbols();
+    if symbols.len() <= SYMBOLS_PER_TASK {
+        documents.extend(
+            symbols
+                .iter()
+                .filter_map(|symbol| symbol_document(file, &segment, symbol, left_out)),
+        );
+        return;
+    }
+    let parts = symbols
+        .par_chunks(SYMBOLS_PER_TASK)
+        .map(|symbols| {
+            let mut left_out = LeftOut::default();
+            let documents = symbols
+                .iter()
+                .filter_map(|symbol| symbol_document(file, &segment, symbol, &mut left_out))
+                .collect::<Vec<_>>();
+            (documents, left_out)
+        })
+        .collect::<Vec<_>>();
+    for (part, refused) in parts {
+        documents.extend(part);
+        left_out.join(refused);
+    }
+}
+
 /// One index document for a physical declaration. The provider key resolves a lexical
 /// hit to the declaration before the read service looks up its symbol FQDN.
 ///
@@ -10268,13 +10436,11 @@ pub fn declaration_identity(matched: SymbolMatch<'_>) -> DocumentIdentity {
 /// a query word only its body holds reaches it through that file row.
 fn symbol_document(
     file: &IndexedFile,
+    language_segment: &str,
     symbol: &SyntaxSymbol,
     left_out: &mut LeftOut,
 ) -> Option<IndexDocument> {
-    let identity = symbol.provider_address(
-        &file.syntax().language().identity_segment(),
-        file.path().as_str(),
-    );
+    let identity = symbol.provider_address(language_segment, file.path().as_str());
     document(
         identity,
         file.path(),
@@ -10379,6 +10545,14 @@ impl LeftOut {
         self.count += 1;
         if self.first.is_none() {
             self.first = Some((path.as_str().to_owned(), error.to_string()));
+        }
+    }
+
+    /// Takes in the refusals of the part of the pass that follows this one.
+    fn join(&mut self, next: Self) {
+        self.count += next.count;
+        if self.first.is_none() {
+            self.first = next.first;
         }
     }
 
@@ -11978,7 +12152,7 @@ mod tests {
     }
 
     #[test]
-    fn test_capture_and_index_fingerprint_one_tree_the_same_way() {
+    fn test_capture_and_index_key_one_tree_the_same_way() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
         fs::create_dir_all(root.join("docs")).expect("fixture directory");
@@ -14593,11 +14767,11 @@ mod tests {
         if crate::capture::supports_stat_reuse(&root) {
             advance_capture_clock(&root, &[first.clone(), oversized.clone()]);
         }
-        let (digests, last) =
+        let (captured, last) =
             capture_paths(&root, &both, limits, &LastCapture::default()).expect("first fits");
         let alone =
             captured_paths(&root, &source_only(vec![first.clone()]), limits).expect("first alone");
-        assert_eq!(digests, alone);
+        assert_eq!(captured, alone);
         let (_, next) = capture_paths(&root, &both, limits, &last).expect("nothing moved");
         assert_eq!(
             next.read_paths(),
@@ -14732,9 +14906,9 @@ mod tests {
 
         let oversized = root.join("oversized.rs");
         fs::write(&oversized, b"123456789").expect("oversized source");
-        let digests = captured_paths(&root, &source_only(vec![oversized]), limits)
+        let captured = captured_paths(&root, &source_only(vec![oversized]), limits)
             .expect("oversized source is omitted");
-        assert!(digests.is_current());
+        assert!(captured.is_current());
 
         let first = root.join("first.rs");
         let second = root.join("second.rs");
@@ -14762,9 +14936,9 @@ mod tests {
         // index over the same tree.
         let invalid = root.join("invalid.rs");
         fs::write(&invalid, [0xff]).expect("invalid source");
-        let digests = captured_paths(&root, &source_only(vec![invalid]), limits)
+        let captured = captured_paths(&root, &source_only(vec![invalid]), limits)
             .expect("invalid UTF-8 is omitted rather than failing the capture");
-        assert!(digests.is_current(), "the invalid file reads as left out");
+        assert!(captured.is_current(), "the invalid file reads as left out");
     }
 
     #[test]
@@ -14782,9 +14956,9 @@ mod tests {
             lockfiles: Vec::new(),
             denied: BTreeSet::new(),
         };
-        let digests = captured_paths(&root, &paths, limits)
+        let captured = captured_paths(&root, &paths, limits)
             .expect("a text file over file_bytes_max is omitted");
-        assert!(digests.is_current());
+        assert!(captured.is_current());
 
         let tight = WorkspaceIndexLimits::new(5, 4, 10, 4).expect("limits");
         let over_workspace = root.join("over.md");
@@ -14796,9 +14970,9 @@ mod tests {
             lockfiles: Vec::new(),
             denied: BTreeSet::new(),
         };
-        let digests =
+        let captured =
             captured_paths(&root, &paths, tight).expect("the per-file bound applies first");
-        assert!(digests.is_current());
+        assert!(captured.is_current());
     }
 
     #[test]
@@ -14815,10 +14989,10 @@ mod tests {
             lockfiles: Vec::new(),
             denied: BTreeSet::new(),
         };
-        let digests = captured_paths(&root, &paths, limits)
+        let captured = captured_paths(&root, &paths, limits)
             .expect("invalid UTF-8 text is omitted rather than failing the capture");
         assert!(
-            digests.is_current(),
+            captured.is_current(),
             "the invalid text file reads as left out"
         );
     }
@@ -15354,22 +15528,22 @@ mod tests {
             root,
             &TextFileInclusion::new(vec!["**/*.txt".to_owned()], 1_024),
         );
-        let digests = index.file_keys();
-        let paths: Vec<&str> = digests.iter().map(|(path, _)| path.as_str()).collect();
+        let file_keys = index.file_keys();
+        let paths: Vec<&str> = file_keys.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(
             paths,
             ["notes.txt", "src/deep.rs", "src/lib.rs"],
-            "the text file, the left-out file, and the parsed file each carry a key"
+            "the text file, the file held as text, and the parsed file each carry a key"
         );
-        for (path, file_key) in digests.iter() {
+        for (path, file_key) in file_keys.iter() {
             assert_eq!(index.file_key(path), Some(&file_key));
         }
-        let keys: BTreeSet<FileKey> = digests.iter().map(|(_, file_key)| file_key).collect();
+        let keys: BTreeSet<FileKey> = file_keys.iter().map(|(_, file_key)| file_key).collect();
         assert_eq!(keys.len(), 3, "each file carries its own key");
     }
 
     #[test]
-    fn test_build_leaves_a_file_past_a_syntax_bound_out_and_keeps_the_rest() {
+    fn test_build_holds_a_file_past_a_syntax_bound_as_text_and_keeps_the_rest() {
         let directory = tempfile::tempdir().expect("workspace");
         let root = directory.path();
         fs::create_dir_all(root.join("src")).expect("fixture directory");
@@ -15377,10 +15551,11 @@ mod tests {
         fs::write(root.join("src/deep.rs"), deep_source()).expect("deep source");
         let index = indexed(root, &TextFileInclusion::default());
         let deep = ProjectPath::new("src/deep.rs").expect("path");
-        assert!(index.file(&deep).is_none(), "the deep file is not indexed");
-        assert!(
-            index.text_file(&deep).is_none(),
-            "the deep file is absent from the text catalog too"
+        assert!(index.file(&deep).is_none(), "the deep file is not parsed");
+        assert_eq!(
+            index.text_file(&deep).map(TextSourceFile::content),
+            Some(deep_source().as_str()),
+            "the deep file is held as text"
         );
         assert!(has_symbol(&index, "kept"), "the normal file still serves");
         assert_eq!(index.file_count(), 1);
@@ -15401,14 +15576,14 @@ mod tests {
                 .get(&deep)
                 .map(|(bytes, _)| bytes.as_str()),
             Some(deep_source().as_str()),
-            "the left-out file's bytes still resolve an observation"
+            "the unparsed file's bytes still resolve an observation"
         );
         assert!(matches!(index.warnings(), [warning]
             if warning_matches(warning, &deep, errors::syntax::too_deep::SLUG)));
     }
 
     #[test]
-    fn test_rebuild_leaves_a_file_turned_deep_out_and_holds_it_again_once_repaired() {
+    fn test_rebuild_holds_a_file_turned_deep_as_text_and_parses_it_again_once_repaired() {
         let directory = fixture();
         let root = directory.path();
         let index = indexed(root, &TextFileInclusion::default());
@@ -15421,7 +15596,10 @@ mod tests {
             .rebuilt(&changes)
             .expect("one deep file must not fail rebuild");
         assert!(deep.file(&lib_path).is_none());
-        assert!(deep.text_file(&lib_path).is_none());
+        assert_eq!(
+            deep.text_file(&lib_path).map(TextSourceFile::content),
+            Some(deep_source().as_str())
+        );
         assert_eq!(deep.left_out_file_count(), 1);
         assert_eq!(
             deep.held_bytes()
@@ -15439,7 +15617,7 @@ mod tests {
             .expect("the repaired file must rebuild");
         assert!(
             repaired.file(&lib_path).is_some(),
-            "the repaired file is held again"
+            "the repaired file is parsed again"
         );
         assert_eq!(repaired.left_out_file_count(), 0);
         assert!(
@@ -15741,22 +15919,62 @@ mod tests {
             ),
             "syntax bound cause becomes a warning"
         );
-        for facts in [
-            errors::syntax::facts_count_exceeded().error(),
-            errors::syntax::facts_depth_exceeded().error(),
-            errors::syntax::facts_source_too_large().error(),
-            errors::syntax::facts_text_exceeded().error(),
+    }
+
+    #[test]
+    fn test_a_file_past_a_syntax_limit_keeps_its_text_and_names_the_setting() {
+        let path = ProjectPath::new("src/deep.rs").expect("path");
+        let context = Path::new("src/deep.rs");
+        let inline_ranges = errors::syntax::too_many_markdown_inline_ranges()
+            .path(context)
+            .observed(2_u64)
+            .inline_ranges_max(1_u64)
+            .error();
+        let elements = errors::syntax::too_many_syntax_elements()
+            .path(context)
+            .syntax_elements_max(1_u64)
+            .error();
+        let depth = errors::syntax::too_deep()
+            .path(context)
+            .syntax_depth_max(1_u64)
+            .error();
+        for (bound, key) in [
+            (elements, Some("max_syntax_elements")),
+            (depth, Some("max_depth")),
+            (inline_ranges, None),
+            (
+                errors::syntax::facts_count_exceeded().error(),
+                Some("max_syntax_elements"),
+            ),
+            (
+                errors::syntax::facts_depth_exceeded().error(),
+                Some("max_depth"),
+            ),
+            (
+                errors::syntax::facts_source_too_large().error(),
+                Some("max_file"),
+            ),
+            (
+                errors::syntax::facts_text_exceeded().error(),
+                Some("max_file"),
+            ),
         ] {
             let refused = errors::index::workspace_syntax()
                 .path(context)
-                .cause(facts)
+                .cause(bound)
                 .error();
             let warning = left_out_file(refused, path.clone())
-                .expect("a bound of the facts is a file omission")
-                .expect("a bound of the facts names a warning");
+                .expect("a syntax bound is a file omission")
+                .expect("a syntax bound names a warning");
             assert!(warning.holds_text(), "{warning:?}");
+            assert_eq!(warning.syntax_limit_key(), key, "{warning:?}");
         }
+    }
 
+    #[test]
+    fn test_a_refused_byte_count_leaves_the_file_out_with_its_error() {
+        let path = ProjectPath::new("src/deep.rs").expect("path");
+        let context = Path::new("src/deep.rs");
         let strict = SyntaxLimits::new(1, 1, 1).expect("positive bounds");
         let text = TextSourceFile::from_content(path.clone(), "pub fn deep() {}\n".to_owned());
         let refused =
@@ -15943,6 +16161,160 @@ mod tests {
             rebuilt.file(&source).is_some(),
             "the rebuild keeps every claimed path it shares with the previous index"
         );
+    }
+
+    #[test]
+    fn a_file_with_many_declarations_keeps_every_row_in_source_order() {
+        // No row is left out: the one of the text is the widest.
+        const UNIT_BYTES_MAX: usize = 1 << 20;
+        for count in [
+            super::SYMBOLS_PER_TASK,
+            super::SYMBOLS_PER_TASK + 1,
+            2 * super::SYMBOLS_PER_TASK + 7,
+        ] {
+            let directory = tempfile::tempdir().expect("temporary workspace");
+            let root = directory.path();
+            let path = ProjectPath::new("many.ts").expect("project path");
+            let source = (0..count)
+                .map(|number| format!("export function marker_{number}() {{}}\n"))
+                .collect::<Vec<_>>()
+                .concat();
+            fs::write(root.join(path.as_str()), source).expect("source");
+            let index = indexed(root, &TextFileInclusion::default());
+            let file = index.file(&path).expect("indexed file");
+            let stated = file
+                .syntax()
+                .symbols()
+                .iter()
+                .map(|symbol| {
+                    symbol.provider_address(
+                        &file.syntax().language().identity_segment(),
+                        path.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert!(stated.len() >= count);
+            let documents = index.index_documents_for([&path]);
+            let derived = documents
+                .iter()
+                .filter(|document| document.kind() == DocumentKind::Symbol)
+                .map(|document| document.identity().as_str().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(derived, stated);
+
+            let encoded = index
+                .project_repository_paths([&path].into_iter(), UNIT_BYTES_MAX)
+                .expect("encoded rows");
+            let rows = serde_json::from_slice::<Vec<serde_json::Value>>(&encoded[&path])
+                .expect("decoded rows");
+            let identities = rows
+                .iter()
+                .map(|row| row["identity"].as_str().expect("row identity"))
+                .collect::<Vec<_>>();
+            let expected = documents
+                .iter()
+                .map(|document| document.identity().as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(identities, expected);
+
+            // A large file hands over the same rows without encoding them.
+            let records = index
+                .large_file_records(&path, UNIT_BYTES_MAX)
+                .expect("derived records");
+            let records = serde_json::to_value(&records).expect("record values");
+            assert_eq!(records, serde_json::Value::Array(rows));
+        }
+    }
+
+    /// A large file reaches the store without its rows being encoded. The store then holds
+    /// what it holds for the encoded rows, for a new file and for an edit of it.
+    #[test]
+    fn a_large_file_publishes_the_rows_of_its_encoded_form()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::repository_generation::{
+            GenerationChange, LexicalRows, PublishResult, RepositoryLexicalBounds, RepositoryView,
+        };
+        use crate::repository_lexical::{KEPT_SOURCE_BYTES_MIN, mark_ready};
+
+        fn stored(view: &RepositoryView) -> Result<Vec<String>, RiftError> {
+            view.read("stored rows", |db| {
+                let mut rows = Vec::new();
+                for query in [
+                    "SELECT json_array(id,projection,identity,kind,byte_offset,byte_length,
+                                       tokens,fields)
+                     FROM repo_lexical_documents ORDER BY id",
+                    "SELECT json_array(projection,first,last,origin,shift)
+                     FROM repo_lexical_runs ORDER BY projection,first",
+                    "SELECT json_array(projection,document,byte_offset,byte_length,piece,
+                                       first_token,tokens)
+                     FROM repo_lexical_pieces ORDER BY projection,document,byte_offset",
+                    "SELECT json_array(term,doc,col,offset)
+                     FROM repo_lexical_words ORDER BY term,doc,col,offset",
+                ] {
+                    let mut statement = db.prepare(query)?;
+                    let read = statement.query_map([], |row| row.get::<_, String>(0))?;
+                    rows.extend(read.collect::<rusqlite::Result<Vec<_>>>()?);
+                }
+                Ok(rows)
+            })
+        }
+
+        let (direct, encoded) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        rift_history::fixture::init(direct.path());
+        rift_history::fixture::init(encoded.path());
+        let encoded = WorkspaceContentCache::default()
+            .for_workspace(encoded.path())?
+            .repository_view(&SymbolNamespace::Local, "rows")?
+            .ok_or("Git view")?;
+        let path = ProjectPath::new("large.py")?;
+        let bounds = RepositoryLexicalBounds {
+            unit_bytes_max: 16 << 20,
+        };
+        let visibility = SourceVisibility::default();
+        let mut head = None;
+        for marker in ["first", "second edit"] {
+            let source = (0..3_000)
+                .map(|number| {
+                    let word = if number == 1_500 { marker } else { "alpha" };
+                    let padding = "padding ".repeat(12);
+                    format!("def f{number}():\n    \"\"\"{word} {padding}\"\"\"\n")
+                })
+                .collect::<Vec<_>>()
+                .concat();
+            assert!(source.len() >= KEPT_SOURCE_BYTES_MIN);
+            fs::write(direct.path().join(path.as_str()), source)?;
+            let index = indexed(direct.path(), &TextFileInclusion::default());
+            assert!(index.publish_repository_generation(
+                "rows",
+                bounds,
+                false,
+                None,
+                (&visibility, 1),
+                &|| false,
+            )?);
+            let direct = index
+                .content_cache
+                .repository_view(&index.owner, "rows")?
+                .ok_or("Git view")?;
+
+            let rows =
+                index.project_repository_paths([&path].into_iter(), bounds.unit_bytes_max)?;
+            let (mut file, _) = index.repository_file(&path).ok_or("captured file")?;
+            file.lexical = Some(LexicalRows::Encoded(&rows[&path]));
+            let changes = [GenerationChange {
+                path: &path,
+                file: Some(file),
+            }];
+            head = match encoded.publish_with(head, head, marker, None, &changes, mark_ready)? {
+                PublishResult::Published(published) => Some(published.id),
+                PublishResult::Conflict => return Err("the encoded rows conflicted".into()),
+            };
+            assert!(
+                stored(&direct)? == stored(&encoded)?,
+                "{marker}: both forms store the same rows"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -16232,7 +16604,7 @@ mod tests {
     }
 
     #[test]
-    fn test_capture_and_index_fingerprint_agree_when_a_file_is_invalid_utf8() {
+    fn test_capture_and_index_agree_when_a_file_is_invalid_utf8() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let root = directory.path();
         fs::create_dir_all(root.join("src")).expect("fixture directory");
@@ -16320,7 +16692,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fingerprint_changes_when_a_text_files_bytes_change_or_it_appears_or_disappears() {
+    fn test_a_capture_names_a_text_file_that_changes_appears_or_disappears() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let limits = WorkspaceIndexLimits::default();
         let visibility = SourceVisibility::default();
@@ -16600,9 +16972,9 @@ mod tests {
         let outcome = policy.visible_keys();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o644))
             .expect("fixture permissions restore");
-        let digests = outcome.expect("a visible key reads metadata alone");
+        let file_keys = outcome.expect("a visible key reads metadata alone");
         assert!(
-            digests
+            file_keys
                 .get(&ProjectPath::new("sealed.txt").expect("sealed path"))
                 .is_some(),
             "the unreadable file is keyed by its stat"
@@ -16622,14 +16994,14 @@ mod tests {
             &TextFileInclusion::default(),
         )
         .expect("source policy");
-        let digests = policy
+        let file_keys = policy
             .visible_keys()
             .expect("a file past the per-file bound is absent, never a refusal");
-        let paths: Vec<&str> = digests.iter().map(|(path, _)| path.as_str()).collect();
+        let paths: Vec<&str> = file_keys.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, ["small.txt"]);
         let large = policy
             .visible_key(&directory.path().join("large.txt"))
-            .expect_err("a single-file file_key read still refuses the oversized file");
+            .expect_err("a read of one file key still refuses the oversized file");
         assert_eq!(large.slug(), errors::index::workspace_file_too_large::SLUG);
     }
 
@@ -18975,7 +19347,7 @@ mod tests {
     }
 
     /// Waits until a filesystem marker has newer modification and status-change times than
-    /// every path, so the next capture can prove unchanged digests safe to reuse.
+    /// every path, so the next capture can prove unchanged file keys safe to reuse.
     fn advance_capture_clock(root: &Path, paths: &[PathBuf]) {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
@@ -19288,7 +19660,7 @@ mod tests {
     }
 
     #[test]
-    fn test_capture_of_an_unchanged_tree_preserves_fingerprint() {
+    fn test_capture_of_an_unchanged_tree_equals_the_one_before() {
         let (directory, _) = two_file_workspace();
         let root = directory.path();
         let (first, last) = captured_after(root, &LastCapture::default());
@@ -19482,7 +19854,7 @@ mod tests {
     }
 
     /// A capture record prints how many paths it holds and how many it read, never the
-    /// paths or their digests.
+    /// paths or their file keys.
     #[test]
     fn test_a_capture_record_prints_its_counts() {
         let (directory, _) = two_file_workspace();
@@ -20349,9 +20721,9 @@ mod tests {
     }
 
     /// A lockfile the default list names is parsed by no provider and holds no text row,
-    /// yet its digests stay recorded, so a capture of the tree agrees with the index.
+    /// yet its file key stays recorded, so a capture of the tree agrees with the index.
     #[test]
-    fn test_lockfiles_leave_search_and_keep_their_digests() {
+    fn test_lockfiles_leave_search_and_keep_their_file_keys() {
         let directory = lockfile_workspace();
         let root = directory.path();
         let index = indexed(root, &TextFileInclusion::default());
@@ -21739,11 +22111,60 @@ mod tests {
         assert_eq!(seeded.warnings(), [refused]);
     }
 
-    /// A source a syntax bound leaves out, unchanged, keeps its file key, record and
+    /// A worktree whose edit takes a file over a syntax bound, or back under it, holds the
+    /// file as a cold build does, and so does the edit that undoes it.
+    #[cfg(unix)]
+    #[test]
+    fn test_an_overlay_holds_a_file_past_a_syntax_bound_as_text_and_parses_it_below_it() {
+        /// Files the edit does not reach: a tree with more than half of its files to
+        /// resolve again is built whole.
+        const OTHERS: [&str; 8] = [
+            "a.py", "b.py", "c.py", "d.py", "e.py", "f.py", "g.py", "h.py",
+        ];
+        let shallow = "pub fn deep() -> i32 { 1 }\n".to_owned();
+        let deep = deep_source();
+        let path = project("deep.rs");
+        for (before, after) in [(&shallow, &deep), (&deep, &shallow)] {
+            let mut files = vec![
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"held\"\nversion = \"0.1.0\"\n[lib]\npath = \"lib.rs\"\n",
+                ),
+                (
+                    "lib.rs",
+                    "pub mod deep;\npub fn entry() -> i32 {\n    deep::deep()\n}\n",
+                ),
+                ("deep.rs", before.as_str()),
+            ];
+            files.extend(OTHERS.map(|name| (name, "def kept():\n    pass\n")));
+            let (first, _parent, second) = settled_linked_checkout(&files);
+            fs::write(second.join("deep.rs"), after).expect("edited source");
+            let peer = Arc::new(indexed(first.path(), &TextFileInclusion::default()));
+            let seeded = seeded_publication(&second, &peer);
+            let assert_held = |index: &WorkspaceIndex, text: &String, case: &str| {
+                assert_eq!(index.file(&path).is_some(), text == &shallow, "{case}");
+                assert_eq!(
+                    index.text_file(&path).map(TextSourceFile::content),
+                    Some(text.as_str()),
+                    "{case}"
+                );
+                assert_facts_as_cold(index, &second, case);
+            };
+            assert!(seeded.shadows(&path), "the worktree holds its own file");
+            assert_held(&seeded, after, "the worktree's edit");
+
+            fs::write(second.join("deep.rs"), before).expect("undone edit");
+            let changes = resolved(&seeded, &second, &["deep.rs"]);
+            let undone = seeded.rebuilt(&changes).expect("the edit must rebuild");
+            assert_held(&undone, before, "the undone edit");
+        }
+    }
+
+    /// A source past a syntax bound, unchanged, keeps its text, file key, record and
     /// warning, as it does in a cold build, though the worktree changed another file.
     #[cfg(unix)]
     #[test]
-    fn test_an_overlay_keeps_the_records_of_an_unchanged_file_a_syntax_bound_left_out() {
+    fn test_an_overlay_keeps_the_records_of_an_unchanged_file_past_a_syntax_bound() {
         let large = "pub fn large() {}\n".repeat(80);
         let (first, _parent, second) = settled_linked_checkout(&[
             ("lib.rs", "pub mod large;\npub fn entry() {}\n"),
@@ -21768,8 +22189,8 @@ mod tests {
         let peer = Arc::new(build(first.path()));
         let omitted = project("large.rs");
         assert!(
-            peer.left_out.contains_key(&omitted),
-            "the bound leaves it out"
+            peer.file(&omitted).is_none() && peer.text_file(&omitted).is_some(),
+            "the bound leaves it its text alone"
         );
         let mut preparation = WorkspaceIndexPreparation::new(
             &second,
@@ -21793,9 +22214,162 @@ mod tests {
         assert!(seeded.file_key(&omitted).is_some());
         assert_eq!(seeded.record(&omitted), cold.record(&omitted));
         assert_eq!(
-            seeded.left_out.keys().collect::<Vec<_>>(),
-            cold.left_out.keys().collect::<Vec<_>>()
+            seeded.text_file(&omitted).map(TextSourceFile::content),
+            Some(large.as_str())
         );
+    }
+
+    /// Moves the files the worktree at `linked` left as they were past the index Git wrote and
+    /// past every boundary of a read, so that no stat proves one. Answers the time they have.
+    fn leave_unproven(linked: &Path) -> std::time::SystemTime {
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        for name in EQUAL_FILES {
+            set_modified(&linked.join(name), later);
+        }
+        later
+    }
+
+    /// The first build shares files no stat proves by their text, and so does every whole scan
+    /// after it.
+    #[test]
+    fn test_a_whole_scan_of_an_overlay_shares_equal_texts_without_a_proven_blob_identity() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        leave_unproven(&linked);
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let mut overlay = seeded_publication(&linked, &peer);
+
+        for case in ["the first whole scan", "the second whole scan"] {
+            overlay = overlay
+                .rescanned(&SourceVisibility::default())
+                .expect("whole scan");
+            assert_shares_equal_texts(&overlay, &peer, &linked, case);
+            let held = overlay.base().expect("the scan is an overlay");
+            assert!(Arc::ptr_eq(held.index(), &peer), "{case}");
+        }
+    }
+
+    /// An edited main checkout lies over its own earlier index. A switch to a branch and back
+    /// writes its files again, and a whole scan then keeps the parse of those with equal text.
+    #[test]
+    fn test_a_whole_scan_of_an_edited_main_checkout_shares_files_written_again() {
+        let (main, _parent, _linked) = main_and_linked_checkouts();
+        let root = main.path();
+        let whole = Arc::new(indexed(root, &TextFileInclusion::default()));
+        fs::write(root.join("b.rs"), "pub fn b() {}\npub fn added() {}\n").expect("edited source");
+        let changes = resolved(&whole, root, &["b.rs"]);
+        let edited = whole
+            .edited_cancellable(&changes, &|| false)
+            .expect("the edit must land");
+        for name in EQUAL_FILES {
+            let text = fs::read(root.join(name)).expect("text");
+            fs::write(root.join(name), text).expect("the same text");
+            let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            set_modified(&root.join(name), earlier);
+        }
+
+        let scanned = edited
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        assert_shares_equal_texts(&scanned, &whole, root, "an edited main checkout");
+        let held = scanned.base().expect("the scan is an overlay");
+        assert!(Arc::ptr_eq(held.index(), &whole), "of its earlier index");
+    }
+
+    /// A whole scan takes nothing from the base that the worktree changed: neither a file
+    /// written again in the same length under the same modification time, nor one it removed.
+    #[test]
+    fn test_a_whole_scan_of_an_overlay_takes_no_changed_file_from_its_base() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let later = leave_unproven(&linked);
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+        let (rewritten, removed, added) = (project("d.rs"), project("e.rs"), project("f.rs"));
+        assert_eq!(seeded.file_key(&rewritten), peer.file_key(&rewritten));
+        fs::write(linked.join("d.rs"), "pub fn x() {}\n").expect("rewritten source");
+        set_modified(&linked.join("d.rs"), later);
+        fs::remove_file(linked.join("e.rs")).expect("removed source");
+        fs::write(linked.join("f.rs"), "pub fn f() {}\n").expect("added source");
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        let text = |path| scanned.text_file(path).map(TextSourceFile::content);
+        assert_eq!(text(&rewritten), Some("pub fn x() {}\n"));
+        assert_ne!(scanned.file_key(&rewritten), peer.file_key(&rewritten));
+        assert_eq!(text(&removed), None);
+        assert_eq!(text(&added), Some("pub fn f() {}\n"));
+        assert_facts_as_cold(&scanned, &linked, "a whole scan of a changed worktree");
+    }
+
+    /// A file written after a whole scan took its bytes counts as the base's for that scan
+    /// alone: the read proves nothing, so the next look at the file finds the write.
+    #[test]
+    fn test_a_file_written_while_a_whole_scan_reads_it_is_found_changed_after_it() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let later = leave_unproven(&linked);
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+        let path = project("a.rs");
+        let written = linked.join("a.rs");
+        crate::capture::on_catalog_read(
+            &linked.join("a.rs"),
+            Box::new(move || {
+                fs::write(&written, "pub fn z() {}\n").expect("write under the read");
+                set_modified(&written, later);
+            }),
+        );
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        assert_eq!(
+            scanned.text_file(&path).map(TextSourceFile::content),
+            Some("pub fn a() {}\n"),
+            "the scan read the file before the write"
+        );
+        assert!(!resolved(&scanned, &linked, &["a.rs"]).is_empty());
+        let next = scanned
+            .rescanned(&SourceVisibility::default())
+            .expect("the scan after the write");
+        assert_eq!(
+            next.text_file(&path).map(TextSourceFile::content),
+            Some("pub fn z() {}\n")
+        );
+        assert_facts_as_cold(&next, &linked, "a whole scan after a write under a read");
+    }
+
+    /// A file written again with the same text while a whole scan runs keeps the key of the
+    /// base under a read that proves nothing. A comparison with the publication before the
+    /// scan found it changed, which says nothing of the scan's own read.
+    #[test]
+    fn test_a_file_touched_during_a_whole_scan_is_unchanged_for_the_next_comparison() {
+        let (main, _parent, linked) = main_and_linked_checkouts();
+        let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
+        let seeded = seeded_publication(&linked, &peer);
+        let notes = linked.join("notes.rst");
+        let touched = notes.clone();
+        // A scan reads its sources before its other text files.
+        crate::capture::on_catalog_read(
+            &linked.join("a.rs"),
+            Box::new(move || fs::write(&touched, "Kept notes.\n").expect("the same text")),
+        );
+
+        let scanned = seeded
+            .rescanned(&SourceVisibility::default())
+            .expect("whole scan");
+
+        advance_capture_clock(&linked, std::slice::from_ref(&notes));
+        let (before, last) = captured_against(&linked, &seeded, &LastCapture::default());
+        assert_eq!(
+            before.get(&project("notes.rst")),
+            Some(PathChange::Modified),
+            "the publication before the scan read another stat"
+        );
+        let (after, _) = captured_against(&linked, &scanned, &last);
+        assert!(after.is_current(), "{after:?}");
     }
 
     /// A whole scan of an overlay that gained a file stays an overlay of its base: it
@@ -21833,6 +22407,10 @@ mod tests {
     #[test]
     fn test_a_whole_scan_of_an_overlay_keeps_the_files_taken_from_its_base() {
         let (main, _parent, linked) = main_and_linked_checkouts();
+        // The edited file is newer than both reads of it, so neither proves it by its stat,
+        // however long the build between them takes.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        set_modified(&linked.join("b.rs"), later);
         let peer = Arc::new(indexed(main.path(), &TextFileInclusion::default()));
         let seeded = seeded_publication(&linked, &peer);
 
@@ -22426,9 +23004,9 @@ mod source_policy_depth_tests {
     #[test]
     fn excluded_directories_do_not_reach_capture_depth() {
         let directory = excluded_tree();
-        let digests = captured_files(directory.path(), shallow_limits(), &excluding_build(false))
+        let captured = captured_files(directory.path(), shallow_limits(), &excluding_build(false))
             .expect("excluded directories stay outside capture");
-        assert_eq!(digests.changes().len(), 1);
+        assert_eq!(captured.changes().len(), 1);
     }
 
     #[test]

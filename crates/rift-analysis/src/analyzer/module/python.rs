@@ -18,6 +18,8 @@ use serde::Deserialize;
 use super::RequestedPaths;
 use crate::{ModulePlacementInput, PackageImportRoot, PackageImportRootOrigin, PackageSource};
 
+const PROJECT_MANIFEST: &str = "pyproject.toml";
+
 pub(crate) fn is_scoped_alias(symbol: &SyntaxSymbol) -> bool {
     symbol.kind == "python_scoped_alias"
 }
@@ -185,6 +187,22 @@ pub(super) fn project_directories<'source>(
             }
         })
         .collect()
+}
+
+/// The files of `directory` that place the modules of the Python files below it: the manifest
+/// of a project, and the file that makes the directory a package. The root is no package.
+pub(super) fn context_paths(directory: &str) -> Vec<String> {
+    if directory.is_empty() {
+        return vec![PROJECT_MANIFEST.to_owned()];
+    }
+    [PROJECT_MANIFEST, "__init__.py"]
+        .map(|name| format!("{directory}/{name}"))
+        .to_vec()
+}
+
+/// Whether the file at `path` is the manifest of a Python project.
+pub(super) fn is_project_manifest(path: &ProjectPath) -> bool {
+    path.as_str().rsplit('/').next() == Some(PROJECT_MANIFEST)
 }
 
 /// The nearest directory above `path` that is one of `projects`.

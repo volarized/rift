@@ -2311,14 +2311,10 @@ fn assert_none_differ(differing: &[String]) {
 /// Leaves out the `change` read of a state whose committed side a whole build names wrongly:
 /// that side is named from the compared files alone.
 fn without_misnamed_change(language: &Language, differing: &mut Vec<String>) {
-    let read = if language.files == RUST.files {
-        "main with a type of main that loses its implementations: change\n"
-    } else if language.files == PYTHON_ROOT.files {
-        "every edit taken back: change\n"
-    } else {
-        return;
-    };
-    differing.retain(|differs| !differs.starts_with(read));
+    if language.files == RUST.files {
+        let read = "main with a type of main that loses its implementations: change\n";
+        differing.retain(|differs| !differs.starts_with(read));
+    }
 }
 
 /// Leaves out the `change` reads of a worktree in a shared store whose committed side a whole

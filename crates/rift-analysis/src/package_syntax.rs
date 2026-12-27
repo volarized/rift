@@ -260,11 +260,13 @@ mod tests {
                 SyntaxLimits::default(),
             )
         };
-        let first_key = crate::test_capture::digest(file.text());
+        let first_key = crate::test_capture::captured_key(file.text());
         let first = source(&first_key);
         let syntax = first.parse()?;
         assert!(first.accepts(&syntax));
-        assert!(!source(&crate::test_capture::digest("pub fn moved() {}\n")).accepts(&syntax));
+        assert!(
+            !source(&crate::test_capture::captured_key("pub fn moved() {}\n")).accepts(&syntax)
+        );
         Ok(())
     }
 }

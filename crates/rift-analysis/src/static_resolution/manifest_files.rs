@@ -106,7 +106,7 @@ mod tests {
             .iter()
             .map(|(path, text)| {
                 let path = ProjectPath::new(*path).expect("fixture path");
-                (path, *text, crate::test_capture::static_digest(text))
+                (path, *text, crate::test_capture::static_key(text))
             })
             .collect::<Vec<_>>();
         let sources = files

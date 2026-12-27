@@ -64,7 +64,7 @@ fn source(path: &str, text: &str) -> DocumentationSource {
 }
 
 pub(super) fn input<'a>(path: &str, text: &'a str) -> DocumentationInput<'a> {
-    input_with_key(path, text, crate::test_capture::digest(text))
+    input_with_key(path, text, crate::test_capture::captured_key(text))
 }
 
 pub(super) fn input_with_key<'a>(
@@ -109,7 +109,7 @@ fn incremental_collection_reuses_unchanged_source_facts_and_matches_full_build()
         input_with_key(
             "a.md",
             "# Alpha\n\nfirst body\n",
-            crate::test_capture::static_digest("# Alpha\n\nfirst body\n"),
+            crate::test_capture::static_key("# Alpha\n\nfirst body\n"),
         ),
         input("b.md", "# Beta\n\nold body\n"),
     ])
@@ -120,7 +120,7 @@ fn incremental_collection_reuses_unchanged_source_facts_and_matches_full_build()
         input_with_key(
             "a.md",
             "# Alpha\n\nfirst body\n",
-            crate::test_capture::static_digest("# Alpha\n\nfirst body\n"),
+            crate::test_capture::static_key("# Alpha\n\nfirst body\n"),
         ),
         input("b.md", "# Beta\n\nnew body\n"),
         input("c.md", "# Gamma\n\nnew source\n"),

@@ -38,6 +38,7 @@ use super::javascript_scopes::Scopes;
 use super::javascript_stages::{EcmaScriptPasses, EcmaScriptStep, valid_steps};
 use super::manifest_files::{HeldManifests, ManifestFiles};
 use super::occurrence_rows::{PRIMARY_ROWS_HEADER, PrimaryRows, hidden_usage_charge, shrink_spare};
+use super::places::{Places, States};
 use super::python_edges::{PythonPasses, PythonStep};
 use super::rust::{
     AliasRows, CrateRows, EditedBodies, FileTypes, Imports, Landings, ModuleSelection,
@@ -60,6 +61,7 @@ use occurrences::Occurrences;
 use packages::{JavaScriptContext, PackageQuestion};
 use probes::Probes;
 use serde::{Deserialize, Serialize};
+use shared_map::SharedMap;
 use units::{UnitClaim, UnitLedger, UnitStamp, Units};
 
 /// An unrecorded pass can still share the first target lookups within its own file.
@@ -1050,6 +1052,7 @@ impl Entry {
                 | Question::Tree(_)
                 | Question::Declaration(..)
                 | Question::Bindings(_)
+                | Question::Any(_)
                 | Question::Export(..)
                 | Question::Module(..)
                 | Question::Unit(_)
@@ -1085,6 +1088,10 @@ impl Entry {
             questions.extend(group.map(|group| Arc::new(Question::Unlisted(group))));
         }
         self.questions = questions.into();
+    }
+
+    fn following_pass(&self) -> Following {
+        Following(self.primary.deferred.as_ref().map(|deferred| deferred.pass))
     }
 
     /// The external rows of the pass, as every publication that holds it shares them.
@@ -1592,6 +1599,23 @@ impl Pass {
     }
 }
 
+/// What is kept of a pass whose record gave way, beside its questions in brief, which the
+/// index of askers holds. As long as an edit concerns none of them, its rows are those of the
+/// publication that ran it, or those of the base for a pass of an overlay.
+#[derive(Clone, Copy, Debug)]
+struct Settled {
+    next: Following,
+    /// What it added to the charge.
+    bytes: usize,
+}
+
+/// The Rust pass that follows another over the same file, if any does.
+#[derive(Clone, Copy, Debug)]
+struct Following(Option<RustReferencePass>);
+
+/// The place of one [`Settled`].
+const SETTLED_BYTES: usize = std::mem::size_of::<(u64, Asker, Settled)>();
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
     reserved: bool,
@@ -1784,6 +1808,9 @@ struct Overlaid {
     /// The units where a declaration moved between the base and this publication, when that
     /// is known.
     moved: Option<BTreeSet<SourceUnitId>>,
+    /// What this publication records of the declarations in those of `moved` that a settled
+    /// pass asked about. The next build of the overlay finds the same units moved.
+    states: States,
     /// The primary rows of the passes the base does not hold. A pass names rows that live in
     /// a publication, and an overlay keeps those of the files it answers for alone.
     rows: Vec<PrimaryRows>,
@@ -1795,6 +1822,7 @@ impl Overlaid {
         Some(Self {
             base: Weak::clone(base),
             moved: graph.carried_units_from(base).cloned(),
+            states: States::default(),
             rows: Vec::new(),
         })
     }
@@ -1838,6 +1866,10 @@ pub(crate) struct StaticReplay {
     /// its next build reads them there.
     units: Box<[UnitStamp]>,
     rust_references: BTreeMap<(ProjectPath, RustReferencePass), RustPathEntry>,
+    /// The passes without a record whose rows are known to stand. None of them is held.
+    settled: SharedMap<Asker, Settled>,
+    /// The charge of all of them when each came in.
+    settled_bytes: usize,
     /// The charge of the held passes beside what they share.
     direct_bytes: usize,
     /// The work the Rust namespaces of this selection charge.
@@ -1847,6 +1879,9 @@ pub(crate) struct StaticReplay {
     portable_rust: OnceLock<Option<Arc<crate::StaticReplayContext>>>,
     #[cfg(test)]
     pub(crate) reused: usize,
+    /// How many files this publication resolved, with or without a record.
+    #[cfg(test)]
+    pub(crate) recomputed: usize,
     #[cfg(test)]
     pub(crate) reused_rust: usize,
     #[cfg(test)]
@@ -1957,6 +1992,9 @@ pub(super) struct Replay<'index, 'source> {
     artifacts: Option<&'index StaticReplaySource<'index>>,
     /// The held passes by merit, from the first time they exceed the budget.
     ranked: Option<BTreeSet<Rank>>,
+    /// Whether everything of the previous publication is taken over, so that what is held
+    /// now is what this one states.
+    resolves: bool,
     interned: Arc<Interned>,
     /// The charge of everything but the held passes.
     base_bytes: usize,
@@ -2071,6 +2109,11 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                 let alike = if moved.is_some() { alike } else { &none };
                 let Readers { again, asking } = alike.readers(Some(index), askers, changed);
                 stale.extend(again);
+                // Only an overlay takes rows over with other places ([`Replay::moved_since_base`]).
+                let overlaid = index.rust_input.overlaid();
+                let placed = overlaid.map(|_| alike.placed()).unwrap_or_default();
+                let others = changed.iter().filter(|path| !placed.contains_key(path));
+                stale.extend(askers.of_any(others.map(ProjectPath::as_str)));
                 let mut differing = BTreeSet::new();
                 for reference in askers.unplaced() {
                     if index.target_state(reference).is_some() {
@@ -2088,7 +2131,18 @@ impl<'index, 'source> GraphChecks<'index, 'source> {
                     Some(moved) => askers.of_units(moved.iter().chain(invalid.iter().copied())),
                     None => askers.every().collect(),
                 };
-                let candidates = candidates.difference(stale).copied().collect::<Vec<_>>();
+                let standing = previous.standing_units(index.graph, |unit| {
+                    moved.is_some()
+                        && !changed.contains(unit.key().as_str())
+                        && !invalid.contains(unit)
+                });
+                let kept = placed.into_values().chain(standing);
+                let kept = kept.collect::<BTreeSet<_>>();
+                let differs = |unit: &SourceUnitId| {
+                    let is_moved = moved.is_none_or(|moved| moved.contains(unit));
+                    (is_moved || invalid.contains(unit)) && !kept.contains(unit)
+                };
+                let candidates = previous.recorded(&candidates, differs, stale);
                 let compare = |number: AskerId| {
                     let entry = askers
                         .name(number)
@@ -2458,6 +2512,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             index,
             artifacts,
             ranked: None,
+            resolves: false,
             interned,
             base_bytes,
             ecmascript_tier: EcmascriptTier::default(),
@@ -2479,6 +2534,8 @@ impl<'index, 'source> Replay<'index, 'source> {
         self.current.rust_references = previous.rust_references.clone();
         self.current.proofs = previous.proofs.clone();
         self.current.direct_bytes = previous.direct_bytes;
+        self.current.settled = previous.settled.clone();
+        self.current.settled_bytes = previous.settled_bytes;
         if self.rust_replays {
             self.current.answers = previous.answers.clone();
             self.answered = previous.askers.clone();
@@ -2513,6 +2570,8 @@ impl<'index, 'source> Replay<'index, 'source> {
                     .filter(|(path, _)| differs(path))
                     .map(|(path, pass)| pass.of(path)),
             );
+            let settled = previous.settled_askers();
+            again.extend(settled.filter(|asker| differs(&asker.path)).cloned());
         }
         for asker in again {
             let pass = match asker.step {
@@ -2520,7 +2579,8 @@ impl<'index, 'source> Replay<'index, 'source> {
                 Step::Rust(pass) => Pass::Rust(pass),
                 Step::Table(_) => continue,
             };
-            if self.current.take(&asker.path, pass).is_some() {
+            let was_held = self.current.take(&asker.path, pass).is_some();
+            if was_held || self.current.unsettle(&asker) {
                 self.pending.insert(asker);
             }
         }
@@ -2529,6 +2589,7 @@ impl<'index, 'source> Replay<'index, 'source> {
         // When this publication leaves the results less room, they give way together with
         // their answers, not one by one to each new result.
         self.trim();
+        self.resolves = true;
     }
 
     /// Lists the held passes with what they ask from now on beside what they asked. One that
@@ -2704,22 +2765,78 @@ impl<'index, 'source> Replay<'index, 'source> {
         }
         let askers = self.current.askers.clone();
         for asker in self.take_unproven(&askers, &unproven.iter().collect::<Vec<_>>()) {
-            self.current.askers.forget(&asker);
+            self.current.forget(&asker);
         }
         self.answer_questions();
     }
 
-    /// The Rust and Python files the input leaves to the publication of the base: those
-    /// outside its resolution paths whose passes are the very ones the base holds. The
-    /// passes that read something else were taken out, and one that ran again in any build
-    /// of the overlay, or names a module with another place, is held anew. So the rows of
-    /// such a file are the base's, however many builds of the overlay came between.
+    /// The files with a settled pass that names a declaration of a unit that moved since the
+    /// base, and the present places of these declarations. Without the places nothing tells
+    /// what moved.
+    pub(super) fn moved_since_base(&self) -> (BTreeSet<&ProjectPath>, Option<Places>) {
+        let Some(overlaid) = self.index.rust_input.overlaid() else {
+            return (BTreeSet::new(), None);
+        };
+        let (before, now) = (overlaid.base.graph(), self.index.graph);
+        let askers = &self.current.askers;
+        let moved = now.carried_units_from(&Arc::downgrade(before.publications()));
+        let Some(moved) = moved else {
+            let settled = self.current.settled_askers();
+            return (settled.map(|asker| &asker.path).collect(), None);
+        };
+        let settled = askers.of_units(moved);
+        let settled = settled
+            .into_iter()
+            .filter_map(|number| askers.name(number))
+            .filter(|asker| self.current.is_settled(asker));
+        let (mut files, mut units) = (BTreeSet::new(), BTreeSet::new());
+        for asker in settled {
+            files.insert(&asker.path);
+            let asked = askers.questions(asker).iter();
+            units.extend(asked.filter_map(|question| match question.as_ref() {
+                Question::Unit(unit) if moved.contains(unit) => Some(unit),
+                _ => None,
+            }));
+        }
+        (files, Some(Places::between(before, now, units)))
+    }
+
+    /// Holds what this publication records of the declarations in the files of `places`, for
+    /// the next build of the overlay.
+    pub(super) fn keep_states(&mut self, places: &Places) {
+        if let Some(overlaid) = &mut self.current.overlaid {
+            overlaid.states = States::of(self.index.graph, places.units());
+        }
+    }
+
+    /// Whether the rows the base states of the file at `path` can be taken over with the
+    /// present `places` of what they name.
+    fn takes_places(&self, path: &ProjectPath, places: Option<&Places>) -> bool {
+        let overlaid = self.index.rust_input.overlaid().zip(places);
+        overlaid
+            .zip(SourceUnitId::for_project(path).ok())
+            .is_some_and(|((overlaid, places), unit)| overlaid.base.states_placed(&unit, places))
+    }
+
+    /// The files the input leaves to the publication of the base: those outside its
+    /// resolution paths whose passes are the very ones the base states, held or settled. The
+    /// passes that read something else were taken out, and one that ran again in any build of
+    /// the overlay, or names a module with another place, is held anew. So the rows of such a
+    /// file are the base's, however many builds of the overlay came between.
     ///
     /// Without an overlay the base is the previous publication.
     ///
+    /// The input names the readers of each changed file. One of them with a settled pass
+    /// reads nothing that changed, so it is left out too. A file of `moved` is when the base's
+    /// rows can take the present `places`.
+    ///
     /// A source several crates compile is never left out: its uses in the other crates come
     /// from a pass that keeps no record and runs for every publication.
-    pub(super) fn left_to_base(&self) -> BTreeSet<&'source str> {
+    pub(super) fn left_to_base(
+        &self,
+        moved: &BTreeSet<ProjectPath>,
+        places: Option<&Places>,
+    ) -> BTreeSet<&'source str> {
         let Some(base) = self.base.or(self.previous) else {
             return BTreeSet::new();
         };
@@ -2736,15 +2853,27 @@ impl<'index, 'source> Replay<'index, 'source> {
             .iter()
             .filter(|(_, file)| {
                 let path = file.document.path;
+                let is_named = self.index.rust_input.resolves(path);
                 let held = match file.language {
+                    // The base's rows of a Rust file come without its constant patterns.
                     Some(ShippedLanguage::Rust) => {
-                        !shared.contains(path) && self.current.holds_rust_of(base, path)
+                        !is_named
+                            && !moved.contains(path)
+                            && !shared.contains(path)
+                            && self.current.stands_as_in(base, path)
                     }
-                    // One entry holds every pass of a Python file.
-                    Some(ShippedLanguage::Python) => self.current.holds_primary_of(base, path),
+                    // One pass states every row of a file in the other languages.
+                    Some(language)
+                        if language == ShippedLanguage::Python || language.is_ecmascript() =>
+                    {
+                        let primary = Pass::Primary;
+                        let is_settled = self.current.is_settled(&primary.of(path));
+                        (!is_named || self.base.is_some() && is_settled)
+                            && self.current.follows_as_in(base, path, primary).is_some()
+                    }
                     _ => false,
                 };
-                held && !self.index.rust_input.resolves(path)
+                held && (!moved.contains(path) || self.takes_places(path, places))
             })
             .map(|(&path, _)| path)
             .collect()
@@ -2783,10 +2912,9 @@ impl<'index, 'source> Replay<'index, 'source> {
         } else if context_matches
             && self.reuse_primary_selection
             && self.artifacts.is_none()
-            && !self.changed.contains(path)
-            && self
-                .previous
-                .is_some_and(|previous| !previous.entries.contains_key(path))
+            // Each later build of an overlay would resolve the file again without a record.
+            && self.base.is_none()
+            && self.current.is_settled(&Pass::Primary.of(path))
         {
             return self.compute_unrecorded(file, edge_calls);
         }
@@ -3135,7 +3263,10 @@ impl<'index, 'source> Replay<'index, 'source> {
         self.reused += usize::from(reused);
         self.recomputed += usize::from(!reused);
         let Some(mut entry) = entry else {
-            if self.current.entries.contains_key(path) || !self.pending.is_empty() {
+            // A settled pass that ran again without a record states what it stated before.
+            let is_settled = self.current.is_settled(&Pass::Primary.of(path));
+            let is_known = self.current.entries.contains_key(path) || !self.pending.is_empty();
+            if !is_settled && is_known {
                 self.drop_pass(path, Pass::Primary);
             }
             return;
@@ -3171,6 +3302,7 @@ impl<'index, 'source> Replay<'index, 'source> {
             .saturating_add(self.current.direct_bytes)
             .saturating_add(self.current.proofs.bytes())
             .saturating_add(self.current.askers.bytes())
+            .saturating_add(self.current.settled.len().saturating_mul(SETTLED_BYTES))
             .saturating_add(self.current.answers.bytes())
     }
 
@@ -3198,16 +3330,52 @@ impl<'index, 'source> Replay<'index, 'source> {
         self.replace(path, pass);
         let asker = pass.of(path);
         self.pending.remove(&asker);
-        self.current.askers.forget(&asker);
+        self.current.forget(&asker);
     }
 
-    /// Takes out what is held for a pass whose new result follows.
-    fn replace(&mut self, path: &ProjectPath, pass: Pass) {
-        if let Some(held) = self.current.take(path, pass)
-            && let Some(ranked) = &mut self.ranked
-        {
-            ranked.remove(&held.rank(path, false));
+    /// Takes out and returns what is held for a pass whose new result follows.
+    fn replace(&mut self, path: &ProjectPath, pass: Pass) -> Option<HeldPass> {
+        let held = self.current.take(path, pass)?;
+        if let Some(ranked) = &mut self.ranked {
+            for reserved in [false, true] {
+                ranked.remove(&held.rank(path, reserved));
+            }
         }
+        Some(held)
+    }
+
+    /// Whether this is an overlay whose base has no such result, so that no other publication
+    /// states its rows.
+    fn is_own(&self, path: &ProjectPath, held: &HeldPass) -> bool {
+        self.base
+            .is_some_and(|base| !base.has_result(path, held.pass(), held.entry()))
+    }
+
+    /// Keeps of a pass without room what it asked, in brief. So a later publication knows
+    /// whether an edit concerns the file, and resolves it again only then.
+    ///
+    /// The rows of the pass have to stand where they are read from. An overlay leaves a file
+    /// to its base, so nothing is kept of a pass the base has not. The same holds of what
+    /// comes from the previous publication until this one resolves its files.
+    fn give_way(&mut self, path: &ProjectPath, held: &HeldPass) {
+        let asker = held.pass().of(path);
+        self.pending.remove(&asker);
+        let stated = match self.base {
+            None if self.resolves => None,
+            base => base.or(self.previous),
+        };
+        if stated.is_some_and(|stated| !stated.has_result(path, held.pass(), held.entry())) {
+            self.current.forget(&asker);
+            return;
+        }
+        // What is kept in brief may add up to half of the room. That is no share of the
+        // records: a question a record asks as well does not count here, and it stays when the
+        // record leaves. So passes with many questions in common can take the whole room.
+        // They run again only when an edit concerns them, so none is forgotten for a record.
+        // The budget itself holds: `trim` forgets them when no record is left to give way.
+        let beside = self.base_bytes.saturating_add(self.current.answers.bytes());
+        let room = self.retained_bytes_max.saturating_sub(beside) / 2;
+        self.current.settle(&asker, held.entry(), room);
     }
 
     /// Holds a new result in place of the earlier one of the same pass. Beyond the budget
@@ -3215,18 +3383,23 @@ impl<'index, 'source> Replay<'index, 'source> {
     fn admit(&mut self, path: &ProjectPath, held: HeldPass, reserved: bool) -> bool {
         let pass = held.pass();
         self.replace(path, pass);
-        let rank = held.rank(path, reserved);
+        // A result only this overlay states would run again in each of its later builds.
+        let rank = held.rank(path, reserved || self.is_own(path, &held));
         let direct = held.direct_bytes();
         let weakest = self.ranked.as_ref().and_then(BTreeSet::first);
         let declined = held.entry().used == 0
             || direct > self.retained_bytes_max
             || self.charged().saturating_add(direct) > self.retained_bytes_max
                 && weakest.is_some_and(|weakest| *weakest >= rank);
-        if declined || !self.current.hold(path, held) {
+        if declined {
+            self.give_way(path, &held);
+            return false;
+        }
+        if !self.current.hold(path, held) {
             self.drop_pass(path, pass);
             return false;
         }
-        if self.charged() > self.retained_bytes_max {
+        if self.charged() > self.retained_bytes_max && self.ranked.is_none() {
             self.rank_held();
         }
         if let Some(ranked) = &mut self.ranked {
@@ -3235,9 +3408,8 @@ impl<'index, 'source> Replay<'index, 'source> {
             ranked.insert(rank.clone());
         }
         if !self.displace_for(&rank) {
-            self.drop_pass(path, pass);
-            if let Some(ranked) = &mut self.ranked {
-                ranked.remove(&rank);
+            if let Some(held) = self.replace(path, pass) {
+                self.give_way(path, &held);
             }
             return false;
         }
@@ -3246,12 +3418,13 @@ impl<'index, 'source> Replay<'index, 'source> {
     }
 
     /// Ranks every held pass, and offers the ECMAScript ones to their reserved share. Below
-    /// the budget no order is needed.
+    /// the budget no order is needed, and above it one is made once.
     #[rift_tracing::timed("analysis.static_replay_rank", component = "analysis")]
     fn rank_held(&mut self) {
-        if self.ranked.is_some() {
-            return;
-        }
+        let base = self.base;
+        let is_own = |path: &ProjectPath, pass, entry: &Arc<Entry>| {
+            base.is_some_and(|base| !base.has_result(path, pass, entry))
+        };
         let primary = self.current.entries.iter().map(|(path, entry)| {
             let ecmascript = self
                 .index
@@ -3263,12 +3436,15 @@ impl<'index, 'source> Replay<'index, 'source> {
             if ecmascript {
                 self.ecmascript_tier.offer(path, entry);
             }
-            Rank::new(path, Pass::Primary, entry.used, entry.bytes, false)
+            let reserved = is_own(path, Pass::Primary, entry);
+            Rank::new(path, Pass::Primary, entry.used, entry.bytes, reserved)
         });
         let deferred = self.current.rust_references.iter();
         let deferred = deferred.map(|((path, pass), held)| {
             let bytes = held.result.bytes.saturating_add(held.extra_bytes());
-            Rank::new(path, Pass::Rust(*pass), held.result.used, bytes, false)
+            let pass = Pass::Rust(*pass);
+            let reserved = is_own(path, pass, &held.result);
+            Rank::new(path, pass, held.result.used, bytes, reserved)
         });
         self.ranked = Some(primary.chain(deferred).collect());
     }
@@ -3302,7 +3478,7 @@ impl<'index, 'source> Replay<'index, 'source> {
                 .current
                 .take(&weakest.path, weakest.pass)
                 .expect("a ranked pass is held");
-            self.current.askers.forget(&weakest.pass.of(&weakest.path));
+            self.give_way(&weakest.path, &held);
             displaced.push((weakest, held));
         }
         let ordinary = displaced
@@ -3332,7 +3508,9 @@ impl<'index, 'source> Replay<'index, 'source> {
                 .answers
                 .give_up(&self.answered, room / 2, files);
         }
-        self.rank_held();
+        if self.ranked.is_none() {
+            self.rank_held();
+        }
         while self.charged() > maximum {
             let excess = self.charged() - maximum;
             let share = if excess > maximum / 64 {
@@ -3343,12 +3521,27 @@ impl<'index, 'source> Replay<'index, 'source> {
             let goal = self.charged() - share;
             while self.charged() > goal {
                 let Some(weakest) = self.ranked.as_mut().and_then(BTreeSet::pop_first) else {
+                    self.forget_settled();
+                    self.answer_questions();
                     return;
                 };
-                self.current.take(&weakest.path, weakest.pass);
-                self.current.askers.forget(&weakest.pass.of(&weakest.path));
+                if let Some(held) = self.current.take(&weakest.path, weakest.pass) {
+                    self.give_way(&weakest.path, &held);
+                }
             }
             self.answer_questions();
+        }
+    }
+
+    /// Forgets settled passes until the budget holds, when no record is left to give way.
+    fn forget_settled(&mut self) {
+        let mut settled = self.current.settled_askers().cloned().collect::<Vec<_>>();
+        settled.sort_unstable();
+        for asker in settled {
+            if self.charged() <= self.retained_bytes_max {
+                return;
+            }
+            self.current.forget(&asker);
         }
     }
 
@@ -3398,16 +3591,22 @@ impl<'index, 'source> Replay<'index, 'source> {
     pub(super) fn finish(mut self) -> Arc<StaticReplay> {
         // A step that ran again without a result to hold, or that no longer runs.
         for asker in std::mem::take(&mut self.pending) {
-            self.current.askers.forget(&asker);
+            self.current.forget(&asker);
         }
         let room = self.retained_bytes_max.saturating_sub(self.base_bytes);
         let files = self.index.files.0.len();
         self.current.answers.reconsider(room, files);
         self.answer_questions();
         self.trim();
-        let (reserved_ecmascript_files, reserved_ecmascript_bytes) = self.promote_ecmascript();
-        // The promoted passes can have displaced others.
+        // An overlay reserves its room for what its base has not.
+        let (reserved_ecmascript_files, reserved_ecmascript_bytes) = if self.base.is_some() {
+            (0, 0)
+        } else {
+            self.promote_ecmascript()
+        };
+        // The promoted passes can have displaced others, of which something is kept.
         self.answer_questions();
+        self.trim();
         if let Some(base) = self.base {
             let rows = self.current.rows_beside(base);
             if let Some(overlaid) = &mut self.current.overlaid {
@@ -3472,6 +3671,8 @@ impl<'index, 'source> Replay<'index, 'source> {
             recomputed_work = self.recomputed_work,
             recorded_file_reads_max = self.recorded_file_reads_max,
             retained_files = self.current.entries.len(),
+            settled_passes = self.current.settled.len(),
+            settled_bytes = self.current.settled_bytes,
             reserved_ecmascript_files,
             reserved_ecmascript_bytes,
             reserved_ecmascript_evictions = self.reserved_evictions,
@@ -3509,6 +3710,8 @@ impl<'index, 'source> Replay<'index, 'source> {
         Arc::new(StaticReplay {
             #[cfg(test)]
             reused: self.reused,
+            #[cfg(test)]
+            recomputed: self.recomputed,
             #[cfg(test)]
             reused_rust: self.reused_rust,
             #[cfg(test)]
@@ -3568,6 +3771,7 @@ impl StaticReplay {
             .filter_map(|path| SourceUnitId::for_project(&ProjectPath::new(*path).ok()?).ok())
             .collect::<Vec<_>>();
         let mut numbers = self.askers.of_files(paths.iter().copied());
+        numbers.extend(self.askers.of_any(paths.iter().copied()));
         numbers.extend(self.askers.of_units(&units));
         numbers
             .into_iter()
@@ -3608,6 +3812,17 @@ impl StaticReplay {
         Some(Cow::Owned(before.union(now).cloned().collect()))
     }
 
+    /// The units this overlay found moved and whose declarations `graph` has as they are
+    /// here, among those `asked` holds for. A changed file is judged by its edit instead.
+    fn standing_units(
+        &self,
+        graph: &NormalizedGraph,
+        asked: impl Fn(&SourceUnitId) -> bool,
+    ) -> BTreeSet<&SourceUnitId> {
+        let overlaid = self.overlaid.as_ref();
+        overlaid.map_or_else(BTreeSet::new, |held| held.states.standing_in(graph, asked))
+    }
+
     /// The primary rows of the held passes that are not those of `base`.
     fn rows_beside(&self, base: &Self) -> Vec<PrimaryRows> {
         self.entries
@@ -3625,39 +3840,126 @@ impl StaticReplay {
             .is_some_and(|(held, base)| Arc::ptr_eq(held, base))
     }
 
-    /// Whether the primary pass of the Rust file at `path`, every deferred pass that follows
-    /// it, and the late ones are held here and are those `base` holds. A pass that went
-    /// through all files, or that the retained bytes did not admit, is not held.
-    fn holds_rust_of(&self, base: &Self, path: &ProjectPath) -> bool {
-        if !self.holds_primary_of(base, path) {
-            return false;
-        }
-        let Some(mut entry) = self.entries.get(path) else {
-            return false;
-        };
-        // A new result of a pass is always a new allocation.
-        let held = |pass: RustReferencePass| {
-            let pass = (path.clone(), pass);
-            let held = self.rust_references.get(&pass)?;
-            let of_base = base.rust_references.get(&pass)?;
-            Arc::ptr_eq(&held.result, &of_base.result).then_some(held)
-        };
-        let mut reached = None;
-        while let Some(Deferred { pass, .. }) = &entry.primary.deferred {
-            // The passes of one file run in their declared order.
-            if reached.is_some_and(|reached| *pass <= reached) {
-                return false;
+    /// The result held of a pass over the file at `path`.
+    fn result(&self, path: &ProjectPath, pass: Pass) -> Option<&Arc<Entry>> {
+        match pass {
+            Pass::Primary => self.entries.get(path),
+            Pass::Rust(pass) => {
+                let held = self.rust_references.get(&(path.clone(), pass))?;
+                Some(&held.result)
             }
-            reached = Some(*pass);
-            let Some(next) = held(*pass) else {
-                return false;
-            };
-            entry = &next.result;
         }
-        held(RustReferencePass::Late).is_some()
     }
 
-    /// The held passes over the file at `path`.
+    /// Whether the very result `entry` is held here for a pass over the file at `path`. A
+    /// new result of a pass is always a new allocation.
+    fn has_result(&self, path: &ProjectPath, pass: Pass, entry: &Arc<Entry>) -> bool {
+        self.result(path, pass)
+            .is_some_and(|held| Arc::ptr_eq(held, entry))
+    }
+
+    /// What follows `pass` over the file at `path`, when the rows of `pass` are those `base`
+    /// states: both hold the same result, or its record gave way here or there and nothing it
+    /// asked has another answer since. `None` when that is not known.
+    fn follows_as_in(&self, base: &Self, path: &ProjectPath, pass: Pass) -> Option<Following> {
+        if let Some(settled) = self.settled.get(&pass.of(path)) {
+            return Some(settled.next);
+        }
+        let held = self.result(path, pass)?;
+        base.has_result(path, pass, held)
+            .then(|| held.following_pass())
+    }
+
+    /// Whether the rows of every pass of the Rust file at `path` are those `base` states. A
+    /// pass that went through all files leaves nothing that tells.
+    fn stands_as_in(&self, base: &Self, path: &ProjectPath) -> bool {
+        let mut reached = None;
+        let mut pass = Pass::Primary;
+        while let Some(Following(next)) = self.follows_as_in(base, path, pass) {
+            let Some(next) = next else {
+                let late = Pass::Rust(RustReferencePass::Late);
+                return self.follows_as_in(base, path, late).is_some();
+            };
+            // The passes of one file run in their declared order.
+            if reached.is_some_and(|reached| next <= reached) {
+                return false;
+            }
+            reached = Some(next);
+            pass = Pass::Rust(next);
+        }
+        false
+    }
+
+    /// The passes without a record whose rows are known to stand.
+    fn settled_askers(&self) -> impl Iterator<Item = &Asker> {
+        let parts = self.settled.parts().iter();
+        parts.flat_map(|part| part.iter().map(|(_, asker, _)| asker))
+    }
+
+    fn is_settled(&self, asker: &Asker) -> bool {
+        self.settled.get(asker).is_some()
+    }
+
+    /// Those of `candidates` whose record tells whether they run again. A pass without one
+    /// does when it read a unit that `differs`, and is added to `stale`.
+    fn recorded(
+        &self,
+        candidates: &BTreeSet<AskerId>,
+        differs: impl Fn(&SourceUnitId) -> bool,
+        stale: &mut BTreeSet<AskerId>,
+    ) -> Vec<AskerId> {
+        let is_settled = |number: &AskerId| {
+            let asker = self.askers.name(*number);
+            asker.is_some_and(|asker| self.is_settled(asker))
+        };
+        let (settled, recorded): (Vec<_>, Vec<_>) =
+            candidates.difference(stale).copied().partition(is_settled);
+        stale.extend(settled.into_iter().filter(|number| {
+            let asker = self.askers.name(*number);
+            let mut questions = asker.iter().flat_map(|asker| self.askers.questions(asker));
+            questions.any(|question| match question.as_ref() {
+                Question::Unit(unit) => differs(unit),
+                _ => false,
+            })
+        }));
+        recorded
+    }
+
+    /// Keeps in brief what the pass with the result `entry` asked, while everything kept
+    /// this way added at most `room` bytes to the charge when it came in.
+    fn settle(&mut self, asker: &Asker, entry: &Entry, room: usize) {
+        self.forget(asker);
+        let before = self.askers.bytes();
+        self.askers.register(asker, entry.questions.in_brief());
+        let added = self.askers.bytes().saturating_sub(before);
+        let bytes = added.saturating_add(SETTLED_BYTES);
+        let total = self.settled_bytes.saturating_add(bytes);
+        if total > room {
+            self.askers.forget(asker);
+            return;
+        }
+        self.settled_bytes = total;
+        let next = entry.following_pass();
+        self.settled.insert(asker.clone(), Settled { next, bytes });
+    }
+
+    /// Takes out what is kept of a pass without a record; whether there was anything. What
+    /// it asked stays registered.
+    fn unsettle(&mut self, asker: &Asker) -> bool {
+        let Some(settled) = self.settled.remove(asker) else {
+            return false;
+        };
+        self.settled_bytes = self.settled_bytes.saturating_sub(settled.bytes);
+        true
+    }
+
+    /// Forgets a pass that is not held, with what it asked.
+    fn forget(&mut self, asker: &Asker) {
+        self.unsettle(asker);
+        self.askers.forget(asker);
+    }
+
+    /// The held and the settled passes over the file at `path`.
     fn steps_of(&self, path: &ProjectPath) -> impl Iterator<Item = Asker> {
         let primary = self.entries.contains_key(path).then_some(Pass::Primary);
         let first = (path.clone(), RustReferencePass::Paths);
@@ -3666,10 +3968,15 @@ impl StaticReplay {
             .range(first..)
             .take_while(move |((held, _), _)| held == path)
             .map(|((_, pass), _)| Pass::Rust(*pass));
+        let settled = std::iter::once(Pass::Primary)
+            .chain(RustReferencePass::ALL.map(Pass::Rust))
+            .map(move |pass| pass.of(path))
+            .filter(move |asker| self.is_settled(asker));
         primary
             .into_iter()
             .chain(deferred)
             .map(move |pass| pass.of(path))
+            .chain(settled)
     }
 
     fn held_entry(&self, asker: &Asker) -> Option<&Entry> {
@@ -3704,11 +4011,11 @@ impl StaticReplay {
         }
         let pass = held.pass();
         self.direct_bytes = self.direct_bytes.saturating_add(held.direct_bytes());
+        let asker = pass.of(path);
+        self.unsettle(&asker);
         let entry = held.entry_mut();
         self.proofs.probes.canonicalize(entry);
-        let questions = self
-            .askers
-            .register(&pass.of(path), entry.questions.clone());
+        let questions = self.askers.register(&asker, entry.questions.clone());
         Entry::adopt(entry, questions, &self.askers);
         match held {
             HeldPass::Primary(entry) => {
@@ -4148,28 +4455,33 @@ impl StaticReplay {
         self.python = None;
     }
 
+    /// Fills the budget, with the primary pass of the file at `path` settled.
     #[cfg(test)]
     pub(crate) fn saturate_without(&mut self, path: &str) {
         let path = ProjectPath::new(path).expect("a path");
-        assert!(self.take(&path, Pass::Primary).is_some());
-        self.askers.forget(&Pass::Primary.of(&path));
+        let held = self.take(&path, Pass::Primary).expect("a held pass");
+        self.settle(&Pass::Primary.of(&path), held.entry(), RETAINED_BYTES_MAX);
         self.bytes = RETAINED_BYTES_MAX;
     }
 
     /// The budget of a publication that holds only the primary passes of `paths` beside
-    /// everything this one holds without a pass.
+    /// everything this one holds without a pass. The other passes held here are settled.
     #[cfg(test)]
     pub(super) fn limit_for_primary(&self, paths: &[&str]) -> usize {
         let mut held = Self::default();
-        for path in paths {
-            let path = ProjectPath::new(*path).expect("a path");
-            let entry = HeldPass::Primary(Arc::clone(&self.entries[&path]));
-            assert!(held.hold(&path, entry), "same graph");
+        for (path, entry) in &self.entries {
+            if paths.contains(&path.as_str()) {
+                let entry = HeldPass::Primary(Arc::clone(entry));
+                assert!(held.hold(path, entry), "same graph");
+            } else {
+                held.settle(&Pass::Primary.of(path), entry, usize::MAX);
+            }
         }
         let (_, _, base) = self.charges();
         base.saturating_add(held.direct_bytes)
             .saturating_add(held.proofs.bytes())
             .saturating_add(held.askers.bytes())
+            .saturating_add(held.settled.len().saturating_mul(SETTLED_BYTES))
     }
 
     /// The charge of the held passes with what they asked, of the Rust answers, and of
@@ -4185,6 +4497,24 @@ impl StaticReplay {
         (passes, answers, base)
     }
 
+    /// The charge of the held passes with what they asked, without what the settled ones did.
+    #[cfg(test)]
+    pub(super) fn record_bytes(&self) -> usize {
+        let mut askers = self.askers.clone();
+        for asker in self.settled_askers() {
+            askers.forget(asker);
+        }
+        self.direct_bytes
+            .saturating_add(self.proofs.bytes())
+            .saturating_add(askers.bytes())
+    }
+
+    /// Whether the Rust answers are those to the questions held here, part by part.
+    #[cfg(test)]
+    pub(crate) fn answers_what_it_asks(&self) -> bool {
+        self.answers.stand_beside(&self.askers)
+    }
+
     #[cfg(test)]
     pub(super) fn holds_rust_answers(&self) -> bool {
         self.answers.forms_given_up() == 0
@@ -4193,6 +4523,28 @@ impl StaticReplay {
     #[cfg(test)]
     pub(crate) fn held_passes(&self) -> usize {
         self.entries.len() + self.rust_references.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn settled_passes(&self) -> usize {
+        self.settled.len()
+    }
+
+    /// The passes over the file at `path` by their order: those with a record, and those
+    /// without one whose rows are known to stand.
+    #[cfg(test)]
+    pub(crate) fn passes_over(&self, path: &ProjectPath) -> (Vec<usize>, Vec<usize>) {
+        let later = RustReferencePass::ALL.map(Pass::Rust);
+        let passes = [Pass::Primary].into_iter().chain(later).enumerate();
+        let (mut held, mut settled) = (Vec::new(), Vec::new());
+        for (number, pass) in passes {
+            if self.result(path, pass).is_some() {
+                held.push(number);
+            } else if self.is_settled(&pass.of(path)) {
+                settled.push(number);
+            }
+        }
+        (held, settled)
     }
 
     #[cfg(test)]
@@ -4581,8 +4933,8 @@ mod tests {
         let language = ShippedLanguage::Rust.language();
         let namespace = rift_protocol::identity::SymbolNamespace::Local;
         let captured = |text: &str, among_files: bool| {
-            let digest = crate::test_capture::digest(text);
-            let sources = [crate::PackageSource::new(&path, text).with_identity(&digest)];
+            let file_key = crate::test_capture::captured_key(text);
+            let sources = [crate::PackageSource::new(&path, text).with_identity(&file_key)];
             let (files, context) = if among_files {
                 (sources.as_slice(), [].as_slice())
             } else {

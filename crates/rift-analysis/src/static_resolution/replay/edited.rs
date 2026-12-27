@@ -512,6 +512,22 @@ impl<'files> ReadAlike<'files> {
         Self::new(shifted.collect(), edited, known, (None, None))
     }
 
+    /// The changed files that keep all but places, with their units: every step over another
+    /// file reads there what it read before, unless it read the syntax tree. The Rust files
+    /// among them are left out, since no overlay takes rows of a Rust file over with other
+    /// places.
+    pub(super) fn placed(&self) -> BTreeMap<&'files ProjectPath, &'files SourceUnitId> {
+        let shifted = self.shifted.iter().filter(|(_, file)| file.is_python);
+        let shifted = shifted.map(|(path, file)| (*path, &file.unit));
+        let edited = self.edited.iter().filter(|(_, file)| {
+            let is_rust = matches!(file.language, ShippedLanguage::Rust);
+            !is_rust && !file.reaches_whole()
+        });
+        shifted
+            .chain(edited.map(|(path, file)| (*path, &file.unit)))
+            .collect()
+    }
+
     pub(super) fn units(&self) -> BTreeSet<&'files SourceUnitId> {
         let shifted = self.shifted.values().map(|file| &file.unit);
         shifted

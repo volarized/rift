@@ -156,7 +156,7 @@ fn reference_witness<'a>(
 pub(super) struct CapturedCalls<'read> {
     reads: &'read ReadService,
     direction: TraversalDirection,
-    edges: Vec<&'read crate::read::CapturedEdge>,
+    edges: Vec<crate::read::CapturedEdge>,
     edge_complete: bool,
 }
 
@@ -166,15 +166,13 @@ impl<'read> CapturedCalls<'read> {
         seed: &SymbolAddress,
         direction: TraversalDirection,
     ) -> Result<Self, rift_error::RiftError> {
-        let store = reads.edges()?;
-        let adjacent = match direction {
-            TraversalDirection::In => store.incoming(seed),
-            TraversalDirection::Out => store.outgoing(seed),
-        };
-        let calls = adjacent
+        let edges = reads
+            .edges_at(seed, direction)?
+            .list()
             .into_iter()
-            .filter(|edge| edge.kind() == EdgeKind::Calls && edge.static_callee().is_some());
-        let edges = calls.collect();
+            .filter(|edge| edge.kind() == EdgeKind::Calls && edge.static_callee().is_some())
+            .cloned()
+            .collect();
         let edge_complete = super::edge_declarations(reads, seed).is_ok_and(|declarations| {
             !declarations.is_empty()
                 && declarations.iter().all(|declaration| {
@@ -350,7 +348,8 @@ fn rust_trait_method(
     let unit =
         rift_core::SourceUnitId::parse(crate::read::file_id(declaration.file.path()).as_str())
             .ok()?;
-    Some(reads.edges().ok()?.outgoing(&owner).iter().any(|edge| {
+    let edges = reads.edges_at(&owner, TraversalDirection::Out).ok()?;
+    Some(edges.list().into_iter().any(|edge| {
         let location = edge.occurrence();
         edge.kind() == EdgeKind::Implements
             && edge.to().as_str() == trait_id

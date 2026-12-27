@@ -18,7 +18,7 @@ impl Whole {
         claims: &crate::ProviderClaims,
     ) -> Self {
         let syntax = syntax();
-        let members = OccurrenceMembers::new(index, language, context).expect("members");
+        let members = index.record_members(language, context).expect("members");
         let mut uses = Vec::new();
         let mut repeats = BTreeMap::new();
         for row in index.static_uses() {
@@ -301,18 +301,7 @@ fn assert_read(
 fn assert_targets(index: &crate::WorkspaceIndex) -> usize {
     let context = context();
     let whole = index.occurrence_records(&context).expect("records");
-    let mut owners = BTreeMap::new();
-    for row in index.static_uses() {
-        if let (NormalizedTarget::Symbol(target), Some(owner)) = (row.target, row.target_owner)
-            && matches!(
-                owner,
-                rift_protocol::identity::SymbolNamespace::Runtime { .. }
-                    | rift_protocol::identity::SymbolNamespace::Package { .. }
-            )
-        {
-            owners.insert(target, owner);
-        }
-    }
+    let owners = index.external_target_owners();
     for target in addresses(index) {
         let read = index
             .target_records(&context, std::slice::from_ref(&target))
@@ -325,7 +314,63 @@ fn assert_targets(index: &crate::WorkspaceIndex) -> usize {
             "{target}"
         );
     }
+    assert_adjacent(index, &whole);
     owners.len()
+}
+
+/// Asserts that the records read at an address, in both directions, and those read from one
+/// file are the ones `whole`, the pass over every use, holds there.
+fn assert_adjacent(index: &crate::WorkspaceIndex, whole: &[StoredOccurrence]) {
+    let context = context();
+    let named = addresses(index).into_iter().collect::<Vec<_>>();
+    for direction in [TraversalDirection::Out, TraversalDirection::In] {
+        let near = |record: &StoredOccurrence| match direction {
+            TraversalDirection::Out => {
+                let owner = record.owner.as_ref();
+                owner.map(|owner| owner.candidate.owner.clone())
+            }
+            TraversalDirection::In => Some(record.target.candidate.owner.clone()),
+        };
+        for address in &named {
+            let read = index
+                .adjacent_records(&context, std::slice::from_ref(address), direction)
+                .expect("records at an address");
+            let expected = whole
+                .iter()
+                .filter(|record| near(record).as_ref() == Some(address));
+            assert_eq!(encoded(&read), encoded(expected), "{address} {direction:?}");
+        }
+        let read = index
+            .adjacent_records(&context, &named, direction)
+            .expect("records at every address");
+        let expected = whole
+            .iter()
+            .filter(|record| near(record).is_some_and(|address| named.contains(&address)));
+        assert_eq!(encoded(&read), encoded(expected), "{direction:?}");
+    }
+    let units = index
+        .static_uses()
+        .map(|row| row.source.unit().clone())
+        .collect::<BTreeSet<_>>();
+    for unit in units {
+        let read = index.unit_records(&context, &unit).expect("file records");
+        let path = SourceTarget::Path(unit.key().as_str().to_owned());
+        let expected = whole
+            .iter()
+            .filter(|record| record.source.target() == &path)
+            .collect::<Vec<_>>();
+        assert_eq!(encoded(&read), encoded(expected.iter().copied()), "{unit}");
+        // The first module that owns a use of the file names the module of its other uses.
+        let module = |record: &&StoredOccurrence| {
+            let owner = record.owner.as_ref()?.candidate.owner.clone();
+            owner.path().declarations().is_empty().then_some(owner)
+        };
+        assert_eq!(
+            read.iter().find_map(|record| module(&record)),
+            expected.iter().find_map(module),
+            "{unit}"
+        );
+    }
 }
 
 fn indexed(files: &[(&str, &str)]) -> (crate::WorkspaceIndex, tempfile::TempDir) {
@@ -351,6 +396,11 @@ const ECMASCRIPT: &[(&str, &str)] = &[
     (
         "shapes.ts",
         "export interface Shape { area(): number; }\nexport interface Shape { name: string; }\nexport function make(kind: string): Shape;\nexport function make(kind: number): Shape;\nexport function make(kind: unknown): Shape { const local = () => new Circle(); function inner() { return local(); } return inner(); }\nexport namespace make { export const count = 1; }\nexport class Circle implements Shape { name = 'c'; area(): number { return size(this); } }\nexport class Ring extends Circle { inner: Circle = new Circle(); }\nexport type Any = Shape | Circle;\nfunction size(shape: Shape): number { return shape.area(); }\n",
+    ),
+    ("bare.ts", "// Declares and uses nothing.\n"),
+    (
+        "bare_user.ts",
+        "import * as bare from './bare';\nexport const held = bare;\n",
     ),
     (
         "index.ts",
@@ -530,4 +580,87 @@ fn worktree_reads_hold_what_a_pass_over_every_use_gives() {
     assert!(index.base().is_some() && index.resolved_edges().is_some());
     assert!(assert_reads(&index, Some(2)) > 0);
     assert!(assert_targets(&index) > 0);
+}
+
+/// The package `test` and the runtime module `node:test` give one address two owners. Which
+/// one a read names does not depend on the file edited last, in the main checkout and in a
+/// worktree: it is the one an index from nothing names.
+#[test]
+fn an_edit_keeps_the_owner_of_an_address_two_owners_share() {
+    const RUNTIME: (&str, &str) = (
+        "a.mjs",
+        "import { describe } from 'node:test';\ndescribe('runtime');\n",
+    );
+    const PACKAGE: (&str, &str) = (
+        "b.mjs",
+        "import { describe } from 'test';\ndescribe('package');\n",
+    );
+    let apart = (0..14)
+        .map(|i| {
+            (
+                format!("apart/f{i}.mjs"),
+                format!("export function f{i}() {{}}\n"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut files = vec![
+        (
+            "package.json",
+            "{ \"name\": \"app\", \"dependencies\": { \"test\": \"^3.3.0\" } }\n",
+        ),
+        RUNTIME,
+        PACKAGE,
+    ];
+    files.extend(
+        apart
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str())),
+    );
+    let (whole, _root) = indexed(&files);
+    let shared = whole
+        .static_uses()
+        .filter_map(|row| match row.target {
+            NormalizedTarget::Symbol(target) => Some((target, row.target_owner?.clone())),
+            NormalizedTarget::Contribution(_) => None,
+        })
+        .filter(|(target, _)| target.as_str() == "rift://symbol/javascript/test#describe")
+        .collect::<BTreeSet<_>>();
+    assert_eq!(shared.len(), 2, "{shared:?}");
+    assert!(assert_targets(&whole) > 0);
+
+    for (path, body) in [RUNTIME, PACKAGE] {
+        let edited = format!("{body}describe('edited');\n");
+        let mut tree = files.clone();
+        for file in &mut tree {
+            if file.0 == path {
+                file.1 = edited.as_str();
+            }
+        }
+        let (cold, _cold_root) = indexed(&tree);
+        let expected = cold.external_target_owners();
+
+        let (main, root) = indexed(&files);
+        std::fs::write(root.path().join(path), &edited).expect("edited source");
+        let changes = crate::capture_changes(
+            root.path(),
+            crate::WorkspaceIndexLimits::default(),
+            &rift_core::SourceVisibility::default(),
+            &main,
+        )
+        .expect("capture")
+        .into_changes();
+        let next = main.rebuilt(&changes).expect("the rebuild must land");
+        assert_eq!(next.external_target_owners(), expected, "main, {path}");
+        assert_targets(&next);
+
+        let (delta, _worktree) = indexed(&[(path, edited.as_str())]);
+        let base = crate::WorkspaceBase::new(Some(7), std::sync::Arc::new(main));
+        let over = delta
+            .over(base, BTreeSet::new())
+            .resolve_edges()
+            .expect("resolved edges");
+        assert!(over.base().is_some() && over.resolved_edges().is_some());
+        assert_eq!(over.external_target_owners(), expected, "worktree, {path}");
+        assert_targets(&over);
+    }
 }

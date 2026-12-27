@@ -983,8 +983,8 @@ fn file_module_addresses_retain_each_captured_extension_candidate() {
     assert!(files.contains(&SourceTarget::Path("entry.d.ts".into())));
 }
 
-#[test]
-fn occurrence_candidates_match_no_left_out_file_per_symbol() {
+/// An index of twelve functions beside a source file it leaves out.
+fn twelve_beside_a_left_out_file() -> (tempfile::TempDir, WorkspaceIndex) {
     let root = tempfile::tempdir().expect("workspace");
     let held = (0..12)
         .map(|i| format!("export function held{i}() {{}}"))
@@ -1007,10 +1007,34 @@ fn occurrence_candidates_match_no_left_out_file_per_symbol() {
         "{:?}",
         index.warnings()
     );
+    (root, index)
+}
+
+#[test]
+fn occurrence_candidates_match_no_left_out_file_per_symbol() {
+    let (_root, index) = twelve_beside_a_left_out_file();
     let before = COVERAGE_READS.with(std::cell::Cell::get);
     let catalog = index
         .occurrence_candidates(ShippedLanguage::TypeScript)
         .expect("candidates");
     assert!(catalog.contributions().count() >= 12);
     assert_eq!(COVERAGE_READS.with(std::cell::Cell::get), before);
+}
+
+#[test]
+fn reading_every_symbol_matches_the_left_out_files_once() {
+    let (_root, index) = twelve_beside_a_left_out_file();
+    let before = COVERAGE_READS.with(std::cell::Cell::get);
+    let view = index.symbol_view().expect("view");
+    let mut symbols = 0;
+    for (address, _) in view.objects() {
+        let catalog = index
+            .symbol_candidates(&unselected(address))
+            .expect("catalog");
+        assert!(catalog.contributions().next().is_some());
+        assert!(!catalog.is_complete());
+        symbols += 1;
+    }
+    assert!(symbols >= 12, "symbols={symbols}");
+    assert_eq!(COVERAGE_READS.with(std::cell::Cell::get) - before, 1);
 }

@@ -184,13 +184,13 @@ impl Sources {
                     },
                     self.limits.syntax(),
                 )?;
-                let digest = document
+                let file_key = document
                     .source_identity()
                     .ok_or_else(coverage_failure)?
                     .clone();
                 parsed.insert(
                     path.clone(),
-                    IndexedFile::new(path.clone(), Arc::clone(source), digest, false, document),
+                    IndexedFile::new(path.clone(), Arc::clone(source), file_key, false, document),
                 );
             }
             let documents = parsed.values().collect::<Vec<_>>();

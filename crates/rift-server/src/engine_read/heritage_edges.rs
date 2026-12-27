@@ -8,6 +8,7 @@ use rift_error::RiftError;
 use rift_lsp::{LineIndex, PositionEncoding};
 use rift_protocol::read::{
     EdgeDerivation, EdgeKind, EdgeProvider, ExactKind, Extensions, SymbolAddress,
+    TraversalDirection,
 };
 
 use crate::ReadService;
@@ -74,9 +75,9 @@ pub(super) fn edge_implementation(
     let Some(from) = neighbor else { return Ok(()) };
     let identity = SymbolAddress::parse(from.as_str())?;
     let direct = reads
-        .edges()?
-        .outgoing(&identity)
-        .iter()
+        .edges_at(&identity, TraversalDirection::Out)?
+        .list()
+        .into_iter()
         .any(|edge| edge.kind() == EdgeKind::Implements && edge.to() == target);
     if direct {
         edges.push(edge_protocol(
@@ -111,8 +112,8 @@ pub(super) fn edge_impl_header(
         .enclosing_symbol(start, end)
         .filter(|symbol| symbol.kind == "impl_item");
     for edge in reads
-        .edges()?
-        .incoming(target)
+        .edges_at(target, TraversalDirection::In)?
+        .list()
         .into_iter()
         .filter(|edge| edge.kind() == kind && edge.occurrence().unit() == unit.unit())
     {

@@ -3621,7 +3621,7 @@ mod tests {
         let readme_path = ProjectPath::new("README.md").expect("runtime documentation");
         let source = "def exit(status: int) -> None: ...\n";
         let readme = "# Runtime\n\nExact selected runtime documentation.\n";
-        let source_key = crate::test_capture::digest(source);
+        let source_key = crate::test_capture::captured_key(source);
         let files = [
             PackageSource::new(&path, source).with_identity(&source_key),
             PackageSource::new(&readme_path, readme),
@@ -4841,7 +4841,7 @@ class _Hidden(_Alone):
         .expect("notebook path");
         let readme = "# Package guide\n\nValid package documentation.\n";
         let notebook = r#"{"cells":[{"cell_type":"markdown","id":"guide","source":"Notebook text."}],"metadata":{}}"#;
-        let notebook_key = crate::test_capture::digest(notebook);
+        let notebook_key = crate::test_capture::captured_key(notebook);
         let files = [
             PackageSource::new(&readme_path, readme),
             PackageSource::new(&notebook_path, notebook).with_identity(&notebook_key),

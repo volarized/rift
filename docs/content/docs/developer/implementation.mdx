@@ -358,11 +358,16 @@ those files, sharing every other file with the previous index. A loss event, a w
 `.gitignore`, or a directory appearing or disappearing compares the whole workspace instead: the
 rebuild walks the tree under the ignore files as they stand now, compares the stat of every
 visible file with the previous index, and reads the files that moved and those the ignore files
-hide or show. It reads every visible file when at least half of them moved. A
-written `rift.toml` reads and parses the whole workspace when `[source]`, a language file
-selection, `[search.text]` inclusion or chunk bound, `[documentation]`, `[dependencies]`, or
-`[providers.syntax]` changed. Any other edit of `rift.toml` reads the text of that file again and
-shares every other file with the previous index.
+hide or show. It reads every visible file when more than half of them moved.
+
+A written `rift.toml` reads and parses the whole workspace when a language file selection,
+`[search.text]` inclusion or chunk bound, `[documentation]`, `[providers.syntax]`, or the
+`[source]` bound `files`, `workspace_size`, or `directory_depth` changed. Another `[source]` key
+is compared as an ignore file is: the rebuild reads the files the key hides or shows. A changed
+`[dependencies]` table reads no source, and the dependency context is read again.
+
+Any other edit of `rift.toml` reads the text of that file again and shares every other file with
+the previous index.
 
 Before each settled current-tree tool read, the server compares every included workspace file
 with the record the publication holds for it, then waits until the published index counter
@@ -370,27 +375,24 @@ matches its observation. That capture already walked the tree, so a read that fi
 behind names the files that moved rather than asking for a whole rebuild. A file that appeared or disappeared because a `.gitignore` changed
 is the exception: the published index still applies the ignore files it was built under, so
 rebuilding that one file changes nothing, and the read asks for the whole workspace without
-waiting for the watcher to report the `.gitignore` write. A read that holds a complete
-publication behind the tree waits at most 1 second for the rebuild, once per edit, and then
-answers from that publication with a `stale_index` warning. Every answer from before an edit
-carries that warning, including one from an in-between publication during a rename that dropped
-the old path before it added the new one, and a client that needs the edit reads again.
+waiting for the watcher to report the `.gitignore` write.
+
+A read that finds the published index behind the tree waits for the rebuild and captures the tree
+again. It answers only from a publication that matches its capture. While files keep changing, the
+read keeps waiting. When `[server] readiness_timeout` ends first, the read fails with
+`temporarily_unavailable` and reports the indexing progress the CLI shows.
 
 The watcher can report that `.gitignore` write after the read's capture already found it. The
-report asks for the whole workspace, so it supersedes the rebuild the read asked for, and the
-read captures again: a capture that matches its previous one waits for the next rebuild, and only
-a capture that differs answers from the published index. The server logs `stale_index` for that
-read. When the warning names the same revision for the index and the captured tree, only the
-configuration file moved.
+report asks for the whole workspace, so it supersedes the rebuild the read asked for. The read
+captures again and waits for the next rebuild.
 
-A rebuild that is still running asks the same question publication asks, between files and at
-each phase boundary: whether a later observation asks for the whole workspace, or names a path
-whose bytes differ from what the rebuild read there. Such a rebuild stops, returns its paths to
-the next rebuild, and wakes the waiting reads.
+A rebuild that is still running checks, between files and at each phase boundary, whether a later
+observation asks for the whole workspace without naming a path. Such a rebuild stops, returns its
+paths to the next rebuild, and wakes the waiting reads.
 
-A later observation of the bytes the rebuild already read, such as a read's own request, leaves
-it running, and its index publishes for that observation. The comparison reads at most 64
-observed paths over one rebuild. A larger observation is decided at publication.
+An observation that names paths stops no rebuild. The index publishes for that observation when it
+holds what every named path holds. Otherwise it publishes under its own counter, and the next
+rebuild reads the paths it lacks.
 
 <VersionBadge version="v0.0.47" />
 
@@ -476,9 +478,14 @@ A workspace inside a Git repository is served by the repository's process. `rift
 status`, `rift server stop`, and `rift index sync` in any worktree reach it. A workspace outside
 Git has a process of its own, with its election under `<root>/.rift`.
 
-The repository process accepts server settings from the main worktree and records them at
-startup, as the [`[server]` configuration](/docs/developer/configuration#server) describes. A
-detached start enters the main worktree before it serves, so the process outlives the worktree
+The repository process reads its server settings from the main worktree, as the
+[`[server]` configuration](/docs/developer/configuration#server) describes. It watches that
+`rift.toml` and takes over an edited value while it runs. An edit of `num_workers`, `port`, or
+`port_range` restarts it, because these size its worker pools and name its listener.
+[Applying changes](/docs/developer/configuration#applying-changes) lists the settings outside
+`[server]` that restart it too.
+
+A detached start enters the main worktree before it serves, so the process outlives the worktree
 it started in.
 
 The process holds its election under `<common git directory>/.rift/`, in `server.lock` and
@@ -502,8 +509,8 @@ Such a sync lays a linked worktree over the main worktree's index as the server 
 same command synced the main worktree before it. For two or more linked worktrees of a repository
 it otherwise builds that index once, in memory. One linked worktree alone builds its whole index.
 A competing process is refused before opening that workspace's databases until the lease is
-released. Once a pass every second finds a workspace idle past `[server] idle_timeout`, or its
-root folder gone, the process stops that workspace and releases its lease.
+released. Once a pass every second finds a linked worktree idle past `[server] idle_timeout`, or
+the root folder of a workspace gone, the process stops that workspace and releases its lease.
 
 On Windows `git worktree remove` fails for a worktree the process serves. SQLite opens the
 worktree's metrics database without `FILE_SHARE_DELETE`, and Windows deletes no file that such a
@@ -518,32 +525,51 @@ released while the process keeps serving keeps none.
 process shares its bounded worker pool and content cache.
 Workspace source, configuration, publications, and language processes retain their own owners.
 
-The process derives one whole index at a time. A workspace admitted while another derives its
-whole index waits for it, then prepares beside it. A workspace admitted once another checkout's
-index is published prepares beside that index at once. The preparation accepts the peer only
-when both derive under the same owner, limits, text inclusion, language selections, and index
+The main worktree derives its whole index. A linked worktree lays its index over the complete index
+the main worktree publishes, its **base**: it holds the files that differ, resolves their edges
+against the base, and reads every other fact from it. The preparation accepts a base only when
+both derive under the same owner, limits, text inclusion, language selections, and index
 composition.
 
-For a tracked file, the preparation reads the blob id of its Git index entry and compares it
-with the peer's file at the same path. On a match it takes the peer's content and parsed file
-and reads no bytes. Git proves an index entry by its timestamps, so an entry written in the same
-second as the index, as after `git worktree add`, proves nothing.
+The process derives one whole index at a time during preparation, and a workspace admitted
+meanwhile waits for it. A linked worktree that finds no index of the main worktree derives its
+whole index. Once the main worktree is ready, the server compares the two in the background, and
+the linked worktree takes the base under the limits below.
 
-The preparation reads every file Git does not prove and compares its bytes with the peer's file
-at the same path. Equal bytes keep the peer's content key and parsed file. The preparation
-parses the files that differ, and the semantic pass analyzes what those files change. It
-publishes once, with every file.
+For a tracked file, the preparation reads the blob id of its Git index entry and compares it
+with the base's file at the same path. On a match it takes the base's file and reads no bytes. Git
+proves an index entry by its timestamps, so an entry written in the same second as the index, as
+after `git worktree add`, proves nothing.
+
+The preparation reads every file Git does not prove and compares its bytes with the base's file
+at the same path. Equal bytes share the base's content and parsed file. The preparation parses
+the files that differ, resolves again the files whose rows they change, and publishes once.
+
+An edit publishes an index over the same base, and an edit in the main worktree one over the last
+index built whole there. In the background, a **fold** turns such an index into a new whole one:
+
+- in the main worktree, after a commit, or once each edit resolves more than 256 files again
+- in a linked worktree, once more than half of its files are resolved again
+
+One fold runs at a time, on one thread. It holds no turn of the collection lane and starts, and
+goes from phase to phase, only while no build and no read waits.
+
+When the main worktree publishes every file of a new commit, the server compares each linked
+worktree with that index. The worktree takes it as its base when half of its files or less are
+left to resolve. Uncommitted edits in the main worktree move no base.
+
+A linked worktree with a whole index of its own is also compared when its own `HEAD` moves. It
+returns to the main worktree's index at three eighths of its files or less, so a worktree near the
+limit does not switch at each edit.
 
 A Git control file that changes during a preparation asks for a capture of the whole workspace.
 The complete preparation publishes first, under its own epoch. The capture then compares the
 tree with that publication and parses only the files that differ. This holds for every
-workspace, inside a repository or outside one. A preparation batch that does not hold the whole
-index publishes nothing while the capture is owed.
+workspace, inside a repository or outside one.
 
-The workspaces share file content and parsed files. Each workspace still builds and holds its
-own semantic facts, declarations, documentation, and lexical documents, so its memory grows with
-the whole tree. [Issue #1797](https://github.com/volarized/rift/issues/1797) tracks one shared
-base index per repository with the changes of each worktree laid over it.
+The workspaces share file content, parsed files, and the base. The memory of a linked worktree
+grows with the files that differ from the base and those resolved again. Only a linked worktree
+with a whole index of its own holds facts for its whole tree.
 
 A server from a release before v0.0.123 serves one worktree alone and holds that worktree's
 lease. The repository process refuses such a worktree with `409` and the
@@ -611,13 +637,13 @@ takes as input reads it again: a manifest or lockfile a resolver claims, or a st
 pin at the workspace root such as `rust-toolchain.toml` or `.python-version`.
 
 Every read waits for the initial preparation to publish the complete index, within
-`[server] readiness_timeout`. When the wait ends first, the read fails with `read_unavailable`
-and reports the indexing progress the CLI shows; no read answers from part of the sources.
+`[server] readiness_timeout`. When the wait ends first, the read fails with
+`temporarily_unavailable` and reports the indexing progress the CLI shows; no read answers from
+part of the sources.
 
-Static calls, references, and containment resolve across files. A publication of a part of the
-sources leaves that pass out: it holds no static edge and reports unavailable static call coverage
-for every source unit. The publication that completes preparation runs the pass once over every
-source. A publication after an edit runs it again.
+Static calls, references, and containment resolve across files. The preparation of a whole index
+runs that pass over every source. A publication after an edit resolves the files the edit changed
+and the files whose rows it moves, and takes every other row from the index it lies over.
 
 The index keeps each file's symbols but not its complete syntax element table: a parse shares its syntax elements with
 the path-independent syntax facts, and the index releases them when it takes the facts. A syntax read
@@ -632,9 +658,12 @@ syntax facts. Its key includes the file identity, language provider, and parse l
 Path-dependent declarations remain with their workspace placement. Dropping the last publication
 that owns content releases it, while live publications remain readable.
 
-A read that meets a recorded rebuild failure at or past the published counter answers from the
-published index. The server logs `stale_index` with the failed rebuild's counter, the current tree
-counter, and the causes. The next observation retries the rebuild.
+In a Git workspace, a current-tree read that finds the tree ahead of the published index and a
+recorded rebuild failure at or past the published counter fails at once with the error of that
+rebuild. `sources` still answers, because it reads project files from disk, and so does `change`
+between two commits. In an unversioned workspace such a read waits for a rebuild that succeeds, and
+fails with `temporarily_unavailable` when `[server] readiness_timeout` ends first. The next
+observation retries the rebuild.
 
 <VersionBadge version="v0.0.34" />
 
@@ -657,6 +686,11 @@ workspace:
 | --- | --- | --- | --- |
 | `.rift/index` | lexical, trigram, and documentation tables | `rift-index` | `rift-db-index` |
 | `.rift/metrics` | `log_records` | `rift-tracing` | `rift-db-metrics` |
+
+In a Git repository, `.rift/index` sits in the common Git directory and serves every worktree. Its
+`repo_*` tables hold search rows in generations, beside the syntax facts and the
+[history tables](#history-store). A workspace without Git keeps the file under its own root, with
+the `lexical_*` and `documentation_*` tables described below.
 
 The index database goes through [Toasty](https://github.com/tokio-rs/toasty) models.
 The full-text surface is raw SQL, because Toasty 0.10 has no typed virtual-table or `MATCH` API,
@@ -820,7 +854,7 @@ as any commit since the last checkpoint can.
 A commit that refuses leaves the previous rows and stamp intact and records its cause in the
 server log. The next write compares its whole publication with the recorded file identities.
 
-The index database's tables:
+The index database's search tables in a workspace without Git:
 
 - `lexical_documents` - one row per indexed document: a declaration, carrying its names,
   signature, and documentation, or an indexed file's text, the one copy of it the store keeps,
@@ -888,16 +922,19 @@ shares [`[search.ranking]`](/docs/developer/configuration#search) sets.
 
 <VersionBadge version="v0.0.46" />
 
-The history store is a SQLite database apart from the workspace's two, so lexical and log
-writes never wait on a fill. It sits in the `.rift/` folder of the common git directory, one file per
-derivation revision: the analyzer manifest, corpus revision, index-owned tables, and the
-`[providers.history]` strategy and releases. Compatible builds reuse that file, and a server
-deletes a file no live server holds.
+The history store is a set of tables in the repository index, `.rift/index` in the common Git
+directory. Each derivation revision has tables of its own, and `history_scopes` maps the revision
+to their prefix. The revision covers the analyzer manifest, corpus revision, index-owned tables,
+and the `[providers.history]` strategy and releases.
+
+Compatible builds reuse the tables of a revision. A server drops the tables of a revision no live
+server holds.
 
 `rift-history-store` opens the file through [rusqlite](https://github.com/rusqlite/rusqlite) in
-WAL mode, where a writer never blocks a reader. One filler writes a store at a time: the history
-task holds an exclusive std file lock beside it, and every server holds a shared lock on the
-revision it reads. Each batch commits in one `BEGIN IMMEDIATE` transaction after its parses finish.
+WAL mode, where a writer never blocks a reader. One filler writes a revision at a time: the history
+task holds an exclusive std file lock beside the file, and every server holds a shared lock on the
+revision it reads. Each batch commits in one `BEGIN IMMEDIATE` transaction after its parses finish,
+under the write turn that lexical writes take too.
 
 Commit messages sit in an FTS5 table with external content over the commit rows, under the corpus
 tokenizer the lexical store uses. Deleting a commit issues FTS5's `'delete'` command while the row
@@ -1251,6 +1288,11 @@ memory of the parse trees has no reading.
 Independent owners with identical labels contribute to one sum per collection. Expiry stops
 reuse but leaves the retained entry counted until replacement, clearing, or drop.
 
+`cache.held.size` reports the bytes the [held large files](#language-providers) keep between two
+edits, by `cache.name`: `HeldSources` for their text and `HeldRows` for the rows of the passes
+after the parse. The memory of the parse trees has no reading. The worktrees of a server share
+these files, so one value covers them all.
+
 `rift index sync` counts what it publishes: `index.symbols` and `index.edges` once the source
 analysis is ready, `index.pages` once the documentation pages are written, and
 `history.revisions` for each Git revision it analyzes and writes. The command reads these
@@ -1413,7 +1455,11 @@ A rebuild parses an edited source of 256 KiB or more through the tree of the fil
 between the common prefix and suffix of the two texts. Trees are held in memory for the files
 edited last, up to 4 MiB of source together, and are not stored, so the first edit after a start
 parses the file whole. A text with a syntax error is parsed whole too, because the parser's
-repairs depend on the tree it started from. The passes after the parse still read the whole file.
+repairs depend on the tree it started from.
+
+For Rust, JavaScript, TypeScript, and Python, the passes after the parse walk the part of the file
+the edit changed and take the other rows from the text before it. These rows are held beside the
+trees, up to 64 MiB together. For Java and Kotlin the passes read the whole file.
 
 The JavaScript, TypeScript, Python, Rust, Kotlin, and Angular grammars, and the embedded ty
 engine, carry small Rift changes. Each comes from a fork in the `volarized` organization. The
@@ -1429,11 +1475,7 @@ names a language's identity, the file extensions it claims, and the provider par
 adding a language is one definition plus one list entry.
 
 Java and Kotlin use separate grammars for `.java`, `.kt`, and `.kts` files. Declarations keep their
-names, package and enclosing type, and authored byte ranges. `rift-collect static` records the
-names at call, reference, and import sites. The compiler collector resolves
-those occurrences under the selected compilation. JVM semantic publication requires exact
-candidate bindings and retains unmatched physical observations as unresolved. Module-path
-entries remain separate from the classpath, and javac applies the selected root modules' graph.
+names, package and enclosing type, and authored byte ranges.
 
 <VersionBadge version="v0.0.66" languages={["HTML", "CSS", "Vue", "Svelte", "Angular", "C", "C++", "Cython", "JSONC"]} />
 
@@ -1501,16 +1543,6 @@ The JavaScript and TypeScript providers publish a declaration's attached JSDoc a
 starts there too, so the JSDoc sits inside the range `symbols` answers. Several blocks join
 with a line break, `@` tags stay as written, and the `/**`, `*/`, and leading `*` markers are
 stripped. A `//` or `/* */` comment or a blank line ends the walk.
-
-### JVM compiler collection
-
-`rift-collect collect` starts the JVM collector as a separate process. It uses the Java
-compiler API and Kotlin K2 to resolve calls, references, and imports against selected source
-and a classpath supplied explicitly or taken from a supported Gradle JVM build. A target gets a
-source range when its declaration is in the supplied sources and the compiler reports its position.
-
-The compiler collector reads `.java` and `.kt` files. For Kotlin scripts (`.kts`),
-`rift-collect static` records syntax occurrences.
 
 ## Dependency context
 

@@ -10,8 +10,8 @@ use rift_protocol::identity::SymbolNamespace;
 use rift_syntax::{ScopedIdentityAnchors, SyntaxFacts};
 
 use super::{
-    ExportBinding, PreparedModule, SelectedFile, prepare_file, prepare_with,
-    retain_unique_scoped_identities, scope_prefix,
+    ExportBinding, PreparedModule, ScopedCheck, SelectedFile, prepare_file, prepare_with,
+    scope_prefix,
 };
 use crate::{IndexedFile, ModulePlacementInput};
 
@@ -102,26 +102,9 @@ impl FileModuleFacts {
     }
 
     fn retained<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
-        let (anchors, tracker) =
-            rift_protocol::retained_arc_material(&self.anchors, tracker, |anchors, tracker| {
-                rift_protocol::retained_map_material(
-                    anchors,
-                    tracker,
-                    get_size2::GetSize::get_heap_size_with_tracker,
-                )
-            });
+        let (anchors, tracker) = retained_anchors(&self.anchors, tracker);
         let (scoped, tracker) = match &self.scoped {
-            Some(scoped) => {
-                rift_protocol::retained_arc_material(scoped, tracker, |scoped, tracker| {
-                    rift_protocol::retained_map_material(scoped, tracker, |ranges, tracker| {
-                        rift_protocol::retained_map_material(
-                            ranges,
-                            tracker,
-                            get_size2::GetSize::get_heap_size_with_tracker,
-                        )
-                    })
-                })
-            }
+            Some(scoped) => retained_scopes(scoped, tracker),
             None => (0, tracker),
         };
         let (exports, tracker) = rift_protocol::retained_sequence_material(
@@ -160,10 +143,60 @@ impl FileModuleFacts {
     }
 }
 
+fn retained_anchors<T: GetSizeTracker>(
+    anchors: &Arc<BTreeMap<String, SymbolAddress>>,
+    tracker: T,
+) -> (usize, T) {
+    rift_protocol::retained_arc_material(anchors, tracker, |anchors, tracker| {
+        rift_protocol::retained_map_material(
+            anchors,
+            tracker,
+            get_size2::GetSize::get_heap_size_with_tracker,
+        )
+    })
+}
+
+fn retained_scopes<T: GetSizeTracker>(
+    scoped: &Arc<ScopedIdentityAnchors>,
+    tracker: T,
+) -> (usize, T) {
+    rift_protocol::retained_arc_material(scoped, tracker, |scoped, tracker| {
+        rift_protocol::retained_map_material(scoped, tracker, |ranges, tracker| {
+            rift_protocol::retained_map_material(
+                ranges,
+                tracker,
+                get_size2::GetSize::get_heap_size_with_tracker,
+            )
+        })
+    })
+}
+
+impl ScopedCheck {
+    fn retained<T: GetSizeTracker>(&self, tracker: T) -> (usize, T) {
+        let (anchors, tracker) =
+            rift_protocol::retained_map_material(&self.anchors, tracker, retained_anchors);
+        let (scoped, tracker) =
+            rift_protocol::retained_map_material(&self.scoped, tracker, retained_scopes);
+        let (exported, tracker) = self.exported.get_heap_size_with_tracker(tracker);
+        let (refused, tracker) = rift_protocol::retained_map_material(
+            &self.refused,
+            tracker,
+            get_size2::GetSize::get_heap_size_with_tracker,
+        );
+        (
+            [anchors, scoped, exported, refused]
+                .into_iter()
+                .fold(0usize, usize::saturating_add),
+            tracker,
+        )
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TypeScriptModuleCache {
     owner: SymbolNamespace,
     files: BTreeMap<ProjectPath, File>,
+    scoped: Arc<ScopedCheck>,
 }
 
 impl TypeScriptModuleCache {
@@ -181,7 +214,14 @@ impl TypeScriptModuleCache {
         let (owner, tracker) = self.owner.get_heap_size_with_tracker(tracker);
         let (files, tracker) =
             rift_protocol::retained_map_material(&self.files, tracker, File::retained);
-        (owner.saturating_add(files), tracker)
+        let (scoped, tracker) =
+            rift_protocol::retained_arc_material(&self.scoped, tracker, ScopedCheck::retained);
+        (
+            [owner, files, scoped]
+                .into_iter()
+                .fold(0usize, usize::saturating_add),
+            tracker,
+        )
     }
 }
 
@@ -222,23 +262,34 @@ pub(in crate::analyzer::module) fn prepare_captured(
             },
         );
     });
-    retain_unique_scoped_identities(&mut prepared, |path, anchors, candidates| {
-        files
-            .get(path)
-            .and_then(|file| file.module.common_scope(anchors))
-            .is_none_or(|prefix| candidates.contains(prefix))
-    });
+    let held = prior
+        .map(|prior| &prior.scoped)
+        .filter(|check| check.holds_for(&prepared));
+    let scoped = held.map_or_else(
+        || {
+            Arc::new(ScopedCheck::of(&prepared, |path, anchors, candidates| {
+                files
+                    .get(path)
+                    .and_then(|file: &File| file.module.common_scope(anchors))
+                    .is_none_or(|prefix| candidates.contains(prefix))
+            }))
+        },
+        Arc::clone,
+    );
+    scoped.apply(&mut prepared);
     rift_tracing::info!(
         component = "analysis",
         operation = "analysis.typescript_namespace_cache",
         files = files.len(),
         reused,
+        scoped_identities_checked = held.is_none(),
         "local TypeScript and JavaScript namespaces prepared"
     );
     let cached = (!files.is_empty()).then(|| {
         Arc::new(TypeScriptModuleCache {
             owner: input.namespace().clone(),
             files,
+            scoped,
         })
     });
     (prepared, cached)

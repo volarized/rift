@@ -74,6 +74,13 @@ impl ReadService {
         seeds: &[SymbolAddress],
         selection: EngineInventorySelection,
     ) -> Result<Vec<EngineInventoryFile>, RiftError> {
+        let types = &selection.types;
+        let sites = selection.references || types.definitions || types.extends || types.implements;
+        if seeds.len() > 1 && sites {
+            // The sites of an inventory read the captured edges of every seed, so they are
+            // read in one pass instead of from the files of each seed.
+            self.edges()?;
+        }
         let mut grouped = BTreeMap::<ProjectPath, EngineInventoryFile>::new();
         let mut lines = BTreeMap::new();
         let mut declared_types = BTreeMap::new();

@@ -177,6 +177,42 @@ fn change_names_the_line_where_each_side_of_a_moved_declaration_begins() -> Test
 }
 
 #[test]
+fn a_comparison_scans_each_file_once_for_the_lines_of_all_its_declarations() -> TestResult {
+    let source = |body: &str| {
+        (0..200)
+            .map(|row| format!("pub fn row_{row}() {{\n    {body}\n}}\n"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let (base, head) = (source("1;"), source("2;"));
+    let fixture = Fixture::revisions(&[("src/lib.rs", &base)], &[("src/lib.rs", &head)], &[])?;
+    let scanned = || crate::file_lines::SCANNED_TEXTS.get();
+
+    let before = scanned();
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "baseline"}, "to": {"revision": "HEAD"}},
+        "max_results": 100
+    }))?;
+    assert_eq!(
+        scanned() - before,
+        3,
+        "each side once for its rows, and the head once for the hits"
+    );
+    assert_eq!(answer.results.len(), 100);
+    for hit in &answer.results {
+        let change = hit
+            .change
+            .as_ref()
+            .ok_or("a comparison hit has its change")?;
+        let after = change.after.as_ref().ok_or("the head side")?;
+        let start = after.source.range().ok_or("a declaration range")?.start;
+        let line = rift_core::line::line_number_at(&head, start);
+        assert_eq!((hit.line, after.line), (Some(line), Some(line)));
+    }
+    Ok(())
+}
+
+#[test]
 fn change_reports_a_removed_declaration_from_its_base_side() -> TestResult {
     let base = [
         ("src/lib.rs", "pub fn kept() {}\n"),
@@ -315,6 +351,14 @@ fn row(name: &str, kind: &str, base: Option<&str>, head: Option<&str>) -> Change
         base.map(str::to_owned),
         head.map(str::to_owned),
     )
+}
+
+/// The changes of the functions of `PYTHON_SOURCE` and of an added `fresh`. An edited Python file
+/// lists its module as well, whose text is the whole file.
+fn function_changes(answer: &SearchResult) -> Vec<ChangeRow> {
+    let mut rows = sorted_changes(answer);
+    rows.retain(|(name, ..)| ["fresh", "one", "two"].contains(&name.as_str()));
+    rows
 }
 
 /// Compares committed declarations in their working form with captured saved bytes.
@@ -988,9 +1032,9 @@ fn change_pages_the_full_result_set() -> TestResult {
     Ok(())
 }
 
-/// A changed path the syntax provider refuses joins neither side's index, so
-/// it contributes no declaration, the answer names it, and every other
-/// changed path still answers.
+/// A changed path the syntax provider refuses under a bound is held as text alone, so it
+/// contributes no declaration, the answer names it with the limit it is past, and every
+/// other changed path still answers.
 #[test]
 fn change_names_a_changed_path_the_provider_refused() -> TestResult {
     let refused = format!(
@@ -1019,8 +1063,9 @@ fn change_names_a_changed_path_the_provider_refused() -> TestResult {
     assert!(
         matches!(
             answer.warnings.as_slice(),
-            [ReadWarning::SourceUnavailable { unit: Some(unit), .. }]
-                if unit.as_str().contains("deep.rs")
+            [ReadWarning::LargeFileUnparsed { files, detail }]
+                if matches!(files.as_slice(), [file] if file.as_str().contains("deep.rs"))
+                    && detail.contains("1 past [providers.syntax] max_depth")
         ),
         "{answer:?}"
     );
@@ -1897,6 +1942,72 @@ fn submodule_sides_keep_distinct_repository_and_source_identities() -> TestResul
     Ok(())
 }
 
+/// `[source]` patterns name paths of the workspace inside a submodule too: one they exclude is
+/// refused, and in another only the files they exclude there are left out.
+#[test]
+fn source_patterns_name_workspace_paths_inside_a_selected_submodule() -> TestResult {
+    const EXCLUDING: &str = "[source]\nexclude = ['vendor/**', 'src/**', 'libs/*/src/hidden.rs']\n";
+    let sources = [
+        ("src/hidden.rs", "pub fn hidden() {}\n"),
+        ("src/kept.rs", "pub fn kept() {}\n"),
+    ];
+    let fixture = Fixture::baseline(&[("rift.toml", EXCLUDING), ("src/own.rs", "")])?;
+    let root = fixture.directory.path();
+    let child = Fixture::baseline(&sources)?;
+    let origin = child.directory.path().to_str().ok_or("child path")?;
+    let submodules = ["vendor/lib", "libs/[open]"];
+    for name in submodules {
+        let adding = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+        git(root, &[&adding[..], &[origin, name]].concat());
+    }
+    commit_all(root, "add children");
+    git(root, &["tag", "added"]);
+    for name in submodules {
+        for (path, source) in sources {
+            let grown = format!("{source}pub fn fresh() {{}}\n");
+            fs::write(root.join(name).join(path), grown)?;
+        }
+        commit_all(&root.join(name), "grow");
+    }
+    commit_all(root, "move children");
+
+    let current = published(root)?;
+    let compared = |submodule: &str, to: Value| -> TestResult<Result<ChangeResult, RiftError>> {
+        let mut to = to;
+        to["submodule"] = json!(submodule);
+        let from = json!({"revision": "added", "submodule": submodule});
+        let selection = serde_json::from_value(json!({"from": from, "to": to}))?;
+        let limits = current.workspace_limits();
+        Ok(local_change(root, &selection, &current, limits))
+    };
+    for to in [
+        json!({}),
+        json!({"cached": true}),
+        json!({"revision": "HEAD"}),
+    ] {
+        let refused = compared("vendor/lib", to.clone())?.expect_err("an excluded submodule");
+        assert_eq!(
+            refused.slug(),
+            errors::server::read_source_unavailable::SLUG,
+            "{to}"
+        );
+        let answer = compared("libs/[open]", to.clone())??;
+        let mut paths = std::collections::BTreeSet::new();
+        for change in &answer.changes {
+            assert_ne!(change.kind, ChangeKind::Removed, "{to}: {change:?}");
+            for side in [&change.before, &change.after].into_iter().flatten() {
+                paths.extend(changed_path(&serde_json::to_value(side)?));
+            }
+        }
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            ["src/kept.rs"],
+            "{to}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn each_worktree_profile_keeps_a_reusable_source_selection() -> TestResult {
     let root = contribution_fixture()?;
@@ -2344,6 +2455,273 @@ fn changed_package_metadata_rebinds_unchanged_committed_typescript() -> TestResu
     assert_ne!(
         row.before.as_ref().ok_or("before")?.fqdn,
         row.after.as_ref().ok_or("after")?.fqdn
+    );
+    Ok(())
+}
+
+/// The kind of one change, and the public names of its declaration before and after.
+type NamedChange = (ChangeKind, Option<String>, Option<String>);
+/// The path and the text of each file of a tree.
+type TreeFiles<'text> = &'text [(&'text str, &'text str)];
+
+/// The changes from the last commit to the saved files of `root` that name the source at
+/// `path`.
+fn uncommitted(root: &Path, path: &str) -> TestResult<Vec<NamedChange>> {
+    let current = published(root)?;
+    let selection = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+    let answer = local_change(root, &selection, &current, current.workspace_limits())?;
+    let names = |side: Option<&ChangeIdentity>| {
+        let side = side?;
+        let source = serde_json::to_value(side).ok()?;
+        let name = side.fqdn.as_ref().map(ToString::to_string);
+        (changed_path(&source).as_deref() == Some(path)).then_some(name)
+    };
+    let mut rows = Vec::new();
+    for change in &answer.changes {
+        let (before, after) = (names(change.before.as_ref()), names(change.after.as_ref()));
+        if before.is_some() || after.is_some() {
+            rows.push((change.kind, before.flatten(), after.flatten()));
+        }
+    }
+    Ok(rows)
+}
+
+const PYTHON_PROJECT: &str = "[project]\nname = 'beacon'\nversion = '0.1.0'\n";
+/// Installs `lib/a.py` and `lib/b.py` as the modules `a` and `b`, while no `setup.py` stands
+/// beside the manifest.
+const PYTHON_MODULES: &str = "[build-system]\nrequires = ['setuptools==80.9.0']\n\
+    build-backend = 'setuptools.build_meta'\n\
+    [tool.setuptools]\npy-modules = ['a', 'b']\npackage-dir = { '' = 'lib' }\n";
+const PYTHON_SOURCE: &str = "def one():\n    return 1\n\n\ndef two():\n    return 2\n";
+
+/// The files above a Python source that name its module are read at the commit as well, so an
+/// edit taken back leaves nothing.
+#[test]
+fn a_python_edit_taken_back_leaves_no_change_wherever_the_project_lies() -> TestResult {
+    const FRESH: &str = "\n\ndef fresh():\n    return 3\n";
+    let trees: [(TreeFiles<'_>, &str); 5] = [
+        (
+            &[
+                ("part/pyproject.toml", PYTHON_PROJECT),
+                ("part/a.py", PYTHON_SOURCE),
+            ],
+            "part/a.py",
+        ),
+        (
+            &[("pyproject.toml", PYTHON_PROJECT), ("a.py", PYTHON_SOURCE)],
+            "a.py",
+        ),
+        (
+            &[
+                ("pyproject.toml", PYTHON_PROJECT),
+                ("src/a.py", PYTHON_SOURCE),
+            ],
+            "src/a.py",
+        ),
+        (
+            &[
+                ("part/pyproject.toml", PYTHON_MODULES),
+                ("part/lib/a.py", PYTHON_SOURCE),
+                ("part/lib/b.py", PYTHON_SOURCE),
+            ],
+            "part/lib/a.py",
+        ),
+        (
+            &[
+                (
+                    "pyproject.toml",
+                    "[build-system]\nrequires = ['pdm-backend']\n\
+                     build-backend = 'pdm.backend'\n[tool.pdm.build]\npackage-dir = 'lib'\n",
+                ),
+                ("lib/beacon/__init__.py", ""),
+                ("lib/beacon/a.py", PYTHON_SOURCE),
+            ],
+            "lib/beacon/a.py",
+        ),
+    ];
+    for (tree, path) in trees {
+        let fixture = Fixture::baseline(tree)?;
+        let root = fixture.directory.path();
+        let written = fs::read_to_string(root.join(path))?;
+        fs::write(root.join(path), format!("{written}{FRESH}"))?;
+        let edited = uncommitted(root, path)?;
+        let added = edited
+            .iter()
+            .filter(|(kind, ..)| *kind == ChangeKind::Added)
+            .map(|(.., after)| {
+                after
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with("#fresh"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(added, [true], "{path}: {edited:?}");
+        assert!(
+            edited
+                .iter()
+                .all(|(_, before, after)| before.is_none() || before == after),
+            "{path}: {edited:?}"
+        );
+        fs::write(root.join(path), &written)?;
+        let left = uncommitted(root, path)?;
+        assert!(left.is_empty(), "{path}: {left:?}");
+    }
+    Ok(())
+}
+
+/// Each side names a module by the project files it holds itself: an edited manifest, and a
+/// `setup.py` that only the saved files have.
+#[test]
+fn each_side_of_a_change_names_a_module_by_its_own_project_files() -> TestResult {
+    let tree = [
+        ("pyproject.toml", PYTHON_MODULES),
+        ("lib/a.py", PYTHON_SOURCE),
+        ("lib/b.py", PYTHON_SOURCE),
+    ];
+    let edits: [(&str, &str, bool); 3] = [
+        ("pyproject.toml", PYTHON_PROJECT, true),
+        (
+            "setup.py",
+            "from setuptools import setup\n\nsetup()\n",
+            true,
+        ),
+        (
+            "pyproject.toml",
+            &format!("# A comment.\n{PYTHON_MODULES}"),
+            false,
+        ),
+    ];
+    for (edited, text, is_renamed) in edits {
+        let fixture = Fixture::baseline(&tree)?;
+        let root = fixture.directory.path();
+        fs::write(root.join(edited), text)?;
+        // The same text at another time, so the comparison reads the file.
+        fs::write(root.join("lib/a.py"), PYTHON_SOURCE)?;
+        let changes = uncommitted(root, "lib/a.py")?;
+        assert_eq!(!changes.is_empty(), is_renamed, "{edited}: {changes:?}");
+        let is_module = |side: Option<&str>, module: &str, name: &str| {
+            side.is_some_and(|side| side.ends_with(&format!("/{module}#{name}")))
+        };
+        for name in ["one", "two"] {
+            let renamed = changes.iter().any(|(kind, before, after)| {
+                *kind == ChangeKind::Modified
+                    && is_module(before.as_deref(), "a", name)
+                    && !is_module(before.as_deref(), "lib/a", name)
+                    && is_module(after.as_deref(), "lib/a", name)
+            });
+            assert_eq!(renamed, is_renamed, "{edited}: {changes:?}");
+        }
+        fs::write(root.join(edited), PYTHON_MODULES)?;
+        if edited != "pyproject.toml" {
+            fs::remove_file(root.join(edited))?;
+        }
+        let left = uncommitted(root, "lib/a.py")?;
+        assert!(left.is_empty(), "{edited}: {left:?}");
+    }
+    Ok(())
+}
+
+/// A package file and a listed module that `[source]` excludes are named by no change, and the
+/// visible modules keep one name on both sides.
+#[test]
+fn a_change_names_no_python_context_the_source_policy_excludes() -> TestResult {
+    const LISTED: &str = "[build-system]\nrequires = ['setuptools==80.9.0']\n\
+        build-backend = 'setuptools.build_meta'\n\
+        [tool.setuptools]\npy-modules = ['a', 'hidden']\npackage-dir = { '' = 'lib' }\n";
+    const EXCLUDING: &str =
+        "[source]\nexclude = ['kit/lib/hidden.py', 'kit/lib/pkg/__init__.py']\n";
+    let fixture = Fixture::baseline(&[
+        ("rift.toml", EXCLUDING),
+        ("kit/pyproject.toml", LISTED),
+        ("kit/lib/a.py", PYTHON_SOURCE),
+        ("kit/lib/hidden.py", PYTHON_SOURCE),
+        ("kit/lib/pkg/__init__.py", PYTHON_SOURCE),
+        ("kit/lib/pkg/inner.py", PYTHON_SOURCE),
+    ])?;
+    let root = fixture.directory.path();
+    let grown = format!("{PYTHON_SOURCE}\n\ndef fresh():\n    return 3\n");
+    for path in [
+        "kit/lib/a.py",
+        "kit/lib/hidden.py",
+        "kit/lib/pkg/__init__.py",
+        "kit/lib/pkg/inner.py",
+    ] {
+        fs::write(root.join(path), &grown)?;
+    }
+    let excluded = ["kit/lib/hidden.py", "kit/lib/pkg/__init__.py"];
+    let visibility = SourceVisibility::new(
+        Vec::new(),
+        excluded.iter().map(ToString::to_string).collect(),
+        true,
+    );
+    let params = json!({"change": {"from": {"revision": "HEAD"}, "to": {}}});
+    let answer = fixture.search_with_visibility(&params, &visibility)?;
+    assert_eq!(
+        function_changes(&answer),
+        [
+            row("fresh", "added", None, Some("kit/lib/a.py")),
+            row("fresh", "added", None, Some("kit/lib/pkg/inner.py")),
+        ]
+    );
+    let written = serde_json::to_string(&answer)?;
+    for path in excluded {
+        assert!(!written.contains(path), "{written}");
+    }
+    Ok(())
+}
+
+/// A glob character in a path of another worktree stands for itself, so the file is compared.
+#[test]
+fn another_worktree_compares_a_file_whose_folder_is_named_like_a_pattern() -> TestResult {
+    let fixture = Fixture::baseline(&[("app/[id]/a.py", PYTHON_SOURCE)])?;
+    let folder = tempfile::tempdir()?;
+    let checkout = folder.path().canonicalize()?.join("checkout");
+    let checkout_name = checkout.to_str().ok_or("checkout")?;
+    git(
+        fixture.directory.path(),
+        &["worktree", "add", "-b", "other", checkout_name],
+    );
+    fs::write(
+        checkout.join("app/[id]/a.py"),
+        format!("{PYTHON_SOURCE}\n\ndef fresh():\n    return 3\n"),
+    )?;
+    let answer = fixture.search(&json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {"worktree": checkout_name}}
+    }))?;
+    assert_eq!(
+        function_changes(&answer),
+        [row("fresh", "added", None, Some("app/[id]/a.py"))]
+    );
+    Ok(())
+}
+
+/// A manifest outside `[source].include` names no module of another worktree, as it names none
+/// at the commit.
+#[test]
+fn another_worktree_reads_no_manifest_the_source_policy_leaves_out() -> TestResult {
+    let fixture = Fixture::baseline(&[
+        ("rift.toml", "[source]\ninclude = ['**/*.py']\n"),
+        ("part/pyproject.toml", PYTHON_PROJECT),
+        ("part/a.py", PYTHON_SOURCE),
+    ])?;
+    let folder = tempfile::tempdir()?;
+    let checkout = folder.path().canonicalize()?.join("checkout");
+    let checkout_name = checkout.to_str().ok_or("checkout")?;
+    git(
+        fixture.directory.path(),
+        &["worktree", "add", "-b", "other", checkout_name],
+    );
+    fs::write(
+        checkout.join("part/a.py"),
+        format!("{PYTHON_SOURCE}\n\ndef fresh():\n    return 3\n"),
+    )?;
+    let visibility = SourceVisibility::new(vec!["**/*.py".to_owned()], Vec::new(), true);
+    let params = json!({
+        "change": {"from": {"revision": "HEAD"}, "to": {"worktree": checkout_name}}
+    });
+    let answer = fixture.search_with_visibility(&params, &visibility)?;
+    assert_eq!(
+        function_changes(&answer),
+        [row("fresh", "added", None, Some("part/a.py"))]
     );
     Ok(())
 }

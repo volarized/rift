@@ -125,6 +125,15 @@ impl SymbolPath {
     /// Parses the module and member paths of a public symbol address.
     /// Empty modules and empty member names remain distinct from an absent fragment.
     pub(super) fn parse(path: &str) -> Result<Self, RiftError> {
+        let decoded = Self::decode(path)?;
+        if decoded.wire()? != path {
+            return Err(SymbolAddressViolation::Noncanonical.into());
+        }
+        Ok(decoded)
+    }
+
+    /// Decodes the module and member paths of an address without a check of its spelling.
+    pub(super) fn decode(path: &str) -> Result<Self, RiftError> {
         // SymbolAddress bounds the complete URI before splitting this path.
         let (module, members) = path
             .split_once('#')
@@ -146,11 +155,7 @@ impl SymbolPath {
             })
             .transpose()?
             .unwrap_or_default();
-        let path_value = Self::declaration(module, members);
-        if path_value.wire()? != path {
-            return Err(SymbolAddressViolation::Noncanonical.into());
-        }
-        Ok(path_value)
+        Ok(Self::declaration(module, members))
     }
 
     /// Renders a logical path without interpreting a source file as a module name.

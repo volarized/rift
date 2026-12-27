@@ -67,10 +67,10 @@ use crate::resource;
 use crate::server_settings::ServerSettings;
 use crate::storage::WorkspaceStorage;
 use crate::validation::{
-    ConfigurationFingerprint, ConfigurationState, INDEX_CAPTURE_ATTEMPTS_MAX, IndexState,
+    ConfigurationFileState, ConfigurationState, INDEX_CAPTURE_ATTEMPTS_MAX, IndexState,
     IndexSupervisor, IndexSupervisorContext, IndexValidation, LexicalCommitReport,
     LexicalCommitState, LexicalLane, LexicalWrite, PendingWatcher, PopulationLane,
-    PublishedWorkspace, WatchWorkspace, capture_prepared_workspace, configuration_fingerprint,
+    PublishedWorkspace, WatchWorkspace, capture_prepared_workspace, configuration_file_state,
     read_published, run_index_supervisor, workspace_watcher,
 };
 
@@ -334,7 +334,7 @@ enum ReadWait {
 /// capture did not already ask for, so it asks for nothing again and proves no movement.
 struct PreviousCapture {
     tree: TreeCapture,
-    configuration: ConfigurationFingerprint,
+    configuration: ConfigurationFileState,
     /// The observation epoch the capture's rebuild request moved the counter to.
     requested_epoch: u64,
     /// The latest superseded epoch recorded before the capture began.
@@ -344,7 +344,7 @@ struct PreviousCapture {
 /// One request-time tree capture for its reconciliation attempt.
 struct ReconciliationCapture {
     tree: TreeCapture,
-    configuration: ConfigurationFingerprint,
+    configuration: ConfigurationFileState,
     capture_elapsed: Duration,
 }
 
@@ -375,7 +375,7 @@ impl SpentCapture {
 
 impl PreviousCapture {
     /// Whether a later capture found the tree and configuration this one did.
-    fn matches(&self, tree: &TreeCapture, configuration: &ConfigurationFingerprint) -> bool {
+    fn matches(&self, tree: &TreeCapture, configuration: &ConfigurationFileState) -> bool {
         self.tree == *tree && self.configuration == *configuration
     }
 
@@ -387,7 +387,7 @@ impl PreviousCapture {
         &self,
         current: &PublishedWorkspace,
         tree: &TreeCapture,
-        configuration: &ConfigurationFingerprint,
+        configuration: &ConfigurationFileState,
     ) -> bool {
         self.matches(tree, configuration) && current.epoch < self.requested_epoch
     }
@@ -614,7 +614,7 @@ impl RiftMcp {
 
 /// The request-time capture a test forces in place of reading the tree.
 #[cfg(test)]
-type ForcedTreeCapture = dyn Fn(&PublishedWorkspace) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
+type ForcedTreeCapture = dyn Fn(&PublishedWorkspace) -> Result<(TreeCapture, ConfigurationFileState), RiftError>
     + Send
     + Sync;
 
@@ -661,7 +661,7 @@ impl RiftMcp {
         root: &Path,
         limits: WorkspaceIndexLimits,
     ) -> Result<Self, RiftError> {
-        Ok(Self::assemble_settled(
+        Ok(Box::pin(Self::assemble_settled(
             absolute_root(root)?,
             limits,
             None,
@@ -669,7 +669,7 @@ impl RiftMcp {
             workspace_watcher,
             LexicalLane::spawn,
             None,
-        )
+        ))
         .await?
         .supervised()
         .await
@@ -820,7 +820,7 @@ impl RiftMcp {
         &self,
         capture: impl Fn(
             &PublishedWorkspace,
-        ) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
+        ) -> Result<(TreeCapture, ConfigurationFileState), RiftError>
         + Send
         + Sync
         + 'static,
@@ -835,7 +835,7 @@ impl RiftMcp {
         delay: Duration,
         capture: impl Fn(
             &PublishedWorkspace,
-        ) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError>
+        ) -> Result<(TreeCapture, ConfigurationFileState), RiftError>
         + Send
         + Sync
         + 'static,
@@ -1031,12 +1031,13 @@ fn ranking_of(
 /// whose check takes longer.
 const WALK_BUDGET_RESERVE_DIVISOR: u32 = 10;
 
-/// How long a read that holds a complete publication behind the tree waits for the pending
-/// rebuild to publish before it answers from that publication, marked stale.
+/// How long one reconciliation that holds a complete publication behind the tree waits for
+/// the pending rebuild to publish before it resolves to that publication, marked stale. The
+/// read answers from no publication marked stale: it waits for the next one and reconciles
+/// again, until the deadline of the request.
 ///
-/// The window covers the republication of a small edit, so a read that follows one still
-/// answers current. It is a bound of its own, not a share of the request budget, and only
-/// the first read of a pending rebuild spends it
+/// The window covers the republication of a small edit. It is a bound of its own, not a share
+/// of the request budget, and only the first read of a pending rebuild spends it
 /// ([`IndexValidation::fell_back_from`](crate::validation::IndexValidation::fell_back_from)).
 const STALE_FRESHNESS_WAIT: Duration = Duration::from_secs(1);
 
@@ -1143,7 +1144,7 @@ struct CommitSnapshot {
     selection: rift_server::SourceStateSelection,
     /// The publication whose configuration and ignore rules the snapshot was built under.
     epoch: u64,
-    configuration: ConfigurationFingerprint,
+    configuration: ConfigurationFileState,
     /// The documentation the snapshot holds: a search asks for it, and a read of symbols,
     /// edges or flows for none.
     documentation: rift_index::SnapshotDocumentation,
@@ -1455,7 +1456,7 @@ pub(crate) fn declared_fqdn(
 #[derive(Debug, Default)]
 struct RequestCapture {
     files: Arc<LastCapture>,
-    selection: Option<(u64, ConfigurationFingerprint)>,
+    selection: Option<(u64, ConfigurationFileState)>,
 }
 
 impl RequestCapture {
@@ -1464,7 +1465,7 @@ impl RequestCapture {
     fn install(
         &mut self,
         next: LastCapture,
-        selection: (u64, ConfigurationFingerprint),
+        selection: (u64, ConfigurationFileState),
         previous: Option<&Arc<LastCapture>>,
         reused_selection: bool,
         cancellation: &CancellationToken,
@@ -1526,7 +1527,7 @@ pub struct RiftMcp {
     /// A rebuild commits through the lexical lane before its snapshot becomes current.
     lexical: LexicalLane,
     engines: Arc<EngineHold>,
-    /// The last request-time capture's stats and digests: the next capture reads only the
+    /// The last request-time capture's stats and file keys: the next capture reads only the
     /// paths whose stat moved since.
     last_capture: Arc<std::sync::Mutex<RequestCapture>>,
     /// The authorized requests in flight, which the history task waits on before a batch
@@ -2611,10 +2612,9 @@ impl RiftMcp {
     /// A committed side is read from the workspace's git objects with no checkout, under
     /// the same `[source]` policy and bounds a revision read applies, and
     /// `[providers.history] enabled = false` refuses the comparison the same way. The
-    /// working-tree side is the current publication's index, resolved once here, and the
-    /// answer carries `stale_index` when that publication is served in spite of a
-    /// recorded rebuild failure, as any current-tree read does. The search index never
-    /// takes part.
+    /// working-tree side is the current publication's index, resolved once here, and a
+    /// recorded rebuild failure refuses it, as it refuses any current-tree read. The search
+    /// index never takes part.
     async fn change_search(
         &self,
         params: SearchParams,
@@ -3111,7 +3111,7 @@ impl RiftMcp {
             .capture_tree(published)
             .await
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
-        Ok(tree.is_current() && configuration == published.configuration.fingerprint)
+        Ok(tree.is_current() && configuration == published.configuration.file_state)
     }
 
     /// Runs the search index for one request against `published` - the exact snapshot the
@@ -3647,7 +3647,7 @@ impl RiftMcp {
         let snapshot = CommitSnapshot {
             selection,
             epoch: resolved.published.epoch,
-            configuration: resolved.published.configuration.fingerprint.clone(),
+            configuration: resolved.published.configuration.file_state.clone(),
             documentation,
             reads: tokio::sync::OnceCell::new(),
         };
@@ -4289,32 +4289,35 @@ impl RiftMcp {
     /// inclusion an ignore file moved ask for the whole workspace (see
     /// [`Self::rebuild_reaches_capture`]). A read that finds the tree ahead of a complete
     /// publication whose rebuild failed returns that failure for Git workspaces. In an
-    /// unversioned workspace it serves the previous publication with a warning. The next
-    /// filesystem event retries the rebuild in either case. A failed startup
-    /// preparation cannot answer the whole workspace from its empty publication, so the read
-    /// returns the recorded failure.
+    /// unversioned workspace this resolves to the previous publication, marked stale. The next
+    /// filesystem event retries the rebuild in either case.
+    ///
+    /// The read answers from no publication marked stale: [`Self::prepared_workspace`] waits
+    /// for the next one and reconciles again, until the deadline of the request.
+    ///
+    /// A failed startup preparation cannot answer the whole workspace from its empty
+    /// publication, so the read returns the recorded failure.
     ///
     /// The first is the filesystem epoch, which counts observations rather than content.
     /// [`IndexValidation::observe_locked`] increments it for every classified event, and
     /// [`watch_path_impact`] classifies from the path and the event kind without reading a
     /// byte, so a write that lands the bytes a file already held moves the epoch while
-    /// every digest stays equal. The capture is the content comparison: a read accepts the
+    /// every file key stays equal. The capture is the content comparison: a read accepts the
     /// publication whenever the capture finds no file moved under its configuration,
     /// whatever the epoch counter reads.
     ///
     /// The second is the attempt budget. Each attempt that finds the tree ahead asks for a
-    /// rebuild and waits for its publication, and a read that spends the budget answers from
-    /// the publication the last attempt resolved, with a `stale_index` warning naming what
-    /// that attempt's capture found ahead. Configuration movement waits for acceptance and
+    /// rebuild and waits for its publication, and a read that spends the budget resolves to
+    /// the publication of the last attempt, marked stale with what that attempt's capture
+    /// found ahead. Configuration movement waits for acceptance and
     /// publication before the next capture; the last capture refuses if its configuration
     /// moved.
     ///
     /// An index capture superseded after the read's last capture began, while it ran or
     /// at publication, wakes the read before that publication, and the read captures
     /// again. A capture that differs from
-    /// the previous one proves the tree moved during the read, so the read answers stale
-    /// with the superseded epoch, which keeps a workspace under back-to-back rebuilds
-    /// readable.
+    /// the previous one proves the tree moved during the read, so the attempts end with that
+    /// publication, marked stale with the superseded epoch.
     ///
     /// A capture that matches the previous one proves no movement. The observation that
     /// superseded the rebuild reported what the read had already captured, such as the
@@ -4339,7 +4342,7 @@ impl RiftMcp {
             let capture = self
                 .reconciliation_capture(&current, phase, attempts, superseded_seen)
                 .await?;
-            let configuration_matches = current.configuration.fingerprint == capture.configuration;
+            let configuration_matches = current.configuration.file_state == capture.configuration;
             if capture.tree.is_current()
                 && configuration_matches
                 && !self.project_environment_moved(&current, phase).await?
@@ -4509,7 +4512,7 @@ impl RiftMcp {
         &self,
         current: &Arc<PublishedWorkspace>,
         phase: wire::ErrorPhase,
-    ) -> Result<(TreeCapture, ConfigurationFingerprint), ToolFailure> {
+    ) -> Result<(TreeCapture, ConfigurationFileState), ToolFailure> {
         self.capture_tree(current).await.map_err(|error| {
             if error.slug() != errors::server::read_cancelled::SLUG {
                 let _ = self.validation.ask_after_failed_capture(current.epoch);
@@ -4538,7 +4541,7 @@ impl RiftMcp {
             observed_epoch = self.validation.observed_epoch(),
             superseded_epoch = superseded_seen,
             tree_matches = tree.is_current(),
-            configuration_matches = current.configuration.fingerprint == configuration,
+            configuration_matches = current.configuration.file_state == configuration,
             "request capture compared with publication"
         );
         Ok(ReconciliationCapture {
@@ -4557,7 +4560,7 @@ impl RiftMcp {
     async fn request_rebuild(
         &self,
         current: &Arc<PublishedWorkspace>,
-        (tree, configuration): (&TreeCapture, &ConfigurationFingerprint),
+        (tree, configuration): (&TreeCapture, &ConfigurationFileState),
         phase: wire::ErrorPhase,
         attempts: usize,
     ) -> Result<u64, ToolFailure> {
@@ -4567,7 +4570,7 @@ impl RiftMcp {
         if let Some(requested_epoch) = asked {
             return Ok(requested_epoch);
         }
-        let names_reach = current.configuration.fingerprint == *configuration
+        let names_reach = current.configuration.file_state == *configuration
             && self
                 .rebuild_reaches_capture(current, tree.changes(), phase)
                 .await?;
@@ -4633,7 +4636,7 @@ impl RiftMcp {
     async fn capture_tree(
         &self,
         current: &Arc<PublishedWorkspace>,
-    ) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError> {
+    ) -> Result<(TreeCapture, ConfigurationFileState), RiftError> {
         #[cfg(test)]
         if let Some((forced, delay)) = self.forced_capture.installed() {
             if !delay.is_zero() {
@@ -4653,7 +4656,7 @@ impl RiftMcp {
         let last_capture = Arc::clone(&self.last_capture);
         let cancellation = self.validation.cancellation.clone();
         let validation = Arc::clone(&self.validation);
-        let configuration = current.configuration.fingerprint.clone();
+        let configuration = current.configuration.file_state.clone();
         let prepared_capture = current.take_prepared_read_capture();
         rift_tracing::debug_span!(
             "index.reconcile",
@@ -4722,8 +4725,8 @@ impl RiftMcp {
                     )?;
                 let configuration = rift_tracing::traced!(
                     component = "index",
-                    operation = "fingerprint.configuration",
-                    { configuration_fingerprint(&root) }
+                    operation = "configuration.capture",
+                    { configuration_file_state(&root) }
                 );
                 Ok((tree, configuration))
             },
@@ -4736,7 +4739,7 @@ impl RiftMcp {
     async fn capture_prepared_tree(
         &self,
         current: &Arc<PublishedWorkspace>,
-    ) -> Result<(TreeCapture, ConfigurationFingerprint), RiftError> {
+    ) -> Result<(TreeCapture, ConfigurationFileState), RiftError> {
         let published = Arc::clone(current);
         let root = self.root.clone();
         let last_capture = Arc::clone(&self.last_capture);
@@ -4762,7 +4765,7 @@ impl RiftMcp {
                         files: Arc::new(next),
                         selection: None,
                     };
-                    Ok((tree, configuration_fingerprint(&root)))
+                    Ok((tree, configuration_file_state(&root)))
                 },
             )
             .await
@@ -4942,11 +4945,14 @@ fn map_worktree_rows(
 impl RiftMcp {
     /// Answers with cached counts and settings from one publication, updating any live
     /// language server state from the engine pool serving that configuration.
+    ///
+    /// The map describes the current tree, so in a Git workspace a recorded rebuild failure
+    /// refuses it as it refuses every read of that tree.
     async fn read_map(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
         self.ensure_workspace_root().await?;
         let deadline = self.request_deadline().await;
         let current = self
-            .published_for_revisions(
+            .published_workspace(
                 wire::ErrorPhase::Read,
                 deadline,
                 crate::server::StoreRead::Rows,
@@ -5523,7 +5529,7 @@ impl EngineHold {
     ///
     /// An incremental rebuild's own `change_set` already names those files, so it is
     /// handed on as it stands. A full rebuild names none, so both publications'
-    /// digests are compared, O(files), and only while an engine is running: a pool
+    /// file keys are compared, O(files), and only while an engine is running: a pool
     /// with none has no session to tell.
     pub(crate) fn owe_publication(
         &self,
@@ -5850,7 +5856,7 @@ done
 "#;
 
     /// An incremental rebuild's own change set reaches the engine as it stands,
-    /// and a full rebuild's changes come from comparing both publications' digests.
+    /// and a full rebuild's changes come from comparing both publications' file keys.
     /// The incremental set names `carried.rs`, which neither publication holds, so
     /// only the carried set can name it; the full rebuild names `lib.rs`, which the
     /// two publications hold with different bytes.
@@ -5942,7 +5948,7 @@ done
         );
         assert!(
             batches[1].contains("lib.rs") && !batches[1].contains("carried.rs"),
-            "the full rebuild compares both publications' digests: {text}"
+            "the full rebuild compares both publications' file keys: {text}"
         );
         hold.shutdown().await;
         Ok(())
@@ -9765,6 +9771,52 @@ done
         Ok(())
     }
 
+    /// The Rust symbols `rift://map` counts.
+    async fn mapped_rust_symbols(server: &RiftMcp) -> TestResult<serde_json::Value> {
+        let answer = server.read_map("rift://map").await?;
+        let map: serde_json::Value =
+            serde_json::from_str(&resource_json_text(&answer, "rift://map")?)?;
+        let rust = map["languages"]
+            .as_array()
+            .and_then(|languages| {
+                languages
+                    .iter()
+                    .find(|language| language["language"] == "rust")
+            })
+            .ok_or("the map reports Rust")?;
+        Ok(rust["symbols"].clone())
+    }
+
+    /// A recorded rebuild failure refuses the map of a Git workspace, whose counts are those
+    /// of the tree before the edit, and the next publication answers it with the new counts.
+    #[tokio::test]
+    async fn the_map_refuses_after_a_failed_rebuild_until_the_next_publication() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        rift_history::fixture::init(directory.path());
+        fs::write(directory.path().join("lib.rs"), "pub fn beacon() {}\n")?;
+        super::hermetic_workspace(directory.path(), "")?;
+        rift_history::fixture::commit_all(directory.path(), "introduce beacon");
+        let assembled = unsupervised_server(directory.path()).await?;
+        let server = &assembled.server;
+        assert_eq!(mapped_rust_symbols(server).await?, 1);
+
+        fail_rebuild_after_events(directory.path(), server, 1).await?;
+        let refusal = tokio::time::timeout(UNWAITED_READ_MAX, server.read_map("rift://map"))
+            .await
+            .map_err(|_| "a map read under a recorded failure must not wait")?
+            .expect_err("the map of the tree before the edit must not answer");
+        assert!(
+            format!("{refusal:?}").contains("injected failure"),
+            "{refusal:?}"
+        );
+
+        let request = server.validation.take_pending();
+        let outcome = rebuild_workspace(&assembled.context, request, workspace_capture()).await?;
+        assert_eq!(outcome, RebuildOutcome::Published);
+        assert_eq!(mapped_rust_symbols(server).await?, 2);
+        Ok(())
+    }
+
     /// A request capture refuses while an import root the publication observed has another
     /// kind on disk: the publication resolved the package against the old one, so the read
     /// waits for the rebuild that observes the new one.
@@ -9855,7 +9907,7 @@ done
         assert_eq!(
             CaptureMovement::from_changes(
                 &changes,
-                current.configuration.fingerprint != configuration
+                current.configuration.file_state != configuration
             ),
             None,
             "a capture matching its publication moved nothing"
@@ -9863,8 +9915,8 @@ done
         assert_eq!(
             CaptureMovement::from_changes(
                 &changes,
-                current.configuration.fingerprint
-                    != super::ConfigurationFingerprint::MissingOrUnreadable
+                current.configuration.file_state
+                    != super::ConfigurationFileState::MissingOrUnreadable
             ),
             Some(CaptureMovement::Configuration)
         );
@@ -9875,15 +9927,15 @@ done
         assert_eq!(
             CaptureMovement::from_changes(
                 &changes,
-                current.configuration.fingerprint != configuration
+                current.configuration.file_state != configuration
             ),
             Some(CaptureMovement::RecordedFiles)
         );
         assert_eq!(
             CaptureMovement::from_changes(
                 &changes,
-                current.configuration.fingerprint
-                    != super::ConfigurationFingerprint::MissingOrUnreadable
+                current.configuration.file_state
+                    != super::ConfigurationFileState::MissingOrUnreadable
             ),
             Some(CaptureMovement::RecordedFilesAndConfiguration)
         );
@@ -9937,7 +9989,7 @@ done
     }
 
     /// Waits until a marker under `.rift` is newer than `root` and every entry in it, so the
-    /// startup capture can prove each fixture file old and a later capture reuse its digests.
+    /// startup capture can prove each fixture file old and a later capture reuse its file keys.
     fn settle_capture_clock(root: &std::path::Path) -> TestResult {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
@@ -10418,7 +10470,7 @@ done
     fn captured_tree(
         root: &std::path::Path,
         current: &super::PublishedWorkspace,
-    ) -> Result<(super::TreeCapture, super::ConfigurationFingerprint), super::RiftError> {
+    ) -> Result<(super::TreeCapture, super::ConfigurationFileState), super::RiftError> {
         let limits = current
             .configuration
             .index_limits(WorkspaceIndexLimits::default())?;
@@ -10433,7 +10485,7 @@ done
             current.reads.workspace_index(),
             &super::LastCapture::default(),
         )?;
-        Ok((captured, super::configuration_fingerprint(root)))
+        Ok((captured, super::configuration_file_state(root)))
     }
 
     /// Forces every request's capture to rewrite `lib.rs` before it reads the tree, so no
@@ -10517,11 +10569,11 @@ done
         Ok(())
     }
 
-    /// An epoch that moves while every digest stays equal is an observation that changed
+    /// An epoch that moves while every file key stays equal is an observation that changed
     /// no byte: the capture finds no file moved, so the read answers
     /// from it with nothing to warn about.
     #[tokio::test]
-    async fn a_read_whose_epoch_moves_with_every_digest_equal_answers() -> TestResult {
+    async fn a_read_whose_epoch_moves_with_every_file_key_equal_answers() -> TestResult {
         let (_directory, server) = fixture().await?;
         let validation = Arc::clone(&server.validation);
         let unit = CoreProjectPath::new("lib.rs")?;
@@ -10530,7 +10582,7 @@ done
             validation.observe_paths([unit.clone()])?;
             Ok((
                 rift_index::TreeCapture::default(),
-                current.configuration.fingerprint.clone(),
+                current.configuration.file_state.clone(),
             ))
         });
 
@@ -12181,10 +12233,10 @@ done
 
         let kept = serde_json::to_value(run_search(&server, "beacon").await?)?;
         assert!(hit_paths(&kept).contains(&"src/lib.rs"), "{kept:#}");
-        let absent = serde_json::to_value(run_search(&server, "deep").await?)?;
+        let held = serde_json::to_value(search_after_population(&server, "deep").await?)?;
         assert!(
-            !hit_paths(&absent).contains(&"src/deep.rs"),
-            "the deep file answers no search: {absent:#}"
+            hit_paths(&held).contains(&"src/deep.rs"),
+            "the deep file's text answers search: {held:#}"
         );
 
         cancellation.cancel();
@@ -12195,10 +12247,10 @@ done
             .recent(&rift_tracing::LogQuery::newest(500))?;
         let text = format!("{records:?}");
         assert!(
-            text.contains("file left out of the index")
+            text.contains("file held unparsed in the index")
                 && text.contains("src/deep.rs")
                 && text.contains("syntax tree depth exceeds accepted limit 512"),
-            "the logs must name the left-out file and its bound: {text}"
+            "the logs must name the unparsed file and its bound: {text}"
         );
         Ok(())
     }

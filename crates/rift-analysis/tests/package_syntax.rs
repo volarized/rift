@@ -56,7 +56,7 @@ fn analyze_with_library(
         .collect();
     let keys = files
         .iter()
-        .map(|(_, text)| super::test_capture::static_digest(text))
+        .map(|(_, text)| super::test_capture::static_key(text))
         .collect::<Vec<_>>();
     let sources: Vec<_> = paths
         .iter()
@@ -88,7 +88,7 @@ fn analyze_with_library(
         metadata_text.push_str("'\n");
     }
     let metadata_path = ProjectPath::new(metadata_name).expect("metadata path");
-    let metadata_key = super::test_capture::digest(&metadata_text);
+    let metadata_key = super::test_capture::captured_key(&metadata_text);
     let metadata =
         [PackageSource::new(&metadata_path, &metadata_text).with_identity(&metadata_key)];
     let context = if metadata_text.is_empty() {
@@ -235,8 +235,8 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
                 .expect("restored grammar kind")
         });
     }
-    let digest = syntax.identity().source_identity.clone();
-    assert_eq!(syntax.identity().source_identity, digest);
+    let file_key = syntax.identity().source_identity.clone();
+    assert_eq!(syntax.identity().source_identity, file_key);
     let restored = SyntaxFacts::from_parts(
         text,
         syntax.identity().limits,
@@ -253,7 +253,7 @@ fn checked_restored(syntax: &PackageSyntax, text: &str) -> PackageSyntax {
             macro_invocations: facts.macro_invocations().map(<[_]>::to_vec),
             scope: facts.scope().map(<[_]>::to_vec),
             static_facts: facts.static_facts().cloned(),
-            source_identity: digest,
+            source_identity: file_key,
         },
     )
     .expect("checked restored facts");

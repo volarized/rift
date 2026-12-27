@@ -102,6 +102,10 @@ pub(in crate::static_resolution) enum Question {
     /// What the type paths in the Rust file at a path find among its `use` items and its other
     /// bindings. The declarations with these paths stand beside it.
     Bindings(Arc<str>),
+    /// Anything of a file but its syntax tree, asked by a pass without a record. It stands
+    /// for every such question about the file or a part of it, so each change of what other
+    /// files read of it concerns the pass ([`Questions::in_brief`]).
+    Any(Arc<str>),
     /// The place or the identity of a declaration of this unit in the graph.
     Unit(SourceUnitId),
     /// A declaration the graph gave no place or no single identity. No unit names it, so
@@ -172,6 +176,23 @@ impl From<Vec<Arc<Question>>> for Questions {
 impl Questions {
     pub(in crate::static_resolution) fn as_slice(&self) -> &[Arc<Question>] {
         &self.0
+    }
+
+    /// These questions with one for each file in place of all about the file and its parts,
+    /// but for the one about its syntax tree, which an edit of a function body concerns too.
+    /// The list is far shorter, and whatever concerns a step with the full one concerns it
+    /// with this one.
+    pub(super) fn in_brief(&self) -> Self {
+        let brief = self.0.iter().map(|question| match question.as_ref() {
+            Question::File(path)
+            | Question::Part(path)
+            | Question::Export(path, _)
+            | Question::Module(path, _)
+            | Question::Declaration(path, ..)
+            | Question::Bindings(path) => Arc::new(Question::Any(Arc::clone(path))),
+            _ => Arc::clone(question),
+        });
+        brief.collect::<Vec<_>>().into()
     }
 
     /// Whether both are the very same list.
@@ -328,6 +349,18 @@ impl Askers {
         found
     }
 
+    /// The passes without a record that read anything of one of these files.
+    pub(super) fn of_any<'path>(
+        &self,
+        paths: impl IntoIterator<Item = &'path str>,
+    ) -> BTreeSet<AskerId> {
+        let mut found = BTreeSet::new();
+        for path in paths {
+            found.extend(self.of(&Question::Any(path.into())));
+        }
+        found
+    }
+
     /// The steps that read a declaration of one of these units in the graph. Their graph
     /// reads decide whether they run again.
     pub(in crate::static_resolution) fn of_units<'unit>(
@@ -454,6 +487,7 @@ impl Question {
             | Self::Module(..)
             | Self::Declaration(..)
             | Self::Bindings(_)
+            | Self::Any(_)
             | Self::Unit(_)
             | Self::Unplaced(_)
             | Self::Unlisted(_) => None,
@@ -478,9 +512,11 @@ impl Question {
             Self::Row(_, key) | Self::Present(_, key) => key.heap_bytes(),
             Self::Below(_, path) => super::lookups::path_bytes(path),
             Self::Package(question) => question.heap_bytes(),
-            Self::File(path) | Self::Part(path) | Self::Tree(path) | Self::Bindings(path) => {
-                path.len()
-            }
+            Self::File(path)
+            | Self::Part(path)
+            | Self::Tree(path)
+            | Self::Bindings(path)
+            | Self::Any(path) => path.len(),
             Self::Module(path, name) => {
                 let name = name.as_ref().map_or(0, |name| name.as_str().len());
                 path.len().saturating_add(name)
@@ -558,6 +594,34 @@ mod tests {
         askers.register(&asker("src/other.rs"), vec![row("Other")]);
         let found = askers.of_files(["src/api.rs"]);
         assert_eq!(named(&askers, &found), ["src/part.rs", "src/whole.rs"]);
+    }
+
+    #[test]
+    fn questions_in_brief_name_each_file_once_and_keep_the_rest() {
+        let api = || Arc::<str>::from("web/api.ts");
+        let full = Questions::from(vec![
+            Arc::new(Question::Part(api())),
+            Arc::new(Question::Export(api(), "run".into())),
+            Arc::new(Question::Export(api(), "stop".into())),
+            Arc::new(Question::Tree("web/tree.ts".into())),
+            row("a"),
+            unplaced("lost"),
+        ]);
+        let brief = full.in_brief();
+        assert_eq!(brief.as_slice().len(), 4);
+        let tree = Question::Tree("web/tree.ts".into());
+
+        let mut askers = Askers::default();
+        askers.register(&asker("web/full.ts"), full);
+        askers.register(&asker("web/brief.ts"), brief);
+        assert_eq!(
+            named(&askers, &askers.of_any(["web/api.ts"])),
+            ["web/brief.ts"]
+        );
+        assert_eq!(askers.of(&tree).len(), 2);
+        assert_eq!(askers.of(&row("a")).len(), 2);
+        assert_eq!(askers.of(&unplaced("lost")).len(), 2);
+        assert!(askers.of_any(["web/full.ts"]).is_empty());
     }
 
     #[test]

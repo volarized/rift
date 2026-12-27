@@ -83,6 +83,9 @@ fn select(
 
 type FileRows = Vec<(ProjectPath, Range<u64>)>;
 
+/// The served ranges of file text whose trigrams match `expression`: the documents that hold
+/// their text themselves, and the pieces of the others. Pieces hold whole lines of their
+/// document, and a literal lies within a line, so one of them holds all of it.
 fn rows(tx: &Connection, live: Live, expression: &str) -> rusqlite::Result<FileRows> {
     let with = live.with;
     let mut stmt = tx.prepare_cached(&format!(
@@ -91,7 +94,12 @@ fn rows(tx: &Connection, live: Live, expression: &str) -> rusqlite::Result<FileR
         CROSS JOIN repo_lexical_documents d
         {SERVED}
         AND repo_lexical_trigram MATCH ?2 AND d.id=repo_lexical_trigram.rowid
-        AND d.byte_offset IS NOT NULL"
+        AND d.byte_offset IS NOT NULL
+        UNION ALL
+        SELECT live.path,s.byte_offset,s.byte_length FROM repo_lexical_piece_trigram
+        CROSS JOIN repo_lexical_pieces s CROSS JOIN live
+        WHERE repo_lexical_piece_trigram MATCH ?2 AND s.piece=repo_lexical_piece_trigram.rowid
+        AND live.lexical=s.projection"
     ))?;
     let mut found = Vec::new();
     let mut rows = stmt.query(params![live.key, expression])?;

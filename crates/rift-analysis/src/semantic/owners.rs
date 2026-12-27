@@ -44,6 +44,18 @@ impl DefinitionReuse {
     }
 }
 
+/// The entries of `held` whose unit is in `current`, found in one walk over both.
+fn held_in<'held, V>(
+    current: &BTreeMap<SourceUnitId, (Range<usize>, bool)>,
+    held: &'held BTreeMap<SourceUnitId, V>,
+) -> impl Iterator<Item = (&'held SourceUnitId, &'held V)> {
+    let mut units = current.keys().peekable();
+    held.iter().filter(move |(unit, _)| {
+        while units.next_if(|next| next < unit).is_some() {}
+        units.peek() == Some(unit)
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static DEFINITION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -140,6 +152,7 @@ impl UnitDefinitions {
         }
     }
 
+    #[rift_tracing::timed("analysis.definition_ranges", component = "analysis")]
     pub(crate) fn reuse(graph: &NormalizedGraph, input: &DefinitionReuse) -> Option<Self> {
         let previous = input.previous.as_ref()?;
         let mut dirty = graph.carried_units_from(&previous.publication)?.clone();
@@ -153,7 +166,10 @@ impl UnitDefinitions {
                 // A changed contribution can alter the module classification of the
                 // whole record, including its other physical declarations.
                 for (source, _) in graph.record_member_facts(record) {
-                    dirty.insert(source?.unit().clone());
+                    let unit = source?.unit();
+                    if !dirty.contains(unit) {
+                        dirty.insert(unit.clone());
+                    }
                 }
             }
         }
@@ -170,24 +186,20 @@ impl UnitDefinitions {
                 positions.insert(graph.syntax_record_position(ordinal)?);
             }
         }
-        let mut current = Self::collect(graph, positions, Some(&dirty));
-        let carries =
-            |unit: &SourceUnitId| input.current.contains_key(unit) && !dirty.contains(unit);
-        current.spans.0.extend(
-            previous
-                .spans
-                .0
-                .iter()
-                .filter(|(unit, _)| carries(unit))
-                .map(|(unit, spans)| (unit.clone(), Arc::clone(spans))),
-        );
-        current.edge_modules.extend(
-            previous
-                .edge_modules
-                .iter()
-                .filter(|(unit, _)| carries(unit))
-                .map(|(unit, module)| (unit.clone(), module.clone())),
-        );
+        let current = Self::collect(graph, positions, Some(&dirty));
+        let carried = |unit: &SourceUnitId| !dirty.contains(unit);
+        let spans = held_in(&input.current, &previous.spans.0);
+        let mut spans = spans
+            .filter(|(unit, _)| carried(unit))
+            .map(|(unit, spans)| (unit.clone(), Arc::clone(spans)))
+            .collect::<BTreeMap<_, _>>();
+        spans.extend(current.spans.0);
+        let modules = held_in(&input.current, &previous.edge_modules);
+        let mut modules = modules
+            .filter(|(unit, _)| carried(unit))
+            .map(|(unit, module)| (unit.clone(), module.clone()))
+            .collect::<BTreeMap<_, _>>();
+        modules.extend(current.edge_modules);
         rift_tracing::info!(
             component = "analysis",
             operation = "analysis.edge_definitions",
@@ -195,7 +207,11 @@ impl UnitDefinitions {
             units = input.current.len(),
             "Reused captured definition ranges"
         );
-        Some(current)
+        Some(Self {
+            publication: current.publication,
+            spans: DefinitionSpans(spans),
+            edge_modules: modules,
+        })
     }
 
     pub(crate) fn retained_heap<T: get_size2::GetSizeTracker>(&self, tracker: T) -> (usize, T) {
@@ -237,12 +253,26 @@ impl UnitDefinitions {
     }
 }
 
+/// The address before its member path: the language and the module.
+fn module_part(address: &SymbolAddress) -> &str {
+    let address = address.as_str();
+    address
+        .split_once('#')
+        .map_or(address, |(module, _)| module)
+}
+
 /// Number of leading namespace components the unit's declarations share.
 pub(crate) fn shared_namespace_len(
     first: &SymbolAddress,
     next: &SymbolAddress,
     limit: usize,
 ) -> usize {
+    // Most declarations of a file are of one module, and an address decodes on every read
+    // of its path. A member path holds no unescaped `#`, so two addresses alike before it
+    // have one language and one module.
+    if module_part(first) == module_part(next) {
+        return limit;
+    }
     if first.language() != next.language() {
         return 0;
     }
@@ -277,7 +307,7 @@ mod tests {
     use rift_protocol::identity::SymbolAddress;
     use rift_provider::{NormalizedGraph, Normalizer, ProviderPublication, PublicationSet};
 
-    use super::UnitDefinitions;
+    use super::{UnitDefinitions, held_in, shared_namespace_len};
     fn provider(value: &str) -> ProviderId {
         ProviderId::new(value).expect("fixture provider identity")
     }
@@ -474,6 +504,80 @@ mod tests {
             result.edge_modules,
             UnitDefinitions::build(&now).edge_modules
         );
+    }
+
+    #[test]
+    fn one_walk_finds_the_held_units_that_are_still_there() {
+        let current =
+            ["b.rs", "c.rs", "e.rs", "f.rs"].map(|path| (source_unit(path), (0..0, true)));
+        let held = ["a.rs", "c.rs", "d.rs", "f.rs", "g.rs"].map(|path| (source_unit(path), path));
+        let (current, held) = (BTreeMap::from(current), BTreeMap::from(held));
+        let found = held_in(&current, &held).map(|(_, path)| *path);
+        assert_eq!(found.collect::<Vec<_>>(), ["c.rs", "f.rs"]);
+        assert_eq!(held_in(&BTreeMap::new(), &held).count(), 0);
+    }
+
+    #[test]
+    fn addresses_alike_before_their_members_share_the_whole_limit() {
+        let shared = |first: &str, next: &str, limit| {
+            shared_namespace_len(
+                &SymbolAddress::parse(first).expect("first address"),
+                &SymbolAddress::parse(next).expect("next address"),
+                limit,
+            )
+        };
+        for (first, next, limit, expected) in [
+            // One module, also when an earlier declaration already narrowed the limit.
+            (
+                "rift://symbol/python/app/core#one",
+                "rift://symbol/python/app/core#two",
+                2,
+                2,
+            ),
+            (
+                "rift://symbol/python/app/core#one",
+                "rift://symbol/python/app/core#two",
+                1,
+                1,
+            ),
+            // A module beside one of its declarations.
+            (
+                "rift://symbol/python/app/core",
+                "rift://symbol/python/app/core#two",
+                2,
+                2,
+            ),
+            // No module at all.
+            ("rift://symbol/java#Main", "rift://symbol/java#Other", 0, 0),
+            // An escaped `#` belongs to the member that holds it.
+            (
+                "rift://symbol/python/app#a%23b",
+                "rift://symbol/python/app#c",
+                1,
+                1,
+            ),
+            // Modules that part, start alike or are of two languages.
+            (
+                "rift://symbol/python/app/core#one",
+                "rift://symbol/python/app/cores#one",
+                2,
+                1,
+            ),
+            (
+                "rift://symbol/python/app/core#one",
+                "rift://symbol/python/app#core",
+                2,
+                1,
+            ),
+            (
+                "rift://symbol/python/app#one",
+                "rift://symbol/rust/app#one",
+                1,
+                0,
+            ),
+        ] {
+            assert_eq!(shared(first, next, limit), expected, "{first} {next}");
+        }
     }
 
     #[test]
