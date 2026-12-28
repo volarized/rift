@@ -4232,6 +4232,7 @@ fn every_tool_writes_the_context_line_of_the_mocks_tabs() {
 #[test]
 fn a_change_answer_names_both_states_under_its_title() {
     let answer = rift_protocol::change::ChangeResult {
+        warnings: Vec::new(),
         from: Some(answer_context("revision=HEAD")),
         to: Some(answer_context("worktree=.")),
         changes: Vec::new(),
@@ -4276,6 +4277,7 @@ fn change_answer(
     pagination: rift_protocol::read::Pagination,
 ) -> rift_protocol::change::ChangeResult {
     rift_protocol::change::ChangeResult {
+        warnings: Vec::new(),
         from: Some(answer_context("revision=HEAD")),
         to: Some(answer_context("worktree=.")),
         changes,

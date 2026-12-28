@@ -1,4 +1,4 @@
-//! Operator diagnostics removed from served tool answers.
+//! Read diagnostics and the warnings that stay in served answers.
 
 use rift_protocol::read::ReadWarning;
 
@@ -25,5 +25,5 @@ fn log_warning(warning: &ReadWarning) {
 
 pub(crate) fn record_warnings(warnings: &mut Vec<ReadWarning>) {
     log_warnings(warnings);
-    warnings.clear();
+    warnings.retain(|warning| matches!(warning, ReadWarning::SourceChanging { .. }));
 }

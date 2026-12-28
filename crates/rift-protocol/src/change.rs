@@ -214,6 +214,9 @@ pub struct ChangeResult {
     /// The second state, as its `to:` line names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<crate::context::AnswerContext>,
+    /// Files the server left out of the comparison because they kept changing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<crate::read::ReadWarning>,
     /// Shared comparison records in stable order.
     pub changes: Vec<ContributionChange>,
     /// The requested page and full comparison size.
@@ -302,6 +305,9 @@ pub struct ChangeToolResult {
     /// The second state, as its `to:` line names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<crate::context::AnswerContext>,
+    /// Files the server left out of the comparison because they kept changing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<crate::read::ReadWarning>,
     /// The changed symbols of this page, in stable order.
     pub changes: Vec<ChangeEntry>,
     /// Changed symbols in all pages.
@@ -318,6 +324,7 @@ pub struct ChangeToolResult {
 impl From<ChangeResult> for ChangeToolResult {
     fn from(result: ChangeResult) -> Self {
         Self {
+            warnings: result.warnings,
             from: result.from,
             to: result.to,
             changes: result.changes.iter().map(ChangeEntry::from).collect(),

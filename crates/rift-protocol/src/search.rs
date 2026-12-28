@@ -747,8 +747,8 @@ pub struct SearchResult {
     pub results: Vec<SearchHit>,
     /// Where this page sits in the full result set under the request's `max_results`.
     pub pagination: Pagination,
-    /// Read conditions recorded in the server log.
-    #[serde(skip)]
+    /// Files the server left out of the index because they kept changing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
 }
 

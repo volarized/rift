@@ -71,7 +71,7 @@ pub(super) fn answer(out: &mut TextWriter, answer: &ChangeToolResult) -> Result<
             indented(out, 1, &line)?;
         }
     }
-    Ok(())
+    super::moving_sources(out, &answer.warnings)
 }
 
 /// The title of an answer with no change: the count, and the page when it lies past the last.

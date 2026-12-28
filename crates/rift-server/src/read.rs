@@ -1065,6 +1065,14 @@ impl ReadService {
         })
     }
 
+    /// Whether resolution reads this path beside the parsed sources.
+    fn reads_context(&self, path: &CoreProjectPath) -> bool {
+        let input = project_path(path);
+        rift_analysis::BuildPathRequest::is_manifest(path)
+            || self.context.depends_on(&input)
+            || rift_dependency::is_context_input(&input)
+    }
+
     /// The dependency context an incremental rebuild over `changes` serves, and the read it
     /// awaits, or `None` when that context answers for the rebuilt snapshot.
     ///
@@ -1119,6 +1127,10 @@ impl ReadService {
     ) -> Option<Arc<DependencyContext>> {
         let source_policy = self.source_policy.as_deref()?;
         self.context.resolver_inputs()?;
+        // Never compare a manifest by reopening bytes that the capture had to omit.
+        if changes.rewritten().any(|path| self.reads_context(path)) {
+            return None;
+        }
         let inputs: Vec<ProjectPath> = changes
             .paths()
             .map(project_path)
@@ -1756,6 +1768,17 @@ impl ReadService {
         warnings
     }
 
+    /// Files omitted from this publication because they kept changing.
+    #[must_use]
+    pub fn moving_sources(&self) -> Vec<ReadWarning> {
+        self.index
+            .warnings()
+            .iter()
+            .filter(|warning| matches!(warning, WorkspaceIndexWarning::Rewritten(_)))
+            .map(wire_index_warning)
+            .collect()
+    }
+
     /// Returns the resolved commit this service serves, or none for the
     /// current tree.
     pub(crate) const fn revision(&self) -> Option<&RevisionId> {
@@ -2180,6 +2203,12 @@ pub(crate) fn wire_index_warning(warning: &WorkspaceIndexWarning) -> ReadWarning
             detail: detail.clone(),
         };
     }
+    if let WorkspaceIndexWarning::Rewritten(_) = warning {
+        return ReadWarning::SourceChanging {
+            unit: file_id(path),
+            detail: warning.reason(),
+        };
+    }
     let absent = match warning {
         WorkspaceIndexWarning::UnreadableSource(_) => {
             "the file is absent from the index; give the server permission to read it, and it \
@@ -2231,6 +2260,9 @@ pub(crate) fn selected_source_warnings<'warning>(
             )
         })
         .partition(|warning| warning.holds_text());
+    let (moving, left_out): (Vec<_>, Vec<_>) = left_out
+        .into_iter()
+        .partition(|warning| matches!(warning, WorkspaceIndexWarning::Rewritten(_)));
     let mut warnings: Vec<ReadWarning> = left_out
         .iter()
         .take(SOURCE_WARNINGS_MAX)
@@ -2245,6 +2277,7 @@ pub(crate) fn selected_source_warnings<'warning>(
             ),
         });
     }
+    warnings.extend(moving.into_iter().map(wire_index_warning));
     warnings.extend(unparsed_warning(&unparsed));
     warnings.extend(
         framework
@@ -2404,7 +2437,9 @@ fn changed_libraries(
 ) -> BTreeSet<StandardLibrary> {
     changes
         .iter()
-        .filter(|(_, change)| *change == wanted)
+        .filter(|(_, change)| {
+            *change == wanted || (wanted == PathChange::Removed && *change == PathChange::Rewritten)
+        })
         .filter_map(|(path, _)| path_library(source_policy, path.as_str()))
         .collect()
 }

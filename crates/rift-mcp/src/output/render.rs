@@ -87,7 +87,23 @@ pub(crate) fn text_of<T: Render + ?Sized>(answer: &T) -> Result<String, TextErro
     Ok(out.finish())
 }
 
+fn moving_sources(
+    out: &mut TextWriter,
+    warnings: &[rift_protocol::read::ReadWarning],
+) -> Result<(), TextError> {
+    for warning in warnings {
+        if let rift_protocol::read::ReadWarning::SourceChanging { detail, .. } = warning {
+            out.raw_line(0, &format!("warning: {detail}"))?;
+        }
+    }
+    Ok(())
+}
+
 impl Render for rift_protocol::change::ChangeToolResult {
+    fn log_warnings(&mut self) {
+        record_warnings(&mut self.warnings);
+    }
+
     fn reread(&self, structured: &serde_json::Value) -> Option<Result<Self, serde_json::Error>> {
         let max_results = self.max_results;
         Some(
@@ -129,7 +145,7 @@ impl Render for SearchResult {
                 &format!("view {} | expires {}", view.id.as_str(), view.expires_at),
             )?;
         }
-        Ok(())
+        moving_sources(out, &self.warnings)
     }
 }
 
@@ -160,7 +176,11 @@ impl Render for rift_protocol::search_read::SearchUnavailable {
     }
 
     fn render(&self, out: &mut TextWriter) -> Result<(), TextError> {
-        let Self::Unavailable { reason, view, .. } = self;
+        let Self::Unavailable {
+            reason,
+            view,
+            warnings,
+        } = self;
         out.raw_line(0, &unavailable::line(*reason))?;
         if let Some(view) = view {
             out.raw_line(
@@ -168,7 +188,7 @@ impl Render for rift_protocol::search_read::SearchUnavailable {
                 &format!("view {} | expires {}", view.id.as_str(), view.expires_at),
             )?;
         }
-        Ok(())
+        moving_sources(out, warnings)
     }
 }
 
@@ -216,7 +236,7 @@ impl Render for rift_protocol::mcp_symbol::SymbolsResult {
             }
             symbol::canonical(out, symbol, self.context.as_ref())?;
         }
-        Ok(())
+        moving_sources(out, &self.warnings)
     }
 }
 

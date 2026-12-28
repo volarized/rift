@@ -84,6 +84,8 @@ pub(crate) struct PendingWork {
     /// The collection turn the rebuild of this work runs on.
     turn: RebuildTurn,
     paths: BTreeSet<ProjectPath>,
+    /// Files a read found changing under capture, to omit from this publication.
+    rewritten: BTreeSet<ProjectPath>,
     whole_workspace: bool,
     /// The files events named while the whole workspace is asked for, or before it was. Their
     /// rebuild waits for no Git index lock; see [`Self::split_files`].
@@ -151,6 +153,7 @@ impl PendingWork {
         self.whole_waits = true;
         Self {
             paths: std::mem::take(&mut self.files),
+            rewritten: std::mem::take(&mut self.rewritten),
             ..Self::default()
         }
     }
@@ -235,7 +238,9 @@ impl PendingWork {
     /// it ran. Publication is the acknowledgement that lets them be dropped, so an attempt
     /// that never published returns its work here.
     fn absorb(&mut self, other: Self, paths_max: usize) {
-        if other.is_unscoped() {
+        let unscoped = other.is_unscoped();
+        self.rewritten.extend(other.rewritten);
+        if unscoped {
             self.escalate();
             self.retain(other.files, paths_max);
             return;
@@ -434,6 +439,23 @@ pub(crate) struct PublishedWorkspace {
 }
 
 impl PublishedWorkspace {
+    /// Name each file once when it first leaves the index.
+    fn warn_rewritten(&self, previous: &Self) {
+        for warning in self.reads.workspace_index().warnings() {
+            if let rift_index::WorkspaceIndexWarning::Rewritten(path) = warning
+                && previous.reads.file_warning(path) != Some(warning)
+            {
+                rift_tracing::warn!(
+                    component = "index",
+                    operation = "index.build",
+                    path = path.as_str(),
+                    detail = %warning.reason(),
+                    "file left out of the index"
+                );
+            }
+        }
+    }
+
     /// The accepted configuration with the snapshot a committed read selected.
     pub(crate) fn at_reads(&self, reads: Arc<ReadService>) -> Self {
         let mut selected = self.under(self.configuration.clone(), self.epoch);
@@ -1935,23 +1957,26 @@ impl IndexValidation {
         &self,
         paths: impl IntoIterator<Item = ProjectPath>,
     ) -> Result<u64, RiftError> {
-        self.observe_named_paths(paths, false)
+        self.observe_named_paths(paths, false, std::iter::empty())
     }
 
     /// Queues a named rebuild after a read has captured changed source bytes.
+    #[cfg(test)]
     pub(crate) fn observe_read_paths(
         &self,
         paths: impl IntoIterator<Item = ProjectPath>,
     ) -> Result<u64, RiftError> {
-        self.observe_named_paths(paths, true)
+        self.observe_named_paths(paths, true, std::iter::empty())
     }
 
     fn observe_named_paths(
         &self,
         paths: impl IntoIterator<Item = ProjectPath>,
         requested_by_read: bool,
+        rewritten: impl Iterator<Item = ProjectPath>,
     ) -> Result<u64, RiftError> {
         let mut publication = self.locked_pending();
+        publication.rewritten.extend(rewritten);
         let mut named_by_read = false;
         let current = self.current_publication();
         let mut discovery_required = false;
@@ -2324,7 +2349,11 @@ impl IndexValidation {
             return Ok(epoch);
         }
         let epoch = if names_reach || asks.owes_whole(published_epoch) {
-            self.observe_read_paths(capture.changes().paths().cloned())?
+            self.observe_named_paths(
+                capture.changes().paths().cloned(),
+                true,
+                capture.changes().rewritten().cloned(),
+            )?
         } else {
             let epoch = self.observe_whole_workspace()?;
             asks.whole_epoch = Some(epoch);
@@ -4044,7 +4073,7 @@ fn build_workspace_candidate_with_cache(
     if !request.cancellation.is_cancelled() && running.is_superseded() {
         return Ok(WorkspaceCandidate::Superseded);
     }
-    let (change_set, observed_paths, moved_policy) = match named? {
+    let (mut change_set, observed_paths, moved_policy) = match named? {
         Some(NamedChanges {
             changes,
             observed,
@@ -4056,6 +4085,11 @@ fn build_workspace_candidate_with_cache(
         ),
         None => (change_set, Cow::Borrowed(&request.work.paths), None),
     };
+    if let ChangeSet::Incremental(changes) = &mut change_set {
+        for path in &request.work.rewritten {
+            changes.omit_rewritten(path.clone());
+        }
+    }
     if matches!(change_set, ChangeSet::Full) && request.work.turn == RebuildTurn::Edit {
         return Ok(WorkspaceCandidate::NeedsWhole { compared: compares });
     }
@@ -4200,7 +4234,10 @@ fn named_changes(
         .chain(index.denied_paths())
         .cloned()
         .collect();
-    if observed.len().saturating_mul(2) > index.file_count() {
+    if observed.len().saturating_mul(2) > index.file_count()
+        && indexed.changes().rewritten().next().is_none()
+        && request.work.rewritten.is_empty()
+    {
         return Ok(None);
     }
     let Some(records) = observed_records(root, &previous.reads, &observed, &policy) else {
@@ -4213,7 +4250,9 @@ fn named_changes(
     // once it had turned into a source: the capture finds it added. A file that stays
     // unreadable, binary or too large is no change of the capture.
     for (path, change) in indexed.changes().iter() {
-        if change != PathChange::Removed {
+        if change == PathChange::Rewritten {
+            changes.omit_rewritten(path.clone());
+        } else if change != PathChange::Removed {
             changes.record(path.clone(), change);
         }
     }
@@ -4273,6 +4312,12 @@ fn unindexed_record(
     reads: &ReadService,
     path: &ProjectPath,
 ) -> Result<Option<FileRecord>, RiftError> {
+    if matches!(
+        reads.file_warning(path),
+        Some(rift_index::WorkspaceIndexWarning::Rewritten(_))
+    ) {
+        return Ok(None);
+    }
     let record = observed_record(policy, root, reads, path)?;
     let missed = record.is_some() && reads.file_record(path).is_none() && policy.selects(path)?;
     Ok(record.filter(|_| !missed))
@@ -6783,10 +6828,14 @@ fn prepare_initial_batch(
                 .observe_paths(verified.into_changes().paths().cloned())?;
         }
     }
-    // A file rewritten under one of the captures keeps the bytes the batch read. It is
-    // observed like a file that moved again, so the batch publishes behind it.
+    // Publish the other files. The next observation can put a resting file back.
     let pending = preparation.pending_paths()?;
     if !pending.is_empty() {
+        let mut omitted = PathChanges::default();
+        for path in &pending {
+            omitted.omit_rewritten(path.clone());
+        }
+        index = index.rebuilt_cancellable(&omitted, &cancelled)?;
         batch.validation.observe_paths(pending)?;
     }
     let mut candidate = preparation_publication(
@@ -7325,6 +7374,7 @@ fn publish_preparation(
     };
     drop(state);
     drop(pending);
+    answer.warn_rewritten(&previous);
     if answer.epoch < observed_epoch {
         validation.record_superseded(observed_epoch);
     }
@@ -8383,7 +8433,7 @@ pub(crate) fn publish_rebuild_after(
             engines.owe_publication(&previous, &publishing, change_set);
         }
         if let Some(handoff) = lexical {
-            handoff.hand_over(publishing);
+            handoff.hand_over(Arc::clone(&publishing));
         }
     }
     drop(state);
@@ -8391,6 +8441,7 @@ pub(crate) fn publish_rebuild_after(
     if !published {
         return RebuildOutcome::Superseded;
     }
+    publishing.warn_rewritten(&previous);
     if published_epoch < observed_epoch {
         validation.record_superseded(observed_epoch);
     }
@@ -14228,9 +14279,20 @@ pub(crate) mod tests {
         );
         let batch = complete_initial_batch(&context, initial);
         let cancellation = validation.cancellation.clone();
-        let prepared =
-            tokio::task::spawn_blocking(move || super::prepare_initial_batch(&cancellation, batch))
-                .await?;
+        let prepared = tokio::task::spawn_blocking(move || {
+            let (_recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+                .capture("warn")
+                .install()
+                .expect("warning recorder");
+            let result = super::prepare_initial_batch(&cancellation, batch);
+            assert!(drain.queued_records().iter().any(|record| {
+                record.operation() == "index.build"
+                    && record.fields().contains("moving.rs")
+                    && record.fields().contains("source.exclude")
+            }));
+            result
+        })
+        .await?;
         let outcome = prepared?.0;
         assert_eq!(
             rewrites.load(Ordering::SeqCst),
@@ -14248,8 +14310,12 @@ pub(crate) mod tests {
         );
         assert!(current.preparation.is_none(), "the batch is complete");
         assert_eq!(declarations_named(&current, "Beacon")?, 1);
+        let path = rift_core::ProjectPath::new("moving.rs")?;
+        let warning = current.reads.file_warning(&path).ok_or("moving source")?;
+        assert!(warning.reason().contains("source.exclude"));
+        assert_eq!(declarations_named(&current, "moving")?, 0);
 
-        validation.observe_paths([rift_core::ProjectPath::new("moving.rs")?])?;
+        validation.observe_paths([path])?;
         let cold = published_facts(stable_candidate(root, 0)?.as_ref())?;
         let watcher = super::unwatched(root, &validation)?;
         let supervisor = tokio::spawn(super::run_index_supervisor(watcher, invalidations, context));

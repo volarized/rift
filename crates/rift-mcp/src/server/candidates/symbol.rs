@@ -902,7 +902,7 @@ fn candidate_read(
         context: None,
         revision: served,
         symbols,
-        warnings: Vec::new(),
+        warnings: reads.moving_sources(),
     })
 }
 

@@ -86,7 +86,7 @@ error_namespace! {
 
     workspace_changed_during_capture {
         message = "source file changed while its bytes were captured",
-        action = "retry workspace indexing",
+        action = "retry workspace indexing or add the file to `source.exclude` in `rift.toml` if it keeps changing",
         fields = {
             path: optional(path),
             source: optional(source),

@@ -487,11 +487,22 @@ enum ReadWait {
     /// Changed source waits for publication, or for an index capture superseded after
     /// the read's last capture began.
     Rebuild {
+        /// A later event can leave the requested publication behind the watcher.
+        requested_epoch: u64,
         /// The latest superseded epoch recorded before that capture began.
         superseded_seen: u64,
     },
     /// Changed configuration waits for acceptance and publication.
     Configuration,
+}
+
+impl ReadWait {
+    const fn rebuild(superseded_seen: u64, requested_epoch: u64) -> Self {
+        Self::Rebuild {
+            superseded_seen,
+            requested_epoch,
+        }
+    }
 }
 
 /// One read's previous request-time capture, and the rebuild it asked for.
@@ -1300,6 +1311,9 @@ const WALK_CAPTURE_RESERVE_FACTOR: u32 = 2;
 /// tree: every such wait the read makes ends at the same instant, set when the first one
 /// begins.
 struct FreshnessWait {
+    /// Keep the last moving files while this same read waits for search rows.
+    rewritten: Option<Box<TreeCapture>>,
+    moving_file: Option<String>,
     deadline: RequestDeadline,
     end: Option<FreshnessEnd>,
 }
@@ -1328,7 +1342,41 @@ impl FreshnessWait {
     const fn within(deadline: RequestDeadline) -> Self {
         Self {
             deadline,
+            moving_file: None,
+            rewritten: None,
             end: None,
+        }
+    }
+
+    /// Rechecking the same read after a search store update must not start
+    /// another rebuild for a file still changing since its omission.
+    fn track_rewrites(
+        &mut self,
+        current: &PublishedWorkspace,
+        capture: &mut ReconciliationCapture,
+        previous: Option<&PreviousCapture>,
+    ) {
+        if let Some(previous) = previous
+            && current.epoch >= previous.requested_epoch
+            && previous.configuration == capture.configuration
+        {
+            capture.tree.mark_rewritten_since(&previous.tree);
+        }
+        if let Some(earlier) = &self.rewritten {
+            capture.tree.mark_rewritten_since(earlier);
+        }
+        let rewritten = capture
+            .tree
+            .changes()
+            .rewritten()
+            .next()
+            .is_some()
+            .then(|| Box::new(capture.tree.clone()));
+        capture
+            .tree
+            .accept_omissions(current.reads.workspace_index());
+        if capture.tree.is_current() {
+            self.rewritten = rewritten;
         }
     }
 
@@ -3009,6 +3057,14 @@ impl RiftMcp {
             .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))
     }
 
+    fn moving_file(&self, error: &RiftError) -> Option<String> {
+        error.context().find_map(|(key, value)| {
+            let path = Path::new(&value);
+            let relative = path.strip_prefix(&self.root).unwrap_or(path);
+            (key == "path").then(|| relative.display().to_string())
+        })
+    }
+
     /// Runs `compare`, and again over the next publication when a file it reads moved after its
     /// publication was taken: at most [`INDEX_CAPTURE_ATTEMPTS_MAX`] times in all, within the one
     /// deadline of the request.
@@ -3024,15 +3080,16 @@ impl RiftMcp {
         Answer: std::future::Future<Output = Result<T, ToolFailure>>,
     {
         let deadline = self.request_deadline().await;
+        let mut moved = None;
         for attempt in 1..=INDEX_CAPTURE_ATTEMPTS_MAX {
             let answer = LIST_DEADLINE.scope(deadline, compare()).await;
-            let has_moved = matches!(
-                &answer,
-                Err(ToolFailure::Registered(failure, _)) if files_moved(failure.registered())
-            );
-            if !has_moved {
+            let Err(ToolFailure::Registered(failure, _)) = &answer else {
+                return answer;
+            };
+            if !files_moved(failure.registered()) {
                 return answer;
             }
+            moved = self.moving_file(failure.registered());
             rift_tracing::debug!(
                 component = "change",
                 operation = "change.compare",
@@ -3046,7 +3103,10 @@ impl RiftMcp {
         }
         errors::server::read_unavailable()
             .operation("comparison")
-            .detail("files it reads moved each time it ran; resend the request once they rest")
+            .detail(moved.map_or_else(
+                || "Files kept changing during the comparison. Retry once they stop changing.".to_owned(),
+                |path| format!("{path} kept changing during the comparison. Retry once it stops changing or add it to `source.exclude` in `rift.toml`."),
+            ))
             .error()
             .mcp()
             .tool_failure(wire::ErrorPhase::Read)
@@ -3631,8 +3691,17 @@ impl RiftMcp {
             // Outside a query there is nothing to note it in.
             let _ = TREE_NOTES.try_with(|notes| notes.failed.store(true, Ordering::Relaxed));
         })?;
+        // The answer already names the files left out of this publication. A later
+        // write to one of them changes none of the files the answer read.
         Ok(captured.is_some_and(|(tree, configuration)| {
-            tree.is_current() && configuration == published.configuration.file_state
+            configuration == published.configuration.file_state
+                && tree.changes().iter().all(|(path, change)| {
+                    change != PathChange::Removed
+                        && matches!(
+                            published.reads.file_warning(path),
+                            Some(rift_index::WorkspaceIndexWarning::Rewritten(_))
+                        )
+                })
         }))
     }
 
@@ -4500,7 +4569,7 @@ impl RiftMcp {
     async fn prepared_workspace(
         &self,
         phase: wire::ErrorPhase,
-        deadline: RequestDeadline,
+        freshness: &mut FreshnessWait,
         read: StoreRead,
     ) -> Result<ResolvedWorkspace, ToolFailure> {
         let progress = (read == StoreRead::History)
@@ -4510,7 +4579,6 @@ impl RiftMcp {
         let _awaited = (read == StoreRead::History)
             .then(|| self.history.as_ref().map(HistoryLane::awaited))
             .flatten();
-        let mut freshness = FreshnessWait::within(deadline);
         let compared_later = compared_later(read);
         let mut matched: Option<MatchedTree> = None;
         loop {
@@ -4522,7 +4590,7 @@ impl RiftMcp {
             if !self.preparation_runs().await {
                 let resolved = match self.unmoved_since(matched.as_ref()).await {
                     Some(resolved) => resolved,
-                    None => self.reconcile_workspace(phase, &mut freshness).await?,
+                    None => self.reconcile_workspace(phase, freshness).await?,
                 };
                 if resolved.published.preparation.is_none() && resolved.stale.is_none() {
                     if self.stores_ready(&resolved.published, read).await {
@@ -4659,15 +4727,20 @@ impl RiftMcp {
         // Held until the read answers: a rebuild registered meanwhile is asked for too.
         let _waiting = self.lanes.gate.request_waiting(&self.root);
         self.supervise().await;
+        let mut freshness = FreshnessWait::within(deadline);
         // The preparation wait is large; boxing it keeps every caller's future small.
         match tokio::time::timeout_at(
             deadline.at(),
-            Box::pin(self.prepared_workspace(phase, deadline, read)),
+            Box::pin(self.prepared_workspace(phase, &mut freshness, read)),
         )
         .await
         {
             Ok(result) => result,
-            Err(_elapsed) => Err(self.readiness_failure(phase, deadline).await),
+            Err(_elapsed) => Err(self
+                .readiness_error_for(deadline, freshness.moving_file.as_deref())
+                .await
+                .mcp()
+                .tool_failure(phase)),
         }
     }
 
@@ -4683,8 +4756,22 @@ impl RiftMcp {
     }
 
     async fn readiness_error(&self, deadline: RequestDeadline) -> RiftError {
+        self.readiness_error_for(deadline, None).await
+    }
+
+    async fn readiness_error_for(
+        &self,
+        deadline: RequestDeadline,
+        moving: Option<&str>,
+    ) -> RiftError {
         tokio::time::sleep_until(deadline.at()).await;
-        let detail = self.readiness_stall(deadline.waited()).await;
+        let detail = match moving {
+            Some(path) => format!(
+                "{path} kept changing for {}ms. Retry once it stops changing or add it to `source.exclude` in `rift.toml`.",
+                deadline.waited().as_millis()
+            ),
+            None => self.readiness_stall(deadline.waited()).await,
+        };
         rift_tracing::warn!(
             component = "index",
             operation = "index.readiness",
@@ -4713,6 +4800,16 @@ impl RiftMcp {
                  the request once it ends"
             );
         }
+        let current = Arc::clone(&read_published(&self.published).await.current);
+        if let Some(warning) = current
+            .reads
+            .workspace_index()
+            .warnings()
+            .iter()
+            .find(|warning| matches!(warning, rift_index::WorkspaceIndexWarning::Rewritten(_)))
+        {
+            return format!("{} The request waited {waited_ms}ms.", warning.reason());
+        }
         let status = self.index_status().await;
         let progress = status.progress_text(|count| count.to_string());
         if status.indexing {
@@ -4737,11 +4834,7 @@ impl RiftMcp {
             }
         }
         let observed = self.validation.observed_epoch();
-        let published = {
-            let state = read_published(&self.published).await;
-            let (current, _failure) = state.snapshot();
-            current.epoch
-        };
+        let published = current.epoch;
         if published == observed {
             return format!(
                 "{progress}; the index settled at epoch {published}, but workspace validation did not finish \
@@ -4928,11 +5021,12 @@ impl RiftMcp {
         while attempts < INDEX_CAPTURE_ATTEMPTS_MAX {
             let compared =
                 self.compared_publication(phase, wait, spent.as_ref(), freshness, attempts);
-            let Some((current, rebuild_failure, capture)) = compared.await? else {
+            let Some((current, rebuild_failure, mut capture)) = compared.await? else {
                 return finish_reconciliation(wait, spent, phase);
             };
             let superseded_seen = capture.superseded_seen;
             let configuration_matches = current.configuration.file_state == capture.configuration;
+            freshness.track_rewrites(&current, &mut capture, previous.as_ref());
             if capture.tree.is_current()
                 && configuration_matches
                 && !self.project_environment_moved(&current, phase).await?
@@ -4954,17 +5048,17 @@ impl RiftMcp {
                     capture.capture_elapsed,
                 );
             }
-            let owed_publication = previous.as_ref().is_some_and(|previous| {
+            let owed_publication = previous.as_ref().filter(|previous| {
                 previous.awaits_publication(&current, &capture.tree, &capture.configuration)
             });
-            if configuration_matches && owed_publication {
+            if configuration_matches && let Some(owed) = owed_publication {
                 rift_tracing::debug!(
                     component = "index",
                     operation = "index.reconcile",
                     attempts,
                     "request capture still awaits publication"
                 );
-                wait = ReadWait::Rebuild { superseded_seen };
+                wait = ReadWait::rebuild(superseded_seen, owed.requested_epoch);
                 continue;
             }
             let moved_since_previous = previous
@@ -4976,6 +5070,7 @@ impl RiftMcp {
                 .request_rebuild(&current, captured, phase, attempts)
                 .await?;
             if configuration_matches
+                && changes.rewritten().next().is_none()
                 && let Some(previous) = moved_since_previous
                 && let Some(epoch) = self
                     .validation
@@ -4995,7 +5090,7 @@ impl RiftMcp {
                 );
             }
             wait = if configuration_matches {
-                ReadWait::Rebuild { superseded_seen }
+                ReadWait::rebuild(superseded_seen, requested_epoch)
             } else {
                 ReadWait::Configuration
             };
@@ -5121,10 +5216,12 @@ impl RiftMcp {
                     error = %failure.registered(),
                     "request capture waits for files that move"
                 );
+                freshness.moving_file = self.moving_file(failure.registered());
                 tokio::time::sleep(INDEX_DEBOUNCE).await;
                 wait = ReadWait::Capture;
                 continue;
             }
+            freshness.moving_file = None;
             if let Some(capture) = captured? {
                 return Ok(Some((current, rebuild_failure, capture)));
             }
@@ -5132,7 +5229,7 @@ impl RiftMcp {
                 return failure.error.as_ref().mcp().tool_failure(phase).fail();
             }
             refused.insert(current.epoch);
-            wait = ReadWait::Rebuild { superseded_seen };
+            wait = ReadWait::rebuild(superseded_seen, current.epoch.saturating_add(1));
         }
         build_paths_moved().mcp().tool_failure(phase).fail()
     }
@@ -5285,7 +5382,7 @@ impl RiftMcp {
     ) -> Result<bool, ToolFailure> {
         let added_or_removed: BTreeSet<rift_core::ProjectPath> = changes
             .iter()
-            .filter(|(_, change)| !matches!(change, PathChange::Modified))
+            .filter(|(_, change)| matches!(change, PathChange::Added | PathChange::Removed))
             .map(|(path, _)| path.clone())
             .collect();
         if added_or_removed.is_empty() {
@@ -5541,10 +5638,16 @@ impl RiftMcp {
             }
             let capture = match wait {
                 ReadWait::Capture => true,
-                ReadWait::Rebuild { superseded_seen } => self
-                    .validation
-                    .superseded_after(current.epoch.max(superseded_seen))
-                    .is_some(),
+                ReadWait::Rebuild {
+                    superseded_seen,
+                    requested_epoch,
+                } => {
+                    current.epoch >= requested_epoch
+                        || self
+                            .validation
+                            .superseded_after(current.epoch.max(superseded_seen))
+                            .is_some()
+                }
                 ReadWait::Configuration => false,
             };
             if capture {
@@ -11838,51 +11941,152 @@ done
         );
     }
 
-    /// A `symbols` read waits for the current publication within its deadline.
+    const EDIT_READ_MAX: Duration = Duration::from_millis(1500);
+
+    fn assert_moving_warning<'a>(
+        response: &'a rmcp::model::CallToolResponse,
+        path: &str,
+    ) -> &'a serde_json::Value {
+        let rmcp::model::CallToolResponse::Complete(answer) = response else {
+            panic!("complete answer")
+        };
+        let structured = answer
+            .structured_content
+            .as_ref()
+            .expect("structured answer");
+        let text = &answer.content[0].as_text().expect("text answer").text;
+        for detail in [
+            text.as_str(),
+            structured["warnings"][0]["detail"]
+                .as_str()
+                .expect("warning"),
+        ] {
+            assert!(
+                detail.contains(path) && detail.contains("source.exclude"),
+                "{detail}"
+            );
+        }
+        structured
+    }
+
     #[tokio::test]
-    async fn a_symbols_read_whose_tree_keeps_moving_fails_with_progress() -> TestResult {
+    async fn a_symbols_read_whose_tree_keeps_moving_names_the_omitted_file() -> TestResult {
+        use rmcp::handler::server::tool::IntoCallToolResult as _;
         let (directory, server, id) = canonical_fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
-        let params = serde_json::from_value::<rift_protocol::mcp_symbol::SymbolsParams>(
-            symbol_request(&id)?,
-        )?
-        .request(None)?;
+        let params = serde_json::from_value(symbol_request(&id)?)?;
+        let answer = tokio::time::timeout(
+            EDIT_READ_MAX,
+            server.symbols(Parameters(params), rmcp::model::Extensions::new()),
+        )
+        .await??
+        .into_call_tool_result()?;
+        let structured = assert_moving_warning(&answer, "lib.rs");
+        assert_eq!(structured["symbols"][0]["sources"], json!([]));
 
-        let result = tokio::time::timeout(RECONCILED_READ_MAX, server.read_symbols(params))
-            .await
-            .map_err(|_| "an unsettled symbols read must exhaust the readiness deadline")?;
-        let Err(crate::output::ToolFailure::Registered(failure, _)) = result else {
-            return Err("an unsettled symbols read must return a typed readiness failure".into());
-        };
+        let mut empty: rift_protocol::mcp_symbol::SymbolsResult =
+            serde_json::from_value(structured.clone())?;
+        empty.symbols.clear();
+        let response = super::Json(empty).into_call_tool_result()?;
         assert_eq!(
-            failure.registered().slug(),
-            errors::server::read_unavailable::SLUG
+            assert_moving_warning(&response, "lib.rs")["symbols"],
+            json!([])
         );
-        let progress = server
-            .index_status()
-            .await
-            .progress_text(|count| count.to_string());
-        assert!(failure.to_string().contains(&progress), "{failure:?}");
         Ok(())
     }
 
     #[tokio::test]
-    async fn a_search_whose_tree_keeps_moving_fails_with_progress() -> TestResult {
+    async fn a_search_whose_tree_keeps_moving_names_the_omitted_file() -> TestResult {
         let (directory, server) = fixture().await?;
         capture_a_tree_that_keeps_moving(&server, directory.path());
+        let answer = tokio::time::timeout(EDIT_READ_MAX, run_search(&server, "beacon")).await??;
+        let warnings = serde_json::to_string(&answer.warnings)?;
+        assert!(
+            warnings.contains("lib.rs") && warnings.contains("source.exclude"),
+            "{warnings}"
+        );
+        Ok(())
+    }
 
-        let error = tokio::time::timeout(RECONCILED_READ_MAX, run_search(&server, "beacon"))
-            .await
-            .map_err(|_| "a moving tree must exhaust the readiness deadline")?
-            .expect_err("an unsettled publication must fail");
-        let progress = server
-            .index_status()
-            .await
-            .progress_text(|count| count.to_string());
-        assert!(error.message.contains(&progress), "{error:?}");
+    /// The next capture always meets another write, even on a fast filesystem.
+    fn keep_writing(path: &std::path::Path) {
+        let written = path.to_owned();
+        rift_index::on_capture_read(
+            path,
+            Box::new(move || {
+                use std::io::Write as _;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&written)
+                    .expect("log")
+                    .write_all(b"next\n")
+                    .expect("append");
+                keep_writing(&written);
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steady_writer_leaves_symbols_sources_and_change_available() -> TestResult {
+        use rmcp::handler::server::tool::IntoCallToolResult as _;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        rift_history::fixture::init(root);
+        fs::write(root.join("lib.rs"), "pub fn beacon() {}\n")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='beacon'\nversion='1.0.0'\n[lib]\npath='lib.rs'\n",
+        )?;
+        super::hermetic_workspace(root, "")?;
+        rift_history::fixture::commit_all(root, "add source");
+        let server = RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?;
+        let id = super::declared_fqdn(&current_publication(&server).await.reads, "beacon")?;
+        let log = root.join("run.log");
+        fs::write(&log, "started\n")?;
+        keep_writing(&log);
+        let saved = "pub fn beacon() -> u32 { 42 }\n";
+        fs::write(root.join("lib.rs"), saved)?;
+        let params = serde_json::from_value(symbol_request(&id)?)?;
+        let answer = tokio::time::timeout(
+            EDIT_READ_MAX,
+            server.symbols(Parameters(params), rmcp::model::Extensions::new()),
+        )
+        .await??
+        .into_call_tool_result()?;
+        let structured = assert_moving_warning(&answer, "run.log");
+        let source = &structured["symbols"][0]["sources"][0];
+        assert!(
+            source["preview"]
+                .as_str()
+                .is_some_and(|text| text.contains("u32")),
+            "{source}"
+        );
+        let params = serde_json::from_value(json!({"source": source["source"]}))?;
+        let sources =
+            tokio::time::timeout(EDIT_READ_MAX, server.sources(Parameters(params))).await??;
+        assert!(serde_json::to_string(&sources.0)?.contains("42"));
+        let params = serde_json::from_value(json!({"from": {"revision": "HEAD"}, "to": {}}))?;
+        let changed = tokio::time::timeout(EDIT_READ_MAX, server.compared_states(params)).await??;
+        assert!(!changed.changes.is_empty());
+        let result = rift_protocol::change::ChangeToolResult::from(changed);
+        assert_moving_warning(&super::Json(result).into_call_tool_result()?, "run.log");
+        rift_index::on_capture_read(&log, Box::new(|| {}));
+        fs::write(&log, "finished\n")?;
+        let params = serde_json::from_value(symbol_request(&id)?)?;
+        tokio::time::timeout(
+            EDIT_READ_MAX,
+            server.symbols(Parameters(params), rmcp::model::Extensions::new()),
+        )
+        .await??;
+        let current = current_publication(&server).await;
         assert_eq!(
-            error.data.ok_or("typed readiness failure")?["code"],
-            json!("temporarily_unavailable")
+            current
+                .reads
+                .workspace_index()
+                .text_file(&CoreProjectPath::new("run.log")?)
+                .ok_or("resting log")?
+                .content(),
+            "finished\n"
         );
         Ok(())
     }
@@ -12019,7 +12223,10 @@ done
         let attempts = comparisons.load(Ordering::SeqCst);
         assert_eq!(attempts, super::INDEX_CAPTURE_ATTEMPTS_MAX);
         let refusal = format!("{refusal:?}");
-        assert!(refusal.contains("moved each time it ran"), "{refusal}");
+        assert!(
+            refusal.contains("lib.rs") && refusal.contains("source.exclude"),
+            "{refusal}"
+        );
         Ok(())
     }
 
@@ -12043,6 +12250,10 @@ done
             .expect_err("no capture succeeds");
         assert!(captures.load(Ordering::SeqCst) > super::INDEX_CAPTURE_ATTEMPTS_MAX);
         assert!(refusal.message.contains("1000ms"), "{refusal:?}");
+        assert!(
+            refusal.message.contains("lib.rs") && refusal.message.contains("source.exclude"),
+            "{refusal:?}"
+        );
         Ok(())
     }
 

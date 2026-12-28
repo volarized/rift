@@ -394,7 +394,7 @@ fn watched_change(change: PathChange) -> FileChangeType {
     match change {
         PathChange::Added => FileChangeType::CREATED,
         PathChange::Modified => FileChangeType::CHANGED,
-        PathChange::Removed => FileChangeType::DELETED,
+        PathChange::Removed | PathChange::Rewritten => FileChangeType::DELETED,
     }
 }
 

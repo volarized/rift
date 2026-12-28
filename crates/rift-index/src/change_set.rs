@@ -40,11 +40,13 @@ pub enum PathChange {
     /// The publication holds a file at this path and the filesystem no longer does,
     /// or the workspace's policy no longer includes it.
     Removed,
+    /// The file kept changing during capture. Remove its old entries and name it.
+    Rewritten,
 }
 
 /// The observed paths one rebuild replaces, each classified exactly once.
 ///
-/// Keying by path is what keeps the three classes disjoint: a path the resolution saw
+/// Keying by path is what keeps the classes disjoint: a path the resolution saw
 /// twice keeps its first classification rather than landing in two sets whose readers
 /// would then disagree about what to reparse.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,7 +83,7 @@ impl PathChanges {
 
     /// Every classified path, whose previous entries the rebuild replaces outright.
     ///
-    /// All three classes belong here, added paths included. A rebuild that named a path
+    /// All classes belong here, added paths included. A rebuild that named a path
     /// writes what it read there and nothing else, so a store that already holds entries
     /// under that path - because a superseded rebuild for the same tree reached it first -
     /// is replaced rather than added to. That is what makes one change set's write
@@ -153,6 +155,18 @@ impl PathChanges {
             }
         }
         changes
+    }
+
+    /// Leaves the file out of this rebuild even if a later stat matched the old record.
+    pub fn omit_rewritten(&mut self, path: ProjectPath) {
+        if self.get(&path) != Some(PathChange::Removed) {
+            self.0.insert(path, PathChange::Rewritten);
+        }
+    }
+
+    /// Files that changed during capture.
+    pub fn rewritten(&self) -> impl Iterator<Item = &ProjectPath> {
+        self.paths_where(|change| change == PathChange::Rewritten)
     }
 
     /// Keeps only the classifications `keep` accepts.
