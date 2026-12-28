@@ -142,27 +142,15 @@ impl SelectedEdges {
         answers: Vec<SymbolEdgesResult>,
         params: &EdgesRequest,
     ) {
-        for mut answer in answers {
-            // The release answers under the address that defines the candidate, which can
-            // differ from the address asked.
-            if let Some((index, _, id)) =
-                group.members.iter().find(|(_, _, id)| id == answer.fqdn())
-            {
-                let asked = &params.fqdn.as_slice()[*index];
-                answer.fqdn.clone_from(asked);
-                for edge in answer
-                    .candidates
-                    .iter_mut()
-                    .flat_map(|candidate| &mut candidate.edges)
-                    .filter(|edge| &edge.to == id)
-                {
-                    edge.to.clone_from(asked);
-                    // A recursive call leaves the symbol it reaches.
-                    if edge.from_symbol.as_ref() == Some(id) {
-                        edge.from_symbol = Some(asked.clone());
-                    }
-                }
-                self.symbols[*index] = answer;
+        for answer in answers {
+            let asked = group
+                .members
+                .iter()
+                .filter(|(_, _, id)| id == answer.fqdn())
+                .map(|(index, ..)| *index)
+                .collect::<BTreeSet<_>>();
+            for index in asked {
+                self.symbols[index] = answer_as(answer.clone(), &params.fqdn.as_slice()[index]);
             }
         }
     }
@@ -180,6 +168,25 @@ impl SelectedEdges {
         }
         Ok(result)
     }
+}
+
+/// `answer` under the address `asked`. The release answers under the address that defines the
+/// candidate, which can differ, and which several asked addresses can share.
+fn answer_as(mut answer: SymbolEdgesResult, asked: &SymbolAddress) -> SymbolEdgesResult {
+    let defined = std::mem::replace(&mut answer.fqdn, asked.clone());
+    for edge in answer
+        .candidates
+        .iter_mut()
+        .flat_map(|candidate| &mut candidate.edges)
+        .filter(|edge| edge.to == defined)
+    {
+        edge.to.clone_from(asked);
+        // A recursive call leaves the symbol it reaches.
+        if edge.from_symbol.as_ref() == Some(&defined) {
+            edge.from_symbol = Some(asked.clone());
+        }
+    }
+    answer
 }
 
 fn pin_request(resolved: &ResolvedWorkspace, params: &mut EdgesRequest) -> Result<(), RiftError> {
@@ -402,15 +409,18 @@ fn invalid() -> RiftError {
 mod tests {
     use super::*;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    /// The release answers for the address that defines `walk`, whose body calls itself and
-    /// which `other` calls.
-    #[test]
-    fn a_recursive_call_leaves_and_reaches_the_address_asked() -> TestResult {
-        const ASKED: &str = "rift://symbol/rust/std/fs#walk";
-        const DEFINED: &str = "rift://symbol/rust/core/fs#walk";
-        const OTHER: &str = "rift://symbol/rust/core/fs#other";
+    const ASKED: &str = "rift://symbol/rust/std/fs#walk";
+    const DEFINED: &str = "rift://symbol/rust/core/fs#walk";
+    const OTHER: &str = "rift://symbol/rust/core/fs#other";
+
+    /// The source and target of each edge.
+    type Ends = Vec<(Option<String>, String)>;
+
+    /// The ends that each of the addresses `asked` gets. The release answers for the address
+    /// that defines `walk`, whose body calls itself and which `other` calls.
+    fn ends_of_walk(asked: &[&str]) -> TestResult<Vec<Ends>> {
         let source = |range: &str| {
             format!(
                 "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=core/src/fs.rs#{range}"
@@ -432,27 +442,53 @@ mod tests {
             }],
             "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
         }))?;
-        let params: EdgesRequest = serde_json::from_value(serde_json::json!({ "fqdn": ASKED }))?;
+        let params: EdgesRequest = serde_json::from_value(serde_json::json!({ "fqdn": asked }))?;
         let revision: Revision = serde_json::from_value("pkg:stdlib/rust@1.98.1".into())?;
+        let defined = SymbolAddress::parse(DEFINED)?;
+        let mut unread = answer.clone();
+        unread.candidates[0].edges.clear();
         let mut selected = SelectedEdges {
             revision: revision.clone(),
-            symbols: vec![answer.clone()],
+            symbols: vec![unread; asked.len()],
             groups: BTreeMap::new(),
         };
         let group = ReleaseGroup {
             revision,
-            members: vec![(0, 0, SymbolAddress::parse(DEFINED)?)],
+            members: (0..asked.len())
+                .map(|index| (index, 0, defined.clone()))
+                .collect(),
         };
         selected.apply(&group, vec![answer], &params);
-        let ends = selected.symbols[0].candidates[0]
-            .edges
-            .iter()
-            .map(|edge| {
-                let from = edge.from_symbol.as_ref().map(SymbolAddress::as_str);
-                (from, edge.to.as_str())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(ends, [(Some(ASKED), ASKED), (Some(OTHER), ASKED)]);
+        let ends = |symbol: &SymbolEdgesResult| {
+            let edges = symbol.candidates[0].edges.iter();
+            edges
+                .map(|edge| {
+                    let from = edge.from_symbol.as_ref().map(ToString::to_string);
+                    (from, edge.to.to_string())
+                })
+                .collect()
+        };
+        Ok(selected.symbols.iter().map(ends).collect())
+    }
+
+    fn called_as(address: &str) -> Ends {
+        [address, OTHER]
+            .map(|from| (Some(from.to_owned()), address.to_owned()))
+            .to_vec()
+    }
+
+    #[test]
+    fn a_recursive_call_leaves_and_reaches_the_address_asked() -> TestResult {
+        assert_eq!(ends_of_walk(&[ASKED])?, [called_as(ASKED)]);
+        Ok(())
+    }
+
+    #[test]
+    fn every_address_of_one_declaration_gets_its_edges() -> TestResult {
+        assert_eq!(
+            ends_of_walk(&[ASKED, DEFINED])?,
+            [called_as(ASKED), called_as(DEFINED)]
+        );
         Ok(())
     }
 }
