@@ -38,7 +38,8 @@ pub(super) enum ConfigCommand {
     Set {
         /// Dotted property path, such as telemetry.disabled or languages.python.lsp.embedded.
         property: String,
-        /// The value: taken as written for a string property, otherwise parsed as a TOML value.
+        /// The value: taken as written where the property takes a string, unless it starts a list
+        /// or a table the property also takes; otherwise parsed as a TOML value.
         #[arg(allow_hyphen_values = true)]
         value: String,
         /// Write ~/.rift/config.toml; its telemetry properties apply to every project.
