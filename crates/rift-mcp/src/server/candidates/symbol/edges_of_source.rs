@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::future::BoxFuture;
-use futures_util::{StreamExt as _, stream};
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use rift_protocol::identity::{SourceAddress, SourceNamespace, SourceTarget, SymbolAddress};
 use rift_protocol::mcp_edges::{CandidateEdge, EdgesRequest, EdgesResult};
 use rift_protocol::mcp_symbol::{
@@ -12,10 +12,11 @@ use rift_protocol::mcp_symbol::{
 };
 use rift_protocol::symbol_read::{SYMBOL_FQDNS_MAX, SYMBOL_MAX_RESULTS, SymbolCandidatesParams};
 
-use super::super::RiftMcp;
+use super::super::{RiftMcp, ToolFailure};
 use super::edge_answer::PlacedFirst;
 use crate::blocking::completing_answer;
 use crate::output::Json;
+use crate::server::RequestDeadline;
 
 /// The edges one direction shows; `edges` reads the rest.
 const EDGES_PER_DIRECTION: usize = 5;
@@ -37,13 +38,17 @@ impl RiftMcp {
     /// Replaces the edges of each source of the project in `result` with those the publication
     /// of the answer knows without a language engine, and logs why. The text, and the edges of
     /// library sources, hold nothing an engine said and stay.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of [`Self::attach_source_edges`].
     pub(in crate::server) async fn leave_engines_out(
         &self,
         result: &mut SymbolsResult,
         params: &SymbolsParams,
         request: &SymbolsRequest,
         moved: crate::server::MovedTree,
-    ) {
+    ) -> Result<(), ToolFailure> {
         rift_tracing::warn!(
             component = "mcp",
             operation = "symbols",
@@ -57,28 +62,32 @@ impl RiftMcp {
                 moved.deadline,
                 crate::server::ANSWER_READS.scope(reads, edges),
             )
-            .await;
+            .await
     }
 
     /// Adds the nearest edges to each local source of `result`, when `params` includes them;
     /// an answer that leaves the language engines out reads the sources of the project alone.
-    /// A source whose edges cannot be read keeps none, and the server log names it. A local source
-    /// in a language for which no edges are made keeps none as well: nothing is read for it, and
-    /// one line of the log names these languages. The reads wait for their workers as
+    /// A local source in a language for which no edges are made keeps none: nothing is read for
+    /// it, and one line of the log names these languages. The reads wait for their workers as
     /// [`completing_answer`] says.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure of a read in the project: an answer without these edges would
+    /// read as one of symbols that have none.
     pub(in crate::server) async fn attach_source_edges(
         &self,
         result: &mut SymbolsResult,
         params: &SymbolsParams,
         request: &SymbolsRequest,
-    ) {
+    ) -> Result<(), ToolFailure> {
         if !params.includes(SymbolInclude::Edges) || !request.context.is_local() {
-            return;
+            return Ok(());
         }
         let edges = self.under_one_deadline(Box::pin(async {
             let deadline = self.request_deadline().await;
-            let mut first = None::<BoxFuture<'_, ()>>;
-            let mut others = Vec::<BoxFuture<'_, ()>>::new();
+            let mut first = None::<BoxFuture<'_, Result<(), ToolFailure>>>;
+            let mut others = Vec::<BoxFuture<'_, Result<(), ToolFailure>>>::new();
             let mut without_edges = BTreeSet::new();
             for entry in &mut result.symbols {
                 for source in &mut entry.sources {
@@ -111,31 +120,35 @@ impl RiftMcp {
             // The first read of a local source can build what the others share, while they would
             // only hold workers and wait for it.
             if let Some(first) = first {
-                first.await;
+                first.await?;
             }
             // One worker of the lane stays free for the reads of other answers.
             let workers = self.lanes.read.rayon_pool.current_num_threads();
             let at_a_time = workers.saturating_sub(1).clamp(1, SOURCES_AT_A_TIME_MAX);
             stream::iter(others)
                 .buffer_unordered(at_a_time)
-                .collect::<()>()
-                .await;
+                .try_collect::<()>()
+                .await
         }));
-        completing_answer(edges).await;
+        completing_answer(edges).await
     }
 
-    /// Reads the edges of `source`, a source of `symbol`, into it. When they cannot be read, it
-    /// keeps none, and the server log names it.
+    /// Reads the edges of `source`, a source of `symbol`, into it. A source for which analysis
+    /// published no edges keeps none. The server log names each source whose read failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of a read in the project.
     async fn attach_edges(
         &self,
         request: &SymbolsRequest,
         symbol: &SymbolAddress,
         source: &mut SymbolSourceEntry,
-        deadline: crate::server::RequestDeadline,
-    ) {
+        deadline: RequestDeadline,
+    ) -> Result<(), ToolFailure> {
         let read = self.edges_of_source(request, symbol, &source.source, deadline);
         source.edges = match read.await {
-            Ok(edges) => Some(edges),
+            Ok(edges) => edges,
             Err(error) => {
                 rift_tracing::warn!(
                     component = "mcp",
@@ -145,28 +158,32 @@ impl RiftMcp {
                     %error,
                     "the edges of a source could not be read"
                 );
+                if !is_collection_gap(&error) {
+                    return Err(error);
+                }
                 None
             }
         };
+        Ok(())
     }
 
     /// Every edge of `source`, counted, with the nearest ones of each direction. A standard
     /// library source whose edges the global index did not give keeps the uses of the project
     /// alone, has no outgoing direction, and the server log says why. A local source whose
     /// language engine failed or passed `deadline` keeps the edges the publication knows
-    /// without it, and the server log says why.
+    /// without it, and the server log says why. `None` for a library source of which the global
+    /// index gave no edges and which the project does not use.
     ///
     /// # Errors
     ///
-    /// Returns the failure of a read, and of the global index for a library source the project
-    /// does not use.
+    /// Returns the failure of a read in the project.
     async fn edges_of_source(
         &self,
         request: &SymbolsRequest,
         symbol: &SymbolAddress,
         source: &SourceAddress,
-        deadline: crate::server::RequestDeadline,
-    ) -> Result<SourceEdges, super::super::ToolFailure> {
+        deadline: RequestDeadline,
+    ) -> Result<Option<SourceEdges>, ToolFailure> {
         let mut incoming = BTreeMap::new();
         let mut outgoing = BTreeMap::new();
         let mut cursor: Option<String> = None;
@@ -238,31 +255,32 @@ impl RiftMcp {
         }
         let answered = index_failure.is_none();
         if let Some(error) = index_failure {
-            if incoming.is_empty() {
-                return Err(error);
-            }
             rift_tracing::warn!(
                 component = "mcp",
                 operation = "symbols",
                 symbol = %symbol,
                 source = %source,
+                uses = incoming.len(),
                 %error,
                 "the global index gave no edges of a library source; the uses of the project stay"
             );
+            if incoming.is_empty() {
+                return Ok(None);
+            }
         }
         let incoming = self
             .edge_group(request, source, incoming, library, deadline)
-            .await
+            .await?
             .0;
         let outgoing = if answered {
             let (group, _) = self
                 .edge_group(request, source, outgoing, library, deadline)
-                .await;
+                .await?;
             Some(group)
         } else {
             None
         };
-        Ok(SourceEdges { incoming, outgoing })
+        Ok(Some(SourceEdges { incoming, outgoing }))
     }
 
     /// Reads the edges of `source`: all at once for a source of the project, else the page
@@ -278,8 +296,8 @@ impl RiftMcp {
         &self,
         edges: EdgesRequest,
         source: &SourceAddress,
-        deadline: crate::server::RequestDeadline,
-    ) -> Result<Json<EdgesResult>, super::super::ToolFailure> {
+        deadline: RequestDeadline,
+    ) -> Result<Json<EdgesResult>, ToolFailure> {
         let current = super::reads_current_tree(edges.revision.as_ref(), source);
         let asks_engines = current && !crate::server::engines_left_out();
         let at_hand = super::reads_project_files(edges.revision.as_ref(), source);
@@ -315,14 +333,18 @@ impl RiftMcp {
     /// made; one for a library ends with `deadline`.
     /// The edges past that stay listed without a place. Also gives how many edges were
     /// looked up.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of a lookup in the files of the project.
     pub(super) async fn edge_group(
         &self,
         request: &SymbolsRequest,
         near: &SourceAddress,
         edges: BTreeMap<(String, SymbolAddress), Option<SourceAddress>>,
         library: bool,
-        deadline: crate::server::RequestDeadline,
-    ) -> (EdgeGroup, usize) {
+        deadline: RequestDeadline,
+    ) -> Result<(EdgeGroup, usize), ToolFailure> {
         let total = u64::try_from(edges.len()).unwrap_or(u64::MAX);
         let edges: Vec<_> = edges.into_iter().collect();
         let mut items = Vec::new();
@@ -375,7 +397,7 @@ impl RiftMcp {
                     BTreeMap::new()
                 } else {
                     let state = (request.revision.as_ref(), Some(near));
-                    self.local_sources_of(state, &asked).await
+                    self.local_sources_of(state, &asked).await?
                 };
                 for (((kind, symbol), _), (place, may_look)) in batch.iter().zip(held) {
                     let item = if let Some(place) = place {
@@ -420,7 +442,7 @@ impl RiftMcp {
             }
             items.extend(ordered.into_ordered().take(wanted));
         }
-        (EdgeGroup { total, items }, examined)
+        Ok((EdgeGroup { total, items }, examined))
     }
 
     /// The local sources of each of `symbols` (at most [`rift_protocol::symbol_read::SYMBOL_FQDNS_MAX`] distinct ones)
@@ -428,8 +450,13 @@ impl RiftMcp {
     /// They are those of the state of the files that a read of `source` at `revision` answers
     /// from: a commit or the staged files that the address of `source` names itself count as
     /// well. The files of a submodule are not looked up, and the server log says so. The read
-    /// waits for its workers as [`completing_answer`] says. When it fails, no symbol has a
-    /// place, and the server log says why.
+    /// waits for its workers as [`completing_answer`] says. No symbol has a place when analysis
+    /// published no usable declarations of them, and the server log says so.
+    ///
+    /// # Errors
+    ///
+    /// Returns any other failure of the read: a symbol without a place reads as one that has no
+    /// file.
     pub(in crate::server) async fn local_sources_of(
         &self,
         (revision, source): (
@@ -437,7 +464,7 @@ impl RiftMcp {
             Option<&SourceAddress>,
         ),
         symbols: &[SymbolAddress],
-    ) -> BTreeMap<SymbolAddress, Vec<PlacedSource>> {
+    ) -> Result<BTreeMap<SymbolAddress, Vec<PlacedSource>>, ToolFailure> {
         let named = super::git_state(source, None);
         if named
             .as_ref()
@@ -449,28 +476,31 @@ impl RiftMcp {
                 symbols = symbols.len(),
                 "the places of the symbols that edges in a submodule reach are left out"
             );
-            return BTreeMap::new();
+            return Ok(BTreeMap::new());
         }
         let revision = if named.is_some() {
             Some(rift_protocol::revision::Revision::staged())
         } else if let Some(revision) = revision {
             Some(revision.clone())
         } else {
-            // The read of the edges has refused an address whose revision is invalid.
-            match super::source_revision(source) {
-                Ok(revision) => revision,
-                Err(_invalid) => return BTreeMap::new(),
-            }
+            super::source_revision(source).map_err(super::super::read_failure)?
         };
-        let Ok(lookup) = serde_json::from_value::<SymbolsRequest>(serde_json::json!({
+        let lookup = serde_json::from_value::<SymbolsRequest>(serde_json::json!({
             "fqdn": symbols,
             "revision": revision,
             "max_results": SYMBOL_MAX_RESULTS,
-        })) else {
-            return BTreeMap::new();
-        };
-        let reads = match completing_answer(Box::pin(self.read_held_symbols(lookup))).await {
-            Ok(Json(reads)) => reads,
+        }))
+        .map_err(|error| {
+            super::super::read_failure(
+                rift_error::errors::server::read_invalid()
+                    .field("symbol")
+                    .violation(error.to_string())
+                    .error(),
+            )
+        })?;
+        let read = completing_answer(Box::pin(self.read_held_symbols(lookup))).await;
+        let Json(reads) = match read {
+            Ok(reads) => reads,
             Err(error) => {
                 rift_tracing::warn!(
                     component = "mcp",
@@ -479,7 +509,11 @@ impl RiftMcp {
                     %error,
                     "the places of the symbols that edges reach could not be read"
                 );
-                return BTreeMap::new();
+                return if is_collection_gap(&error) {
+                    Ok(BTreeMap::new())
+                } else {
+                    Err(error)
+                };
             }
         };
         #[cfg(test)]
@@ -487,7 +521,7 @@ impl RiftMcp {
             let missing = reads.symbols.iter().filter(|read| !read.closest.is_empty());
             read.fetch_add(missing.count(), std::sync::atomic::Ordering::Relaxed)
         });
-        reads
+        Ok(reads
             .symbols
             .into_iter()
             .map(|read| {
@@ -510,8 +544,17 @@ impl RiftMcp {
                     .collect();
                 (read.fqdn, sources)
             })
-            .collect()
+            .collect())
     }
+}
+
+/// Whether `failure` says that analysis published nothing usable for the read. That is a gap in
+/// what Rift collected, not a read that failed.
+fn is_collection_gap(failure: &ToolFailure) -> bool {
+    let ToolFailure::Registered(refused, _) = failure else {
+        return false;
+    };
+    refused.registered().slug() == rift_error::errors::server::read_no_results::SLUG
 }
 
 /// Whether `edge` leaves `symbol` at one of `sources`.
@@ -549,4 +592,24 @@ pub(in crate::server) struct PlacedSource {
     pub(in crate::server) source: SourceAddress,
     pub(in crate::server) path: String,
     pub(in crate::server) line: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use rift_error::errors::server;
+
+    use super::super::super::read_failure;
+    use super::is_collection_gap;
+
+    /// Only an analysis without usable results is a gap. A read that failed, or whose selection
+    /// does not match, stays an error.
+    #[test]
+    fn only_a_read_without_results_is_a_collection_gap() {
+        let nothing = server::read_no_results().operation("symbols").detail("a");
+        assert!(is_collection_gap(&read_failure(nothing.error())));
+        let selection = server::read_selection().operation("symbols").detail("a");
+        assert!(!is_collection_gap(&read_failure(selection.error())));
+        let task = server::read_task().operation("symbols").detail("a");
+        assert!(!is_collection_gap(&read_failure(task.error())));
+    }
 }

@@ -2582,9 +2582,10 @@ impl RiftMcp {
                                 let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(
                                     answer, &params,
                                 );
-                                self.attach_source_edges(&mut result, &params, &request)
+                                let attached = self
+                                    .attach_source_edges(&mut result, &params, &request)
                                     .await;
-                                Ok(result)
+                                attached.map(|()| result)
                             }
                             Err(failure) => Err(candidates::naming_context(
                                 failure,
@@ -2598,11 +2599,14 @@ impl RiftMcp {
                 };
                 match self.answered_from_one_tree("symbols", answer).await {
                     Ok((mut result, moved)) => {
-                        if let Some(moved) = moved {
-                            self.leave_engines_out(&mut result, &params, &request, moved)
-                                .await;
-                        }
-                        Ok(Json(result))
+                        let attached = match moved {
+                            Some(moved) => {
+                                self.leave_engines_out(&mut result, &params, &request, moved)
+                                    .await
+                            }
+                            None => Ok(()),
+                        };
+                        attached.map(|()| Json(result))
                     }
                     Err(failure) => Err(failure),
                 }

@@ -85,7 +85,8 @@ pub struct SymbolSourceEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation: Option<String>,
     /// The nearest edges in each direction and their totals, with `include` edges. Absent when
-    /// Rift makes no edges for the language of the source, or when they could not be read.
+    /// Rift holds no edges for the source, as for a language it makes none for, or when the
+    /// global index did not give those of a standard library source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edges: Option<SourceEdges>,
     /// The first lines of the code, with `include` preview.

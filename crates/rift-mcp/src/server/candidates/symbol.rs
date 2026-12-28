@@ -1499,7 +1499,7 @@ mod tests {
         let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
         server
             .attach_source_edges(&mut result, &params, &request)
-            .await;
+            .await?;
         Ok(result)
     }
 
@@ -1548,7 +1548,7 @@ mod tests {
                 assert_eq!(callees(&edited), Some(vec![address("second")]));
                 server
                     .attach_source_edges(&mut result, &params, &request)
-                    .await;
+                    .await?;
                 TestResult::Ok(result)
             }))
             .await?;
@@ -1595,10 +1595,11 @@ mod tests {
                         held = Arc::clone(&workers).acquire_owned().await.ok();
                     }
                 });
-                server
+                let attached = server
                     .attach_source_edges(&mut result, &params, &request)
                     .await;
                 other.abort();
+                attached?;
                 TestResult::Ok(result)
             }))
             .await?;
@@ -1626,7 +1627,7 @@ mod tests {
         let deadline = server.request_deadline().await;
         let (group, examined) = server
             .edge_group(&request, &near, edges, false, deadline)
-            .await;
+            .await?;
         assert_eq!(examined, cap);
         assert_eq!(group.total, u64::try_from(cap + 50)?);
         assert_eq!(group.items.len(), 5);
@@ -1672,7 +1673,7 @@ mod tests {
             let deadline = server.request_deadline().await;
             let (group, examined) = server
                 .edge_group(&request, &near, edges, false, deadline)
-                .await;
+                .await?;
             assert_eq!(group.total, 120 + absent);
             let shown = group
                 .items
@@ -1714,7 +1715,8 @@ mod tests {
                 let spent = crate::server::RequestDeadline::starting(std::time::Duration::ZERO);
                 for (library, line) in [(false, Some(2)), (true, None)] {
                     let group = server.edge_group(&request, &near, edges.clone(), library, spent);
-                    let (group, examined) = crate::server::LIST_DEADLINE.scope(spent, group).await;
+                    let (group, examined) =
+                        crate::server::LIST_DEADLINE.scope(spent, group).await?;
                     assert_eq!(group.total, 1);
                     assert_eq!(group.items[0].line, line, "library: {library}");
                     assert_eq!(examined, usize::from(!library));
@@ -1741,7 +1743,7 @@ mod tests {
                 let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
                 let spent = crate::server::RequestDeadline::starting(std::time::Duration::ZERO);
                 let edges = server.attach_source_edges(&mut result, &params, &request);
-                crate::server::LIST_DEADLINE.scope(spent, edges).await;
+                crate::server::LIST_DEADLINE.scope(spent, edges).await?;
                 Ok::<_, crate::server::ToolFailure>(result)
             })
             .await?;
@@ -1799,7 +1801,7 @@ mod tests {
                         server.request_deadline().await
                     };
                     let edges = server.attach_source_edges(&mut result, &params, &request);
-                    crate::server::LIST_DEADLINE.scope(deadline, edges).await;
+                    crate::server::LIST_DEADLINE.scope(deadline, edges).await?;
                     Ok::<_, crate::server::ToolFailure>(result)
                 });
                 let result = Box::pin(crate::server::one_source_state(answer)).await?;
@@ -1890,7 +1892,7 @@ mod tests {
         for (source, places) in [(around, 1), (inside, 0)] {
             let found = server
                 .local_sources_of((None, Some(&source)), std::slice::from_ref(&hub))
-                .await;
+                .await?;
             assert_eq!(found.values().flatten().count(), places, "{source}");
         }
         Ok(())
@@ -2629,7 +2631,7 @@ mod tests {
 
         server
             .attach_source_edges(&mut result, &params, &request)
-            .await;
+            .await?;
 
         for entry in &result.symbols {
             assert_eq!(entry.sources.len(), 1, "{entry:#?}");
@@ -2654,7 +2656,7 @@ mod tests {
     }
 
     /// Every source of an answer has the edges it has in an answer of its own, whatever order the
-    /// reads end in; one that cannot be read leaves the others as they are.
+    /// reads end in. One that cannot be read refuses the answer.
     #[tokio::test]
     async fn the_sources_of_one_answer_have_their_own_edges() -> TestResult {
         let names = ["hub", "a", "user", "b", "c"];
@@ -2673,24 +2675,103 @@ mod tests {
         let request = params.request(None)?;
         let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
         let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
-        for with_a_missing_file in [false, true] {
-            if with_a_missing_file {
-                let entry = &mut result.symbols[2];
-                let gone = json!("rift://source?namespace=local&path=gone.ts");
-                entry.sources[0].source = serde_json::from_value(gone)?;
-                expected.insert(entry.symbol.to_string(), None);
-            }
-            server
-                .attach_source_edges(&mut result, &params, &request)
-                .await;
-            let shown = result
-                .symbols
-                .iter()
-                .map(|entry| (entry.symbol.to_string(), entry.sources[0].edges.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            assert_eq!(shown, expected);
-        }
+        server
+            .attach_source_edges(&mut result, &params, &request)
+            .await?;
+        let shown = result
+            .symbols
+            .iter()
+            .map(|entry| (entry.symbol.to_string(), entry.sources[0].edges.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(shown, expected);
+
+        let gone = json!("rift://source?namespace=local&path=gone.ts");
+        result.symbols[2].sources[0].source = serde_json::from_value(gone)?;
+        let refused = server
+            .attach_source_edges(&mut result, &params, &request)
+            .await;
+        let Err(ToolFailure::Registered(failure, _)) = refused else {
+            return Err("a source whose edges cannot be read refuses the answer".into());
+        };
+        let failure = failure.registered();
+        assert_eq!(failure.slug(), errors::server::read_selection::SLUG);
+        assert!(failure.message().contains("gone.ts"), "{failure}");
         Ok(())
+    }
+
+    /// A read that fails while the edges are read refuses the answer with its own error: the
+    /// symbols without their edges would read as symbols that have none.
+    #[tokio::test]
+    async fn an_answer_whose_edges_fail_is_refused() -> TestResult {
+        let (_directory, server) = edge_server(FAN).await?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub"
+        }))?;
+        let request = params.request(None)?;
+        let Json(reads) = Box::pin(server.read_symbols(request.clone())).await?;
+        let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(reads, &params);
+        server.lanes.read.operations.close();
+        let refused = server
+            .attach_source_edges(&mut result, &params, &request)
+            .await;
+        let Err(ToolFailure::Registered(failure, _)) = refused else {
+            return Err(format!("an answer without its edges: {result:#?}").into());
+        };
+        assert_eq!(failure.registered().slug(), errors::server::read_task::SLUG);
+
+        let hub = SymbolAddress::parse("rift://symbol/typescript/index#hub")?;
+        let places = server.local_sources_of((None, None), &[hub]).await;
+        let Err(ToolFailure::Registered(failure, _)) = places else {
+            return Err("places that could not be read".into());
+        };
+        assert_eq!(failure.registered().slug(), errors::server::read_task::SLUG);
+        Ok(())
+    }
+
+    /// Whichever read of the tool fails, the text, the edges or the places they reach, the tool
+    /// answers an error. It never shows fewer edges than a call without a failure.
+    #[tokio::test]
+    async fn the_tool_shows_every_edge_or_an_error() -> TestResult {
+        use crate::parameters::Parameters;
+        let (_directory, mut server) = edge_server(FAN).await?;
+        let params: rift_protocol::mcp_symbol::SymbolsParams = serde_json::from_value(json!({
+            "symbol": "rift://symbol/typescript/index#hub"
+        }))?;
+        let ask = Parameters(params.clone());
+        let whole = server.symbols(ask, rmcp::model::Extensions::new());
+        let Json(whole) = Box::pin(whole).await?;
+        assert!(whole.symbols[0].sources[0].edges.is_some(), "{whole:#?}");
+        // The call gets `reads` reads of the one worker, and every later one fails.
+        for reads in 0..32 {
+            server.lanes = WorkerLanes::isolated(1, 60_000);
+            let workers = Arc::clone(&server.lanes.read.operations);
+            let mut held = Arc::clone(&workers).acquire_owned().await?;
+            let asked = server.clone();
+            let ask = Parameters(params.clone());
+            let call = tokio::spawn(async move {
+                Box::pin(asked.symbols(ask, rmcp::model::Extensions::new())).await
+            });
+            let waits = async || {
+                while server.lanes.gate.read_waits() == 0 && !call.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            for _ in 0..reads {
+                waits().await;
+                // The waiting read gets the worker first, then this test again.
+                drop(held);
+                held = Arc::clone(&workers).acquire_owned().await?;
+            }
+            waits().await;
+            workers.close();
+            drop(held);
+            if let Ok(Json(answer)) = call.await? {
+                assert_eq!(answer.symbols, whole.symbols, "after {reads} reads");
+                assert!(reads >= 3, "text, edges and places: {reads}");
+                return Ok(());
+            }
+        }
+        Err("the call ends within 32 reads".into())
     }
 
     /// The first source of an answer is read before the others, which are then read three at a
@@ -2728,7 +2809,7 @@ mod tests {
                     "two sources wait while a third is read",
                 )
                 .await;
-                edges.await;
+                edges.await?;
                 TestResult::Ok(result)
             }))
             .await?;
