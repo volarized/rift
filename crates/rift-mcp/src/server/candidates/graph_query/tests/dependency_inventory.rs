@@ -619,6 +619,39 @@ async fn inventory_analyzes_each_captured_stub_once_per_read() -> TestResult {
     Ok(())
 }
 
+/// A question that names installed declarations analyzes their files once for all questions,
+/// and again after one has changed.
+#[tokio::test]
+async fn installed_files_are_analyzed_again_only_after_a_change() -> TestResult {
+    use super::super::installed::runs;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    installed_python_workspace(&root)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let get = "rift://symbol/python/greeting/core#Client/get".to_owned();
+    let first = targets(&server, "calls", "engine").await?;
+    assert!(first.contains(&get), "{first:?}");
+    let analyzed = runs::total(&root);
+    assert!(analyzed > 0);
+
+    assert_eq!(targets(&server, "calls", "engine").await?, first);
+    assert_eq!(runs::total(&root), analyzed, "nothing changed");
+
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    let core = root.join(site).join("greeting/core.py");
+    let text = std::fs::read_to_string(&core)?;
+    std::fs::write(&core, format!("{text}\n\ndef added():\n    pass\n"))?;
+    assert_eq!(targets(&server, "calls", "engine").await?, first);
+    assert!(runs::total(&root) > analyzed, "a file changed");
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_package_source_over_the_file_bound_is_reported_by_its_publication() -> TestResult {
     let directory = tempfile::tempdir()?;

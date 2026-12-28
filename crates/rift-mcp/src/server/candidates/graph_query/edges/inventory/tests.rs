@@ -373,11 +373,11 @@ async fn a_second_capture_of_a_package_symbol_keeps_the_walk()
         return Err("two captures".into());
     };
     let read = |target: &Arc<super::super::InstalledTarget>| {
-        let id = target.id()?.clone();
-        Ok::<_, RiftError>(InventoryRead {
+        let id = target.id().clone();
+        InventoryRead {
             installed: BTreeMap::from([(id, Arc::clone(target))]),
             ..Default::default()
-        })
+        }
     };
     let in_time = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600));
     for (second, reread_until, ended) in [
@@ -386,15 +386,15 @@ async fn a_second_capture_of_a_package_symbol_keeps_the_walk()
         (edited, None, AttemptEnd::Answered),
     ] {
         let mut acquired = super::super::AcquiredAdjacency::default();
-        acquired.admit_package_details(&read(first)?)?;
-        let second = read(second)?;
+        acquired.admit_package_details(&read(first))?;
+        let second = read(second);
         let (admitted, end) = noting_moved_tree(reread_until, async {
             acquired.admit_package_details(&second)
         })
         .await;
         assert_eq!(end, ended);
         assert_eq!(admitted.is_ok(), ended == AttemptEnd::Answered);
-        assert!(Arc::ptr_eq(&acquired.installed[first.id()?], first));
+        assert!(Arc::ptr_eq(&acquired.installed[first.id()], first));
     }
     Ok(())
 }

@@ -138,6 +138,36 @@ impl AnalyzedFile {
         &self.file
     }
 
+    /// How many bytes this file holds in its source, its syntax facts, its placements and the
+    /// names and kinds of its declarations.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        use get_size2::{GetSize, StandardTracker};
+        let shared = self.shared_rust_placements.iter();
+        let placements = std::iter::once(&self.placement)
+            .chain(shared)
+            .map(|placement| {
+                let (heap, _) = placement.retained_heap(StandardTracker::default());
+                heap.saturating_add(std::mem::size_of::<DocumentPlacement>())
+            });
+        let names = [&self.public_names, &self.withdrawn_ambient_roots];
+        let names = names.into_iter().map(|names| {
+            let held = rift_protocol::btree_material_bytes::<String, ()>(names.len());
+            let texts = names.iter().map(String::capacity);
+            texts.fold(held, usize::saturating_add)
+        });
+        let module_source = self.rust_module_source.as_deref();
+        let others = [
+            std::mem::size_of::<Self>(),
+            self.file.get_size(),
+            self.placed_syntax.get_heap_size(),
+            module_source.map_or(0, GetSize::get_size),
+            rift_protocol::btree_material_bytes::<(u64, u64), &str>(self.item_kinds.len()),
+        ];
+        let all = placements.chain(names).chain(others);
+        all.fold(0, usize::saturating_add)
+    }
+
     /// The grammar kind of the item syntax element of the declaration bound at `range`; absent when
     /// the syntax provider names none.
     fn item_kind(&self, range: rift_core::SourceRange, qualified_name: &str) -> Option<String> {

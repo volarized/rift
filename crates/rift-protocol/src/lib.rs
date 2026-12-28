@@ -10,7 +10,7 @@ pub mod canonical;
 pub mod change;
 mod retained_size;
 pub use retained_size::{
-    btree_material_bytes, retained_arc_material, retained_arc_slice_material,
+    btree_material_bytes, retained_arc_material, retained_arc_slice_material, retained_bytes,
     retained_map_material, retained_sequence_material, retained_value_material,
     retained_vector_material,
 };

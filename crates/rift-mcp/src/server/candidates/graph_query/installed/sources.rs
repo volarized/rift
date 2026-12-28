@@ -1,6 +1,7 @@
 //! Bounded original sources used to place an engine target.
 
 use rift_protocol::language::ShippedLanguage;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use rift_analysis::{
     PackageImportRoot, PackageSource, PackageSyntax, PackageSyntaxIdentity, RequestedSources,
     RustTarget,
 };
-use rift_core::{ContributionOrigin, ProjectPath, SourceLocation};
+use rift_core::{ContributionOrigin, FileStat, ProjectPath, SourceLocation};
 use rift_error::{ErrorContext, ErrorValue, RiftError, errors};
 use rift_protocol::identity::SymbolNamespace;
 use rift_protocol::read::{Language, SourceKind};
@@ -19,10 +20,42 @@ use rift_syntax::{SyntaxProvider as _, SyntaxSource};
 
 use super::{coverage_failure, python_import_root};
 
+/// Most places without a file that one analysis is kept with, and the bytes of their paths.
+/// Each is looked at again before the analysis answers another question.
+const ABSENT_PATHS_MAX: usize = 4_096;
+const ABSENT_BYTES_MAX: usize = 1 << 20;
+
+/// Paths a module of the captured files could have had, where no file stands.
+#[derive(Debug, Default)]
+struct Absent {
+    paths: BTreeSet<String>,
+    /// The bytes of `paths`.
+    bytes: usize,
+    /// Whether there were more than the bounds admit. None is held then.
+    is_over: bool,
+}
+
+impl Absent {
+    fn note(&mut self, path: &str) {
+        if self.is_over || self.paths.contains(path) {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(path.len());
+        self.is_over = self.paths.len() >= ABSENT_PATHS_MAX || self.bytes > ABSENT_BYTES_MAX;
+        if self.is_over {
+            self.paths.clear();
+            self.bytes = 0;
+        } else {
+            self.paths.insert(path.to_owned());
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Sources {
     pub(super) files: BTreeMap<ProjectPath, Arc<String>>,
     context: BTreeMap<ProjectPath, String>,
+    absent: Absent,
     owner: SymbolNamespace,
     origin: ContributionOrigin,
     language: Language,
@@ -82,6 +115,7 @@ impl Sources {
         let mut captured = Self {
             files: BTreeMap::from([(callee.path().clone(), Arc::new(source))]),
             context: BTreeMap::new(),
+            absent: Absent::default(),
             owner,
             origin,
             language: provider.language(),
@@ -169,6 +203,14 @@ impl Sources {
     ) -> Result<(), RiftError> {
         let selected = BTreeSet::from([callee.path().clone()]);
         let root = self.root.as_ref().ok_or_else(coverage_failure)?.clone();
+        let absent = RefCell::new(Absent::default());
+        let stands = |path: &str| {
+            let stands = root.join(path).is_file();
+            if !stands {
+                absent.borrow_mut().note(path);
+            }
+            stands
+        };
         loop {
             let files = sources(&self.files);
             let context = context_sources(&self.context);
@@ -198,7 +240,7 @@ impl Sources {
             let requested = input.module_placement_input().module_source_paths(
                 &documents,
                 // An installed package has no crate root beside its library.
-                (&|path| root.join(path).is_file(), &|_| Ok(Vec::new())),
+                (&stands, &|_| Ok(Vec::new())),
                 &selected,
                 RequestedSources::Modules,
             )?;
@@ -207,6 +249,7 @@ impl Sources {
                 .filter(|path| !self.files.contains_key(path))
                 .collect::<Vec<_>>();
             if missing.is_empty() {
+                self.absent = absent.take();
                 return Ok(());
             }
             for path in missing {
@@ -222,9 +265,7 @@ impl Sources {
                 let remaining = self
                     .limits
                     .bytes_max()
-                    .checked_sub(
-                        u64::try_from(self.retained_bytes()).map_err(|_| coverage_failure())?,
-                    )
+                    .checked_sub(u64::try_from(self.text_bytes()).map_err(|_| coverage_failure())?)
                     .ok_or_else(coverage_failure)?;
                 let file_max = u64::try_from(self.limits.syntax().source_bytes_max())
                     .map_err(|_| coverage_failure())?;
@@ -245,12 +286,102 @@ impl Sources {
         }
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
+    /// The stat records of these files, in path order, of a time before each held its text. An
+    /// unchanged record then names the text held here. `None` when one has changed since, and
+    /// for sources over a bound, see [`Self::is_over`].
+    pub(super) fn settled_stats(
+        &self,
+        callee: &PackageCallee,
+        roots: &CalleeRoots,
+        tree: &Path,
+    ) -> Option<Vec<FileStat>> {
+        if self.is_over() {
+            return None;
+        }
+        let stats = self.stats(callee, roots, tree).ok()?;
+        self.verify(callee, roots, tree).ok()?;
+        Some(stats)
+    }
+
+    /// Whether a capture for `callee` under `accepted` would hold these files with this text.
+    pub(super) fn still_current(
+        &self,
+        stats: &[FileStat],
+        (callee, roots, tree): (&PackageCallee, &CalleeRoots, &Path),
+        accepted: &rift_protocol::configuration::WorkspaceConfiguration,
+    ) -> bool {
+        let root = self.root.as_deref();
+        ExactPackageLimits::from_configuration(accepted).is_ok_and(|limits| limits == self.limits)
+            && match callee.captured_source() {
+                Some(_) => self.verify(callee, roots, tree).is_ok(),
+                None => self
+                    .stats(callee, roots, tree)
+                    .is_ok_and(|current| current == stats),
+            }
+            && !self
+                .absent
+                .paths
+                .iter()
+                .any(|path| root.is_some_and(|root| root.join(path).is_file()))
+    }
+
+    /// The stat records of these files, none for a source the engine carries.
+    fn stats(
+        &self,
+        callee: &PackageCallee,
+        roots: &CalleeRoots,
+        tree: &Path,
+    ) -> Result<Vec<FileStat>, RiftError> {
+        if callee.captured_source().is_some() {
+            return Ok(Vec::new());
+        }
+        let paths = self.files.keys().chain(self.context.keys());
+        roots.package_stats(callee, &[tree], paths)
+    }
+
+    /// Whether modules of these files were looked for at more places than are held, so a new
+    /// file at one of them would go unnoticed.
+    pub(super) const fn is_over(&self) -> bool {
+        self.absent.is_over
+    }
+
+    /// The bytes of the texts of these files.
+    fn text_bytes(&self) -> usize {
         self.files
             .values()
             .map(|text| text.len())
             .chain(self.context.values().map(String::len))
             .fold(0, usize::saturating_add)
+    }
+
+    /// How many bytes these sources hold.
+    pub(super) fn retained_bytes(&self) -> usize {
+        use rift_protocol::{btree_material_bytes, retained_bytes};
+
+        let paths = self.files.keys().chain(self.context.keys());
+        let modules = self
+            .import_roots
+            .iter()
+            .flat_map(PackageImportRoot::modules);
+        let root = self.root.as_ref();
+        [
+            std::mem::size_of::<Self>(),
+            self.text_bytes(),
+            retained_bytes(paths),
+            btree_material_bytes::<ProjectPath, Arc<String>>(self.files.len()),
+            std::mem::size_of::<String>().saturating_mul(self.files.len()),
+            btree_material_bytes::<ProjectPath, String>(self.context.len()),
+            btree_material_bytes::<String, ()>(self.absent.paths.len()),
+            self.absent.bytes,
+            // The origin names the release that the owner names.
+            retained_bytes([&self.owner, &self.owner]),
+            retained_bytes([&self.language]),
+            std::mem::size_of_val(self.import_roots.as_slice()),
+            retained_bytes(modules),
+            root.map_or(0, |root| root.as_os_str().len()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
     }
 
     pub(super) fn same_origin(&self, other: &Self) -> bool {
@@ -411,23 +542,24 @@ fn target_language(owner: &SymbolNamespace, extension: &str) -> Result<ShippedLa
 mod tests {
     use rift_protocol::identity::SymbolAddress;
 
+    use super::super::CapturedAnalysis;
     use super::*;
 
     const SOURCE: &str = "pub mod sys { #[cfg(unix)] pub fn native() {} #[cfg(windows)] pub fn other() {} }\n#[cfg(unix)] pub fn run() { sys::native() }\n#[cfg(windows)] pub fn call() { sys::other() }\n";
 
-    /// Whether installed sources of a package or runtime store each of the two calls.
-    fn calls(
+    /// Installed sources of a package or runtime with [`SOURCE`].
+    fn installed(
         owner: SymbolNamespace,
         location: SourceLocation,
         target: Option<RustTarget>,
-    ) -> [bool; 2] {
+    ) -> Sources {
         let manifest = if matches!(owner, SymbolNamespace::Runtime { .. }) {
             "core/Cargo.toml"
         } else {
             "Cargo.toml"
         };
         let path = manifest.replace("Cargo.toml", "src/lib.rs");
-        let sources = Sources {
+        Sources {
             files: BTreeMap::from([(
                 ProjectPath::new(path).expect("source path"),
                 Arc::new(SOURCE.to_owned()),
@@ -436,6 +568,7 @@ mod tests {
                 ProjectPath::new(manifest).expect("manifest path"),
                 "[package]\nname='core'\nversion='1.0.0'\n".to_owned(),
             )]),
+            absent: Absent::default(),
             owner,
             origin: ContributionOrigin::new(Some(location), SourceKind::Authored).expect("origin"),
             language: Language {
@@ -446,11 +579,23 @@ mod tests {
             root: None,
             limits: ExactPackageLimits::new(16, 65_536),
             target,
-        };
+        }
+    }
+
+    fn analyzed(sources: &Sources) -> PackageAnalysis {
         let files = super::sources(&sources.files);
         let context = context_sources(&sources.context);
         let input = sources.input(&files, &context).expect("installed input");
-        let analysis = PackageAnalyzer::analyze(input, 1).expect("installed analysis");
+        PackageAnalyzer::analyze(input, 1).expect("installed analysis")
+    }
+
+    /// Whether installed sources of a package or runtime store each of the two calls.
+    fn calls(
+        owner: SymbolNamespace,
+        location: SourceLocation,
+        target: Option<RustTarget>,
+    ) -> [bool; 2] {
+        let analysis = analyzed(&installed(owner, location, target));
         ["native", "other"].map(|callee| {
             analysis.publication().edges.iter().any(|edge| {
                 edge.kinds.contains(&rift_protocol::read::EdgeKind::Calls)
@@ -461,14 +606,73 @@ mod tests {
         })
     }
 
-    #[test]
-    fn installed_sources_follow_the_target_of_their_host() {
-        let package = rift_protocol::read::PackageIdentity {
+    fn package() -> rift_protocol::read::PackageIdentity {
+        rift_protocol::read::PackageIdentity {
             manager: "cargo".to_owned(),
             registry: "crates.io".to_owned(),
             name: "core".to_owned(),
             version: "1.0.0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn places_without_a_file_are_held_up_to_a_bound() {
+        let mut absent = Absent::default();
+        for place in 0..ABSENT_PATHS_MAX {
+            absent.note(&format!("src/{place}.rs"));
+        }
+        absent.note("src/0.rs");
+        assert!(!absent.is_over);
+        assert_eq!(absent.paths.len(), ABSENT_PATHS_MAX);
+        for place in ["src/other.rs", "src/0.rs"] {
+            absent.note(place);
+            assert!(absent.is_over && absent.paths.is_empty(), "{place}");
+        }
+
+        let mut absent = Absent::default();
+        absent.note(&"a".repeat(ABSENT_BYTES_MAX));
+        assert!(!absent.is_over);
+        absent.note("b");
+        assert!(absent.is_over && absent.paths.is_empty());
+    }
+
+    #[test]
+    fn the_size_of_an_analysis_counts_the_texts_it_holds() {
+        const TEXT_BYTES: usize = 10_000;
+
+        let location = SourceLocation::Dependency { package: package() };
+        let owner = package().namespace().expect("package owner");
+        let sources = installed(owner, location, RustTarget::host());
+        let analysis = analyzed(&sources);
+        let path = ProjectPath::new("src/lib.rs").expect("source path");
+        let stat = FileStat::of(&std::fs::metadata(".").expect("fixture metadata"));
+        let mut held = CapturedAnalysis::of(sources, None, analysis, &path).expect("analysis");
+        let text = "a".repeat(TEXT_BYTES);
+        let mut before = held.retained_bytes();
+        let mut assert_grown = |held: &CapturedAnalysis, part: &str| {
+            let bytes = held.retained_bytes();
+            assert!(bytes >= before + TEXT_BYTES, "{part}: {before} to {bytes}");
+            before = bytes;
         };
+
+        let mut symbol = held.symbols[0].clone();
+        symbol.name.clone_from(&text);
+        held.symbols.push(symbol);
+        assert_grown(&held, "symbol");
+        let mut declaration = held.declarations[0].clone();
+        declaration.kind = Some(text.clone());
+        held.declarations.push(declaration);
+        assert_grown(&held, "declaration");
+        let sources = Arc::get_mut(&mut held.sources).expect("unshared sources");
+        sources.absent.note(&text);
+        assert_grown(&held, "place without a file");
+        held.stats = Some(vec![stat; TEXT_BYTES]);
+        assert_grown(&held, "stat records");
+    }
+
+    #[test]
+    fn installed_sources_follow_the_target_of_their_host() {
+        let package = package();
         let runtime = rift_protocol::read::RuntimeIdentity {
             runtime: "rust".to_owned(),
             version: "1.98.1".to_owned(),

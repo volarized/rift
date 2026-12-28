@@ -1720,6 +1720,8 @@ pub struct RiftMcp {
     local_views: Arc<std::sync::OnceLock<rift_server::LocalSymbolViews>>,
     commit_snapshots: Arc<CommitSnapshots>,
     candidate_responses: Arc<candidates::CandidateResponses>,
+    /// Analyses of installed package files, kept between questions.
+    installed_analyses: Arc<candidates::KeptAnalyses>,
     /// The index supervisor's parts while no request has needed the index yet.
     deferred_supervisor: Arc<DeferredSupervisor>,
     /// The `subscriptions/listen` streams of this worktree, and the checkout count they and
@@ -2235,6 +2237,7 @@ impl RiftMcp {
             local_views,
             commit_snapshots: Arc::default(),
             candidate_responses: Arc::default(),
+            installed_analyses: Arc::default(),
             deferred_supervisor: Arc::default(),
             streams,
         };
