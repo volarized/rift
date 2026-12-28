@@ -58,6 +58,8 @@ pub(crate) use captured_rows::{CapturedRows, ProjectSymbolOrdinals};
 pub(crate) use external::ExternalOccurrence;
 #[cfg(test)]
 pub(crate) use javascript::MANIFEST_READS;
+#[cfg(test)]
+pub(crate) use javascript_exports::STARS_ASKED;
 pub(crate) use javascript_exports::{
     Spelling, declared_extensions, is_declaration_file, written_typescript,
 };
