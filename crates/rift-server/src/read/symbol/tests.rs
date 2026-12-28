@@ -2284,9 +2284,22 @@ fn main_calls_leaf(
     directory: &std::path::Path,
     to: &str,
 ) -> TestResult<(ReadService, rift_protocol::mcp_flows::FlowsToolParams)> {
+    main_calls_leaf_after(directory, to, 0)
+}
+
+/// [`main_calls_leaf`] with `calls` further calls ahead of the returned one.
+fn main_calls_leaf_after(
+    directory: &std::path::Path,
+    to: &str,
+    calls: usize,
+) -> TestResult<(ReadService, rift_protocol::mcp_flows::FlowsToolParams)> {
+    let calls = "leaf(); ".repeat(calls);
     std::fs::write(
         directory.join("index.ts"),
-        "export function leaf() { return 1; }\nexport function main() { return leaf(); }\n",
+        format!(
+            "export function leaf() {{ return 1; }}\n\
+             export function main() {{ {calls}return leaf(); }}\n"
+        ),
     )?;
     let request = serde_json::from_value(serde_json::json!({
         "from": "rift://symbol/typescript/index#main",
@@ -2296,7 +2309,7 @@ fn main_calls_leaf(
 }
 
 #[test]
-fn a_flow_to_a_project_symbol_groups_the_uses_once() -> TestResult {
+fn a_flow_to_a_project_symbol_builds_its_evidence_once() -> TestResult {
     use crate::read::flows::EVIDENCE_BUILDS;
     use rift_protocol::mcp_flows::FlowsToolResult;
     let directory = tempfile::tempdir()?;
@@ -2305,7 +2318,7 @@ fn a_flow_to_a_project_symbol_groups_the_uses_once() -> TestResult {
     let claims = rift_index::ProviderClaims::default();
     let before = EVIDENCE_BUILDS.get();
     let uses = service
-        .flow_uses(&request, &claims)
+        .flow_uses(&request, &claims, None)
         .map_err(|reason| format!("{reason:?}"))?;
     assert!(uses.is_empty(), "{uses:#?}");
     let context = service.local_context()?;
@@ -2333,6 +2346,27 @@ fn a_flow_to_a_project_symbol_groups_the_uses_once() -> TestResult {
     Ok(())
 }
 
+/// Reading what a start with many uses reaches ends with the time of the request, before any
+/// flow is listed.
+#[test]
+fn a_flow_read_whose_time_is_over_refuses() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let leaf = "rift://symbol/typescript/index#leaf";
+    let (service, request) = main_calls_leaf_after(directory.path(), leaf, 1_100)?;
+    let claims = rift_index::ProviderClaims::default();
+    let over = Some(std::time::Instant::now());
+    assert_eq!(
+        service.flow_inputs(&request, &claims, over),
+        Err(rift_protocol::symbol_read::SymbolUnavailableReason::ResultBound)
+    );
+    let context = service.local_context()?;
+    let refusal = service
+        .flows_in_context(&request, &context, &claims, |record| record, over)
+        .expect_err("no time is left to read the uses of `main`");
+    assert_eq!(refusal.slug(), errors::server::read_flows_bound::SLUG);
+    Ok(())
+}
+
 #[test]
 fn a_flow_to_a_symbol_outside_the_project_reads_the_uses_on_its_way() -> TestResult {
     use crate::read::flows::EVIDENCE_BUILDS;
@@ -2341,7 +2375,7 @@ fn a_flow_to_a_symbol_outside_the_project_reads_the_uses_on_its_way() -> TestRes
     let (service, request) = main_calls_leaf(directory.path(), outside)?;
     let before = EVIDENCE_BUILDS.get();
     let uses = service
-        .flow_uses(&request, &rift_index::ProviderClaims::default())
+        .flow_uses(&request, &rift_index::ProviderClaims::default(), None)
         .map_err(|reason| format!("{reason:?}"))?;
     let mut targets = uses
         .iter()

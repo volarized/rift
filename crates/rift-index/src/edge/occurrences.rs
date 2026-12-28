@@ -552,7 +552,7 @@ impl OccurrenceMembers {
             .map_err(|_| SymbolUnavailableReason::Selection)?;
         let mut members = Self::empty();
         members.admit(catalog.contributions(), true)?;
-        members.link();
+        members.scopes = owner_scopes(members.members.keys());
         members.with_modules(index, language, context)
     }
 
@@ -600,9 +600,11 @@ impl OccurrenceMembers {
         Ok(())
     }
 
-    /// Orders the placed members by enclosing scope.
-    fn link(&mut self) {
-        self.scopes = owner_scopes(self.members.keys());
+    /// Orders the placed members of the file `unit` by enclosing scope.
+    fn link(&mut self, unit: &SourceUnitId) {
+        let held = (unit.clone(), 0, 0)..=(unit.clone(), u64::MAX, u64::MAX);
+        let scopes = owner_scopes(self.members.range(held).map(|(coordinate, _)| coordinate));
+        self.scopes.extend(scopes);
     }
 
     /// Adds the file modules of `language` as members a use names as owner or target. A
@@ -634,6 +636,13 @@ impl OccurrenceMembers {
     /// Positions of the contributions whose candidate owner is `fqdn`.
     pub(crate) fn owned_by(&self, fqdn: &SymbolAddress) -> &[usize] {
         self.by_owner.get(fqdn).map_or(&[], Vec::as_slice)
+    }
+
+    /// The contributions whose candidate owner is `fqdn`.
+    fn declared_at(&self, fqdn: &SymbolAddress) -> impl Iterator<Item = &CandidateContribution> {
+        self.owned_by(fqdn)
+            .iter()
+            .map(|position| &self.contributions[*position])
     }
 
     /// Positions of the contributions whose address stands for more than one candidate.
@@ -852,18 +861,6 @@ impl OccurrenceMembers {
             ),
             targets,
         }))
-    }
-
-    /// Units of the contributions `target` names.
-    pub(crate) fn target_units(&self, target: &NormalizedTarget) -> BTreeSet<&SourceUnitId> {
-        match target {
-            NormalizedTarget::Symbol(owner) => self.by_owner.get(owner),
-            NormalizedTarget::Contribution(reference) => self.by_reference.get(reference),
-        }
-        .into_iter()
-        .flatten()
-        .map(|position| &self.coordinates[*position].0)
-        .collect()
     }
 
     /// The members `target` names. A source inside a member that holds no declaration of its

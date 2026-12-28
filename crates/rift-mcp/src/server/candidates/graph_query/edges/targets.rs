@@ -11,9 +11,9 @@ use rift_protocol::mcp_symbol::SymbolCandidateReads;
 use rift_protocol::occurrence::StoredOccurrence;
 use rift_protocol::read::{EdgeDerivation, EdgeKind, ReadWarning, SourceUnitSpan, SymbolKind};
 use rift_protocol::revision::Revision;
-use rift_protocol::symbol_read::{SYMBOL_FQDNS_MAX, SymbolFqdns};
+use rift_protocol::symbol_read::{SYMBOL_FQDNS_MAX, SymbolFqdns, SymbolUnavailableReason};
 use rift_search::sparql::RevisionIri;
-use rift_server::{CalleePackage, PackageCallee};
+use rift_server::{CalleePackage, PackageCallee, ReadService};
 
 use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 use super::super::exact::candidate_owner;
@@ -798,37 +798,44 @@ impl RiftMcp {
     /// The standard library and package targets the global index names for the name-only
     /// uses a flows read walks. A flow to a symbol the project holds needs none, so that read
     /// sends no request.
+    ///
+    /// # Errors
+    /// Refuses with `read_flows_bound` when `deadline` comes before every use is read: the
+    /// targets of the rest have no name, so a walk could miss its end.
     pub(in crate::server::candidates) async fn standard_targets_of_flows(
         &self,
         resolved: &ResolvedWorkspace,
         params: &rift_protocol::mcp_flows::FlowsToolParams,
         claims: &rift_index::ProviderClaims,
         deadline: tokio::time::Instant,
-    ) -> StandardTargets {
+    ) -> Result<StandardTargets, RiftError> {
         let reads = Arc::clone(&resolved.published.reads);
-        let (params, claims) = (params.clone(), claims.clone());
+        let index = reads.workspace_index_handle();
+        let prepare = move || index.prepare_uses();
+        let (request, claims) = (params.clone(), claims.clone());
+        let ends_at = Some(deadline.into_std());
         let found = self
             .lanes
             .read
-            .run_while_awaited("flow name-only uses", move |_| {
-                let uses = reads.flow_uses(&params, &claims).map_err(|reason| {
-                    reason.read_error(
-                        "flows",
-                        &rift_protocol::symbol_read::SymbolReadErrorContext::new(
-                            "flow name-only uses",
-                        ),
-                    )
-                })?;
-                let owners = reads.external_target_owners_of(&uses);
-                Ok((uses, owners))
+            .run_prepared_while_awaited("flow name-only uses", prepare, move |_| {
+                Ok(reads.flow_uses(&request, &claims, ends_at).map(|uses| {
+                    let owners = reads.external_target_owners_of(&uses);
+                    (uses, owners)
+                }))
             })
-            .await;
-        let Ok((records, owners)) = found else {
-            return StandardTargets::default();
+            .await?;
+        let (records, owners) = match found {
+            Ok(found) => found,
+            Err(SymbolUnavailableReason::ResultBound) => {
+                return Err(ReadService::flow_bound(params, ends_at));
+            }
+            // The walk reads the same endpoints and names what is wrong with them.
+            Err(_) => return Ok(StandardTargets::default()),
         };
         let records = records.iter().collect::<Vec<_>>();
-        self.standard_targets_of_uses(resolved, &records, &owners, deadline)
-            .await
+        Ok(self
+            .standard_targets_of_uses(resolved, &records, &owners, deadline)
+            .await)
     }
 
     /// The standard library and package targets the global index names for the name-only

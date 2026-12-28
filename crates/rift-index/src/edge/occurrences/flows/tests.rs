@@ -142,3 +142,118 @@ fn a_flow_passes_the_call_that_gives_a_local_constant_its_value() {
         assert!(!found.is_empty(), "{path}");
     }
 }
+
+/// A flow through two files, and `others` files that no flow from it reaches.
+fn flow_beside(others: usize) -> (crate::WorkspaceIndex, tempfile::TempDir) {
+    let mut files = vec![
+        (
+            "main.mjs".to_owned(),
+            "import { finish } from './finish.mjs';\nexport function run() { finish(); }\n"
+                .to_owned(),
+        ),
+        (
+            "finish.mjs".to_owned(),
+            "export function finish() { return 1; }\n".to_owned(),
+        ),
+    ];
+    files.extend((0..others).map(|i| {
+        (
+            format!("other{i}.mjs"),
+            format!("function leaf{i}() {{}}\nexport function root{i}() {{ leaf{i}(); }}\n"),
+        )
+    }));
+    let files = files
+        .iter()
+        .map(|(path, body)| (path.as_str(), body.as_str()))
+        .collect::<Vec<_>>();
+    indexed(&files)
+}
+
+#[test]
+fn a_walk_reads_the_files_it_reaches_and_no_other() {
+    use super::super::reached::{BOUND, HELD};
+    let finish = SymbolAddress::parse("rift://symbol/javascript/finish#finish").expect("symbol");
+    for direction in [TraversalDirection::Out, TraversalDirection::In] {
+        let read = |others| {
+            let (index, _root) = flow_beside(others);
+            BOUND.set((0, 0));
+            HELD.set(0);
+            let context = context();
+            let mut evidence = OccurrenceFlowEvidence::new(&index, &context).expect("evidence");
+            let run = SymbolAddress::parse(&format!("{JAVASCRIPT}#run")).expect("symbol");
+            let (from, to) = match direction {
+                TraversalDirection::Out => (&run, &finish),
+                TraversalDirection::In => (&finish, &run),
+            };
+            let starts = evidence.fqdn_visits(from).expect("start");
+            let filter = FlowFilter {
+                direction,
+                kinds: BTreeSet::from([EdgeKind::Calls]),
+            };
+            let limits = traversal::FlowReachLimits { depth_max: 9 };
+            let reach =
+                traversal::reach(starts, &mut evidence, limits, &filter).expect("reached visits");
+            assert!(reach.reached.iter().any(|found| &found.visit.symbol == to));
+            (BOUND.get(), HELD.get())
+        };
+        let few = read(2);
+        assert!(few.0.0 > 0 && few.0.1 > 0 && few.1 > 0, "{few:?}");
+        assert_eq!(read(40), few, "{direction:?}");
+    }
+}
+
+/// A file whose functions `f0` to the one at `count` each call the next, `f0` `calls` times.
+fn chain(count: usize, calls: usize) -> String {
+    use std::fmt::Write as _;
+    let mut body = format!("export function f{count}() {{}}\n");
+    for index in 0..count {
+        let next = index + 1;
+        let calls = format!("f{next}(); ").repeat(if index == 0 { calls } else { 1 });
+        writeln!(body, "export function f{index}() {{ {calls}}}").expect("text");
+    }
+    body
+}
+
+#[test]
+fn a_walk_past_its_end_refuses_a_file_with_many_uses() {
+    let context = context();
+    for (calls, refused) in [(1, false), (1_100, true)] {
+        let (index, _root) = indexed(&[("main.mjs", &chain(1, calls))]);
+        for (name, direction) in [
+            ("f0", TraversalDirection::Out),
+            ("f1", TraversalDirection::In),
+        ] {
+            let evidence = OccurrenceFlowEvidence::new(&index, &context).expect("evidence");
+            let mut evidence = evidence.ending_at(Some(Instant::now()));
+            let symbol = SymbolAddress::parse(&format!("{JAVASCRIPT}#{name}")).expect("symbol");
+            let visits = evidence.fqdn_visits(&symbol).expect("visit");
+            assert_eq!(
+                evidence.claims(&visits[0], direction).err(),
+                refused.then_some(SymbolUnavailableReason::ResultBound),
+                "{calls} calls, {direction:?}"
+            );
+        }
+    }
+}
+
+/// Every visit passes all uses of its file, so many visits of one file take long after it is
+/// read.
+#[test]
+fn the_visits_of_a_file_already_read_end_with_the_walk() {
+    const FUNCTIONS: usize = 100;
+    let (index, _root) = indexed(&[("main.mjs", &chain(FUNCTIONS, 1))]);
+    let context = context();
+    let evidence = OccurrenceFlowEvidence::new(&index, &context).expect("evidence");
+    let mut evidence = evidence.ending_at(Some(Instant::now()));
+    let mut answers = (0..FUNCTIONS).map(|index| {
+        let symbol = SymbolAddress::parse(&format!("{JAVASCRIPT}#f{index}")).expect("symbol");
+        let visits = evidence.fqdn_visits(&symbol).expect("visit");
+        evidence.claims(&visits[0], TraversalDirection::Out)
+    });
+    let first = answers.next().expect("a first visit");
+    assert!(!first.expect("a small file").records.is_empty());
+    assert_eq!(
+        answers.find_map(Result::err),
+        Some(SymbolUnavailableReason::ResultBound)
+    );
+}

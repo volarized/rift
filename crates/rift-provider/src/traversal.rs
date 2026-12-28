@@ -328,7 +328,8 @@ impl Reach {
 ///
 /// # Errors
 /// Returns the typed cause when a reached visit's claims cannot be read, and
-/// [`SymbolUnavailableReason::ResultBound`] when the listing ends before the page is full.
+/// [`SymbolUnavailableReason::ResultBound`] when the listing ends before the page is full or
+/// the evidence ends before every reached visit is read.
 pub fn walk(
     starts: Vec<OccurrenceTarget>,
     end: &FlowEnd,

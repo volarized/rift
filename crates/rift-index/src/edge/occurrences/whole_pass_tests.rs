@@ -373,6 +373,59 @@ fn assert_adjacent(index: &crate::WorkspaceIndex, whole: &[StoredOccurrence]) {
     }
 }
 
+/// Asserts that a walk reads at every visit of `index`, in both directions, the claims that a
+/// pass over every use holds there. Returns how many claims the visits held.
+fn assert_flow_claims(index: &crate::WorkspaceIndex) -> usize {
+    use rift_provider::traversal::FlowEvidence as _;
+
+    let context = context();
+    let whole = index.occurrence_records(&context).expect("records");
+    // The pass leaves out a use that no declaration owns and that reaches none.
+    let binds =
+        |record: &&StoredOccurrence| record.owner.is_some() || record.target.source.is_some();
+    let mut evidence = OccurrenceFlowEvidence::new(index, &context).expect("flow evidence");
+    let mut held = 0;
+    for address in addresses(index) {
+        if !produces_calls(&address.language()) {
+            continue;
+        }
+        for visit in evidence.fqdn_visits(&address).expect("visits") {
+            let place = format!("{address} {:?}", visit.source);
+            let owned = whole.iter().filter(|record| {
+                record.owner.as_ref().is_some_and(|owner| {
+                    owner.candidate == visit.candidate
+                        && Some(&owner.source) == visit.source.as_ref()
+                })
+            });
+            let read = evidence
+                .claims(&visit, TraversalDirection::Out)
+                .expect("owned claims");
+            assert_eq!(encoded(&read.records), encoded(owned), "{place}");
+            let entering = whole
+                .iter()
+                .filter(|record| {
+                    record.target.candidate == visit.candidate
+                        && record.target.source == visit.source
+                })
+                .map(|record| (record.source.without_range(), &record.key))
+                .collect::<Vec<_>>();
+            let beside = whole
+                .iter()
+                .filter(|record| entering.contains(&(record.source.without_range(), &record.key)));
+            let read = evidence
+                .claims(&visit, TraversalDirection::In)
+                .expect("entering claims");
+            assert_eq!(
+                encoded(read.records.iter().filter(binds)),
+                encoded(beside),
+                "{place}"
+            );
+            held += read.records.len();
+        }
+    }
+    held
+}
+
 pub(super) fn indexed(files: &[(&str, &str)]) -> (crate::WorkspaceIndex, tempfile::TempDir) {
     let root = tempfile::tempdir().expect("workspace");
     for (path, body) in files {
@@ -479,6 +532,7 @@ const AUGMENTED: &[(&str, &str)] = &[
 fn assert_whole(files: &[(&str, &str)]) -> usize {
     let (index, _root) = indexed(files);
     assert!(assert_reads(&index, None) > 0);
+    assert!(assert_flow_claims(&index) > 0);
     assert_targets(&index)
 }
 
@@ -580,6 +634,7 @@ fn worktree_reads_hold_what_a_pass_over_every_use_gives() {
     let index = index.resolve_edges().expect("resolved edges");
     assert!(index.base().is_some() && index.resolved_edges().is_some());
     assert!(assert_reads(&index, Some(2)) > 0);
+    assert!(assert_flow_claims(&index) > 0);
     assert!(assert_targets(&index) > 0);
 }
 
