@@ -1,10 +1,12 @@
 //! File groups for bounded engine edge inventory reads.
 
 mod calls;
+mod incoming;
 mod names;
 mod scope;
 mod targets;
 mod types;
+pub use incoming::infers_types;
 pub use scope::EngineInventoryScope;
 pub use targets::PackageEdge;
 
@@ -132,33 +134,19 @@ impl ReadService {
                 let index = lines
                     .entry(file.path().clone())
                     .or_insert_with(|| LineIndex::new(file.source()));
-                let offset = usize::try_from(range.start).map_err(|_| graph_call_coverage())?;
                 if selection.types.definitions && !declared_types.contains_key(file.path()) {
                     declared_types.insert(file.path().clone(), types::declared_types(file)?);
                 }
                 let declared_type = declared_types
                     .get(file.path())
                     .and_then(|types| types.get(&range.start))
-                    .map(|offsets| {
-                        offsets
-                            .iter()
-                            .map(|offset| {
-                                Ok((
-                                    index.position(PositionEncoding::Utf8, *offset)?,
-                                    index.position(PositionEncoding::Utf16, *offset)?,
-                                ))
-                            })
-                            .collect::<Result<Vec<_>, RiftError>>()
-                    })
-                    .transpose()?;
-                group.positions.push(InventoryPosition {
-                    symbol: seed.clone(),
-                    utf8: index.position(PositionEncoding::Utf8, offset)?,
-                    utf16: index.position(PositionEncoding::Utf16, offset)?,
+                    .map(Vec::as_slice);
+                group.positions.push(InventoryPosition::new(
+                    seed.clone(),
+                    (symbol, range),
                     declared_type,
-                    type_declaration: symbol.kinds.contains(&SymbolKind::Type),
-                    implementation_kind: super::heritage_edges::implementation_kind(symbol),
-                });
+                    index,
+                )?);
             }
         }
         let names = selection.references && !selection.reads_uses();
@@ -188,7 +176,7 @@ impl ReadService {
                 .index()
                 .file(&group.target.file.path)
                 .ok_or_else(graph_call_coverage)?;
-            group.target_sites = targets::sites(self, file, &group.seeds, selection)?;
+            group.target_sites = targets::sites(self, file, &group.seeds, selection, &|_| true)?;
             if names {
                 group.names = names::written(self, file, &owners)?;
             }
@@ -252,16 +240,7 @@ fn inventory_file<'group>(
     match grouped.entry(file.path().clone()) {
         std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
         std::collections::btree_map::Entry::Vacant(entry) => {
-            Ok(entry.insert(EngineInventoryFile {
-                language: file.syntax().language().clone(),
-                target: ReferenceTarget::file(root, root, file)?,
-                positions: Vec::new(),
-                seeds: BTreeSet::new(),
-                call_sites: Vec::new(),
-                target_sites: Vec::new(),
-                names: Vec::new(),
-                has_static_calls: file.syntax().static_facts().is_some(),
-            }))
+            Ok(entry.insert(EngineInventoryFile::new(file, root)?))
         }
     }
 }
@@ -332,6 +311,20 @@ impl EngineInventory {
 }
 
 impl EngineInventoryFile {
+    /// `file` of the project at `root`, with nothing to ask about it yet.
+    fn new(file: &rift_index::IndexedFile, root: &std::path::Path) -> Result<Self, RiftError> {
+        Ok(Self {
+            language: file.syntax().language().clone(),
+            target: ReferenceTarget::file(root, root, file)?,
+            positions: Vec::new(),
+            seeds: BTreeSet::new(),
+            call_sites: Vec::new(),
+            target_sites: Vec::new(),
+            names: Vec::new(),
+            has_static_calls: file.syntax().static_facts().is_some(),
+        })
+    }
+
     /// Reads this file in one exchange, with bounded groups of requests in flight.
     ///
     /// # Errors
@@ -903,6 +896,38 @@ async fn read_heritage(
 }
 
 impl InventoryPosition {
+    /// The declaration `symbol` of `address`, whose name stands at `name`. `declared_type`
+    /// holds the offset of each name in its written type, and is `None` where it writes none.
+    fn new(
+        address: SymbolAddress,
+        (symbol, name): (&rift_syntax::SyntaxSymbol, rift_syntax::ByteRange),
+        declared_type: Option<&[usize]>,
+        lines: &LineIndex,
+    ) -> Result<Self, RiftError> {
+        let offset = usize::try_from(name.start).map_err(|_| graph_call_coverage())?;
+        let declared_type = declared_type
+            .map(|offsets| {
+                offsets
+                    .iter()
+                    .map(|offset| {
+                        Ok((
+                            lines.position(PositionEncoding::Utf8, *offset)?,
+                            lines.position(PositionEncoding::Utf16, *offset)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, RiftError>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            symbol: address,
+            utf8: lines.position(PositionEncoding::Utf8, offset)?,
+            utf16: lines.position(PositionEncoding::Utf16, offset)?,
+            declared_type,
+            type_declaration: symbol.kinds.contains(&SymbolKind::Type),
+            implementation_kind: super::heritage_edges::implementation_kind(symbol),
+        })
+    }
+
     fn append_type_items(
         &self,
         file: &EngineFile,
@@ -1441,7 +1466,7 @@ mod tests {
     #[test]
     fn the_edges_of_an_address_decide_what_an_engine_is_asked()
     -> Result<(), Box<dyn std::error::Error>> {
-        use EngineInventoryScope::{Address, Nothing, Project};
+        use EngineInventoryScope::{Address, Naming, Nothing, Project};
         use TraversalDirection::{In, Out};
 
         let directory = tempfile::tempdir()?;
@@ -1456,7 +1481,8 @@ mod tests {
             ("#two", EdgeKind::References, Out, Address),
             ("#two", EdgeKind::Extends, Out, Address),
             ("#two", EdgeKind::HasType, In, Nothing),
-            ("#Base", EdgeKind::Extends, In, Project),
+            ("#Base", EdgeKind::Extends, In, Naming { inferring: true }),
+            ("#Base", EdgeKind::HasType, In, Naming { inferring: true }),
             ("#one", EdgeKind::References, In, Project),
             // A type of a dependency, which declares nothing in the project.
             ("#Session", EdgeKind::Extends, In, Project),

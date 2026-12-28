@@ -47,7 +47,7 @@ fn authored_sites_share_reference_type_and_heritage_positions() -> TestResult {
         .0
         .into_iter()
         .collect();
-    let found = sites(&reads, file, &seeds, selection())?;
+    let found = sites(&reads, file, &seeds, selection(), &|_| true)?;
     let heritage = found
         .iter()
         .find(|site| site.kinds.contains(&EdgeKind::Extends))
@@ -70,7 +70,7 @@ fn authored_sites_share_reference_type_and_heritage_positions() -> TestResult {
         types: rift_search::sparql::TypeSelection::default(),
         ..selection()
     };
-    assert!(sites(&reads, file, &seeds, calls_only)?.is_empty());
+    assert!(sites(&reads, file, &seeds, calls_only, &|_| true)?.is_empty());
     Ok(())
 }
 
@@ -258,7 +258,7 @@ fn local_type_sites_keep_definition_answers_in_the_type_inventory() -> TestResul
         .0
         .into_iter()
         .collect();
-    let site = sites(&reads, file, &seeds, selection())?
+    let site = sites(&reads, file, &seeds, selection(), &|_| true)?
         .into_iter()
         .find(|site| site.kinds.contains(&EdgeKind::HasType))
         .ok_or("annotation")?;
@@ -331,7 +331,7 @@ fn engine_targets_at_statically_named_sites_take_the_static_name_of_their_owner(
         .0
         .into_iter()
         .collect();
-    let found = sites(&reads, file, &seeds, selection())?;
+    let found = sites(&reads, file, &seeds, selection(), &|_| true)?;
     let site = |name: &str| {
         found
             .iter()

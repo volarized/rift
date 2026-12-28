@@ -71,11 +71,56 @@ pub(super) struct Answer {
     locations: Vec<Location>,
 }
 
+/// The text of `file` at `range`.
+pub(super) fn text(
+    file: &rift_index::IndexedFile,
+    range: rift_syntax::ByteRange,
+) -> Result<&str, RiftError> {
+    let start = usize::try_from(range.start).map_err(|_| graph_call_coverage())?;
+    let end = usize::try_from(range.end).map_err(|_| graph_call_coverage())?;
+    file.source()
+        .get(start..end)
+        .ok_or_else(graph_call_coverage)
+}
+
+/// The places in the headers of `file` that name a supertype of the kinds `selection` reads
+/// and that `named` accepts.
+fn headers<'file>(
+    file: &'file rift_index::IndexedFile,
+    selection: EngineInventorySelection,
+    named: &dyn Fn(&str) -> bool,
+) -> Result<Vec<&'file rift_syntax::HeritageEdge>, RiftError> {
+    let mut headers = Vec::new();
+    for header in file
+        .syntax()
+        .static_facts()
+        .into_iter()
+        .flat_map(rift_syntax::StaticFacts::heritage_edges)
+    {
+        if super::selected_heritage(selection, header.kind) && named(text(file, header.target)?) {
+            headers.push(header);
+        }
+    }
+    Ok(headers)
+}
+
+/// Whether [`sites`] finds a supertype in a header of `file`.
+pub(super) fn writes_header(
+    file: &rift_index::IndexedFile,
+    selection: EngineInventorySelection,
+    named: &dyn Fn(&str) -> bool,
+) -> Result<bool, RiftError> {
+    Ok(!headers(file, selection, named)?.is_empty())
+}
+
+/// The places in the declarations of `seeds` that name what an edge of `selection` leads to.
+/// `named` leaves out a type or a supertype by its text.
 pub(super) fn sites(
     reads: &ReadService,
     file: &rift_index::IndexedFile,
     seeds: &BTreeSet<SymbolAddress>,
     selection: EngineInventorySelection,
+    named: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Site>, RiftError> {
     if !selection.references
         && !selection.types.definitions
@@ -94,7 +139,10 @@ pub(super) fn sites(
         if selection.references && reference.role != rift_core::ReferenceRole::Definition {
             kinds.push(EdgeKind::References);
         }
-        if selection.types.definitions && reference.role == rift_core::ReferenceRole::Type {
+        if selection.types.definitions
+            && reference.role == rift_core::ReferenceRole::Type
+            && named(text(file, reference.target)?)
+        {
             kinds.push(EdgeKind::HasType);
         }
         if kinds.is_empty() {
@@ -113,6 +161,10 @@ pub(super) fn sites(
     if selection.references {
         reference_sites(reads, file, seeds, &lines, &mut sites)?;
     }
+    let written = headers(file, selection, named)?;
+    if written.is_empty() {
+        return Ok(sites.into_values().collect());
+    }
     let mut headers = BTreeMap::new();
     for seed in seeds {
         for edge in reads.edges_at(seed, TraversalDirection::Out)?.list() {
@@ -124,15 +176,7 @@ pub(super) fn sites(
             }
         }
     }
-    for header in facts.heritage_edges() {
-        let selected = match header.kind {
-            EdgeKind::Extends => selection.types.extends,
-            EdgeKind::Implements => selection.types.implements,
-            _ => false,
-        };
-        if !selected {
-            continue;
-        }
+    for header in written {
         let caller = headers
             .get(&(header.kind, header.target.start, header.target.end))
             .cloned();
@@ -213,11 +257,7 @@ fn insert(
         return Ok(());
     }
     let start = usize::try_from(range.start).map_err(|_| graph_call_coverage())?;
-    let end = usize::try_from(range.end).map_err(|_| graph_call_coverage())?;
-    let name = file
-        .source()
-        .get(start..end)
-        .ok_or_else(graph_call_coverage)?;
+    let name = text(file, range)?;
     let at = name
         .char_indices()
         .next_back()

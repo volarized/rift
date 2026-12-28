@@ -4,7 +4,7 @@
 mod inventory;
 pub use inventory::{
     EngineInventory, EngineInventoryAnswer, EngineInventoryFile, EngineInventoryScope,
-    EngineInventorySelection, PackageEdge, ReferenceSites,
+    EngineInventorySelection, PackageEdge, ReferenceSites, infers_types,
 };
 use rift_protocol::index::StoredEdge;
 

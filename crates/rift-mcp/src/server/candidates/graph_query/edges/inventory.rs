@@ -13,6 +13,7 @@ use super::{AcquiredAdjacency, RequestDeadline, ResolvedWorkspace, RiftMcp, cove
 
 mod cache;
 pub(crate) use cache::EngineInventoryCache;
+use cache::{InventoryAsked, InventoryKey};
 
 #[cfg(test)]
 tokio::task_local! {
@@ -25,10 +26,58 @@ tokio::task_local! {
 #[cfg(test)]
 type PreparationStarted = Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Send + Sync>;
 
-/// The declarations a whole-inventory read walks and the facts it reads for each.
+/// The declarations an inventory read asks language servers about.
+#[derive(Clone, Copy)]
+enum InventorySeeds<'seeds> {
+    /// These declarations.
+    Declarations(&'seeds [SymbolAddress]),
+    /// These declarations, for the edges that end at one of `project`.
+    Inferring {
+        seeds: &'seeds [SymbolAddress],
+        project: &'seeds BTreeSet<SymbolAddress>,
+    },
+    /// Each Rust and Java declaration that can have an edge of a type kind to this type of
+    /// the project.
+    Incoming(&'seeds SymbolAddress),
+}
+
+impl InventorySeeds<'_> {
+    /// The addresses, and whether the read asks for the edges that reach them.
+    fn held(self) -> (Vec<SymbolAddress>, bool) {
+        match self {
+            Self::Declarations(seeds) | Self::Inferring { seeds, .. } => (seeds.to_vec(), false),
+            Self::Incoming(address) => (vec![address.clone()], true),
+        }
+    }
+
+    fn asked(self) -> InventoryAsked {
+        match self {
+            Self::Declarations(_) => InventoryAsked::Project,
+            Self::Inferring { .. } => InventoryAsked::Inferring,
+            Self::Incoming(address) => InventoryAsked::Incoming(address.clone()),
+        }
+    }
+}
+
+/// The questions about `seeds`, or with `incoming` those for the edges that reach the one seed.
+fn inventory_files(
+    reads: &rift_server::ReadService,
+    (seeds, incoming): (&[SymbolAddress], bool),
+    engines: &rift_server::EnginePool,
+    selection: rift_server::EngineInventorySelection,
+    awaited: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<rift_server::EngineInventoryFile>, RiftError> {
+    let stopped = || awaited.is_cancelled();
+    match seeds {
+        [target] if incoming => reads.engine_incoming_files(target, engines, selection, &stopped),
+        _ => reads.engine_inventory_files(seeds, engines, selection, &stopped),
+    }
+}
+
+/// The declarations an inventory read walks and the facts it reads for each.
 #[derive(Clone, Copy)]
 struct InventorySelection<'seeds> {
-    seeds: &'seeds [SymbolAddress],
+    seeds: InventorySeeds<'seeds>,
     facts: rift_server::EngineInventorySelection,
 }
 
@@ -93,6 +142,52 @@ impl InventoryRead {
 
     fn charge(&mut self, records: usize) {
         self.records = self.records.saturating_add(records);
+    }
+
+    /// The edges of this read whose target `accepts`, with what the read says about itself. An
+    /// installed file stays only where such an edge needs it.
+    fn into_edges_to(self, accepts: impl Fn(&SymbolAddress) -> bool) -> Self {
+        let mut kept = Self {
+            warnings: self.warnings,
+            partial: self.partial,
+            ..Self::default()
+        };
+        for edge in self.edge_facts {
+            if accepts(&edge.to) {
+                kept.charge(1);
+                kept.admit_edge(edge);
+            }
+        }
+        let mut ends = BTreeSet::new();
+        for edge in &kept.edge_facts {
+            ends.extend([edge.from.clone(), edge.to.clone()]);
+        }
+        kept.installed = self.installed;
+        kept.installed.retain(|address, _| ends.contains(address));
+        kept.named_package_symbols = self.named_package_symbols;
+        kept.named_package_symbols
+            .retain(|address, _| ends.contains(address));
+        kept
+    }
+
+    /// Adds the edges of `read` that reach `address`, with what `read` says about itself.
+    fn admit_edges_to(&mut self, address: &SymbolAddress, read: &Self) {
+        let positions = read.incoming_edges.get(address).into_iter().flatten();
+        for edge in positions.filter_map(|position| read.edge_facts.get(*position)) {
+            for end in [&edge.from, &edge.to] {
+                if let Some(target) = read.installed.get(end) {
+                    self.installed.insert(end.clone(), Arc::clone(target));
+                }
+                if let Some(named) = read.named_package_symbols.get(end) {
+                    self.named_package_symbols
+                        .insert(end.clone(), named.clone());
+                }
+            }
+            self.charge(1);
+            self.admit_edge(edge.clone());
+        }
+        self.partial |= read.partial;
+        self.extend_warnings(read.warnings.iter().cloned());
     }
 
     fn extend_warnings(&mut self, warnings: impl IntoIterator<Item = ReadWarning>) {
@@ -234,7 +329,7 @@ impl RiftMcp {
             .server_configuration()
             .num_workers;
         let inventory = InventorySelection {
-            seeds: &seeds,
+            seeds: InventorySeeds::Declarations(&seeds),
             facts: rift_server::EngineInventorySelection {
                 calls: required.adjacency.calls,
                 references,
@@ -374,8 +469,12 @@ impl RiftMcp {
         inventory: &InventorySelection<'_>,
         end: tokio::time::Instant,
     ) -> Result<Arc<InventoryRead>, RiftError> {
+        let key = InventoryKey {
+            selection: inventory.facts,
+            asked: inventory.seeds.asked(),
+        };
         let mut cache = resolved.published.engine_inventory.entries.lock().await;
-        if let Some(read) = cache.get(inventory.facts, tokio::time::Instant::now()) {
+        if let Some(read) = cache.get(key.clone(), tokio::time::Instant::now()) {
             return Ok(read);
         }
         // No language server could answer a question about any file.
@@ -386,8 +485,70 @@ impl RiftMcp {
             InventoryRead::default()
         };
         self.accept_unmoved_tree(resolved).await?;
+        let read = Arc::new(match inventory.seeds {
+            InventorySeeds::Inferring { project, .. } => {
+                read.into_edges_to(|target| project.contains(target))
+            }
+            _ => read,
+        });
+        cache.remember(key, Arc::clone(&read), end);
+        Ok(read)
+    }
+
+    /// Reads the edges of the type kinds in `facts` that reach `address`, a type of the
+    /// project, and remembers them. `inferring` also asks about each declaration in a language
+    /// that infers types, once for all types.
+    async fn incoming_types(
+        &self,
+        resolved: &ResolvedWorkspace,
+        engines: &Arc<rift_server::EnginePool>,
+        (address, inferring): (&SymbolAddress, bool),
+        facts: rift_server::EngineInventorySelection,
+        end: tokio::time::Instant,
+    ) -> Result<Arc<InventoryRead>, RiftError> {
+        let seeds = InventorySeeds::Incoming(address);
+        let key = InventoryKey {
+            selection: facts,
+            asked: seeds.asked(),
+        };
+        let held = &resolved.published.engine_inventory.incoming;
+        let known = held
+            .lock()
+            .await
+            .get(key.clone(), tokio::time::Instant::now());
+        if let Some(read) = known {
+            return Ok(read);
+        }
+        let inventory = InventorySelection { seeds, facts };
+        let read = self
+            .read_engine_inventory(resolved, engines, &inventory, end)
+            .await?;
+        self.accept_unmoved_tree(resolved).await?;
+        let mut read = read.into_edges_to(|target| target == address);
+        if inferring {
+            let capture = Arc::clone(&resolved.published.reads);
+            let (seeds, project) = self
+                .lanes
+                .read
+                .run("engine inventory seeds", move || {
+                    let (project, _) = capture.local_search_view_input()?.inventory_seeds()?;
+                    let infers =
+                        |seed: &&SymbolAddress| rift_server::infers_types(&seed.language());
+                    let seeds: Vec<_> = project.iter().filter(infers).cloned().collect();
+                    Ok((seeds, project.into_iter().collect::<BTreeSet<_>>()))
+                })
+                .await?;
+            let seeds = InventorySeeds::Inferring {
+                seeds: &seeds,
+                project: &project,
+            };
+            let inventory = InventorySelection { seeds, facts };
+            let shared =
+                Box::pin(self.engine_inventory(resolved, engines, &inventory, end)).await?;
+            read.admit_edges_to(address, &shared);
+        }
         let read = Arc::new(read);
-        cache.remember(inventory.facts, Arc::clone(&read), end);
+        held.lock().await.remember(key, Arc::clone(&read), end);
         Ok(read)
     }
 
@@ -404,7 +565,7 @@ impl RiftMcp {
         #[cfg(test)]
         let started = PREPARATION_STARTED.try_with(Arc::clone).ok();
         let reads = Arc::clone(&resolved.published.reads);
-        let seeds = inventory.seeds.to_vec();
+        let (seeds, incoming) = inventory.seeds.held();
         let capture = Arc::clone(&reads);
         let asked = Arc::clone(engines);
         let selection = inventory.facts;
@@ -436,12 +597,9 @@ impl RiftMcp {
                 } else {
                     rift_server::DocumentSources::default()
                 };
-                let stopped = || awaited.is_cancelled();
-                Ok((
-                    capture.engine_inventory_files(&seeds, &asked, selection, &stopped)?,
-                    InventoryRead::default(),
-                    sources,
-                ))
+                let files =
+                    inventory_files(&capture, (&seeds, incoming), &asked, selection, awaited)?;
+                Ok((files, InventoryRead::default(), sources))
             })
             .await?;
         let capture = Arc::clone(&reads);
@@ -601,6 +759,41 @@ impl RiftMcp {
         &self,
         resolved: &ResolvedWorkspace,
         kind: EdgeKind,
+        at: (&SymbolAddress, TraversalDirection),
+        occurrences: Option<rift_search::sparql::OccurrenceSelection>,
+        end: tokio::time::Instant,
+    ) -> Result<Arc<InventoryRead>, RiftError> {
+        let types = rift_search::sparql::TypeSelection {
+            definitions: kind == EdgeKind::HasType,
+            extends: kind == EdgeKind::Extends,
+            implements: kind == EdgeKind::Implements,
+        };
+        self.inventory_at(resolved, (kind, types), at, occurrences, end)
+            .await
+    }
+
+    /// [`Self::inventory_for_kind`] for `extends`, `implements` and `has_type` at once, so
+    /// that each file is opened for one read and not for three.
+    pub(super) async fn inventory_of_types(
+        &self,
+        resolved: &ResolvedWorkspace,
+        at: (&SymbolAddress, TraversalDirection),
+        end: tokio::time::Instant,
+    ) -> Result<Arc<InventoryRead>, RiftError> {
+        let types = rift_search::sparql::TypeSelection {
+            definitions: true,
+            extends: true,
+            implements: true,
+        };
+        // Each of the three kinds asks about the same declarations.
+        self.inventory_at(resolved, (EdgeKind::HasType, types), at, None, end)
+            .await
+    }
+
+    async fn inventory_at(
+        &self,
+        resolved: &ResolvedWorkspace,
+        (kind, types): (EdgeKind, rift_search::sparql::TypeSelection),
         (address, direction): (&SymbolAddress, TraversalDirection),
         occurrences: Option<rift_search::sparql::OccurrenceSelection>,
         end: tokio::time::Instant,
@@ -616,11 +809,7 @@ impl RiftMcp {
             reference_sites: rift_server::ReferenceSites::Uses,
             enclosing: kind == EdgeKind::References,
             occurrences,
-            types: rift_search::sparql::TypeSelection {
-                definitions: kind == EdgeKind::HasType,
-                extends: kind == EdgeKind::Extends,
-                implements: kind == EdgeKind::Implements,
-            },
+            types,
             batch_inputs: usize::try_from(workers).unwrap_or(1),
         };
         {
@@ -642,29 +831,27 @@ impl RiftMcp {
                 capture.engine_inventory_scope(&seed, (kind, direction), &asked)
             })
             .await?;
+        let served = resolved.published.reads.uses_edge_engines(&engines);
         match scope {
-            rift_server::EngineInventoryScope::Nothing => {
-                return Ok(Arc::new(InventoryRead::default()));
-            }
             rift_server::EngineInventoryScope::Address => {
-                let seeds = [address.clone()];
-                let facts = rift_server::EngineInventorySelection {
-                    reference_sites: rift_server::ReferenceSites::Names,
-                    ..facts
-                };
                 let inventory = InventorySelection {
-                    seeds: &seeds,
-                    facts,
+                    seeds: InventorySeeds::Declarations(std::slice::from_ref(address)),
+                    facts: rift_server::EngineInventorySelection {
+                        reference_sites: rift_server::ReferenceSites::Names,
+                        ..facts
+                    },
                 };
                 return self
                     .read_engine_inventory(resolved, &engines, &inventory, end)
                     .await
                     .map(Arc::new);
             }
-            rift_server::EngineInventoryScope::Project => {}
-        }
-        if !resolved.published.reads.uses_edge_engines(&engines) {
-            return Ok(Arc::new(InventoryRead::default()));
+            rift_server::EngineInventoryScope::Naming { inferring } if served => {
+                let asked = (address, inferring);
+                return Box::pin(self.incoming_types(resolved, &engines, asked, facts, end)).await;
+            }
+            rift_server::EngineInventoryScope::Project if served => {}
+            _ => return Ok(Arc::new(InventoryRead::default())),
         }
         let capture = Arc::clone(&resolved.published.reads);
         let seeds = self
@@ -678,7 +865,7 @@ impl RiftMcp {
             resolved,
             &engines,
             &InventorySelection {
-                seeds: &seeds,
+                seeds: InventorySeeds::Declarations(&seeds),
                 facts,
             },
             end,

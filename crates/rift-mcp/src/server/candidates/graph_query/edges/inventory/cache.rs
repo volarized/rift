@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rift_protocol::read::ReadWarning;
+use rift_protocol::read::{ReadWarning, SymbolAddress};
 use rift_server::EngineInventorySelection;
 use tokio::time::Instant;
 
@@ -13,10 +13,42 @@ use crate::server::candidates::graph_query::installed::InstalledRefusals;
 /// An answer past it is not retained and is read from the engine again on the next request.
 const RETAINED_RECORDS_MAX: usize = 200_000;
 
+/// What an inventory read asked about.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum InventoryAsked {
+    /// Each declaration of the project.
+    #[default]
+    Project,
+    /// Each declaration in a language that infers types, for the edges that end in the project.
+    Inferring,
+    /// What can have an edge to this type of the project.
+    Incoming(SymbolAddress),
+}
+
+/// The facts a read selects, and the declarations it reads them from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct InventoryKey {
+    pub(super) selection: EngineInventorySelection,
+    pub(super) asked: InventoryAsked,
+}
+
+impl From<EngineInventorySelection> for InventoryKey {
+    fn from(selection: EngineInventorySelection) -> Self {
+        Self {
+            selection,
+            asked: InventoryAsked::Project,
+        }
+    }
+}
+
 /// Engine answers owned by one published source and configuration.
 #[derive(Debug, Default)]
 pub(crate) struct EngineInventoryCache {
+    /// Reads of many declarations. A read holds the lock while it asks, so that a second
+    /// question waits for its answer.
     pub(super) entries: tokio::sync::Mutex<InventoryEntries>,
+    /// The edges to single types. No read holds the lock while it asks.
+    pub(super) incoming: tokio::sync::Mutex<InventoryEntries>,
     /// Packages whose refused installed sources this publication has logged.
     pub(in crate::server::candidates::graph_query) refusals: Arc<InstalledRefusals>,
 }
@@ -27,6 +59,7 @@ impl EngineInventoryCache {
     pub(crate) fn for_snapshot(&self) -> Self {
         Self {
             entries: tokio::sync::Mutex::default(),
+            incoming: tokio::sync::Mutex::default(),
             refusals: Arc::clone(&self.refusals),
         }
     }
@@ -37,6 +70,7 @@ impl EngineInventoryCache {
     /// Forgets every answer, so the next read asks the engine again.
     pub(crate) async fn clear(&self) {
         self.entries.lock().await.reads.clear();
+        self.incoming.lock().await.reads.clear();
     }
 }
 
@@ -47,7 +81,7 @@ pub(super) struct InventoryEntries {
 
 #[derive(Debug)]
 struct SavedInventory {
-    selection: EngineInventorySelection,
+    key: InventoryKey,
     read: Arc<InventoryRead>,
     expires: Option<Instant>,
 }
@@ -55,23 +89,25 @@ struct SavedInventory {
 impl InventoryEntries {
     pub(super) fn get(
         &mut self,
-        selection: EngineInventorySelection,
+        key: impl Into<InventoryKey>,
         now: Instant,
     ) -> Option<Arc<InventoryRead>> {
+        let key = key.into();
         self.reads
             .retain(|held| held.expires.is_none_or(|end| now < end));
         self.reads
             .iter()
-            .find(|held| held.selection == selection)
+            .find(|held| held.key == key)
             .map(|held| Arc::clone(&held.read))
     }
 
     pub(super) fn remember(
         &mut self,
-        selection: EngineInventorySelection,
+        key: impl Into<InventoryKey>,
         read: Arc<InventoryRead>,
         end: Instant,
     ) {
+        let key = key.into();
         // Installed bytes and engine positions belong to this request's capture.
         // Reread external targets on the next request rather than retain unverified files.
         if !read.installed.is_empty() || !read.named_package_symbols.is_empty() {
@@ -89,7 +125,7 @@ impl InventoryEntries {
         if charged > RETAINED_RECORDS_MAX {
             return;
         }
-        self.reads.retain(|held| held.selection != selection);
+        self.reads.retain(|held| held.key != key);
         while !self.reads.is_empty()
             && self
                 .reads
@@ -107,7 +143,7 @@ impl InventoryEntries {
                 .iter()
                 .any(|warning| matches!(warning, ReadWarning::EngineReadinessUnconfirmed { .. }));
         self.reads.push(SavedInventory {
-            selection,
+            key,
             read,
             expires: provisional.then_some(end),
         });

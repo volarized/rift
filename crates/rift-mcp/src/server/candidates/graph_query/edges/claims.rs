@@ -269,13 +269,11 @@ impl RiftMcp {
                 .map(|inventory| inventory_rows(&inventory, EdgeKind::References, fqdn, direction))
             }
         });
-        for kind in INVENTORY_KINDS {
-            let at = (fqdn, direction);
-            answers.push(
-                Box::pin(self.inventory_for_kind(resolved, kind, at, None, end))
-                    .await
-                    .map(|inventory| inventory_rows(&inventory, kind, fqdn, direction)),
-            );
+        match Box::pin(self.inventory_of_types(resolved, (fqdn, direction), end)).await {
+            Ok(inventory) => answers.extend(
+                INVENTORY_KINDS.map(|kind| Ok(inventory_rows(&inventory, kind, fqdn, direction))),
+            ),
+            Err(error) => answers.push(Err(error)),
         }
         answers
     }

@@ -34,7 +34,7 @@ pub use engine_read::{
     CallCorroboration, CallDestination, CallProvider, DocumentSources, EngineInventory,
     EngineInventoryAnswer, EngineInventoryFile, EngineInventoryScope, EngineInventorySelection,
     EngineReferences, GraphCalls, GraphReferences, PackageEdge, ReferenceSites,
-    captured_graph_calls, captured_graph_references, graph_calls, graph_references,
+    captured_graph_calls, captured_graph_references, graph_calls, graph_references, infers_types,
     installed_graph_calls, resolve_engine_references, uses_engine_references,
 };
 pub use history::{FillCounts, FillProgress, StoredHistory};
