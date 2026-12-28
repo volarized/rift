@@ -135,6 +135,9 @@ impl LocalSymbolViewInput {
             let selected = match selection {
                 rift_search::sparql::SymbolSelection::All => true,
                 rift_search::sparql::SymbolSelection::Named(name) => symbol?.facts().name() == name,
+                rift_search::sparql::SymbolSelection::AnyNamed(names) => {
+                    names.contains(symbol?.facts().name())
+                }
                 rift_search::sparql::SymbolSelection::Identified(_) => false,
             };
             if selected {
@@ -385,10 +388,7 @@ impl LocalSymbolViewInput {
         let index = &self.material.index;
         let check = || check_graph_projection(cancellation, deadline);
         let mut write = |symbol: &rift_index::ReadableSymbol, address: SymbolNode<'_>| {
-            let facts = symbol.facts();
-            if !matches_symbol(selection, address, facts.name()) {
-                return Ok(());
-            }
+            // A symbol is selected by the name of any of its declarations.
             if let SymbolNode::Established(id) = address {
                 for contribution in symbol_contributions(reads, id)?.contributions() {
                     let candidate = rift_protocol::occurrence::OccurrenceCandidate::from(
@@ -405,6 +405,10 @@ impl LocalSymbolViewInput {
                         })
                     })?;
                 }
+                return Ok(());
+            }
+            let facts = symbol.facts();
+            if !matches_symbol(selection, address, facts.name()) {
                 return Ok(());
             }
             dataset.insert(GraphFact::SymbolDetails {
@@ -1035,23 +1039,31 @@ fn selected_objects<'view>(
         Result<&'view rift_index::ReadableSymbol, RiftError>,
     ),
 > {
-    use rift_search::sparql::SymbolSelection;
-    index.objects_matching(move |id, facts| match selection {
-        SymbolSelection::All => true,
-        SymbolSelection::Named(name) => facts.name() == name,
-        SymbolSelection::Identified(selected) => id.as_str() == selected,
+    use rift_search::sparql::SymbolNode;
+    index.objects_matching(move |id, facts| {
+        matches_symbol(selection, SymbolNode::Established(id), facts.name())
     })
 }
 
+/// Whether `selection` asks for the symbol at `address`, of which one declaration states `name`.
+///
+/// A file module also has the name of its file, which none of its declarations has to state:
+/// another file can add to the module under the name it imports it by.
 fn matches_symbol(
     selection: rift_search::sparql::SymbolSelection<'_>,
     address: rift_search::sparql::SymbolNode<'_>,
     name: &str,
 ) -> bool {
     use rift_search::sparql::{SymbolNode, SymbolSelection};
+    let named = |carries: &dyn Fn(&str) -> bool| {
+        carries(name)
+            || matches!(address, SymbolNode::Established(id)
+                if !id.as_str().contains('#') && carries(&id.path().specifier()))
+    };
     match selection {
         SymbolSelection::All => true,
-        SymbolSelection::Named(selected) => selected == name,
+        SymbolSelection::Named(selected) => named(&|name| name == selected),
+        SymbolSelection::AnyNamed(selected) => named(&|name| selected.contains(name)),
         SymbolSelection::Identified(selected) => {
             matches!(address, SymbolNode::Established(id) if selected == id.as_str())
         }

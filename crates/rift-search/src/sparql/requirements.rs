@@ -1,5 +1,7 @@
 //! Projection proofs for the facts a graph query needs.
 
+use std::collections::BTreeSet;
+
 use oxrdf::vocab::{rdf, xsd};
 use rift_protocol::read::{EdgeKind, SymbolAddress, TraversalDirection};
 use spargebra::Query;
@@ -16,6 +18,8 @@ pub enum SymbolSelection<'query> {
     All,
     /// Captured symbols with this exact name.
     Named(&'query str),
+    /// Captured symbols with one of these exact names.
+    AnyNamed(&'query BTreeSet<String>),
     /// One established canonical identity.
     Identified(&'query str),
 }
@@ -163,7 +167,14 @@ impl GraphQuery {
             }
             _ => None,
         };
-        selection.or_else(|| self.symbol_only().then_some(SymbolSelection::All))
+        let selection = selection.or_else(|| self.symbol_only().then_some(SymbolSelection::All));
+        // `VALUES`, `FILTER` and a pattern around an `OPTIONAL` can state the names as well.
+        match (selection, &self.admission().symbol_names) {
+            (Some(SymbolSelection::All), Some(names)) if self.symbol_only() => {
+                Some(SymbolSelection::AnyNamed(names))
+            }
+            (selection, _) => selection,
+        }
     }
 
     /// Proves that a graph pattern needs only the syntax elements of selected declarations.

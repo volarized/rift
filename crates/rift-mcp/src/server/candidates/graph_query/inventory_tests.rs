@@ -396,6 +396,356 @@ async fn patterns_of_symbols_answer_the_same_rows_without_their_class() -> TestR
     Ok(())
 }
 
+/// Several exact names answer what reading every symbol and comparing its name answers.
+#[tokio::test]
+async fn queries_by_several_names_answer_as_the_whole_inventory_does() -> TestResult {
+    let (_directory, server) = named_fixture().await?;
+    let whole = "?s a :Symbol; :name ?n; :kind ?k \
+                 FILTER (STR(?n) IN ('leaf', 'mid', 'Ring', 'missing'))";
+    let expected = answered(&server, &format!("SELECT ?s ?n ?k {{ {whole} }}")).await?;
+    assert!(expected.0.len() >= 4, "{expected:?}");
+    for text in [
+        "VALUES ?n { 'leaf' 'mid' 'Ring' 'missing' } ?s a :Symbol; :name ?n; :kind ?k",
+        "?s a :Symbol; :name ?n; :kind ?k FILTER (?n IN ('leaf', 'mid', 'Ring', 'missing'))",
+        "?s a :Symbol; :name ?n; :kind ?k \
+         FILTER (?n = 'leaf' || ?n = 'mid' || ?n = 'Ring' || ?n = 'missing')",
+        "VALUES ?n { 'leaf' 'mid' 'Ring' 'missing' } ?s :name ?n OPTIONAL { ?s :kind ?k }",
+    ] {
+        let answer = answered(&server, &format!("SELECT ?s ?n ?k {{ {text} }}")).await?;
+        assert_eq!(answer, expected, "{text}");
+    }
+    Ok(())
+}
+
+/// Queries with a name in any place, and whether they have rows.
+const NAMES_IN_ANY_FORM: &[(&str, bool)] = &[
+    ("VALUES ?n { 'leaf' 'mid' } ?s :name ?n; :kind ?k", true),
+    ("VALUES ?n { 'leaf' UNDEF } ?s :name ?n; :kind ?k", true),
+    (
+        "VALUES (?n ?k) { ('leaf' UNDEF) (UNDEF 'class') } ?s :name ?n; :kind ?k",
+        true,
+    ),
+    ("VALUES ?n { 'leaf'@en 'mid' } ?s :name ?n", true),
+    ("VALUES ?n { 'leaf'@en } ?s :name ?n", false),
+    ("?s :name 'leaf'@en", false),
+    ("BIND('leaf' AS ?n) ?s :name ?n; :kind ?k", true),
+    ("?s :name ?n FILTER (?n = 'leaf')", true),
+    ("?s :name ?n FILTER (?n = 'leaf'@en)", false),
+    (
+        "?s :name ?n FILTER (?n = 'leaf'^^<http://www.w3.org/2001/XMLSchema#string>)",
+        true,
+    ),
+    ("?s :name ?n FILTER (?n = 5)", false),
+    ("?s :name ?n FILTER (?n IN ('leaf', 5, 'mid'))", true),
+    ("?s :name ?n FILTER (?n != 'leaf')", true),
+    ("?s :name ?n FILTER (!(?n = 'leaf'))", true),
+    ("?s :name ?n FILTER (!(?n != 'leaf'))", true),
+    ("?s :name ?n FILTER (?n NOT IN ('leaf', 'mid'))", true),
+    (
+        "?s :name ?n; :kind ?k FILTER (?n = 'leaf' || ?k = 'class')",
+        true,
+    ),
+    (
+        "?s :name ?n; :kind ?k FILTER (?n = 'leaf' || ?n = 'mid' && ?k = 'function')",
+        true,
+    ),
+    (
+        "?s :name ?n; :kind ?k FILTER ((?n = 'leaf' || ?k = 'class') && ?n != 'Ring')",
+        true,
+    ),
+    (
+        "?s :name ?n FILTER (IF(?n = 'leaf', true, ?n = 'mid'))",
+        true,
+    ),
+    ("?s :name ?n FILTER (COALESCE(?unbound, ?n = 'leaf'))", true),
+    (
+        "?s :name ?n FILTER (COALESCE(?n = 'leaf', true) || true)",
+        true,
+    ),
+    ("?s :name ?n FILTER (STR(?n) = 'leaf')", true),
+    ("?s :name ?n FILTER (LCASE(?n) = 'ring')", true),
+    (
+        "?s :name ?n BIND(LCASE(?n) AS ?m) FILTER (?m = 'ring')",
+        true,
+    ),
+    ("?s :name ?n BIND(?n AS ?m) FILTER (?m = 'leaf')", true),
+    (
+        "?s a :Symbol; :kind ?k OPTIONAL { ?s :name ?n FILTER (?n = 'leaf') }",
+        true,
+    ),
+    (
+        "?s a :Symbol; :kind ?k OPTIONAL { ?s :name ?n } FILTER (?n = 'leaf')",
+        true,
+    ),
+    (
+        "?s a :Symbol; :kind ?k OPTIONAL { ?s :name ?n } FILTER (!BOUND(?n) || ?n = 'leaf')",
+        true,
+    ),
+    (
+        "?s a :Symbol; :kind ?k OPTIONAL { ?s :name ?n } BIND(?n AS ?m) FILTER (?m = 'leaf')",
+        true,
+    ),
+    (
+        "?s a :Symbol; :kind ?k OPTIONAL { ?s :name ?n; :kind 'class' } VALUES ?n { 'leaf' }",
+        true,
+    ),
+    (
+        "?s :name 'leaf'; :kind ?k OPTIONAL { ?t :name ?n; :kind ?k }",
+        true,
+    ),
+    (
+        "?s :name 'leaf' { ?s :revision ?r OPTIONAL { ?s :kind ?k } }",
+        true,
+    ),
+    (
+        "?s :name 'leaf' { ?s :revision ?r MINUS { ?s :kind 'class' } }",
+        true,
+    ),
+    (
+        "?s :name 'leaf' { ?s :revision ?r FILTER NOT EXISTS { ?s :kind 'class' } }",
+        true,
+    ),
+    (
+        "?s :name ?n OPTIONAL { ?s :kind ?k } FILTER (?n = 'leaf')",
+        true,
+    ),
+    // A `BIND` in the `EXISTS` takes a symbol of another name.
+    (
+        "?s :name 'leaf' FILTER EXISTS { BIND(<rift://symbol/javascript/mid#mid> AS ?s) \
+         FILTER EXISTS { ?s :kind 'function' } }",
+        true,
+    ),
+    (
+        "?s :name 'leaf' FILTER NOT EXISTS { BIND(<rift://symbol/javascript/mid#mid> AS ?s) \
+         FILTER EXISTS { ?s :kind 'function' } }",
+        false,
+    ),
+    (
+        "?s :name 'leaf' BIND(EXISTS { BIND(<rift://symbol/javascript/mid#mid> AS ?s) \
+         FILTER EXISTS { ?s :kind 'function' } } AS ?other)",
+        true,
+    ),
+    // Outside `EXISTS` the two values have to be equal.
+    (
+        "?s :name 'leaf' { BIND(<rift://symbol/javascript/mid#mid> AS ?s) \
+         FILTER EXISTS { ?s :kind 'function' } }",
+        false,
+    ),
+    (
+        "?s :name 'leaf' { SELECT (?t AS ?s) { ?t :name 'mid'; :kind 'function' } }",
+        false,
+    ),
+    // The condition holds of the name that the `BIND` replaces.
+    (
+        "VALUES ?n { 'leaf' } FILTER EXISTS { { FILTER (?n = 'leaf') } \
+         BIND(CONCAT('mi', 'd') AS ?n) FILTER EXISTS { ?t :name ?n; :kind 'function' } }",
+        true,
+    ),
+    // `GRAPH` answers when the graph has a fact, of any symbol.
+    ("GRAPH <urn:rift:graph:local> {} BIND(1 AS ?v)", true),
+    (
+        "GRAPH <urn:rift:graph:local> { OPTIONAL { ?s :name 'missing' } } BIND(1 AS ?v)",
+        true,
+    ),
+    (
+        "GRAPH <urn:rift:graph:local> {} FILTER NOT EXISTS { ?s :name 'missing' } \
+         BIND(1 AS ?v)",
+        true,
+    ),
+    // A class binds the name that the first `OPTIONAL` leaves open.
+    (
+        "VALUES ?n { 'missing' } { ?s :name 'leaf' OPTIONAL { ?s :name ?n; :kind 'class' } \
+         OPTIONAL { ?t :name ?n; :kind 'class' } }",
+        false,
+    ),
+    (
+        "{ ?s :name 'leaf' } UNION { ?s a :Symbol; :kind 'class' }",
+        true,
+    ),
+    (
+        "{ ?s :name ?n } UNION { ?s a :Symbol; :kind 'class' } VALUES ?n { 'leaf' }",
+        true,
+    ),
+    (
+        "?s :name ?n { VALUES ?n { 'leaf' } } UNION { ?s a :Symbol; :kind 'class' }",
+        true,
+    ),
+    (
+        "{ ?s :name 'leaf' } UNION { ?s :name 'mid' } ?s a :Symbol; :kind ?k",
+        true,
+    ),
+    (
+        "?s a :Symbol; :kind 'function' MINUS { ?s :name 'leaf' }",
+        true,
+    ),
+    ("?s :name ?n MINUS { VALUES ?n { 'leaf' } }", true),
+    (
+        "?s :name 'leaf' FILTER NOT EXISTS { ?t :name 'mid'; :kind 'class' }",
+        true,
+    ),
+    (
+        "?s a :Symbol; :kind ?k FILTER EXISTS { ?s :name 'leaf' }",
+        true,
+    ),
+    (
+        "?s a :Symbol; :kind ?k FILTER NOT EXISTS { ?s :name 'leaf' }",
+        true,
+    ),
+    (
+        "{ SELECT ?s ?n { ?s :name ?n } } FILTER (?n = 'leaf')",
+        true,
+    ),
+    (
+        "{ SELECT ?s (COUNT(?k) AS ?n) { ?s a :Symbol; :kind ?k } GROUP BY ?s } FILTER (?n = 1)",
+        true,
+    ),
+    (
+        "{ SELECT ?n (COUNT(?s) AS ?c) { ?s :name ?n } GROUP BY ?n } FILTER (?n = 'leaf')",
+        true,
+    ),
+    (
+        "{ SELECT ?k { ?s :name ?n; :kind ?k } } ?t :name ?n; :kind ?k FILTER (?n = 'leaf')",
+        true,
+    ),
+    (
+        "{ SELECT ?s ?n { ?s :name ?n } ORDER BY ?s LIMIT 3 } FILTER (?n != 'leaf')",
+        true,
+    ),
+    (
+        "VALUES ?n { 'leaf' 'mid' } { SELECT ?s ?n { ?s :name ?n } ORDER BY DESC(?s) LIMIT 9 }",
+        true,
+    ),
+];
+
+/// A name in any place of a query answers the rows that a read of every symbol answers. The
+/// added condition holds for every row and names no symbol, so it takes the whole inventory.
+#[tokio::test]
+async fn names_in_any_form_lose_no_row() -> TestResult {
+    use rift_search::sparql::{GraphLimits, GraphQuery, SymbolSelection};
+
+    let (_directory, server) = named_fixture().await?;
+    let mut compared = 0;
+    for &(text, some) in NAMES_IN_ANY_FORM {
+        let query = format!("SELECT * {{ {text} }}");
+        let whole = format!("SELECT * {{ {{ {text} }} FILTER EXISTS {{ ?whole a :Symbol }} }}");
+        let parsed = GraphQuery::parse(&whole, &GraphLimits::default())?;
+        assert_eq!(
+            parsed.symbol_selection(),
+            Some(SymbolSelection::All),
+            "{whole}"
+        );
+        let (mut expected, _) = answered(&server, &whole).await?;
+        let (mut rows, _) = answered(&server, &query).await?;
+        assert_eq!(!expected.is_empty(), some, "{text}: {expected:?}");
+        // An `ORDER BY` inside a query orders no row of its answer.
+        expected.sort();
+        rows.sort();
+        assert_eq!(rows, expected, "{text}");
+        let count = |body: &str| format!("SELECT (COUNT(*) AS ?count) {{ {body} }}");
+        let whole = format!("{{ {text} }} FILTER EXISTS {{ ?whole a :Symbol }}");
+        match answered(&server, &count(&whole)).await {
+            Ok((expected, _)) => {
+                let (counted, _) = answered(&server, &count(text)).await?;
+                assert_eq!(counted, expected, "{text}");
+                compared += 1;
+            }
+            // The candidates of a symbol that only the whole inventory reads can differ.
+            Err(error) => assert!(error.to_string().contains("Selection"), "{text}: {error}"),
+        }
+    }
+    assert!(compared > 40, "{compared} counts were compared");
+    Ok(())
+}
+
+/// The number of rows is the same where a name decides nothing: a `BIND` replaces it, or a
+/// `GRAPH` asks for any fact.
+#[tokio::test]
+async fn a_replaced_name_and_an_empty_graph_count_one_row() -> TestResult {
+    let (_directory, server) = named_fixture().await?;
+    for body in [
+        "?s :name 'again' FILTER EXISTS { BIND(<rift://symbol/javascript/mid#mid> AS ?s) \
+         FILTER EXISTS { ?s :kind 'function' } }",
+        "VALUES ?n { 'again' } FILTER EXISTS { { FILTER (?n = 'again') } \
+         BIND(CONCAT('mi', 'd') AS ?n) FILTER EXISTS { ?t :name ?n; :kind 'function' } }",
+        "GRAPH <urn:rift:graph:local> {}",
+        "GRAPH <urn:rift:graph:local> { OPTIONAL { ?s :name 'missing' } }",
+        "GRAPH <urn:rift:graph:local> {} FILTER NOT EXISTS { ?s :name 'missing' }",
+    ] {
+        for body in [
+            body.to_owned(),
+            format!("{{ {body} }} FILTER EXISTS {{ ?whole a :Symbol }}"),
+        ] {
+            let (rows, _) = answered(&server, &format!("SELECT (1 AS ?one) {{ {body} }}")).await?;
+            assert_eq!(rows.len(), 1, "{body}: {rows:?}");
+            let count = format!("SELECT (COUNT(*) AS ?count) {{ {body} }}");
+            let (rows, _) = answered(&server, &count).await?;
+            assert!(
+                matches!(&rows[..], [row] if row.contains("\"value\":\"1\"")),
+                "{body}: {rows:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A file module keeps the name of its file when another file adds declarations to it. The
+/// record of the addition states the name that `declare module` writes.
+#[tokio::test]
+async fn names_select_a_module_that_another_file_adds_to() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+    std::fs::create_dir(directory.path().join("src"))?;
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"name":"demo","version":"1.0.0","type":"module"}"#,
+        ),
+        ("src/tool.ts", "export function tool() {}\n"),
+        (
+            "src/adds.ts",
+            "export {};\ndeclare module './tool' { export interface Added { value: number; } }\n",
+        ),
+    ] {
+        std::fs::write(directory.path().join(path), text)?;
+    }
+    let root = directory.path().canonicalize()?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let module = "?s a :Symbol; :name ?n; :kind 'module'";
+    let whole = format!("SELECT ?s ?n {{ {module} FILTER (STR(?n) = 'src/tool') }}");
+    let (expected, _) = answered(&server, &whole).await?;
+    assert_eq!(expected.len(), 1, "{expected:?}");
+    assert!(
+        expected[0].contains("\"rift://symbol/typescript/src/tool\""),
+        "{expected:?}"
+    );
+    for query in [
+        format!("SELECT ?s ?n {{ VALUES ?n {{ 'src/tool' }} {module} }}"),
+        format!("SELECT ?s ?n {{ {module} FILTER (?n IN ('src/tool', 'missing')) }}"),
+        format!("SELECT ?s ?n {{ BIND('src/tool' AS ?n) {module} }}"),
+    ] {
+        assert_eq!(answered(&server, &query).await?.0, expected, "{query}");
+    }
+    let named = "?s a :Symbol; :name 'src/tool'; :kind 'module'";
+    let (rows, _) = answered(&server, &format!("SELECT ?s {{ {named} }}")).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // The two declarations of the module have different names, so its rows have no one count.
+    for body in [
+        named.to_owned(),
+        format!("{module} FILTER (STR(?n) = 'src/tool')"),
+        format!("VALUES ?n {{ 'src/tool' }} {module}"),
+    ] {
+        let count = format!("SELECT (COUNT(*) AS ?count) {{ {body} }}");
+        let refused = answered(&server, &count)
+            .await
+            .map_err(|error| error.to_string());
+        assert!(
+            matches!(&refused, Err(error) if error.contains("Selection")),
+            "{count}: {refused:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A query for calls alone answers what it answers when the class of the callers, which every
 /// caller has, makes it read the uses of every kind.
 #[tokio::test]

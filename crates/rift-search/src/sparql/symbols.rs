@@ -5,13 +5,14 @@
 //! other resource: it states the class, uses a property that only symbols have, or gives the
 //! address of a symbol.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use oxrdf::Variable;
-use oxrdf::vocab::rdf;
+use oxrdf::vocab::{rdf, xsd};
+use oxrdf::{Literal, Variable};
 use rift_protocol::identity::SymbolAddress;
 use spargebra::algebra::{Expression, PropertyPathExpression, QueryExpression};
 use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
+use spargebra::vocab::sparql;
 
 use super::vocabulary::{
     PropertyDefinition, VOCABULARY_NAMESPACE, VocabularyClass, VocabularyProperty,
@@ -21,10 +22,137 @@ use super::vocabulary::{
 /// The symbol a hit of a retrieval service names.
 const HIT_SYMBOL: &str = "symbol";
 
-/// Variables that every solution binds to a symbol.
-pub(super) type SymbolVariables = BTreeSet<Variable>;
+/// What every solution binds a variable to, as far as the algebra shows it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SymbolVariables {
+    /// Variables bound to a symbol.
+    symbols: BTreeSet<Variable>,
+    /// Variables bound to a symbol that has one of these names.
+    named: BTreeMap<Variable, BTreeSet<String>>,
+    /// Variables bound to one of these strings.
+    strings: BTreeMap<Variable, BTreeSet<String>>,
+    /// The variable that holds the name of a symbol variable.
+    name_of: BTreeMap<Variable, Variable>,
+}
 
-static NO_VARIABLES: SymbolVariables = SymbolVariables::new();
+impl SymbolVariables {
+    /// Adds what `other` shows of the same solutions.
+    pub(super) fn join(mut self, other: &Self) -> Self {
+        self.symbols.extend(other.symbols.iter().cloned());
+        for (own, others) in [
+            (&mut self.named, &other.named),
+            (&mut self.strings, &other.strings),
+        ] {
+            for (variable, values) in others {
+                own.entry(variable.clone())
+                    .and_modify(|held| {
+                        if values.len() < held.len() {
+                            held.clone_from(values);
+                        }
+                    })
+                    .or_insert_with(|| values.clone());
+            }
+        }
+        for (symbol, name) in &other.name_of {
+            self.name_of.insert(symbol.clone(), name.clone());
+        }
+        for (symbol, name) in &self.name_of {
+            if let Some(names) = self.strings.get(name) {
+                self.named
+                    .entry(symbol.clone())
+                    .or_insert_with(|| names.clone());
+            }
+        }
+        self
+    }
+
+    /// Keeps what holds of the solutions of both, as a union of patterns yields either.
+    fn either(mut self, other: &Self) -> Self {
+        self.symbols
+            .retain(|variable| other.symbols.contains(variable));
+        for (own, others) in [
+            (&mut self.named, &other.named),
+            (&mut self.strings, &other.strings),
+        ] {
+            own.retain(|variable, values| {
+                others.get(variable).is_some_and(|more| {
+                    values.extend(more.iter().cloned());
+                    true
+                })
+            });
+        }
+        self.name_of
+            .retain(|symbol, name| other.name_of.get(symbol) == Some(name));
+        self
+    }
+
+    /// What is known of the variables that `variables` lists.
+    pub(super) fn among(&self, variables: &[Variable]) -> Self {
+        self.keeping(|variable| variables.contains(variable))
+    }
+
+    /// What is known of all variables but `variable`.
+    pub(super) fn without(&self, variable: &Variable) -> Self {
+        self.keeping(|known| known != variable)
+    }
+
+    /// What is known of the variables that `keep` accepts.
+    fn keeping(&self, keep: impl Fn(&Variable) -> bool) -> Self {
+        let mut kept = self.clone();
+        kept.symbols.retain(&keep);
+        kept.named.retain(|variable, _| keep(variable));
+        kept.strings.retain(|variable, _| keep(variable));
+        kept.name_of
+            .retain(|symbol, name| keep(symbol) && keep(name));
+        kept
+    }
+
+    /// What a solution for which `condition` is true binds.
+    pub(super) fn of_condition(condition: &Expression) -> Self {
+        match condition {
+            Expression::And(left, right) => {
+                Self::of_condition(left).join(&Self::of_condition(right))
+            }
+            Expression::Or(left, right) => {
+                Self::of_condition(left).either(&Self::of_condition(right))
+            }
+            Expression::In(value, values) => Self::one_of(value, values),
+            Expression::FunctionCall(function, operands) if *function == sparql::EQUALS => {
+                match operands.as_slice() {
+                    [left @ Expression::Variable(_), right] => {
+                        Self::one_of(left, std::slice::from_ref(right))
+                    }
+                    [left, right] => Self::one_of(right, std::slice::from_ref(left)),
+                    _ => Self::default(),
+                }
+            }
+            _ => Self::default(),
+        }
+    }
+
+    fn one_of(value: &Expression, values: &[Expression]) -> Self {
+        let mut found = Self::default();
+        let strings = values
+            .iter()
+            .map(|value| match value {
+                Expression::Literal(literal) => plain_string(literal),
+                _ => None,
+            })
+            .collect::<Option<BTreeSet<_>>>();
+        if let (Expression::Variable(variable), Some(strings)) = (value, strings) {
+            found.strings.insert(variable.clone(), strings);
+        }
+        found
+    }
+
+    fn insert(&mut self, variable: &Variable) {
+        self.symbols.insert(variable.clone());
+    }
+
+    fn contains(&self, variable: &Variable) -> bool {
+        self.symbols.contains(variable)
+    }
+}
 
 /// The terms of one basic graph pattern that only a symbol can match.
 #[derive(Clone, Copy)]
@@ -37,7 +165,13 @@ pub(super) struct SymbolTerms<'query> {
 impl<'query> SymbolTerms<'query> {
     /// The terms that `patterns` alone leave to symbols.
     pub(super) fn of(patterns: &'query [TriplePattern]) -> Self {
-        Self::within(patterns, &NO_VARIABLES)
+        const NONE: &SymbolVariables = &SymbolVariables {
+            symbols: BTreeSet::new(),
+            named: BTreeMap::new(),
+            strings: BTreeMap::new(),
+            name_of: BTreeMap::new(),
+        };
+        Self::within(patterns, NONE)
     }
 
     /// The terms that `patterns` leave to symbols where `bound` holds symbols already.
@@ -60,6 +194,36 @@ impl<'query> SymbolTerms<'query> {
             }
             TermPattern::Literal(_) | TermPattern::Triple(_) => false,
         }
+    }
+
+    /// Every name a symbol can have whose facts the patterns read, or `None` when they read
+    /// the facts of a symbol of any name.
+    pub(super) fn names(&self) -> Option<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        for pattern in self.patterns {
+            names.extend(self.names_of(&pattern.subject)?);
+        }
+        Some(names)
+    }
+
+    /// The names `term` can have, when the query states them.
+    fn names_of(&self, term: &TermPattern) -> Option<BTreeSet<String>> {
+        let TermPattern::Variable(variable) = term else {
+            return None;
+        };
+        let stated = self.patterns.iter().filter(|pattern| {
+            pattern.subject == *term
+                && matches!(&pattern.predicate, NamedNodePattern::NamedNode(predicate)
+                    if *predicate == VocabularyProperty::Name.iri())
+        });
+        stated
+            .filter_map(|pattern| match &pattern.object {
+                TermPattern::Literal(name) => plain_string(name).map(|name| BTreeSet::from([name])),
+                TermPattern::Variable(name) => self.bound.strings.get(name).cloned(),
+                _ => None,
+            })
+            .min_by_key(BTreeSet::len)
+            .or_else(|| self.bound.named.get(variable).cloned())
     }
 }
 
@@ -124,83 +288,66 @@ fn path_ends(path: &PropertyPathExpression) -> (bool, bool) {
     }
 }
 
-/// The variables that every solution of `expression` binds to a symbol.
+/// What every solution of `expression` binds to a symbol, a name or a string.
 ///
 /// Recurses once per level of the algebra, as the in-scope variable scan of a join does.
 pub(super) fn bound_symbols(expression: &QueryExpression) -> SymbolVariables {
     match expression {
-        QueryExpression::Bgp { patterns } => {
-            let symbols = SymbolTerms::of(patterns);
-            let mut bound = SymbolVariables::new();
-            expression.on_in_scope_variable(|variable| {
-                if symbols.contains(&TermPattern::Variable(variable.clone())) {
-                    bound.insert(variable.clone());
-                }
-            });
-            bound
-        }
+        QueryExpression::Bgp { patterns } => pattern_symbols(expression, patterns),
         QueryExpression::Path {
             subject,
             path,
             object,
         } => {
+            let mut bound = SymbolVariables::default();
             let (start, end) = path_ends(path);
-            [(subject, start), (object, end)]
-                .into_iter()
-                .filter_map(|(term, symbol)| match term {
-                    TermPattern::Variable(variable) if symbol => Some(variable.clone()),
-                    _ => None,
-                })
-                .collect()
+            for (term, symbol) in [(subject, start), (object, end)] {
+                if let TermPattern::Variable(variable) = term
+                    && symbol
+                {
+                    bound.insert(variable);
+                }
+            }
+            bound
         }
         QueryExpression::Service { inner, .. } => hit_symbols(inner),
-        QueryExpression::Join { left, right } => {
-            let mut bound = bound_symbols(left);
-            bound.extend(bound_symbols(right));
-            bound
-        }
-        QueryExpression::Union { left, right } => {
-            let mut bound = bound_symbols(left);
-            let other = bound_symbols(right);
-            bound.retain(|variable| other.contains(variable));
-            bound
+        QueryExpression::Join { left, right } => bound_symbols(left).join(&bound_symbols(right)),
+        QueryExpression::Union { left, right } => bound_symbols(left).either(&bound_symbols(right)),
+        QueryExpression::Filter { expr, inner } => {
+            bound_symbols(inner).join(&SymbolVariables::of_condition(expr))
         }
         QueryExpression::Values {
             variables,
             bindings,
-        } => variables
-            .iter()
-            .enumerate()
-            .filter(|(column, _)| {
-                bindings.iter().all(|row| {
-                    matches!(&row[*column], Some(GroundTerm::NamedNode(iri))
-                        if SymbolAddress::parse(iri.as_str()).is_ok())
-                })
-            })
-            .map(|(_, variable)| variable.clone())
-            .collect(),
+        } => listed_symbols(variables, bindings),
         QueryExpression::Extend {
             inner,
             variable,
             expression,
         } => {
-            let mut bound = bound_symbols(inner);
-            if match expression {
-                Expression::NamedNode(iri) => SymbolAddress::parse(iri.as_str()).is_ok(),
-                Expression::Variable(source) => bound.contains(source),
-                _ => false,
-            } {
-                bound.insert(variable.clone());
+            // The variable can have a value already in an `EXISTS`, and this one replaces it.
+            let mut bound = bound_symbols(inner).without(variable);
+            match expression {
+                Expression::NamedNode(iri) if SymbolAddress::parse(iri.as_str()).is_ok() => {
+                    bound.insert(variable);
+                }
+                Expression::Variable(source) if bound.contains(source) => bound.insert(variable),
+                Expression::Literal(value) => {
+                    if let Some(value) = plain_string(value) {
+                        let value = BTreeSet::from([value]);
+                        bound.strings.insert(variable.clone(), value);
+                    }
+                }
+                _ => {}
             }
             bound
         }
         QueryExpression::Project { inner, variables }
         | QueryExpression::Group {
             inner, variables, ..
-        } => among(&bound_symbols(inner), variables),
+        } => bound_symbols(inner).among(variables),
         QueryExpression::LeftJoin { left: inner, .. }
         | QueryExpression::Minus { left: inner, .. }
-        | QueryExpression::Filter { inner, .. }
         | QueryExpression::Graph { inner, .. }
         | QueryExpression::OrderBy { inner, .. }
         | QueryExpression::Distinct { inner }
@@ -216,9 +363,7 @@ pub(super) fn bound_symbols(expression: &QueryExpression) -> SymbolVariables {
 /// can then bind the variable to any resource, and without that match the solution stays with
 /// the variable unbound and joins with more.
 pub(super) fn bound_within(inner: &QueryExpression, outer: &SymbolVariables) -> SymbolVariables {
-    let mut bound = bound_symbols(inner);
-    bound.extend(among(outer, &bound_variables(inner)));
-    bound
+    bound_symbols(inner).join(&outer.among(&bound_variables(inner)))
 }
 
 /// What is known of the variables of `pattern`, the pattern of an `EXISTS`, where `outer` is
@@ -228,11 +373,7 @@ pub(super) fn bound_within(inner: &QueryExpression, outer: &SymbolVariables) -> 
 /// Nothing of `outer` holds for such a variable, wherever the pattern uses it.
 pub(super) fn in_exists(pattern: &QueryExpression, outer: &SymbolVariables) -> SymbolVariables {
     let assigned = assigned_variables(pattern);
-    outer
-        .iter()
-        .filter(|variable| !assigned.contains(variable))
-        .cloned()
-        .collect()
+    outer.keeping(|variable| !assigned.contains(&variable))
 }
 
 /// The variables to which `pattern` gives a value by an expression or an aggregate.
@@ -265,11 +406,11 @@ fn assigned_variables(pattern: &QueryExpression) -> Vec<&Variable> {
             | QueryExpression::OrderBy { inner, .. }
             | QueryExpression::Distinct { inner }
             | QueryExpression::Reduced { inner }
-            | QueryExpression::Slice { inner, .. } => pending.push(inner),
+            | QueryExpression::Slice { inner, .. }
+            | QueryExpression::Service { inner, .. } => pending.push(inner),
             QueryExpression::Bgp { .. }
             | QueryExpression::Path { .. }
-            | QueryExpression::Values { .. }
-            | QueryExpression::Service { .. } => {}
+            | QueryExpression::Values { .. } => {}
         }
     }
     assigned
@@ -336,38 +477,85 @@ fn bound_variables(expression: &QueryExpression) -> Vec<Variable> {
     bound
 }
 
-/// The variables of `bound` that `variables` lists.
-pub(super) fn among(bound: &SymbolVariables, variables: &[Variable]) -> SymbolVariables {
-    variables
-        .iter()
-        .filter(|variable| bound.contains(*variable))
-        .cloned()
-        .collect()
+/// The symbols of one basic graph pattern, `expression`, with the names it gives them.
+fn pattern_symbols(expression: &QueryExpression, patterns: &[TriplePattern]) -> SymbolVariables {
+    let symbols = SymbolTerms::of(patterns);
+    let mut bound = SymbolVariables::default();
+    expression.on_in_scope_variable(|variable| {
+        let term = TermPattern::Variable(variable.clone());
+        if symbols.contains(&term) {
+            bound.insert(variable);
+        }
+        if let Some(names) = symbols.names_of(&term) {
+            bound.named.insert(variable.clone(), names);
+        }
+    });
+    for pattern in patterns {
+        if let (
+            TermPattern::Variable(symbol),
+            NamedNodePattern::NamedNode(predicate),
+            TermPattern::Variable(name),
+        ) = (&pattern.subject, &pattern.predicate, &pattern.object)
+            && *predicate == VocabularyProperty::Name.iri()
+        {
+            bound.name_of.insert(symbol.clone(), name.clone());
+        }
+    }
+    bound
+}
+
+/// The columns of a `VALUES` table that hold addresses of symbols alone, or strings alone.
+fn listed_symbols(variables: &[Variable], bindings: &[Vec<Option<GroundTerm>>]) -> SymbolVariables {
+    let mut bound = SymbolVariables::default();
+    for (column, variable) in variables.iter().enumerate() {
+        let mut values = bindings.iter().map(|row| row.get(column)?.as_ref());
+        if values.clone().all(|value| {
+            matches!(value, Some(GroundTerm::NamedNode(iri))
+                if SymbolAddress::parse(iri.as_str()).is_ok())
+        }) {
+            bound.insert(variable);
+        }
+        let strings = values.try_fold(BTreeSet::new(), |mut strings, value| match value {
+            Some(GroundTerm::Literal(value)) => {
+                strings.insert(plain_string(value)?);
+                Some(strings)
+            }
+            _ => None,
+        });
+        if let Some(strings) = strings {
+            bound.strings.insert(variable.clone(), strings);
+        }
+    }
+    bound
+}
+
+/// The text of a string without a language, the only form a symbol name has. Any other literal
+/// states no name.
+fn plain_string(literal: &Literal) -> Option<String> {
+    (*literal.datatype() == xsd::STRING).then(|| literal.value().to_owned())
 }
 
 /// The variables that each hit of a retrieval service binds to its symbol. The other fields of
 /// a hit describe several kinds of resource.
 fn hit_symbols(mut service: &QueryExpression) -> SymbolVariables {
+    let mut bound = SymbolVariables::default();
     loop {
         service = match service {
             QueryExpression::Bgp { patterns } => {
-                return patterns
-                    .iter()
-                    .filter_map(|pattern| match (&pattern.predicate, &pattern.object) {
-                        (NamedNodePattern::NamedNode(field), TermPattern::Variable(symbol))
-                            if field.as_str().strip_prefix(VOCABULARY_NAMESPACE)
-                                == Some(HIT_SYMBOL) =>
-                        {
-                            Some(symbol.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect();
+                for pattern in patterns {
+                    if let (NamedNodePattern::NamedNode(field), TermPattern::Variable(symbol)) =
+                        (&pattern.predicate, &pattern.object)
+                        && field.as_str().strip_prefix(VOCABULARY_NAMESPACE) == Some(HIT_SYMBOL)
+                    {
+                        bound.insert(symbol);
+                    }
+                }
+                return bound;
             }
             QueryExpression::LeftJoin { left: inner, .. }
             | QueryExpression::Filter { inner, .. }
             | QueryExpression::Extend { inner, .. } => inner,
-            _ => return SymbolVariables::new(),
+            _ => return bound,
         };
     }
 }

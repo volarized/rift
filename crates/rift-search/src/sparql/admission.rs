@@ -19,7 +19,7 @@ use super::inventory::{EdgeReification, SemanticInventory};
 use super::limits::GraphLimits;
 use super::query::refused;
 use super::retrieval::{self, RetrievalSelection};
-use super::symbols::{SymbolTerms, SymbolVariables, among, bound_symbols, bound_within, in_exists};
+use super::symbols::{SymbolTerms, SymbolVariables, bound_symbols, bound_within, in_exists};
 
 /// Most rows the `VALUES` tables of one join may multiply to, a guard on inline input.
 const INLINE_ROWS_MAX: usize = 10_000;
@@ -39,6 +39,8 @@ pub(super) struct Admission {
     pub(super) retrieval: Vec<RetrievalSelection>,
     pub(super) base: BaseReads,
     pub(super) symbol_only: bool,
+    /// The names of all symbols whose facts a query of symbols alone reads, while it states them.
+    pub(super) symbol_names: Option<BTreeSet<String>>,
     pub(super) history: super::requirements::HistoryRequirements,
     pub(super) named_local: bool,
     pub(super) embedded_patterns: usize,
@@ -125,6 +127,7 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
             package_namespaces: describes_namespace,
         },
         symbol_only: !describes,
+        symbol_names: Some(BTreeSet::new()),
         history: super::requirements::HistoryRequirements {
             supported: !describes,
             ..Default::default()
@@ -185,6 +188,23 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
 }
 
 impl Admission {
+    /// Records what the predicates of `patterns` read of reified edges.
+    fn reify_predicates(&mut self, patterns: &[TriplePattern]) {
+        for predicate in patterns
+            .iter()
+            .filter_map(|pattern| match &pattern.predicate {
+                NamedNodePattern::NamedNode(predicate) => Some(predicate),
+                NamedNodePattern::Variable(_) => None,
+            })
+        {
+            self.reifier.present |= *predicate == rdf::REIFIES;
+            if let Some(name) = predicate.as_str().strip_prefix(super::VOCABULARY_NAMESPACE) {
+                self.reifier.present |= EdgeReification::establishes_reified_context(name);
+                self.reification.include(name);
+            }
+        }
+    }
+
     /// Adds what an element reads, or keeps the first reason why no inventory answers it.
     fn include(
         &mut self,
@@ -348,11 +368,15 @@ fn admit_pattern<'a>(
             if matches!(name, NamedNodePattern::NamedNode(name) if name.as_str() == super::LOCAL_GRAPH)
             {
                 admission.named_local = true;
+                // `GRAPH` answers nothing when the graph is empty, and a symbol of any name
+                // can keep it from being so.
+                admission.symbol_names = None;
             } else {
                 admission.symbol_only = false;
                 admission.history.supported = false;
                 admission.refuse_inventory(format!("GRAPH {name}"));
                 admission.read_predicates(None);
+                admission.symbol_names = None;
             }
         }
         QueryExpression::Path { path, .. } if !pending.in_retrieval => {
@@ -367,21 +391,13 @@ fn admit_pattern<'a>(
         QueryExpression::Bgp { patterns } if !pending.in_retrieval && !patterns.is_empty() => {
             admission.base.any = true;
             admission.base.package_namespaces |= patterns.iter().any(reads_namespace_pattern);
-            for predicate in patterns
-                .iter()
-                .filter_map(|pattern| match &pattern.predicate {
-                    NamedNodePattern::NamedNode(predicate) => Some(predicate),
-                    NamedNodePattern::Variable(_) => None,
-                })
-            {
-                admission.reifier.present |= *predicate == rdf::REIFIES;
-                if let Some(name) = predicate.as_str().strip_prefix(super::VOCABULARY_NAMESPACE) {
-                    admission.reifier.present |= EdgeReification::establishes_reified_context(name);
-                    admission.reification.include(name);
-                }
-            }
+            admission.reify_predicates(patterns);
             let symbols = SymbolTerms::within(patterns, &pending.symbols);
             admission.history.include_patterns(patterns, &symbols);
+            admission.symbol_names = admission.symbol_names.take().and_then(|mut names| {
+                names.extend(symbols.names()?);
+                Some(names)
+            });
             admission.read_predicates(
                 patterns
                     .iter()
@@ -650,10 +666,7 @@ fn push_pattern_children<'a>(pattern: &'a mut QueryExpression, pending: &mut Pen
         | QueryExpression::Values { .. }
         | QueryExpression::Service { .. } => {}
         QueryExpression::Join { left, right } => {
-            let with = |mut bound: SymbolVariables| {
-                bound.extend(pending.symbols.iter().cloned());
-                Rc::new(bound)
-            };
+            let with = |bound: SymbolVariables| Rc::new(bound.join(&pending.symbols));
             let (on_right, on_left) = (with(bound_symbols(left)), with(bound_symbols(right)));
             pending.push_where(Visit::Pattern(left), on_left);
             pending.push_where(Visit::Pattern(right), on_right);
@@ -678,16 +691,22 @@ fn push_pattern_children<'a>(pattern: &'a mut QueryExpression, pending: &mut Pen
                 pending.push_where(Visit::Expression(expression), bound);
             }
         }
-        QueryExpression::Filter {
-            expr: expression,
-            inner,
-        }
-        | QueryExpression::Extend {
-            inner, expression, ..
-        } => {
+        QueryExpression::Filter { expr, inner } => {
             let bound = Rc::new(bound_within(inner, &pending.symbols));
+            let kept = SymbolVariables::of_condition(expr).join(&pending.symbols);
+            pending.push_where(Visit::Expression(expr), bound);
+            pending.push_where(Visit::Pattern(inner), Rc::new(kept));
+        }
+        QueryExpression::Extend {
+            inner,
+            expression,
+            variable,
+        } => {
+            // What holds of the new value does not hold of the one it replaces.
+            let before = pending.symbols.without(variable);
+            let bound = Rc::new(bound_within(inner, &before));
             pending.push_where(Visit::Expression(expression), bound);
-            pending.push(Visit::Pattern(inner));
+            pending.push_where(Visit::Pattern(inner), Rc::new(before));
         }
         QueryExpression::OrderBy { inner, expression } => {
             let bound = Rc::new(bound_within(inner, &pending.symbols));
@@ -701,7 +720,7 @@ fn push_pattern_children<'a>(pattern: &'a mut QueryExpression, pending: &mut Pen
             variables,
             aggregates,
         } => {
-            let keys = among(&pending.symbols, variables);
+            let keys = pending.symbols.among(variables);
             let bound = Rc::new(bound_within(inner, &keys));
             pending.push_where(Visit::Pattern(inner), Rc::new(keys));
             for (_, aggregate) in aggregates {
@@ -711,7 +730,7 @@ fn push_pattern_children<'a>(pattern: &'a mut QueryExpression, pending: &mut Pen
             }
         }
         QueryExpression::Project { inner, variables } => {
-            let projected = among(&pending.symbols, variables);
+            let projected = pending.symbols.among(variables);
             pending.push_where(Visit::Pattern(inner), Rc::new(projected));
         }
         QueryExpression::Slice { inner, .. } => {
