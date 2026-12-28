@@ -398,3 +398,112 @@ async fn a_second_capture_of_a_package_symbol_keeps_the_walk()
     }
     Ok(())
 }
+
+/// The addresses `query` binds to its one variable, and how many reads prepared questions for
+/// language servers.
+async fn prepared_addresses(
+    server: &RiftMcp,
+    query: String,
+) -> Result<(BTreeSet<String>, usize), Box<dyn std::error::Error + Send + Sync>> {
+    use rift_protocol::query::{QueryAnswer, QueryParams, QueryReadResult, RdfTerm};
+
+    let prepared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let read = Box::pin(server.graph_query(QueryParams {
+        context: rift_protocol::identity::SymbolNamespace::Local,
+        query: query.clone(),
+        ..Default::default()
+    }));
+    let result = ENGINE_PREPARATIONS
+        .scope(Arc::clone(&prepared), read)
+        .await
+        .map_err(|error| format!("{query}: {error:?}"))?
+        .0
+        .result;
+    let QueryReadResult::Results(result) = result else {
+        return Err(format!("{query}: {result:?}").into());
+    };
+    let QueryAnswer::Bindings { bindings, .. } = result.answer else {
+        return Err(format!("{query}: {:?}", result.answer).into());
+    };
+    let addresses = bindings
+        .into_iter()
+        .flat_map(std::collections::BTreeMap::into_values)
+        .filter_map(|term| match term {
+            RdfTerm::Iri { value } => Some(value),
+            _ => None,
+        })
+        .collect();
+    let prepared = prepared.load(std::sync::atomic::Ordering::Relaxed);
+    Ok((addresses, prepared))
+}
+
+/// Without a language server for a file of the project, a question for the edges of one
+/// address answers from the project's own edges alone.
+#[tokio::test]
+async fn edges_of_one_address_prepare_nothing_without_a_language_server()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // The second configuration names a server for a language the project has no file of.
+    for configuration in [
+        "[global]\nenabled=false\n",
+        "[global]\nenabled=false\n[languages.rust.lsp]\ncommand=['unlaunched-test-engine']\n",
+    ] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        crate::server::hermetic_workspace(&root, configuration)?;
+        std::fs::write(
+            root.join("base.mjs"),
+            "export class Base {}\nexport function target() {}\n",
+        )?;
+        std::fs::write(
+            root.join("main.mjs"),
+            "import { Base, target } from './base.mjs';\nexport class Child extends Base {}\nexport function caller() { target(); }\n",
+        )?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let address = |name| crate::server::declared_fqdn(&published.reads, name);
+        let (caller, target) = (address("caller")?, address("target")?);
+        let (child, base) = (address("Child")?, address("Base")?);
+        for (query, expected) in [
+            (
+                format!("SELECT ?o {{ <{}> :references ?o }}", caller.as_str()),
+                &target,
+            ),
+            (
+                format!("SELECT ?s {{ ?s :extends <{}> }}", base.as_str()),
+                &child,
+            ),
+        ] {
+            let (addresses, prepared) = prepared_addresses(&server, query.clone()).await?;
+            assert!(
+                addresses.contains(expected.as_str()),
+                "{query}: {addresses:?}"
+            );
+            assert_eq!(prepared, 0, "{query} under {configuration}");
+        }
+    }
+    Ok(())
+}
+
+/// The same question prepares its files where a language server serves them.
+#[cfg(unix)]
+#[tokio::test]
+async fn edges_of_one_address_ask_a_language_server_of_the_project()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::server::candidates::graph_query::tests::dependency_inventory::recorded_rust_workspace;
+
+    let directory = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    recorded_rust_workspace(&root, cache.path(), false)?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let query = "SELECT ?o { <rift://symbol/rust/fixture#encode> :references ?o }".to_owned();
+    let (addresses, prepared) = prepared_addresses(&server, query).await?;
+    assert!(
+        addresses.contains("rift://symbol/rust/fixture#local"),
+        "{addresses:?}"
+    );
+    assert_eq!(prepared, 1);
+    server.engine_pool().await.shutdown().await;
+    Ok(())
+}

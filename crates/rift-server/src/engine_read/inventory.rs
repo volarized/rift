@@ -65,13 +65,15 @@ struct InventoryPosition {
 }
 
 impl ReadService {
-    /// Groups canonical declarations by file without copying each declaration's source.
+    /// Groups canonical declarations by file without copying each declaration's source. A
+    /// file in a language no engine of `engines` serves is left out.
     ///
     /// # Errors
     /// Returns an identity, source position, or declaration coverage failure.
     pub fn engine_inventory_files(
         &self,
         seeds: &[SymbolAddress],
+        engines: &EnginePool,
         selection: EngineInventorySelection,
     ) -> Result<Vec<EngineInventoryFile>, RiftError> {
         let types = &selection.types;
@@ -88,6 +90,9 @@ impl ReadService {
             let identity = SymbolAddress::parse(seed.as_str())?;
             for declaration in graph_bindings(self.index(), &identity)? {
                 let file = declaration.file;
+                if engines.engine_for(file.syntax().language()).is_none() {
+                    continue;
+                }
                 let symbol = declaration.symbol;
                 let group = inventory_file(&mut grouped, file, self.index().root())?;
                 group.seeds.insert(seed.clone());
@@ -163,7 +168,7 @@ pub(super) async fn outgoing_calls(
     };
     let mut answer: Option<GraphCalls> = None;
     let sources = super::DocumentSources::default();
-    for file in reads.engine_inventory_files(std::slice::from_ref(seed), selection)? {
+    for file in reads.engine_inventory_files(std::slice::from_ref(seed), engines, selection)? {
         let raw = file.read(engines, (selection, &sources), deadline).await?;
         let Some(raw) = raw else { continue };
         let inventory = raw
@@ -1308,6 +1313,49 @@ mod tests {
             inventory_call_sites(&reads, file, &BTreeSet::from([caller]))?.len(),
             1
         );
+        Ok(())
+    }
+
+    /// A project of two languages asks its one engine about the files that engine serves.
+    #[test]
+    fn a_file_in_a_language_no_engine_serves_is_left_out() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("one.ts"),
+            "export function one() {}\n",
+        )?;
+        std::fs::write(directory.path().join("two.py"), "def two():\n    pass\n")?;
+        let reads = ReadService::build(
+            directory.path(),
+            WorkspaceIndexLimits::default(),
+            &SourceVisibility::default(),
+            &TextFileInclusion::default(),
+            HistoryConfiguration::default(),
+        )?;
+        let key = crate::LspProcessKey::named("python");
+        let configuration = serde_json::from_value(serde_json::json!({ "command": ["unused"] }))?;
+        let engines = EnginePool::new(
+            directory.path(),
+            BTreeMap::from([(key.clone(), configuration)]),
+            BTreeMap::from([("python".to_owned(), key)]),
+        );
+        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
+        assert!(
+            seeds.iter().any(|seed| seed.as_str().ends_with("#one")),
+            "{seeds:?}"
+        );
+        let selection = EngineInventorySelection {
+            calls: true,
+            references: true,
+            types: rift_search::sparql::TypeSelection::default(),
+            enclosing: true,
+            occurrences: None,
+            batch_inputs: 1,
+        };
+        let files = reads.engine_inventory_files(&seeds, &engines, selection)?;
+        let paths: Vec<_> = files.iter().map(|file| &file.target.file.path).collect();
+        assert_eq!(paths, [&ProjectPath::new("two.py")?]);
         Ok(())
     }
 
