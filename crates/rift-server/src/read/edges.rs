@@ -297,8 +297,26 @@ impl ReadService {
         })
     }
 
-    /// Reads one page of the edges [`Self::every_published_edge`] reads, each occurrence with
-    /// its line.
+    /// Reads what [`Self::every_published_edge`] reads, each occurrence with its line.
+    ///
+    /// # Errors
+    /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
+    pub fn every_placed_edge(
+        &self,
+        publication: &rift_provider::OccurrencePublication,
+        request: &SymbolCandidatesParams,
+        directions: &[TraversalDirection],
+        include: EdgesInclude,
+        context: &LocalContext,
+    ) -> Result<SymbolEdgesResult, RiftError> {
+        let mut read =
+            self.every_published_edge(publication, request, directions, include, context)?;
+        self.place_entries(&mut read.candidates);
+        Ok(read)
+    }
+
+    /// Reads one page of the edges [`Self::every_placed_edge`] reads. Each page projects the
+    /// whole publication again.
     ///
     /// # Errors
     /// Returns revision and index failures. Selection, coverage and bounds are typed outcomes.
@@ -312,8 +330,7 @@ impl ReadService {
         context: &LocalContext,
     ) -> Result<SymbolEdgesResult, RiftError> {
         let mut read =
-            self.every_published_edge(publication, request, directions, include, context)?;
-        self.place_entries(&mut read.candidates);
+            self.every_placed_edge(publication, request, directions, include, context)?;
         let mut selection = request.clone();
         selection.revision = Some(self.served_revision()?);
         let evidence = match self.index.occurrence_evidence() {

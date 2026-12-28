@@ -191,7 +191,8 @@ impl RiftMcp {
             first.page = 1;
             first.max_results = SYMBOL_MAX_RESULTS;
             first.edge_cursor = None;
-            // Every page of the direction is cut from the evidence its first read holds.
+            // A read of the project gives every edge at once and leaves its evidence here. Only a
+            // release has more pages.
             let mut held = None;
             let Json(mut answer) = Box::pin(self.read_edges_held(first, &mut held)).await?;
             warnings.append(&mut answer.warnings);

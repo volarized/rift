@@ -313,7 +313,7 @@ impl RiftMcp {
         Ok(answer)
     }
 
-    /// Reads one page of edges as [`Self::read_edges_held`] does, without held evidence.
+    /// Reads edges as [`Self::read_edges_held`] does, without the evidence.
     #[cfg(test)]
     pub(in crate::server) async fn read_edges(
         &self,
@@ -322,16 +322,15 @@ impl RiftMcp {
         self.read_edges_held(params, &mut None).await
     }
 
-    /// Reads the edges of each selected candidate from its accepted publication. A read of the
-    /// current tree leaves its evidence in `held`, and a later page of the same request, for
-    /// any of its symbols, is cut from it: every page then answers from one publication, which
-    /// is built once.
+    /// Reads the edges of each selected candidate from its accepted publication: all of them
+    /// at once in the project, a page of a release. A read of the current tree leaves its
+    /// evidence in `held`.
     async fn read_edges_held(
         &self,
         params: EdgesRequest,
         held: &mut Option<EdgeEvidence>,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
-        self.read_edges_cut(params, held, EdgeCut::Page).await
+        self.read_edges_cut(params, held, EdgeCut::Answer).await
     }
 
     /// Reads edges as [`Self::read_edges_held`] does, as many as `cut` says. A release answers
@@ -345,9 +344,6 @@ impl RiftMcp {
         rift_protocol::symbol_read::check_page("edges", params.page, params.max_results)
             .map_err(read_failure)?;
         self.under_one_deadline(Box::pin(async {
-            if let Some(evidence) = held.as_ref() {
-                return self.evident_edges(evidence, params, cut).await;
-            }
             if params.revision.is_none() {
                 params.revision = source_revision(params.source.as_ref()).map_err(read_failure)?;
             }
@@ -416,7 +412,7 @@ impl RiftMcp {
             .map(|fqdn| params.candidate(fqdn))
             .collect::<Vec<_>>();
         let claims = match cut {
-            EdgeCut::Page => self
+            EdgeCut::Answer => self
                 .provider_claims_by(&resolved, &requests, &params.directions(), deadline.at())
                 .await
                 .map_err(read_failure)?,
@@ -518,6 +514,9 @@ impl RiftMcp {
         params: EdgesRequest,
         cut: EdgeCut,
     ) -> Result<Json<EdgesResult>, super::ToolFailure> {
+        #[cfg(test)]
+        let _ =
+            PROJECTIONS.try_with(|read| read.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let symbols = Arc::clone(&evidence.symbols);
         let standard = evidence.standard.clone();
         self.current_tree_read(&evidence.resolved, move |reads| {
@@ -907,7 +906,7 @@ type SymbolPublication = (
 /// The names a project writes for the declaration of a library symbol.
 type WrittenNames = std::collections::BTreeMap<SymbolAddress, Vec<SymbolAddress>>;
 
-/// What the pages of one edges read are cut from: the accepted workspace, the publication of
+/// What one edges read answers from: the accepted workspace, the publication of
 /// each symbol, and the declarations of its outside targets. The records keep the library
 /// names the project writes, so the edges and their order do not depend on the global index.
 struct EdgeEvidence {
@@ -919,9 +918,9 @@ struct EdgeEvidence {
 /// Which edges one read answers.
 #[derive(Clone, Copy, Debug)]
 enum EdgeCut {
-    /// The page the request names, each occurrence with its line, with the edges the language
-    /// engines add: the read of `edges`.
-    Page,
+    /// All edges, each occurrence with its line, with the edges the language engines add: the
+    /// read of `edges`.
+    Answer,
     /// All edges the index knows, without the lines: the read of `symbols`, which waits for no
     /// language engine.
     Every,
@@ -931,6 +930,8 @@ enum EdgeCut {
 tokio::task_local! {
     /// Counts the edge publications one request builds.
     static PUBLICATIONS: Arc<std::sync::atomic::AtomicUsize>;
+    /// Counts how often one request turns its edge publications into edges.
+    static PROJECTIONS: Arc<std::sync::atomic::AtomicUsize>;
 }
 
 fn edge_records(
@@ -1024,8 +1025,7 @@ fn edge_read(
     edge_pages(reads, params, &symbols, &StandardTargets::default(), cut)
 }
 
-/// The edges of each symbol of `params`, cut from `held`: the page `params` names, or every
-/// edge without the line of an occurrence.
+/// Every edge of each symbol of `params` that `held` has, as `cut` says.
 fn edge_pages(
     reads: &rift_server::ReadService,
     params: &EdgesRequest,
@@ -1045,14 +1045,9 @@ fn edge_pages(
         };
         let include = params.include.unwrap_or_default();
         symbols.push(match cut {
-            EdgeCut::Page => reads.published_edges(
-                publication,
-                request,
-                &directions,
-                include,
-                params.edge_cursor.as_deref(),
-                &context,
-            )?,
+            EdgeCut::Answer => {
+                reads.every_placed_edge(publication, request, &directions, include, &context)?
+            }
             EdgeCut::Every => {
                 reads.every_published_edge(publication, request, &directions, include, &context)?
             }
@@ -2936,10 +2931,10 @@ mod tests {
         Ok(())
     }
 
-    /// A source with more pages of edges than any bound shows its first edges and the count of
-    /// all of them, the same edges the pages hold together.
+    /// A source with many edges shows its first ones and the count of all of them, the same
+    /// edges the read of `edges` holds.
     #[tokio::test]
-    async fn a_source_counts_the_edges_of_every_page() -> TestResult {
+    async fn a_source_counts_every_edge() -> TestResult {
         use std::fmt::Write as _;
         const CALLERS: usize = 80;
         let mut body = "export function hub() {}\n".to_owned();
@@ -2947,12 +2942,11 @@ mod tests {
             writeln!(body, "export function caller{index}() {{ hub(); }}")?;
         }
         let (_directory, server) = edge_server(&body).await?;
-        let read = |per_page: u64, cursor: Option<String>| -> TestResult<EdgesRequest> {
+        let read = || -> TestResult<EdgesRequest> {
             Ok(serde_json::from_value(json!({
                 "fqdn": "rift://symbol/typescript/index#hub",
                 "direction": "in",
-                "max_results": per_page,
-                "edge_cursor": cursor,
+                "max_results": 1,
             }))?)
         };
         let edges = |read: &EdgesResult| {
@@ -2968,22 +2962,14 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let (mut held, mut cursor) = (None, None);
-        let (mut gathered, mut pages) = (std::collections::BTreeSet::new(), 0);
-        loop {
-            let Json(page) = server
-                .read_edges_held(read(1, cursor.take())?, &mut held)
-                .await?;
-            pages += 1;
-            gathered.extend(edges(&page));
-            cursor.clone_from(&page.symbols[0].next_cursor);
-            if cursor.is_none() {
-                break;
-            }
-        }
-        assert!(pages >= CALLERS, "{pages} pages");
+        let Json(answer) = server.read_edges(read()?).await?;
+        assert_eq!(answer.symbols[0].next_cursor, None);
+        let gathered = edges(&answer)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(gathered.len() >= CALLERS, "{gathered:?}");
         let Json(whole) = server
-            .read_edges_cut(read(1, None)?, &mut None, super::EdgeCut::Every)
+            .read_edges_cut(read()?, &mut None, super::EdgeCut::Every)
             .await?;
         assert_eq!(whole.symbols[0].next_cursor, None);
         assert_eq!(
@@ -3008,40 +2994,30 @@ mod tests {
         Ok(())
     }
 
+    /// A symbol with more edges than one read of a release holds is read at once in the
+    /// project: each further read would turn all its uses into edges again.
     #[tokio::test]
-    async fn every_page_of_a_read_is_cut_from_one_publication() -> TestResult {
-        let (_directory, server) = edge_server(FAN).await?;
-        let page = |cursor: Option<String>| -> TestResult<EdgesRequest> {
-            Ok(serde_json::from_value(json!({
-                "fqdn": "rift://symbol/typescript/index#hub",
-                "direction": "out",
-                "max_results": 1,
-                "edge_cursor": cursor,
-            }))?)
-        };
-        let (pages, built) = publications_of(Box::pin(async {
-            let (mut held, mut cursor, mut pages) = (None, None, Vec::new());
-            loop {
-                let Json(read) = server
-                    .read_edges_held(page(cursor.take())?, &mut held)
-                    .await?;
-                cursor.clone_from(&read.symbols[0].next_cursor);
-                pages.push(read);
-                if cursor.is_none() {
-                    return TestResult::Ok(pages);
-                }
-            }
-        }))
-        .await;
-        let pages = pages?;
-        assert!(pages.len() >= 3, "{pages:#?}");
-        assert_eq!(built, 1);
-        let mut cursor = None;
-        for held in pages {
-            let Json(alone) = server.read_edges(page(cursor.take())?).await?;
-            assert_eq!(serde_json::to_value(&held)?, serde_json::to_value(&alone)?);
-            cursor.clone_from(&alone.symbols[0].next_cursor);
+    async fn an_answer_turns_the_uses_of_a_symbol_into_edges_once() -> TestResult {
+        use std::fmt::Write as _;
+        let callers = rift_protocol::symbol_read::SYMBOL_MAX_RESULTS + 1;
+        let mut body = "export function hub() {}\n".to_owned();
+        for index in 0..callers {
+            writeln!(body, "export function caller{index}() {{ hub(); }}")?;
         }
+        let (_directory, server) = edge_server(&body).await?;
+        let params = json!({
+            "symbol": "rift://symbol/typescript/index#hub",
+            "direction": "in",
+            "max_results": 1,
+        });
+        let projected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Box::pin(edges_of_one(&server, params));
+        let answer = super::PROJECTIONS
+            .scope(Arc::clone(&projected), answer)
+            .await?;
+        let incoming = answer.edges.incoming.ok_or("the edges that reach it")?;
+        assert!(incoming.total >= callers, "{}", incoming.total);
+        assert_eq!(projected.load(std::sync::atomic::Ordering::Relaxed), 1);
         Ok(())
     }
 
