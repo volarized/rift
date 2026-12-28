@@ -272,6 +272,32 @@ async fn queries_by_constant_names_answer_as_the_whole_inventory_does() -> TestR
     Ok(())
 }
 
+/// Every call the graph lists has its place, also one of a package or of the standard library.
+#[tokio::test]
+async fn every_call_has_its_place() -> TestResult {
+    let (_directory, scripts) = named_fixture().await?;
+    let directory = tempfile::tempdir()?;
+    crate::server::hermetic_workspace(directory.path(), "[global]\nenabled = false\n")?;
+    std::fs::write(
+        directory.path().join("lib.rs"),
+        "pub fn run() { std::mem::drop(near()); }\nfn near() {}\n",
+    )?;
+    let root = directory.path().canonicalize()?;
+    let limits = rift_index::WorkspaceIndexLimits::default();
+    let rust = RiftMcp::build_settled(&root, limits).await?;
+    for (server, outside) in [
+        (&scripts, "rift://symbol/javascript/ext#tool"),
+        (&rust, "rift://symbol/rust/std/mem#drop"),
+    ] {
+        let (calls, _) = answered(server, "SELECT DISTINCT ?f ?t { ?f :calls ?t }").await?;
+        assert!(calls.iter().any(|row| row.contains(outside)), "{calls:?}");
+        let placed = "SELECT DISTINCT ?f ?t { ?r rdf:reifies <<( ?f :calls ?t )>>; :occurrence ?o . \
+                      ?o :unit ?u; :start ?a }";
+        assert_eq!(answered(server, placed).await?.0, calls, "{outside}");
+    }
+    Ok(())
+}
+
 /// A query for calls alone answers what it answers when the class of the callers, which every
 /// caller has, makes it read the uses of every kind.
 #[tokio::test]

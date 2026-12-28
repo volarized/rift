@@ -194,6 +194,26 @@ fn test_exact_answer_over_two_target_candidates_is_refused() -> Result<(), RiftE
     Ok(())
 }
 
+/// Nothing is known of a package's function but its name: neither its source nor its release.
+#[test]
+fn a_call_of_a_package_has_its_place_and_evidence() -> Result<(), RiftError> {
+    let mut record = call((RUN, "app"), 10, (PARSE, "reader", 100));
+    record.target.source = None;
+    let answer = rows(
+        "SELECT ?start ?derivation { ?use rdf:reifies <<( ?caller :calls ?target )>>; \
+         :occurrence [ :start ?start ]; :derivation ?derivation }",
+        &[record],
+    )?;
+    assert_eq!(
+        answer
+            .into_iter()
+            .map(|(values, _)| values)
+            .collect::<Vec<_>>(),
+        [vec!["10".to_owned(), "resolution".to_owned()]]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_release_target_keeps_its_revision_in_the_edge_row() -> Result<(), RiftError> {
     let mut record = call((RUN, "app"), 10, (PARSE, "reader", 100));
