@@ -19,6 +19,8 @@ use rift_search::sparql::{
     SyntaxLocation,
 };
 
+use crate::blocking::Late;
+
 use super::super::super::{
     RequestDeadline, ResolvedWorkspace, RiftMcp, first_moved_dependency, refuse_moved_dependency,
     refuse_moved_tree,
@@ -775,6 +777,44 @@ impl AcquiredAdjacency {
 }
 
 impl RiftMcp {
+    /// The failure of a read of edges that `deadline` ended: the work of the index while there
+    /// is any, else what it was doing. `late` is `None` where it asked a language server.
+    pub(super) async fn edges_failure(
+        &self,
+        deadline: RequestDeadline,
+        late: Option<Late>,
+    ) -> RiftError {
+        tokio::time::sleep_until(deadline.at()).await;
+        if self.index_status().await.indexing {
+            return self.readiness_error(deadline).await;
+        }
+        let unfinished = |operation: &str, read: &str| {
+            errors::server::read_unavailable()
+                .operation(operation)
+                .detail(format!(
+                    "{read} did not finish within {}ms",
+                    deadline.waited().as_millis()
+                ))
+                .error()
+        };
+        let error = match late {
+            Some(late @ Late::Queued) => super::late_failure(late, deadline.budget()),
+            Some(Late::Working) => unfinished("edges of the query", "reading the edges"),
+            None => unfinished(
+                "language engine read",
+                "reading the edges from the language server",
+            ),
+        };
+        rift_tracing::warn!(
+            component = "read",
+            operation = "read.edges",
+            %error,
+            "a read of edges spent its whole time"
+        );
+        rift_tracing::publish_in_flight("edges_timeout");
+        error
+    }
+
     /// Refuses what was read beside the files of the tree unless they are still those of the
     /// publication `resolved` serves. A read of files Git keeps takes nothing from the tree.
     ///

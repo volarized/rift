@@ -331,17 +331,17 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<Arc<InventoryRead>, RiftError> {
         let end = deadline.graph_walk_end(resolved.capture_elapsed);
-        let acquired = tokio::time::timeout_at(
+        let acquired = crate::blocking::answered_by(
             deadline.at(),
             Box::pin(self.engine_inventory(resolved, engines, inventory, end)),
         )
         .await;
         match acquired {
             Ok(Err(error)) if error.slug() == rift_error::errors::lsp::engine_analyzing::SLUG => {
-                Err(self.readiness_error(deadline).await)
+                Err(self.edges_failure(deadline, None).await)
             }
             Ok(result) => result,
-            Err(_elapsed) => Err(self.readiness_error(deadline).await),
+            Err(late) => Err(self.edges_failure(deadline, Some(late)).await),
         }
     }
 

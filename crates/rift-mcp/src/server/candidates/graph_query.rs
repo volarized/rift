@@ -17,6 +17,7 @@ use rift_search::sparql::{
 };
 
 use super::{RiftMcp, read_failure};
+use crate::blocking::{Late, answered_by};
 use crate::output::{Json, QueryDisplay, QueryOutput, ToolFailure};
 
 pub(in crate::server::candidates) mod edges;
@@ -111,7 +112,7 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<Undeclared, ToolFailure> {
         let reads = Arc::clone(&resolved.published.reads);
-        tokio::time::timeout_at(
+        answered_by(
             deadline.at(),
             self.lanes.read.run("dependency holders", move || {
                 let mut undeclared = Undeclared::new();
@@ -125,7 +126,7 @@ impl RiftMcp {
             }),
         )
         .await
-        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+        .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         .map_err(read_failure)
     }
 
@@ -256,7 +257,7 @@ impl RiftMcp {
     > {
         let text = params.query.clone();
         let released = !params.context.is_local();
-        let (parsed, addresses, read) = tokio::time::timeout_at(
+        let (parsed, addresses, read) = answered_by(
             deadline.at(),
             self.lanes.read.run("graph query parse", move || {
                 let query = GraphQuery::parse(&text, &limits)?;
@@ -266,7 +267,7 @@ impl RiftMcp {
             }),
         )
         .await
-        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+        .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         .map_err(read_failure)?;
         let resolved = self.graph_workspace(params, read, deadline).await?;
         if released && read == StoreRead::History {
@@ -302,7 +303,7 @@ impl RiftMcp {
             .filter(|revision| revision.release_version().is_none());
         let text = params.query.clone();
         let context = context.cloned();
-        let queries: Vec<GraphQuery> = tokio::time::timeout_at(
+        let queries: Vec<GraphQuery> = answered_by(
             deadline.at(),
             self.lanes.read.run("graph query parse", move || {
                 GraphQuery::resolve_symbols(&text, &limits, |address| {
@@ -335,7 +336,7 @@ impl RiftMcp {
             }),
         )
         .await
-        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+        .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         .map_err(read_failure)?;
         if queries.is_empty()
             && let Some(refusal) = refusal
@@ -582,9 +583,9 @@ impl RiftMcp {
                 self.lanes.run_graph_query("graph query", evaluate).await
             }
         };
-        tokio::time::timeout_at(deadline.at(), Box::pin(answer))
+        answered_by(deadline.at(), Box::pin(answer))
             .await
-            .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+            .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
             .map_err(read_failure)
     }
 
@@ -627,7 +628,7 @@ impl RiftMcp {
         deadline: RequestDeadline,
     ) -> Result<Option<Json<QueryOutput>>, ToolFailure> {
         let views = Arc::clone(&self.local_views);
-        tokio::time::timeout_at(
+        answered_by(
             deadline.at(),
             self.lanes.read.run("retained query page", move || {
                 let Some((view, bytes)) = views.get().and_then(|views| views.query(&key.answer))
@@ -658,7 +659,7 @@ impl RiftMcp {
             }),
         )
         .await
-        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+        .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         .map_err(read_failure)
     }
 
@@ -682,7 +683,7 @@ impl RiftMcp {
             .configuration
             .search_configuration()
             .query;
-        let exact = match tokio::time::timeout_at(
+        let exact = match answered_by(
             deadline.at(),
             Box::pin(self.acquire_exact_graph(
                 resolved,
@@ -693,7 +694,7 @@ impl RiftMcp {
             )),
         )
         .await
-        .map_err(|_| read_failure(deadline_failure(deadline.budget())))?
+        .map_err(|late| read_failure(late_failure(late, deadline.budget())))?
         {
             Ok(Ok(exact)) => exact,
             Ok(Err(reason)) => return Ok(Err(reason)),
@@ -728,7 +729,7 @@ impl RiftMcp {
         // The searches take over the publication this query compared with the tree only where
         // the comparison after them starts the query over for a tree that moved meanwhile.
         let compared = reads_current_tree.then_some(resolved);
-        let retrieved = match tokio::time::timeout_at(
+        let retrieved = match answered_by(
             deadline.at(),
             // A search of its own deadline would outlast this one, and a request to the global
             // index that ends here leaves no failure for the next read.
@@ -738,7 +739,7 @@ impl RiftMcp {
             )),
         )
         .await
-        .map_err(|_| read_failure(deadline_failure(deadline.budget())))??
+        .map_err(|late| read_failure(late_failure(late, deadline.budget())))??
         {
             Ok(retrieved) => retrieved,
             Err(reason) => return Ok(Err(reason)),
@@ -876,18 +877,16 @@ impl RiftMcp {
                 Err(edges::coverage_failure())
             }
         };
-        let result = match tokio::time::timeout_at(deadline.at(), Box::pin(acquire)).await {
+        let result = match answered_by(deadline.at(), Box::pin(acquire)).await {
             Ok(result) => result,
-            Err(_elapsed) => {
-                return Err(self
-                    .readiness_failure(super::super::wire::ErrorPhase::Read, deadline)
-                    .await);
+            Err(late) => {
+                return Err(read_failure(self.edges_failure(deadline, Some(late)).await));
             }
         };
         match result {
-            Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => Err(self
-                .readiness_failure(super::super::wire::ErrorPhase::Read, deadline)
-                .await),
+            Err(error) if error.slug() == errors::lsp::engine_analyzing::SLUG => {
+                Err(read_failure(self.edges_failure(deadline, None).await))
+            }
             Ok(acquired) => acquired.map(Ok).map_err(read_failure),
             Err(error) if lacks_coverage(&error) => {
                 Ok(Err(unavailable(SymbolUnavailableReason::NoResultsFound)))
@@ -1756,6 +1755,17 @@ pub(super) fn deadline_failure(budget: std::time::Duration) -> RiftError {
     errors::search::query_deadline_exceeded()
         .timeout_ms(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
         .error()
+}
+
+/// The failure of a query that `late` held up until its `budget` ended.
+fn late_failure(late: Late, budget: std::time::Duration) -> RiftError {
+    match late {
+        Late::Queued => errors::server::read_capacity_timeout()
+            .operation("graph query")
+            .timeout_ms(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
+            .error(),
+        Late::Working => deadline_failure(budget),
+    }
 }
 
 fn encoding_failure(source: serde_json::Error) -> RiftError {

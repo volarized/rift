@@ -34,7 +34,7 @@ error_namespace! {
     }
 
     query_deadline_exceeded {
-        message = "SPARQL evaluation exceeded its deadline of {timeout_ms} ms",
+        message = "the query did not finish within {timeout_ms} ms",
         action = "narrow the query with tighter patterns and resend the request",
         fields = {
             timeout_ms: required(unsigned),

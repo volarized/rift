@@ -579,3 +579,57 @@ async fn a_dropped_preparation_gives_its_worker_place_back()
     tokio::time::timeout(HELD_MAX / 2, next).await??;
     Ok(())
 }
+
+/// A read of edges past its deadline fails with what it was doing on a settled index, and with the
+/// progress of the index while that is being built.
+#[tokio::test]
+async fn a_late_read_of_edges_names_what_it_was_doing()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::blocking::Late;
+    use rift_error::errors::server::{read_capacity_timeout, read_unavailable};
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    crate::server::hermetic_workspace(&root, "[global]\nenabled=false\n")?;
+    std::fs::write(root.join("main.mjs"), "export function caller() {}\n")?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    // The map waits for the text index, whose progress is the reason until it is written.
+    let output = crate::output::OutputPolicy::All;
+    server.read_map("rift://map", output).await?;
+    assert!(!server.index_status().await.indexing);
+
+    let spent = RequestDeadline::starting(std::time::Duration::ZERO);
+    for (late, slug, said) in [
+        (
+            Some(Late::Queued),
+            read_capacity_timeout::SLUG,
+            "waiting for a free worker",
+        ),
+        (
+            Some(Late::Working),
+            read_unavailable::SLUG,
+            "reading the edges did not finish",
+        ),
+        (
+            None,
+            read_unavailable::SLUG,
+            "reading the edges from the language server did not finish",
+        ),
+    ] {
+        let error = server.edges_failure(spent, late).await;
+        assert_eq!(error.slug(), slug, "{late:?}: {error}");
+        assert!(error.detail().contains(said), "{late:?}: {error}");
+    }
+
+    server.publish_preparing_fixture().await?;
+    assert!(server.index_status().await.indexing);
+    for late in [Some(Late::Queued), Some(Late::Working), None] {
+        let error = server.edges_failure(spent, late).await;
+        assert_eq!(error.slug(), read_unavailable::SLUG, "{late:?}: {error}");
+        assert!(
+            error.detail().contains("the index is still"),
+            "{late:?}: {error}"
+        );
+    }
+    Ok(())
+}
