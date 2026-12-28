@@ -92,9 +92,23 @@ struct Groups {
     outgoing: BTreeMap<EdgeKey, EdgeItem>,
     /// The closest symbols when the address does not exist.
     closest: Option<Vec<SymbolAddress>>,
+    /// The standard library of the address, when Rift does not read it and finds no use.
+    library: Option<rift_protocol::symbol_read::SymbolLibrary>,
+    /// Whether the project uses the address without a declaration of it.
+    undeclared: bool,
 }
 
 impl Groups {
+    /// Keeps what `read` says about the address itself.
+    fn note(&mut self, read: &SymbolEdgesResult) {
+        if read.pagination.total == 0 {
+            self.library.clone_from(&read.library);
+            self.closest = read.library.is_none().then(|| read.closest.clone());
+        }
+        let mut candidates = read.candidates.iter();
+        self.undeclared |= candidates.any(|candidate| candidate.sources.is_empty());
+    }
+
     fn of(&mut self, direction: TraversalDirection) -> &mut BTreeMap<EdgeKey, EdgeItem> {
         match direction {
             TraversalDirection::In => &mut self.incoming,
@@ -183,9 +197,7 @@ impl RiftMcp {
             warnings.append(&mut answer.warnings);
             merge_library(&mut library, answer.library);
             for ((symbol, read), group) in names.iter().zip(answer.symbols).zip(&mut groups) {
-                if read.pagination.total == 0 {
-                    group.closest = Some(read.closest.clone());
-                }
+                group.note(&read);
                 let mut cursor = collect(read, direction, group.of(direction));
                 while let Some(next) = next_continuation(&mut budget, cursor.take())? {
                     within(deadline)?;
@@ -240,6 +252,8 @@ impl RiftMcp {
                 symbol: symbol.clone(),
                 edges: EdgeDirections { incoming, outgoing },
                 closest,
+                library: group.library,
+                undeclared: group.undeclared,
                 page: params.page,
                 pages: pages_in.max(pages_out),
             });
@@ -485,11 +499,14 @@ fn collect(
 ) -> Option<String> {
     let reaching = direction == TraversalDirection::In;
     for candidate in read.candidates {
+        let declared = !candidate.sources.is_empty();
         for edge in candidate.edges {
             // A read keeps every claim at a use that reaches the symbol, so a claim can reach
             // another one: the name of an overriding method is where its class `contains` it
             // and where it `overrides` the base method. Such an edge belongs to its own target.
-            if reaching && edge.to != read.fqdn {
+            // Without a declaration every edge is a use of the symbol, by its address or by
+            // the name the project writes for it.
+            if reaching && declared && edge.to != read.fqdn {
                 continue;
             }
             let other = if reaching {

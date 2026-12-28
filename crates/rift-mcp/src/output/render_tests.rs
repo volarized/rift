@@ -3550,6 +3550,67 @@ fn a_missing_symbol_in_edges_names_the_closest_symbols_in_text() {
     );
 }
 
+/// A library symbol without a use names its library, and one with uses lists them and says
+/// what is not listed.
+#[test]
+fn a_library_symbol_in_edges_names_its_library_or_its_uses_in_text() {
+    let answer = |entry: serde_json::Value| -> rift_protocol::mcp_edges::EdgesToolResult {
+        serde_json::from_value(json!({
+            "context": {"value": "worktree=.", "worktree": "/work/example-project", "branch": "main"},
+            "symbols": [entry],
+        }))
+        .expect("an edges answer")
+    };
+    let address = "rift://symbol/python/json#dumps";
+    golden(
+        &answer(json!({
+            "symbol": address,
+            "edges": {"in": {"total": 0, "items": []}, "out": {"total": 0, "items": []}},
+            "library": {"name": "cpython", "version": "3.12\n3"},
+            "page": 1,
+            "pages": 1,
+        })),
+        &[
+            "rift://symbol/python/json#dumps belongs to the standard library, cpython 3.12\\n3.",
+            "context: worktree=. (main worktree)",
+            "",
+            "Rift does not read that library here, so it cannot check whether the symbol exists.",
+        ],
+    );
+    golden(
+        &answer(json!({
+            "symbol": address,
+            "edges": {
+                "in": {"total": 1, "items": [{
+                    "kind": "calls",
+                    "symbol": "rift://symbol/python/app#load",
+                    "path": "app.py",
+                    "line": 4,
+                    "at": [{
+                        "source": "rift://source?namespace=local&path=app.py#45-61",
+                        "line": 5,
+                        "derivation": "syntax",
+                    }],
+                }]},
+                "out": {"total": 0, "items": []},
+            },
+            "undeclared": true,
+            "page": 1,
+            "pages": 1,
+        })),
+        &[
+            "rift://symbol/python/json#dumps",
+            "context: worktree=. (main worktree)",
+            "",
+            "The project uses this symbol, and Rift finds no declaration of it there. Only uses \
+             that Rift's own analysis finds are listed, and no edge that leaves it.",
+            "edges:",
+            "  in 1/1:",
+            "    calls | rift://symbol/python/app#load | app.py:4 | at app.py:5",
+        ],
+    );
+}
+
 #[test]
 fn a_standard_library_symbol_names_its_library_in_text() {
     use rift_protocol::{identity::SymbolAddress, symbol_read::SymbolCandidatesResult};

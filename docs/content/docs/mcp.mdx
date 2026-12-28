@@ -421,6 +421,10 @@ Each edge names its exact `kind`, the symbol at its other end, and the place whe
 occurs. Two calls at different ranges stay separate. `include: ["providers"]` adds the tools
 that found each edge.
 
+For a symbol of a library, `in` lists the uses in your project that Rift's own analysis finds,
+and `out` stays empty. A standard library symbol that the project doesn't use names its library,
+as in `symbols`.
+
 When a [language engine](/docs/developer/configuration#languages-and-lsp), such as
 rust-analyzer, is configured for the language, `edges` waits for it and adds the edges it finds.
 The call fails when the engine is not done within

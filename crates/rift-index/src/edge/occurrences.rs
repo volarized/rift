@@ -470,14 +470,95 @@ impl crate::WorkspaceIndex {
                 publication.add(members.members(), found)?;
             }
         }
+        let complete = publication.complete;
+        Ok(self.admitted(context, publication.records, (claims, complete))?)
+    }
+
+    /// The captured uses of the address `request` names, or of one of the `written` names that
+    /// stand for it in the project, when no candidate of this snapshot declares it: a symbol
+    /// of a library. `None` when the snapshot declares it, or when `request` selects one
+    /// source or binding.
+    ///
+    /// It reads the files that state such a use alone, and stops soon after `cancelled` holds.
+    ///
+    /// # Errors
+    /// Refuses unreadable metadata of a declaration that holds a use, a context of another
+    /// owner, and a cancelled read.
+    pub fn undeclared_publication(
+        &self,
+        context: &LocalContext,
+        request: &SymbolCandidatesParams,
+        written: &[SymbolAddress],
+        claims: &super::ProviderClaims,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<OccurrencePublication>, PublicationEnd> {
+        let whole = request.source.is_none() && request.binding.is_none();
+        if !whole || !self.selected_members(context, request)?.is_empty() {
+            return Ok(None);
+        }
+        accept_owner(self.namespace(), context)?;
+        let syntax = ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID)
+            .map_err(|_| SymbolUnavailableReason::CorruptPublication)?;
+        let Some(provider) = self.own_graph().publications().provider(&syntax) else {
+            return Ok(None);
+        };
+        let revision = provider.revision().get();
+        let names = written
+            .iter()
+            .chain([&request.fqdn])
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let mut records = Vec::new();
+        for language in self.captured_languages().into_values() {
+            let mut members =
+                reached::ReachedMembers::new(self, &language, context)?.cancelled_by(cancelled);
+            let reach = reached::Reach::new(
+                &mut members,
+                std::iter::empty(),
+                names.iter().cloned(),
+                (false, true),
+            )?;
+            let units = reach.units(self);
+            let mut rows = reached::ReachedUses::read_reached(
+                self,
+                &units,
+                syntax.clone(),
+                &reach,
+                &BTreeMap::new(),
+            );
+            let uses = rows.taken(&reach, &mut members)?;
+            for (position, found) in uses.iter().enumerate() {
+                look(position, cancelled)?;
+                if !found.binds_member() {
+                    continue;
+                }
+                for record in members.members().records(found, revision) {
+                    if names.contains(&record.target.candidate.owner) {
+                        records.extend(ranges(record, found.callee)?);
+                    }
+                }
+            }
+        }
+        let complete = calls_complete(self)?;
+        Ok(Some(self.admitted(context, records, (claims, complete))?))
+    }
+
+    /// The publication of `records`, with the coverage of `claims` and whether static analysis
+    /// covered the read.
+    fn admitted(
+        &self,
+        context: &LocalContext,
+        records: Vec<StoredOccurrence>,
+        (claims, complete): (&super::ProviderClaims, bool),
+    ) -> Result<OccurrencePublication, SymbolUnavailableReason> {
         let mut coverage = claims.coverage.clone();
-        coverage.insert(EdgeProvider::Static, publication.complete);
-        Ok(OccurrencePublication::new(
-            publication.records,
+        coverage.insert(EdgeProvider::Static, complete);
+        OccurrencePublication::new(
+            records,
             coverage,
             context.clone(),
             self.occurrence_evidence()?,
-        )?)
+        )
     }
 }
 

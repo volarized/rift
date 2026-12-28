@@ -296,13 +296,41 @@ fn assert_read(
     held
 }
 
+/// Asserts that the uses of `target`, when no candidate declares it, are those `whole`, the pass
+/// over every use, holds. A call stands twice in a publication, at the call and at its callee.
+fn assert_undeclared(
+    index: &crate::WorkspaceIndex,
+    whole: &[StoredOccurrence],
+    target: &SymbolAddress,
+) -> bool {
+    let claims = crate::ProviderClaims::default();
+    let asked = request(target);
+    let read = index
+        .undeclared_publication(&context(), &asked, &[], &claims, &|| false)
+        .expect("uses of an undeclared address");
+    let Some(read) = read else {
+        return false;
+    };
+    let uses = |records: &[StoredOccurrence]| {
+        records
+            .iter()
+            .filter(|record| &record.target.candidate.owner == target)
+            .map(|record| format!("{:?}", (&record.key, &record.owner, &record.kind)))
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(uses(read.records()), uses(whole), "{target}");
+    !read.records().is_empty()
+}
+
 /// Asserts that the records and the owner looked up by target are those of the whole pass.
 /// Returns how many targets a package or runtime owns.
 fn assert_targets(index: &crate::WorkspaceIndex) -> usize {
     let context = context();
     let whole = index.occurrence_records(&context).expect("records");
     let owners = index.external_target_owners();
+    let mut undeclared = 0;
     for target in addresses(index) {
+        undeclared += usize::from(assert_undeclared(index, &whole, &target));
         let read = index
             .target_records(&context, std::slice::from_ref(&target))
             .expect("target records");
@@ -315,6 +343,10 @@ fn assert_targets(index: &crate::WorkspaceIndex) -> usize {
         );
     }
     assert_adjacent(index, &whole);
+    assert!(
+        undeclared > 0 || owners.is_empty(),
+        "a library symbol has uses"
+    );
     owners.len()
 }
 

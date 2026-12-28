@@ -304,6 +304,12 @@ fn edges_text_states(text: &str, structured: &serde_json::Value) -> Result<(), S
             }
             continue;
         }
+        if entry.get("library").is_some() {
+            if !lines.any(|line| line.starts_with(id) && line.contains("standard library")) {
+                return Err(format!("missing the library of {id}"));
+            }
+            continue;
+        }
         if !lines.any(|line| line == id) {
             return Err(format!("missing the block of {id}"));
         }

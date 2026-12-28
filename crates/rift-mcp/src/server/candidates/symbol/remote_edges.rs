@@ -127,6 +127,7 @@ impl SelectedEdges {
                 pagination,
                 next_cursor: None,
                 closest: Vec::new(),
+                library: None,
             });
         }
         Ok(Self {

@@ -804,6 +804,56 @@ fn a_standard_library_address_answers_its_library_not_an_empty_result() -> TestR
     Ok(())
 }
 
+// The edges of a library symbol are its uses in the project. Without a use the address names
+// its library, and a misspelled address of the project the closest symbols.
+#[test]
+fn a_library_address_answers_the_edges_that_reach_it_from_the_project() -> TestResult {
+    use rift_protocol::mcp_edges::EdgesInclude;
+    use rift_protocol::read::TraversalDirection::{In, Out};
+
+    let directory = tempfile::tempdir()?;
+    rust_package(
+        directory.path(),
+        "pub mod config;\n\npub fn load_config() -> std::io::Result<String> { std::fs::read_to_string(\"a\") }\n",
+    )?;
+    let service = build(directory.path())?;
+    let read = |address: &str, direction| -> TestResult<SymbolEdgesResult> {
+        let request: SymbolCandidatesParams =
+            serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+        let context = service.local_context()?;
+        let claims = rift_index::ProviderClaims::default();
+        let (directions, include) = ([direction], EdgesInclude::default());
+        let own = service.edge_publication(&request, &directions, &context, &claims, &|| false)?;
+        let uses = service.undeclared_publication(&request, &[], &context, &claims, &|| false)?;
+        let read = uses.unwrap_or(own);
+        Ok(service.every_published_edge(&read, &request, &directions, include, &context)?)
+    };
+    let used = "rift://symbol/rust/std/fs#read_to_string";
+    let incoming = read(used, In)?;
+    let [library] = incoming.candidates.as_slice() else {
+        return Err(format!("one list of uses: {incoming:?}").into());
+    };
+    assert!(library.sources.is_empty(), "{library:?}");
+    let callers = library.edges.iter().map(|edge| {
+        let from = edge.from_symbol.as_ref().map(SymbolAddress::as_str);
+        (edge.kind.0.as_str(), from, edge.to.as_str())
+    });
+    let caller = Some("rift://symbol/rust/beacon#load_config");
+    assert_eq!(callers.collect::<Vec<_>>(), [("calls", caller, used)]);
+    let outgoing = read(used, Out)?;
+    assert_eq!(outgoing.candidates.len(), 1, "{outgoing:?}");
+    assert!(outgoing.candidates[0].edges.is_empty(), "{outgoing:?}");
+    for direction in [In, Out] {
+        let unused = read("rift://symbol/rust/std/fs#write", direction)?;
+        assert_eq!(unused.pagination.total, 0, "{unused:?}");
+        assert!(unused.library.is_some(), "{unused:?}");
+        let missing = read("rift://symbol/rust/beacon#load_confg", direction)?;
+        assert!(missing.library.is_none(), "{missing:?}");
+        assert!(!missing.closest.is_empty(), "{missing:?}");
+    }
+    Ok(())
+}
+
 // A project that only uses a standard library symbol holds its uses: the caller is a use
 // that `symbols` merges into the edges of the library source it reads from the global index.
 #[test]

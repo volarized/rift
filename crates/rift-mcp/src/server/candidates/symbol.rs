@@ -428,6 +428,7 @@ impl RiftMcp {
             .accepted_for_tool(super::wire::ErrorPhase::Read)?;
         let reads = Arc::clone(&resolved.published.reads);
         let (directions, revision) = (params.directions(), params.revision.clone());
+        let written = self.written_names(&requests);
         let index = reads.workspace_index_handle();
         let prepare = move || index.prepare_uses();
         let (symbols, owners) = self
@@ -441,10 +442,10 @@ impl RiftMcp {
                     requests,
                     &directions,
                     revision,
-                    &claims,
+                    (&claims, &written),
                     &cancelled,
                 )?;
-                let owners = reads.external_target_owners_of(edge_records(&symbols));
+                let owners = reads.external_target_owners_of(other_ends(&symbols, &written));
                 Ok((symbols, owners))
             })
             .await
@@ -487,6 +488,26 @@ impl RiftMcp {
             resolved,
             symbols: Arc::new(symbols),
             standard,
+        })
+    }
+
+    /// The names the project writes for each address of `requests` that declares a library
+    /// symbol, as far as the global index has told: `std` names many symbols of `alloc`.
+    fn written_names(
+        &self,
+        requests: &[rift_protocol::symbol_read::SymbolCandidatesParams],
+    ) -> WrittenNames {
+        self.global.with_standard_answers(|answers| {
+            let mut written = WrittenNames::new();
+            for target in answers.accepted_values() {
+                if target.asked != target.id
+                    && requests.iter().any(|request| request.fqdn == target.id)
+                {
+                    let names = written.entry(target.id.clone()).or_default();
+                    names.push(target.asked.clone());
+                }
+            }
+            written
         })
     }
 
@@ -883,6 +904,9 @@ type SymbolPublication = (
     rift_provider::OccurrencePublication,
 );
 
+/// The names a project writes for the declaration of a library symbol.
+type WrittenNames = std::collections::BTreeMap<SymbolAddress, Vec<SymbolAddress>>;
+
 /// What the pages of one edges read are cut from: the accepted workspace, the publication of
 /// each symbol, and the declarations of its outside targets. The records keep the library
 /// names the project writes, so the edges and their order do not depend on the global index.
@@ -917,13 +941,29 @@ fn edge_records(
         .flat_map(|(_, publication)| publication.records())
 }
 
-/// Builds the publication of each request once, after its source selection.
+/// The records of `symbols` whose target is not the requested symbol itself, by its address or
+/// by a name of `written`: a symbol that is asked for needs no other name.
+fn other_ends<'held>(
+    symbols: &'held [SymbolPublication],
+    written: &'held WrittenNames,
+) -> impl Iterator<Item = &'held rift_protocol::occurrence::StoredOccurrence> {
+    symbols.iter().flat_map(move |(request, publication)| {
+        let names = written.get(&request.fqdn);
+        publication.records().iter().filter(move |record| {
+            let target = &record.target.candidate.owner;
+            target != &request.fqdn && !names.is_some_and(|names| names.contains(target))
+        })
+    })
+}
+
+/// Builds the publication of each request once, after its source selection, from the engine
+/// claims and the names the project writes for an address.
 fn edge_publications(
     reads: &rift_server::ReadService,
     requests: Vec<rift_protocol::symbol_read::SymbolCandidatesParams>,
     directions: &[rift_protocol::read::TraversalDirection],
     revision: Option<&rift_protocol::revision::Revision>,
-    claims: &ProviderClaims,
+    (claims, written): (&ProviderClaims, &WrittenNames),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<SymbolPublication>, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
@@ -934,8 +974,14 @@ fn edge_publications(
                 select_source(reads, &served, revision, request.clone())?.map_err(|reason| {
                     reason.read_error("edges", &SymbolReadErrorContext::symbol(&request))
                 })?;
-            let publication =
+            let mut publication =
                 reads.edge_publication(&request, directions, &context, claims, cancelled)?;
+            if publication.records().is_empty() {
+                let names = written.get(&request.fqdn).map_or(&[][..], Vec::as_slice);
+                let uses =
+                    reads.undeclared_publication(&request, names, &context, claims, cancelled)?;
+                publication = uses.unwrap_or(publication);
+            }
             Ok((request, publication))
         })
         .collect()
@@ -972,7 +1018,7 @@ fn edge_read(
         requests.collect(),
         &params.directions(),
         params.revision.as_ref(),
-        &ProviderClaims::default(),
+        (&ProviderClaims::default(), &WrittenNames::new()),
         &|| false,
     )?;
     edge_pages(reads, params, &symbols, &StandardTargets::default(), cut)
@@ -3027,6 +3073,112 @@ mod tests {
         }
         assert_eq!(library[0].len(), 1, "{library:#?}");
         assert_eq!(library[0], library[1]);
+        Ok(())
+    }
+
+    /// The edges of the one symbol `params` name.
+    async fn edges_of_one(
+        server: &RiftMcp,
+        params: serde_json::Value,
+    ) -> TestResult<rift_protocol::mcp_edges::SymbolEdges> {
+        let params: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(params)?;
+        let mut answer = Box::pin(server.edges_answer(params.request(None)?, &params)).await?;
+        Ok(answer.symbols.remove(0))
+    }
+
+    /// The library symbol that `caller` calls.
+    async fn called_by(server: &RiftMcp, caller: &str) -> TestResult<SymbolAddress> {
+        let read = edges_of_one(server, json!({"symbol": caller, "direction": "out"})).await?;
+        let outgoing = read.edges.outgoing.ok_or("the edges that leave it")?;
+        let call = outgoing.items.iter().find(|edge| edge.kind == "calls");
+        Ok(call.ok_or("a call")?.symbol.clone())
+    }
+
+    /// A symbol of a library the project calls has its callers, with their place and in pages.
+    #[tokio::test]
+    async fn the_edges_of_a_library_symbol_are_its_uses_in_the_project() -> TestResult {
+        for (file, module, body) in [
+            (
+                "app.py",
+                "rift://symbol/python/app",
+                "import json\ndef first(text):\n    return json.dumps(text)\n\
+                 def second(text):\n    return json.dumps(text)\n",
+            ),
+            (
+                "index.ts",
+                "rift://symbol/typescript/index",
+                "import { chunk } from 'lodash';\nexport function first() { return chunk([]); }\n\n\
+                 export function second() { return chunk([]); }\n",
+            ),
+        ] {
+            let off = "[global]\nenabled = false\n";
+            let (_directory, server) = edge_server_of(file, off, body).await?;
+            let called = called_by(&server, &format!("{module}#first")).await?;
+            for (page, name, line) in [(1, "first", 2), (2, "second", 4)] {
+                let params = json!({
+                    "symbol": called,
+                    "direction": "in",
+                    "max_results": 1,
+                    "page": page,
+                });
+                let read = edges_of_one(&server, params).await?;
+                assert!(read.undeclared, "{read:#?}");
+                assert!(read.page == page && read.pages >= 2, "{read:#?}");
+                let incoming = read.edges.incoming.ok_or("the edges that reach it")?;
+                let [edge] = incoming.items.as_slice() else {
+                    return Err(format!("one caller: {incoming:#?}").into());
+                };
+                assert_eq!(edge.kind, "calls");
+                assert_eq!(edge.symbol.as_str(), format!("{module}#{name}"));
+                assert_eq!(edge.path.as_deref(), Some(file));
+                assert_eq!(edge.line, Some(line), "{edge:#?}");
+            }
+            let read = edges_of_one(&server, json!({"symbol": called})).await?;
+            assert!(read.undeclared, "{read:#?}");
+            assert!(
+                read.closest.is_none() && read.library.is_none(),
+                "{read:#?}"
+            );
+            let outgoing = read.edges.outgoing.ok_or("the edges that leave it")?;
+            assert_eq!(outgoing.total, 0, "{outgoing:#?}");
+        }
+        Ok(())
+    }
+
+    /// The answer of the global index changes no row of a library symbol, and the address of
+    /// the declaration it names has the same uses as the name the project writes.
+    #[tokio::test]
+    async fn a_named_declaration_keeps_the_uses_of_the_written_name() -> TestResult {
+        let (_directory, server) = edge_server_of(
+            "app.py",
+            "[global]\nenabled = false\n",
+            "import json\ndef load(text):\n    return json.dumps(text)\n",
+        )
+        .await?;
+        let written = called_by(&server, "rift://symbol/python/app#load").await?;
+        let incoming = |symbol: &SymbolAddress| json!({"symbol": symbol, "direction": "in"});
+        let before = edges_of_one(&server, incoming(&written)).await?;
+        assert!(before.undeclared, "{before:#?}");
+        let release = rift_protocol::revision::Revision::parse("pkg:stdlib/cpython@3.12.9")?;
+        let declared = SymbolAddress::parse("rift://symbol/python/json/writer#dumps")?;
+        let target = crate::global::answers::StandardTarget {
+            asked: written.clone(),
+            id: declared.clone(),
+            source: rift_protocol::identity::SourceAddress::parse(
+                "rift://source?namespace=stdlib&runtime=cpython&revision=3.12.9&path=json/writer.py",
+            )?,
+            line: None,
+            revision: release.clone(),
+            registry: None,
+        };
+        server.global.with_standard_answers(|answers| {
+            answers.accept(0, (written.clone(), release, None), target);
+        });
+        let after = edges_of_one(&server, incoming(&written)).await?;
+        assert_eq!(after, before);
+        let named = edges_of_one(&server, incoming(&declared)).await?;
+        assert!(named.undeclared, "{named:#?}");
+        assert_eq!(named.edges, before.edges);
         Ok(())
     }
 

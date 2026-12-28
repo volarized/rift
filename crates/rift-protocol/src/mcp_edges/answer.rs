@@ -136,6 +136,15 @@ pub struct SymbolEdges {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = crate::symbol_read::SYMBOL_CLOSEST_MAX))]
     pub closest: Option<Vec<SymbolAddress>>,
+    /// The standard library the address belongs to, when Rift does not read that library and
+    /// the project does not use the symbol. Whether the symbol exists is then not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<crate::symbol_read::SymbolLibrary>,
+    /// The project uses the symbol, and Rift finds no declaration of it there, as for a symbol
+    /// of a library. `in` lists the uses that Rift's own analysis finds. The edges that leave
+    /// the symbol are not listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undeclared: bool,
     /// The page. Starts at 1.
     #[schemars(range(min = 1_u64))]
     pub page: u64,
