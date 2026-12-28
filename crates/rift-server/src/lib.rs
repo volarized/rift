@@ -32,10 +32,10 @@ pub use configuration::{
 pub use engine::{EnginePool, EngineSlot, EngineWalkDeadline, LspProcessKey};
 pub use engine_read::{
     CallCorroboration, CallDestination, CallProvider, DocumentSources, EngineInventory,
-    EngineInventoryAnswer, EngineInventoryFile, EngineInventorySelection, EngineReferences,
-    GraphCalls, GraphReferences, PackageEdge, captured_graph_calls, captured_graph_references,
-    graph_calls, graph_references, installed_graph_calls, resolve_engine_references,
-    uses_engine_references,
+    EngineInventoryAnswer, EngineInventoryFile, EngineInventoryScope, EngineInventorySelection,
+    EngineReferences, GraphCalls, GraphReferences, PackageEdge, ReferenceSites,
+    captured_graph_calls, captured_graph_references, graph_calls, graph_references,
+    installed_graph_calls, resolve_engine_references, uses_engine_references,
 };
 pub use history::{FillCounts, FillProgress, StoredHistory};
 pub use history_fill::{

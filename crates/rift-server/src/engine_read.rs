@@ -3,8 +3,8 @@
 
 mod inventory;
 pub use inventory::{
-    EngineInventory, EngineInventoryAnswer, EngineInventoryFile, EngineInventorySelection,
-    PackageEdge,
+    EngineInventory, EngineInventoryAnswer, EngineInventoryFile, EngineInventoryScope,
+    EngineInventorySelection, PackageEdge, ReferenceSites,
 };
 use rift_protocol::index::StoredEdge;
 

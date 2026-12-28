@@ -543,6 +543,7 @@ async fn a_dropped_preparation_gives_its_worker_place_back()
         facts: rift_server::EngineInventorySelection {
             calls: false,
             references: true,
+            reference_sites: rift_server::ReferenceSites::Uses,
             enclosing: true,
             occurrences: None,
             types: rift_search::sparql::TypeSelection::default(),
@@ -631,5 +632,301 @@ async fn a_late_read_of_edges_names_what_it_was_doing()
             "{late:?}: {error}"
         );
     }
+    Ok(())
+}
+
+/// The longest a read of the fixture language server may take.
+#[cfg(unix)]
+const SPELLED_READ_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A project of `files` in `root`, whose language server knows each name by its spelling. The
+/// server and `requests`, the list of the requests it gets, stand in `beside`.
+#[cfg(unix)]
+async fn spelled_workspace(
+    (root, beside): (&std::path::Path, &std::path::Path),
+    language: &str,
+    files: &[(&str, &str)],
+) -> Result<RiftMcp, Box<dyn std::error::Error + Send + Sync>> {
+    let script = beside.join("engine.py");
+    std::fs::write(&script, include_str!("../../tests/spelling_fixture.py"))?;
+    let requests = beside.join("requests");
+    let command = serde_json::to_string(&[
+        std::borrow::Cow::from("python3"),
+        script.to_string_lossy(),
+        root.to_string_lossy(),
+        requests.to_string_lossy(),
+    ])?;
+    let configuration =
+        format!("[global]\nenabled=false\n[languages.{language}.lsp]\ncommand={command}\n");
+    crate::server::hermetic_workspace(root, &configuration)?;
+    for (name, text) in files {
+        std::fs::write(root.join(name), text)?;
+    }
+    let limits = rift_index::WorkspaceIndexLimits::default();
+    Ok(RiftMcp::build_settled(root, limits).await?)
+}
+
+#[cfg(unix)]
+const SPELLED_MANIFEST: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+);
+
+/// A value, a field, a pattern, a macro and its argument, a format string, a renamed import, a
+/// name another file exports again, a method of a trait, a function named by a keyword, an
+/// `impl` header, a function in a function, two declarations of one address, and a use outside
+/// every declaration of a file.
+#[cfg(unix)]
+const SPELLED_RUST: [(&str, &str); 4] = [
+    SPELLED_MANIFEST,
+    (
+        "lib.rs",
+        r#"mod base;
+mod uses;
+use base::{Shape, helper, renamed_one as other};
+pub use base::helper as shown;
+macro_rules! check {
+    ($value:expr) => {
+        $value
+    };
+}
+pub const LIMIT: usize = 3;
+pub struct Holder {
+    pub amount: usize,
+}
+impl Holder {
+    pub fn default() -> usize {
+        1
+    }
+}
+pub struct Square;
+impl Shape for Square {
+    fn area(&self) -> usize {
+        LIMIT
+    }
+}
+pub fn caller(holder: &Holder) -> usize {
+    let Holder { amount } = holder;
+    let chosen = helper;
+    assert_eq!(holder.amount, *amount);
+    println!("{LIMIT}");
+    fn nested() -> usize {
+        helper()
+    }
+    chosen() + other() + nested() + check!(Holder::default() + LIMIT)
+}
+pub fn measure(shape: &dyn Shape) -> usize {
+    shape.area()
+}
+#[cfg(unix)]
+pub fn split() -> usize {
+    helper()
+}
+#[cfg(not(unix))]
+pub fn split() -> usize {
+    LIMIT
+}
+"#,
+    ),
+    (
+        "base.rs",
+        r"use crate::LIMIT;
+pub trait Shape {
+    fn area(&self) -> usize;
+}
+pub fn helper() -> usize {
+    LIMIT
+}
+pub fn renamed_one() -> usize {
+    1
+}
+",
+    ),
+    (
+        "uses.rs",
+        r"use crate::shown;
+pub fn through() -> usize {
+    shown()
+}
+",
+    ),
+];
+
+/// The name of a module, whose first line declares a constant.
+#[cfg(unix)]
+const SPELLED_PYTHON: [(&str, &str); 2] = [
+    (
+        "base.py",
+        "LIMIT = 1\n\n\ndef helper():\n    return LIMIT\n",
+    ),
+    (
+        "main.py",
+        "import base\n\n\ndef caller():\n    return base.helper()\n",
+    ),
+];
+
+/// A quoted key, a number as a key, a property, a renamed import and a type in a comment.
+#[cfg(unix)]
+const SPELLED_TYPESCRIPT: [(&str, &str); 2] = [
+    ("base.ts", "export function target() {}\n"),
+    (
+        "main.ts",
+        r"import { target as other } from './base';
+export interface Options {
+  'dry-run': boolean;
+  size: number;
+}
+export const STATUS = {
+  404: 'gone',
+};
+/** Reads {@link Options}. */
+export function read(options: Options) {
+  other();
+  STATUS[404];
+  return options['dry-run'] ? options.size : 0;
+}
+",
+    ),
+];
+
+/// The references read from the names written in one address are those the whole project
+/// gives it, wherever the name stands.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_names_in_a_declaration_give_the_references_of_the_whole_read()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use rift_server::ReferenceSites;
+
+    let rust = [
+        ("#caller", "amount"),
+        ("#caller", "default"),
+        ("#caller", "#LIMIT"),
+        ("#caller", "#helper"),
+        ("#caller", "#renamed_one"),
+        ("#split", "#helper"),
+        ("#split", "#LIMIT"),
+        ("#measure", "area"),
+        ("#through", "#helper"),
+        ("/base", "#LIMIT"),
+    ];
+    let typescript = [
+        ("#read", "dry-run"),
+        ("#read", "size"),
+        ("#read", "404"),
+        ("#read", "#target"),
+        ("#read", "#Options"),
+    ];
+    let python = [("#caller", "#helper"), ("#helper", "#LIMIT")];
+    for (language, files, expected) in [
+        ("rust", &SPELLED_RUST[..], &rust[..]),
+        ("python", &SPELLED_PYTHON[..], &python[..]),
+        ("typescript", &SPELLED_TYPESCRIPT[..], &typescript[..]),
+    ] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let server = spelled_workspace((&root, beside.path()), language, files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let engines = server.engine_pool_for(&resolved.published).await;
+        let input = resolved.published.reads.local_search_view_input()?;
+        let (declared, _) = input.inventory_seeds()?;
+        let read = async |seeds: &[SymbolAddress], reference_sites| {
+            let facts = rift_server::EngineInventorySelection {
+                calls: false,
+                references: true,
+                reference_sites,
+                enclosing: true,
+                occurrences: None,
+                types: rift_search::sparql::TypeSelection::default(),
+                batch_inputs: 4,
+            };
+            let inventory = InventorySelection { seeds, facts };
+            let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+            Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end)).await
+        };
+        let whole = read(&declared, ReferenceSites::Uses).await?;
+        for (from, to) in expected {
+            let named = |edge: &rift_protocol::index::StoredEdge| {
+                edge.from.as_str().ends_with(from) && edge.to.as_str().contains(to)
+            };
+            assert!(
+                whole.edge_facts.iter().any(named),
+                "{from} {to}: {whole:#?}"
+            );
+        }
+        let owners = whole.edge_facts.iter().map(|edge| edge.from.clone());
+        let addresses: BTreeSet<_> = declared.iter().cloned().chain(owners).collect();
+        for address in addresses {
+            let one = read(std::slice::from_ref(&address), ReferenceSites::Names).await?;
+            let rows = |read: &InventoryRead| -> BTreeSet<String> {
+                let edges = read.edge_facts.iter();
+                edges
+                    .filter(|edge| edge.from == address)
+                    .map(|edge| format!("{edge:?}"))
+                    .collect()
+            };
+            assert_eq!(rows(&one), rows(&whole), "{}", address.as_str());
+            assert!(!one.partial, "{:?}", one.warnings);
+        }
+        server.engine_pool().await.shutdown().await;
+    }
+    Ok(())
+}
+
+/// The edges of one function take as many questions to the language server in a larger
+/// project as in a small one.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_edges_of_one_function_ask_nothing_about_the_rest_of_the_project()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::fmt::Write as _;
+
+    use TraversalDirection::{In, Out};
+
+    let mut asked = Vec::new();
+    for count in [2, 40] {
+        let (directory, beside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = directory.path().canonicalize()?;
+        let library = "mod others;\npub struct Held;\npub fn target() {}\n\
+                       pub fn caller(_: &Held) {\n    target();\n}\n";
+        let mut others = String::new();
+        for other in 0..count {
+            writeln!(others, "pub fn other_{other}(_: &crate::Held) {{}}")?;
+        }
+        let files = [
+            SPELLED_MANIFEST,
+            ("lib.rs", library),
+            ("others.rs", others.as_str()),
+        ];
+        let server = spelled_workspace((&root, beside.path()), "rust", &files).await?;
+        let published = Arc::clone(&server.published.read().await.current);
+        let caller = crate::server::declared_fqdn(&published.reads, "caller")?;
+        let resolved = ResolvedWorkspace::current(published, std::time::Duration::ZERO);
+        let mut targets = BTreeSet::new();
+        for (kind, direction) in [
+            (EdgeKind::References, Out),
+            (EdgeKind::Extends, In),
+            (EdgeKind::Implements, In),
+            (EdgeKind::HasType, In),
+        ] {
+            let end = tokio::time::Instant::now() + SPELLED_READ_MAX;
+            let at = (&caller, direction);
+            let read = server.inventory_for_kind(&resolved, kind, at, None, end);
+            let read = Box::pin(read).await?;
+            let edges = read.edges(&caller, kind, direction);
+            targets.extend(edges.map(|edge| edge.to.as_str().to_owned()));
+        }
+        for target in ["#target", "#Held"] {
+            let found = targets.iter().any(|one| one.ends_with(target));
+            assert!(found, "{target}: {targets:?}");
+        }
+        server.engine_pool().await.shutdown().await;
+        let requests = std::fs::read_to_string(beside.path().join("requests"))?;
+        let questions = requests
+            .lines()
+            .filter(|one| one.starts_with("textDocument/"));
+        asked.push(questions.count());
+    }
+    assert_eq!(asked[0], asked[1]);
     Ok(())
 }

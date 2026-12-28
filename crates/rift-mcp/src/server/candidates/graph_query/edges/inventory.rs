@@ -238,6 +238,7 @@ impl RiftMcp {
             facts: rift_server::EngineInventorySelection {
                 calls: required.adjacency.calls,
                 references,
+                reference_sites: rift_server::ReferenceSites::Uses,
                 enclosing,
                 occurrences: required.occurrences,
                 types: rift_search::sparql::TypeSelection {
@@ -410,7 +411,7 @@ impl RiftMcp {
                 if compared {
                     capture.edges()?;
                 }
-                let sources = if selection.references {
+                let sources = if selection.reads_uses() {
                     rift_server::DocumentSources::of(&capture)
                 } else {
                     rift_server::DocumentSources::default()
@@ -574,11 +575,13 @@ impl RiftMcp {
         Ok(())
     }
 
+    /// Reads the edges of `kind` that leave `address` (`Out`), or that reach it (`In`). The
+    /// answer can hold edges of other addresses too.
     pub(super) async fn inventory_for_kind(
         &self,
         resolved: &ResolvedWorkspace,
         kind: EdgeKind,
-        seed: Option<&SymbolAddress>,
+        (address, direction): (&SymbolAddress, TraversalDirection),
         occurrences: Option<rift_search::sparql::OccurrenceSelection>,
         end: tokio::time::Instant,
     ) -> Result<Arc<InventoryRead>, RiftError> {
@@ -590,6 +593,7 @@ impl RiftMcp {
         let facts = rift_server::EngineInventorySelection {
             calls: kind == EdgeKind::Calls,
             references: kind == EdgeKind::References,
+            reference_sites: rift_server::ReferenceSites::Uses,
             enclosing: kind == EdgeKind::References,
             occurrences,
             types: rift_search::sparql::TypeSelection {
@@ -609,20 +613,35 @@ impl RiftMcp {
         if !engines.serves_a_language() {
             return Ok(Arc::new(InventoryRead::default()));
         }
-        if let Some(seed) = seed {
-            let seeds = [seed.clone()];
-            return self
-                .read_engine_inventory(
-                    resolved,
-                    &engines,
-                    &InventorySelection {
-                        seeds: &seeds,
-                        facts,
-                    },
-                    end,
-                )
-                .await
-                .map(Arc::new);
+        let (capture, asked) = (Arc::clone(&resolved.published.reads), Arc::clone(&engines));
+        let seed = address.clone();
+        let scope = self
+            .lanes
+            .read
+            .run("engine inventory scope", move || {
+                capture.engine_inventory_scope(&seed, (kind, direction), &asked)
+            })
+            .await?;
+        match scope {
+            rift_server::EngineInventoryScope::Nothing => {
+                return Ok(Arc::new(InventoryRead::default()));
+            }
+            rift_server::EngineInventoryScope::Address => {
+                let seeds = [address.clone()];
+                let facts = rift_server::EngineInventorySelection {
+                    reference_sites: rift_server::ReferenceSites::Names,
+                    ..facts
+                };
+                let inventory = InventorySelection {
+                    seeds: &seeds,
+                    facts,
+                };
+                return self
+                    .read_engine_inventory(resolved, &engines, &inventory, end)
+                    .await
+                    .map(Arc::new);
+            }
+            rift_server::EngineInventoryScope::Project => {}
         }
         if !resolved.published.reads.uses_edge_engines(&engines) {
             return Ok(Arc::new(InventoryRead::default()));

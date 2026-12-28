@@ -1143,11 +1143,10 @@ impl<'request> AdjacencyWalk<'request> {
         frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let direction = self.step.direction;
-        let selected = (direction == TraversalDirection::Out).then_some(seed);
         let inventory = Box::pin(self.server.inventory_for_kind(
             self.resolved,
             kind,
-            selected,
+            (seed, direction),
             None,
             self.deadline.graph_walk_end(self.resolved.capture_elapsed),
         ))
@@ -1185,12 +1184,11 @@ impl<'request> AdjacencyWalk<'request> {
         frontier: &mut BTreeSet<SymbolAddress>,
     ) -> Result<(), RiftError> {
         let direction = self.step.direction;
-        let selected = (direction == TraversalDirection::Out).then_some(seed);
         let deadline = self.deadline.graph_walk_end(self.resolved.capture_elapsed);
         let inventory = Box::pin(self.server.inventory_for_kind(
             self.resolved,
             EdgeKind::HasType,
-            selected,
+            (seed, direction),
             None,
             deadline,
         ))
@@ -1267,7 +1265,7 @@ impl<'request> AdjacencyWalk<'request> {
         let inventory = Box::pin(self.server.inventory_for_kind(
             self.resolved,
             EdgeKind::References,
-            None,
+            (seed, TraversalDirection::Out),
             self.selected.map_or(
                 Some(rift_search::sparql::OccurrenceSelection {
                     source: false,
@@ -1334,7 +1332,7 @@ impl<'request> AdjacencyWalk<'request> {
             let inventory = Box::pin(self.server.inventory_for_kind(
                 self.resolved,
                 EdgeKind::Calls,
-                Some(seed),
+                (seed, direction),
                 None,
                 deadline,
             ))

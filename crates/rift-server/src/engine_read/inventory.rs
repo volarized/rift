@@ -1,8 +1,11 @@
 //! File groups for bounded engine edge inventory reads.
 
 mod calls;
+mod names;
+mod scope;
 mod targets;
 mod types;
+pub use scope::EngineInventoryScope;
 pub use targets::PackageEdge;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,13 +28,24 @@ use crate::engine::{EngineWalkDeadline, OutgoingAnswer};
 use crate::traversal::graph_bindings;
 use crate::{CalleeRoots, EnginePool, ReadService};
 
+/// Where an engine inventory reads references from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReferenceSites {
+    /// Every use of each declaration, wherever in the project it stands.
+    Uses,
+    /// The names written in each declaration, whatever they refer to.
+    Names,
+}
+
 /// The edge kinds an engine inventory reads from each declaration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EngineInventorySelection {
     /// Read outgoing calls.
     pub calls: bool,
-    /// Read incoming reference locations.
+    /// Read references.
     pub references: bool,
+    /// Where `references` are read from.
+    pub reference_sites: ReferenceSites,
     /// Resolve inferred type definitions and inheritance.
     pub types: rift_search::sparql::TypeSelection,
     /// Keep only references held by a canonical declaration.
@@ -40,6 +54,14 @@ pub struct EngineInventorySelection {
     pub occurrences: Option<rift_search::sparql::OccurrenceSelection>,
     /// Most requests sent before the session reads their answers.
     pub batch_inputs: usize,
+}
+
+impl EngineInventorySelection {
+    /// Whether the uses of each declaration are read.
+    #[must_use]
+    pub fn reads_uses(&self) -> bool {
+        self.references && self.reference_sites == ReferenceSites::Uses
+    }
 }
 
 /// One indexed file and the declaration positions its engine reads.
@@ -51,6 +73,7 @@ pub struct EngineInventoryFile {
     seeds: BTreeSet<SymbolAddress>,
     call_sites: Vec<InventoryCallSite>,
     target_sites: Vec<targets::Site>,
+    names: Vec<names::Name>,
     has_static_calls: bool,
 }
 
@@ -138,6 +161,17 @@ impl ReadService {
                 });
             }
         }
+        let names = selection.references && !selection.reads_uses();
+        let owners = if names {
+            for file in self.declaring_files(seeds)? {
+                if engines.engine_for(file.syntax().language()).is_some() {
+                    inventory_file(&mut grouped, file, self.index().root())?;
+                }
+            }
+            seeds.iter().cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
         let mut files = Vec::with_capacity(grouped.len());
         for mut group in grouped.into_values() {
             if stopped() {
@@ -155,6 +189,9 @@ impl ReadService {
                 .file(&group.target.file.path)
                 .ok_or_else(graph_call_coverage)?;
             group.target_sites = targets::sites(self, file, &group.seeds, selection)?;
+            if names {
+                group.names = names::written(self, file, &owners)?;
+            }
             files.push(group);
         }
         Ok(files)
@@ -171,6 +208,7 @@ pub(super) async fn outgoing_calls(
     let selection = EngineInventorySelection {
         calls: true,
         references: false,
+        reference_sites: ReferenceSites::Uses,
         types: rift_search::sparql::TypeSelection::default(),
         enclosing: true,
         occurrences: None,
@@ -221,6 +259,7 @@ fn inventory_file<'group>(
                 seeds: BTreeSet::new(),
                 call_sites: Vec::new(),
                 target_sites: Vec::new(),
+                names: Vec::new(),
                 has_static_calls: file.syntax().static_facts().is_some(),
             }))
         }
@@ -237,6 +276,7 @@ pub struct EngineInventoryAnswer {
     encoding: PositionEncoding,
     calls: Vec<InventoryCalls>,
     references: Vec<(SymbolAddress, Vec<Location>)>,
+    names: names::Answer,
     reference_definitions: super::ReferenceDefinitions,
     types: Vec<(SymbolAddress, Vec<Location>)>,
     heritage: Vec<InventoryHeritage>,
@@ -313,6 +353,7 @@ impl EngineInventoryFile {
         let file = self.target.file.clone();
         let sites = self.call_sites.clone();
         let target_sites = self.target_sites.clone();
+        let names = self.names.clone();
         let callers = self.seeds.clone();
         let has_static_calls = self.has_static_calls;
         let answered = slot
@@ -323,6 +364,7 @@ impl EngineInventoryFile {
                     let mut file = file.clone();
                     let sites = sites.clone();
                     let target_sites = target_sites.clone();
+                    let names = names.clone();
                     let callers = callers.clone();
                     let sources = sources.clone();
                     Box::pin(async move {
@@ -353,6 +395,8 @@ impl EngineInventoryFile {
                             &mut report,
                         )
                         .await?;
+                        names::read(session, &path, &names, selection.batch_inputs, &mut report)
+                            .await?;
                         Ok(Some(report))
                     })
                 },
@@ -378,6 +422,7 @@ impl EngineInventoryFile {
             encoding: report.encoding,
             calls: report.calls,
             references: report.references,
+            names: report.names,
             reference_definitions: report.reference_definitions,
             types: report.types,
             heritage: report.heritage,
@@ -399,6 +444,7 @@ struct InventoryReport {
     encoding: PositionEncoding,
     calls: Vec<InventoryCalls>,
     references: Vec<(SymbolAddress, Vec<Location>)>,
+    names: names::Answer,
     reference_definitions: super::ReferenceDefinitions,
     types: Vec<(SymbolAddress, Vec<Location>)>,
     heritage: Vec<InventoryHeritage>,
@@ -481,6 +527,7 @@ async fn read_positions(
         encoding,
         calls: Vec::new(),
         references: Vec::new(),
+        names: names::Answer::default(),
         reference_definitions: BTreeMap::new(),
         types: Vec::new(),
         heritage: Vec::new(),
@@ -505,7 +552,7 @@ async fn read_positions(
                 )
             })
             .collect();
-        if selection.references && session.capabilities().references {
+        if selection.reads_uses() && session.capabilities().references {
             let answers = session.references_batch(&requests).await?;
             report.references.extend(
                 chunk
@@ -593,7 +640,8 @@ async fn read_calls(
 
 impl EngineInventoryAnswer {
     /// Places reference, type and inheritance targets the engine answered outside the
-    /// workspace in their package or runtime sources; their warnings join the answer's.
+    /// workspace in their package or runtime sources, and groups the names written in a
+    /// declaration by what they refer to; the warnings of both join the answer's.
     fn place_targets(
         &mut self,
         reads: &ReadService,
@@ -612,6 +660,14 @@ impl EngineInventoryAnswer {
             std::mem::take(&mut self.targets),
         )?;
         self.warnings.append(&mut targets.warnings);
+        let names = std::mem::take(&mut self.names);
+        self.warnings.extend(names.warning());
+        self.references.extend(names.by_target(
+            reads,
+            &self.workspace_root,
+            (self.encoding, self.provider),
+            &self.reference_definitions,
+        )?);
         Ok(targets)
     }
 
@@ -1355,6 +1411,7 @@ mod tests {
         EngineInventorySelection {
             calls: true,
             references: true,
+            reference_sites: ReferenceSites::Uses,
             types: rift_search::sparql::TypeSelection::default(),
             enclosing: true,
             occurrences: None,
@@ -1377,6 +1434,63 @@ mod tests {
         let paths: Vec<_> = files.iter().map(|file| &file.target.file.path).collect();
         assert_eq!(paths, [&ProjectPath::new("two.py")?]);
         Ok(())
+    }
+
+    /// An engine is asked about the project only for edges that the declarations of the address
+    /// do not name.
+    #[test]
+    fn the_edges_of_an_address_decide_what_an_engine_is_asked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use EngineInventoryScope::{Address, Nothing, Project};
+        use TraversalDirection::{In, Out};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::write(root.join("base.py"), "class Base:\n    pass\n")?;
+        let (reads, engines) = python_served(root)?;
+        let (mut addresses, _) = reads.local_search_view_input()?.inventory_seeds()?;
+        addresses.push(SymbolAddress::parse(
+            "rift://symbol/python/requests#Session",
+        )?);
+        for (name, kind, direction, expected) in [
+            ("#two", EdgeKind::References, Out, Address),
+            ("#two", EdgeKind::Extends, Out, Address),
+            ("#two", EdgeKind::HasType, In, Nothing),
+            ("#Base", EdgeKind::Extends, In, Project),
+            ("#one", EdgeKind::References, In, Project),
+            // A type of a dependency, which declares nothing in the project.
+            ("#Session", EdgeKind::Extends, In, Project),
+            ("#Session", EdgeKind::References, Out, Nothing),
+            // No engine serves the file of this one.
+            ("#one", EdgeKind::References, Out, Project),
+        ] {
+            let address = addresses
+                .iter()
+                .find(|address| address.as_str().ends_with(name))
+                .ok_or(name)?;
+            let scope = reads.engine_inventory_scope(address, (kind, direction), &engines)?;
+            assert_eq!(scope, expected, "{name} {kind:?} {direction:?}");
+        }
+        Ok(())
+    }
+
+    /// `a + b` calls `plus` and writes no name, so the names in a Kotlin declaration are not all
+    /// it refers to.
+    #[test]
+    fn kotlin_alone_refers_to_what_it_does_not_name() {
+        use rift_protocol::language::ShippedLanguage;
+
+        for (language, expected) in [
+            (ShippedLanguage::Kotlin, false),
+            (ShippedLanguage::KotlinScript, false),
+            (ShippedLanguage::Java, true),
+            (ShippedLanguage::Python, true),
+            (ShippedLanguage::Rust, true),
+            (ShippedLanguage::TypeScript, true),
+        ] {
+            let names = super::scope::names_every_use(&language.language());
+            assert_eq!(names, expected, "{language:?}");
+        }
     }
 
     /// Nobody waits for the read any more at its first look, or once its declarations are

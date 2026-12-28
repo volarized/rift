@@ -255,7 +255,7 @@ impl RiftMcp {
                 Box::pin(self.inventory_for_kind(
                     resolved,
                     EdgeKind::References,
-                    None,
+                    (fqdn, direction),
                     Some(occurrences),
                     end,
                 ))
@@ -264,9 +264,9 @@ impl RiftMcp {
             }
         });
         for kind in INVENTORY_KINDS {
-            let seed = (direction == TraversalDirection::Out).then_some(fqdn);
+            let at = (fqdn, direction);
             answers.push(
-                Box::pin(self.inventory_for_kind(resolved, kind, seed, None, end))
+                Box::pin(self.inventory_for_kind(resolved, kind, at, None, end))
                     .await
                     .map(|inventory| inventory_rows(&inventory, kind, fqdn, direction)),
             );
