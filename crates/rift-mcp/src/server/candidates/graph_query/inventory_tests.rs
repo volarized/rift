@@ -396,6 +396,54 @@ async fn patterns_of_symbols_answer_the_same_rows_without_their_class() -> TestR
     Ok(())
 }
 
+/// The module of every script file is a symbol, whether or not an edge names it.
+#[tokio::test]
+async fn an_inventory_of_symbols_holds_the_module_of_every_file() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    crate::server::hermetic_workspace(
+        directory.path(),
+        "[global]\nenabled = false\n\n[languages.javascript]\ninclude = ['**/*.js', 'src/run']\n",
+    )?;
+    std::fs::create_dir(directory.path().join("src"))?;
+    for (path, text) in [
+        ("tool.py", "def tool():\n    return 1\n"),
+        ("src/alone.ts", "export const alone = 1;\n"),
+        ("src/used.ts", "export function used() {}\n"),
+        ("src/user.js", "import { used } from './used';\nused();\n"),
+        ("src/run", "const started = 1;\n"),
+    ] {
+        std::fs::write(directory.path().join(path), text)?;
+    }
+    let root = directory.path().canonicalize()?;
+    let server = RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    let modules = "?s a :Symbol; :language ?l; :name ?n; :kind 'module'";
+    let (rows, _) = answered(&server, &format!("SELECT ?s {{ {modules} }}")).await?;
+    let expected = [
+        "rift://symbol/javascript/src/run",
+        "rift://symbol/javascript/src/user",
+        "rift://symbol/python/tool",
+        "rift://symbol/typescript/src/alone",
+        "rift://symbol/typescript/src/used",
+    ];
+    assert_eq!(rows.len(), expected.len(), "{rows:?}");
+    for (row, module) in rows.iter().zip(expected) {
+        assert!(row.contains(&format!("\"{module}\"")), "{row}");
+    }
+    // Neither module has a declaration of its own, and the second file has no extension.
+    for (module, name) in [
+        ("rift://symbol/typescript/src/alone", "src/alone"),
+        ("rift://symbol/javascript/src/run", "src/run"),
+    ] {
+        for query in [
+            format!("SELECT ?s {{ ?s :name '{name}'; :kind 'module' }}"),
+            format!("SELECT ?n {{ <{module}> :name ?n; :kind 'module' }}"),
+        ] {
+            assert_eq!(answered(&server, &query).await?.0.len(), 1, "{query}");
+        }
+    }
+    Ok(())
+}
+
 /// Several exact names answer what reading every symbol and comparing its name answers.
 #[tokio::test]
 async fn queries_by_several_names_answer_as_the_whole_inventory_does() -> TestResult {

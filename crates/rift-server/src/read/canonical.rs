@@ -354,6 +354,12 @@ impl LocalSymbolViewInput {
                 found.insert(address.clone());
             }
         }
+        let modules = reads.index().undeclared_file_modules();
+        found.extend(
+            modules
+                .into_iter()
+                .filter(|module| names.contains(&module.path().specifier())),
+        );
         for symbol in index.unestablished_objects() {
             if names.contains(symbol?.facts().name()) {
                 return Ok(None);
@@ -387,43 +393,30 @@ impl LocalSymbolViewInput {
         let revision = RevisionIri::of(&metadata.revision)?;
         let index = &self.material.index;
         let check = || check_graph_projection(cancellation, deadline);
-        let mut write = |symbol: &rift_index::ReadableSymbol, address: SymbolNode<'_>| {
-            // A symbol is selected by the name of any of its declarations.
-            if let SymbolNode::Established(id) = address {
-                for contribution in symbol_contributions(reads, id)?.contributions() {
-                    let candidate = rift_protocol::occurrence::OccurrenceCandidate::from(
-                        contribution.identity(),
-                    );
-                    let facts = contribution.symbol();
-                    dataset.insert_under(BTreeSet::from([candidate]), |dataset| {
-                        dataset.insert(GraphFact::SymbolDetails {
-                            address: SymbolNode::Established(contribution.identity().owner()),
-                            name: &facts.name,
-                            kind: &facts.kind.0,
-                            language: &contribution.source().language,
-                            revision: &revision,
-                        })
-                    })?;
-                }
-                return Ok(());
+        let mut write = |id: &SymbolAddress| {
+            for contribution in symbol_contributions(reads, id)?.contributions() {
+                let candidate =
+                    rift_protocol::occurrence::OccurrenceCandidate::from(contribution.identity());
+                let facts = contribution.symbol();
+                dataset.insert_under(BTreeSet::from([candidate]), |dataset| {
+                    dataset.insert(GraphFact::SymbolDetails {
+                        address: SymbolNode::Established(contribution.identity().owner()),
+                        name: &facts.name,
+                        kind: &facts.kind.0,
+                        language: &contribution.source().language,
+                        revision: &revision,
+                    })
+                })?;
             }
-            let facts = symbol.facts();
-            if !matches_symbol(selection, address, facts.name()) {
-                return Ok(());
-            }
-            dataset.insert(GraphFact::SymbolDetails {
-                address,
-                name: facts.name(),
-                kind: &facts.kind().0,
-                language: facts.language(),
-                revision: &revision,
-            })
+            Ok::<_, RiftError>(())
         };
 
         if let SymbolSelection::Identified(selected) = selection {
             let identity = rift_protocol::identity::SymbolAddress::parse(selected)?;
-            if let Some(symbol) = index.object_by_identity(&identity)? {
-                write(&symbol, SymbolNode::Established(&identity))?;
+            // The module of a JavaScript or TypeScript file can have no declaration of its own.
+            let module = identity.path().declarations().is_empty();
+            if index.object_by_identity(&identity)?.is_some() || module {
+                write(&identity)?;
             } else if !index.exact_coverage_complete(&identity) {
                 rift_tracing::debug!(
                     component = "server",
@@ -442,7 +435,19 @@ impl LocalSymbolViewInput {
         };
         for (identity, symbol) in selected_objects(index, selection) {
             check()?;
-            write(symbol?, SymbolNode::Established(identity))?;
+            // A symbol is selected by the name of any of its declarations.
+            symbol?;
+            write(identity)?;
+        }
+        for module in reads.index().undeclared_file_modules() {
+            check()?;
+            if matches_symbol(
+                selection,
+                SymbolNode::Established(&module),
+                &module.path().specifier(),
+            ) {
+                write(&module)?;
+            }
         }
         for symbol in index.unestablished_objects() {
             check()?;
@@ -452,7 +457,17 @@ impl LocalSymbolViewInput {
                     .operation("graph query acquisition")
                     .error()
             })?;
-            write(&symbol, SymbolNode::Unestablished(contribution.reference()))?;
+            let address = SymbolNode::Unestablished(contribution.reference());
+            let facts = symbol.facts();
+            if matches_symbol(selection, address, facts.name()) {
+                dataset.insert(GraphFact::SymbolDetails {
+                    address,
+                    name: facts.name(),
+                    kind: &facts.kind().0,
+                    language: facts.language(),
+                    revision: &revision,
+                })?;
+            }
         }
         check()?;
         Ok(coverage)
