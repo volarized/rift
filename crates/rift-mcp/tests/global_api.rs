@@ -208,6 +208,8 @@ pub(crate) enum Hold {
 pub(crate) struct FixtureOptions {
     /// Whether reads answer from the empty collection.
     pub(crate) empty: bool,
+    /// The total the first pattern page reports, without constructing later pages.
+    pub(crate) pattern_total: Option<u64>,
     /// A pattern whose response reports a changed analyzer revision.
     pub(crate) changed_pattern: Option<&'static str>,
     /// What the symbol and search endpoints answer.
@@ -255,6 +257,7 @@ impl Default for FixtureOptions {
     fn default() -> Self {
         Self {
             empty: false,
+            pattern_total: None,
             changed_pattern: None,
             symbol: SymbolFixture::Valid,
             refused_symbol: None,
@@ -580,7 +583,17 @@ fn pattern_response(
     if changed.is_some_and(|pattern| body["pattern"] == pattern) {
         page["analyzer_revision"] = json!("analyzer-v2");
     }
-    state.response(numbered_result(page, "items", page_number, max_results))
+    let mut page = numbered_result(page, "items", page_number, max_results);
+    if page_number == 1
+        && let Some(total) = state.options.pattern_total
+    {
+        page["pagination"] = json!(rift_protocol::read::Pagination::new(
+            page_number,
+            max_results,
+            total
+        ));
+    }
+    state.response(page)
 }
 
 /// The typed failure the flows endpoint answers for `body`.

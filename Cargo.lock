@@ -4565,6 +4565,7 @@ name = "rift-search"
 version = "0.0.127"
 dependencies = [
  "data-encoding",
+ "globset",
  "oxrdf",
  "oxttl",
  "rift-analysis",

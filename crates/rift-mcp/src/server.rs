@@ -1881,8 +1881,8 @@ impl From<RiftError> for StoreReadFailure {
     }
 }
 
-/// Proves the path matcher can select at most one physical path for lexical ranking.
-fn exact_lexical_path(params: &SearchParams) -> Option<rift_core::ProjectPath> {
+/// Proves the path matcher can select at most one physical path.
+fn exact_search_path(params: &SearchParams) -> Option<rift_core::ProjectPath> {
     let paths = params.paths.as_ref()?;
     let [include] = paths.include.as_slice() else {
         return None;
@@ -3645,7 +3645,7 @@ impl RiftMcp {
 
     /// Routes one current-tree `pattern` search whose `scope` reaches packages: the
     /// project's matches come from the published snapshot, `global` verifying no project
-    /// file, and the package matches from one page of the global API's pattern search. The
+    /// file, and the package matches from the global API's pattern search. The
     /// page arguments are accepted and the project side reads first, so a pattern the
     /// server refuses spends no global request.
     async fn route_pattern_search(
@@ -3677,11 +3677,17 @@ impl RiftMcp {
             &configuration.registries,
         )
         .map_err(|error| error.mcp().tool_failure(wire::ErrorPhase::Read))?;
+        let local_matches = crate::global::file_matches(&local.results);
         let requested = &params;
         let (route, remote) = self
-            .global_read(deadline, &configuration, &read_context, |client, packages| async move {
-                package_patterns(&client, requested, &packages).await
-            })
+            .global_read(
+                deadline,
+                &configuration,
+                &read_context,
+                |client, packages| async move {
+                    package_patterns(&client, requested, &packages, local_matches).await
+                },
+            )
             .await?;
         let publication = if route.client.is_some() && route.has_remote_owners {
             remote
@@ -4017,7 +4023,7 @@ impl RiftMcp {
             return Ok(Some(SearchRanking::default()));
         };
         let tree_revision = published.reads.tree_revision();
-        let path = exact_lexical_path(params);
+        let path = exact_search_path(params);
         let generation = self
             .repository_read(published)
             .await
@@ -4097,7 +4103,8 @@ impl RiftMcp {
         published: &PublishedWorkspace,
     ) -> Result<Option<SearchRanking>, ToolFailure> {
         let answer = StoreAnswer::identifier_only().with_pattern_bounds(self.pattern_bounds);
-        if params.scope == SearchScope::Global {
+        // An exact path can be verified directly against the held text.
+        if params.scope == SearchScope::Global || exact_search_path(params).is_some() {
             return Ok(Some(SearchRanking::unranked(answer)));
         }
         let index = &self.search_index;

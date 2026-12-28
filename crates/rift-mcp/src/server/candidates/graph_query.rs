@@ -4143,7 +4143,7 @@ pub fn beta() {}
             }
             server.graph_search(request)
         };
-        let collected = Box::pin(retrieval::collect_retrieval(request, read_failure, read))
+        let collected = Box::pin(retrieval::collect_retrieval(request, 0, read_failure, read))
             .await
             .map_err(|failure| format!("{failure:?}"))?;
 

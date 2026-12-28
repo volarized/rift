@@ -611,6 +611,48 @@ async fn unindexed_rows_refuse_until_the_trigram_index_catches_up() -> TestResul
     Ok(())
 }
 
+#[test]
+fn the_pattern_limit_counts_file_matches_before_building_hits() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("a.rs"), "fn xxx() {}")?;
+    fs::write(directory.path().join("b.txt"), "xx")?;
+    let service = service_over(directory.path())?;
+    let search = |target, matches_max, rows, stopped: &(dyn Fn() -> bool + Sync)| {
+        let request = params(json!({"pattern": "x", "target": target, "max_results": 1}))
+            .expect("pattern request");
+        let bounds = PatternBounds::default().with_matches_max(matches_max);
+        service.search_until(
+            &request,
+            rows,
+            &StoreAnswer::identifier_only().with_pattern_bounds(bounds),
+            &EngineReferences::default(),
+            stopped,
+        )
+    };
+    for rows in [SearchRows::Every, SearchRows::Page] {
+        for target in ["file", "all"] {
+            for maximum in [1, 4] {
+                let checks = AtomicUsize::new(0);
+                let error = search(target, maximum, rows, &|| {
+                    checks.fetch_add(1, Ordering::Relaxed);
+                    false
+                })
+                .expect_err("the next match exceeds the limit");
+                assert_eq!(error.slug(), errors::server::read_invalid::SLUG);
+                assert!(error.to_string().contains("narrow the pattern"), "{error}");
+                assert!(
+                    checks.load(Ordering::Relaxed) <= 2,
+                    "verification never starts"
+                );
+            }
+        }
+        assert_eq!(search("file", 5, rows, &|| false)?.pagination.total, 5);
+        assert_eq!(search("all", 5, rows, &|| false)?.pagination.total, 6);
+        assert_eq!(search("symbol", 1, rows, &|| false)?.pagination.total, 1);
+    }
+    Ok(())
+}
+
 /// A caller that reads every hit gets those past the largest page too, in one answer.
 #[test]
 fn every_row_of_a_pattern_answers_as_one_page() -> TestResult {

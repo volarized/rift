@@ -605,7 +605,7 @@ impl RiftProxy {
                     reader.combined_pattern(&request).await
                 } else {
                     let collection =
-                        collect_retrieval(request.clone(), ProducerFailure::from, |request| {
+                        collect_retrieval(request.clone(), 0, ProducerFailure::from, |request| {
                             reader.query_producer(request)
                         });
                     let backends = reader.candidate_backends(&request)?;
@@ -733,6 +733,7 @@ impl RiftProxy {
             return Ok(Err(unavailable_read(SymbolUnavailableReason::ViewContext)));
         }
         let mut results = Vec::new();
+        let mut matches = 0;
         let mut publication = PublicationAgreement::default();
         let mut warnings = Vec::new();
         let mut views = Vec::new();
@@ -748,6 +749,7 @@ impl RiftProxy {
             let collected = backend
                 .producer_answer(collect_retrieval(
                     dispatched,
+                    matches,
                     ProducerFailure::from,
                     |page| backend.direct_producer(page),
                 ))
@@ -759,6 +761,7 @@ impl RiftProxy {
             if let Err(reason) = publication.join(&observed) {
                 return Ok(Err(unavailable_read(reason.reason())));
             }
+            matches += crate::global::file_matches(&result.results);
             results.append(&mut result.results);
             for warning in result.warnings {
                 if !warnings.contains(&warning) {

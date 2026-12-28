@@ -900,12 +900,20 @@ pub(crate) struct GlobalSearchCandidates {
     pub(crate) warnings: Vec<ReadWarning>,
 }
 
+/// A pattern can also return declarations. Only its file hits count as matches.
+pub(crate) fn file_matches(hits: &[SearchHit]) -> u64 {
+    hits.iter()
+        .filter(|hit| matches!(hit.hit, SearchHitTarget::File { .. }))
+        .count() as u64
+}
+
 /// Reads every page of package matches for an accepted `pattern` search.
 /// The request uses the advertised maximum result count.
 pub(crate) async fn package_patterns(
     client: &GlobalClient,
     params: &SearchParams,
     packages: &[WirePackageIdentity],
+    local_matches: u64,
 ) -> Result<GlobalPatternMatches, RiftError> {
     let Some(pattern) = params.pattern.clone() else {
         return Ok(GlobalPatternMatches::default());
@@ -940,13 +948,15 @@ pub(crate) async fn package_patterns(
             result.publication = Some(publication);
             request.revision = Some(page.revision.clone());
         }
+        if params.target != SearchParamsTarget::Symbol {
+            // Each package item represents one file match, with its declaration if any.
+            let total = local_matches.saturating_add(page.pagination.total);
+            rift_server::PatternBounds::default().check_matches(total)?;
+        }
         extend_page_warnings(&mut result.warnings, page.warnings);
-        result.matches.extend(
-            page.items
-                .iter()
-                .map(PackagePatternMatch::try_from)
-                .collect::<Result<Vec<_>, _>>()?,
-        );
+        for item in &page.items {
+            result.matches.push(PackagePatternMatch::try_from(item)?);
+        }
         if number >= page.pagination.pages {
             return Ok(result);
         }
@@ -1255,17 +1265,15 @@ pub(crate) fn merge_patterns(
         .matches
         .iter()
         .map(|matched| {
-            matched.declaration.as_ref().is_some_and(|declaration| {
-                PatternDeclaration::of(declaration)
-                    .is_none_or(|key| declared.insert((&matched.package, key)))
-            })
+            params.target != SearchParamsTarget::File
+                && matched.declaration.as_ref().is_some_and(|declaration| {
+                    PatternDeclaration::of(declaration)
+                        .is_none_or(|key| declared.insert((&matched.package, key)))
+                })
         })
         .collect::<Vec<_>>();
     for (matched, answered) in remote.matches.into_iter().zip(answered) {
-        if params.target != SearchParamsTarget::File
-            && answered
-            && let Some(declaration) = matched.declaration
-        {
+        if answered && let Some(declaration) = matched.declaration {
             hits.push(declaration);
         }
         if params.target != SearchParamsTarget::Symbol {
@@ -2183,7 +2191,7 @@ mod tests {
         .expect("disabled client");
         let params = serde_json::from_value(serde_json::json!({"query": "compass"}))
             .expect("query search request");
-        let matches = super::package_patterns(&client, &params, &[])
+        let matches = super::package_patterns(&client, &params, &[], 0)
             .await
             .expect("a search without a pattern does not call the remote client");
         assert_eq!(matches, super::GlobalPatternMatches::default());

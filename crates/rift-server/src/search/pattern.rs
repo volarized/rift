@@ -32,6 +32,38 @@ use crate::read::{ReadService, RiftError, page, project_path};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PatternBounds {
     compiled_bytes_max: usize,
+    matches_max: u64,
+}
+
+impl PatternBounds {
+    /// Most file matches one pattern search can return across the project and packages.
+    pub const PATTERN_MATCHES_MAX: u64 = 200_000;
+
+    #[cfg(test)]
+    pub(super) const fn with_matches_max(mut self, maximum: u64) -> Self {
+        self.matches_max = maximum;
+        self
+    }
+
+    /// Checks the number of file matches before they become search hits.
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_request` at the first match past the limit.
+    pub fn check_matches(self, total: u64) -> Result<(), RiftError> {
+        if total <= self.matches_max {
+            return Ok(());
+        }
+        errors::server::read_invalid()
+            .field("pattern")
+            .violation(format!(
+                "the pattern matches at least {} times. One search accepts at most {} matches. \
+                 Use `:paths` to select fewer files or narrow the pattern",
+                self.matches_max + 1,
+                self.matches_max,
+            ))
+            .fail()
+    }
 }
 
 impl From<&SearchConfiguration> for PatternBounds {
@@ -39,6 +71,7 @@ impl From<&SearchConfiguration> for PatternBounds {
     /// narrowing conversions here only guard the platform's integer widths.
     fn from(search: &SearchConfiguration) -> Self {
         Self {
+            matches_max: Self::PATTERN_MATCHES_MAX,
             compiled_bytes_max: usize::try_from(search.pattern_compiled_size.bytes())
                 .unwrap_or(usize::MAX),
         }
@@ -172,6 +205,16 @@ impl<'a> Candidate<'a> {
         spans.clone()
     }
 
+    fn matches<'p>(
+        &self,
+        pattern: &'p Pattern,
+    ) -> impl Iterator<Item = Range<usize>> + use<'a, 'p> {
+        let text = self.file.content();
+        self.spans()
+            .into_iter()
+            .flat_map(move |span| pattern.matches(text, span))
+    }
+
     fn path(&self) -> &'a ProjectPath {
         self.file.path()
     }
@@ -203,11 +246,11 @@ impl Verification {
     fn verified(
         &mut self,
         candidate: &Candidate<'_>,
-        found: &[Range<usize>],
+        found: impl Iterator<Item = Range<usize>>,
     ) -> Result<(), RiftError> {
         let mut file = FileMatches::new(candidate);
         for matched in found {
-            self.record(&mut file, matched)?;
+            self.record(&mut file, &matched)?;
         }
         Ok(())
     }
@@ -266,13 +309,16 @@ pub(super) fn matching_threads(
 ///
 /// # Errors
 ///
-/// Returns `read_cancelled` once `stopped` answers true, which is asked before each candidate.
+/// Returns `read_cancelled` once `stopped` answers true before a candidate, or
+/// `invalid_request` when the workers exceed the shared file match limit.
 fn matches_in(
     candidates: &[Candidate<'_>],
     pattern: &Pattern,
+    bounds: PatternBounds,
     stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<CandidateMatches>, RiftError> {
     let next = AtomicUsize::new(0);
+    let count = AtomicUsize::new(0);
     let (threads, several) = matching_threads(&SEVERAL_THREADS, candidates.len());
     let found = (0..threads)
         .into_par_iter()
@@ -283,15 +329,16 @@ fn matches_in(
                 let Some(candidate) = candidates.get(position) else {
                     return Ok(found);
                 };
+                bounds.check_matches(count.load(Ordering::Relaxed) as u64)?;
                 if stopped() {
                     return errors::server::read_cancelled().fail();
                 }
-                let text = candidate.file.content();
-                let matches = candidate
-                    .spans()
-                    .into_iter()
-                    .flat_map(|span| pattern.matches(text, span))
-                    .collect::<Vec<_>>();
+                let mut matches = Vec::new();
+                for matched in candidate.matches(pattern) {
+                    let previous = count.fetch_add(1, Ordering::Relaxed);
+                    bounds.check_matches(previous as u64 + 1)?;
+                    matches.push(matched);
+                }
                 if !matches.is_empty() {
                     found.push((position, matches));
                 }
@@ -482,11 +529,23 @@ impl ReadService {
             self.pattern_candidates(pattern, store.pattern_candidates(), &selected)?
         };
         let mut verification = Verification::new(params.target, HitPayloads::requested(params));
-        for (position, found) in matches_in(&candidates, pattern, stopped)? {
-            if stopped() {
-                return errors::server::read_cancelled().fail();
+        if params.target == SearchParamsTarget::Symbol {
+            // A declaration answers once. Read its matches without holding all their ranges.
+            for candidate in &candidates {
+                if stopped() {
+                    return errors::server::read_cancelled().fail();
+                }
+                verification.verified(candidate, candidate.matches(pattern))?;
             }
-            verification.verified(&candidates[position], &found)?;
+        } else {
+            for (position, found) in
+                matches_in(&candidates, pattern, store.pattern_bounds(), stopped)?
+            {
+                if stopped() {
+                    return errors::server::read_cancelled().fail();
+                }
+                verification.verified(&candidates[position], found.into_iter())?;
+            }
         }
         let mut results = verification.results;
         let mut warnings = self.warnings();
@@ -522,8 +581,7 @@ impl ReadService {
         let Some(selection) = selection.filter(|_| pattern.prefilter().is_some()) else {
             let every = index
                 .searched_text_files()
-                .map(|file| Candidate::whole(index, file))
-                .collect();
+                .map(|file| Candidate::whole(index, file));
             return Ok(self.screened(every, selected));
         };
         if let Some(unindexed) = selection.unindexed() {
@@ -543,12 +601,11 @@ impl ReadService {
     /// whole, in path order. A file named twice is verified as its later entry names it.
     fn screened<'a>(
         &'a self,
-        chosen: Vec<Candidate<'a>>,
+        chosen: impl Iterator<Item = Candidate<'a>>,
         selected: &'a SelectedPaths,
     ) -> Vec<Candidate<'a>> {
         let index = self.index();
         let mut files: BTreeMap<&'a ProjectPath, Candidate<'a>> = chosen
-            .into_iter()
             .filter(|candidate| includes(selected.matcher.as_ref(), index.root(), candidate.path()))
             .map(|candidate| (candidate.path(), candidate))
             .collect();
@@ -565,9 +622,12 @@ impl ReadService {
     /// `rows` as the files to verify, and every file the trigram index cannot rule out,
     /// whole: its whole-file candidates follow the selected rows, so a file both name is
     /// verified whole.
-    fn selected_candidates<'a>(&'a self, rows: &'a [PatternCandidate]) -> Vec<Candidate<'a>> {
+    fn selected_candidates<'a>(
+        &'a self,
+        rows: &'a [PatternCandidate],
+    ) -> impl Iterator<Item = Candidate<'a>> {
         let index = self.index();
-        let rows = rows.iter().filter_map(|chosen| {
+        let rows = rows.iter().filter_map(move |chosen| {
             let file = index.text_file(chosen.path())?;
             let spans = chosen.spans().iter().map(text_span).collect();
             Some(Candidate {
@@ -578,7 +638,7 @@ impl ReadService {
         });
         let whole = index
             .whole_file_candidates()
-            .map(|file| Candidate::whole(index, file));
-        rows.chain(whole).collect()
+            .map(move |file| Candidate::whole(index, file));
+        rows.chain(whole)
     }
 }
