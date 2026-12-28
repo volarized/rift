@@ -2,12 +2,14 @@
 
 use std::collections::BTreeSet;
 
+use oxrdf::NamedNode;
 use oxrdf::vocab::rdf;
 use rift_protocol::read::EdgeKind;
 use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 
-use super::{GraphQuery, VOCABULARY_NAMESPACE, VocabularyProperty};
+use super::symbols::{SymbolTerms, SymbolVariables};
+use super::{GraphQuery, VOCABULARY_NAMESPACE, VocabularyClass, VocabularyProperty};
 
 /// Physical occurrences and their additional evidence required by a query.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -240,14 +242,21 @@ impl SemanticInventory {
         (self.adjacency.calls && !others).then_some(CALLS)
     }
 
+    /// Adds what one basic graph pattern reads. `bound` holds the variables that the algebra
+    /// around it binds to symbols.
+    ///
+    /// # Errors
+    /// The pattern no inventory answers, as a refusal names it.
     pub(super) fn include_patterns(
         &mut self,
         patterns: &[TriplePattern],
+        bound: &SymbolVariables,
         needs_reifier: &mut bool,
-    ) -> Option<()> {
+    ) -> Result<(), String> {
+        let symbols = SymbolTerms::within(patterns, bound);
         for pattern in patterns {
             let NamedNodePattern::NamedNode(predicate) = &pattern.predicate else {
-                return None;
+                return Err(unserved(pattern));
             };
             let subject = &pattern.subject;
             let name = predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE);
@@ -268,7 +277,7 @@ impl SemanticInventory {
                 None if class(pattern) == Some("Namespace") => {}
                 Some("name" | "revision") => self.symbols = true,
                 Some(
-                    "provider" | "from" | "to" | "kinds" | "derivation" | "confidence"
+                    "provider" | "from" | "to" | "kind" | "kinds" | "derivation" | "confidence"
                     | "occurrence",
                 ) if edge(patterns, subject) => {
                     self.edges.metadata = true;
@@ -281,13 +290,7 @@ impl SemanticInventory {
                 Some("usages") => {
                     self.occurrences.get_or_insert_default();
                 }
-                Some("kind" | "language")
-                    if patterns.iter().any(|other| {
-                        other.subject == *subject && class(other) == Some("Symbol")
-                    }) =>
-                {
-                    self.symbols = true;
-                }
+                Some("kind" | "language") if symbols.contains(subject) => self.symbols = true,
                 Some("source" | "of" | "kind" | "range") if occurrence(patterns, subject) => {
                     let usage = self.occurrences.get_or_insert_default();
                     usage.source |= name == Some("source");
@@ -310,10 +313,10 @@ impl SemanticInventory {
                 None if class(pattern) == Some("Occurrence") => {
                     self.occurrences.get_or_insert_default();
                 }
-                _ => return None,
+                _ => return Err(unserved(pattern)),
             }
         }
-        Some(())
+        Ok(())
     }
 
     fn include_relation(&mut self, name: &str) -> bool {
@@ -340,7 +343,11 @@ impl SemanticInventory {
         true
     }
 
-    pub(super) fn include_path(&mut self, path: &PropertyPathExpression) -> Option<()> {
+    /// Adds what one property path reads.
+    ///
+    /// # Errors
+    /// The step no inventory answers, as a refusal names it.
+    pub(super) fn include_path(&mut self, path: &PropertyPathExpression) -> Result<(), String> {
         let mut pending = vec![path];
         while let Some(path) = pending.pop() {
             match path {
@@ -351,7 +358,7 @@ impl SemanticInventory {
                         Some("usages") => {
                             self.occurrences.get_or_insert_default();
                         }
-                        _ => return None,
+                        _ => return Err(format!("{} in a property path", named(predicate))),
                     }
                 }
                 PropertyPathExpression::Inv(path) | PropertyPathExpression::OneOrMorePath(path) => {
@@ -361,10 +368,55 @@ impl SemanticInventory {
                 | PropertyPathExpression::Alt(left, right) => {
                     pending.extend([left.as_ref(), right.as_ref()]);
                 }
-                _ => return None,
+                path => return Err(format!("the property path `{path}` over all symbols")),
             }
         }
-        Some(())
+        Ok(())
+    }
+}
+
+/// Names what `pattern` reads that no inventory answers.
+fn unserved(pattern: &TriplePattern) -> String {
+    let NamedNodePattern::NamedNode(predicate) = &pattern.predicate else {
+        return format!(
+            "a variable as the property, `{}`; write the property, such as `:calls`",
+            pattern.predicate
+        );
+    };
+    let subject = &pattern.subject;
+    if *predicate == rdf::TYPE {
+        return match (class(pattern), &pattern.object) {
+            (Some(name), _) if VocabularyClass::named(name).is_some() => {
+                format!("the class `:{name}` in this combination of patterns")
+            }
+            (Some(name), _) => format!("the unknown class `:{name}`"),
+            (None, TermPattern::Variable(_)) => {
+                format!(
+                    "a variable as the class of `{subject}`; write the class, such as `:Symbol`"
+                )
+            }
+            (None, class) => format!("the unknown class `{class}`"),
+        };
+    }
+    match property(pattern).and_then(VocabularyProperty::named) {
+        Some(VocabularyProperty::Kind | VocabularyProperty::Language) => format!(
+            "{} of `{subject}`, which can be more than a symbol; add its class, such as \
+             `{subject} a :Symbol`",
+            named(predicate)
+        ),
+        // An edge record lists its kinds in a field beside the vocabulary.
+        None if property(pattern) != Some("kinds") => {
+            format!("the unknown property {}", named(predicate))
+        }
+        _ => format!("{} in this combination of patterns", named(predicate)),
+    }
+}
+
+/// A property as a query writes it.
+fn named(predicate: &NamedNode) -> String {
+    match predicate.as_str().strip_prefix(VOCABULARY_NAMESPACE) {
+        Some(name) => format!("`:{name}`"),
+        None => format!("`{predicate}`"),
     }
 }
 

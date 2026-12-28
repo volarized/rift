@@ -295,6 +295,16 @@ impl GraphQuery {
             && self.admission.semantics == Some(super::SemanticInventory::default())
     }
 
+    /// What keeps the project's facts from answering a query that no selection covers, as a
+    /// refusal names it.
+    #[must_use]
+    pub fn unserved(&self) -> &str {
+        self.admission
+            .unserved
+            .as_deref()
+            .unwrap_or("this combination of patterns")
+    }
+
     /// Whether the algebra can be answered by the complete local symbol inventory.
     pub(super) const fn symbol_only(&self) -> bool {
         self.admission.symbol_only

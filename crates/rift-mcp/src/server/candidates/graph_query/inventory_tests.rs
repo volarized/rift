@@ -302,6 +302,100 @@ async fn every_call_has_its_place() -> TestResult {
     Ok(())
 }
 
+/// A pattern that only symbols match answers the same rows with and without their class.
+#[tokio::test]
+async fn patterns_of_symbols_answer_the_same_rows_without_their_class() -> TestResult {
+    let (_directory, server) = named_fixture().await?;
+    let again = super::tests::static_endpoint(&server, "again").await?;
+    for (text, rows) in [
+        ("SELECT * { @ ?s :name 'again' }", 1),
+        ("SELECT * { @ ?s :name 'again'; :kind ?k }", 1),
+        ("SELECT * { @ ?s :name 'again'; :kind 'class' }", 0),
+        ("SELECT * { @ ?s :name 'again'; :language ?l }", 1),
+        ("SELECT * { @ ?s :name 'again'; :revision ?r }", 1),
+        ("SELECT * { @ ?s :name 'again'; :kind ?k; :calls ?t }", 3),
+        (
+            "SELECT * { ?s :name 'again'; :calls ?t . @t ?t :kind ?k }",
+            3,
+        ),
+        ("SELECT * { ?s :calls ?t . @t ?t :kind ?k; :name 'mid' }", 2),
+        ("SELECT * { @ ?s :kind ?k; :extends ?t }", 1),
+        ("SELECT * { @ ?s :name 'leaf'; :kind ?k; :usages ?u }", 7),
+        (
+            "SELECT * { @ ?s :name 'again' OPTIONAL { ?s :kind ?k } }",
+            1,
+        ),
+        (
+            "SELECT * { { @ ?s :name 'again'; :kind ?k } UNION { @ ?s :name 'mid'; :kind ?k } }",
+            2,
+        ),
+        (
+            "SELECT * { @ ?s :name 'again' FILTER EXISTS { ?s :kind 'function' } }",
+            1,
+        ),
+        (
+            "SELECT * { @ ?s :name 'again' FILTER NOT EXISTS { ?s :language ?l } }",
+            0,
+        ),
+        (
+            "SELECT * { ?s :name 'again' { ?s :revision ?r OPTIONAL { @ ?s :kind ?k } } }",
+            1,
+        ),
+        (
+            "SELECT * { ?s :name 'again' { ?s :revision ?r MINUS { @ ?s :kind 'class' } } }",
+            1,
+        ),
+        (
+            "SELECT * { ?s :name 'again' { ?s :revision ?r MINUS { @ ?s :kind 'function' } } }",
+            0,
+        ),
+        (
+            "SELECT * { ?s :name 'again' { ?s :revision ?r FILTER EXISTS { @ ?s :kind 'function' } } }",
+            1,
+        ),
+        (
+            "SELECT * { ?s :name 'again' { ?s :revision ?r FILTER NOT EXISTS { @ ?s :kind 'function' } } }",
+            0,
+        ),
+        (
+            "SELECT * { ?s :name 'again' \
+             { ?s :revision ?r BIND(EXISTS { @ ?s :kind 'function' } AS ?f) } }",
+            1,
+        ),
+        (
+            "SELECT * { ?s :name 'again' { SELECT ?s (COUNT(?k) AS ?n) \
+             { ?s :revision ?r OPTIONAL { @ ?s :kind ?k } } GROUP BY ?s } }",
+            1,
+        ),
+        ("SELECT * { @s <SYMBOL> :kind ?k }", 1),
+        (
+            "SELECT * { @s <SYMBOL> :kind ?k; :language ?l; :calls ?t }",
+            3,
+        ),
+        ("SELECT * { VALUES ?s { <SYMBOL> } @ ?s :kind ?k }", 1),
+    ] {
+        let mut answers = Vec::new();
+        for class in [true, false] {
+            let state = |subject: &str| {
+                if class {
+                    format!("{subject} a :Symbol .")
+                } else {
+                    String::new()
+                }
+            };
+            let query = text
+                .replace("@t", &state("?t"))
+                .replace("@s", &state("<SYMBOL>"))
+                .replace('@', &state("?s"))
+                .replace("SYMBOL>", &format!("{again}>"));
+            answers.push(answered(&server, &query).await?.0);
+        }
+        assert_eq!(answers[0], answers[1], "{text}");
+        assert_eq!(answers[1].len(), rows, "{text}: {:?}", answers[1]);
+    }
+    Ok(())
+}
+
 /// A query for calls alone answers what it answers when the class of the callers, which every
 /// caller has, makes it read the uses of every kind.
 #[tokio::test]

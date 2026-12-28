@@ -51,6 +51,7 @@ mod query_thread;
 mod requirements;
 mod resolution;
 mod retrieval;
+mod symbols;
 mod vocabulary;
 
 #[cfg(test)]

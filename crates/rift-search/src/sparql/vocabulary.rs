@@ -173,6 +173,14 @@ const REVISION: VocabularyResource = VocabularyResource::Class(VocabularyClass::
 const SOURCE_UNIT: VocabularyResource = VocabularyResource::Class(VocabularyClass::SourceUnit);
 
 impl VocabularyClass {
+    /// The class a query names without the namespace, such as `Symbol`.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|class| <&'static str>::from(*class) == name)
+    }
+
     /// The class IRI, such as `urn:rift:vocabulary:Symbol`.
     #[must_use]
     pub fn iri(self) -> NamedNode {
@@ -211,6 +219,14 @@ impl VocabularyClass {
 }
 
 impl VocabularyProperty {
+    /// The property a query names without the namespace, such as `calls`.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|property| <&'static str>::from(*property) == name)
+    }
+
     /// The property IRI, such as `urn:rift:vocabulary:calls`.
     #[must_use]
     pub fn iri(self) -> NamedNode {

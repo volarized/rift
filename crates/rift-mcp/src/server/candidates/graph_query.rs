@@ -862,6 +862,14 @@ impl RiftMcp {
                  that clause",
             )));
         }
+        let reads_no_edges = query.symbol_selection().is_some()
+            || query.history_selection().is_some()
+            || query.syntax_element_selection().is_some()
+            || query.reads_only_package_namespaces()
+            || !query.reads_base();
+        if selected.is_none() && local_semantics.is_none() && !reads_no_edges {
+            return Err(read_failure(not_served(query.unserved())));
+        }
         let acquire = async {
             if let Some(selected) = selected {
                 let rows_stand = !query.is_exact();
@@ -876,15 +884,8 @@ impl RiftMcp {
                         deadline,
                     )
                     .await?))
-            } else if query.symbol_selection().is_some()
-                || query.history_selection().is_some()
-                || query.syntax_element_selection().is_some()
-                || query.reads_only_package_namespaces()
-                || !query.reads_base()
-            {
-                Ok(Ok(AcquiredAdjacency::default()))
             } else {
-                Err(edges::coverage_failure())
+                Ok(Ok(AcquiredAdjacency::default()))
             }
         };
         let result = match answered_by(deadline.at(), Box::pin(acquire)).await {
@@ -4001,18 +4002,14 @@ pub fn beta() {}
                 ..Default::default()
             })
             .await
-            .map_err(|failure| format!("{failure:?}"))?
-            .0
-            .result;
+            .map(|answer| answer.0.result);
+        let Err(refused) = unsupported else {
+            return Err(format!("expected a refusal, got {unsupported:?}").into());
+        };
+        let refused = format!("{refused:?}");
         assert!(
-            matches!(
-                unsupported,
-                QueryReadResult::Unavailable(SearchUnavailable::Unavailable {
-                    reason: SymbolUnavailableReason::NoResultsFound,
-                    ..
-                })
-            ),
-            "{unsupported:?}"
+            refused.contains("the unknown property `:unservedNamespaceField`"),
+            "{refused}"
         );
         Ok(())
     }

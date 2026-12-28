@@ -6,6 +6,7 @@ use spargebra::Query;
 use spargebra::algebra::{Expression, PropertyPathExpression, QueryExpression};
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
 
+use super::symbols::SymbolTerms;
 use super::{GraphQuery, OccurrenceSelection, VOCABULARY_NAMESPACE};
 
 /// The symbol facts needed by a query that does not read other fact families.
@@ -26,9 +27,14 @@ pub(super) struct HistoryRequirements {
 }
 
 impl HistoryRequirements {
-    pub(super) fn include_patterns(&mut self, patterns: &[TriplePattern]) {
+    pub(super) fn include_patterns(
+        &mut self,
+        patterns: &[TriplePattern],
+        symbols: &SymbolTerms<'_>,
+    ) {
         self.required |= patterns.iter().any(history_property);
-        self.supported &= history_patterns(patterns).is_some_and(|selection| match selection {
+        let selection = history_patterns(patterns, symbols);
+        self.supported &= selection.is_some_and(|selection| match selection {
             SymbolSelection::Identified(id) => {
                 rift_protocol::identity::SymbolAddress::parse(id).is_ok()
             }
@@ -120,7 +126,7 @@ impl GraphQuery {
             return None;
         }
         if let QueryExpression::Bgp { patterns } = query_pattern(self) {
-            return history_patterns(patterns);
+            return history_patterns(patterns, &SymbolTerms::of(patterns));
         }
         self.admission()
             .history
@@ -152,7 +158,9 @@ impl GraphQuery {
             return Some(SymbolSelection::Identified(target.as_str()));
         }
         let selection = match query_pattern(self) {
-            QueryExpression::Bgp { patterns } => symbol_patterns(patterns),
+            QueryExpression::Bgp { patterns } => {
+                symbol_patterns(patterns, &SymbolTerms::of(patterns))
+            }
             _ => None,
         };
         selection.or_else(|| self.symbol_only().then_some(SymbolSelection::All))
@@ -885,7 +893,12 @@ fn uniform_path(path: &PropertyPathExpression) -> Option<(EdgeKind, bool, Option
     results.pop()
 }
 
-pub(super) fn symbol_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelection<'_>> {
+/// The symbols whose facts answer `patterns`, or `None` when these read another fact.
+/// `symbols` are the terms that only a symbol can match.
+pub(super) fn symbol_patterns<'query>(
+    patterns: &'query [TriplePattern],
+    symbols: &SymbolTerms<'_>,
+) -> Option<SymbolSelection<'query>> {
     let mut identity = None;
     let mut name = None;
     let single_subject = patterns.first().is_some_and(|first| {
@@ -909,10 +922,7 @@ pub(super) fn symbol_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelect
                 }
             }
             Some("revision") => {}
-            Some("kind" | "language")
-                if patterns
-                    .iter()
-                    .any(|other| other.subject == pattern.subject && is_symbol_class(other)) => {}
+            Some("kind" | "language") if symbols.contains(&pattern.subject) => {}
             _ if is_symbol_class(pattern) => {}
             _ => return None,
         }
@@ -943,11 +953,14 @@ pub(super) fn history_property(pattern: &TriplePattern) -> bool {
     )
 }
 
-pub(super) fn history_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelection<'_>> {
+pub(super) fn history_patterns<'query>(
+    patterns: &'query [TriplePattern],
+    terms: &SymbolTerms<'_>,
+) -> Option<SymbolSelection<'query>> {
     if !patterns.iter().any(|pattern| {
         history_property(pattern) || is_class(pattern, "Revision") || is_class(pattern, "Commit")
     }) {
-        return symbol_patterns(patterns);
+        return symbol_patterns(patterns, terms);
     }
     let symbols: Vec<_> = patterns
         .iter()
@@ -958,7 +971,7 @@ pub(super) fn history_patterns(patterns: &[TriplePattern]) -> Option<SymbolSelec
         })
         .cloned()
         .collect();
-    symbol_patterns(&symbols)?;
+    symbol_patterns(&symbols, terms)?;
     let mut subjects = Vec::new();
     let mut name = None;
     for pattern in patterns {
