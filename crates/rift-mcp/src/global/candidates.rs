@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rift_error::{RiftError, errors};
 use rift_protocol::context::PublicationAgreement;
@@ -86,7 +87,15 @@ pub(crate) fn package_candidate_pool(
                     query.as_ref(),
                     &hit,
                 );
-                Ok(rift_server::SearchCandidateItem { ranked, hit })
+                let hit = SearchHit {
+                    matched_by: Vec::new(),
+                    score: None,
+                    ..hit
+                };
+                Ok(rift_server::SearchCandidateItem {
+                    ranked,
+                    hit: Arc::new(hit),
+                })
             })
             .collect::<Result<Vec<_>, RiftError>>()
     };
@@ -122,8 +131,8 @@ pub(crate) fn merge_candidate_pools(
     merge_candidate_rows(params, rows, pools, weights, &|| Ok(()))
 }
 
-/// Combines every captured input order, then selects the hits `rows` names. `proceed` is
-/// asked before each hit is read or copied and before the hits are sorted.
+/// Combines every captured input order, then copies the hits `rows` names. `proceed` is asked
+/// before each hit is read, before the hits are sorted and before each hit is copied.
 ///
 /// # Errors
 /// Returns the refusal of `proceed`, and refuses pools that do not combine.
@@ -167,19 +176,24 @@ pub(crate) fn merge_candidate_rows(
         ranked.append_phase(fuse(&history, weights, QueryPhase::Precise));
     }
     let include_score = params.include.score;
-    let mut hits = Vec::with_capacity(ranked.candidates().len());
+    let mut hits: Vec<(&SearchHit, _)> = Vec::with_capacity(ranked.candidates().len());
     for candidate in ranked.candidates() {
-        proceed()?;
         if let Some(hit) = payloads.get(candidate.identity()) {
-            let mut hit = SearchHit::clone(hit);
-            hit.matched_by = rift_server::matched_fields(candidate);
-            hit.score = include_score.then(|| candidate.score());
-            hits.push(hit);
+            hits.push((*hit, candidate));
         }
     }
     proceed()?;
-    super::order_search_hits(&mut hits, params.order);
-    let (results, pagination) = super::page_window(hits, params.page, limit);
+    super::order_by_search_hit(&mut hits, params.order, |ranked| ranked.0);
+    let (shown, pagination) = super::page_window(hits, params.page, limit);
+    let mut results = Vec::with_capacity(shown.len());
+    for (hit, candidate) in shown {
+        proceed()?;
+        results.push(SearchHit {
+            matched_by: rift_server::matched_fields(candidate),
+            score: include_score.then(|| candidate.score()),
+            ..hit.clone()
+        });
+    }
     Ok(SearchResult {
         view: None,
         revision: None,
@@ -272,6 +286,7 @@ mod tests {
         SearchableField,
     };
     use rift_server::{SearchCandidateInput, SearchCandidateInputs, SearchCandidateItem};
+    use std::sync::Arc;
 
     fn pool(backend: &str, start: u64, id: Option<&str>) -> SearchCandidatePool {
         let mut symbol = serde_json::json!({"language":"rust","name":"beacon","kind":"function"});
@@ -307,12 +322,71 @@ mod tests {
                             DocumentIdentity::new("provider-record").expect("document"),
                             FieldSet::of(SearchableField::Name),
                         ),
-                        hit,
+                        hit: Arc::new(hit),
                     }],
                 }],
                 ..SearchCandidateInputs::default()
             },
         }
+    }
+
+    /// Hits that several orders rank give the same answer after they were kept and read back.
+    #[test]
+    fn a_kept_pool_ranks_its_hits_as_before() {
+        let mut params: SearchParams =
+            serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
+        params.include.score = true;
+        let mut pool = pool("local", 0, None);
+        let item = |start: u64, field| {
+            let mut item = pool.inputs.precise[0].order[0].clone();
+            let range = Arc::make_mut(&mut item.hit).range.as_mut().expect("range");
+            (range.start, range.end) = (start, start + 10);
+            item.ranked = RankedIdentity::new(
+                DocumentIdentity::new(format!("record-{start}")).expect("document"),
+                FieldSet::of(field),
+            );
+            item
+        };
+        let (name, content) = (SearchableField::Name, SearchableField::FileContent);
+        let input = |kind, order| SearchCandidateInput { kind, order };
+        let precise = vec![
+            input(
+                RankingInputKind::Identifier,
+                vec![item(20, name), item(0, name)],
+            ),
+            input(
+                RankingInputKind::Lexical,
+                vec![
+                    item(20, content),
+                    item(40, content),
+                    item(0, content),
+                    item(40, content),
+                ],
+            ),
+        ];
+        let broad = vec![input(
+            RankingInputKind::Lexical,
+            vec![item(60, content), item(40, content), item(20, content)],
+        )];
+        let history = vec![input(RankingInputKind::History, vec![item(80, name)])];
+        (pool.inputs.precise, pool.inputs.broad) = (precise, broad);
+        pool.inputs.history = history;
+        let kept = serde_json::to_vec(&pool).expect("encoded pool");
+        let restored: SearchCandidatePool = serde_json::from_slice(&kept).expect("decoded pool");
+        let ranked = |pool| {
+            merge_candidate_pools(&params, &[pool], RankingWeights::fixed(0.4, 0.4, 0.2))
+                .expect("ranked hits")
+                .results
+        };
+        let expected = ranked(pool);
+        assert_eq!(expected.len(), 5);
+        assert!(
+            expected
+                .iter()
+                .all(|hit| hit.score.is_some() && !hit.matched_by.is_empty()),
+            "{expected:?}"
+        );
+        assert_eq!(ranked(restored), expected);
     }
 
     #[test]
@@ -333,6 +407,26 @@ mod tests {
         let result = merge_candidate_pools(&params, &pools, RankingWeights::fixed(0.5, 0.5, 0.0))
             .expect("combined pools");
         assert_eq!(result.results.len(), 2);
+    }
+
+    /// The answer copies the hits it shows, not every hit that matches.
+    #[test]
+    fn a_merge_copies_the_shown_hits_alone() {
+        let params: SearchParams =
+            serde_json::from_value(serde_json::json!({"query":"beacon","max_results":1}))
+                .expect("query");
+        let pools = [pool("local", 0, None), pool("local", 20, None)];
+        let asked = std::cell::Cell::new(0);
+        let proceed = || {
+            asked.set(asked.get() + 1);
+            Ok::<(), rift_error::RiftError>(())
+        };
+        let rows = rift_server::SearchRows::Page;
+        let weights = RankingWeights::fixed(0.5, 0.5, 0.0);
+        let merged = super::merge_candidate_rows(&params, rows, &pools, weights, &proceed)
+            .expect("the first page");
+        assert_eq!((merged.results.len(), merged.pagination.total), (1, 2));
+        assert_eq!(asked.get(), 4, "two hits read, one sort, one hit copied");
     }
 
     /// Two hits are asked about twice each, as they are read and as they are copied, and the
@@ -387,14 +481,14 @@ mod tests {
     fn captured_identity_keeps_the_same_structural_fact_across_excerpt_changes() {
         let original = pool("local", 20, None);
         let mut edited = original.clone();
-        edited.inputs.precise[0].order[0].hit.source = Some("a different excerpt".to_owned());
+        Arc::make_mut(&mut edited.inputs.precise[0].order[0].hit).source =
+            Some("a different excerpt".to_owned());
         let identity = |pool: &SearchCandidatePool| {
             super::captured_identity(pool, &pool.inputs.precise[0].order[0].hit)
                 .expect("structural key")
         };
         assert_eq!(identity(&original), identity(&edited));
-        edited.inputs.precise[0].order[0]
-            .hit
+        Arc::make_mut(&mut edited.inputs.precise[0].order[0].hit)
             .range
             .as_mut()
             .expect("range")
@@ -409,7 +503,7 @@ mod tests {
         let params: SearchParams =
             serde_json::from_value(serde_json::json!({"query":"beacon"})).expect("query");
         let mut pool = pool("local", 0, None);
-        pool.inputs.precise[0].order[0].hit.source =
+        Arc::make_mut(&mut pool.inputs.precise[0].order[0].hit).source =
             Some("\u{0001}".repeat(CANDIDATE_BYTES_MAX / 6));
         let pools = [pool];
         assert!(crate::proxy::encode_bounded(&pools, CANDIDATE_BYTES_MAX).is_err());
@@ -434,7 +528,7 @@ mod tests {
                     .expect("publication"),
             );
             if let rift_protocol::read::SearchHitTarget::Symbol { symbol } =
-                &mut selected.inputs.precise[0].order[0].hit.hit
+                &mut Arc::make_mut(&mut selected.inputs.precise[0].order[0].hit).hit
             {
                 symbol.registry =
                     Some(rift_protocol::identity::Registry::parse(registry).expect("registry"));

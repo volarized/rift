@@ -1394,25 +1394,30 @@ fn unit_identity(
 }
 
 pub(crate) fn order_search_hits(hits: &mut [SearchHit], order: ResultOrder) {
-    // A hit only retained revisions hold follows every current hit in each order.
-    let history = |left: &SearchHit, right: &SearchHit| {
-        left.last_revision
+    order_by_search_hit(hits, order, |hit| hit);
+}
+
+/// Sorts `items` in the `order` of the search hit that `hit_of` reads from each.
+fn order_by_search_hit<T>(items: &mut [T], order: ResultOrder, hit_of: impl Fn(&T) -> &SearchHit) {
+    items.sort_by(|left, right| {
+        let (left, right) = (hit_of(left), hit_of(right));
+        // A hit only retained revisions hold follows every current hit in each order.
+        let history = left
+            .last_revision
             .is_some()
-            .cmp(&right.last_revision.is_some())
-    };
-    match order {
-        ResultOrder::Relevance => hits.sort_by(history),
-        ResultOrder::Path => hits.sort_by(|left, right| {
-            history(left, right)
-                .then_with(|| left.path.is_none().cmp(&right.path.is_none()))
+            .cmp(&right.last_revision.is_some());
+        history.then_with(|| match order {
+            ResultOrder::Relevance => std::cmp::Ordering::Equal,
+            ResultOrder::Path => left
+                .path
+                .is_none()
+                .cmp(&right.path.is_none())
                 .then_with(|| left.path.cmp(&right.path))
                 .then_with(|| left.unit.cmp(&right.unit))
-                .then_with(|| search_hit_key(left).cmp(search_hit_key(right)))
-        }),
-        ResultOrder::Identity => hits.sort_by(|left, right| {
-            history(left, right).then_with(|| search_hit_key(left).cmp(search_hit_key(right)))
-        }),
-    }
+                .then_with(|| search_hit_key(left).cmp(search_hit_key(right))),
+            ResultOrder::Identity => search_hit_key(left).cmp(search_hit_key(right)),
+        })
+    });
 }
 
 fn search_hit_key(hit: &SearchHit) -> &str {

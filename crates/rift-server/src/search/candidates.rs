@@ -1,9 +1,13 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use rift_error::{RiftError, errors};
 use rift_protocol::read::{
     ReadWarning, ResultOrder, SearchHit, SearchParams, SearchParamsTarget, SearchScope,
 };
 use rift_ranking::{
-    ParsedQuery, QueryPhase, RankedCandidates, RankedIdentity, RankingInput, RankingInputKind,
+    DocumentIdentity, ParsedQuery, QueryPhase, RankedCandidates, RankedIdentity, RankingInput,
+    RankingInputKind,
 };
 
 use super::{
@@ -15,18 +19,18 @@ use crate::engine_read::EngineReferences;
 use crate::file_lines::FileLines;
 
 /// One projected candidate and its original ranking evidence.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct SearchCandidateItem {
     /// Index-local identity, fields, file row and identifier comparison.
     pub ranked: RankedIdentity,
-    /// Readable facts from the same captured index.
-    pub hit: SearchHit,
+    /// Readable facts from the same captured index. They are the same in every order that
+    /// ranks the candidate: the fields that matched and the score belong to the combined
+    /// ranking, which sets them. Orders that were read back share it.
+    pub hit: Arc<SearchHit>,
 }
 
 /// One input order before combined ranking.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct SearchCandidateInput {
     /// The index that produced this order.
     pub kind: RankingInputKind,
@@ -35,19 +39,150 @@ pub struct SearchCandidateInput {
 }
 
 /// Projected input orders from one immutable publication, before fusion or pagination.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Several orders rank the same hit. The encoded form writes it once, and each order names it
+/// by its place. No order names a place twice, and no phase has more orders than there are
+/// ranking inputs.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(try_from = "EncodedInputs")]
 pub struct SearchCandidateInputs {
     /// Exact query input orders.
     pub precise: Vec<SearchCandidateInput>,
     /// Widened query input orders.
     pub broad: Vec<SearchCandidateInput>,
     /// Orders of rows only retained revisions hold. They rank after both current phases.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<SearchCandidateInput>,
     /// Warnings recorded by this publication.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReadWarning>,
+}
+
+/// [`SearchCandidateInputs`] with each distinct hit once.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedInputs<Hit = SearchHit, Ranked = RankedIdentity, Warnings = Vec<ReadWarning>> {
+    hits: Vec<Hit>,
+    precise: Vec<EncodedInput<Ranked>>,
+    broad: Vec<EncodedInput<Ranked>>,
+    history: Vec<EncodedInput<Ranked>>,
+    warnings: Warnings,
+}
+
+/// One order, each candidate with the place of its hit in [`EncodedInputs::hits`].
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedInput<Ranked> {
+    kind: RankingInputKind,
+    order: Vec<(Ranked, usize)>,
+}
+
+impl serde::Serialize for SearchCandidateInputs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut hits = DistinctHits::default();
+        let precise = hits.encoded(&self.precise);
+        let broad = hits.encoded(&self.broad);
+        let history = hits.encoded(&self.history);
+        EncodedInputs {
+            hits: hits.hits,
+            precise,
+            broad,
+            history,
+            warnings: &self.warnings,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<EncodedInputs> for SearchCandidateInputs {
+    type Error = &'static str;
+
+    fn try_from(encoded: EncodedInputs) -> Result<Self, Self::Error> {
+        let hits: Vec<_> = encoded.hits.into_iter().map(Arc::new).collect();
+        Ok(Self {
+            precise: decoded(encoded.precise, &hits)?,
+            broad: decoded(encoded.broad, &hits)?,
+            history: decoded(encoded.history, &hits)?,
+            warnings: encoded.warnings,
+        })
+    }
+}
+
+/// The orders of one phase, each candidate with the hit of `hits` that it names.
+fn decoded(
+    inputs: Vec<EncodedInput<RankedIdentity>>,
+    hits: &[Arc<SearchHit>],
+) -> Result<Vec<SearchCandidateInput>, &'static str> {
+    if inputs.len() > RankingInputKind::ALL.len() {
+        return Err("a phase has more orders than there are ranking inputs");
+    }
+    let mut decoded = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let mut named = BTreeSet::new();
+        let mut order = Vec::with_capacity(input.order.len());
+        for (ranked, place) in input.order {
+            let hit = hits
+                .get(place)
+                .ok_or("a candidate names a hit that is not there")?;
+            if !named.insert(place) {
+                return Err("an order names a hit twice");
+            }
+            order.push(SearchCandidateItem {
+                ranked,
+                hit: Arc::clone(hit),
+            });
+        }
+        decoded.push(SearchCandidateInput {
+            kind: input.kind,
+            order,
+        });
+    }
+    Ok(decoded)
+}
+
+/// The distinct hits of the orders encoded so far.
+#[derive(Default)]
+struct DistinctHits<'inputs> {
+    hits: Vec<&'inputs SearchHit>,
+    places: BTreeMap<&'inputs DocumentIdentity, Vec<usize>>,
+}
+
+impl<'inputs> DistinctHits<'inputs> {
+    fn encoded(
+        &mut self,
+        inputs: &'inputs [SearchCandidateInput],
+    ) -> Vec<EncodedInput<&'inputs RankedIdentity>> {
+        inputs
+            .iter()
+            .map(|input| {
+                let mut named = BTreeSet::new();
+                EncodedInput {
+                    kind: input.kind,
+                    order: input
+                        .order
+                        .iter()
+                        .map(|item| (&item.ranked, self.place(item, &mut named)))
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// The place of the hit of `item`, which joins the places its order has `named`. One
+    /// identity has several hits when an order gives it a text of its own. An order that ranks
+    /// it twice, as one does for a part of `a` and a file called `a#1`, names two places.
+    fn place(&mut self, item: &'inputs SearchCandidateItem, named: &mut BTreeSet<usize>) -> usize {
+        let places = self.places.entry(item.ranked.identity()).or_default();
+        let held = places
+            .iter()
+            .copied()
+            .find(|place| !named.contains(place) && *self.hits[*place] == *item.hit);
+        let place = held.unwrap_or(self.hits.len());
+        if held.is_none() {
+            self.hits.push(&item.hit);
+            places.push(place);
+        }
+        named.insert(place);
+        place
+    }
 }
 
 /// The files one search selects and the names it matches in them, before any of its matches
@@ -305,7 +440,7 @@ fn history_sources(
         }
         let item = &mut order[position];
         if let Some(matched) = history.get(item.ranked.identity()) {
-            item.hit.source = history.text(matched)?;
+            Arc::make_mut(&mut item.hit).source = history.text(matched)?;
         }
     }
     Ok(())
@@ -345,7 +480,11 @@ fn projected_inputs(
                 }
             };
             ranked.push(candidate.ranked_identity());
-            hits.push(SearchHit { score: None, ..hit });
+            hits.push(SearchHit {
+                matched_by: Vec::new(),
+                score: None,
+                ..hit
+            });
         }
         // Once for all hits: each call records a span, and an input can hold thousands of hits.
         populate_symbol_lines(
@@ -364,7 +503,10 @@ fn projected_inputs(
         let order = ranked
             .into_iter()
             .zip(hits)
-            .map(|(ranked, hit)| SearchCandidateItem { ranked, hit })
+            .map(|(ranked, hit)| SearchCandidateItem {
+                ranked,
+                hit: Arc::new(hit),
+            })
             .collect();
         results.push(SearchCandidateInput {
             kind: input.kind(),
@@ -381,6 +523,8 @@ mod tests {
     use rift_ranking::{
         DocumentIdentity, FieldSet, RankedIdentity, RankingInputKind, SearchableField,
     };
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     #[test]
     fn candidate_inputs_preserve_raw_physical_facts_without_a_canonical_id() {
@@ -398,7 +542,10 @@ mod tests {
         let input = SearchCandidateInputs {
             precise: vec![SearchCandidateInput {
                 kind: RankingInputKind::Identifier,
-                order: vec![SearchCandidateItem { ranked, hit }],
+                order: vec![SearchCandidateItem {
+                    ranked,
+                    hit: Arc::new(hit),
+                }],
             }],
             ..SearchCandidateInputs::default()
         };
@@ -417,20 +564,154 @@ mod tests {
     #[test]
     fn candidate_input_decode_refuses_unknown_fields_and_invalid_document_identity() {
         let valid = serde_json::json!({
-            "precise": [], "broad": [], "warnings": []
+            "hits": [], "precise": [], "broad": [], "history": [], "warnings": []
         });
+        assert!(serde_json::from_value::<SearchCandidateInputs>(valid.clone()).is_ok());
         let mut unknown = valid.clone();
         unknown["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<SearchCandidateInputs>(unknown).is_err());
-        let mut invalid = valid;
-        invalid["precise"] = serde_json::json!([{
-            "kind": "identifier", "order": [{
-                "ranked": {"identity": "", "fields": ["name"]},
-                "hit": {"hit": {"target": "symbol", "symbol": {
-                    "language": "toml", "name": "lib", "kind": "table"
-                }}, "path": "Cargo.toml", "range": {"start": 0, "end": 4}}
-            }]
-        }]);
+        let mut named = serde_json::to_value(two_orders_of_one_hit()).expect("encoded inputs");
+        assert!(serde_json::from_value::<SearchCandidateInputs>(named.clone()).is_ok());
+        let mut invalid = named.clone();
+        invalid["precise"][0]["order"][0][0]["identity"] = serde_json::json!("");
         assert!(serde_json::from_value::<SearchCandidateInputs>(invalid).is_err());
+        named["precise"][0]["order"][0][1] = serde_json::json!(7);
+        assert!(serde_json::from_value::<SearchCandidateInputs>(named).is_err());
+    }
+
+    /// A hit that a precise and a broad order rank, and a second text of it in the history.
+    fn two_orders_of_one_hit() -> SearchCandidateInputs {
+        let hit: SearchHit = serde_json::from_value(serde_json::json!({
+            "hit": {"target": "symbol", "symbol": {
+                "language": "toml", "name": "lib", "kind": "table"
+            }},
+            "path": "Cargo.toml", "range": {"start": 0, "end": 4}
+        }))
+        .expect("a retained physical declaration");
+        let input = |kind, field, hit| SearchCandidateInput {
+            kind,
+            order: vec![SearchCandidateItem {
+                ranked: RankedIdentity::new(
+                    DocumentIdentity::new("record").expect("a provider identity"),
+                    FieldSet::of(field),
+                ),
+                hit: Arc::new(hit),
+            }],
+        };
+        let earlier = SearchHit {
+            source: Some("[lib]".to_owned()),
+            ..hit.clone()
+        };
+        let name = SearchableField::Name;
+        SearchCandidateInputs {
+            precise: vec![input(RankingInputKind::Identifier, name, hit.clone())],
+            broad: vec![input(
+                RankingInputKind::Lexical,
+                SearchableField::FileContent,
+                hit,
+            )],
+            history: vec![input(RankingInputKind::Lexical, name, earlier)],
+            ..SearchCandidateInputs::default()
+        }
+    }
+
+    #[test]
+    fn a_hit_of_several_orders_is_encoded_once() {
+        let inputs = two_orders_of_one_hit();
+        let encoded = serde_json::to_value(&inputs).expect("encoded inputs");
+        assert_eq!(encoded["hits"].as_array().map(Vec::len), Some(2));
+        let decoded: SearchCandidateInputs =
+            serde_json::from_value(encoded).expect("decoded inputs");
+        for (held, restored) in [
+            (&inputs.precise, &decoded.precise),
+            (&inputs.broad, &decoded.broad),
+            (&inputs.history, &decoded.history),
+        ] {
+            assert_eq!(held[0].kind, restored[0].kind);
+            assert_eq!(held[0].order[0].ranked, restored[0].order[0].ranked);
+            assert_eq!(held[0].order[0].hit, restored[0].order[0].hit);
+        }
+    }
+
+    /// Every phase has an order of each ranking input, and each order ranks one row twice.
+    #[test]
+    fn a_message_with_every_order_is_read_back_whole() {
+        let row = two_orders_of_one_hit().precise[0].order[0].clone();
+        let item = |position: usize| SearchCandidateItem {
+            ranked: RankedIdentity::new(
+                DocumentIdentity::new(format!("record-{position}")).expect("a provider identity"),
+                FieldSet::of(SearchableField::Name),
+            ),
+            hit: Arc::new(SearchHit {
+                source: Some(format!("text {position}")),
+                ..SearchHit::clone(&row.hit)
+            }),
+        };
+        let phase = || {
+            RankingInputKind::ALL
+                .map(|kind| SearchCandidateInput {
+                    kind,
+                    order: vec![item(2), item(0), item(1), item(0)],
+                })
+                .to_vec()
+        };
+        let inputs = SearchCandidateInputs {
+            precise: phase(),
+            broad: phase(),
+            history: phase(),
+            ..SearchCandidateInputs::default()
+        };
+        let encoded = serde_json::to_value(&inputs).expect("encoded inputs");
+        assert_eq!(encoded["hits"].as_array().map(Vec::len), Some(4));
+        let decoded: SearchCandidateInputs =
+            serde_json::from_value(encoded).expect("decoded inputs");
+        let rows = |inputs: &SearchCandidateInputs| {
+            [&inputs.precise, &inputs.broad, &inputs.history].map(|phase| {
+                phase
+                    .iter()
+                    .flat_map(|input| input.order.iter().map(move |item| (input.kind, item)))
+                    .map(|(kind, item)| (kind, item.ranked.clone(), Arc::clone(&item.hit)))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(rows(&decoded), rows(&inputs));
+        let shared: BTreeSet<_> = rows(&decoded)
+            .iter()
+            .flatten()
+            .map(|(_, _, hit)| Arc::as_ptr(hit))
+            .collect();
+        assert_eq!(shared.len(), 4, "a hit is held once for all orders");
+    }
+
+    /// Why `message` is not read.
+    fn refusal(message: serde_json::Value) -> String {
+        serde_json::from_value::<SearchCandidateInputs>(message)
+            .expect_err("the message is refused")
+            .to_string()
+    }
+
+    #[test]
+    fn an_order_that_names_a_hit_twice_is_refused() {
+        let mut message = serde_json::to_value(two_orders_of_one_hit()).expect("encoded inputs");
+        let row = message["broad"][0]["order"][0].clone();
+        message["broad"][0]["order"] = serde_json::json!([row.clone(), row]);
+        let refusal = refusal(message);
+        assert!(refusal.contains("names a hit twice"), "{refusal}");
+    }
+
+    #[test]
+    fn a_phase_with_more_orders_than_ranking_inputs_is_refused() {
+        let message = serde_json::to_value(two_orders_of_one_hit()).expect("encoded inputs");
+        for phase in ["precise", "broad", "history"] {
+            let orders = |count| {
+                let mut message = message.clone();
+                message[phase] = vec![message[phase][0].clone(); count].into();
+                message
+            };
+            let most = RankingInputKind::ALL.len();
+            assert!(serde_json::from_value::<SearchCandidateInputs>(orders(most)).is_ok());
+            let refusal = refusal(orders(most + 1));
+            assert!(refusal.contains("more orders"), "{phase}: {refusal}");
+        }
     }
 }

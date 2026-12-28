@@ -823,8 +823,7 @@ mod tests {
             },
             revision: None,
             publication: None,
-            inputs: serde_json::from_value(json!({"precise":[],"broad":[],"warnings":[]}))
-                .expect("empty captured inputs"),
+            inputs: rift_server::SearchCandidateInputs::default(),
         }
     }
 
@@ -884,7 +883,7 @@ mod tests {
         inputs.precise.push(rift_server::SearchCandidateInput {
             kind: rift_ranking::RankingInputKind::Identifier,
             order: vec![rift_server::SearchCandidateItem {
-                hit,
+                hit: std::sync::Arc::new(hit),
                 ranked: rift_ranking::RankedIdentity::new(
                     rift_ranking::DocumentIdentity::new("provider-record").expect("record"),
                     rift_ranking::FieldSet::of(rift_ranking::SearchableField::Name),
