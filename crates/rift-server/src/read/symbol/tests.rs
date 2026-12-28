@@ -2902,6 +2902,70 @@ fn occurrence_records_bind_file_modules_and_release_targets() -> TestResult {
     Ok(())
 }
 
+// One question can name many addresses the project does not hold. Their closest symbols come
+// from one pass over the project and are those each address gets alone.
+#[test]
+fn missing_addresses_of_one_question_share_one_pass() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub mod config;\n\npub fn load() {}\n")?;
+    let service = build(directory.path())?;
+    let context = service.local_context()?;
+    let requests = [
+        "rift://symbol/rust/beacon/config#load_confg",
+        "rift://symbol/rust/beacon#load",
+        "rift://symbol/rust/core/result#Result",
+        "rift://symbol/rust/beacon/cli#parse_argument",
+        "rift://symbol/rust/absent#load",
+        "rift://symbol/typescript/index#load",
+    ]
+    .into_iter()
+    .map(|address| serde_json::from_value(serde_json::json!({ "fqdn": address })))
+    .collect::<Result<Vec<SymbolCandidatesParams>, _>>()?;
+    let alone = requests
+        .iter()
+        .map(|request| service.symbol_candidates(request, &context))
+        .collect::<Result<Vec<_>, _>>()?;
+    let explained = alone
+        .iter()
+        .map(|read| (read.library.is_some(), !read.closest.is_empty()))
+        .collect::<Vec<_>>();
+    let (closest, found, library) = ((false, true), (false, false), (true, false));
+    // No symbol of the project is written in the language of the last address.
+    let nothing = (false, false);
+    assert_eq!(
+        explained,
+        [closest, found, library, closest, closest, nothing]
+    );
+    let mut together = requests
+        .iter()
+        .map(|request| service.held_symbol_candidates(request, &context))
+        .collect::<Result<Vec<_>, _>>()?;
+    let before = CLOSEST_PASSES.get();
+    service.explain_missing(&mut together)?;
+    assert_eq!(CLOSEST_PASSES.get() - before, 1);
+    assert_eq!(together, alone);
+    Ok(())
+}
+
+// A question whose addresses all exist, or name a library, needs no closest symbol.
+#[test]
+fn a_question_without_a_misspelled_address_looks_for_no_closest_symbol() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    rust_package(directory.path(), "pub mod config;\n\npub fn load() {}\n")?;
+    let service = build(directory.path())?;
+    let context = service.local_context()?;
+    let before = CLOSEST_PASSES.get();
+    for address in [
+        "rift://symbol/rust/beacon#load",
+        "rift://symbol/rust/core/result#Result",
+    ] {
+        let request = serde_json::from_value(serde_json::json!({ "fqdn": address }))?;
+        service.symbol_candidates(&request, &context)?;
+    }
+    assert_eq!(CLOSEST_PASSES.get() - before, 0);
+    Ok(())
+}
+
 #[test]
 fn closest_names_keep_the_same_language_and_module() {
     let requested = SymbolAddress::parse("rift://symbol/rust/example_project/config#load_confg")

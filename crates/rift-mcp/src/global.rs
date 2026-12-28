@@ -2541,8 +2541,7 @@ mod tests {
             .await
             .expect("client");
         let ttl = std::time::Duration::from_secs(60);
-        let miss = super::answers::Miss::Absent;
-        state.with_standard_answers(|answers| answers.miss(first, key.clone(), miss, now, ttl));
+        state.with_standard_answers(|answers| answers.miss(first, key.clone(), now, ttl));
         let (_, same) = state
             .client_generation(&configuration("https://one.example.test/rift/rest"))
             .await
@@ -2550,7 +2549,7 @@ mod tests {
         assert_eq!(same, first);
         assert_eq!(
             state.with_standard_answers(|answers| answers.known(first, &key, now)),
-            super::answers::Known::Missing(miss)
+            super::answers::Known::Missing
         );
         let (_, second) = state
             .client_generation(&configuration("https://two.example.test/rift/rest"))
@@ -2562,7 +2561,7 @@ mod tests {
             super::answers::Known::Unknown
         );
         // A response of the old endpoint that completes after the replacement is dropped.
-        state.with_standard_answers(|answers| answers.miss(first, key.clone(), miss, now, ttl));
+        state.with_standard_answers(|answers| answers.miss(first, key.clone(), now, ttl));
         assert_eq!(
             state.with_standard_answers(|answers| answers.known(second, &key, now)),
             super::answers::Known::Unknown

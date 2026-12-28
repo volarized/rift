@@ -621,7 +621,7 @@ mod tests {
         );
         assert_eq!(
             description("edges"),
-            "Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written.\n\nUse `flows` for a path between two symbols."
+            "Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written. `edges` also asks the configured language server; `symbols` does not.\n\nUse `flows` for a path between two symbols."
         );
         let edges = tools
             .iter()

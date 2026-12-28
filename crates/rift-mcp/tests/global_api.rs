@@ -229,8 +229,6 @@ pub(crate) struct FixtureOptions {
     pub(crate) standard_declaration_line: Option<u64>,
     /// The status of the problem the symbol endpoint answers to a Rust standard library read.
     pub(crate) standard_library_problem: Option<StatusCode>,
-    /// Whether a Rust standard library read finds no candidate for any address.
-    pub(crate) standard_library_empty: bool,
     /// Whether the symbols, edges and sources endpoints answer the `std` and `core` addresses
     /// of the Rust standard library slice that rust-src computes, at their rust-src lines.
     pub(crate) computed_standard_library: bool,
@@ -259,7 +257,6 @@ impl Default for FixtureOptions {
             rust_standard_library: false,
             standard_declaration_line: None,
             standard_library_problem: None,
-            standard_library_empty: false,
             computed_standard_library: false,
             large_source: false,
             problem: None,
@@ -598,15 +595,10 @@ fn computed_answer(state: &FixtureState, path: &str, body: &Value) -> Option<Val
 fn standard_library_response(state: &FixtureState, body: &Value) -> Response {
     state.options.standard_library_problem.map_or_else(
         || {
-            let mut answer = rust_standard_symbols(body, state.options.standard_declaration_line);
-            if state.options.standard_library_empty {
-                for symbol in answer["symbols"].as_array_mut().into_iter().flatten() {
-                    symbol["candidates"] = json!([]);
-                    symbol["pagination"]["pages"] = json!(0);
-                    symbol["pagination"]["total"] = json!(0);
-                }
-            }
-            state.response(answer)
+            state.response(rust_standard_symbols(
+                body,
+                state.options.standard_declaration_line,
+            ))
         },
         problem_response,
     )

@@ -258,7 +258,8 @@ fn skill_markdown(form: SkillForm) -> String {
          continue the answer of page 1. When one is refused, read page 1 again. Use `revision` \
          inside `context` for committed source.\n\n\
          `symbols` shows documentation, up to 5 edges per direction and the \
-         first 100 lines of each source by default. Use `sources` for code and `edges` for all edges.\n\n",
+         first 100 lines of each source by default. Use `sources` for code and `edges` for all \
+         edges, with those of a configured language server.\n\n",
     );
     rendered.push_str("## When a call refuses\n\n");
     rendered.push_str(

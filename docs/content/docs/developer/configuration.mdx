@@ -131,7 +131,8 @@ readiness_timeout = "10s"
   indexing progress that `rift index info` shows. Workspace index validation and language-engine
   reference waits, lexical commits, trigram batches and selected history fills spend
   what is left of that one budget. Once the files are indexed, a `symbols` answer reads their
-  edges to the end, also after the deadline; only language engines and the global index stop there.
+  edges to the end, also after the deadline; only the global index stops there. `symbols` does not
+  ask a language engine; `edges`, `flows` and graph queries in `search` do.
 - `port` pins the exact loopback port, 1024 or above. When `port` is omitted, the server picks
   the first free port from `port_range`, which defaults to `{ min = 12000, max = 13000 }`.
   The two keys exclude each other.

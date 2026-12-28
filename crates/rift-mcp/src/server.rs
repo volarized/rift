@@ -1426,59 +1426,6 @@ struct AnswerReads {
     /// Whether a language engine was asked. It reads the files of the tree, which can move
     /// away from the publication.
     asked_engine: std::sync::atomic::AtomicBool,
-    /// Whether the reads answer from the publication alone and ask no language engine.
-    engines_left_out: bool,
-}
-
-impl AnswerReads {
-    /// Reads over `publication` that ask no language engine.
-    fn without_engines(publication: Option<ResolvedWorkspace>) -> Self {
-        Self {
-            publication: publication.map_or_else(std::sync::OnceLock::new, Into::into),
-            engines_left_out: true,
-            ..Self::default()
-        }
-    }
-}
-
-/// Runs `read` over the publication of the running answer and asks no language engine.
-async fn without_engines<T>(read: impl std::future::Future<Output = T>) -> T {
-    let publication = ANSWER_READS
-        .try_with(|reads| reads.publication.get().cloned())
-        .ok()
-        .flatten();
-    ANSWER_READS
-        .scope(AnswerReads::without_engines(publication), read)
-        .await
-}
-
-/// Whether the running answer asks no language engine.
-fn engines_left_out() -> bool {
-    ANSWER_READS
-        .try_with(|reads| reads.engines_left_out)
-        .unwrap_or(false)
-}
-
-/// Why the language engines may have read another tree than the publication of the answer
-/// they took part in.
-struct MovedTree {
-    /// The tree kept moving, or the deadline ended before it could be compared.
-    failure: ToolFailure,
-    /// The publication the answer reads.
-    publication: Option<ResolvedWorkspace>,
-    /// The deadline of the request.
-    deadline: RequestDeadline,
-}
-
-impl MovedTree {
-    /// The answer beside `moved`, for an answer that is nothing without its engines.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the engines may have read another tree.
-    fn refuse<T>((answer, moved): (T, Option<Self>)) -> Result<T, ToolFailure> {
-        moved.map_or(Ok(answer), |moved| Err(moved.failure))
-    }
 }
 
 /// The instant every readiness wait inside one request must end by.
@@ -2573,39 +2520,29 @@ impl RiftMcp {
         {
             Ok((request, context)) => {
                 // The symbol read and the placing of its edges share one readiness budget and
-                // one publication.
-                let answer = || {
-                    Box::pin(async {
-                        match Box::pin(self.read_symbols_with_libraries(request.clone())).await {
-                            Ok(Json(mut answer)) => {
-                                answer.context = Some(context.clone());
-                                let mut result = rift_protocol::mcp_symbol::SymbolsResult::present(
-                                    answer, &params,
-                                );
-                                self.attach_source_edges(&mut result, &params, &request)
-                                    .await;
-                                Ok(result)
-                            }
-                            Err(failure) => Err(candidates::naming_context(
-                                failure,
-                                "symbols",
-                                &params.symbol,
-                                params.source.as_ref(),
-                                &context,
-                            )),
-                        }
-                    })
-                };
-                match self.answered_from_one_tree("symbols", answer).await {
-                    Ok((mut result, moved)) => {
-                        if let Some(moved) = moved {
-                            self.leave_engines_out(&mut result, &params, &request, moved)
+                // one publication. Neither asks a language engine, so the tree is not compared
+                // again after them.
+                self.under_one_deadline(Box::pin(async {
+                    match Box::pin(self.read_symbols_with_libraries(request.clone())).await {
+                        Ok(Json(mut answer)) => {
+                            answer.context = Some(context);
+                            let mut result =
+                                rift_protocol::mcp_symbol::SymbolsResult::present(answer, &params);
+                            let attached = self
+                                .attach_source_edges(&mut result, &params, &request)
                                 .await;
+                            attached.map(|()| Json(result))
                         }
-                        Ok(Json(result))
+                        Err(failure) => Err(candidates::naming_context(
+                            failure,
+                            "symbols",
+                            &params.symbol,
+                            params.source.as_ref(),
+                            &context,
+                        )),
                     }
-                    Err(failure) => Err(failure),
-                }
+                }))
+                .await
             }
             Err(error) => Err(candidates::read_failure(error)),
         };
@@ -2617,7 +2554,7 @@ impl RiftMcp {
         result
     }
 
-    #[doc = "Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written.\n\nUse `flows` for a path between two symbols."]
+    #[doc = "Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written. `edges` also asks the configured language server; `symbols` does not.\n\nUse `flows` for a path between two symbols."]
     #[tool(title = "Read edges", annotations(read_only_hint = true))]
     async fn edges(
         &self,
@@ -4546,55 +4483,43 @@ impl RiftMcp {
     /// under the language engines it asked: at most [`INDEX_CAPTURE_ATTEMPTS_MAX`] times in
     /// all, within the one deadline of the request.
     ///
-    /// The second value says why what the engines said beside that answer may be of another
-    /// state: the tree kept moving, or the deadline ended before it could be compared. An
-    /// attempt the deadline cut short leaves the answer of the attempt before it.
-    ///
     /// # Errors
     ///
-    /// Returns the failure of the answer.
+    /// Returns the failure of the answer. When the engines may have read another tree than the
+    /// answer, returns why: the tree kept moving, or the deadline ended before it could be
+    /// compared. The tree also kept moving when the deadline cuts an attempt short after an
+    /// earlier one that answered.
     async fn answered_from_one_tree<T, Answer>(
         &self,
         operation: &str,
         answer: impl Fn() -> Answer,
-    ) -> Result<(T, Option<MovedTree>), ToolFailure>
+    ) -> Result<T, ToolFailure>
     where
         Answer: std::future::Future<Output = Result<T, ToolFailure>>,
     {
         let deadline = self.request_deadline().await;
         let mut attempts = 1;
-        let mut earlier = None;
-        let (answered, failure) = loop {
+        let mut answered_earlier = false;
+        loop {
             let attempt = ANSWER_READS.scope(AnswerReads::default(), async {
                 let answered = answer().await;
-                let publication = ANSWER_READS.with(|reads| reads.publication.get().cloned());
-                (
-                    answered.map(|answer| (answer, publication)),
-                    self.engines_saw_publication(operation, deadline).await,
-                )
+                let stands = self.engines_saw_publication(operation, deadline).await;
+                (answered, stands)
             });
             let (answered, stands) = LIST_DEADLINE.scope(deadline, attempt).await;
-            let cut_short = answered.is_err() && earlier.is_some() && deadline.is_spent();
-            match stands {
-                Ok(false) if attempts < INDEX_CAPTURE_ATTEMPTS_MAX => {
+            let cut_short = answered.is_err() && answered_earlier && deadline.is_spent();
+            match (stands, answered) {
+                (Ok(false), answered) if attempts < INDEX_CAPTURE_ATTEMPTS_MAX => {
                     attempts += 1;
-                    earlier = answered.ok().or(earlier);
+                    answered_earlier |= answered.is_ok();
                 }
-                Ok(true) if !cut_short => return answered.map(|(answer, _)| (answer, None)),
-                Err(failure) if !cut_short => break (answered, failure),
-                _ => {
-                    let answered = answered.or_else(|failure| earlier.ok_or(failure));
-                    break (answered, moving_tree_failure(operation));
-                }
+                (Ok(true), answered) if !cut_short => return answered,
+                (Err(moved), Ok(_)) => return Err(moved),
+                (_, Err(failure)) if !answered_earlier => return Err(failure),
+                (Err(_), Err(failure)) if !cut_short => return Err(failure),
+                _ => return Err(moving_tree_failure(operation)),
             }
-        };
-        let (answer, publication) = answered?;
-        let moved = MovedTree {
-            failure,
-            publication,
-            deadline,
-        };
-        Ok((answer, Some(moved)))
+        }
     }
 
     /// Whether the tree is still the one of the publication the running answer reads, for an
@@ -9077,7 +9002,7 @@ done
     /// A `sh` engine that answers `initialize`, announces work it never ends, and answers
     /// every later request with no location, so a walk reads it analyzing on every attempt.
     #[cfg(unix)]
-    const ANALYZING_ENGINE: &str = r#"frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+    pub(super) const ANALYZING_ENGINE: &str = r#"frame() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
 while IFS= read -r header; do
   IFS= read -r blank
   length=${header%?}; length=${length##*[!0-9]}
@@ -9471,13 +9396,6 @@ done
 
     /// A Python workspace with its language engine, `main.py` as before every edit.
     async fn engine_server() -> TestResult<(tempfile::TempDir, RiftMcp)> {
-        engine_server_within("30s").await
-    }
-
-    /// [`engine_server`] with `readiness_timeout` as the deadline of each request.
-    async fn engine_server_within(
-        readiness_timeout: &str,
-    ) -> TestResult<(tempfile::TempDir, RiftMcp)> {
         let directory = tempfile::tempdir()?;
         fs::write(
             directory.path().join("service.py"),
@@ -9487,11 +9405,9 @@ done
         captured_python_traversal_metadata(directory.path())?;
         super::hermetic_workspace(
             directory.path(),
-            &format!(
-                "[server]\nreadiness_timeout = '{readiness_timeout}'\n\
-                 [languages.python.lsp]\nembedded = 'ty'\n\
-                 retry = {{ attempts = 2, delay = '1ms', delay_limit = '1ms' }}\n"
-            ),
+            "[server]\nreadiness_timeout = '30s'\n\
+             [languages.python.lsp]\nembedded = 'ty'\n\
+             retry = { attempts = 2, delay = '1ms', delay_limit = '1ms' }\n",
         )?;
         let server = Box::pin(RiftMcp::build_settled(
             directory.path(),
@@ -9526,10 +9442,10 @@ done
     }
 
     /// An edit at any point of an answer a language engine takes part in starts the answer
-    /// over: no source loses its edges, and text and edges are those of the edited tree. The
-    /// rounds put the edit before the first look at the tree, the second, and so on, until an
-    /// answer ends before its edit.
-    async fn edit_at_every_look_of(tool: &str) -> TestResult {
+    /// over: the edges are those of the edited tree. The rounds put the edit before the first
+    /// look at the tree, the second, and so on, until an answer ends before its edit.
+    #[tokio::test]
+    async fn an_edit_under_an_engine_starts_the_edges_over() -> TestResult {
         use std::sync::atomic::AtomicUsize;
 
         /// More looks than one answer takes at the tree.
@@ -9555,109 +9471,24 @@ done
             looks_left.store(look, Ordering::SeqCst);
             // Both symbols have edges of their own, so an edit can fall between them.
             let symbols = json!({"symbol": [caller, serve]});
-            let outgoing = if tool == "symbols" {
-                let answer = server
-                    .symbols(
-                        Parameters(serde_json::from_value(symbols)?),
-                        rmcp::model::Extensions::new(),
-                    )
-                    .await?
-                    .0;
-                let sources = answer
-                    .symbols
-                    .iter()
-                    .flat_map(|entry| &entry.sources)
-                    .collect::<Vec<_>>();
-                assert_eq!(sources.len(), 2, "{answer:#?}");
-                assert!(
-                    sources.iter().all(|source| source.edges.is_some()),
-                    "look {look}: {answer:#?}"
-                );
-                let preview = sources[0].preview.as_deref().ok_or("a preview")?;
-                let text = main_module(edits.load(Ordering::SeqCst));
-                let last = text.lines().last().ok_or("a line")?;
-                assert!(preview.contains(last.trim()), "look {look}: {preview}");
-                serde_json::to_value(&sources[0].edges)?
-            } else {
-                let answer = server
-                    .edges(Parameters(serde_json::from_value(symbols)?))
-                    .await?
-                    .0;
-                serde_json::to_value(&answer.symbols[0].edges)?
-            };
+            let answer = server
+                .edges(Parameters(serde_json::from_value(symbols)?))
+                .await?
+                .0;
+            let outgoing = serde_json::to_value(&answer.symbols[0].edges)?;
             assert_eq!(
                 outgoing.to_string().contains(&serve),
                 edits.load(Ordering::SeqCst) % 2 == 1,
-                "{tool}, look {look}: {outgoing}"
+                "look {look}: {outgoing}"
             );
             if looks_left.load(Ordering::SeqCst) > 0 {
-                assert!(look > 2, "{tool}: an edit fell into the answer");
+                assert!(look > 2, "an edit fell into the answer");
                 break;
             }
         }
         assert!(
             looks_left.load(Ordering::SeqCst) > 0,
-            "{tool}: the rounds reach the end of an answer"
-        );
-        server.engine_pool().await.shutdown().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_edit_under_an_engine_starts_the_symbols_over() -> TestResult {
-        Box::pin(edit_at_every_look_of("symbols")).await
-    }
-
-    #[tokio::test]
-    async fn an_edit_under_an_engine_starts_the_edges_over() -> TestResult {
-        Box::pin(edit_at_every_look_of("edges")).await
-    }
-
-    /// Reads `caller` through `symbols` and requires the edges the index knows without an
-    /// engine beside the text they belong to: `serve` exactly when that text calls it.
-    async fn symbols_hold_static_edges(server: &RiftMcp, caller: &str, serve: &str) -> TestResult {
-        let params = serde_json::from_value(json!({"symbol": caller}))?;
-        let answer = server
-            .symbols(Parameters(params), rmcp::model::Extensions::new())
-            .await?
-            .0;
-        let [entry] = answer.symbols.as_slice() else {
-            return Err(format!("one symbol: {answer:#?}").into());
-        };
-        let [source] = entry.sources.as_slice() else {
-            return Err(format!("one source: {answer:#?}").into());
-        };
-        let edges = source.edges.as_ref().ok_or("the static edges stay")?;
-        let outgoing = edges.outgoing.as_ref().ok_or("outgoing edges")?;
-        let preview = source.preview.as_deref().ok_or("a preview")?;
-        assert_eq!(
-            outgoing
-                .items
-                .iter()
-                .any(|edge| edge.symbol.as_str() == serve),
-            preview.contains("serve("),
-            "{answer:#?}"
-        );
-        Ok(())
-    }
-
-    /// A deadline that ends before the tree under the engine's answer is compared leaves the
-    /// static edges in `symbols`.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn symbols_keep_static_edges_when_the_deadline_ends_first() -> TestResult {
-        let (directory, server) = engine_server_within("5s").await?;
-        let reads = Arc::clone(&current_publication(&server).await.reads);
-        let caller = captured_traversal_seed(&reads, "caller")?;
-        let serve = captured_traversal_seed(&reads, "serve")?;
-        // Every look after the first outlasts the request.
-        delay_inventory_revalidation(&server, directory.path().to_path_buf());
-        let started = std::time::Instant::now();
-        let read = symbols_hold_static_edges(&server, &caller, &serve);
-        tokio::time::timeout(Duration::from_secs(30), read).await??;
-        assert!(
-            started.elapsed() >= Duration::from_secs(5),
-            "a look was cut off"
+            "the rounds reach the end of an answer"
         );
         server.engine_pool().await.shutdown().await;
         Ok(())
@@ -9729,9 +9560,8 @@ done
         )
     }
 
-    /// A tree that moves under every attempt ends `edges` and `flows` with a failure, and
-    /// leaves the static edges in `symbols`, after the bounded attempts and within the
-    /// readiness timeout.
+    /// A tree that moves under every attempt ends `edges` and `flows` with a failure, after the
+    /// bounded attempts and within the readiness timeout.
     #[tokio::test]
     async fn edits_under_every_attempt_end_the_answer_in_time() -> TestResult {
         let (directory, server) = engine_server().await?;
@@ -9741,27 +9571,18 @@ done
         // The look after one that matched is a look at the tree under the engine's answer.
         let edits = edit_under_reads(&server, directory.path(), |matched| matched);
         let limit = Duration::from_secs(30);
-        // The last attempts of the two reads of `symbols` meet an even and an odd edit.
-        for tool in ["symbols", "symbols", "edges", "flows"] {
+        for tool in ["edges", "flows"] {
             let before = edits.load(Ordering::SeqCst);
-            let unmixed = match tool {
-                "symbols" => {
-                    let read = symbols_hold_static_edges(&server, &caller, &serve);
-                    tokio::time::timeout(limit, read).await??;
-                    true
-                }
-                "edges" => {
-                    let params = serde_json::from_value(json!({"symbol": caller}))?;
-                    let read = server.edges(Parameters(params));
-                    refused_as_unavailable(&tokio::time::timeout(limit, read).await?)
-                }
-                _ => {
-                    let params = serde_json::from_value(json!({"from": caller, "to": serve}))?;
-                    let read = server.flows(Parameters(params));
-                    refused_as_unavailable(&tokio::time::timeout(limit, read).await?)
-                }
+            let refused = if tool == "edges" {
+                let params = serde_json::from_value(json!({"symbol": caller}))?;
+                let read = server.edges(Parameters(params));
+                refused_as_unavailable(&tokio::time::timeout(limit, read).await?)
+            } else {
+                let params = serde_json::from_value(json!({"from": caller, "to": serve}))?;
+                let read = server.flows(Parameters(params));
+                refused_as_unavailable(&tokio::time::timeout(limit, read).await?)
             };
-            assert!(unmixed, "{tool}: no answer mixes two states");
+            assert!(refused, "{tool}: no answer mixes two states");
             assert_eq!(
                 edits.load(Ordering::SeqCst) - before,
                 super::INDEX_CAPTURE_ATTEMPTS_MAX,

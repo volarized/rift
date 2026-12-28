@@ -300,6 +300,10 @@ its first 100 lines. Pass `include` with any of `documentation`, `edges` and `pr
 those parts; an empty list returns source addresses and declaration metadata alone.
 Omitting `include` selects all parts.
 
+For a source of your project, the edges and their totals are those Rift's own analysis finds.
+[`edges`](#tool-edges) also asks the language engine configured for the language, such as
+rust-analyzer, so it can list more.
+
 When the global index does not give the edges of a standard library source, `in` lists the uses in
 your project and `out` is left out. In JSON, an `out` with a `total` of 0 means that there are none.
 
@@ -417,6 +421,12 @@ Each edge names its exact `kind`, the symbol at its other end, and the place whe
 occurs. Two calls at different ranges stay separate. `include: ["providers"]` adds the tools
 that found each edge.
 
+When a [language engine](/docs/developer/configuration#languages-and-lsp), such as
+rust-analyzer, is configured for the language, `edges` waits for it and adds the edges it finds.
+The call fails when the engine is not done within
+[`readiness_timeout`](/docs/developer/configuration#server), 10 seconds by default.
+[`symbols`](#tool-symbols) does not ask it.
+
 <ReadExample name="local-edges" />
 
 A target in the standard library shows the file inside `library/` of the Rust sources and the
@@ -449,8 +459,8 @@ to `rift://symbol/rust/std/fs#read_to_string`. The last step names the file and 
 
 <ReadExample name="stdlib-flow" />
 
-With the global index off or not answering, no flow reaches the standard library: the answer
-is `no flow from … to …`.
+When the global index is off, does not answer or does not hold the symbol, no flow reaches the
+standard library: the answer is `no flow from … to …`.
 
 The answer repeats `from` and `to` and lists each flow of the page under `flows` with its
 `steps`, `from` first and `to` last. `total` counts the flows in all pages, `page` names
@@ -478,8 +488,8 @@ no path returns an empty flow list. Standard library targets continue through th
 when it holds the selected release.
 
 Selectors that disagree fail with `invalid_request` naming the selector. An endpoint that does
-not exist fails with `resource_not_found` and lists the closest names, when any exist. A `to`
-outside the project fails this way only when the global index answers that it does not exist.
+not exist fails with `resource_not_found` and lists the closest names, when any exist. A symbol
+outside the project does not fail this way as `to`: without a path to it the answer has no flow.
 
 When a no-flow answer includes `several_targets`, each entry names the calling `symbol` and
 the number of `calls` with several possible targets. The text says, for example,

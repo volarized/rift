@@ -106,7 +106,6 @@ impl RiftMcp {
             Box::pin(self.edges_in_deadline(request.clone(), params))
         })
         .await
-        .and_then(crate::server::MovedTree::refuse)
     }
 
     /// The body of [`Self::edges_answer`], run under the one deadline and over the one
@@ -278,7 +277,7 @@ impl RiftMcp {
                 if !missing.is_empty() {
                     within(deadline)?;
                     let state = (request.revision.as_ref(), request.source.as_ref());
-                    located.extend(self.local_sources_of(state, &missing).await);
+                    located.extend(self.local_sources_of(state, &missing).await?);
                 }
                 for item in batch {
                     let mut item = item.clone();
