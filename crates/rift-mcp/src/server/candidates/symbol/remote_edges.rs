@@ -157,6 +157,10 @@ impl SelectedEdges {
                     .filter(|edge| &edge.to == id)
                 {
                     edge.to.clone_from(asked);
+                    // A recursive call leaves the symbol it reaches.
+                    if edge.from_symbol.as_ref() == Some(id) {
+                        edge.from_symbol = Some(asked.clone());
+                    }
                 }
                 self.symbols[*index] = answer;
             }
@@ -392,4 +396,63 @@ fn invalid() -> RiftError {
             "the released symbol or occurrence selection failed validation",
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The release answers for the address that defines `walk`, whose body calls itself and
+    /// which `other` calls.
+    #[test]
+    fn a_recursive_call_leaves_and_reaches_the_address_asked() -> TestResult {
+        const ASKED: &str = "rift://symbol/rust/std/fs#walk";
+        const DEFINED: &str = "rift://symbol/rust/core/fs#walk";
+        const OTHER: &str = "rift://symbol/rust/core/fs#other";
+        let source = |range: &str| {
+            format!(
+                "rift://source?namespace=stdlib&runtime=rust&revision=1.98.1&path=core/src/fs.rs#{range}"
+            )
+        };
+        let call = |from: &str, from_symbol: &str, start: u64| {
+            serde_json::json!({
+                "from": source(from), "from_symbol": from_symbol, "to": DEFINED,
+                "kind": "calls", "kinds": ["calls"],
+                "entries": [{"range": {"start": start, "end": start + 6}, "derivation": "resolution",
+                    "target_source": source("0-40")}]
+            })
+        };
+        let answer: SymbolEdgesResult = serde_json::from_value(serde_json::json!({
+            "fqdn": DEFINED,
+            "candidates": [{
+                "sources": [source("0-40")],
+                "edges": [call("0-40", DEFINED, 20), call("50-90", OTHER, 70)]
+            }],
+            "pagination": {"page": 1, "pages": 1, "max_results": 10, "total": 1}
+        }))?;
+        let params: EdgesRequest = serde_json::from_value(serde_json::json!({ "fqdn": ASKED }))?;
+        let revision: Revision = serde_json::from_value("pkg:stdlib/rust@1.98.1".into())?;
+        let mut selected = SelectedEdges {
+            revision: revision.clone(),
+            symbols: vec![answer.clone()],
+            groups: BTreeMap::new(),
+        };
+        let group = ReleaseGroup {
+            revision,
+            members: vec![(0, 0, SymbolAddress::parse(DEFINED)?)],
+        };
+        selected.apply(&group, vec![answer], &params);
+        let ends = selected.symbols[0].candidates[0]
+            .edges
+            .iter()
+            .map(|edge| {
+                let from = edge.from_symbol.as_ref().map(SymbolAddress::as_str);
+                (from, edge.to.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ends, [(Some(ASKED), ASKED), (Some(OTHER), ASKED)]);
+        Ok(())
+    }
 }
