@@ -449,8 +449,8 @@ to `rift://symbol/rust/std/fs#read_to_string`. The last step names the file and 
 
 <ReadExample name="stdlib-flow" />
 
-With the global index off or not answering, no flow reaches the standard library: the answer
-is `no flow from … to …`.
+When the global index is off, does not answer or does not hold the symbol, no flow reaches the
+standard library: the answer is `no flow from … to …`.
 
 The answer repeats `from` and `to` and lists each flow of the page under `flows` with its
 `steps`, `from` first and `to` last. `total` counts the flows in all pages, `page` names
@@ -478,8 +478,8 @@ no path returns an empty flow list. Standard library targets continue through th
 when it holds the selected release.
 
 Selectors that disagree fail with `invalid_request` naming the selector. An endpoint that does
-not exist fails with `resource_not_found` and lists the closest names, when any exist. A `to`
-outside the project fails this way only when the global index answers that it does not exist.
+not exist fails with `resource_not_found` and lists the closest names, when any exist. A symbol
+outside the project does not fail this way as `to`: without a path to it the answer has no flow.
 
 When a no-flow answer includes `several_targets`, each entry names the calling `symbol` and
 the number of `calls` with several possible targets. The text says, for example,

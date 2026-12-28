@@ -20,7 +20,7 @@ use super::super::exact::candidate_owner;
 use super::{
     AdjacencyWalk, candidate_pages, candidate_request, candidate_symbol, coverage_failure,
 };
-use crate::global::answers::{Known, Miss, StandardAnswers, StandardTarget};
+use crate::global::answers::{Known, StandardAnswers, StandardTarget};
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
@@ -404,8 +404,6 @@ pub(in crate::server::candidates) struct StandardTargets {
     /// The release each asked address resolves at.
     releases: BTreeMap<SymbolAddress, Revision>,
     accepted: BTreeMap<(SymbolAddress, Revision), StandardTarget>,
-    /// The asked addresses the index answered it holds no candidate for.
-    absent: BTreeSet<SymbolAddress>,
     /// The read deadline passed before every request was answered.
     deadline_passed: bool,
     /// The state of the global index at the first request that failed.
@@ -459,11 +457,6 @@ impl StandardTargets {
             line: target.line,
             release: target.revision.release_name()?,
         })
-    }
-
-    /// Whether the index answered that it holds no candidate for `symbol`.
-    pub(in crate::server::candidates) fn is_absent(&self, symbol: &SymbolAddress) -> bool {
-        self.absent.contains(symbol)
     }
 
     /// The address of the accepted declaration that defines `asked`, such as the one in
@@ -678,15 +671,13 @@ fn library_warning(state: crate::global::RouteState, targets: u64) -> Option<Edg
     }
 }
 
-/// `addresses` by what the server holds for them. An address whose answer was refused is in
-/// none of the parts.
+/// `addresses` by what the server holds for them. An address the index gave no accepted answer
+/// for is in none of the parts.
 #[derive(Debug, Default)]
 struct KnownTargets {
     /// Nothing is held: the server must ask.
     asked: Vec<SymbolAddress>,
     accepted: Vec<StandardTarget>,
-    /// The index answered that it holds no candidate.
-    absent: BTreeSet<SymbolAddress>,
 }
 
 /// Splits `addresses` by what the server already holds for them.
@@ -705,31 +696,11 @@ fn split_known(
             now,
         ) {
             Known::Accepted(target) => known.accepted.push(target),
-            Known::Missing(Miss::Absent) => {
-                known.absent.insert(address);
-            }
-            Known::Missing(Miss::Refused) => {}
+            Known::Missing => {}
             Known::Unknown => known.asked.push(address),
         }
     }
     known
-}
-
-/// The addresses of `asked` that `answer`, read at `release`, holds no candidate for.
-pub(in crate::server::candidates) fn absent_targets(
-    answer: &SymbolCandidateReads,
-    asked: &BTreeSet<SymbolAddress>,
-    (release, _): &AskedRelease,
-) -> BTreeSet<SymbolAddress> {
-    if &answer.revision != release {
-        return BTreeSet::new();
-    }
-    answer
-        .symbols
-        .iter()
-        .filter(|result| result.candidates.is_empty() && asked.contains(&result.fqdn))
-        .map(|result| result.fqdn.clone())
-        .collect()
 }
 
 /// The targets of `answer` at `release`, each with exactly one candidate that the release's
@@ -914,14 +885,13 @@ impl RiftMcp {
     }
 
     /// Keeps the accepted answers for the server's life, and that the index gave none for the
-    /// other addresses of `asked`, `absent` or refused, until `failure_ttl` passes.
+    /// other addresses of `asked`, until `failure_ttl` passes.
     pub(in crate::server::candidates) fn remember_standard_answers(
         &self,
         generation: u64,
         (release, registry): &AskedRelease,
         asked: &BTreeSet<SymbolAddress>,
         accepted: &[StandardTarget],
-        absent: &BTreeSet<SymbolAddress>,
         failure_ttl: std::time::Duration,
     ) {
         self.global.with_standard_answers(|answers| {
@@ -935,15 +905,9 @@ impl RiftMcp {
             }
             for address in asked {
                 if !accepted.iter().any(|target| &target.asked == address) {
-                    let miss = if absent.contains(address) {
-                        Miss::Absent
-                    } else {
-                        Miss::Refused
-                    };
                     answers.miss(
                         generation,
                         (address.clone(), release.clone(), registry.clone()),
-                        miss,
                         now,
                         failure_ttl,
                     );
@@ -1001,7 +965,6 @@ impl RiftMcp {
             let known = self.global.with_standard_answers(|answers| {
                 split_known(answers, generation, &asked_release, addresses)
             });
-            named.absent.extend(known.absent);
             let held = known
                 .accepted
                 .iter()
@@ -1053,7 +1016,6 @@ impl RiftMcp {
                     continue;
                 }
                 let asked = batch.iter().cloned().collect::<BTreeSet<_>>();
-                let absent = absent_targets(&answer.value, &asked, &asked_release);
                 let accepted = accepted_targets(answer.value, &asked, &asked_release);
                 rift_tracing::debug!(
                     component = "edges",
@@ -1066,10 +1028,8 @@ impl RiftMcp {
                     &asked_release,
                     &asked,
                     &accepted,
-                    &absent,
                     failure_ttl,
                 );
-                named.absent.extend(absent);
                 named.extend(&asked, &release, accepted);
             }
         }
@@ -1326,32 +1286,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_address_without_candidates_is_absent_and_stays_so_in_the_held_answers() {
+    async fn an_address_without_an_accepted_answer_is_asked_again_after_the_failure_lifetime() {
         let release = Revision::parse(RELEASE).expect("release");
         let at = (release.clone(), None);
-        let path = "rift://symbol/rust/std/path#Path";
-        let asked = BTreeSet::from([address(READ_TO_STRING), address(path)]);
-        let reads = answer(RELEASE, &[(READ_TO_STRING, 0), (path, 2)]);
-        let absent = absent_targets(&reads, &asked, &at);
-        assert_eq!(absent, BTreeSet::from([address(READ_TO_STRING)]));
-        let other = answer("pkg:stdlib/rust@1.98.0", &[(READ_TO_STRING, 0)]);
-        assert!(absent_targets(&other, &asked, &at).is_empty());
-
+        let asked = BTreeSet::from([address(READ_TO_STRING)]);
         let mut answers = StandardAnswers::default();
         let generation = 0;
         let now = tokio::time::Instant::now();
         let ttl = std::time::Duration::from_secs(30);
-        for (text, miss) in [(READ_TO_STRING, Miss::Absent), (path, Miss::Refused)] {
-            let key = (address(text), release.clone(), None);
-            answers.miss(generation, key, miss, now, ttl);
-        }
+        let key = (address(READ_TO_STRING), release, None);
+        answers.miss(generation, key, now, ttl);
         let known = split_known(&mut answers, generation, &at, asked.clone());
-        assert_eq!(known.absent, absent);
         assert!(known.asked.is_empty() && known.accepted.is_empty());
         tokio::time::advance(ttl).await;
         let known = split_known(&mut answers, generation, &at, asked);
-        assert!(known.absent.is_empty());
-        assert_eq!(known.asked.len(), 2);
+        assert_eq!(known.asked, [address(READ_TO_STRING)]);
     }
 
     #[test]

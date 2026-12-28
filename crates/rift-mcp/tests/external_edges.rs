@@ -2065,27 +2065,82 @@ async fn a_flow_to_a_std_address_ends_there_when_core_defines_it() -> TestResult
     Ok(())
 }
 
-#[tokio::test]
-async fn a_standard_library_symbol_the_index_does_not_hold_does_not_exist() -> TestResult {
+/// Asserts that an index without a single symbol leaves `flows` from `used_by` and from
+/// `unused_by` to `to` with an empty page. `used_by` calls `to`, `unused_by` does not.
+async fn assert_no_flow_with_an_empty_index(
+    files: &[(&str, &str)],
+    (used_by, unused_by): (&str, &str),
+    to: &str,
+) -> TestResult {
     let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
-        rust_standard_library: true,
-        standard_library_empty: true,
+        empty: true,
         ..global_api::FixtureOptions::default()
     })
     .await?;
-    let (_directory, client, task) = served_task(&fixture, "").await?;
-    // The second read takes the answer the server holds.
-    for read in ["first", "second"] {
-        let (failed, text) = load_flows_text(&client, STD_READ).await?;
-        assert!(failed, "{read}: {text}");
-        assert!(
-            text.contains(&format!("{STD_READ} does not exist")),
-            "{read}: {text}"
-        );
+    let configuration = format!(
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+         request_timeout = \"60s\"\nconnect_timeout = \"5s\"\n",
+        fixture.endpoint
+    );
+    let (_directory, client, task) = served_workspace(files, Some(configuration)).await?;
+    let source = files.last().ok_or("a source file")?.0;
+    // The second read of a start takes the answer the server holds.
+    for name in [used_by, used_by, unused_by] {
+        let from = captured_seed(&client, name, source).await?;
+        let answer = workspace_client::call_retrying_acceptance(
+            &client,
+            workspace_client::tool_request("flows", &json!({"from": from, "to": to})),
+        )
+        .await?;
+        assert_eq!(answer["flows"], json!([]), "{name}: {answer}");
+        assert_eq!(answer["total"], 0, "{name}: {answer}");
     }
+    let asked = fixture
+        .requests()
+        .await
+        .into_iter()
+        .filter(|request| request.uri.ends_with("/symbols"))
+        .filter_map(|request| request.body)
+        .filter(|body| body.to_string().contains(to))
+        .count();
+    assert_eq!(asked, 1, "the index is asked for {to} once");
     client.cancel().await?;
     task.await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_index_leaves_no_flow_into_the_rust_standard_library() -> TestResult {
+    let files = [
+        TASK_FILES[0],
+        TASK_FILES[1],
+        (
+            "src/lib.rs",
+            "pub fn load() { let _ = std::fs::read_to_string(\"a\"); }\npub fn idle() {}\n",
+        ),
+    ];
+    assert_no_flow_with_an_empty_index(&files, ("load", "idle"), STD_READ).await
+}
+
+#[tokio::test]
+async fn an_empty_index_leaves_no_flow_into_the_python_standard_library() -> TestResult {
+    let files = [
+        (
+            "pyproject.toml",
+            "[project]\nname = 'app'\nversion = '0.1.0'\n",
+        ),
+        (
+            ".venv/pyvenv.cfg",
+            "home = /usr/bin\nversion_info = 3.12.4\n",
+        ),
+        (
+            "app.py",
+            "import json\n\n\ndef load():\n    return json.dumps(1)\n\n\n\
+             def idle():\n    return 1\n",
+        ),
+    ];
+    let dumps = "rift://symbol/python/json#dumps";
+    assert_no_flow_with_an_empty_index(&files, ("load", "idle"), dumps).await
 }
 
 async fn computed_answer(

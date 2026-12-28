@@ -1069,12 +1069,6 @@ fn flow_read(
         |record| standard.apply_owned(record),
         Some(ends_at),
     )?;
-    if let (FlowsToolResult::Flows { total: Some(0), .. }, FlowEndpoint::Symbol(to)) =
-        (&answer, &params.to)
-        && standard.is_absent(to)
-    {
-        return Err(reads.flow_endpoint_error(&params.to, SymbolUnavailableReason::NoResultsFound));
-    }
     answer.echo(params);
     place_outside_hops(&mut answer, standard);
     if defined.is_some() {

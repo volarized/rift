@@ -11,7 +11,7 @@ use rift_protocol::read::Pagination;
 use rift_protocol::symbol_read::{SymbolFqdns, SymbolSourceInclude};
 
 use super::super::RiftMcp;
-use super::super::graph_query::edges::targets::{absent_targets, accepted_targets};
+use super::super::graph_query::edges::targets::accepted_targets;
 use crate::global::answers::Known;
 use crate::server::ResolvedWorkspace;
 
@@ -111,7 +111,6 @@ impl RiftMcp {
                     }
                 };
                 let asked_release = (release.clone(), None);
-                let absent = absent_targets(&held.value, &asked, &asked_release);
                 let accepted = accepted_targets(held.value.clone(), &asked, &asked_release);
                 rift_tracing::debug!(
                     component = "symbols",
@@ -119,14 +118,7 @@ impl RiftMcp {
                     accepted = accepted.len(),
                     "standard library symbols"
                 );
-                self.remember_standard_answers(
-                    generation,
-                    &asked_release,
-                    &asked,
-                    &accepted,
-                    &absent,
-                    ttl,
-                );
+                self.remember_standard_answers(generation, &asked_release, &asked, &accepted, ttl);
                 for target in accepted {
                     let Some(found) = held
                         .value
@@ -235,7 +227,7 @@ impl RiftMcp {
         });
         let target = match known {
             Known::Accepted(target) => target,
-            Known::Missing(_) => return None,
+            Known::Missing => return None,
             Known::Unknown => {
                 let asked = BTreeSet::from([symbol.clone()]);
                 let request = SymbolsRequest {
@@ -267,18 +259,10 @@ impl RiftMcp {
                         return None;
                     }
                 };
-                let absent = absent_targets(&held.value, &asked, &asked_release);
                 let accepted = accepted_targets(held.value, &asked, &asked_release);
                 let ttl =
                     std::time::Duration::from_millis(configuration.failure_ttl.milliseconds());
-                self.remember_standard_answers(
-                    generation,
-                    &asked_release,
-                    &asked,
-                    &accepted,
-                    &absent,
-                    ttl,
-                );
+                self.remember_standard_answers(generation, &asked_release, &asked, &accepted, ttl);
                 accepted.into_iter().next()?
             }
         };
