@@ -1208,8 +1208,8 @@ max_depth = 512
 A source past `max_syntax_elements` or `max_depth`, such as a generated file of deeply nested
 literals, keeps its text and leaves out its declarations:
 [`search`](/docs/mcp#tool-search) finds it by its text alone, and every other file answers in full.
-[`large_files`](#search) decides what stays of a source past `max_file`. The server records each
-such file under `rift server logs --component index`, with the path and the bound it crossed.
+[`large_files`](#search) decides what stays of a source past `max_file`. To see such files and the
+bound each one crossed, run `rift server logs --component index`: a warning names the first eight.
 If the bound is one of these keys, raise it to index the file in full. The parser's other limits
 are fixed.
 
