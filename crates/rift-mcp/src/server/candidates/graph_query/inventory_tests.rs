@@ -54,7 +54,7 @@ async fn edge_inventories_keep_identified_pairs_beside_unestablished_captures() 
     }
     let input = published.reads.local_search_view_input()?;
     let (seeds, coverage) = input.inventory_seeds()?;
-    assert_eq!(input.semantic_seeds()?, seeds);
+    assert_eq!(input.semantic_seeds()?, (seeds, coverage));
     assert_eq!(coverage, rift_server::InventoryCoverage::Complete);
     Ok(())
 }
