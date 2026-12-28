@@ -13,7 +13,7 @@ use std::time::Instant;
 use rift_core::{ProviderId, SourceUnitId};
 use rift_protocol::{
     context::LocalContext,
-    identity::{SourceAddress, SourceTarget, SymbolAddress},
+    identity::{SourceAddress, SourceTarget, SymbolAddress, SymbolPath},
     occurrence::{OccurrenceCandidate, OccurrenceTarget, StoredOccurrence},
     read::{EdgeProvider, Language},
     search::TraversalDirection,
@@ -23,6 +23,7 @@ use rift_provider::{
     CandidateContribution,
     traversal::{FlowEvidence, VisitClaims},
 };
+use rift_syntax::ShippedLanguage;
 
 use super::{
     Coordinate, PublicationEnd, USES_PER_LOOK, Use, local_coordinate, produces_calls,
@@ -326,7 +327,8 @@ impl<'index> OccurrenceFlowEvidence<'index> {
         Ok(members.members().declared_at(fqdn).map(visit).collect())
     }
 
-    /// The visits a source endpoint selects: the contributions at exactly that source.
+    /// The visits a source endpoint selects: the contributions at exactly that source, or the
+    /// module of a TypeScript or JavaScript file the source spans whole.
     ///
     /// A source that holds no published contribution selects nothing. The static publication
     /// records no callable scope inside a contribution and no fileless contribution, so a range
@@ -356,9 +358,45 @@ impl<'index> OccurrenceFlowEvidence<'index> {
             .map(|position| visit(&members.contributions()[*position]))
             .collect::<Vec<_>>();
         if visits.is_empty() {
-            return Err(SymbolUnavailableReason::NoResultsFound);
+            return self.file_module_visits(&language, &coordinate);
         }
         Ok(visits)
+    }
+
+    /// The visit of the module of a TypeScript or JavaScript file that spans `coordinate`. No
+    /// record declares such a module, so no contribution at a coordinate is one.
+    fn file_module_visits(
+        &self,
+        language: &Language,
+        coordinate: &Coordinate,
+    ) -> Result<Vec<OccurrenceTarget>, SymbolUnavailableReason> {
+        if !ShippedLanguage::of(language).is_some_and(ShippedLanguage::is_ecmascript) {
+            return Err(SymbolUnavailableReason::NoResultsFound);
+        }
+        let path = SymbolPath::file(coordinate.0.key().as_str(), Vec::new());
+        let module =
+            rift_analysis::PackageAnalyzer::symbol_address(self.index.namespace(), language, &path)
+                .map_err(|_| SymbolUnavailableReason::NoResultsFound)?;
+        let request = SymbolCandidatesParams {
+            fqdn: module,
+            revision: None,
+            source: None,
+            binding: None,
+            include: BTreeSet::new(),
+            page: 1,
+            max_results: rift_protocol::symbol_read::SYMBOL_MAX_RESULTS,
+        };
+        let mut spanning = Vec::new();
+        for visit in Self::selected_visits(self.index, self.context, &request)? {
+            let source = visit.source.as_ref().map(local_coordinate).transpose()?;
+            if source.flatten().as_ref() == Some(coordinate) {
+                spanning.push(visit);
+            }
+        }
+        if spanning.is_empty() {
+            return Err(SymbolUnavailableReason::NoResultsFound);
+        }
+        Ok(spanning)
     }
 
     /// How many contributions and bindings share the address of `visit`, which the walk

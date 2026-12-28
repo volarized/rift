@@ -2367,6 +2367,40 @@ fn a_flow_read_whose_time_is_over_refuses() -> TestResult {
     Ok(())
 }
 
+/// A file with only a comment owns no use and declares nothing, so an import names its module
+/// without a place.
+#[test]
+fn a_flow_ends_at_the_source_of_a_module_without_declarations() -> TestResult {
+    use rift_protocol::mcp_flows::FlowsToolResult;
+    let directory = tempfile::tempdir()?;
+    let note = "// Loaded for its name.\n";
+    std::fs::write(directory.path().join("notes.ts"), note)?;
+    std::fs::write(directory.path().join("index.ts"), "import './notes';\n")?;
+    let service = build(directory.path())?;
+    let context = service.local_context()?;
+    let flows = |to: &str| -> TestResult<_> {
+        let request = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/typescript/index",
+            "to": to,
+        }))?;
+        let claims = rift_index::ProviderClaims::default();
+        let answer =
+            service.flows_in_context(&request, &context, &claims, |record| record, None)?;
+        let FlowsToolResult::Flows { flows, .. } = answer else {
+            return Err(format!("both ends exist: {answer:#?}").into());
+        };
+        Ok(flows)
+    };
+    let by_address = flows("rift://symbol/typescript/notes")?;
+    assert!(!by_address.is_empty(), "the import names the module");
+    let source = format!(
+        "rift://source?namespace=local&path=notes.ts#0-{}",
+        note.len()
+    );
+    assert_eq!(flows(&source)?, by_address);
+    Ok(())
+}
+
 #[test]
 fn a_flow_to_a_symbol_outside_the_project_reads_the_uses_on_its_way() -> TestResult {
     use crate::read::flows::EVIDENCE_BUILDS;

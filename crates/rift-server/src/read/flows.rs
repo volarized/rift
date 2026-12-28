@@ -253,11 +253,7 @@ fn walk_endpoints(
     };
     let end = FlowEnd {
         candidates: ends.iter().map(|visit| visit.candidate.clone()).collect(),
-        source: request
-            .to
-            .source()
-            .and(ends.first())
-            .and_then(|visit| visit.scope.clone().or_else(|| visit.source.clone())),
+        source: end_source(evidence, request, &ends),
         external,
     };
     let flows_max = usize::try_from(request.max_results).unwrap_or(usize::MAX);
@@ -293,6 +289,27 @@ fn walk_endpoints(
         ));
     }
     Ok(walked)
+}
+
+/// The place a flow to `ends` stops at, when `request.to` names a source. An end that its
+/// address alone selects needs none, and is reached as by that address: also at a callable
+/// scope inside it, and by a use that names no place, as of a file module without
+/// declarations.
+fn end_source(
+    evidence: &mut OccurrenceFlowEvidence<'_>,
+    request: &FlowsToolParams,
+    ends: &[OccurrenceTarget],
+) -> Option<rift_protocol::identity::SourceAddress> {
+    request.to.source()?;
+    let end = ends.first()?;
+    if end.scope.is_some() {
+        return end.scope.clone();
+    }
+    let by_address = endpoint_selection(request, end.symbol.clone(), None, None);
+    match evidence.symbol_visits(&by_address).as_deref() {
+        Ok([only]) if only == end => None,
+        _ => end.source.clone(),
+    }
 }
 
 /// The failure of a walk: the bound it reached before the page was full, else the read error

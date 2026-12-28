@@ -257,3 +257,39 @@ fn the_visits_of_a_file_already_read_end_with_the_walk() {
         Some(SymbolUnavailableReason::ResultBound)
     );
 }
+
+/// `symbols` shows the module of a file at the span of the whole file.
+#[test]
+fn the_span_of_a_file_selects_its_module() {
+    let body = "import { finish } from './finish';\nfinish();\n";
+    let files = [
+        ("main.ts", body),
+        ("finish.ts", "export function finish() {}\n"),
+    ];
+    let (index, _root) = indexed(&files);
+    let context = context();
+    let mut evidence = OccurrenceFlowEvidence::new(&index, &context).expect("evidence");
+    let source = |end: usize| {
+        let source = format!("rift://source?namespace=local&path=main.ts#0-{end}");
+        SourceAddress::parse(&source).expect("source")
+    };
+    let module = evidence
+        .symbol_visits(&request(TYPESCRIPT))
+        .expect("the module by its address");
+    let visits = evidence
+        .source_visits(&source(body.len()))
+        .expect("the module by its source");
+    assert_eq!(visits, module);
+    let claims = evidence
+        .claims(&visits[0], TraversalDirection::Out)
+        .expect("claims of the module");
+    assert!(claims.records.iter().any(|record| {
+        record.kinds.contains(&EdgeKind::Calls)
+            && record.target.symbol.as_str() == "rift://symbol/typescript/finish#finish"
+    }));
+    assert_eq!(
+        evidence.source_visits(&source(body.len() - 1)),
+        Err(SymbolUnavailableReason::NoResultsFound),
+        "a part of a file is no module"
+    );
+}
