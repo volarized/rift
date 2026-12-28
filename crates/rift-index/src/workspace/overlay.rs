@@ -1002,6 +1002,16 @@ impl WorkspaceIndex {
         (build_path_requests, build_paths)
     }
 
+    /// What the build saw at each path the manifests of this tree ask for.
+    pub(super) fn observed_builds(
+        &self,
+    ) -> BTreeMap<rift_protocol::read::ProjectPath, Option<rift_analysis::ArchiveMemberKind>> {
+        self.base().map_or_else(
+            || self.build_paths.clone(),
+            |base| self.build_observations(base.index()).1,
+        )
+    }
+
     /// This tree's own reads of the files it shares with its base.
     pub(super) fn shared_reads(&self) -> Option<&BTreeMap<ProjectPath, ReadRecord>> {
         match &self.layer {
@@ -1124,6 +1134,7 @@ impl WorkspaceIndex {
             ),
         )?;
         folded.revision = self.revision;
+        folded.text_revision = self.text_revision;
         Ok(folded)
     }
 
