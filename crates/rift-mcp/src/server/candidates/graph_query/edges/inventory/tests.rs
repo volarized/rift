@@ -507,3 +507,75 @@ async fn edges_of_one_address_ask_a_language_server_of_the_project()
     server.engine_pool().await.shutdown().await;
     Ok(())
 }
+
+/// A question refused while its preparation runs ends that preparation, and its worker place
+/// serves the next question.
+#[tokio::test]
+async fn a_dropped_preparation_gives_its_worker_place_back()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::time::{Duration, Instant};
+
+    use tokio_util::sync::CancellationToken;
+
+    /// The longest a preparation nobody ends is held.
+    const HELD_MAX: Duration = Duration::from_secs(20);
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    crate::server::hermetic_workspace(
+        &root,
+        "[global]\nenabled=false\n[languages.javascript.lsp]\ncommand=['unlaunched-test-engine']\n",
+    )?;
+    std::fs::write(
+        root.join("main.mjs"),
+        "export function target() {}\nexport function caller() { target(); }\n",
+    )?;
+    let mut server =
+        RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+    server.lanes = crate::blocking::WorkerLanes::isolated(1, 60_000);
+    let published = Arc::clone(&server.published.read().await.current);
+    let resolved = ResolvedWorkspace::current(published, HELD_MAX);
+    let engines = server.engine_pool_for(&resolved.published).await;
+    let input = resolved.published.reads.local_search_view_input()?;
+    let (seeds, _) = input.inventory_seeds()?;
+    let inventory = InventorySelection {
+        seeds: &seeds,
+        facts: rift_server::EngineInventorySelection {
+            calls: false,
+            references: true,
+            enclosing: true,
+            occurrences: None,
+            types: rift_search::sparql::TypeSelection::default(),
+            batch_inputs: 1,
+        },
+    };
+
+    let (sender, begun) = tokio::sync::oneshot::channel();
+    let sender = std::sync::Mutex::new(Some(sender));
+    let started: PreparationStarted = Arc::new(move |awaited: &CancellationToken| {
+        let sender = sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(sender) = sender {
+            let _ = sender.send(());
+        }
+        let late = Instant::now() + HELD_MAX;
+        while !awaited.is_cancelled() && Instant::now() < late {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let end = tokio::time::Instant::now() + HELD_MAX;
+    let read = Box::pin(server.read_engine_inventory(&resolved, &engines, &inventory, end));
+    // The question ends here: the read that lost the race is dropped.
+    tokio::select! {
+        ended = PREPARATION_STARTED.scope(started, read) => {
+            return Err(format!("the preparation is held: {ended:?}").into());
+        }
+        begun = begun => begun?,
+    }
+
+    let next = server.lanes.read.run("next question", || Ok(()));
+    tokio::time::timeout(HELD_MAX / 2, next).await??;
+    Ok(())
+}

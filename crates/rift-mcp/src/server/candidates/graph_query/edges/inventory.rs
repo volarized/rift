@@ -18,7 +18,12 @@ pub(crate) use cache::EngineInventoryCache;
 tokio::task_local! {
     /// Counts the reads that prepare questions for language servers.
     static ENGINE_PREPARATIONS: Arc<std::sync::atomic::AtomicUsize>;
+    /// Runs on the worker at the start of such a preparation, with the token that ends it.
+    static PREPARATION_STARTED: PreparationStarted;
 }
+
+#[cfg(test)]
+type PreparationStarted = Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Send + Sync>;
 
 /// The declarations a whole-inventory read walks and the facts it reads for each.
 #[derive(Clone, Copy)]
@@ -375,6 +380,8 @@ impl RiftMcp {
         #[cfg(test)]
         let _ = ENGINE_PREPARATIONS
             .try_with(|reads| reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        #[cfg(test)]
+        let started = PREPARATION_STARTED.try_with(Arc::clone).ok();
         let reads = Arc::clone(&resolved.published.reads);
         let seeds = inventory.seeds.to_vec();
         let capture = Arc::clone(&reads);
@@ -382,10 +389,24 @@ impl RiftMcp {
         let selection = inventory.facts;
         // Each engine answer below is compared with the captured edges of its seeds.
         let compared = seeds.len() > 1 && reads.uses_edge_engines(engines);
+        let shared = Arc::clone(&reads);
+        let prepare = move || {
+            if compared {
+                // A failure is not held, and the read below reports it.
+                let _ = shared.edges();
+            }
+        };
         let (files, mut read, sources) = self
             .lanes
             .read
-            .run("engine inventory files", move || {
+            .run_prepared_while_awaited("engine inventory files", prepare, move |awaited| {
+                #[cfg(test)]
+                if let Some(started) = started {
+                    started(awaited);
+                }
+                if awaited.is_cancelled() {
+                    return rift_error::errors::server::read_cancelled().fail();
+                }
                 if compared {
                     capture.edges()?;
                 }
@@ -394,8 +415,9 @@ impl RiftMcp {
                 } else {
                     rift_server::DocumentSources::default()
                 };
+                let stopped = || awaited.is_cancelled();
                 Ok((
-                    capture.engine_inventory_files(&seeds, &asked, selection)?,
+                    capture.engine_inventory_files(&seeds, &asked, selection, &stopped)?,
                     InventoryRead::default(),
                     sources,
                 ))
@@ -436,9 +458,6 @@ impl RiftMcp {
         }))
         .buffer_unordered(workers);
         tokio::pin!(requests);
-        read.partial = false;
-        read.warnings
-            .retain(|warning| !matches!(warning, ReadWarning::EdgeCoverageMissing { .. }));
         let mut coverage = EngineCoverage {
             occurrences: inventory.facts.occurrences.is_some(),
             ..EngineCoverage::default()

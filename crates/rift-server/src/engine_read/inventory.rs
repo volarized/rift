@@ -68,13 +68,17 @@ impl ReadService {
     /// Groups canonical declarations by file without copying each declaration's source. A
     /// file in a language no engine of `engines` serves is left out.
     ///
+    /// `stopped` is asked before each declaration and each file.
+    ///
     /// # Errors
-    /// Returns an identity, source position, or declaration coverage failure.
+    /// Returns an identity, source position, or declaration coverage failure, and
+    /// `read_cancelled` once `stopped` answers true.
     pub fn engine_inventory_files(
         &self,
         seeds: &[SymbolAddress],
         engines: &EnginePool,
         selection: EngineInventorySelection,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Vec<EngineInventoryFile>, RiftError> {
         let types = &selection.types;
         let sites = selection.references || types.definitions || types.extends || types.implements;
@@ -87,6 +91,9 @@ impl ReadService {
         let mut lines = BTreeMap::new();
         let mut declared_types = BTreeMap::new();
         for seed in seeds {
+            if stopped() {
+                return rift_error::errors::server::read_cancelled().fail();
+            }
             let identity = SymbolAddress::parse(seed.as_str())?;
             for declaration in graph_bindings(self.index(), &identity)? {
                 let file = declaration.file;
@@ -133,6 +140,9 @@ impl ReadService {
         }
         let mut files = Vec::with_capacity(grouped.len());
         for mut group in grouped.into_values() {
+            if stopped() {
+                return rift_error::errors::server::read_cancelled().fail();
+            }
             if selection.calls {
                 let file = self
                     .index()
@@ -168,7 +178,9 @@ pub(super) async fn outgoing_calls(
     };
     let mut answer: Option<GraphCalls> = None;
     let sources = super::DocumentSources::default();
-    for file in reads.engine_inventory_files(std::slice::from_ref(seed), engines, selection)? {
+    let seeds = std::slice::from_ref(seed);
+    let files = reads.engine_inventory_files(seeds, engines, selection, &|| false)?;
+    for file in files {
         let raw = file.read(engines, (selection, &sources), deadline).await?;
         let Some(raw) = raw else { continue };
         let inventory = raw
@@ -1316,18 +1328,14 @@ mod tests {
         Ok(())
     }
 
-    /// A project of two languages asks its one engine about the files that engine serves.
-    #[test]
-    fn a_file_in_a_language_no_engine_serves_is_left_out() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let directory = tempfile::tempdir()?;
-        std::fs::write(
-            directory.path().join("one.ts"),
-            "export function one() {}\n",
-        )?;
-        std::fs::write(directory.path().join("two.py"), "def two():\n    pass\n")?;
+    /// The reads of a project in TypeScript and Python, and a pool that serves Python alone.
+    fn python_served(
+        root: &std::path::Path,
+    ) -> Result<(ReadService, EnginePool), Box<dyn std::error::Error>> {
+        std::fs::write(root.join("one.ts"), "export function one() {}\n")?;
+        std::fs::write(root.join("two.py"), "def two():\n    pass\n")?;
         let reads = ReadService::build(
-            directory.path(),
+            root,
             WorkspaceIndexLimits::default(),
             &SourceVisibility::default(),
             &TextFileInclusion::default(),
@@ -1336,26 +1344,59 @@ mod tests {
         let key = crate::LspProcessKey::named("python");
         let configuration = serde_json::from_value(serde_json::json!({ "command": ["unused"] }))?;
         let engines = EnginePool::new(
-            directory.path(),
+            root,
             BTreeMap::from([(key.clone(), configuration)]),
             BTreeMap::from([("python".to_owned(), key)]),
         );
-        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
-        assert!(
-            seeds.iter().any(|seed| seed.as_str().ends_with("#one")),
-            "{seeds:?}"
-        );
-        let selection = EngineInventorySelection {
+        Ok((reads, engines))
+    }
+
+    fn references() -> EngineInventorySelection {
+        EngineInventorySelection {
             calls: true,
             references: true,
             types: rift_search::sparql::TypeSelection::default(),
             enclosing: true,
             occurrences: None,
             batch_inputs: 1,
-        };
-        let files = reads.engine_inventory_files(&seeds, &engines, selection)?;
+        }
+    }
+
+    /// A project of two languages asks its one engine about the files that engine serves.
+    #[test]
+    fn a_file_in_a_language_no_engine_serves_is_left_out() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let (reads, engines) = python_served(directory.path())?;
+        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
+        assert!(
+            seeds.iter().any(|seed| seed.as_str().ends_with("#one")),
+            "{seeds:?}"
+        );
+        let files = reads.engine_inventory_files(&seeds, &engines, references(), &|| false)?;
         let paths: Vec<_> = files.iter().map(|file| &file.target.file.path).collect();
         assert_eq!(paths, [&ProjectPath::new("two.py")?]);
+        Ok(())
+    }
+
+    /// Nobody waits for the read any more at its first look, or once its declarations are
+    /// grouped and its files begin.
+    #[test]
+    fn a_stopped_inventory_ends_at_its_next_look() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let (reads, engines) = python_served(directory.path())?;
+        let (seeds, _) = reads.local_search_view_input()?.inventory_seeds()?;
+        for awaited in [0, seeds.len()] {
+            let looks = std::cell::Cell::new(0_usize);
+            let stopped = || looks.replace(looks.get() + 1) >= awaited;
+            let error = reads
+                .engine_inventory_files(&seeds, &engines, references(), &stopped)
+                .expect_err("nobody waits for the read");
+            assert_eq!(
+                error.slug(),
+                rift_error::errors::server::read_cancelled::SLUG
+            );
+        }
         Ok(())
     }
 
