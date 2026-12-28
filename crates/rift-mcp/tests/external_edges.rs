@@ -12,12 +12,14 @@ mod workspace_client;
 )]
 mod global_api;
 mod hermetic_search;
+mod settled_edges;
 
 use std::collections::BTreeSet;
 
 use global_api::rust_runtime;
 use rift_protocol::{identity::SymbolAddress, query::QueryParams, revision::Revision};
 use serde_json::{Value, json};
+use settled_edges::{awaits_global_answer, settled_edges};
 use workspace_client::{TestResult, captured_seed, populated_answer, served_workspace};
 
 type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
@@ -379,18 +381,15 @@ async fn standard_requests(fixture: &global_api::GlobalFixture) -> usize {
         .count()
 }
 
-/// The `calls` symbols and the warnings of one `edges` read of `load`.
+/// The `calls` symbols and the warnings of the `edges` of `load`, once the global index has
+/// answered.
 async fn load_edges(client: &Client) -> TestResult<(Vec<String>, Vec<Value>)> {
     let request = json!({
         "symbol": "rift://symbol/rust/fixture#load",
         "direction": "out",
     });
     let (answer, warnings) =
-        workspace_client::ReadDiagnostics::observe(workspace_client::call_retrying_acceptance(
-            client,
-            workspace_client::tool_request("edges", &request),
-        ))
-        .await?;
+        workspace_client::ReadDiagnostics::observe(settled_edges(client, &request)).await?;
     let items = answer["symbols"][0]["edges"]["out"]["items"]
         .as_array()
         .ok_or_else(|| format!("outgoing edges: {answer}"))?;
@@ -456,11 +455,8 @@ async fn every_symbol_of_one_edges_read_gets_its_standard_library_targets() -> T
     let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
     captured_seed(&client, "load", "src/lib.rs").await?;
     let names = ["idle", "load", "list"].map(|name| format!("rift://symbol/rust/fixture#{name}"));
-    let answer = workspace_client::call_retrying_acceptance(
-        &client,
-        workspace_client::tool_request("edges", &json!({"symbol": names, "direction": "out"})),
-    )
-    .await?;
+    let request = json!({"symbol": names, "direction": "out"});
+    let answer = settled_edges(&client, &request).await?;
     for (index, called) in [(1, "read_to_string"), (2, "read_dir")] {
         let row = answer["symbols"][index]["edges"]["out"]["items"]
             .as_array()
@@ -479,8 +475,382 @@ async fn every_symbol_of_one_edges_read_gets_its_standard_library_targets() -> T
     Ok(())
 }
 
+/// The first answer of `edges` for `arguments`, whatever the global index did meanwhile.
+async fn first_edges(client: &Client, arguments: &Value) -> TestResult<Value> {
+    workspace_client::call_retrying_acceptance(
+        client,
+        workspace_client::tool_request("edges", arguments),
+    )
+    .await
+}
+
+/// The request for every edge that leaves `load`.
+fn edges_of_load() -> Value {
+    json!({"symbol": "rift://symbol/rust/fixture#load", "direction": "out"})
+}
+
+/// A service that answers the standard library, once the test releases its answers.
+async fn held_library() -> TestResult<global_api::GlobalFixture> {
+    Ok(
+        global_api::GlobalFixture::start_with(global_api::FixtureOptions {
+            rust_standard_library: true,
+            hold: Some(global_api::Hold::UntilRelease),
+            ..global_api::FixtureOptions::default()
+        })
+        .await?,
+    )
+}
+
 #[tokio::test]
-async fn a_held_standard_library_answer_leaves_the_rows_without_source_and_says_so() -> TestResult {
+async fn a_held_answer_leaves_the_row_as_written_and_the_next_read_has_file_and_release()
+-> TestResult {
+    let fixture = held_library().await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let first = first_edges(&client, &edges_of_load()).await?;
+    let row = calls_row(&first)?;
+    assert_eq!(row["symbol"], STD_READ, "{first}");
+    assert!(
+        row.get("path").is_none() && row.get("release").is_none(),
+        "{first}"
+    );
+    assert_eq!(
+        first["warnings"],
+        json!([{"code": "global_answer_pending", "targets": 1}]),
+        "{first}"
+    );
+    fixture.release();
+    let later = load_answer(&client).await?;
+    let row = calls_row(&later)?;
+    assert_eq!(row["symbol"], CORE_READ, "{later}");
+    assert_eq!(row["path"], "core/src/fs.rs", "{later}");
+    assert_eq!(row["release"], "stdlib/rust@1.98.1", "{later}");
+    assert!(later.get("warnings").is_none(), "{later}");
+    assert_eq!(
+        standard_requests(&fixture).await,
+        1,
+        "the request of the first read goes on after it, and no later read repeats it"
+    );
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn questions_at_the_same_time_send_one_request_for_one_name() -> TestResult {
+    let fixture = held_library().await?;
+    let (_directory, client, task) = served_task(&fixture, "").await?;
+    let load = "rift://symbol/rust/fixture#load";
+    let edges = edges_of_load();
+    let (first, second) = futures_util::future::try_join(
+        first_edges(&client, &edges),
+        symbols_of(&client, json!({ "symbol": load })),
+    )
+    .await?;
+    assert_eq!(calls_row(&first)?["symbol"], STD_READ, "{first}");
+    let rows = &second["symbols"][0]["sources"][0]["edges"]["out"]["items"];
+    assert_eq!(rows[0]["symbol"], STD_READ, "{second}");
+    fixture.release();
+    load_answer(&client).await?;
+    assert_eq!(standard_requests(&fixture).await, 1);
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// The library functions the project of `MANY_FILES` calls, each from a function of its own
+/// and all from `all`.
+const MANY_CALLED: [&str; 6] = ["copy", "read", "read_dir", "remove_file", "rename", "write"];
+
+/// The files of `TASK_FILES` whose `all` calls two functions of the project and every one of
+/// `MANY_CALLED`, and whose `both` calls one library function by two spellings.
+fn many_files() -> Vec<(&'static str, String)> {
+    let calls = MANY_CALLED.map(|name| format!("std::fs::{name}();"));
+    let mut source = format!(
+        "pub fn zeta() {{}}\npub fn alpha() {{}}\npub fn all() {{ zeta(); alpha(); {} }}\n",
+        calls.join(" ")
+    );
+    let callers = MANY_CALLED.map(|name| format!("pub fn use_{name}() {{ std::fs::{name}(); }}\n"));
+    source.push_str(&callers.concat());
+    source.push_str(
+        "pub fn both() { std::mem::swap(); zeta(); std::fs::read(); core::mem::swap(); alpha(); }\n",
+    );
+    vec![
+        (TASK_FILES[0].0, TASK_FILES[0].1.to_owned()),
+        (TASK_FILES[1].0, TASK_FILES[1].1.to_owned()),
+        ("src/lib.rs", source),
+    ]
+}
+
+/// Serves `many_files` with the `[global]` table `global`.
+async fn served_many(
+    global: &str,
+) -> TestResult<(tempfile::TempDir, Client, tokio::task::JoinHandle<()>)> {
+    let files = many_files();
+    let files = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_str()))
+        .collect::<Vec<_>>();
+    let workspace = served_workspace(&files, Some(global.to_owned())).await?;
+    captured_seed(&workspace.1, "all", "src/lib.rs").await?;
+    Ok(workspace)
+}
+
+/// The `[global]` table of a service at `endpoint` with the limits a server has by default.
+fn default_limits(endpoint: &str) -> String {
+    format!("[global]\nenabled = true\nendpoint = \"{endpoint}\"\n")
+}
+
+/// The longest a read about the project may take in these tests. A read that waits for the
+/// global index until its deadline takes about nine seconds.
+const PROJECT_READ_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The outgoing rows `edges` lists: kind, symbol, file and the places the project writes them.
+fn written_rows(answer: &Value) -> TestResult<Vec<Value>> {
+    let items = answer["symbols"][0]["edges"]["out"]["items"]
+        .as_array()
+        .ok_or_else(|| format!("outgoing edges: {answer}"))?;
+    Ok(items
+        .iter()
+        .map(|item| json!([item["kind"], item["symbol"], item["path"], item["at"]]))
+        .collect())
+}
+
+/// A service that is off, slow, silent, failing or empty changes no edge of the project, and a
+/// read does not wait for it until its deadline.
+#[tokio::test]
+async fn every_state_of_the_global_index_leaves_the_same_edges_in_time() -> TestResult {
+    use global_api::{FixtureOptions, Hold};
+    let request = json!({"symbol": "rift://symbol/rust/fixture#all", "direction": "out"});
+    let (_directory, client, task) = served_many("[global]\nenabled = false\n").await?;
+    let off = first_edges(&client, &request).await?;
+    client.cancel().await?;
+    task.await?;
+    let written = written_rows(&off)?;
+    for name in MANY_CALLED {
+        let symbol = format!("rift://symbol/rust/std/fs#{name}");
+        assert!(written.iter().any(|row| row[1] == symbol), "{name}: {off}");
+    }
+    let standard = FixtureOptions {
+        rust_standard_library: true,
+        ..FixtureOptions::default()
+    };
+    let slow = Hold::Capabilities(std::time::Duration::from_secs(3));
+    for (state, options) in [
+        (
+            "slow",
+            FixtureOptions {
+                hold: Some(slow),
+                ..standard
+            },
+        ),
+        (
+            "silent",
+            FixtureOptions {
+                hold: Some(Hold::UntilRelease),
+                ..standard
+            },
+        ),
+        (
+            "failing",
+            FixtureOptions {
+                problem: Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                ..standard
+            },
+        ),
+        (
+            "empty",
+            FixtureOptions {
+                empty: true,
+                ..standard
+            },
+        ),
+    ] {
+        let fixture = global_api::GlobalFixture::start_with(options).await?;
+        let (_directory, client, task) = served_many(&default_limits(&fixture.endpoint)).await?;
+        let started = tokio::time::Instant::now();
+        let answer = first_edges(&client, &request).await?;
+        let elapsed = started.elapsed();
+        assert!(elapsed < PROJECT_READ_MAX, "{state}: {elapsed:?}");
+        assert_eq!(written_rows(&answer)?, written, "{state}: {answer}");
+        client.cancel().await?;
+        task.await?;
+    }
+    Ok(())
+}
+
+/// `symbols` of several addresses reads the edges of each source on its own. A silent service
+/// delays the whole answer once, and the next answer has every file.
+#[tokio::test]
+async fn symbols_of_several_sources_wait_once_and_name_every_file_later() -> TestResult {
+    let fixture = held_library().await?;
+    let (_directory, client, task) = served_many(&default_limits(&fixture.endpoint)).await?;
+    let names = MANY_CALLED.map(|name| format!("rift://symbol/rust/fixture#use_{name}"));
+    let request = json!({ "symbol": names });
+    let started = tokio::time::Instant::now();
+    let first = symbols_of(&client, request.clone()).await?;
+    let elapsed = started.elapsed();
+    assert!(elapsed < PROJECT_READ_MAX, "{elapsed:?}");
+    let called = |answer: &Value, index: usize| {
+        let edges = &answer["symbols"][index]["sources"][0]["edges"]["out"];
+        edges["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["kind"] == "calls"))
+            .cloned()
+            .ok_or_else(|| format!("a calls row of symbol {index}: {answer}"))
+    };
+    for (index, name) in MANY_CALLED.iter().enumerate() {
+        let row = called(&first, index)?;
+        assert_eq!(
+            row["symbol"],
+            format!("rift://symbol/rust/std/fs#{name}"),
+            "{first}"
+        );
+        assert!(row.get("path").is_none(), "{first}");
+    }
+    assert!(
+        first.get("warnings").is_none(),
+        "the log alone says what an answer of `symbols` went without: {first}"
+    );
+    fixture.release();
+    let all = json!({"symbol": "rift://symbol/rust/fixture#all", "direction": "out"});
+    settled_edges(&client, &all).await?;
+    let asked = standard_requests(&fixture).await;
+    let later = symbols_of(&client, request).await?;
+    for (index, name) in MANY_CALLED.iter().enumerate() {
+        let row = called(&later, index)?;
+        assert_eq!(
+            row["symbol"],
+            format!("rift://symbol/rust/core/fs#{name}"),
+            "{later}"
+        );
+        assert_eq!(row["path"], "core/src/fs.rs", "{later}");
+    }
+    assert_eq!(standard_requests(&fixture).await, asked, "{later}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// The rows of every page of `request` from `page` on, each as its kind, the name of its
+/// symbol and the first place the project writes it.
+async fn rows_from_page(client: &Client, request: &Value, page: u64) -> TestResult<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut next = page;
+    loop {
+        let mut request = request.clone();
+        request["page"] = json!(next);
+        let answer = first_edges(client, &request).await?;
+        let entry = &answer["symbols"][0];
+        for item in entry["edges"]["out"]["items"].as_array().ok_or("items")? {
+            let symbol = item["symbol"].as_str().ok_or("symbol")?;
+            let name = symbol.rsplit('#').next().unwrap_or(symbol);
+            rows.push(format!(
+                "{} {name} {}",
+                item["kind"], item["at"][0]["source"]
+            ));
+        }
+        if next >= entry["pages"].as_u64().ok_or("pages")? {
+            return Ok(rows);
+        }
+        next += 1;
+    }
+}
+
+/// The order of the rows comes from the project. Names that arrive between two pages move and
+/// double no row, also when two spellings of a function mean one declaration.
+#[tokio::test]
+async fn an_answer_between_two_pages_moves_and_doubles_no_row() -> TestResult {
+    let fixture = held_library().await?;
+    let (_directory, client, task) = served_many(&default_limits(&fixture.endpoint)).await?;
+    let mut begun = Vec::new();
+    for name in ["both", "all"] {
+        let symbol = format!("rift://symbol/rust/fixture#{name}");
+        let whole = json!({"symbol": symbol, "direction": "out", "max_results": 100});
+        let paged = json!({"symbol": symbol, "direction": "out", "max_results": 3});
+        let expected = rows_from_page(&client, &whole, 1).await?;
+        let first = first_edges(&client, &paged).await?;
+        assert!(awaits_global_answer(&first), "{first}");
+        begun.push((whole, paged, expected, first));
+    }
+    fixture.release();
+    let mut answers = Vec::new();
+    for (whole, paged, expected, first) in begun {
+        let settled = settled_edges(&client, &whole).await?;
+        let page = &first["symbols"][0]["edges"]["out"];
+        assert_eq!(
+            settled["symbols"][0]["edges"]["out"]["total"],
+            page["total"]
+        );
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(3), "{first}");
+        let later = rows_from_page(&client, &paged, 2).await?;
+        assert_eq!(later, expected[3..], "page 1: {first}");
+        assert_eq!(rows_from_page(&client, &paged, 1).await?, expected);
+        answers.push(settled);
+    }
+    let both = &answers[0];
+    let swaps = both["symbols"][0]["edges"]["out"]["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .filter(|item| {
+            item["kind"] == "calls" && item["symbol"] == "rift://symbol/rust/core/mem#swap"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(swaps.len(), 2, "each spelling has its row: {both}");
+    assert_ne!(swaps[0]["at"], swaps[1]["at"], "{both}");
+    assert!(swaps.iter().all(|row| row["path"].is_string()), "{both}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// A package symbol without its file is in the warning too, not only one of the standard
+/// library.
+#[tokio::test]
+async fn a_package_name_the_index_has_not_answered_is_in_the_warning() -> TestResult {
+    let fixture = global_api::GlobalFixture::start_holding(
+        global_api::SymbolFixture::Valid,
+        Some(global_api::Hold::UntilRelease),
+    )
+    .await?;
+    let lock = python_lock("");
+    let files = [
+        (
+            "pyproject.toml",
+            "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting>=1']\n",
+        ),
+        ("uv.lock", lock.as_str()),
+        (
+            "app.py",
+            "from greeting import greet\n\n\ndef hello():\n    greet('a')\n",
+        ),
+    ];
+    let configuration = default_limits(&fixture.endpoint);
+    let (_directory, client, task) = served_workspace(&files, Some(configuration)).await?;
+    captured_seed(&client, "hello", "app.py").await?;
+    let request = json!({"symbol": "rift://symbol/python/app#hello", "direction": "out"});
+    let first = first_edges(&client, &request).await?;
+    let row = calls_row(&first)?;
+    assert_eq!(
+        row["symbol"], "rift://symbol/python/greeting#greet",
+        "{first}"
+    );
+    assert_eq!(
+        first["warnings"],
+        json!([{"code": "global_answer_pending", "targets": 1}]),
+        "{first}"
+    );
+    fixture.release();
+    let later = settled_edges(&client, &request).await?;
+    assert!(later.get("warnings").is_none(), "{later}");
+    client.cancel().await?;
+    task.await?;
+    Ok(())
+}
+
+/// `search` waits for library names until its deadline, and keeps the names as written then.
+#[tokio::test]
+async fn a_search_keeps_the_written_name_when_its_deadline_ends_the_wait() -> TestResult {
     let hold = std::time::Duration::from_secs(30);
     let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
         rust_standard_library: true,
@@ -491,18 +861,20 @@ async fn a_held_standard_library_answer_leaves_the_rows_without_source_and_says_
     let (_directory, client, task) =
         served_task(&fixture, "[server]\nreadiness_timeout = \"4s\"\n\n").await?;
     let started = tokio::time::Instant::now();
-    let (symbols, warnings) = load_edges(&client).await?;
+    let query = "SELECT ?to { <rift://symbol/rust/fixture#load> :calls ?to }";
+    let (found, warnings) = answer_with_warnings(&client, query).await?;
     assert!(started.elapsed() < hold, "the read deadline ends the wait");
-    assert_eq!(symbols, [STD_READ], "{warnings:?}");
+    assert_eq!(targets(&found)?, BTreeSet::from([STD_READ.to_owned()]));
     assert!(warns_of(&warnings, "calls"), "{warnings:?}");
     client.cancel().await?;
     task.await?;
     Ok(())
 }
 
-/// A silent index costs one read its deadline; the next reads answer without asking it.
+/// A question the service did not answer in its time costs the next ones no wait: the failure
+/// is remembered, and no request is sent for it again.
 #[tokio::test]
-async fn a_silent_global_index_delays_one_read_only() -> TestResult {
+async fn a_silent_global_index_is_asked_once_until_the_failure_lifetime_ends() -> TestResult {
     let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
         rust_standard_library: true,
         hold: Some(global_api::Hold::Read(std::time::Duration::from_mins(1))),
@@ -510,38 +882,38 @@ async fn a_silent_global_index_delays_one_read_only() -> TestResult {
     })
     .await?;
     let configuration = format!(
-        "[server]\nreadiness_timeout = \"4s\"\n\n[global]\nenabled = true\n\
-         endpoint = \"{}\"\nattempts = 1\nrequest_timeout = \"30s\"\n\
-         connect_timeout = \"500ms\"\nfailure_ttl = \"10m\"\n",
+        "[global]\nenabled = true\nendpoint = \"{}\"\nattempts = 1\n\
+         request_timeout = \"1s\"\nconnect_timeout = \"500ms\"\nfailure_ttl = \"10m\"\n",
         fixture.endpoint
     );
     let (_directory, client, task) = served_workspace(&TASK_FILES, Some(configuration)).await?;
     captured_seed(&client, "load", "src/lib.rs").await?;
-    load_answer(&client).await?;
-    let asked = standard_requests(&fixture).await;
-    assert!(asked >= 1);
+    let first = first_edges(&client, &edges_of_load()).await?;
+    assert_eq!(calls_row(&first)?["symbol"], STD_READ, "{first}");
+    assert!(
+        awaits_global_answer(&first),
+        "the first read ends before the request does: {first}"
+    );
     for _ in 0..2 {
         let answer = load_answer(&client).await?;
         assert_eq!(calls_row(&answer)?["symbol"], STD_READ, "{answer}");
-        assert_eq!(answer["warnings"][0]["targets"], 1, "{answer}");
+        let warning = &answer["warnings"][0];
+        assert_eq!(warning["code"], "global_api_unavailable", "{answer}");
+        assert_eq!(warning["targets"], 1, "{answer}");
     }
-    assert_eq!(standard_requests(&fixture).await, asked);
+    assert_eq!(standard_requests(&fixture).await, 1);
     client.cancel().await?;
     task.await?;
     Ok(())
 }
 
-/// The structured answer of one `edges` read of `load`.
+/// The structured answer of the `edges` of `load`, once the global index has answered.
 async fn load_answer(client: &Client) -> TestResult<Value> {
     let request = json!({
         "symbol": "rift://symbol/rust/fixture#load",
         "direction": "out",
     });
-    workspace_client::call_retrying_acceptance(
-        client,
-        workspace_client::tool_request("edges", &request),
-    )
-    .await
+    settled_edges(client, &request).await
 }
 
 /// The `calls` row of an answer of `load_answer`.

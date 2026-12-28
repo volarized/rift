@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use rift_error::RiftError;
 use rift_protocol::identity::{Registry, ReleaseOrigin, SymbolAddress, SymbolAddressNamespace};
 use rift_protocol::mcp_edges::EdgeWarning;
-use rift_protocol::mcp_symbol::SymbolCandidateReads;
+use rift_protocol::mcp_symbol::{SymbolCandidateReads, SymbolsRequest};
 use rift_protocol::occurrence::StoredOccurrence;
 use rift_protocol::read::{EdgeDerivation, EdgeKind, ReadWarning, SourceUnitSpan, SymbolKind};
 use rift_protocol::revision::Revision;
@@ -17,10 +18,55 @@ use rift_server::{CalleePackage, PackageCallee, ReadService};
 
 use super::super::super::super::{ResolvedWorkspace, RiftMcp};
 use super::super::exact::candidate_owner;
+use super::joined::{EngineTarget, EngineTargets, JoinedUses};
 use super::{
     AdjacencyWalk, candidate_pages, candidate_request, candidate_symbol, coverage_failure,
 };
-use crate::global::answers::{Known, StandardAnswers, StandardTarget};
+use crate::global::answers::{Known, StandardAnswers, StandardKey, StandardTarget};
+use crate::global::asks::{AskEnd, AskOutcome, RunningAsks, StandardAnswer};
+use crate::global::unnamed::{LibraryNames, Unnamed, UnnamedTargets};
+use crate::global::{FailureKind, GlobalState, RouteState, failure_state};
+
+/// How long a walk waits for the global index to name the targets its engine found.
+#[derive(Clone, Debug)]
+pub(super) enum IndexWait {
+    /// As long as the answer still waits for library names; installed sources then name the
+    /// targets.
+    Brief(Arc<LibraryNames>),
+    /// The brief wait ended before the index answered.
+    Cut,
+    /// Until the walk ends.
+    Whole,
+}
+
+impl IndexWait {
+    /// The wait of a walk in the running answer: brief in an answer about the project.
+    pub(super) fn of_running_answer() -> Self {
+        LibraryNames::current().map_or(Self::Whole, Self::Brief)
+    }
+
+    /// How `request` of `client` ends in this wait, which ends at `walk_end` at the latest.
+    /// `None` once a brief wait is over: that says nothing about the state of the index, so
+    /// it is not recorded, and nothing is asked when none of the wait is left.
+    async fn answer<T>(
+        &self,
+        client: &rift_cloud_client::GlobalClient,
+        operation: &str,
+        walk_end: tokio::time::Instant,
+        request: impl Future<Output = Result<T, RiftError>>,
+    ) -> Option<Result<T, RiftError>> {
+        let Self::Brief(names) = self else {
+            return Some(client.answer_by(walk_end, operation, request).await);
+        };
+        let wait = names.wait();
+        if wait.is_over() {
+            return None;
+        }
+        tokio::time::timeout_at(wait.end(walk_end), request)
+            .await
+            .ok()
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct NamedTarget {
@@ -92,19 +138,54 @@ impl AdjacencyWalk<'_> {
         };
         if !installed {
             let client = self.server.global.client(&self.configuration).await?;
-            let end = self.index_end();
+            let (wait, walk_end) = (self.index_wait.clone(), self.index_end());
             let request = Box::pin(self.name_published_targets(callees, kind, lookup_details));
-            match client.answer_by(end, "symbols", request).await {
-                Ok(named) => return Ok(named),
-                Err(error) if is_index_failure(&error) => self.continue_without_index(&error),
-                Err(error) => return Err(error),
+            match wait.answer(&client, "symbols", walk_end, request).await {
+                Some(Ok(named)) => return Ok(named),
+                Some(Err(error)) if is_index_failure(&error) => {
+                    self.continue_without_index(&error);
+                }
+                Some(Err(error)) => return Err(error),
+                None => self.cut_wait(),
             }
         }
-        self.capture_installed_targets(callees, kind).await
+        let named = self.capture_installed_targets(callees, kind).await?;
+        if !matches!(self.index_wait, IndexWait::Cut) || named.iter().all(Option::is_some) {
+            return Ok(named);
+        }
+        self.name_what_is_not_installed(callees, named, kind, lookup_details)
+            .await
     }
 
-    /// When the walk stops waiting for the global index, so installed sources still name the
-    /// targets before the read deadline.
+    /// Asks the global index, with the whole wait of the walk, for the `callees` that `named`
+    /// holds no target of. Without it an edge would be missing only because the brief wait
+    /// ended.
+    async fn name_what_is_not_installed(
+        &mut self,
+        callees: &[PackageCallee],
+        mut named: Vec<Option<NamedTarget>>,
+        kind: EdgeKind,
+        lookup_details: bool,
+    ) -> Result<Vec<Option<NamedTarget>>, RiftError> {
+        self.index_wait = IndexWait::Whole;
+        self.index_failed = false;
+        self.use_installed = None;
+        let (places, unnamed): (Vec<_>, Vec<_>) = callees
+            .iter()
+            .enumerate()
+            .filter(|(place, _)| named[*place].is_none())
+            .map(|(place, callee)| (place, callee.clone()))
+            .unzip();
+        let found =
+            Box::pin(self.name_package_targets_unreported(&unnamed, kind, lookup_details)).await?;
+        for (place, target) in places.into_iter().zip(found) {
+            named[place] = target;
+        }
+        Ok(named)
+    }
+
+    /// When the walk stops waiting for the global index at the latest, so installed sources
+    /// still name the targets before the read deadline.
     fn index_end(&self) -> tokio::time::Instant {
         self.deadline.graph_walk_end(self.resolved.capture_elapsed)
     }
@@ -128,27 +209,42 @@ impl AdjacencyWalk<'_> {
         }
         let answer = match self.server.global.client(&self.configuration).await {
             Ok(client) => {
-                client
-                    .answer_by(self.index_end(), "getStats", client.capabilities())
+                let request = client.capabilities();
+                self.index_wait
+                    .answer(&client, "getStats", self.index_end(), request)
                     .await
             }
-            Err(error) => Err(error),
+            Err(error) => Some(Err(error)),
         };
         match answer {
-            Ok(capabilities) => Some(capabilities),
-            Err(error) => {
+            Some(Ok(capabilities)) => Some(capabilities),
+            Some(Err(error)) => {
                 self.continue_without_index(&error);
+                None
+            }
+            None => {
+                self.cut_wait();
                 None
             }
         }
     }
 
+    /// Names the package targets of the rest of this walk from their installed sources,
+    /// because the brief wait of the answer is over.
+    fn cut_wait(&mut self) {
+        rift_tracing::debug!(
+            component = "edges",
+            "installed sources name the package targets: the global index had not answered"
+        );
+        self.index_wait = IndexWait::Cut;
+        self.index_failed = true;
+        self.use_installed = Some(true);
+    }
+
     /// Names the package targets of the rest of this walk from their installed sources, as
     /// with global access off, after a request to the global index failed with `error`.
     fn continue_without_index(&mut self, error: &RiftError) {
-        self.server
-            .global
-            .observe(crate::global::failure_state(error));
+        self.server.global.observe(failure_state(error));
         rift_tracing::warn!(
             component = "edges",
             %error,
@@ -406,41 +502,101 @@ pub(in crate::server::candidates) struct StandardTargets {
     accepted: BTreeMap<(SymbolAddress, Revision), StandardTarget>,
     /// The read deadline passed before every request was answered.
     deadline_passed: bool,
-    /// The state of the global index at the first request that failed.
-    failure: Option<crate::global::RouteState>,
+    /// The asked addresses without an accepted declaration, with the cause.
+    unnamed: UnnamedTargets,
     /// What kept standard library targets without a source, for the answer to say.
     library: Vec<EdgeWarning>,
+    /// The uses where a language engine found the symbol the project names.
+    joined: JoinedUses,
 }
 
 impl StandardTargets {
+    /// These targets, with the names of `records` joined to what `engine` found at their uses.
+    pub(in crate::server::candidates) fn joined_with<'record>(
+        mut self,
+        engine: &EngineTargets,
+        records: impl IntoIterator<Item = &'record StoredOccurrence>,
+        owners: &TargetOwners,
+        context: &rift_dependency::DependencyContext,
+    ) -> Self {
+        self.joined = JoinedUses::of(records, engine, owners, context);
+        self
+    }
+
     /// `record` with the accepted declaration as its target, resolved at the release the
     /// index answered; any other record unchanged.
     pub(super) fn apply<'record>(
         &self,
         record: &'record StoredOccurrence,
     ) -> Cow<'record, StoredOccurrence> {
-        let Some(target) = self.accepted(record) else {
-            return Cow::Borrowed(record);
-        };
-        let mut named = record.clone();
-        Self::name(&mut named, target);
-        Cow::Owned(named)
+        let is_named = self.accepted(record).is_some() || self.found_for(record).is_some();
+        if is_named {
+            Cow::Owned(self.apply_owned(record.clone()))
+        } else {
+            Cow::Borrowed(record)
+        }
     }
 
-    /// `record` with the accepted declaration as its target, in place.
+    /// `record` with the accepted declaration as its target, in place. Where a language
+    /// engine found another declaration for the name, the record has that one.
     pub(in crate::server::candidates) fn apply_owned(
         &self,
         mut record: StoredOccurrence,
     ) -> StoredOccurrence {
-        if let Some(target) = self.accepted(&record) {
+        let found = self.found_for(&record);
+        let accepted = self
+            .accepted(&record)
+            .filter(|target| found.is_none_or(|found| found.symbol == target.id));
+        if let Some(target) = accepted {
             Self::name(&mut record, target);
+        } else if let Some(found) = found
+            && let Ok(candidate) = rift_provider::release_candidate(&found.symbol)
+        {
+            record.target.candidate = candidate;
+            record.target.symbol = found.symbol.clone();
+            record.target.revision = Some(found.revision.clone());
+            record.derivation = EdgeDerivation::Resolution;
         }
         record
     }
 
-    /// Whether no declaration was accepted, so that every record keeps its target.
-    pub(in crate::server::candidates) fn names_none(&self) -> bool {
-        self.accepted.is_empty()
+    /// What a language engine found for the name `record` has by syntax alone.
+    fn found_for(&self, record: &StoredOccurrence) -> Option<&EngineTarget> {
+        is_name_only(record)
+            .then(|| self.joined.declaration_of(&record.target.candidate.owner))
+            .flatten()
+    }
+
+    /// `record` under the name the project writes at its use, when a language engine found
+    /// the same symbol there; any other record unchanged.
+    pub(in crate::server::candidates) fn write_as_project(
+        &self,
+        mut record: StoredOccurrence,
+    ) -> StoredOccurrence {
+        self.joined.write_as_project(&mut record);
+        record
+    }
+
+    /// Whether [`Self::write_as_project`] leaves every record unchanged.
+    pub(in crate::server::candidates) fn joins_none(&self) -> bool {
+        self.joined.is_empty()
+    }
+
+    /// The declaration to show for the library name `written`, with its place in a release
+    /// when the index accepted that declaration.
+    pub(in crate::server::candidates) fn shown_for(
+        &self,
+        written: &SymbolAddress,
+    ) -> Option<(SymbolAddress, Option<ReleasePlace>)> {
+        let accepted = self.declaration_of(written);
+        let symbol = match self.joined.declaration_of(written) {
+            Some(found) => &found.symbol,
+            None => &accepted?.id,
+        };
+        let place = accepted
+            .filter(|target| &target.id == symbol)
+            .and_then(StandardTarget::place);
+        Some((symbol.clone(), place))
     }
 
     /// Where the accepted declaration that defines `symbol` is, when one was accepted.
@@ -448,15 +604,16 @@ impl StandardTargets {
         &self,
         symbol: &SymbolAddress,
     ) -> Option<ReleasePlace> {
-        let target = self.accepted.values().find(|target| &target.id == symbol)?;
-        let rift_protocol::identity::SourceTarget::Path(path) = target.source.target() else {
-            return None;
-        };
-        Some(ReleasePlace {
-            path: path.clone(),
-            line: target.line,
-            release: target.revision.release_name()?,
-        })
+        self.accepted
+            .values()
+            .find(|target| &target.id == symbol)?
+            .place()
+    }
+
+    /// The accepted declaration that `asked` names.
+    fn declaration_of(&self, asked: &SymbolAddress) -> Option<&StandardTarget> {
+        let release = self.releases.get(asked)?;
+        self.accepted.get(&(asked.clone(), release.clone()))
     }
 
     /// The address of the accepted declaration that defines `asked`, such as the one in
@@ -465,10 +622,7 @@ impl StandardTargets {
         &self,
         asked: &SymbolAddress,
     ) -> Option<&SymbolAddress> {
-        let release = self.releases.get(asked)?;
-        self.accepted
-            .get(&(asked.clone(), release.clone()))
-            .map(|target| &target.id)
+        self.declaration_of(asked).map(|target| &target.id)
     }
 
     fn accepted(&self, record: &StoredOccurrence) -> Option<&StandardTarget> {
@@ -485,7 +639,7 @@ impl StandardTargets {
         {
             return None;
         }
-        self.accepted.get(&(asked.clone(), release.clone()))
+        self.declaration_of(asked)
     }
 
     fn name(record: &mut StoredOccurrence, target: &StandardTarget) {
@@ -512,24 +666,61 @@ impl StandardTargets {
         self.library.clone()
     }
 
-    /// The failure the first request ended in.
-    fn fail(&mut self, state: crate::global::RouteState) {
-        self.failure.get_or_insert(state);
+    /// Goes without the names of `addresses` because of `cause`.
+    fn leave(&mut self, addresses: impl IntoIterator<Item = SymbolAddress>, cause: Unnamed) {
+        self.unnamed
+            .extend(addresses.into_iter().map(|address| (address, cause)));
     }
 
-    /// Ends the read at its deadline with `asked` addresses unanswered.
-    fn fail_at_deadline(&mut self, asked: usize) {
-        self.deadline_passed = true;
-        self.fail(crate::global::RouteState::Unavailable {
-            kind: crate::global::FailureKind::Api,
-            class: rift_protocol::read::GlobalFailureClass::Timeout,
-        });
+    /// Ends the read at its deadline with `addresses` unanswered.
+    fn leave_at_deadline(&mut self, addresses: BTreeSet<SymbolAddress>) {
         rift_tracing::debug!(
             component = "edges",
-            asked,
+            asked = addresses.len(),
             accepted = 0_usize,
             "standard library request passed the read deadline"
         );
+        self.deadline_passed = true;
+        let timed_out = RouteState::Unavailable {
+            kind: FailureKind::Api,
+            class: rift_protocol::read::GlobalFailureClass::Timeout,
+        };
+        self.leave(addresses, Unnamed::Failed(timed_out));
+    }
+
+    /// Takes from `addresses` those the running answer already goes without, so its reads show
+    /// one symbol in one way.
+    fn leave_out_again(&mut self, names: &LibraryNames, addresses: &mut BTreeSet<SymbolAddress>) {
+        addresses.retain(|address| {
+            let left_out = names.left_out(address);
+            if let Some(cause) = left_out {
+                self.unnamed.insert(address.clone(), cause);
+            }
+            left_out.is_none()
+        });
+    }
+
+    /// Takes the declarations of `answer` for the addresses `asked` at `release`. An answer of
+    /// another publication than the earlier ones names nothing.
+    fn accept(
+        &mut self,
+        (asked, release): (&BTreeSet<SymbolAddress>, &Revision),
+        answer: &StandardAnswer,
+        publication: &mut rift_protocol::context::PublicationAgreement,
+    ) {
+        if publication.observe(&answer.evidence).is_ok() {
+            self.extend(asked, release, answer.accepted.clone());
+        }
+        let undeclared = asked
+            .iter()
+            .filter(|address| {
+                !self
+                    .accepted
+                    .contains_key(&((*address).clone(), release.clone()))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.leave(undeclared, Unnamed::Undeclared);
     }
 
     fn extend(
@@ -552,10 +743,23 @@ impl StandardTargets {
 
 /// Whether the analyzer named `record`'s target by syntax alone: a use of a kind the global
 /// index answers, with no declaration of the target.
-fn is_name_only(record: &StoredOccurrence) -> bool {
-    record.derivation == EdgeDerivation::Syntax
-        && record.target.source.is_none()
-        && record.kinds.iter().any(|kind| {
+pub(super) fn is_name_only(record: &StoredOccurrence) -> bool {
+    names_by_syntax(
+        record.derivation,
+        record.target.source.as_ref(),
+        &record.kinds,
+    )
+}
+
+/// [`is_name_only`] for a use given by its `derivation`, its target `source` and its `kinds`.
+pub(in crate::server::candidates) fn names_by_syntax(
+    derivation: EdgeDerivation,
+    source: Option<&rift_protocol::identity::SourceAddress>,
+    kinds: &[EdgeKind],
+) -> bool {
+    derivation == EdgeDerivation::Syntax
+        && source.is_none()
+        && kinds.iter().any(|kind| {
             matches!(
                 kind,
                 EdgeKind::Calls | EdgeKind::HasType | EdgeKind::References
@@ -646,8 +850,7 @@ fn is_library(owners: &TargetOwners, address: &SymbolAddress) -> bool {
 
 /// The warning for `targets` standard library targets without a source, when the global index
 /// is off or ended in `state`.
-fn library_warning(state: crate::global::RouteState, targets: u64) -> Option<EdgeWarning> {
-    use crate::global::{FailureKind, RouteState};
+fn library_warning(state: RouteState, targets: u64) -> Option<EdgeWarning> {
     if targets == 0 {
         return None;
     }
@@ -669,6 +872,31 @@ fn library_warning(state: crate::global::RouteState, targets: u64) -> Option<Edg
             },
         }),
     }
+}
+
+/// The warnings for the targets among `unnamed`: one for each state a request for standard
+/// library targets failed in, and one for all library targets the global index had not
+/// answered.
+fn library_warnings(unnamed: &UnnamedTargets, owners: &TargetOwners) -> Vec<EdgeWarning> {
+    let mut failed = Vec::<(RouteState, u64)>::new();
+    let mut pending = 0_u64;
+    for (address, cause) in unnamed {
+        match cause {
+            Unnamed::Undeclared => {}
+            Unnamed::Pending => pending += 1,
+            Unnamed::Failed(_) if !is_library(owners, address) => {}
+            Unnamed::Failed(state) => match failed.iter_mut().find(|(held, _)| held == state) {
+                Some((_, targets)) => *targets += 1,
+                None => failed.push((*state, 1)),
+            },
+        }
+    }
+    let pending = (pending > 0).then_some(EdgeWarning::GlobalAnswerPending { targets: pending });
+    failed
+        .into_iter()
+        .filter_map(|(state, targets)| library_warning(state, targets))
+        .chain(pending)
+        .collect()
 }
 
 /// `addresses` by what the server holds for them. An address the index gave no accepted answer
@@ -763,6 +991,20 @@ pub(in crate::server) struct ReleasePlace {
     pub(in crate::server) release: String,
 }
 
+impl StandardTarget {
+    /// Where the declaration is; none when it is in no file.
+    pub(in crate::server::candidates) fn place(&self) -> Option<ReleasePlace> {
+        let rift_protocol::identity::SourceTarget::Path(path) = self.source.target() else {
+            return None;
+        };
+        Some(ReleasePlace {
+            path: path.clone(),
+            line: self.line,
+            release: self.revision.release_name()?,
+        })
+    }
+}
+
 impl RiftMcp {
     /// The places the server holds for `sources`, the declarations the global index named
     /// for earlier reads; a source it holds nothing for has no entry.
@@ -777,20 +1019,7 @@ impl RiftMcp {
             answers
                 .accepted_values()
                 .filter(|target| sources.contains(&target.source))
-                .filter_map(|target| {
-                    let rift_protocol::identity::SourceTarget::Path(path) = target.source.target()
-                    else {
-                        return None;
-                    };
-                    Some((
-                        target.source.clone(),
-                        ReleasePlace {
-                            path: path.clone(),
-                            line: target.line,
-                            release: target.revision.release_name()?,
-                        },
-                    ))
-                })
+                .filter_map(|target| Some((target.source.clone(), target.place()?)))
                 .collect()
         })
     }
@@ -856,7 +1085,7 @@ impl RiftMcp {
             let targets = u64::try_from(library_targets(records.iter().copied(), owners).len())
                 .unwrap_or(u64::MAX);
             return StandardTargets {
-                library: library_warning(crate::global::RouteState::Disabled, targets)
+                library: library_warning(RouteState::Disabled, targets)
                     .into_iter()
                     .collect(),
                 ..StandardTargets::default()
@@ -872,77 +1101,16 @@ impl RiftMcp {
                 deadline,
             )
             .await;
-        if let Some(state) = named.failure {
-            let context = resolved.published.reads.dependency_context();
-            let registries = &resolved
-                .published
-                .configuration
-                .global_configuration()
-                .registries;
-            let unnamed = name_only_groups(records.iter().copied(), owners, context, registries)
-                .into_values()
-                .flatten()
-                .filter(|address| is_library(owners, address))
-                .filter(|address| !named.accepted.keys().any(|(asked, _)| asked == address))
-                .collect::<BTreeSet<_>>();
-            let targets = u64::try_from(unnamed.len()).unwrap_or(u64::MAX);
-            named.library = library_warning(state, targets).into_iter().collect();
-        }
+        named.library = library_warnings(&named.unnamed, owners);
         named
     }
 
-    /// Keeps the accepted answers for the server's life, and that the index gave none for the
-    /// other addresses of `asked`, until `failure_ttl` passes.
-    pub(in crate::server::candidates) fn remember_standard_answers(
-        &self,
-        generation: u64,
-        (release, registry): &AskedRelease,
-        asked: &BTreeSet<SymbolAddress>,
-        accepted: &[StandardTarget],
-        failure_ttl: std::time::Duration,
-    ) {
-        self.global.with_standard_answers(|answers| {
-            let now = tokio::time::Instant::now();
-            for target in accepted {
-                answers.accept(
-                    generation,
-                    (target.asked.clone(), release.clone(), registry.clone()),
-                    target.clone(),
-                );
-            }
-            for address in asked {
-                if !accepted.iter().any(|target| &target.asked == address) {
-                    answers.miss(
-                        generation,
-                        (address.clone(), release.clone(), registry.clone()),
-                        now,
-                        failure_ttl,
-                    );
-                }
-            }
-        });
-    }
-
-    /// The global client, taken before any cached answer is read: a replaced endpoint or
-    /// credential forgets its answers first. A refusal leaves `named` failed.
-    async fn settled_client(
-        &self,
-        configuration: &rift_protocol::configuration::GlobalConfiguration,
-        named: &mut StandardTargets,
-    ) -> Option<(rift_cloud_client::GlobalClient, u64)> {
-        match self.global.client_generation(configuration).await {
-            Ok(slot) => Some(slot),
-            Err(error) => {
-                rift_tracing::debug!(component = "edges", %error, "standard library targets stay unnamed");
-                named.fail(crate::global::failure_state(&error));
-                None
-            }
-        }
-    }
-
     /// Asks the global index for the declarations of targets that analysis named by syntax
-    /// alone. Answers the server already holds are not asked again. A request that fails or
-    /// does not finish by `deadline` leaves its targets unnamed.
+    /// alone. Answers the server already holds are not asked again.
+    ///
+    /// In an answer about the project the requests go on after it, and it waits for them as
+    /// [`LibraryNames`] says. Any other read ends its requests at `deadline`. A target whose
+    /// request fails or does not finish in time stays unnamed.
     pub(super) async fn name_standard_targets<'record>(
         &self,
         resolved: &ResolvedWorkspace,
@@ -957,90 +1125,325 @@ impl RiftMcp {
         if !configuration.enabled {
             return named;
         }
-        let groups = name_only_groups(records, owners, context, &configuration.registries);
-        if groups.is_empty() {
-            return named;
+        let mut groups = name_only_groups(records, owners, context, &configuration.registries);
+        let library = LibraryNames::current();
+        if let Some(library) = &library {
+            for addresses in groups.values_mut() {
+                named.leave_out_again(library, addresses);
+            }
+            groups.retain(|_, addresses| !addresses.is_empty());
         }
-        let failure_ttl =
-            std::time::Duration::from_millis(configuration.failure_ttl.milliseconds());
-        let Some((slot, generation)) = self.settled_client(&configuration, &mut named).await else {
-            return named;
+        if !groups.is_empty()
+            && let Some((asker, batches)) = self
+                .open_standard_batches(&configuration, context, groups, &mut named)
+                .await
+        {
+            match &library {
+                Some(library) => {
+                    let wait = library.wait();
+                    self.name_beside_answer(
+                        &asker,
+                        batches,
+                        (wait.end(deadline), deadline),
+                        publication,
+                        &mut named,
+                    )
+                    .await;
+                }
+                None => {
+                    self.name_by_deadline(&asker, batches, deadline, publication, &mut named)
+                        .await;
+                }
+            }
+        }
+        if let Some(library) = library {
+            library.leave_out(&named.unnamed);
+        }
+        named
+    }
+
+    /// The requests for the addresses of `groups` the server holds no answer for, with the
+    /// client that sends them; held answers go to `named`. `None` when nothing is to be asked
+    /// or no client can ask.
+    async fn open_standard_batches(
+        &self,
+        configuration: &rift_protocol::configuration::GlobalConfiguration,
+        context: &rift_dependency::DependencyContext,
+        groups: BTreeMap<AskedRelease, BTreeSet<SymbolAddress>>,
+        named: &mut StandardTargets,
+    ) -> Option<(StandardAsker, Vec<StandardBatch>)> {
+        // The client comes before any held answer: a replaced endpoint or credential forgets
+        // its answers first.
+        let (slot, generation) = match self.global.client_generation(configuration).await {
+            Ok(slot) => slot,
+            Err(error) => {
+                rift_tracing::debug!(component = "edges", %error, "standard library targets stay unnamed");
+                let cause = Unnamed::Failed(failure_state(&error));
+                named.leave(groups.into_values().flatten(), cause);
+                return None;
+            }
         };
-        let mut client = None;
+        let mut batches = Vec::new();
         for (asked_release, addresses) in groups {
-            let release = asked_release.0.clone();
             let known = self.global.with_standard_answers(|answers| {
-                split_known(answers, generation, &asked_release, addresses)
+                split_known(answers, generation, &asked_release, addresses.clone())
             });
             let held = known
                 .accepted
                 .iter()
                 .map(|target| target.asked.clone())
                 .collect::<BTreeSet<_>>();
-            named.extend(&held, &release, known.accepted);
-            for batch in known.asked.chunks(SYMBOL_FQDNS_MAX) {
-                if client.is_none() {
-                    match crate::global::served_client(&slot, context, &configuration.registries) {
-                        Ok(built) => client = Some(built),
-                        Err(error) => {
-                            rift_tracing::debug!(component = "edges", %error, "standard library targets stay unnamed");
-                            named.fail(crate::global::failure_state(&error));
-                            return named;
-                        }
-                    }
-                }
-                let Some(client) = client.as_ref() else {
-                    return named;
-                };
-                let Ok(fqdn) = SymbolFqdns::new(batch.to_vec()) else {
-                    continue;
-                };
-                let request = rift_protocol::mcp_symbol::SymbolsRequest {
-                    fqdn,
-                    ..candidate_request(&batch[0], &release, None)
-                };
-                let answer = match client
-                    .answer_by(deadline, "symbols", client.symbols_with_evidence(&request))
-                    .await
-                {
-                    Ok(answer) => {
-                        self.global.observe(crate::global::RouteState::Available);
-                        answer
-                    }
-                    Err(error) => {
-                        let state = crate::global::failure_state(&error);
-                        self.global.observe(state);
-                        if tokio::time::Instant::now() >= deadline {
-                            named.fail_at_deadline(batch.len());
-                            return named;
-                        }
-                        named.fail(state);
-                        rift_tracing::debug!(component = "edges", %error, "standard library request failed");
-                        continue;
-                    }
-                };
-                if publication.observe(&answer.evidence).is_err() {
-                    continue;
-                }
-                let asked = batch.iter().cloned().collect::<BTreeSet<_>>();
-                let accepted = accepted_targets(answer.value, &asked, &asked_release);
-                rift_tracing::debug!(
-                    component = "edges",
-                    asked = asked.len(),
-                    accepted = accepted.len(),
-                    "standard library targets"
-                );
-                self.remember_standard_answers(
+            let undeclared = addresses
+                .into_iter()
+                .filter(|address| !held.contains(address) && !known.asked.contains(address));
+            named.leave(undeclared, Unnamed::Undeclared);
+            named.extend(&held, &asked_release.0, known.accepted);
+            batches.extend(
+                known
+                    .asked
+                    .chunks(SYMBOL_FQDNS_MAX)
+                    .filter_map(|addresses| StandardBatch::of(&asked_release, addresses)),
+            );
+        }
+        if batches.is_empty() {
+            return None;
+        }
+        match crate::global::served_client(&slot, context, &configuration.registries) {
+            Ok(client) => {
+                let failure_ttl = Duration::from_millis(configuration.failure_ttl.milliseconds());
+                let asker = StandardAsker {
+                    client,
                     generation,
-                    &asked_release,
-                    &asked,
-                    &accepted,
                     failure_ttl,
-                );
-                named.extend(&asked, &release, accepted);
+                };
+                Some((asker, batches))
+            }
+            Err(error) => {
+                rift_tracing::debug!(component = "edges", %error, "standard library targets stay unnamed");
+                let cause = Unnamed::Failed(failure_state(&error));
+                named.leave(batches.into_iter().flat_map(|batch| batch.asked), cause);
+                None
             }
         }
-        named
+    }
+
+    /// Sends `batches` one after the other until `deadline`, which ends the running one.
+    async fn name_by_deadline(
+        &self,
+        asker: &StandardAsker,
+        batches: Vec<StandardBatch>,
+        deadline: tokio::time::Instant,
+        publication: &mut rift_protocol::context::PublicationAgreement,
+        named: &mut StandardTargets,
+    ) {
+        let mut batches = batches.into_iter();
+        while let Some(batch) = batches.next() {
+            let request = batch.ask(&asker.client);
+            let answered = asker.client.answer_by(deadline, "symbols", request).await;
+            match asker.settle(&self.global, &batch, answered) {
+                AskEnd::Answered(answer) => {
+                    named.accept((&batch.asked, &batch.asked_release.0), &answer, publication);
+                }
+                AskEnd::Failed(_) if tokio::time::Instant::now() >= deadline => {
+                    let mut unanswered = batch.asked;
+                    unanswered.extend(batches.flat_map(|batch| batch.asked));
+                    named.leave_at_deadline(unanswered);
+                    return;
+                }
+                AskEnd::Failed(state) => named.leave(batch.asked, Unnamed::Failed(state)),
+            }
+        }
+    }
+
+    /// Sends `batches` in requests that go on after the answer, and takes what they return
+    /// until `wait_end`. A name another answer already asks for joins that request.
+    async fn name_beside_answer(
+        &self,
+        asker: &StandardAsker,
+        batches: Vec<StandardBatch>,
+        (wait_end, deadline): (tokio::time::Instant, tokio::time::Instant),
+        publication: &mut rift_protocol::context::PublicationAgreement,
+        named: &mut StandardTargets,
+    ) {
+        let waits = self.global.with_running_asks(|asks| {
+            asks.forget_ended();
+            batches
+                .into_iter()
+                .flat_map(|batch| self.standard_waits(asks, asker, batch))
+                .collect::<Vec<_>>()
+        });
+        for wait in waits {
+            match wait.outcome.ended_by(wait_end).await {
+                Some(AskEnd::Answered(answer)) => {
+                    named.accept((&wait.asked, &wait.release), &answer, publication);
+                }
+                Some(AskEnd::Failed(state)) => named.leave(wait.asked, Unnamed::Failed(state)),
+                None => {
+                    named.deadline_passed |= tokio::time::Instant::now() >= deadline;
+                    named.leave(wait.asked, Unnamed::Pending);
+                }
+            }
+        }
+    }
+
+    /// The requests that answer `batch`: the open ones of its names, and a new one for the
+    /// rest.
+    fn standard_waits(
+        &self,
+        asks: &mut RunningAsks,
+        asker: &StandardAsker,
+        batch: StandardBatch,
+    ) -> Vec<StandardWait> {
+        let release = batch.asked_release.0.clone();
+        let mut waits = Vec::new();
+        let mut unasked = Vec::new();
+        for address in batch.asked {
+            let key = standard_key(&batch.asked_release, &address);
+            if let Some(outcome) = asks.outcome_of(asker.generation, &key) {
+                waits.push(StandardWait {
+                    asked: BTreeSet::from([address]),
+                    release: release.clone(),
+                    outcome: OpenAsk(Some(outcome)),
+                });
+            } else {
+                unasked.push(address);
+            }
+        }
+        if let Some(batch) = StandardBatch::of(&batch.asked_release, &unasked) {
+            let requested = batch.asked.clone();
+            let keys = unasked
+                .iter()
+                .map(|address| standard_key(&batch.asked_release, address))
+                .collect::<Vec<_>>();
+            let global = Arc::downgrade(&self.global);
+            let ask = asker.clone().ask_beside_answer(global, batch);
+            waits.push(StandardWait {
+                asked: requested,
+                release,
+                outcome: OpenAsk(asks.start(asker.generation, keys, ask)),
+            });
+        }
+        waits
+    }
+}
+
+/// What the server's memory of the global index keeps the answer for `address` under.
+fn standard_key((release, registry): &AskedRelease, address: &SymbolAddress) -> StandardKey {
+    (address.clone(), release.clone(), registry.clone())
+}
+
+/// One request for declarations: at most [`SYMBOL_FQDNS_MAX`] addresses at one release.
+struct StandardBatch {
+    asked_release: AskedRelease,
+    asked: BTreeSet<SymbolAddress>,
+    request: SymbolsRequest,
+}
+
+impl StandardBatch {
+    /// The request for `addresses`; `None` for a list one request cannot name.
+    fn of(asked_release: &AskedRelease, addresses: &[SymbolAddress]) -> Option<Self> {
+        let fqdn = SymbolFqdns::new(addresses.to_vec()).ok()?;
+        Some(Self {
+            asked_release: asked_release.clone(),
+            asked: addresses.iter().cloned().collect(),
+            request: SymbolsRequest {
+                fqdn,
+                ..candidate_request(addresses.first()?, &asked_release.0, None)
+            },
+        })
+    }
+
+    /// Sends the request through `client` and keeps the declarations the answer establishes.
+    async fn ask(
+        &self,
+        client: &rift_cloud_client::GlobalClient,
+    ) -> Result<StandardAnswer, RiftError> {
+        let answer = client.symbols_with_evidence(&self.request).await?;
+        Ok(StandardAnswer {
+            evidence: answer.evidence,
+            accepted: accepted_targets(answer.value, &self.asked, &self.asked_release),
+        })
+    }
+}
+
+/// The client that asks for library names, and how long the server remembers a name the index
+/// does not give.
+#[derive(Clone)]
+struct StandardAsker {
+    client: rift_cloud_client::GlobalClient,
+    /// The generation of the client: an answer to a replaced one is not kept.
+    generation: u64,
+    failure_ttl: Duration,
+}
+
+impl StandardAsker {
+    /// Records how the request for `batch` ended, and keeps its answer for later reads.
+    fn settle(
+        &self,
+        global: &GlobalState,
+        batch: &StandardBatch,
+        answered: Result<StandardAnswer, RiftError>,
+    ) -> AskEnd {
+        let state = answered
+            .as_ref()
+            .map_or_else(failure_state, |_| RouteState::Available);
+        // The end of a request to a replaced endpoint says nothing about the current one.
+        if global.with_standard_answers(|answers| answers.is_current(self.generation)) {
+            global.observe(state);
+        }
+        match answered {
+            Ok(answer) => {
+                rift_tracing::debug!(
+                    component = "edges",
+                    asked = batch.asked.len(),
+                    accepted = answer.accepted.len(),
+                    "standard library targets"
+                );
+                global.remember_standard_answers(
+                    self.generation,
+                    &batch.asked_release,
+                    &batch.asked,
+                    &answer.accepted,
+                    self.failure_ttl,
+                );
+                AskEnd::Answered(Arc::new(answer))
+            }
+            Err(error) => {
+                rift_tracing::debug!(component = "edges", %error, "standard library request failed");
+                AskEnd::Failed(state)
+            }
+        }
+    }
+
+    /// Asks for `batch` within the limits of the client alone. `None` when the server ended
+    /// meanwhile.
+    async fn ask_beside_answer(
+        self,
+        global: Weak<GlobalState>,
+        batch: StandardBatch,
+    ) -> Option<AskEnd> {
+        let answered = batch.ask(&self.client).await;
+        let global = global.upgrade()?;
+        Some(self.settle(&global, &batch, answered))
+    }
+}
+
+/// The addresses an answer waits for, with the request that asks for them.
+struct StandardWait {
+    asked: BTreeSet<SymbolAddress>,
+    release: Revision,
+    outcome: OpenAsk,
+}
+
+/// An open request; none when too many were open to start it.
+struct OpenAsk(Option<AskOutcome>);
+
+impl OpenAsk {
+    /// How the request ended, when it does so by `end`.
+    async fn ended_by(self, end: tokio::time::Instant) -> Option<AskEnd> {
+        let mut outcome = self.0?;
+        let ended = tokio::time::timeout_at(end, outcome.wait_for(Option::is_some)).await;
+        ended.ok()?.ok()?.clone()
     }
 }
 
@@ -1051,6 +1454,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::global::unnamed::LIBRARY_NAMES_WAIT;
 
     const RELEASE: &str = "pkg:stdlib/rust@1.98.1";
     const READ_TO_STRING: &str = "rift://symbol/rust/std/fs#read_to_string";
@@ -1292,6 +1696,41 @@ mod tests {
         assert_eq!(named.definition_of(&address(READ_TO_STRING)), None);
     }
 
+    /// The address shown for a name is the one the engine found, whatever the index answers;
+    /// the index adds the place of the same declaration.
+    #[test]
+    fn a_joined_name_shows_the_declaration_the_engine_found() {
+        let release = Revision::parse(RELEASE).expect("release");
+        let core = "rift://symbol/rust/core/fs#read_to_string";
+        let mut engine = record(core, Some(RELEASE), "resolution");
+        engine.provider = rift_protocol::read::EdgeProvider::Engine;
+        let records = [std_record(READ_TO_STRING), engine];
+        let asked = BTreeSet::from([address(READ_TO_STRING)]);
+        for (defined, has_place) in [
+            (None, false),
+            (Some(core), true),
+            (Some(READ_TO_STRING), false),
+        ] {
+            let mut named = StandardTargets::default();
+            if let Some(defined) = defined {
+                let mut reads = answer(RELEASE, &[(READ_TO_STRING, 1)]);
+                reads.symbols[0].candidates[0].symbol.fqdn = address(defined);
+                let accepted = accepted_targets(reads, &asked, &(release.clone(), None));
+                named.extend(&asked, &release, accepted);
+            }
+            let named = named.joined_with(
+                &EngineTargets::of_records(&records),
+                &records,
+                &owners(&records),
+                &exact(),
+            );
+            let (symbol, place) = named.shown_for(&address(READ_TO_STRING)).expect("joined");
+            assert_eq!(symbol.as_str(), core, "{defined:?}");
+            assert_eq!(place.is_some(), has_place, "{defined:?}");
+            assert_eq!(named.apply(&records[0]).target.symbol, address(core));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_address_without_an_accepted_answer_is_asked_again_after_the_failure_lifetime() {
         let release = Revision::parse(RELEASE).expect("release");
@@ -1308,6 +1747,152 @@ mod tests {
         tokio::time::advance(ttl).await;
         let known = split_known(&mut answers, generation, &at, asked);
         assert_eq!(known.asked, [address(READ_TO_STRING)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_stops_waiting_for_an_open_request_after_the_brief_wait() {
+        let begun = tokio::time::Instant::now();
+        let deadline = begun + Duration::from_secs(10);
+        let (ended, outcome) = tokio::sync::watch::channel(None);
+        let names = LibraryNames::brief();
+        for _read in 0..3 {
+            let open = OpenAsk(Some(outcome.clone()));
+            let wait = names.wait();
+            assert!(open.ended_by(wait.end(deadline)).await.is_none());
+            assert_eq!(begun.elapsed(), LIBRARY_NAMES_WAIT);
+        }
+        ended.send_replace(Some(AskEnd::Failed(RouteState::Disabled)));
+        let open = OpenAsk(Some(outcome));
+        let wait = names.wait();
+        assert!(matches!(
+            open.ended_by(wait.end(deadline)).await,
+            Some(AskEnd::Failed(RouteState::Disabled))
+        ));
+        assert_eq!(begun.elapsed(), LIBRARY_NAMES_WAIT);
+    }
+
+    /// Walks of one answer share its wait, and one that finds nothing left asks nothing.
+    #[tokio::test(start_paused = true)]
+    async fn the_walks_of_one_answer_wait_for_engine_targets_once() {
+        let configuration = rift_protocol::configuration::GlobalConfiguration::default();
+        let config = rift_cloud_client::Config::try_from(&configuration).expect("config");
+        let client = rift_cloud_client::GlobalClient::new(config).expect("client");
+        assert!(
+            matches!(IndexWait::of_running_answer(), IndexWait::Whole),
+            "no answer about the project runs"
+        );
+        let begun = tokio::time::Instant::now();
+        let walk_end = begun + Duration::from_secs(10);
+        let asked = std::cell::Cell::new(0);
+        let answer = async {
+            for _walk in 0..7 {
+                let request = async {
+                    asked.set(asked.get() + 1);
+                    std::future::pending::<Result<(), RiftError>>().await
+                };
+                let wait = IndexWait::of_running_answer();
+                let ended = wait.answer(&client, "getStats", walk_end, request).await;
+                assert!(ended.is_none());
+            }
+        };
+        LibraryNames::brief().shared_by(answer).await;
+        assert_eq!(asked.get(), 1);
+        assert_eq!(begun.elapsed(), LIBRARY_NAMES_WAIT);
+    }
+
+    /// A request to a replaced endpoint ends with its client, and an end that still arrives
+    /// changes neither the recorded state of the service nor the held answers.
+    #[tokio::test]
+    async fn an_answer_to_a_replaced_client_changes_nothing() {
+        let global = GlobalState::default();
+        let configuration = |host: &str| rift_protocol::configuration::GlobalConfiguration {
+            endpoint: format!("https://{host}.example.test/rift/rest"),
+            ..rift_protocol::configuration::GlobalConfiguration::default()
+        };
+        let first = configuration("one");
+        let (client, generation) = global.client_generation(&first).await.expect("client");
+        let asked_release = (Revision::parse(RELEASE).expect("release"), None);
+        let key = standard_key(&asked_release, &address(READ_TO_STRING));
+        let mut open = global
+            .with_running_asks(|asks| asks.start(generation, [key.clone()], std::future::pending()))
+            .expect("started");
+
+        let second = configuration("two");
+        let (_, current) = global.client_generation(&second).await.expect("client");
+        let ended = open.wait_for(Option::is_some);
+        let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+        assert!(
+            matches!(ended, Ok(Err(_))),
+            "the request ends with its client"
+        );
+
+        let batch = StandardBatch::of(&asked_release, &[address(READ_TO_STRING)]).expect("batch");
+        let asker = StandardAsker {
+            client,
+            generation,
+            failure_ttl: Duration::from_mins(1),
+        };
+        let accepted = StandardAnswer {
+            evidence: rift_protocol::context::PublicationEvidence::new("analyzer", "corpus")
+                .expect("evidence"),
+            accepted: accepted_targets(
+                answer(RELEASE, &[(READ_TO_STRING, 1)]),
+                &batch.asked,
+                &asked_release,
+            ),
+        };
+        let refused = rift_error::errors::server::read_unavailable()
+            .operation("symbols")
+            .detail("the endpoint is gone")
+            .error();
+        let (recorder, mut drain) = rift_tracing::ScopedRecorder::builder()
+            .install()
+            .expect("the default filter parses");
+        asker.settle(&global, &batch, Ok(accepted));
+        asker.settle(&global, &batch, Err(refused));
+        drop(recorder);
+        let states = drain
+            .queued_records()
+            .into_iter()
+            .filter(|record| record.operation() == "global.state")
+            .count();
+        assert_eq!(states, 0, "the state of the current service is unknown");
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            global.with_standard_answers(|answers| answers.known(current, &key, now)),
+            Known::Unknown
+        );
+    }
+
+    #[test]
+    fn a_warning_counts_the_library_targets_of_its_own_cause() {
+        let timed_out = RouteState::Unavailable {
+            kind: FailureKind::Api,
+            class: rift_protocol::read::GlobalFailureClass::Timeout,
+        };
+        let library = |name: &str| address(&format!("rift://symbol/rust/std/fs#{name}"));
+        let package = |name: &str| address(&format!("rift://symbol/rust/serde#{name}"));
+        let unnamed = UnnamedTargets::from([
+            (library("copy"), Unnamed::Failed(timed_out)),
+            (library("read"), Unnamed::Pending),
+            (library("write"), Unnamed::Pending),
+            (library("rename"), Unnamed::Undeclared),
+            (package("from_str"), Unnamed::Pending),
+            (package("to_string"), Unnamed::Failed(timed_out)),
+        ]);
+        let owners = ["copy", "read", "write", "rename"]
+            .map(|name| (library(name), runtime()))
+            .into();
+        assert_eq!(
+            library_warnings(&unnamed, &owners),
+            [
+                EdgeWarning::GlobalApiUnavailable {
+                    targets: 1,
+                    failure_class: rift_protocol::read::GlobalFailureClass::Timeout,
+                },
+                EdgeWarning::GlobalAnswerPending { targets: 3 },
+            ]
+        );
     }
 
     #[test]

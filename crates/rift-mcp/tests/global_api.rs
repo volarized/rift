@@ -87,6 +87,9 @@ pub(crate) const GREETING: (&str, &str, &str) = ("pypi", "greeting", "1.0.0");
 pub(crate) const GREETING_SOURCE: &str =
     "def greet(name: str) -> str:\n    return name\n\n\ndef quiet() -> None:\n    return None\n";
 
+/// The `greeting/model.py` of the `greeting` release: its first line declares a class.
+pub(crate) const GREETING_MODEL_SOURCE: &str = "class Greeting:\n    pass\n";
+
 /// One line of [`large_source`]: 257 bytes, with a two-byte character at bytes 15 and 16. The
 /// 1 MiB one read answers is 16 bytes past a multiple of 257, so a read of that length from the
 /// start of a line ends inside that character.
@@ -119,7 +122,7 @@ pub(crate) struct NamedPosition {
 
 /// The declarations a Python collection names at package positions. Every other position
 /// answers no declaration.
-pub(crate) const NAMED_POSITIONS: [NamedPosition; 2] = [
+pub(crate) const NAMED_POSITIONS: [NamedPosition; 3] = [
     NamedPosition {
         package: PYTHON_STANDARD_LIBRARY,
         path: "builtins.pyi",
@@ -133,6 +136,13 @@ pub(crate) const NAMED_POSITIONS: [NamedPosition; 2] = [
         line: Some(0),
         qualified_name: "greet",
         kind: "function",
+    },
+    NamedPosition {
+        package: GREETING,
+        path: "greeting/model.py",
+        line: Some(0),
+        qualified_name: "Greeting",
+        kind: "class",
     },
 ];
 
@@ -184,6 +194,9 @@ pub(crate) enum Hold {
     LaterSymbols(Duration),
     /// The source endpoint's answers.
     Sources(Duration),
+    /// The stats endpoint's capability answer, which every other request waits for, until
+    /// [`GlobalFixture::release`].
+    UntilRelease,
 }
 
 /// How the fixture answers, beyond the collection it holds.
@@ -268,6 +281,8 @@ impl Default for FixtureOptions {
 struct FixtureState {
     options: FixtureOptions,
     requests: Arc<Mutex<Vec<ObservedRequest>>>,
+    /// Whether the test let the answers go that wait for it.
+    released: Arc<tokio::sync::watch::Sender<bool>>,
     view: Value,
     slice: Option<&'static rust_runtime::Slice>,
 }
@@ -304,8 +319,13 @@ impl FixtureState {
 impl FixtureState {
     /// Waits out the capabilities hold.
     async fn hold_capabilities(&self) {
-        if let Some(Hold::Capabilities(delay)) = self.options.hold {
-            tokio::time::sleep(delay).await;
+        match self.options.hold {
+            Some(Hold::Capabilities(delay)) => tokio::time::sleep(delay).await,
+            Some(Hold::UntilRelease) => {
+                let mut released = self.released.subscribe();
+                let _ = released.wait_for(|released| *released).await;
+            }
+            _ => {}
         }
     }
 
@@ -399,6 +419,7 @@ impl GlobalFixture {
         let state = FixtureState {
             options,
             requests: Arc::new(Mutex::new(Vec::new())),
+            released: Arc::new(tokio::sync::watch::Sender::new(false)),
             view,
             slice: options
                 .computed_standard_library
@@ -419,6 +440,11 @@ impl GlobalFixture {
 
     pub(crate) async fn requests(&self) -> Vec<ObservedRequest> {
         self.state.requests.lock().await.clone()
+    }
+
+    /// Lets the answers go that [`Hold::UntilRelease`] holds, and every later one.
+    pub(crate) fn release(&self) {
+        self.state.released.send_replace(true);
     }
 }
 
@@ -1060,7 +1086,11 @@ fn symbols_response(
                 let uri=rift_protocol::source_bytes::selected_source_address(&span,&state,origin.as_ref()).expect("source");
                 json!({"uri":uri,"language":symbol["language"],"origin":symbol["origin"]})
             }).collect::<Vec<_>>();
-            vec![json!({"symbol":{"fqdn":logical,"name":symbol["name"],"kind":symbol["kind"]},"sources":sources})]
+            let mut selected=json!({"fqdn":logical,"name":symbol["name"],"kind":symbol["kind"]});
+            if symbol["kind"] == "class" {
+                selected["kinds"]=json!(["type"]);
+            }
+            vec![json!({"symbol":selected,"sources":sources})]
         }).unwrap_or_default();
         let page=body["page"].as_u64().unwrap_or(1);let max=body["max_results"].as_u64().unwrap_or(10);let pagination=rift_protocol::read::Pagination::new(page,max,candidates.len() as u64);let candidates=candidates.into_iter().skip(pagination.offset()).take(usize::try_from(max).expect("fixture page size fits usize")).collect::<Vec<_>>();
         json!({"fqdn":logical,"candidates":candidates,"pagination":pagination})
@@ -1077,6 +1107,10 @@ fn symbol_metadata(fixture: SymbolFixture, id: &str) -> Value {
     }
     if id == named_identity(&NAMED_POSITIONS[1]) {
         return json!({"language":"python", "name":"greet", "kind":"function",
+            "origin":{"location":"dependency","source_kind":"authored","package":package_value(GREETING)}});
+    }
+    if id == named_identity(&NAMED_POSITIONS[2]) {
+        return json!({"language":"python", "name":"Greeting", "kind":"class",
             "origin":{"location":"dependency","source_kind":"authored","package":package_value(GREETING)}});
     }
     let declaration = fixture_declarations(fixture)
@@ -1121,6 +1155,8 @@ fn source_fixture_text(id: &str, fixture: SymbolFixture) -> String {
         python_runtime::builtins()
     } else if id == named_identity(&NAMED_POSITIONS[1]) {
         GREETING_SOURCE.to_owned()
+    } else if id == named_identity(&NAMED_POSITIONS[2]) {
+        GREETING_MODEL_SOURCE.to_owned()
     } else if matches!(fixture, SymbolFixture::CasePairs) {
         CASE_SOURCE.to_owned()
     } else {
@@ -1285,6 +1321,19 @@ fn syntax_fixture(fixture: SymbolFixture, request: &Value) -> Option<Value> {
                 "index": 0,
                 "unit": named_unit(&NAMED_POSITIONS[1]), "language": "python",
                 "kind": "function_definition", "kinds": ["declaration", "definition"],
+                "range": {"start": 0, "end": source.len()}, "source": source,
+            })],
+        ));
+    }
+    if id == named_identity(&NAMED_POSITIONS[2]) {
+        let source = GREETING_MODEL_SOURCE.trim_end();
+        return Some(syntax_fixture_page(
+            id,
+            &release_revision(id),
+            &[json!({
+                "index": 0,
+                "unit": named_unit(&NAMED_POSITIONS[2]), "language": "python",
+                "kind": "class_definition", "kinds": ["declaration", "definition"],
                 "range": {"start": 0, "end": source.len()}, "source": source,
             })],
         ));

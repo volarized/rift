@@ -3394,6 +3394,20 @@ fn a_failed_request_names_its_class_and_a_single_target_is_singular() {
 }
 
 #[test]
+fn targets_the_global_index_had_not_answered_name_what_to_do() {
+    use rift_protocol::mcp_edges::EdgeWarning;
+    let mut answer = config_edges();
+    answer.warnings = vec![EdgeWarning::GlobalAnswerPending { targets: 2 }];
+    let text = rendered(&answer);
+    assert!(
+        text.ends_with(
+            "warnings:\n  global_answer_pending: 2 library targets have no source; the global index had not answered yet, ask again\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn edges_text_of_the_second_page_counts_the_direction_alone() {
     let mut answer = config_edges();
     let entry = &mut answer.symbols[0];

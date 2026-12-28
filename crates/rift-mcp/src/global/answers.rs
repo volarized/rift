@@ -28,7 +28,7 @@ pub(crate) struct StandardTarget {
 }
 
 /// Accepted declarations by asked address, release and the release's registry.
-type StandardKey = (SymbolAddress, Revision, Option<Registry>);
+pub(crate) type StandardKey = (SymbolAddress, Revision, Option<Registry>);
 
 /// The standard library answers of one client generation. A read holds the generation of
 /// the client it asked; once a replaced endpoint or credential starts a new generation,
@@ -46,6 +46,11 @@ impl StandardAnswers {
             self.generation = generation;
             self.answers.clear();
         }
+    }
+
+    /// Whether `generation` is the one these answers belong to.
+    pub(crate) const fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
     }
 
     /// What is known about `key` at `generation`; nothing when `generation` is not current.

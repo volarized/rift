@@ -2031,6 +2031,33 @@ async fn test_fixture_capabilities_single_flight() {
 }
 
 #[tokio::test]
+async fn callers_that_wait_for_one_capability_request_share_its_failure() {
+    let server = FixtureServer::start(FixtureMode::Delay(Duration::from_secs(30)))
+        .await
+        .expect("fixture server");
+    let client = GlobalClient::new(Config {
+        attempts: 1,
+        request_timeout: Duration::from_secs(1),
+        failure_ttl: Duration::from_mins(1),
+        ..server.config()
+    })
+    .expect("fixture client");
+    let answers = tokio::join!(
+        client.capabilities(),
+        client.capabilities(),
+        client.capabilities()
+    );
+    for answer in [answers.0, answers.1, answers.2] {
+        let error = answer.expect_err("silent endpoint");
+        assert_eq!(
+            error_text_field(&error, "reason"),
+            "global request deadline elapsed"
+        );
+    }
+    assert_eq!(server.state.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn test_fixture_capabilities_flight_records_the_wait_and_its_holder() {
     let server = FixtureServer::start(FixtureMode::Capabilities)
         .await

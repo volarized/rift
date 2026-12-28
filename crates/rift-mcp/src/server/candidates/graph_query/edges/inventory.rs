@@ -268,31 +268,51 @@ impl RiftMcp {
             || required.adjacency.references)
             .then_some(required);
         if acquired.captured_inventory.is_some() {
-            let capture = Arc::clone(reads);
-            let (records, owners) = self
-                .lanes
-                .run_graph_query("captured occurrence inventory", move |cancellation| {
-                    let records = super::captured_records(&capture, required, &|| {
-                        cancellation.is_cancelled()
-                    })?;
-                    let owners = capture.external_target_owners_of(&records);
-                    Ok((records, owners))
-                })
+            self.acquire_captured_records(resolved, required, deadline, &mut acquired)
                 .await?;
-            let records = Arc::new(records);
-            acquired.captured_records = Some(Arc::clone(&records));
-            acquired.standard_targets = self
-                .name_standard_targets(
-                    resolved,
-                    records.iter(),
-                    &owners,
-                    &mut acquired.publication,
-                    deadline.graph_walk_end(resolved.capture_elapsed),
-                )
-                .await;
-            acquired.warn_of_standard_deadline();
         }
         Ok(acquired)
+    }
+
+    /// Reads the captured facts `required` names into `acquired`, with the declarations of the
+    /// library targets among them.
+    async fn acquire_captured_records(
+        &self,
+        resolved: &ResolvedWorkspace,
+        required: rift_search::sparql::SemanticInventory,
+        deadline: RequestDeadline,
+        acquired: &mut AcquiredAdjacency,
+    ) -> Result<(), RiftError> {
+        let reads = &resolved.published.reads;
+        let capture = Arc::clone(reads);
+        let (records, owners) = self
+            .lanes
+            .run_graph_query("captured occurrence inventory", move |cancellation| {
+                let records =
+                    super::captured_records(&capture, required, &|| cancellation.is_cancelled())?;
+                let owners = capture.external_target_owners_of(&records);
+                Ok((records, owners))
+            })
+            .await?;
+        let records = Arc::new(records);
+        acquired.captured_records = Some(Arc::clone(&records));
+        acquired.standard_targets = self
+            .name_standard_targets(
+                resolved,
+                records.iter(),
+                &owners,
+                &mut acquired.publication,
+                deadline.graph_walk_end(resolved.capture_elapsed),
+            )
+            .await
+            .joined_with(
+                &super::joined::EngineTargets::of_edges(&acquired.edge_facts),
+                records.iter(),
+                &owners,
+                reads.dependency_context(),
+            );
+        acquired.warn_of_standard_deadline();
+        Ok(())
     }
 
     /// Reads the captured facts at the symbols that carry one of `names`, when they decide

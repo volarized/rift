@@ -276,7 +276,7 @@ fn place_in(path: Option<&str>, line: Option<u64>, release: Option<&str>) -> Opt
 }
 
 /// Writes the `warnings:` block of an `edges` answer: one line for each code, naming how many
-/// standard library targets have no source and why. Nothing when the answer has no warning.
+/// library targets have no source and why. Nothing when the answer has no warning.
 pub(super) fn edge_warnings(
     out: &mut crate::output::text::TextWriter,
     warnings: &[EdgeWarning],
@@ -287,14 +287,21 @@ pub(super) fn edge_warnings(
     out.raw_line(0, "warnings:")?;
     for warning in warnings {
         let targets = warning.targets();
-        let subject = if targets == 1 {
-            "1 standard library target has no source".to_owned()
-        } else {
-            format!("{targets} standard library targets have no source")
+        let library = match warning {
+            EdgeWarning::GlobalAnswerPending { .. } => "library",
+            _ => "standard library",
         };
-        let reason = match warning.failure_class() {
-            None => "set [global] enabled = true".to_owned(),
-            Some(class) => format!(
+        let subject = if targets == 1 {
+            format!("1 {library} target has no source")
+        } else {
+            format!("{targets} {library} targets have no source")
+        };
+        let reason = match (warning, warning.failure_class()) {
+            (EdgeWarning::GlobalAnswerPending { .. }, _) => {
+                "the global index had not answered yet, ask again".to_owned()
+            }
+            (_, None) => "set [global] enabled = true".to_owned(),
+            (_, Some(class)) => format!(
                 "the global index request failed: {}",
                 serde_json::to_value(class)
                     .ok()

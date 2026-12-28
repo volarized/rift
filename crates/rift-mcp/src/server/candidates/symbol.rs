@@ -6,6 +6,7 @@ mod library;
 mod remote_edges;
 
 use super::RiftMcp;
+use super::graph_query::edges::joined::EngineTargets;
 use super::graph_query::edges::targets::StandardTargets;
 use super::read_failure;
 use crate::output::Json;
@@ -401,7 +402,7 @@ impl RiftMcp {
     }
 
     /// Builds the evidence a read of the local edges `params` and `cut` name serves: the
-    /// publication of each symbol once, with its outside targets named from the same records.
+    /// publication of each symbol once, with what the same records show of its outside targets.
     async fn edge_evidence(
         &self,
         resolved: crate::server::ResolvedWorkspace,
@@ -465,14 +466,20 @@ impl RiftMcp {
                 deadline.graph_walk_end(resolved.capture_elapsed),
             )
             .await;
+        let standard = standard.joined_with(
+            &EngineTargets::of_records(records.iter().copied()),
+            records.iter().copied(),
+            &owners,
+            resolved.published.reads.dependency_context(),
+        );
         drop(records);
-        let symbols = if standard.names_none() {
+        let symbols = if standard.joins_none() {
             symbols
         } else {
-            let named = standard.clone();
+            let joined = standard.clone();
             self.lanes
                 .read
-                .run("edge targets", move || name_targets(symbols, &named))
+                .run("edge targets", move || join_targets(symbols, &joined))
                 .await
                 .map_err(read_failure)?
         };
@@ -877,7 +884,8 @@ type SymbolPublication = (
 );
 
 /// What the pages of one edges read are cut from: the accepted workspace, the publication of
-/// each symbol with its outside targets named, and what the naming has to say.
+/// each symbol, and the declarations of its outside targets. The records keep the library
+/// names the project writes, so the edges and their order do not depend on the global index.
 struct EdgeEvidence {
     resolved: crate::server::ResolvedWorkspace,
     symbols: Arc<Vec<SymbolPublication>>,
@@ -933,8 +941,9 @@ fn edge_publications(
         .collect()
 }
 
-/// `symbols` with the declarations `standard` accepted as the targets of their records.
-fn name_targets(
+/// `symbols` with each library symbol that analysis and a language engine both found under the
+/// one name the project writes.
+fn join_targets(
     symbols: Vec<SymbolPublication>,
     standard: &StandardTargets,
 ) -> Result<Vec<SymbolPublication>, RiftError> {
@@ -942,7 +951,7 @@ fn name_targets(
         .into_iter()
         .map(|(request, publication)| {
             let publication = publication
-                .map_records(|record| standard.apply_owned(record))
+                .map_records(|record| standard.write_as_project(record))
                 .map_err(|reason| {
                     reason.read_error("edges", &SymbolReadErrorContext::symbol(&request))
                 })?;

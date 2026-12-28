@@ -1,13 +1,15 @@
 //! Global package routing for current-tree reads.
 
 pub(crate) mod answers;
+pub(crate) mod asks;
 pub(crate) mod candidates;
+pub(crate) mod unnamed;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use rift_cloud_client::{
     Config, DECLARATION_POSITIONS_MAX, GlobalClient, PACKAGES_MAX,
@@ -43,6 +45,8 @@ pub(crate) struct GlobalState {
     observation: Arc<StdMutex<Option<ServiceState>>>,
     /// Name-only targets the index answered, kept for the server's life.
     standard: StdMutex<answers::StandardAnswers>,
+    /// Requests for those targets that go on after the answer they began in.
+    asks: StdMutex<asks::RunningAsks>,
 }
 
 impl Default for GlobalState {
@@ -52,6 +56,7 @@ impl Default for GlobalState {
             client: Mutex::default(),
             observation: Arc::default(),
             standard: StdMutex::default(),
+            asks: StdMutex::default(),
         }
     }
 }
@@ -204,6 +209,43 @@ impl GlobalState {
             Err(poisoned) => poisoned.into_inner(),
         };
         f(&mut held)
+    }
+
+    /// Runs `f` on the requests for library names that go on.
+    pub(crate) fn with_running_asks<R>(&self, f: impl FnOnce(&mut asks::RunningAsks) -> R) -> R {
+        f(&mut self.asks.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Keeps the accepted answers for the server's life, and that the index gave none for the
+    /// other addresses of `asked`, until `failure_ttl` passes.
+    pub(crate) fn remember_standard_answers(
+        &self,
+        generation: u64,
+        (release, registry): &(rift_protocol::revision::Revision, Option<Registry>),
+        asked: &std::collections::BTreeSet<SymbolAddress>,
+        accepted: &[answers::StandardTarget],
+        failure_ttl: std::time::Duration,
+    ) {
+        self.with_standard_answers(|answers| {
+            let now = tokio::time::Instant::now();
+            for target in accepted {
+                answers.accept(
+                    generation,
+                    (target.asked.clone(), release.clone(), registry.clone()),
+                    target.clone(),
+                );
+            }
+            for address in asked {
+                if !accepted.iter().any(|target| &target.asked == address) {
+                    answers.miss(
+                        generation,
+                        (address.clone(), release.clone(), registry.clone()),
+                        now,
+                        failure_ttl,
+                    );
+                }
+            }
+        });
     }
 
     /// Routes exact callee source owners through the configured global client.
@@ -373,6 +415,7 @@ impl GlobalState {
         let generation = held.as_ref().map_or(1, |slot| slot.generation + 1);
         // Answers of the replaced endpoint or credential are not the new index's answers.
         self.with_standard_answers(|answers| answers.begin(generation));
+        self.with_running_asks(|asks| *asks = asks::RunningAsks::default());
         *held = Some(ClientSlot {
             generation,
             config,

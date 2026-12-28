@@ -82,6 +82,11 @@ while True:
         elif name == 'unknown':
             result = [{'uri': sys.argv[2], 'range': {'start': {'line': 0, 'character': 7},
                                                      'end': {'line': 0, 'character': 14}}}]
+        elif name == 'Value' and len(sys.argv) > 4:
+            # Each member of the workspace uses its own release of the package.
+            result = [{'uri': sys.argv[4 if '/new/' in uri else 3],
+                       'range': {'start': {'line': 0, 'character': 11},
+                                 'end': {'line': 0, 'character': 16}}}]
         elif name == 'local':
             result = [{'uri': uri, 'range': {'start': {'line': 0, 'character': 7},
                                              'end': {'line': 0, 'character': 12}}}]

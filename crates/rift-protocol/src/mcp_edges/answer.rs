@@ -23,7 +23,7 @@ pub struct EdgesToolResult {
     /// One entry for each requested address.
     #[schemars(length(min = 1, max = crate::symbol_read::SYMBOL_FQDNS_MAX))]
     pub symbols: Vec<SymbolEdges>,
-    /// What kept standard library targets without a source. Absent when nothing did.
+    /// What kept library targets without a source. Absent when nothing did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<EdgeWarning>,
     /// Read conditions recorded in the server log.
@@ -38,6 +38,12 @@ pub enum EdgeWarning {
     /// `[global] enabled = false`, so no source of the standard library is read.
     GlobalAccessDisabled {
         /// The number of standard library targets without a source.
+        targets: u64,
+    },
+    /// The global index had not answered when the edges were read. The same request sent again
+    /// after the answer names the sources.
+    GlobalAnswerPending {
+        /// The number of library targets without a source.
         targets: u64,
     },
     /// The global index did not answer.
@@ -69,17 +75,19 @@ impl EdgeWarning {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::GlobalAccessDisabled { .. } => "global_access_disabled",
+            Self::GlobalAnswerPending { .. } => "global_answer_pending",
             Self::GlobalApiUnavailable { .. } => "global_api_unavailable",
             Self::GlobalPublicationIncompatible { .. } => "global_publication_incompatible",
             Self::GlobalResponseInvalid { .. } => "global_response_invalid",
         }
     }
 
-    /// The number of standard library targets without a source.
+    /// The number of library targets without a source.
     #[must_use]
     pub const fn targets(&self) -> u64 {
         match self {
             Self::GlobalAccessDisabled { targets }
+            | Self::GlobalAnswerPending { targets }
             | Self::GlobalApiUnavailable { targets, .. }
             | Self::GlobalPublicationIncompatible { targets, .. }
             | Self::GlobalResponseInvalid { targets, .. } => *targets,
@@ -90,7 +98,7 @@ impl EdgeWarning {
     #[must_use]
     pub const fn failure_class(&self) -> Option<crate::read::GlobalFailureClass> {
         match self {
-            Self::GlobalAccessDisabled { .. } => None,
+            Self::GlobalAccessDisabled { .. } | Self::GlobalAnswerPending { .. } => None,
             Self::GlobalApiUnavailable { failure_class, .. }
             | Self::GlobalPublicationIncompatible { failure_class, .. }
             | Self::GlobalResponseInvalid { failure_class, .. } => Some(*failure_class),
@@ -106,6 +114,7 @@ impl EdgeWarning {
         let targets = self.targets().max(other.targets());
         match self {
             Self::GlobalAccessDisabled { targets: held }
+            | Self::GlobalAnswerPending { targets: held }
             | Self::GlobalApiUnavailable { targets: held, .. }
             | Self::GlobalPublicationIncompatible { targets: held, .. }
             | Self::GlobalResponseInvalid { targets: held, .. } => *held = targets,

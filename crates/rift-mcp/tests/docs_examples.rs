@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 mod global_api;
 mod hermetic_search;
+mod settled_edges;
 #[allow(dead_code)]
 mod workspace_client;
 
@@ -1093,6 +1094,7 @@ async fn capture_local_symbol_examples(
     queries: &mut Map<String, Value>,
 ) -> TestResult<()> {
     let symbol = captured_seed(client, "load_config", "src/config.rs").await?;
+    settled_edges::settled_edges(client, &local_edges_request(&symbol)?).await?;
     for example in [
         Example::symbols("local-symbol", symbol_request(&symbol)?),
         Example::new("local-edges", "edges", local_edges_request(&symbol)?),
@@ -1467,7 +1469,6 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
             "rift://symbol/rust/example_project/config#parse_config",
         ),
         ("calls", "rift://symbol/rust/std/fs#read_to_string"),
-        ("has_type", "rift://symbol/rust/core/result#Result"),
         (
             "has_type",
             "rift://symbol/rust/example_project/config#Config",
@@ -1476,6 +1477,7 @@ fn check_local_edges(address: &str, example: &Value) -> TestResult<()> {
             "has_type",
             "rift://symbol/rust/example_project/error#ConfigError",
         ),
+        ("has_type", "rift://symbol/rust/core/result#Result"),
         ("has_type", "rift://symbol/rust/std/path#Path"),
     ];
     for (target, path, line) in [
@@ -2502,6 +2504,7 @@ async fn docs_edges_example_answers_both_directions() -> TestResult {
         .as_str()
         .ok_or("public address")?
         .to_owned();
+    settled_edges::settled_edges(&client, &local_edges_request(&symbol)?).await?;
     let example = capture_tool(&client, "edges", local_edges_request(&symbol)?).await?;
     check_local_edges(&address, &example)?;
     let requests = global.requests().await;

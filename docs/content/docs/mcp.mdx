@@ -438,6 +438,18 @@ answer adds the warning `global_access_disabled`, or the warning of the failed r
 
 <ReadExample name="global-off-edges" />
 
+`edges` does not wait for a global index that answers slowly. The rows then name no source and
+the warning is `global_answer_pending`. Send the same request again to get the files and
+releases. The rows keep their order: in each kind the symbols with a file in the project come
+first, then library symbols by the address the project writes. A project that writes `std::mem::swap`
+and `core::mem::swap` gets a row for each. A use that both the index and a language engine found
+at the same place, with the same kind, is one row. Other uses can be two rows, also when they mean
+one symbol.
+
+One case waits up to `readiness_timeout`: only a language engine found the edge, it ends in a
+package, and the installed files of that package do not name the symbol. Without the global index
+that edge would be missing.
+
 Use [`search`](#tool-search) for walks over several edges.
 
 <McpTool name="edges" />

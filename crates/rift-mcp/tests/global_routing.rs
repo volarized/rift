@@ -639,6 +639,268 @@ async fn unversioned_python_runtime_positions_remain_unasked() -> TestResult {
     Ok(())
 }
 
+/// The Python files of a project whose engine finds what they use of the installed package
+/// `greeting`.
+struct EngineProject<'text> {
+    app: &'text str,
+    /// The text of `greeting/__init__.py`.
+    package: &'text str,
+    /// The file of the package that declares what the app uses: its path and text.
+    declaring: (&'text str, &'text str),
+    /// Whether the installed file list names that file. Without it no installed source names
+    /// what the file declares.
+    is_listed: bool,
+}
+
+/// An app that reaches `greet` through a name only the language engine follows.
+const FOLLOWED_CALL: EngineProject<'_> = EngineProject {
+    app: "from greeting import core\n\n\ndef hello():\n    module = core\n    module.greet('a')\n",
+    package: "",
+    declaring: ("greeting/core.py", global_api::GREETING_SOURCE),
+    is_listed: true,
+};
+
+/// Serves `project` with the `[global]` table `global`, once its symbols are published.
+async fn served_engine_project(
+    project: &EngineProject<'_>,
+    global: &str,
+) -> TestResult<ServedWorkspace> {
+    let configuration = format!(
+        "[source]\nexclude = ['.venv/**']\n[languages.python.lsp]\nembedded = 'ty'\n{global}"
+    );
+    let (declaring_path, declaring_text) = project.declaring;
+    let listed = if project.is_listed {
+        format!("{declaring_path},,\n")
+    } else {
+        String::new()
+    };
+    let record = format!("greeting/__init__.py,,\n{listed}greeting-1.0.0.dist-info/RECORD,,\n");
+    let site = if cfg!(windows) {
+        ".venv/Lib/site-packages"
+    } else {
+        ".venv/lib/python3.12/site-packages"
+    };
+    let [package, declaring, record_path] = [
+        "greeting/__init__.py",
+        declaring_path,
+        "greeting-1.0.0.dist-info/RECORD",
+    ]
+    .map(|file| format!("{site}/{file}"));
+    let files = [
+        (
+            "pyproject.toml",
+            "[project]\nname = 'app'\nversion = '0.1.0'\ndependencies = ['greeting>=1']\n",
+        ),
+        (
+            "uv.lock",
+            "version = 1\n[[package]]\nname = 'app'\nversion = '0.1.0'\nsource = {editable = '.'}\n\
+             [[package]]\nname = 'greeting'\nversion = '1.0.0'\nsource = {registry = 'https://pypi.org/simple'}\n",
+        ),
+        (
+            ".venv/pyvenv.cfg",
+            "home = /usr/bin\nversion_info = 3.12.4\n",
+        ),
+        (package.as_str(), project.package),
+        (declaring.as_str(), declaring_text),
+        (record_path.as_str(), record.as_str()),
+        ("app.py", project.app),
+    ];
+    let served = served_workspace(&files, Some(configuration)).await?;
+    workspace_client::captured_seed(&served.1, "hello", "app.py").await?;
+    Ok(served)
+}
+
+/// The `[global]` table of the service at `endpoint`, whose requests do not end on their own
+/// while a test runs.
+fn patient_global(endpoint: &str) -> String {
+    format!("[global]\nenabled = true\nendpoint = \"{endpoint}\"\nrequest_timeout = \"60s\"\n")
+}
+
+/// The outgoing `edges` of the functions `names` of `app.py`, with the tools that found each.
+async fn engine_edges(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    names: &[&str],
+) -> TestResult<Value> {
+    let addresses = names
+        .iter()
+        .map(|name| format!("rift://symbol/python/app#{name}"))
+        .collect::<Vec<_>>();
+    let request = json!({
+        "symbol": addresses,
+        "direction": "out",
+        "include": ["providers"],
+    });
+    call_retrying_acceptance(client, tool_request("edges", &request)).await
+}
+
+/// Requires the outgoing edges of symbol `index` in `answer` to hold one to `target` that the
+/// engine found.
+fn assert_engine_edge(answer: &Value, index: usize, target: &str) -> TestResult {
+    let rows = answer["symbols"][index]["edges"]["out"]["items"]
+        .as_array()
+        .ok_or("outgoing edges")?;
+    assert!(
+        rows.iter().any(|row| {
+            row["symbol"] == target
+                && row["providers"]
+                    .as_array()
+                    .is_some_and(|providers| providers.contains(&json!("engine")))
+        }),
+        "{target}: {answer:#}"
+    );
+    Ok(())
+}
+
+const GREET: &str = "rift://symbol/python/greeting/core#greet";
+
+/// Installed sources name what the engine found while the global API does not answer: the
+/// read does not wait for it until its deadline.
+#[tokio::test]
+async fn an_engine_target_comes_from_installed_sources_beside_a_silent_global_api() -> TestResult {
+    let fixture =
+        GlobalFixture::start_holding(SymbolFixture::Valid, Some(Hold::UntilRelease)).await?;
+    let global = patient_global(&fixture.endpoint);
+    let (_directory, client, server_task) = served_engine_project(&FOLLOWED_CALL, &global).await?;
+    let started = tokio::time::Instant::now();
+    assert_engine_edge(&engine_edges(&client, &["hello"]).await?, 0, GREET)?;
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// The reads of one answer share one wait for a silent global API: after it no engine target
+/// asks again. The names the project writes are asked for once beside it.
+#[tokio::test]
+async fn the_engine_targets_of_many_symbols_wait_for_a_silent_global_api_once() -> TestResult {
+    let names = ["hello", "two", "three", "four", "five", "six", "seven"];
+    let functions = names.map(|name| {
+        format!("\n\ndef {name}(greeting: core.Greeting) -> core.Greeting:\n    return greeting\n")
+    });
+    let project = EngineProject {
+        app: &format!("from greeting import core\n{}", functions.concat()),
+        declaring: ("greeting/core.py", global_api::GREETING_MODEL_SOURCE),
+        ..FOLLOWED_CALL
+    };
+    let fixture =
+        GlobalFixture::start_holding(SymbolFixture::Valid, Some(Hold::UntilRelease)).await?;
+    let global = patient_global(&fixture.endpoint);
+    let (_directory, client, server_task) = served_engine_project(&project, &global).await?;
+    let answer = engine_edges(&client, &names).await?;
+    for index in 0..names.len() {
+        assert_engine_edge(
+            &answer,
+            index,
+            "rift://symbol/python/greeting/core#Greeting",
+        )?;
+    }
+    let asked = fixture.requests().await.len();
+    assert!(asked <= 2, "{asked} requests: {answer:#}");
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// A target that installed sources do not name waits for the global API, so its edge is not
+/// missing because the answer came late. The end of the brief wait before it says nothing about
+/// the service, also when that wait is longer than `connect_timeout`.
+#[tokio::test]
+async fn an_engine_target_that_is_not_installed_waits_for_the_global_api() -> TestResult {
+    let fixture =
+        GlobalFixture::start_holding(SymbolFixture::Valid, Some(Hold::UntilRelease)).await?;
+    let project = EngineProject {
+        is_listed: false,
+        ..FOLLOWED_CALL
+    };
+    let global = format!(
+        "{}connect_timeout = \"150ms\"\n",
+        patient_global(&fixture.endpoint)
+    );
+    let (_directory, client, server_task) = served_engine_project(&project, &global).await?;
+    let release = async {
+        // The second request shows that the brief wait for the first one ended.
+        for _attempt in 0..1_000 {
+            if fixture.requests().await.len() >= 2 {
+                fixture.release();
+                return TestResult::<()>::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err("the read asked the global API once only".into())
+    };
+    let read = engine_edges(&client, &["hello"]);
+    let (answer, ()) = futures_util::future::try_join(read, release).await?;
+    assert_engine_edge(&answer, 0, GREET)?;
+    client.cancel().await?;
+    server_task.await?;
+    Ok(())
+}
+
+/// The project writes `greeting#Greeting` and the engine finds `greeting/model#Greeting`. One
+/// `has_type` row stands for both, and the rows are the same whatever the global API does.
+#[tokio::test]
+async fn a_target_that_analysis_and_the_engine_found_is_one_row_in_every_state() -> TestResult {
+    let project = EngineProject {
+        app: "from greeting import Greeting\n\n\ndef hello(greeting: Greeting) -> Greeting:\n    return greeting\n",
+        package: "from greeting.model import Greeting\n",
+        declaring: ("greeting/model.py", global_api::GREETING_MODEL_SOURCE),
+        is_listed: true,
+    };
+    let slow = Hold::Capabilities(Duration::from_secs(3));
+    let mut listed = Vec::new();
+    for (state, hold) in [
+        ("off", None),
+        ("answered", None),
+        ("slow", Some(slow)),
+        ("silent", Some(Hold::UntilRelease)),
+    ] {
+        let fixture = GlobalFixture::start_holding(SymbolFixture::Valid, hold).await?;
+        let global = if state == "off" {
+            "[global]\nenabled = false\n".to_owned()
+        } else {
+            patient_global(&fixture.endpoint)
+        };
+        let (_directory, client, server_task) = served_engine_project(&project, &global).await?;
+        let answer = engine_edges(&client, &["hello"]).await?;
+        let out = &answer["symbols"][0]["edges"]["out"];
+        let rows = out["items"]
+            .as_array()
+            .ok_or("outgoing edges")?
+            .iter()
+            .map(|row| {
+                let places = row["at"].as_array().map(Vec::len);
+                json!([row["kind"], row["symbol"], places, row["providers"]])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(out["total"], rows.len(), "{state}: {answer:#}");
+        let types = rows
+            .iter()
+            .filter(|row| row[0] == "has_type")
+            .collect::<Vec<_>>();
+        let [greeting] = types.as_slice() else {
+            return Err(format!("{state}: one row names the type: {answer:#}").into());
+        };
+        assert_eq!(
+            greeting[1], "rift://symbol/python/greeting/model#Greeting",
+            "{state}: {answer:#}"
+        );
+        assert_eq!(
+            greeting[3],
+            json!(["engine", "static"]),
+            "{state}: {answer:#}"
+        );
+        listed.push((state, rows));
+        client.cancel().await?;
+        server_task.await?;
+    }
+    let (_, expected) = listed.remove(0);
+    for (state, rows) in listed {
+        assert_eq!(rows, expected, "{state}");
+    }
+    Ok(())
+}
+
 /// A path dependency outside the workspace reaches no index: the package hits come from
 /// the global index alone, and the answer names the path entry with the capability Rift
 /// does not have yet, the exact package the collection lacks, and the package requirement

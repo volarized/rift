@@ -659,3 +659,116 @@ async fn a_package_source_over_the_file_bound_is_reported_by_its_publication() -
     server.engine_pool().await.shutdown().await;
     Ok(())
 }
+
+/// A workspace whose members `old` and `new` each use `serde_json::Value` of their own release
+/// of the package, with an engine that finds each in the installed folder of its release.
+#[cfg(unix)]
+fn two_release_workspace(root: &Path, cache: &Path, global: &str) -> TestResult {
+    use std::fmt::Write as _;
+
+    const RELEASES: [(&str, &str); 2] = [("old", "0.9.0"), ("new", "1.0.0")];
+    let script = root.join("engine.py");
+    std::fs::write(&script, include_str!("definition_fixture.py"))?;
+    let mut command = vec!["python3".to_owned(), script.to_string_lossy().into_owned()];
+    command.extend(["file:///unused".to_owned(), "file:///unused".to_owned()]);
+    let mut locked = String::from("version=4\n");
+    for (member, version) in RELEASES {
+        let package = cache.join(format!(
+            "registry/src/index.crates.io-1949cf8c6b5b557f/serde_json-{version}"
+        ));
+        std::fs::create_dir_all(package.join("src"))?;
+        std::fs::write(
+            package.join("Cargo.toml"),
+            format!("[package]\nname='serde_json'\nversion='{version}'\n"),
+        )?;
+        std::fs::write(
+            package.join("src/lib.rs"),
+            "pub mod value;\npub use value::Value;\n",
+        )?;
+        std::fs::write(package.join("src/value.rs"), "pub struct Value;\n")?;
+        let declared = reqwest::Url::from_file_path(package.join("src/value.rs"));
+        command.push(declared.map_err(|()| "package URI")?.to_string());
+
+        std::fs::create_dir_all(root.join(member))?;
+        std::fs::write(
+            root.join(member).join("Cargo.toml"),
+            format!(
+                "[package]\nname='{member}'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n[dependencies]\nserde_json='={version}'\n"
+            ),
+        )?;
+        std::fs::write(
+            root.join(member).join("lib.rs"),
+            "pub fn keep(value: serde_json::Value) -> serde_json::Value { value }\n",
+        )?;
+        writeln!(
+            locked,
+            "[[package]]\nname='{member}'\nversion='0.1.0'\ndependencies=['serde_json {version}']\n\
+             [[package]]\nname='serde_json'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'"
+        )?;
+    }
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['old', 'new']\n",
+    )?;
+    std::fs::write(root.join("Cargo.lock"), locked)?;
+    let command = serde_json::to_string(&command)?;
+    let home = serde_json::to_string(&cache.to_string_lossy())?;
+    crate::server::hermetic_workspace(
+        root,
+        &format!(
+            "[source]\nexclude=['engine.py']\n[languages.toml]\nenabled=false\n[languages.rust]\nstdlib=false\n[languages.rust.lsp]\ncommand={command}\nenvironment={{CARGO_HOME={home}}}\n[global]\n{global}\n"
+        ),
+    )?;
+    Ok(())
+}
+
+/// The project uses two releases of a package, so the name it writes says no release. That name
+/// and what the engine found stay two rows, and no row depends on the global index.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_package_in_two_releases_keeps_the_written_and_the_found_target() -> TestResult {
+    // It takes connections and answers none of them.
+    let silent = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let silent_endpoint = format!("endpoint='http://{}/rift'", silent.local_addr()?);
+    for global in [
+        "enabled=false",
+        "endpoint='http://127.0.0.1:1/rift'\nattempts=1",
+        silent_endpoint.as_str(),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        two_release_workspace(&root, cache.path(), global)?;
+        let server =
+            RiftMcp::build_settled(&root, rift_index::WorkspaceIndexLimits::default()).await?;
+        let params: rift_protocol::mcp_edges::EdgesParams = serde_json::from_value(json!({
+            "symbol": ["rift://symbol/rust/old#keep", "rift://symbol/rust/new#keep"],
+            "direction": "out",
+            "include": ["providers"],
+        }))?;
+        let answer = Box::pin(server.edges_answer(params.request(None)?, &params))
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+        assert_eq!(answer.symbols.len(), 2, "{answer:#?}");
+        for entry in &answer.symbols {
+            let listed = entry.edges.outgoing.as_ref().ok_or("outgoing edges")?;
+            let mut types = listed
+                .items
+                .iter()
+                .filter(|item| item.kind == "has_type")
+                .map(|item| json!([item.symbol, item.at.len(), item.providers]))
+                .collect::<Vec<_>>();
+            types.sort_by_key(ToString::to_string);
+            assert_eq!(
+                types,
+                [
+                    json!(["rift://symbol/rust/serde_json#Value", 2, ["static"]]),
+                    json!(["rift://symbol/rust/serde_json/value#Value", 2, ["lsp"]]),
+                ],
+                "{global}: {entry:#?}"
+            );
+        }
+        server.engine_pool().await.shutdown().await;
+    }
+    Ok(())
+}
