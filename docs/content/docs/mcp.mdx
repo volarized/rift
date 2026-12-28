@@ -300,6 +300,10 @@ its first 100 lines. Pass `include` with any of `documentation`, `edges` and `pr
 those parts; an empty list returns source addresses and declaration metadata alone.
 Omitting `include` selects all parts.
 
+For a source of your project, the edges and their totals are those Rift's own analysis finds.
+[`edges`](#tool-edges) also asks the language engine configured for the language, such as
+rust-analyzer, so it can list more.
+
 When the global index does not give the edges of a standard library source, `in` lists the uses in
 your project and `out` is left out. In JSON, an `out` with a `total` of 0 means that there are none.
 
@@ -416,6 +420,12 @@ list that has fewer pages than the others.
 Each edge names its exact `kind`, the symbol at its other end, and the place where the use
 occurs. Two calls at different ranges stay separate. `include: ["providers"]` adds the tools
 that found each edge.
+
+When a [language engine](/docs/developer/configuration#languages-and-lsp), such as
+rust-analyzer, is configured for the language, `edges` waits for it and adds the edges it finds.
+The call fails when the engine is not done within
+[`readiness_timeout`](/docs/developer/configuration#server), 10 seconds by default.
+[`symbols`](#tool-symbols) does not ask it.
 
 <ReadExample name="local-edges" />
 

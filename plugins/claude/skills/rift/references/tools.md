@@ -29,7 +29,7 @@ Parameters:
 
 ## edges
 
-Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written.
+Reads every edge of a symbol: what it calls, uses and contains, and what calls, uses and contains it. Each edge names the line where it is written. `edges` also asks the configured language server; `symbols` does not.
 
 Use `flows` for a path between two symbols.
 

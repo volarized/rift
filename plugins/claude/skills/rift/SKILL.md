@@ -58,7 +58,7 @@ Join context keys with `&`: `worktree=agent-a&revision=HEAD~1` reads a commit, `
 
 Read page 1 first, then pass `page` with the same `query` and `context`: later pages continue the answer of page 1. When one is refused, read page 1 again. Use `revision` inside `context` for committed source.
 
-`symbols` shows documentation, up to 5 edges per direction and the first 100 lines of each source by default. Use `sources` for code and `edges` for all edges.
+`symbols` shows documentation, up to 5 edges per direction and the first 100 lines of each source by default. Use `sources` for code and `edges` for all edges, with those of a configured language server.
 
 ## When a call refuses
 

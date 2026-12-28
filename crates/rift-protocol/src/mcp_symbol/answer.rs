@@ -110,7 +110,8 @@ pub struct SourceEdges {
     pub outgoing: Option<EdgeGroup>,
 }
 
-/// The first edges of one direction and their total. `edges` pages through all of them.
+/// The first edges of one direction and their total. `edges` pages through all of them and adds
+/// those of a configured language server.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeGroup {

@@ -35,38 +35,8 @@ tokio::task_local! {
 }
 
 impl RiftMcp {
-    /// Replaces the edges of each source of the project in `result` with those the publication
-    /// of the answer knows without a language engine, and logs why. The text, and the edges of
-    /// library sources, hold nothing an engine said and stay.
-    ///
-    /// # Errors
-    ///
-    /// Returns the failure of [`Self::attach_source_edges`].
-    pub(in crate::server) async fn leave_engines_out(
-        &self,
-        result: &mut SymbolsResult,
-        params: &SymbolsParams,
-        request: &SymbolsRequest,
-        moved: crate::server::MovedTree,
-    ) -> Result<(), ToolFailure> {
-        rift_tracing::warn!(
-            component = "mcp",
-            operation = "symbols",
-            error = %moved.failure,
-            "the edges of the sources leave the language engines out"
-        );
-        let reads = crate::server::AnswerReads::without_engines(moved.publication);
-        let edges = Box::pin(self.attach_source_edges(result, params, request));
-        crate::server::LIST_DEADLINE
-            .scope(
-                moved.deadline,
-                crate::server::ANSWER_READS.scope(reads, edges),
-            )
-            .await
-    }
-
-    /// Adds the nearest edges to each local source of `result`, when `params` includes them;
-    /// an answer that leaves the language engines out reads the sources of the project alone.
+    /// Adds the nearest edges to each local source of `result`, when `params` includes them.
+    /// They are those the index holds; `edges` also asks the language engine for its own.
     /// A local source in a language for which no edges are made keeps none: nothing is read for
     /// it, and one line of the log names these languages. The reads wait for their workers as
     /// [`completing_answer`] says.
@@ -93,7 +63,7 @@ impl RiftMcp {
                 for source in &mut entry.sources {
                     let local = match source.source.namespace() {
                         SourceNamespace::Local => true,
-                        SourceNamespace::Stdlib if !crate::server::engines_left_out() => false,
+                        SourceNamespace::Stdlib => false,
                         _ => continue,
                     };
                     let language = entry.symbol.language();
@@ -169,10 +139,8 @@ impl RiftMcp {
 
     /// Every edge of `source`, counted, with the nearest ones of each direction. A standard
     /// library source whose edges the global index did not give keeps the uses of the project
-    /// alone, has no outgoing direction, and the server log says why. A local source whose
-    /// language engine failed or passed `deadline` keeps the edges the publication knows
-    /// without it, and the server log says why. `None` for a library source of which the global
-    /// index gave no edges and which the project does not use.
+    /// alone, has no outgoing direction, and the server log says why. `None` for a library source
+    /// of which the global index gave no edges and which the project does not use.
     ///
     /// # Errors
     ///
@@ -284,43 +252,24 @@ impl RiftMcp {
     }
 
     /// Reads the edges of `source`: all at once for a source of the project, else the page
-    /// `edges` names. When the language engine of a source of the current tree fails or
-    /// `deadline` ended, the read gives what the publication knows without engines. The files
-    /// of a commit and the staged ones are in the snapshot of the answer, so their read does not
-    /// end with `deadline`; one that asks the global index does.
+    /// `edges` names. The publication or the snapshot of the answer holds the files of the
+    /// project, so their read does not end with `deadline`; one that asks the global index does.
     ///
     /// # Errors
     ///
-    /// Returns the failure of the read without engines, or of the global index.
+    /// Returns the failure of the read, or that `deadline` ended before the global index was
+    /// asked.
     async fn edges_page(
         &self,
         edges: EdgesRequest,
         source: &SourceAddress,
         deadline: RequestDeadline,
     ) -> Result<Json<EdgesResult>, ToolFailure> {
-        let current = super::reads_current_tree(edges.revision.as_ref(), source);
-        let asks_engines = current && !crate::server::engines_left_out();
         let at_hand = super::reads_project_files(edges.revision.as_ref(), source);
-        let read = if (asks_engines || !at_hand) && deadline.is_spent() {
-            Err(crate::server::deadline_failure("symbols"))
-        } else {
-            Box::pin(self.read_edges_cut(edges.clone(), &mut None, super::EdgeCut::Every)).await
-        };
-        match read {
-            Err(error) if asks_engines => {
-                rift_tracing::warn!(
-                    component = "mcp",
-                    operation = "symbols",
-                    source = %source,
-                    %error,
-                    "the edges of a source leave the language engines out"
-                );
-                let mut held = None;
-                let read = self.read_edges_cut(edges, &mut held, super::EdgeCut::Every);
-                crate::server::without_engines(Box::pin(read)).await
-            }
-            read => read,
+        if !at_hand && deadline.is_spent() {
+            return Err(crate::server::deadline_failure("symbols"));
         }
+        Box::pin(self.read_edges_cut(edges, &mut None, super::EdgeCut::Every)).await
     }
 
     /// The first edges of one direction in the order of `edges`: by kind, then edges whose

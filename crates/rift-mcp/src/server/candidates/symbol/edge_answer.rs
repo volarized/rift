@@ -106,7 +106,6 @@ impl RiftMcp {
             Box::pin(self.edges_in_deadline(request.clone(), params))
         })
         .await
-        .and_then(crate::server::MovedTree::refuse)
     }
 
     /// The body of [`Self::edges_answer`], run under the one deadline and over the one
