@@ -7,7 +7,7 @@ use rift_protocol::symbol_read::{SymbolBinding, SymbolUnavailableReason};
 
 use super::super::{
     GraphAnswer, GraphDataset, GraphFact, GraphLimits, GraphQuery, GraphTerm, QueryCancellation,
-    SolutionTable, SymbolRelation,
+    RevisionIri, SolutionTable, SymbolNode, SymbolRelation,
 };
 use super::agree;
 
@@ -274,6 +274,143 @@ fn test_resolutions_past_the_bound_refuse_the_read() -> Result<(), RiftError> {
     let configured = GraphLimits::default().with_resolutions_max(128);
     let dataset = shared(7, &["reader"], &["0", "1"], configured)?;
     assert_eq!(rows(&dataset, text)?, [row(&[DECODE], &[])]);
+    Ok(())
+}
+
+/// `symbols` shared IRIs of one name, each a variable and a property without resolver facts.
+fn namesakes(symbols: usize) -> Result<GraphDataset, RiftError> {
+    let mut graph = GraphDataset::builder(GraphLimits::default());
+    let typescript = Language {
+        name: "typescript".to_owned(),
+        dialect: None,
+    };
+    let revision = RevisionIri::of(&rift_protocol::revision::Revision::parse(
+        "pkg:npm/demo@1.0.0",
+    )?)?;
+    for position in 0..symbols {
+        let id = symbol(&format!(
+            "rift://symbol/typescript/demo/file#f{position}/key"
+        ));
+        for kind in ["variable", "property"] {
+            let candidate = OccurrenceCandidate {
+                owner: id.clone(),
+                binding: SymbolBinding::new(BTreeMap::new()).expect("no resolver facts"),
+                provider: "syntax".to_owned(),
+                member: kind.to_owned(),
+            };
+            graph.insert_under(BTreeSet::from([candidate]), |graph| {
+                graph.insert(GraphFact::SymbolDetails {
+                    address: SymbolNode::Established(&id),
+                    name: "key",
+                    kind,
+                    language: &typescript,
+                    revision: &revision,
+                })
+            })?;
+        }
+    }
+    Ok(graph.build())
+}
+
+/// Candidates that differ in their kind alone answer a query that does not read the kind, however
+/// many addresses they share. Each row still names both candidates.
+#[test]
+fn facts_that_candidates_share_make_no_resolutions() -> Result<(), RiftError> {
+    let dataset = namesakes(200)?;
+    for text in [
+        "SELECT ?s { ?s :name 'key' }",
+        "SELECT ?s { ?s a :Symbol; :name 'key' }",
+        "SELECT ?s ?r { ?s a :Symbol; :name 'key'; :language 'typescript'; :revision ?r }",
+    ] {
+        let Ok(GraphAnswer::Solutions(table)) = outcome(&dataset, text)? else {
+            panic!("a SELECT must answer solutions: {text}");
+        };
+        assert_eq!(table.rows.len(), 200, "{text}");
+        for position in 0..200 {
+            let candidates = &table.candidates[&position];
+            let kinds = candidates.iter().map(|candidate| candidate.member.as_str());
+            assert_eq!(
+                kinds.collect::<Vec<_>>(),
+                ["property", "variable"],
+                "{text}"
+            );
+        }
+    }
+    let count = "SELECT (COUNT(?s) AS ?n) { ?s :name 'key' }";
+    let Ok(GraphAnswer::Solutions(table)) = outcome(&dataset, count)? else {
+        panic!("a count that no candidate changes must answer");
+    };
+    assert!(
+        matches!(&table.rows[..], [row]
+            if matches!(&row[..], [Some(GraphTerm::Literal { value, .. })] if value == "200")),
+        "{table:?}"
+    );
+    // The language alone is a row for each symbol, although all of them are equal.
+    let Ok(GraphAnswer::Solutions(table)) =
+        outcome(&dataset, "SELECT ?l { ?s :name 'key'; :language ?l }")?
+    else {
+        panic!("a SELECT must answer solutions");
+    };
+    assert_eq!(table.rows.len(), 200);
+    Ok(())
+}
+
+/// A fact that all candidates share proves that the graph is not empty, so the ones that tell
+/// them apart make no resolutions.
+#[test]
+fn a_shared_fact_proves_the_graph_without_resolutions() -> Result<(), RiftError> {
+    let dataset = namesakes(200)?;
+    for value in ["1", "COUNT(*)"] {
+        let text = format!("SELECT ({value} AS ?v) {{ GRAPH <urn:rift:graph:local> {{}} }}");
+        let answer = outcome(&dataset, &text)?;
+        let Ok(GraphAnswer::Solutions(table)) = answer else {
+            panic!("{text}: {answer:?}");
+        };
+        assert!(
+            matches!(&table.rows[..], [row]
+                if matches!(&row[..], [Some(GraphTerm::Literal { value, .. })] if value == "1")),
+            "{text}: {table:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `GRAPH` answers when the graph has a fact, also one that the query does not read and that
+/// each candidate states differently.
+#[test]
+fn a_graph_of_facts_the_query_does_not_read_is_there() -> Result<(), RiftError> {
+    let mut graph = GraphDataset::builder(GraphLimits::default());
+    for (module, target) in [("reader", DECODE), ("writer", ENCODE)] {
+        graph.insert_under(BTreeSet::from([choice(PARSE, module, "0")]), |graph| {
+            graph.insert(GraphFact::Relation {
+                source: &symbol(PARSE),
+                relation: SymbolRelation::Calls,
+                target: &symbol(target),
+            })
+        })?;
+    }
+    let text = "SELECT (1 AS ?v) { GRAPH <urn:rift:graph:local> {} }";
+    let Ok(GraphAnswer::Solutions(table)) = outcome(&graph.build(), text)? else {
+        panic!("a SELECT must answer solutions");
+    };
+    assert_eq!(table.rows.len(), 1);
+    Ok(())
+}
+
+/// A fact that tells the candidates apart is read under each of them.
+#[test]
+fn a_fact_that_differs_between_candidates_is_read_under_each() -> Result<(), RiftError> {
+    let dataset = namesakes(2)?;
+    let text = "SELECT ?s ?k { ?s :name 'key'; :kind ?k } ORDER BY ?s ?k";
+    let Ok(GraphAnswer::Solutions(table)) = outcome(&dataset, text)? else {
+        panic!("a SELECT must answer solutions: {text}");
+    };
+    assert_eq!(table.rows.len(), 4);
+    let count = "SELECT (COUNT(?s) AS ?n) { ?s :kind 'variable' }";
+    assert_eq!(
+        outcome(&dataset, count)?,
+        Err(SymbolUnavailableReason::Selection)
+    );
     Ok(())
 }
 

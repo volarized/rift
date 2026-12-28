@@ -21,23 +21,44 @@ use super::query::GraphQuery;
 type Row = Vec<Option<GraphTerm>>;
 /// The candidate kept per shared IRI; `None` where the resolver facts admit none.
 type Picks<'a> = BTreeMap<String, Option<&'a OccurrenceCandidate>>;
+/// One value per resolver fact.
+type World<'a> = BTreeMap<&'a str, &'a str>;
 
 /// Every viable resolution of one dataset, and the graphs each evaluates over.
 pub(super) struct Resolutions<'a> {
-    viable: Vec<(Picks<'a>, Vec<GraphName>)>,
+    viable: Vec<Resolution<'a>>,
     every: Vec<GraphName>,
+    /// The candidates of each shared IRI that no fact the query reads tells apart.
+    alike: BTreeMap<String, BTreeSet<&'a OccurrenceCandidate>>,
+}
+
+/// The graphs that hold together, and every choice of candidates they hold under.
+struct Resolution<'a> {
+    kept: Vec<(World<'a>, Picks<'a>)>,
+    graphs: Vec<GraphName>,
 }
 
 impl<'a> Resolutions<'a> {
     /// Enumerates one resolution per value of each resolver fact that tells candidates of a
-    /// shared IRI apart, times the candidates those facts still leave at one IRI.
+    /// shared IRI apart, times the candidates those facts still leave at one IRI. Only the
+    /// graphs `read` accepts hold a fact the query can read, so the other ones, and the IRIs
+    /// that only they mention, tell no resolutions apart.
     ///
     /// # Errors
     /// Returns `result_bound` past `resolutions_max`.
     pub(super) fn of(
         choices: &'a BTreeMap<BTreeSet<OccurrenceCandidate>, NamedNode>,
+        read: impl Fn(&NamedNode) -> bool,
         resolutions_max: usize,
     ) -> Result<Self, SymbolUnavailableReason> {
+        let read = choices
+            .iter()
+            .filter(|(_, graph)| read(graph))
+            .collect::<Vec<_>>();
+        let told_apart = read
+            .iter()
+            .flat_map(|(set, _)| set.iter().map(candidate_iri))
+            .collect::<BTreeSet<_>>();
         let mut shared = BTreeMap::<String, BTreeSet<&OccurrenceCandidate>>::new();
         for candidate in choices.keys().flatten() {
             shared
@@ -46,6 +67,9 @@ impl<'a> Resolutions<'a> {
                 .insert(candidate);
         }
         shared.retain(|_, candidates| candidates.len() > 1);
+        let (shared, alike) = shared
+            .into_iter()
+            .partition::<BTreeMap<_, _>, _>(|(symbol, _)| told_apart.contains(symbol));
         let mut facts = BTreeMap::<&str, Vec<&str>>::new();
         for (name, value) in shared
             .values()
@@ -57,11 +81,11 @@ impl<'a> Resolutions<'a> {
                 values.push(value);
             }
         }
-        let mut worlds = vec![BTreeMap::new()];
+        let mut worlds = vec![World::new()];
         for (name, values) in facts {
             worlds = extended(&worlds, &name, &values, resolutions_max)?;
         }
-        let mut viable = BTreeMap::<Vec<&NamedNode>, Picks<'a>>::new();
+        let mut viable = BTreeMap::<Vec<&NamedNode>, Vec<(World<'a>, Picks<'a>)>>::new();
         for world in &worlds {
             let mut picks = vec![Picks::new()];
             for (symbol, candidates) in &shared {
@@ -81,8 +105,11 @@ impl<'a> Resolutions<'a> {
                 picks = extended(&picks, symbol, &admitted, resolutions_max)?;
             }
             for picks in picks {
-                let held = choices.iter().filter(|(set, _)| holds(set, &picks));
-                viable.insert(held.map(|(_, graph)| graph).collect(), picks);
+                let held = read.iter().filter(|(set, _)| holds(set, &picks));
+                viable
+                    .entry(held.map(|(_, graph)| *graph).collect())
+                    .or_default()
+                    .push((world.clone(), picks));
                 if viable.len() > resolutions_max {
                     return Err(SymbolUnavailableReason::ResultBound);
                 }
@@ -94,11 +121,15 @@ impl<'a> Resolutions<'a> {
                 .collect::<Vec<_>>()
         };
         Ok(Self {
-            every: graphs(&mut choices.values()),
+            every: graphs(&mut read.iter().map(|(_, graph)| *graph)),
             viable: viable
                 .into_iter()
-                .map(|(held, picks)| (picks, graphs(&mut held.into_iter())))
+                .map(|(held, kept)| Resolution {
+                    kept,
+                    graphs: graphs(&mut held.into_iter()),
+                })
                 .collect(),
+            alike,
         })
     }
 
@@ -118,14 +149,26 @@ impl<'a> Resolutions<'a> {
         let mut answers = self
             .viable
             .iter()
-            .map(|(_, graphs)| run(query.query(), graphs));
+            .map(|resolution| run(query.query(), &resolution.graphs));
         if self.viable.len() == 1 || query.is_exact() {
-            let Some(first) = answers.next().transpose()? else {
+            let Some(mut first) = answers.next().transpose()? else {
                 return Ok(Err(SymbolUnavailableReason::Selection));
             };
             for next in answers {
                 if !agree(&first, &next?) {
                     return Ok(Err(SymbolUnavailableReason::Selection));
+                }
+            }
+            if let GraphAnswer::Solutions(table) = &mut first
+                && !query.is_exact()
+                && !self.alike.is_empty()
+            {
+                let only = BTreeSet::from([0]);
+                for (position, row) in table.rows.iter().enumerate() {
+                    let candidates = self.candidates(row, &only);
+                    if !candidates.is_empty() {
+                        table.candidates.insert(position, candidates);
+                    }
                 }
             }
             return Ok(Ok(first));
@@ -145,7 +188,8 @@ impl<'a> Resolutions<'a> {
         let mut observed = BTreeMap::<Row, (usize, BTreeSet<usize>)>::new();
         let mut rows = Vec::new();
         let mut variables = Vec::new();
-        let worlds = std::iter::once(&self.every).chain(self.viable.iter().map(|(_, held)| held));
+        let held = self.viable.iter().map(|resolution| &resolution.graphs);
+        let worlds = std::iter::once(&self.every).chain(held);
         for (position, graphs) in worlds.enumerate() {
             let GraphAnswer::Solutions(table) = run(&unsliced, graphs)? else {
                 return Ok(Err(SymbolUnavailableReason::Selection));
@@ -193,30 +237,32 @@ impl<'a> Resolutions<'a> {
     }
 
     /// The candidates `row` holds under: those kept at the shared IRIs it names, and those
-    /// every resolution in `by` keeps when another resolution lacks the row.
+    /// every resolution in `by` keeps when another resolution lacks the row. At an IRI whose
+    /// candidates the query can't tell apart, those are all that agree with the resolver facts.
     fn candidates(&self, row: &Row, by: &BTreeSet<usize>) -> BTreeSet<OccurrenceCandidate> {
-        let kept = |resolution: &usize| {
-            let (picks, _) = &self.viable[*resolution];
-            picks
-                .iter()
-                .filter_map(|(symbol, pick)| Some((symbol, (*pick)?)))
+        let choices = || {
+            by.iter()
+                .flat_map(|resolution| &self.viable[*resolution].kept)
         };
-        let named = |symbol: &String| {
-            row.iter()
-                .any(|term| matches!(term, Some(GraphTerm::Iri(iri)) if iri == symbol.as_str()))
+        let named = || {
+            row.iter().filter_map(|term| match term {
+                Some(GraphTerm::Iri(iri)) => Some(iri),
+                _ => None,
+            })
         };
-        let mut found = by
-            .iter()
-            .flat_map(kept)
-            .filter(|(symbol, _)| named(symbol))
-            .map(|(_, candidate)| candidate)
+        let mut found = choices()
+            .flat_map(|(_, picks)| named().filter_map(|iri| *picks.get(iri)?))
             .collect::<BTreeSet<_>>();
+        let alike = named().filter_map(|iri| self.alike.get(iri));
+        found.extend(alike.flatten().filter(|candidate| {
+            choices().any(|(world, _)| {
+                let mut facts = candidate.binding.facts().iter();
+                facts.all(|(name, value)| world.get(name.as_str()).is_none_or(|kept| kept == value))
+            })
+        }));
         if by.len() < self.viable.len() {
-            let mut always = by.iter().map(|resolution| {
-                kept(resolution)
-                    .map(|(_, candidate)| candidate)
-                    .collect::<BTreeSet<_>>()
-            });
+            let mut always = choices()
+                .map(|(_, picks)| picks.values().copied().flatten().collect::<BTreeSet<_>>());
             let first = always.next().unwrap_or_default();
             found.extend(always.fold(first, |held, next| &held & &next));
         }

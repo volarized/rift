@@ -48,6 +48,9 @@ pub(super) struct Admission {
     /// The constant names that select every fact the patterns read, while they do.
     pub(super) names: Option<BTreeSet<String>>,
     pub(super) reification: EdgeReification,
+    /// The predicates of the facts outside retrieval services that can take part in the answer,
+    /// or `None` when every fact can. Whether the local graph has a fact at all is no part of it.
+    pub(super) predicates: Option<BTreeSet<NamedNode>>,
     /// Whether the answer must hold in every resolution: any form but a `SELECT` of positive
     /// patterns under at most an outer slice.
     pub(super) answer: AnswerRequirement,
@@ -128,6 +131,7 @@ pub(super) fn admit(query: &mut Query, limits: &GraphLimits) -> Result<Admission
         },
         semantics: (!describes).then(SemanticInventory::default),
         names: Some(BTreeSet::new()),
+        predicates: (!describes).then(BTreeSet::new),
         named_local,
         ..Admission::default()
     };
@@ -191,6 +195,14 @@ impl Admission {
         {
             self.refuse_inventory(unserved);
         }
+    }
+
+    /// Adds predicates whose facts the query reads; `None` reads every fact.
+    fn read_predicates(&mut self, read: Option<BTreeSet<NamedNode>>) {
+        self.predicates = self.predicates.take().zip(read).map(|(mut held, read)| {
+            held.extend(read);
+            held
+        });
     }
 
     fn refuse_inventory(&mut self, unserved: String) {
@@ -340,6 +352,7 @@ fn admit_pattern<'a>(
                 admission.symbol_only = false;
                 admission.history.supported = false;
                 admission.refuse_inventory(format!("GRAPH {name}"));
+                admission.read_predicates(None);
             }
         }
         QueryExpression::Path { path, .. } if !pending.in_retrieval => {
@@ -348,6 +361,7 @@ fn admit_pattern<'a>(
             admission.symbol_only = false;
             admission.history.supported = false;
             admission.include(|required, _| required.include_path(path));
+            admission.read_predicates(path_predicates(path));
             admission.names = None;
         }
         QueryExpression::Bgp { patterns } if !pending.in_retrieval && !patterns.is_empty() => {
@@ -368,6 +382,15 @@ fn admit_pattern<'a>(
             }
             let symbols = SymbolTerms::within(patterns, &pending.symbols);
             admission.history.include_patterns(patterns, &symbols);
+            admission.read_predicates(
+                patterns
+                    .iter()
+                    .map(|pattern| match &pattern.predicate {
+                        NamedNodePattern::NamedNode(predicate) => Some(predicate.clone()),
+                        NamedNodePattern::Variable(_) => None,
+                    })
+                    .collect(),
+            );
             admission.include(|required, reifier| {
                 required.include_patterns(patterns, &pending.symbols, &mut reifier.required)
             });
@@ -404,6 +427,30 @@ fn admit_pattern<'a>(
     }
     push_pattern_children(pattern, pending);
     Ok(())
+}
+
+/// The predicates `path` follows, or `None` when it also reaches resources of other facts: a
+/// path of no step holds at every resource, and a negated set names what it does not follow.
+fn path_predicates(path: &PropertyPathExpression) -> Option<BTreeSet<NamedNode>> {
+    let mut predicates = BTreeSet::new();
+    let mut pending = vec![path];
+    while let Some(path) = pending.pop() {
+        match path {
+            PropertyPathExpression::Link(predicate) => {
+                predicates.insert(predicate.clone());
+            }
+            PropertyPathExpression::Inv(path) | PropertyPathExpression::OneOrMorePath(path) => {
+                pending.push(path);
+            }
+            PropertyPathExpression::Seq(left, right) | PropertyPathExpression::Alt(left, right) => {
+                pending.extend([left.as_ref(), right.as_ref()]);
+            }
+            PropertyPathExpression::ZeroOrMorePath(_)
+            | PropertyPathExpression::ZeroOrOnePath(_)
+            | PropertyPathExpression::Nps(_) => return None,
+        }
+    }
+    Some(predicates)
 }
 
 fn reads_namespace_pattern(pattern: &TriplePattern) -> bool {

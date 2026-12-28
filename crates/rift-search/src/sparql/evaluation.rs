@@ -238,7 +238,8 @@ impl GraphDataset {
     ///
     /// A `SELECT` of positive patterns answers the rows any resolution observes. Every other
     /// form answers only what every resolution agrees on: `selection` reports resolutions that
-    /// answer differently, `result_bound` more resolutions than one read evaluates.
+    /// answer differently, `result_bound` more resolutions than one read evaluates. Candidates
+    /// that no fact the query can read tells apart make no resolution of their own.
     ///
     /// Evaluation runs on the query thread while the calling thread holds the deadline: at the
     /// evaluation timeout it cancels `cancellation`, which spareval checks at every dataset read
@@ -260,7 +261,25 @@ impl GraphDataset {
         query: &GraphQuery,
         cancellation: &QueryCancellation,
     ) -> Result<Result<GraphAnswer, SymbolUnavailableReason>, RiftError> {
-        let resolutions = match Resolutions::of(self.choices(), self.limits().resolutions_max()) {
+        // `GRAPH` answers nothing when the local graph is empty. A fact that holds for every
+        // candidate proves that it is not. Without one, any fact can decide it.
+        let settled = || {
+            let mut facts = self
+                .triples()
+                .quads_for_graph_name(oxrdf::GraphNameRef::DefaultGraph);
+            facts.next().is_some()
+        };
+        let decided = !query.names_local_graph() || settled();
+        let predicates = query.admission().predicates.as_ref().filter(|_| decided);
+        let read = |graph: &oxrdf::NamedNode| {
+            predicates.is_none_or(|read| {
+                self.triples()
+                    .quads_for_graph_name(graph)
+                    .any(|fact| read.contains(&fact.predicate))
+            })
+        };
+        let most = self.limits().resolutions_max();
+        let resolutions = match Resolutions::of(self.choices(), read, most) {
             Ok(resolutions) => resolutions,
             Err(reason) => return Ok(Err(reason)),
         };
