@@ -111,7 +111,7 @@ rift configure mcp --path <FILE>
 1. Run [`rift config recommend`](/docs/cli#rift-config-recommend) from the project directory.
    It reads the visible project files and prints one block per detected language: an install
    command when the language server is missing and Rift knows one, then the `rift config set`
-   command that selects the server. It leaves `rift.toml` unchanged.
+   commands that select the server. It leaves `rift.toml` unchanged.
 2. Apply the proposed configuration blocks: run the printed commands, or set the same properties
    in `rift.toml` (see [LSP recommendations](/docs/developer/configuration#lsp-recommendations)).
    Read each install command before you run it.
@@ -184,27 +184,32 @@ Run `rift config recommend` at the repository root. It finds the bun project in 
 the uv project in `backend/`, and prints a profile for each:
 
 ```text
-python in backend
-  origin: backend/app/main.py
-  embedded engine: ty
-  rift config set 'profiles.backend' '{ root = '\''backend'\'', languages = { '\''python'\'' = { lsp = { embedded = '\''ty'\'' } } } }'
-  scope: local:backend
-  primary source excludes this project folder
-typescript:tsx in frontend
-  origin: frontend/src/App.tsx
-  executable missing: typescript-language-server
-  bun add --ignore-scripts --cwd 'frontend' --dev typescript-language-server typescript
-  rift config set 'profiles.frontend' '{ root = '\''frontend'\'', languages = { '\''typescript:tsx'\'' = { lsp = { package_manager = '\''bun'\'' } } } }'
-  scope: local:frontend
-  primary source excludes this project folder
+🔍 2 language servers recommended for /work/example-project
+
+LANGUAGE        ROOT      ORIGIN                SERVER                      STATE
+python          backend   backend/app/main.py   ty                          embedded
+typescript:tsx  frontend  frontend/src/App.tsx  typescript-language-server  missing
+
+💡 Config recommendations:
+python:
+    server: ty (roots: backend)
+    rift config set profiles.backend.root backend
+    rift config set profiles.backend.languages.python.lsp.embedded ty
+    scope: local:backend (primary source excludes this project folder; roots: backend)
+typescript:
+    server: typescript-language-server (roots: frontend)
+    bun add --ignore-scripts --cwd frontend --dev typescript-language-server typescript
+    rift config set profiles.frontend.root frontend
+    rift config set profiles.frontend.languages.typescript:tsx.lsp.package_manager bun
+    scope: local:frontend (primary source excludes this project folder; roots: frontend)
 ```
 
-Each `rift config set` command writes one profile into the root `rift.toml`, and `scope` is the
-name the agent uses to read it. The `docs/` folder has no package manifest, so add its profile
-yourself:
+Each `rift config set` command sets one property in the root `rift.toml`, and `scope` is the name
+the agent uses to read the profile. Run the commands in the order shown: Rift refuses a profile
+without a `root`. The `docs/` folder has no package manifest, so add its profile yourself:
 
 ```sh
-rift config set profiles.docs "{ root = 'docs' }"
+rift config set profiles.docs.root docs
 ```
 
 Written out as tables, the root `rift.toml` then holds three profiles:

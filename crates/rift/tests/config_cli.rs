@@ -1041,7 +1041,7 @@ fn test_config_cli_other_folders_restart_nothing_and_name_the_main_file() -> Tes
     assert_eq!(
         said(&output),
         harness::status_text(&format!(
-            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml of the main worktree only:\n\n    rift config set server.workspaces 19 --path {}",
+            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml of the main worktree only:\n\n    rift config set --path {} server.workspaces 19",
             harness::printed_path(&linked.join("rift.toml"))?,
             harness::command_path(&main)?
         ))
@@ -1092,7 +1092,7 @@ fn test_config_cli_other_folders_restart_nothing_and_name_the_main_file() -> Tes
     assert_eq!(
         said(&output),
         harness::status_text(&format!(
-            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml of the main worktree only:\n\n    rift config set server.workspaces 19 --path {}",
+            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml of the main worktree only:\n\n    rift config set --path {} server.workspaces 19",
             harness::printed_path(&web.join("rift.toml"))?,
             harness::command_path(&main)?
         ))
@@ -1175,7 +1175,7 @@ fn test_config_cli_history_restarts_from_main_and_asks_in_a_linked_worktree() ->
     assert_eq!(
         said(&output),
         harness::status_text(&format!(
-            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml at the worktree's root only:\n\n    rift config set {PROPERTY} 7 --path {}",
+            "✨ configuration written: {}\n💡 Nothing restarted. The server reads rift.toml at the worktree's root only:\n\n    rift config set --path {} {PROPERTY} 7",
             harness::printed_path(&nested.join("rift.toml"))?,
             harness::command_path(&linked)?
         ))

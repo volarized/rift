@@ -83,8 +83,7 @@ export async function WorkspaceMapExample() {
     lang: "json",
     codeblock: {
       title: "rift://map",
-      className:
-        "m-0 rounded-none border-0 shadow-none [&_pre]:w-full [&_pre]:break-words [&_pre]:whitespace-pre-wrap",
+      className: "m-0 rounded-none border-0 shadow-none",
       viewportProps: { "aria-label": "Map JSON", className: "max-h-[32rem]" },
     },
   });
@@ -94,8 +93,7 @@ export async function WorkspaceMapExample() {
     lang: "text",
     codeblock: {
       title: "rift://map",
-      className:
-        "m-0 rounded-none border-0 shadow-none [&_pre]:w-full [&_pre]:break-words [&_pre]:whitespace-pre-wrap",
+      className: "m-0 rounded-none border-0 shadow-none",
       viewportProps: { "aria-label": "Map text", className: "max-h-[32rem]" },
     },
   });

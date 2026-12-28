@@ -36,7 +36,7 @@ use rift_protocol::lock::{ServerIndexStatus, ServerLock};
 pub(super) enum ConfigCommand {
     /// Set one property of this project's rift.toml, checked against the configuration schema.
     Set {
-        /// Dotted property path, such as telemetry.disabled or languages.rust.lsp.
+        /// Dotted property path, such as telemetry.disabled or languages.python.lsp.embedded.
         property: String,
         /// The value: taken as written for a string property, otherwise parsed as a TOML value.
         #[arg(allow_hyphen_values = true)]
@@ -214,7 +214,7 @@ fn written_lines(written: &Written, server: &ServerAction, style: OutputStyle) -
                     StatusLine::bare(),
                     StatusLine::bare()
                         .plain("    ")
-                        .command(format!("rift config set {property} {value} --path {root}")),
+                        .command(format!("rift config set --path {root} {property} {value}")),
                 ]);
             } else {
                 lines.push(
@@ -1362,7 +1362,7 @@ mod tests {
         };
         let plain = hint("/work/main", "19");
         assert!(
-            plain.ends_with("    rift config set server.workspaces 19 --path /work/main\n"),
+            plain.ends_with("    rift config set --path /work/main server.workspaces 19\n"),
             "{plain}"
         );
         for (main, value) in [

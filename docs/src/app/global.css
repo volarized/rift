@@ -151,6 +151,16 @@
   --shiki-dark: var(--answer-error);
 }
 
+/* Fumadocs draws scroll bars in the border color, which is hard to see on an example. */
+.example-panel .fd-scroll-container::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.example-panel .fd-scroll-container::-webkit-scrollbar-thumb {
+  background: var(--muted-foreground);
+}
+
 /* Fumadocs uses its primary color for both text and fills. */
 :root,
 .dark {
