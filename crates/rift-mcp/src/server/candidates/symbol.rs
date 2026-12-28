@@ -854,22 +854,22 @@ fn candidate_read(
     missing: MissingSymbols,
 ) -> Result<SymbolCandidateReads, RiftError> {
     let (served, context) = (reads.served_revision()?, reads.local_context()?);
-    let symbols = params
+    let mut symbols = params
         .fqdn
         .iter()
         .map(|fqdn| {
             let request = params.candidate(fqdn);
             match select_source(reads, &served, params.revision.as_ref(), request.clone())? {
-                Ok(request) if missing == MissingSymbols::Unexplained => {
-                    reads.held_symbol_candidates(&request, &context)
-                }
-                Ok(request) => reads.symbol_candidates(&request, &context),
+                Ok(request) => reads.held_symbol_candidates(&request, &context),
                 Err(reason) => {
                     Err(reason.read_error("symbols", &SymbolReadErrorContext::symbol(&request)))
                 }
             }
         })
         .collect::<Result<Vec<_>, RiftError>>()?;
+    if missing != MissingSymbols::Unexplained {
+        reads.explain_missing(&mut symbols)?;
+    }
     Ok(SymbolCandidateReads {
         context: None,
         revision: served,
@@ -1926,6 +1926,45 @@ mod tests {
             .ok_or_else(|| format!("the use of the library: {outgoing:#?}"))?;
         assert!(library.path.is_none(), "{library:#?}");
         assert_eq!(closest.load(std::sync::atomic::Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// Each missing address of a list gets the closest symbols it gets when it is asked alone,
+    /// and a symbol between them stays as it is.
+    #[tokio::test]
+    async fn missing_symbols_of_a_list_answer_as_each_alone() -> TestResult {
+        let (_directory, server) = edge_server(
+            "export function load_config() {}\nexport function known() {}\nexport class Shape {}\n",
+        )
+        .await?;
+        let addresses = [
+            "rift://symbol/typescript/index#load_confg",
+            "rift://symbol/typescript/index#known",
+            "rift://symbol/typescript/index#Shap",
+            "rift://symbol/python/index#known",
+        ];
+        let asked = |addresses: &[&str]| -> TestResult<SymbolsRequest> {
+            Ok(serde_json::from_value(json!({ "fqdn": addresses }))?)
+        };
+        let Json(together) = server.read_symbols(asked(&addresses)?).await?;
+        let mut alone = Vec::new();
+        for address in addresses {
+            alone.push(read_one(&server, asked(&[address])?).await?);
+        }
+        let closest = alone
+            .iter()
+            .map(|read| read.closest.first().map(SymbolAddress::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            closest,
+            [
+                Some("rift://symbol/typescript/index#load_config"),
+                None,
+                Some("rift://symbol/typescript/index#Shape"),
+                None,
+            ]
+        );
+        assert_eq!(together.symbols, alone);
         Ok(())
     }
 

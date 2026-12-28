@@ -14,6 +14,12 @@ use crate::file_lines::FileLines;
 /// The most lines of code a source preview holds.
 const SYMBOL_PREVIEW_LINES: usize = 100;
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread passed over the served symbols for closest names.
+    static CLOSEST_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether the project tree a service serves holds one owner-qualified symbol.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SymbolPresence {
@@ -103,17 +109,58 @@ impl ReadService {
         context: &rift_protocol::context::LocalContext,
     ) -> Result<rift_protocol::symbol_read::SymbolCandidatesResult, RiftError> {
         let mut answer = self.held_symbol_candidates(request, context)?;
-        if answer.pagination.total == 0 {
-            answer.library = self.unread_library(&request.fqdn)?;
-            if answer.library.is_none() {
-                answer.closest = self.closest_to_missing(&request.fqdn)?;
-            }
-        }
+        self.explain_missing(std::slice::from_mut(&mut answer))?;
         Ok(answer)
     }
 
+    /// Names, for each of `answers` without a candidate, its library, else the closest served
+    /// symbols. The closest symbols of all of them take one pass over the served symbols.
+    ///
+    /// # Errors
+    /// Returns the index read failure.
+    pub fn explain_missing(
+        &self,
+        answers: &mut [rift_protocol::symbol_read::SymbolCandidatesResult],
+    ) -> Result<(), RiftError> {
+        let mut unknown = Vec::new();
+        for answer in answers
+            .iter_mut()
+            .filter(|answer| answer.pagination.total == 0)
+        {
+            answer.library = self.unread_library(&answer.fqdn)?;
+            // An address the served tree holds was left out by the source or the binding of
+            // the request, so it is no misspelling.
+            if answer.library.is_none()
+                && self
+                    .index
+                    .symbol_view()?
+                    .established_identity(&answer.fqdn)
+                    .is_none()
+            {
+                unknown.push(answer);
+            }
+        }
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let wanted = unknown
+            .iter()
+            .map(|answer| answer.fqdn.clone())
+            .collect::<Vec<_>>();
+        let view = self.index.symbol_view()?;
+        let closest = closest_to_each(
+            &wanted,
+            ClosestScope::Language,
+            view.established_identities(),
+        );
+        for (answer, closest) in unknown.into_iter().zip(closest) {
+            answer.closest = closest.into_iter().cloned().collect();
+        }
+        Ok(())
+    }
+
     /// Reads candidates like [`Self::symbol_candidates`], and leaves an address without one
-    /// unexplained: its library and closest symbols take a pass over every served symbol.
+    /// unexplained: [`Self::explain_missing`] passes over every served symbol.
     ///
     /// # Errors
     /// Returns the failures of [`Self::symbol_candidates`].
@@ -513,49 +560,118 @@ pub(super) enum ClosestScope {
 /// The served symbols in `scope` whose addresses come closest to `symbol`, nearest first: the
 /// same module, then the name ranking of `rift-ranking` (identifier match class, then shared
 /// trigrams of the name), then the address. Empty when `scope` holds no served symbol.
-pub(super) fn closest_symbols<'a>(
-    symbol: &rift_protocol::identity::SymbolAddress,
+pub(super) fn closest_symbols<'symbols>(
+    symbol: &SymbolAddress,
     scope: ClosestScope,
-    symbols: impl Iterator<Item = &'a rift_protocol::identity::SymbolAddress>,
-) -> Vec<&'a rift_protocol::identity::SymbolAddress> {
-    let language = symbol.language();
-    let module = symbol.path().module().to_vec();
-    let wanted = symbol_name(symbol);
-    let matcher = rift_ranking::IdentifierMatcher::new(&wanted);
-    let wanted_trigrams = rift_ranking::trigram_set(&wanted);
-    let mut closest = Vec::with_capacity(SYMBOL_CLOSEST_MAX);
-    for id in symbols.filter(|id| id.language() == language) {
-        let same_module = id.path().module() == module;
-        if scope == ClosestScope::Module && !same_module {
-            continue;
-        }
-        let name = symbol_name(id);
-        let class = matcher
-            .matches(&name, &id.qualified_path().join("::"))
-            .map(|found| std::cmp::Reverse(found.class()));
-        let shared = rift_ranking::trigram_set(&name)
-            .intersection(&wanted_trigrams)
-            .count();
-        let rank = (same_module, class, shared);
-        let position = closest
-            .iter()
-            .position(
-                |(other_rank, other): &(_, &rift_protocol::identity::SymbolAddress)| {
-                    rank > *other_rank || (rank == *other_rank && id < *other)
-                },
-            )
-            .unwrap_or(closest.len());
-        if position < SYMBOL_CLOSEST_MAX {
-            closest.insert(position, (rank, id));
-            closest.truncate(SYMBOL_CLOSEST_MAX);
-        }
-    }
-    closest.into_iter().map(|(_, id)| id).collect()
+    symbols: impl Iterator<Item = &'symbols SymbolAddress>,
+) -> Vec<&'symbols SymbolAddress> {
+    closest_to_each(std::slice::from_ref(symbol), scope, symbols)
+        .pop()
+        .unwrap_or_default()
 }
 
-/// The last path segment of `id`, the name a ranking compares.
-fn symbol_name(id: &rift_protocol::identity::SymbolAddress) -> String {
-    id.qualified_path().last().cloned().unwrap_or_default()
+/// What [`closest_symbols`] gives for each address of `wanted`, from one pass over `symbols`.
+fn closest_to_each<'symbols>(
+    wanted: &[SymbolAddress],
+    scope: ClosestScope,
+    symbols: impl Iterator<Item = &'symbols SymbolAddress>,
+) -> Vec<Vec<&'symbols SymbolAddress>> {
+    #[cfg(test)]
+    CLOSEST_PASSES.set(CLOSEST_PASSES.get() + 1);
+    let paths = wanted.iter().map(SymbolAddress::path).collect::<Vec<_>>();
+    let mut searches = wanted
+        .iter()
+        .zip(&paths)
+        .map(|(symbol, path)| ClosestSearch::new(symbol.language(), path))
+        .collect::<Vec<_>>();
+    for id in symbols {
+        let language = id.language();
+        if searches.iter().all(|search| search.language != language) {
+            continue;
+        }
+        let path = id.path();
+        let name = last_component(&path);
+        let mut compared = None;
+        for search in searches
+            .iter_mut()
+            .filter(|search| search.language == language)
+        {
+            let same_module = path.module() == search.module;
+            if scope == ClosestScope::Module && !same_module {
+                continue;
+            }
+            let (qualified_name, trigrams) = compared.get_or_insert_with(|| {
+                (
+                    path.as_components().join("::"),
+                    rift_ranking::trigram_set(name),
+                )
+            });
+            let class = search
+                .matcher
+                .matches(name, qualified_name)
+                .map(|found| std::cmp::Reverse(found.class()));
+            let shared = trigrams.intersection(&search.trigrams).count();
+            search.offer(id, (same_module, class, shared));
+        }
+    }
+    searches
+        .into_iter()
+        .map(|search| search.closest.into_iter().map(|(_, id)| id).collect())
+        .collect()
+}
+
+/// How close a served symbol comes to a wanted address: whether it is in the same module, how
+/// its name matches, and how many trigrams the names share. The greater is the closer.
+type ClosestRank = (
+    bool,
+    Option<std::cmp::Reverse<rift_ranking::IdentifierMatchClass>>,
+    usize,
+);
+
+/// One wanted address, and the closest symbols a pass has met so far, nearest first.
+struct ClosestSearch<'wanted, 'symbols> {
+    language: rift_protocol::read::Language,
+    module: &'wanted [String],
+    matcher: rift_ranking::IdentifierMatcher<'wanted>,
+    trigrams: std::collections::BTreeSet<String>,
+    closest: Vec<(ClosestRank, &'symbols SymbolAddress)>,
+}
+
+impl<'wanted, 'symbols> ClosestSearch<'wanted, 'symbols> {
+    fn new(
+        language: rift_protocol::read::Language,
+        path: &'wanted rift_protocol::identity::SymbolPath,
+    ) -> Self {
+        let name = last_component(path);
+        Self {
+            language,
+            module: path.module(),
+            matcher: rift_ranking::IdentifierMatcher::new(name),
+            trigrams: rift_ranking::trigram_set(name),
+            closest: Vec::with_capacity(SYMBOL_CLOSEST_MAX),
+        }
+    }
+
+    /// Keeps `id` when it comes closer than one of the symbols kept so far. The smaller address
+    /// wins between equal ranks.
+    fn offer(&mut self, id: &'symbols SymbolAddress, rank: ClosestRank) {
+        let position = self
+            .closest
+            .iter()
+            .position(|(other_rank, other)| {
+                rank > *other_rank || (rank == *other_rank && id < *other)
+            })
+            .unwrap_or(self.closest.len());
+        if position < SYMBOL_CLOSEST_MAX {
+            self.closest.insert(position, (rank, id));
+            self.closest.truncate(SYMBOL_CLOSEST_MAX);
+        }
+    }
+}
+
+/// The last component of `path`, the name a ranking compares.
+fn last_component(path: &rift_protocol::identity::SymbolPath) -> &str {
+    path.as_components().last().map_or("", String::as_str)
 }
 
 #[cfg(test)]
