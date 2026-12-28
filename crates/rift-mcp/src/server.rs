@@ -13654,6 +13654,64 @@ done
         Ok(())
     }
 
+    /// Asserts that `word` is found in the file at `path` alone, at `line`.
+    async fn assert_found_in(server: &RiftMcp, word: &str, path: &str, line: u64) -> TestResult {
+        search_after_population(server, word).await?;
+        let params: SearchParams =
+            serde_json::from_value(json!({"query": word, "target": "file"}))?;
+        let answer = server.answered_search(Parameters(params)).await?.0;
+        let found: Vec<_> = answer
+            .results
+            .iter()
+            .map(|hit| (hit.path.as_ref().map(|path| path.0.as_str()), hit.line))
+            .collect();
+        assert_eq!(found, [(Some(path), Some(line))], "{word}: {answer:?}");
+        Ok(())
+    }
+
+    /// Serves a split `guide.txt` beside a file called `guide.txt#1`, which is like the name
+    /// of a part, and finds the words of both under their own names, also after an edit of
+    /// each. The second file is within `max_chunk` first and past it after its edit.
+    async fn assert_names_like_parts_stay_apart(in_repository: bool) -> TestResult {
+        const NAMED_LIKE_A_PART: &str = "guide.txt#1";
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let filler = "one more line of plain text\n".repeat(40);
+        let long = |first: &str, last: &str| format!("{first}\n{filler}{last}\n");
+        super::hermetic_workspace(root, "[search.text]\nmax_chunk = \"1kb\"\n")?;
+        fs::write(root.join("guide.txt"), long("albatross", "lanternfish"))?;
+        fs::write(root.join(NAMED_LIKE_A_PART), "marmalade\n")?;
+        if in_repository {
+            rift_history::fixture::init(root);
+            rift_history::fixture::commit_all(root, "two guides");
+        }
+        let server = RiftMcp::build_settled(root, WorkspaceIndexLimits::default()).await?;
+        assert_found_in(&server, "albatross", "guide.txt", 1).await?;
+        assert_found_in(&server, "lanternfish", "guide.txt", 42).await?;
+        assert_found_in(&server, "marmalade", NAMED_LIKE_A_PART, 1).await?;
+
+        fs::write(root.join("guide.txt"), long("albatross", "cuttlefish"))?;
+        assert_found_in(&server, "cuttlefish", "guide.txt", 42).await?;
+        assert_found_in(&server, "marmalade", NAMED_LIKE_A_PART, 1).await?;
+
+        fs::write(root.join(NAMED_LIKE_A_PART), long("chutney", "periwinkle"))?;
+        assert_found_in(&server, "chutney", NAMED_LIKE_A_PART, 1).await?;
+        assert_found_in(&server, "periwinkle", NAMED_LIKE_A_PART, 42).await?;
+        assert_found_in(&server, "albatross", "guide.txt", 1).await?;
+        assert_found_in(&server, "cuttlefish", "guide.txt", 42).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn names_like_parts_stay_apart_in_a_folder() -> TestResult {
+        assert_names_like_parts_stay_apart(false).await
+    }
+
+    #[tokio::test]
+    async fn names_like_parts_stay_apart_in_a_repository() -> TestResult {
+        assert_names_like_parts_stay_apart(true).await
+    }
+
     /// Under `large_files = "skip"`, a file past `max_chunk` leaves text search and an
     /// answer whose `paths` reach it counts it in `large_file_skipped`, while its
     /// declaration still answers `symbols`; a file past `max_file` leaves the index.

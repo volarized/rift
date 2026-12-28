@@ -1547,7 +1547,7 @@ fn resolve_candidate<'a>(
     if value.starts_with(DECLARATION_ADDRESS_PREFIX) {
         return resolve_declaration(index, resolution.force_include, value);
     }
-    Ok(resolve_file(index, value))
+    Ok(resolve_file(index, identity))
 }
 
 /// Resolves a provider-local ranking key in the admitted declaration inventory.
@@ -1584,32 +1584,13 @@ pub(crate) fn declared<'a>(file: &'a IndexedFile, symbol: &'a SyntaxSymbol) -> S
     }
 }
 
-/// Separates a split text file's path from the index of one of its chunks.
-const CHUNK_SEPARATOR: char = '#';
-
-/// The file one path identity names: the file the whole identity spells when this
-/// snapshot holds one, and the file left when a chunk suffix is stripped otherwise, so
-/// every chunk of one split text file resolves to that file.
-///
-/// The whole identity is read first because a file name may carry the separator itself.
-/// A project path admits `#`, so `docs/note#1` is a file this index can hold; stripping
-/// first would read it as chunk 1 of `docs/note`, find no such file, and drop the hit.
-/// A held `docs/note#1` therefore wins over chunk 1 of a split `docs/note`, whose other
-/// chunks still name that file.
-fn resolve_file<'a>(index: &'a WorkspaceIndex, identity: &str) -> Option<ResolvedCandidate<'a>> {
-    held_file(index, identity).or_else(|| held_file(index, chunked_path(identity)?))
-}
-
-/// The path one chunk identity names, or nothing when `identity` carries no chunk suffix:
-/// the separator followed by the chunk's index and nothing else.
-fn chunked_path(identity: &str) -> Option<&str> {
-    let (path, chunk) = identity.rsplit_once(CHUNK_SEPARATOR)?;
-    let numbered = !chunk.is_empty() && chunk.bytes().all(|byte| byte.is_ascii_digit());
-    numbered.then_some(path)
-}
-
-/// The file `path` names in `index`, syntax-indexed or baseline text.
-fn held_file<'a>(index: &'a WorkspaceIndex, path: &str) -> Option<ResolvedCandidate<'a>> {
+/// The file `identity` names in `index`, syntax-indexed or baseline text: the split file
+/// for each of its parts, and the file at that path for any other identity.
+fn resolve_file<'a>(
+    index: &'a WorkspaceIndex,
+    identity: &DocumentIdentity,
+) -> Option<ResolvedCandidate<'a>> {
+    let path = identity.as_file_part().unwrap_or(identity.as_str());
     let path = ProjectPath::new(path.to_owned()).ok()?;
     if let Some(file) = index.file(&path) {
         return Some(ResolvedCandidate::SourceFile(file));
@@ -2725,7 +2706,7 @@ impl Tower {
         let documents = service.index_documents();
         let mut order: Vec<(DocumentIdentity, FieldSet)> = documents
             .iter()
-            .filter(|document| document.identity().as_str().starts_with("guide.txt#"))
+            .filter(|document| document.identity().as_file_part() == Some("guide.txt"))
             .map(|document| {
                 (
                     document.identity().clone(),
@@ -2757,11 +2738,52 @@ impl Tower {
         Ok(())
     }
 
-    /// A project path admits `#`, so a file name ending in the chunk separator and a
-    /// number is a path of its own. Stripping the suffix first resolved `docs/note#1` to
-    /// `docs/note`, found no such file, and dropped the hit.
+    /// A part of a split file and a file whose name ends in `#` and the number of that part
+    /// are two files to the store and in the answer, whether the second is split or not.
+    #[tokio::test]
+    async fn a_split_file_and_one_named_like_its_part_answer_under_their_own_names() -> TestResult {
+        let filler = "one more line of plain text\n".repeat(40);
+        for named_like_a_part in [
+            format!("marmalade\n{filler}periwinkle\n"),
+            "marmalade\n".to_owned(),
+        ] {
+            let directory = tempfile::tempdir()?;
+            fs::write(
+                directory.path().join("guide.txt"),
+                format!("albatross\n{filler}lanternfish\n"),
+            )?;
+            fs::write(directory.path().join("guide.txt#1"), &named_like_a_part)?;
+            let service = ReadService::build(
+                directory.path(),
+                WorkspaceIndexLimits::default(),
+                &SourceVisibility::default(),
+                &rift_core::TextFileInclusion::new(vec!["**".to_owned()], 1_024),
+                HistoryConfiguration::default(),
+            )?;
+            let store = published_store(&directory.path().join("search.db"), &service).await?;
+            for (word, path) in [
+                ("albatross", "guide.txt"),
+                ("lanternfish", "guide.txt"),
+                ("marmalade", "guide.txt#1"),
+                ("periwinkle", "guide.txt#1"),
+            ] {
+                if path == "guide.txt#1" && !named_like_a_part.contains(word) {
+                    continue;
+                }
+                let ranked = store_answer(&store, service.tree_revision(), word).await?;
+                let params: SearchParams =
+                    serde_json::from_value(json!({"query": word, "target": "file"}))?;
+                let result = service.search(&params, &ranked)?;
+                assert_eq!(hit_identities(&result), [path], "{word}: {result:#?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A project path may hold `#`, so a file name that ends in `#` and a number is read as
+    /// the path it is.
     #[test]
-    fn a_file_path_ending_in_the_chunk_separator_resolves_whole() -> TestResult {
+    fn a_file_name_ending_in_a_number_sign_and_a_number_resolves_whole() -> TestResult {
         let directory = tempfile::tempdir()?;
         fs::create_dir(directory.path().join("docs"))?;
         fs::write(directory.path().join("docs/note#1"), "lookout marker")?;
@@ -5040,7 +5062,7 @@ impl Tower {
         let documents = service.index_documents();
         let mut order: Vec<(DocumentIdentity, FieldSet)> = documents
             .iter()
-            .filter(|document| document.identity().as_str().starts_with("guide.txt#"))
+            .filter(|document| document.identity().as_file_part() == Some("guide.txt"))
             .map(|document| {
                 (
                     document.identity().clone(),

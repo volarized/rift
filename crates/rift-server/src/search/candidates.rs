@@ -168,7 +168,7 @@ impl<'inputs> DistinctHits<'inputs> {
 
     /// The place of the hit of `item`, which joins the places its order has `named`. One
     /// identity has several hits when an order gives it a text of its own. An order that ranks
-    /// it twice, as one does for a part of `a` and a file called `a#1`, names two places.
+    /// it twice names two places.
     fn place(&mut self, item: &'inputs SearchCandidateItem, named: &mut BTreeSet<usize>) -> usize {
         let places = self.places.entry(item.ranked.identity()).or_default();
         let held = places

@@ -11169,7 +11169,7 @@ fn push_text_documents(
             );
         }
         previous_offset = Some(chunk.byte_offset());
-        let identity = format!("{}#{index}", file.path().as_str());
+        let identity = DocumentIdentity::for_file_part(file.path(), index).into_inner();
         documents.extend(
             text_document(identity, file, name.as_deref(), chunk.content(), left_out)
                 .map(|document| document.at_byte_offset(chunk.byte_offset())),
@@ -17484,13 +17484,14 @@ mod tests {
             4,
             "an 8-line file chunked two lines at a time yields 4 units"
         );
-        let identities: Vec<&str> = units
+        let identities: Vec<_> = units
             .iter()
-            .map(|document| document.identity().as_str())
+            .map(|document| document.identity().clone())
             .collect();
+        let path = ProjectPath::new("big.txt").expect("valid path");
         assert_eq!(
             identities,
-            ["big.txt#0", "big.txt#1", "big.txt#2", "big.txt#3"]
+            [0, 1, 2, 3].map(|part| DocumentIdentity::for_file_part(&path, part))
         );
         let rejoined: String = units
             .iter()
@@ -21666,7 +21667,7 @@ mod tests {
         assert_eq!(small.byte_offset(), Some(0));
         let chunks: Vec<&IndexDocument> = documents
             .iter()
-            .filter(|document| document.identity().as_str().starts_with("big.txt#"))
+            .filter(|document| document.identity().as_file_part() == Some("big.txt"))
             .collect();
         assert!(chunks.len() > 2, "the big file splits: {}", chunks.len());
         for chunk in chunks {
