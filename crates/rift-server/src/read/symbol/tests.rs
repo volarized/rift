@@ -2260,6 +2260,7 @@ fn walk_between(
             .collect(),
         source: None,
         external: std::collections::BTreeSet::new(),
+        by_name: false,
     };
     let limits = FlowWalkLimits {
         flows_max: 4,
@@ -2448,6 +2449,61 @@ fn a_flow_ends_at_the_source_of_a_module_without_declarations() -> TestResult {
         note.len()
     );
     assert_eq!(flows(&source)?, by_address);
+    Ok(())
+}
+
+/// Nothing tells the declaration of a library symbol here, so the call that names it is the
+/// last step. A library symbol without a use has no flow, and a name that a module of the
+/// project lacks is a missing symbol.
+#[test]
+fn a_flow_ends_at_the_library_symbol_a_call_names() -> TestResult {
+    use rift_protocol::mcp_flows::FlowsToolResult;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("app.py"),
+        "import json\nfrom local import gone\n\n\n\
+         def load(text):\n    gone()\n    return json.dumps(text)\n\n\n\
+         def main(text):\n    return load(text)\n",
+    )?;
+    std::fs::write(directory.path().join("local.py"), "def here():\n    pass\n")?;
+    let service = build(directory.path())?;
+    let context = service.local_context()?;
+    let claims = rift_index::ProviderClaims::default();
+    let flows = |to: &str| -> TestResult<Result<FlowsToolResult, RiftError>> {
+        let request = serde_json::from_value(serde_json::json!({
+            "from": "rift://symbol/python/app#main",
+            "to": to,
+        }))?;
+        Ok(service.flows_in_context(&request, &context, &claims, |record| record, None))
+    };
+    let dumps = "rift://symbol/python/json#dumps";
+    let FlowsToolResult::Flows { flows: found, .. } = flows(dumps)?? else {
+        return Err("a call names the symbol".into());
+    };
+    let called = found.iter().find(|flow| {
+        let mut kinds = flow.steps.iter().filter_map(|step| step.kind.as_ref());
+        kinds.all(|kind| kind.0 == "calls")
+    });
+    let steps = &called.ok_or("a flow of calls")?.steps;
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| step.symbol.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "rift://symbol/python/app#main",
+            "rift://symbol/python/app#load",
+            dumps,
+        ]
+    );
+    let last = steps.last().ok_or("the last step")?;
+    assert!(last.path.is_none() && last.release.is_none(), "{last:?}");
+    let FlowsToolResult::Flows { flows: unused, .. } = flows("rift://symbol/python/json#loads")??
+    else {
+        return Err("a library symbol without a use".into());
+    };
+    assert!(unused.is_empty(), "{unused:#?}");
+    assert!(flows("rift://symbol/python/local#gone")?.is_err());
     Ok(())
 }
 

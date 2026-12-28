@@ -956,7 +956,7 @@ async fn a_flow_into_the_standard_library_ends_at_its_file_line_and_release() ->
 }
 
 #[tokio::test]
-async fn with_the_global_index_off_no_flow_into_the_standard_library_is_listed() -> TestResult {
+async fn with_the_global_index_off_a_flow_into_the_standard_library_ends_at_a_name() -> TestResult {
     let (_directory, client, task) =
         served_workspace(&DOCS_FILES, Some("[global]\nenabled = false\n".to_owned())).await?;
     captured_seed(&client, "load_default_config", DOCS_CONFIG).await?;
@@ -964,7 +964,12 @@ async fn with_the_global_index_off_no_flow_into_the_standard_library_is_listed()
     assert!(!failed, "{text}");
     assert_eq!(
         text,
-        format!("no flow from {DOCS_FROM} to {DOCS_TO}\ncontext: worktree=. (main worktree)\n")
+        format!(
+            "flow 1 (2 hops):\ncontext: worktree=. (main worktree)\n\n\
+             {DOCS_FROM} | src/config.rs:17\n\
+             \u{21b3} calls | {DOCS_THROUGH} | src/config.rs:11\n\
+             \u{21b3} calls | {DOCS_TO}\n"
+        )
     );
     client.cancel().await?;
     task.await?;

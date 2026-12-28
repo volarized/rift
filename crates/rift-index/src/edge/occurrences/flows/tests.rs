@@ -39,6 +39,7 @@ fn flows(
         candidates: visits(to).into_iter().map(|end| end.candidate).collect(),
         source: None,
         external: BTreeSet::new(),
+        by_name: false,
     };
     let limits = FlowWalkLimits {
         flows_max: 10,

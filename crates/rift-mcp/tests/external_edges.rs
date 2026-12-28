@@ -2316,12 +2316,12 @@ async fn a_page_past_the_last_flow_into_the_standard_library_is_empty() -> TestR
 }
 
 #[tokio::test]
-async fn with_the_global_index_off_flows_find_no_flow_into_the_standard_library() -> TestResult {
+async fn with_the_global_index_off_a_flow_ends_at_the_name_of_a_library_symbol() -> TestResult {
     let workspace =
         served_workspace(&TASK_FILES, Some("[global]\nenabled = false\n".to_owned())).await?;
     captured_seed(&workspace.1, "load", "src/lib.rs").await?;
     let (_directory, client, task) = workspace;
-    assert_no_flow(&client, STD_READ).await?;
+    assert_named_flow(&client, STD_READ).await?;
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -2354,6 +2354,20 @@ async fn assert_no_flow(client: &Client, to: &str) -> TestResult {
         Some(format!("no flow from rift://symbol/rust/fixture#load to {to}").as_str()),
         "{text}"
     );
+    Ok(())
+}
+
+/// Asserts that the one flow from `load` to `to` is the call that names it: the last step has
+/// no file, line or release.
+async fn assert_named_flow(client: &Client, to: &str) -> TestResult {
+    let answer = load_flows(client, to).await?;
+    assert_eq!(answer["total"], 1, "{answer}");
+    let steps = &answer["flows"][0]["steps"];
+    assert_eq!(steps.as_array().map(Vec::len), Some(2), "{answer}");
+    assert_eq!(steps[1], json!({"symbol": to, "kind": "calls"}), "{answer}");
+    let (failed, text) = load_flows_text(client, to).await?;
+    assert!(!failed, "{text}");
+    assert!(text.contains(&format!("calls | {to}\n")), "{text}");
     Ok(())
 }
 
@@ -2392,14 +2406,14 @@ async fn a_flow_to_a_project_symbol_sends_no_standard_library_request() -> TestR
 }
 
 #[tokio::test]
-async fn an_index_that_answers_nothing_leaves_no_flow_into_the_standard_library() -> TestResult {
+async fn an_index_that_answers_nothing_leaves_a_flow_to_the_written_name() -> TestResult {
     let fixture = global_api::GlobalFixture::start_with(global_api::FixtureOptions {
         problem: Some(reqwest::StatusCode::SERVICE_UNAVAILABLE),
         ..global_api::FixtureOptions::default()
     })
     .await?;
     let (_directory, client, task) = served_task(&fixture, "").await?;
-    assert_no_flow(&client, STD_READ).await?;
+    assert_named_flow(&client, STD_READ).await?;
     client.cancel().await?;
     task.await?;
     Ok(())
@@ -2437,9 +2451,9 @@ async fn a_flow_to_a_std_address_ends_there_when_core_defines_it() -> TestResult
     Ok(())
 }
 
-/// Asserts that an index without a single symbol leaves `flows` from `used_by` and from
-/// `unused_by` to `to` with an empty page. `used_by` calls `to`, `unused_by` does not.
-async fn assert_no_flow_with_an_empty_index(
+/// Asserts that with an index without a single symbol `flows` from `used_by`, which calls
+/// `to`, ends at that name, and from `unused_by`, which does not, answers an empty page.
+async fn assert_flows_with_an_empty_index(
     files: &[(&str, &str)],
     (used_by, unused_by): (&str, &str),
     to: &str,
@@ -2464,8 +2478,13 @@ async fn assert_no_flow_with_an_empty_index(
             workspace_client::tool_request("flows", &json!({"from": from, "to": to})),
         )
         .await?;
-        assert_eq!(answer["flows"], json!([]), "{name}: {answer}");
-        assert_eq!(answer["total"], 0, "{name}: {answer}");
+        let flows = answer["flows"].as_array().ok_or("flows")?;
+        assert_eq!(flows.is_empty(), name == unused_by, "{name}: {answer}");
+        for flow in flows {
+            let last = &flow["steps"][1];
+            assert_eq!(last["symbol"], to, "{name}: {answer}");
+            assert!(last.get("path").is_none(), "{name}: {answer}");
+        }
     }
     let asked = fixture
         .requests()
@@ -2482,7 +2501,7 @@ async fn assert_no_flow_with_an_empty_index(
 }
 
 #[tokio::test]
-async fn an_empty_index_leaves_no_flow_into_the_rust_standard_library() -> TestResult {
+async fn an_empty_index_leaves_a_flow_to_a_name_of_the_rust_standard_library() -> TestResult {
     let files = [
         TASK_FILES[0],
         TASK_FILES[1],
@@ -2491,11 +2510,11 @@ async fn an_empty_index_leaves_no_flow_into_the_rust_standard_library() -> TestR
             "pub fn load() { let _ = std::fs::read_to_string(\"a\"); }\npub fn idle() {}\n",
         ),
     ];
-    assert_no_flow_with_an_empty_index(&files, ("load", "idle"), STD_READ).await
+    assert_flows_with_an_empty_index(&files, ("load", "idle"), STD_READ).await
 }
 
 #[tokio::test]
-async fn an_empty_index_leaves_no_flow_into_the_python_standard_library() -> TestResult {
+async fn an_empty_index_leaves_a_flow_to_a_name_of_the_python_standard_library() -> TestResult {
     let files = [
         (
             "pyproject.toml",
@@ -2512,7 +2531,7 @@ async fn an_empty_index_leaves_no_flow_into_the_python_standard_library() -> Tes
         ),
     ];
     let dumps = "rift://symbol/python/json#dumps";
-    assert_no_flow_with_an_empty_index(&files, ("load", "idle"), dumps).await
+    assert_flows_with_an_empty_index(&files, ("load", "idle"), dumps).await
 }
 
 async fn computed_answer(

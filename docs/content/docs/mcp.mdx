@@ -475,8 +475,9 @@ to `rift://symbol/rust/std/fs#read_to_string`. The last step names the file and 
 
 <ReadExample name="stdlib-flow" />
 
-When the global index is off, does not answer or does not hold the symbol, no flow reaches the
-standard library: the answer is `no flow from … to …`.
+When the global index is off, does not answer or does not hold a library symbol, a flow still
+ends there if the step before names the symbol. That last step is a match by name, without a
+file, line or release.
 
 The answer repeats `from` and `to` and lists each flow of the page under `flows` with its
 `steps`, `from` first and `to` last. `total` counts the flows in all pages, `page` names
@@ -500,8 +501,8 @@ analysis established. A closure or generator body runs only through the call or 
 enters it.
 
 When analysis establishes several possible call targets, that branch stops. A walk that finds
-no path returns an empty flow list. Standard library targets continue through the global index
-when it holds the selected release.
+no path returns an empty flow list. In a flow of the project, a library symbol can only be the
+last step.
 
 Selectors that disagree fail with `invalid_request` naming the selector. An endpoint that does
 not exist fails with `resource_not_found` and lists the closest names, when any exist. A symbol

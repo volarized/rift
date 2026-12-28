@@ -1450,6 +1450,7 @@ mod tests {
                 candidates: ends.into_iter().map(|visit| visit.candidate).collect(),
                 source: Some(to),
                 external: std::collections::BTreeSet::new(),
+                by_name: false,
             },
             &mut evidence,
             FlowWalkLimits {

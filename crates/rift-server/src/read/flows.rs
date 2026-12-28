@@ -246,15 +246,20 @@ fn walk_endpoints(
         Err(reason) => return Err(endpoint_error(reads, &request.to, reason)),
     };
     // A symbol the project does not hold can still be the last hop: a target accepted outside it.
-    let external = if ends.is_empty() {
+    let external: BTreeSet<rift_protocol::identity::SymbolAddress> = if ends.is_empty() {
         outside_symbol(&request.to).into_iter().cloned().collect()
     } else {
         BTreeSet::new()
     };
+    // The use of a library symbol also leads there when nothing told where it is declared.
+    let by_name = external
+        .first()
+        .is_some_and(|symbol| reads.external_target_owner(symbol).is_some());
     let end = FlowEnd {
         candidates: ends.iter().map(|visit| visit.candidate.clone()).collect(),
         source: end_source(evidence, request, &ends),
         external,
+        by_name,
     };
     let flows_max = usize::try_from(request.max_results).unwrap_or(usize::MAX);
     let limits = FlowWalkLimits {

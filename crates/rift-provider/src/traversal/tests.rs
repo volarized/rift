@@ -160,6 +160,7 @@ fn end(visits: &[&OccurrenceTarget]) -> FlowEnd {
         candidates: visits.iter().map(|visit| visit.candidate.clone()).collect(),
         source: None,
         external: BTreeSet::new(),
+        by_name: false,
     }
 }
 
@@ -250,6 +251,57 @@ fn an_accepted_external_target_ends_the_branch_as_a_hop() -> TestResult {
         !claims.asked.contains(&outside),
         "the walk does not enter the external target"
     );
+    Ok(())
+}
+
+#[test]
+fn a_use_that_names_the_end_by_syntax_is_a_last_hop_alone() -> TestResult {
+    let named = |address: &str| -> Result<OccurrenceTarget, Box<dyn std::error::Error>> {
+        let symbol = SymbolAddress::parse(address)?;
+        Ok(OccurrenceTarget {
+            revision: None,
+            candidate: OccurrenceCandidate {
+                owner: symbol.clone(),
+                binding: SymbolBinding::default(),
+                provider: "syntax".to_owned(),
+                member: address.to_owned(),
+            },
+            symbol,
+            source: None,
+            scope: None,
+        })
+    };
+    let load = visit("load", "src/config.rs", 0, 57)?;
+    let read = named("rift://symbol/rust/std/fs#read_to_string")?;
+    let other = named("rift://symbol/rust/std/fs#read")?;
+    let by = |target, derivation| -> Result<StoredOccurrence, Box<dyn std::error::Error>> {
+        let mut record = call(&load, (30, 49), target)?;
+        record.derivation = derivation;
+        Ok(record)
+    };
+    let syntax = EdgeDerivation::Syntax;
+    // The call leads to the end when the end takes names and each claim of the call names it.
+    for (records, by_name, flows) in [
+        (vec![by(&read, syntax)?], true, 1),
+        (vec![by(&read, syntax)?], false, 0),
+        (vec![by(&read, syntax)?, by(&other, syntax)?], true, 0),
+        (vec![by(&other, syntax)?], true, 0),
+        (vec![by(&read, EdgeDerivation::Heuristic)?], true, 0),
+    ] {
+        let mut claims = Claims {
+            records,
+            ..Claims::default()
+        };
+        let to = FlowEnd {
+            external: BTreeSet::from([read.symbol.clone()]),
+            by_name,
+            ..FlowEnd::default()
+        };
+        let found = run(&mut claims, &load, &to, LIMITS)?;
+        assert_eq!(found.flows.len(), flows, "{:#?}", claims.records);
+        assert_eq!(found.stopped.len(), 1 - flows, "{:#?}", claims.records);
+        assert!(!claims.asked.contains(&read), "the walk does not enter it");
+    }
     Ok(())
 }
 
