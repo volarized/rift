@@ -753,6 +753,42 @@ fn candidates_group_typescript_overloads_and_keep_source_metadata() -> TestResul
     Ok(())
 }
 
+/// Many symbols of one file are placed as each alone, from one scan of the file.
+#[test]
+fn symbols_of_one_file_are_placed_from_one_scan() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let text = (0..20)
+        .map(|index| format!("export function f{index}() {{\n  return {index};\n}}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    std::fs::write(directory.path().join("index.ts"), text)?;
+    std::fs::write(directory.path().join("other.ts"), "\nexport class A {}\n")?;
+    let service = build(directory.path())?;
+    let context = service.local_context()?;
+    let mut requests = Vec::<SymbolCandidatesParams>::new();
+    for name in (0..20)
+        .map(|index| format!("index#f{index}"))
+        .chain(["other#A".to_owned()])
+    {
+        let fqdn = format!("rift://symbol/typescript/{name}");
+        requests.push(serde_json::from_value(serde_json::json!({ "fqdn": fqdn }))?);
+    }
+    let scanned = || crate::file_lines::SCANNED_TEXTS.get();
+    let before = scanned();
+    let mut together = Vec::new();
+    for request in &requests {
+        together.push(service.held_symbol_candidates(request, &context)?);
+    }
+    service.place_sources(&mut together);
+    assert_eq!(scanned() - before, 2, "one scan for each file");
+    assert_eq!(together[3].candidates[0].sources[0].line, Some(10));
+    assert_eq!(together[20].candidates[0].sources[0].line, Some(2));
+    for (request, placed) in requests.iter().zip(&together) {
+        assert_eq!(*placed, service.symbol_candidates(request, &context)?);
+    }
+    Ok(())
+}
+
 // The project reads no publication of the Rust standard library, so a standard library
 // address answers the library and its version instead of an empty result.
 #[test]
@@ -3117,6 +3153,7 @@ fn missing_addresses_of_one_question_share_one_pass() -> TestResult {
     let before = CLOSEST_PASSES.get();
     service.explain_missing(&mut together)?;
     assert_eq!(CLOSEST_PASSES.get() - before, 1);
+    service.place_sources(&mut together);
     assert_eq!(together, alone);
     Ok(())
 }
