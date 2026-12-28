@@ -39,8 +39,7 @@ type Places = BTreeMap<SourceUnitId, BTreeSet<(u64, u64)>>;
 
 /// The members of one language read so far. A file is read whole and an address with every
 /// declaration of it, so a use whose file, owner and target are read binds as it does
-/// through the members of the whole workspace. A declaration inside a callable is the target of
-/// its own uses.
+/// through the members of the whole workspace.
 pub(super) struct ReachedMembers<'index> {
     index: &'index crate::WorkspaceIndex,
     context: &'index LocalContext,
@@ -95,7 +94,6 @@ impl<'index> ReachedMembers<'index> {
         }
         self.read_addresses(declared)?;
         self.members.link();
-        self.members.locals.clear();
         Ok(())
     }
 

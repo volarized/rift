@@ -2,8 +2,7 @@
 //!
 //! The evidence reads the claims the edge publication builds: the same candidate members and
 //! the same record of each captured occurrence, plus the claims of language engines and servers
-//! the read supplies. One thing differs: a use of a declaration inside a callable enters that
-//! callable at the scope of the declaration. It groups the captured occurrences by unit, and
+//! the read supplies. It groups the captured occurrences by unit, and
 //! the units that reach each unit, once per walk. It reads one language's candidate members the
 //! first time a visit of that language is reached, and builds the claims of one unit the first
 //! time a visit owns a use in that unit or is reached from it. A walk therefore builds claims
@@ -581,3 +580,6 @@ impl OccurrenceFlowEvidence<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -81,7 +81,7 @@ fn syntax() -> ProviderId {
     ProviderId::new(rift_syntax::SYNTAX_PROVIDER_ID).expect("provider")
 }
 
-fn context() -> LocalContext {
+pub(super) fn context() -> LocalContext {
     LocalContext::capture(
         SourceAddress::parse(
             "rift://source?namespace=local&project=local&worktree=local&path=use.mjs",
@@ -373,7 +373,7 @@ fn assert_adjacent(index: &crate::WorkspaceIndex, whole: &[StoredOccurrence]) {
     }
 }
 
-fn indexed(files: &[(&str, &str)]) -> (crate::WorkspaceIndex, tempfile::TempDir) {
+pub(super) fn indexed(files: &[(&str, &str)]) -> (crate::WorkspaceIndex, tempfile::TempDir) {
     let root = tempfile::tempdir().expect("workspace");
     for (path, body) in files {
         let file = root.path().join(path);

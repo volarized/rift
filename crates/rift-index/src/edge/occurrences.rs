@@ -368,21 +368,16 @@ impl crate::WorkspaceIndex {
         language: &rift_protocol::read::Language,
         context: &LocalContext,
     ) -> Result<OccurrenceMembers, SymbolUnavailableReason> {
-        let mut members =
-            OccurrenceMembers::new(self, language, context).inspect_err(|reason| {
-                let reason = format!("{reason:?}");
-                rift_tracing::warn!(
-                    component = "index",
-                    operation = "read.occurrences",
-                    language = %language.identity_segment(),
-                    reason = %reason,
-                    "the candidates of this language are unavailable, so the read is refused"
-                );
-            })?;
-        // A local declaration is the target of its own uses here, where a flow reaches it
-        // through its callable.
-        members.locals.clear();
-        Ok(members)
+        OccurrenceMembers::new(self, language, context).inspect_err(|reason| {
+            let reason = format!("{reason:?}");
+            rift_tracing::warn!(
+                component = "index",
+                operation = "read.occurrences",
+                language = %language.identity_segment(),
+                reason = %reason,
+                "the candidates of this language are unavailable, so the read is refused"
+            );
+        })
     }
 
     /// Publishes the captured static uses, contribution edges and `claims` of language engines
@@ -488,7 +483,7 @@ impl crate::WorkspaceIndex {
 
 /// Admitted candidate members of one language in one read context: by coordinate, enclosing
 /// scope, logical owner and provider member. Publication and flow evidence bind every use
-/// through the same members, except that a flow alone keeps `locals`.
+/// through the same members.
 pub(crate) struct OccurrenceMembers {
     contributions: Vec<CandidateContribution>,
     coordinates: Vec<Coordinate>,
@@ -496,9 +491,6 @@ pub(crate) struct OccurrenceMembers {
     scopes: Owners,
     by_owner: BTreeMap<SymbolAddress, Vec<usize>>,
     by_reference: BTreeMap<ContributionReference, Vec<usize>>,
-    /// The outermost callable around each declaration inside one. While a declaration is held
-    /// here, its uses reach that callable at the scope of the declaration.
-    locals: BTreeMap<Coordinate, Coordinate>,
 }
 
 /// One use before its endpoints are bound to records: where it is, what it relates, and the
@@ -573,7 +565,6 @@ impl OccurrenceMembers {
             scopes: BTreeMap::new(),
             by_owner: BTreeMap::new(),
             by_reference: BTreeMap::new(),
-            locals: BTreeMap::new(),
         }
     }
 
@@ -609,48 +600,9 @@ impl OccurrenceMembers {
         Ok(())
     }
 
-    /// Orders the placed members by enclosing scope and by the callable that holds each.
+    /// Orders the placed members by enclosing scope.
     fn link(&mut self) {
-        let Self {
-            contributions,
-            members,
-            ..
-        } = &*self;
-        let scopes = owner_scopes(members.keys());
-        let mut spans = members.keys().collect::<Vec<_>>();
-        spans.sort_by_key(|(unit, start, end)| (unit, start, std::cmp::Reverse(end)));
-        let mut locals = BTreeMap::new();
-        let mut open = Vec::<&Coordinate>::new();
-        for span in spans {
-            let (unit, start, end) = span;
-            while open
-                .last()
-                .is_some_and(|(other, _, to)| other != unit || to < end)
-            {
-                open.pop();
-            }
-            if let Some(&parent) = open.last()
-                && parent != span
-                && *start >= parent.1
-                && (locals.contains_key(parent)
-                    || members[parent].iter().any(|i| {
-                        contributions[*i]
-                            .source_kinds()
-                            .contains(&rift_protocol::read::SymbolKind::Callable)
-                    }))
-            {
-                locals.insert(
-                    span.clone(),
-                    locals
-                        .get(parent)
-                        .cloned()
-                        .unwrap_or_else(|| parent.clone()),
-                );
-            }
-            open.push(span);
-        }
-        self.scopes = scopes;
-        self.locals = locals;
+        self.scopes = owner_scopes(self.members.keys());
     }
 
     /// Adds the file modules of `language` as members a use names as owner or target. A
@@ -914,7 +866,8 @@ impl OccurrenceMembers {
         .collect()
     }
 
-    /// Candidate owners of the target and the local scope through which it is reached.
+    /// The members `target` names. A source inside a member that holds no declaration of its
+    /// own, such as an anonymous function, names that member with the source as its scope.
     fn normalized_targets(
         &self,
         target: &NormalizedTarget,
@@ -943,40 +896,22 @@ impl OccurrenceMembers {
             .cloned()
             .unwrap_or_default(),
         };
-        let mut targets = Vec::new();
-        let own = |coordinate: &Coordinate,
-                   scope: &Coordinate|
-         -> Result<Vec<_>, SymbolUnavailableReason> {
-            let owner = self.locals.get(coordinate).unwrap_or(coordinate);
-            let scope = Some(local_source(scope, context)?);
-            Ok(self
-                .at(owner)
-                .iter()
-                .map(|position| (*position, scope.clone()))
-                .collect())
-        };
-        if found.is_empty() {
-            if let Some(source) = source {
-                for position in self.owning(source) {
-                    targets.extend(own(&self.coordinates[*position], source)?);
-                }
-            }
-        } else {
-            for position in found {
-                let coordinate = &self.coordinates[position];
-                if self.locals.contains_key(coordinate) {
-                    targets.extend(own(coordinate, coordinate)?);
-                } else {
-                    targets.push((position, None));
-                }
-            }
+        if !found.is_empty() {
+            return Ok(found.into_iter().map(|position| (position, None)).collect());
         }
-        Ok(targets.into_iter().fold(Vec::new(), |mut kept, target| {
-            if !kept.contains(&target) {
-                kept.push(target);
-            }
-            kept
-        }))
+        // No member is declared at `source`: the callable that holds it is entered there.
+        let Some(source) = source else {
+            return Ok(Vec::new());
+        };
+        let holders = self.owning(source);
+        if holders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scope = local_source(source, context)?;
+        Ok(holders
+            .iter()
+            .map(|position| (*position, Some(scope.clone())))
+            .collect())
     }
 
     /// The candidate-bound records of `found`: one per target and owner. Empty when the use
