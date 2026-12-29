@@ -65,7 +65,8 @@ lsp-types = "0.97.0"
 mimalloc = { version = "=0.1.52", features = ["v2", "override"] }
 nix = { version = "0.32.0", features = ["signal"] }
 notify = "=8.2.2"
-oas3-gen-support = "=0.28.0"
+# Default features add server-sent events and XML, which the generated client does not use.
+oas3-gen-support = { version = "=0.28.0", default-features = false, features = ["reqwest"] }
 oas3 = "=0.22.0"
 # The SPARQL engine. One pinned Oxigraph revision serves every member, and its members
 # require each other at exactly these development versions.
